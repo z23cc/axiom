@@ -24,6 +24,31 @@ pub enum Item {
     ExternFn(ExternFnDef),
     Test(TestDef),
     TypeAlias(RefinementTypeDef),
+    Trait(TraitDef),
+    Impl(ImplDef),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitMethodSig {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitDef {
+    pub name: String,
+    pub methods: Vec<TraitMethodSig>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplDef {
+    pub trait_name: String,
+    pub target_ty: String,
+    pub methods: Vec<FnDef>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +356,10 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Spawn {
+        body: Block,
+        span: Span,
+    },
     ExprStmt {
         expr: Expr,
         span: Span,
@@ -507,6 +536,14 @@ pub enum Expr {
         body: Box<Expr>,
         span: Span,
     },
+    Comptime {
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Try {
+        expr: Box<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -534,7 +571,9 @@ impl Expr {
             | Expr::Match { span: s, .. }
             | Expr::IfExpr { span: s, .. }
             | Expr::Handle { span: s, .. }
-            | Expr::Closure { span: s, .. } => *s,
+            | Expr::Closure { span: s, .. }
+            | Expr::Comptime { span: s, .. }
+            | Expr::Try { span: s, .. } => *s,
         }
     }
 }

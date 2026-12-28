@@ -139,5 +139,7 @@ pub fn item_name(it: &Item) -> String {
         Item::ExternFn(ef) => ef.name.clone(),
         Item::Test(t) => format!("test::{}", t.name),
         Item::TypeAlias(td) => td.name.clone(),
+        Item::Trait(tr) => tr.name.clone(),
+        Item::Impl(im) => format!("impl::{}::{}", im.trait_name, im.target_ty),
     }
 }

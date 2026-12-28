@@ -76,7 +76,11 @@ pub fn emit_llvm_ir_full(
             Item::ExternFn(ef) => {
                 extern_fns.insert(ef.name.clone(), ef.clone());
             }
-            Item::Effect(_) | Item::Test(_) | Item::TypeAlias(_) => {}
+            Item::Effect(_)
+            | Item::Test(_)
+            | Item::TypeAlias(_)
+            | Item::Trait(_)
+            | Item::Impl(_) => {}
         }
     }
 
@@ -190,6 +194,8 @@ pub fn emit_llvm_ir_full(
         cg.metal_kernels.join(", ")
     ));
     header.push_str("declare ptr @realloc(ptr, i64)\n");
+    header.push_str("declare ptr @malloc(i64)\n");
+    header.push_str("declare void @free(ptr)\n");
     header.push_str("declare i64 @axiom_timer_us()\n");
     header.push_str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
     header.push_str("declare void @axiom_parallel_fill_seq(ptr, i64, i64)\n");
@@ -209,6 +215,37 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare double @axiom_gpu_softmax(i64)\n");
     header.push_str("declare double @axiom_gpu_flash_attention_f16(i64)\n");
     header.push_str("declare double @axiom_gpu_transformer_block_f16(i64)\n");
+    header.push_str("declare double @axiom_gpu_gemv_q4_f16(i64, i64)\n");
+    header.push_str("declare double @axiom_vec_sum_f64(ptr)\n");
+    header.push_str("declare ptr @axiom_smap_new()\n");
+    header.push_str("declare void @axiom_smap_set(ptr, ptr, i64)\n");
+    header.push_str("declare i64 @axiom_smap_get(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_smap_has(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_smap_len(ptr)\n");
+    header.push_str("declare ptr @axiom_chan_new()\n");
+    header.push_str("declare void @axiom_chan_send(ptr, i64)\n");
+    header.push_str("declare i64 @axiom_chan_recv(ptr)\n");
+    header.push_str("declare i64 @axiom_chan_len(ptr)\n");
+    header.push_str("declare void @axiom_spawn_task(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_net_http_serve_bg(i64, ptr)\n");
+    header.push_str("declare ptr @axiom_net_http_get(ptr, i64, ptr)\n");
+    header.push_str("declare ptr @axiom_tensor_zeros(i64, i64)\n");
+    header.push_str("declare ptr @axiom_tensor_fill(i64, i64, double)\n");
+    header.push_str("declare ptr @axiom_tensor_arange(i64, i64)\n");
+    header.push_str("declare i64 @axiom_tensor_rows(ptr)\n");
+    header.push_str("declare i64 @axiom_tensor_cols(ptr)\n");
+    header.push_str("declare double @axiom_tensor_get(ptr, i64, i64)\n");
+    header.push_str("declare void @axiom_tensor_set(ptr, i64, i64, double)\n");
+    header.push_str("declare double @axiom_tensor_sum(ptr)\n");
+    header.push_str("declare ptr @axiom_tensor_add(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_tensor_matmul(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_tensor_gelu(ptr)\n");
+    header.push_str("declare ptr @axiom_tensor_softmax(ptr)\n");
+    header.push_str("declare ptr @axiom_tensor_rmsnorm(ptr)\n");
+    header.push_str("declare double @axiom_tensor_mse_loss(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_tensor_backward_mse(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_tensor_linear_backward_w(ptr, ptr)\n");
+    header.push_str("declare void @axiom_tensor_sgd_step(ptr, ptr, double)\n");
     header.push_str("declare i64 @axiom_str_eq(ptr, ptr)\n");
     header.push_str("declare i64 @axiom_str_contains(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_str_concat(ptr, ptr)\n");
@@ -470,7 +507,10 @@ impl LlvmCodegen {
             TypeExpr::Str => "ptr".into(),
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.llvm_ty(inner),
             TypeExpr::Named(n) => {
-                if n == "Vec" || n == "Map" {
+                if matches!(
+                    n.as_str(),
+                    "Vec" | "Vec<f64>" | "Vec<str>" | "Map" | "Map<str,u64>" | "Channel" | "Tensor"
+                ) {
                     "ptr".into()
                 } else if self.structs.contains_key(n) {
                     format!("%struct.{}", n)
@@ -1223,6 +1263,76 @@ impl LlvmCodegen {
                 ir.push_str(&format!(
                     "  call void @axiom_parallel_tasks(i64 {}, ptr {}, ptr {})\n",
                     n, fn_arr, ctx_arr
+                ));
+                Ok(false)
+            }
+            Stmt::Spawn { body, .. } => {
+                // Outline `spawn { ... }` into heap-captured detached worker `@__axiom_spawn_K(ptr %ctx)`
+                let mut captured: Vec<(String, TypeExpr, String)> = Vec::new();
+                for (name, slot) in env.iter() {
+                    let lty = self.llvm_ty(&slot.ty);
+                    if matches!(lty.as_str(), "i64" | "double" | "i1" | "ptr") {
+                        captured.push((name.clone(), slot.ty.clone(), slot.ptr_reg.clone()));
+                    }
+                }
+                let ctx_ptr = if captured.is_empty() {
+                    "null".to_string()
+                } else {
+                    let bytes = (captured.len() * 8) as u64;
+                    let heap = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @malloc(i64 {})\n", heap, bytes));
+                    for (idx, (_, ty, ptr_reg)) in captured.iter().enumerate() {
+                        let lty = self.llvm_ty(ty);
+                        let raw = self.tmp();
+                        ir.push_str(&format!("  {} = load {}, ptr {}\n", raw, lty, ptr_reg));
+                        let boxed = self.box_ty_to_i64(&raw, ty, ir);
+                        let gep = self.tmp();
+                        ir.push_str(&format!(
+                            "  {} = getelementptr i64, ptr {}, i64 {}\n",
+                            gep, heap, idx
+                        ));
+                        ir.push_str(&format!("  store i64 {}, ptr {}\n", boxed, gep));
+                    }
+                    heap
+                };
+                self.par_counter += 1;
+                let wname = format!("@__axiom_spawn_{}", self.par_counter);
+                let mut wir = String::new();
+                wir.push_str(&format!(
+                    "define internal void {}(ptr %ctx) {{\nentry:\n",
+                    wname
+                ));
+                let mut wenv: BTreeMap<String, LocalSlot> = BTreeMap::new();
+                for (idx, (name, ty, _)) in captured.iter().enumerate() {
+                    let gep = self.tmp();
+                    let raw = self.tmp();
+                    let slot = self.tmp();
+                    let lty = self.llvm_ty(ty);
+                    wir.push_str(&format!(
+                        "  {} = getelementptr i64, ptr %ctx, i64 {}\n",
+                        gep, idx
+                    ));
+                    wir.push_str(&format!("  {} = load i64, ptr {}\n", raw, gep));
+                    let unboxed = self.unbox_i64_to_ty(&raw, ty, &mut wir);
+                    wir.push_str(&format!("  {} = alloca {}\n", slot, lty));
+                    wir.push_str(&format!("  store {} {}, ptr {}\n", lty, unboxed, slot));
+                    wenv.insert(
+                        name.clone(),
+                        LocalSlot {
+                            ptr_reg: slot,
+                            ty: ty.clone(),
+                        },
+                    );
+                }
+                if !captured.is_empty() {
+                    wir.push_str("  call void @free(ptr %ctx)\n");
+                }
+                let _ = self.emit_block(body, &mut wenv, &mut wir)?;
+                wir.push_str("  ret void\n}\n\n");
+                self.extra_fn_ir.push_str(&wir);
+                ir.push_str(&format!(
+                    "  call void @axiom_spawn_task(ptr {}, ptr {})\n",
+                    wname, ctx_ptr
                 ));
                 Ok(false)
             }
@@ -2211,6 +2321,46 @@ impl LlvmCodegen {
                         ty: TypeExpr::F64,
                     })
                 }
+                ("Gpu", "gemv_q4_f16") => {
+                    let r = self.emit_expr(&args[0].expr, env, ir)?;
+                    let c = self.emit_expr(&args[1].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call double @axiom_gpu_gemv_q4_f16(i64 {}, i64 {})\n",
+                        out, r.reg, c.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::F64,
+                    })
+                }
+                ("Net", "http_serve") => {
+                    let port = self.emit_expr(&args[0].expr, env, ir)?;
+                    let body = self.emit_expr(&args[1].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_net_http_serve_bg(i64 {}, ptr {})\n",
+                        out, port.reg, body.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Net", "http_get") => {
+                    let host = self.emit_expr(&args[0].expr, env, ir)?;
+                    let port = self.emit_expr(&args[1].expr, env, ir)?;
+                    let path = self.emit_expr(&args[2].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_net_http_get(ptr {}, i64 {}, ptr {})\n",
+                        out, host.reg, port.reg, path.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Tainted(Box::new(TypeExpr::Str)),
+                    })
+                }
                 ("Vec", "new") => {
                     let out = self.tmp();
                     ir.push_str(&format!("  {} = call ptr @axiom_vec_new()\n", out));
@@ -2219,12 +2369,84 @@ impl LlvmCodegen {
                         ty: TypeExpr::Named("Vec".into()),
                     })
                 }
+                ("Vec", "new_f64") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @axiom_vec_new()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Vec<f64>".into()),
+                    })
+                }
+                ("Vec", "new_str") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @axiom_vec_new()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Vec<str>".into()),
+                    })
+                }
                 ("Map", "new") => {
                     let out = self.tmp();
                     ir.push_str(&format!("  {} = call ptr @axiom_map_new()\n", out));
                     Ok(LlvmVal {
                         reg: out,
                         ty: TypeExpr::Named("Map".into()),
+                    })
+                }
+                ("Map", "new_str") | ("StrMap", "new") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @axiom_smap_new()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Map<str,u64>".into()),
+                    })
+                }
+                ("Channel", "new") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @axiom_chan_new()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Channel".into()),
+                    })
+                }
+                ("Tensor", "zeros") => {
+                    let r = self.emit_expr(&args[0].expr, env, ir)?;
+                    let c = self.emit_expr(&args[1].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_tensor_zeros(i64 {}, i64 {})\n",
+                        out, r.reg, c.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Tensor".into()),
+                    })
+                }
+                ("Tensor", "fill") => {
+                    let r = self.emit_expr(&args[0].expr, env, ir)?;
+                    let c = self.emit_expr(&args[1].expr, env, ir)?;
+                    let v = self.emit_expr(&args[2].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_tensor_fill(i64 {}, i64 {}, double {})\n",
+                        out, r.reg, c.reg, v.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Tensor".into()),
+                    })
+                }
+                ("Tensor", "arange") => {
+                    let r = self.emit_expr(&args[0].expr, env, ir)?;
+                    let c = self.emit_expr(&args[1].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_tensor_arange(i64 {}, i64 {})\n",
+                        out, r.reg, c.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Tensor".into()),
                     })
                 }
                 ("Console", "print") => {
@@ -2638,14 +2860,424 @@ impl LlvmCodegen {
                         _ => Err(format!("codegen: unknown Map method '{}'", method)),
                     }
                 }
+                _ if env
+                    .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("Vec<f64>".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "push" => {
+                            let v = self.emit_expr(&args[0].expr, env, ir)?;
+                            let bits = self.box_ty_to_i64(&v.reg, &TypeExpr::F64, ir);
+                            ir.push_str(&format!(
+                                "  call void @axiom_vec_push(ptr {}, i64 {})\n",
+                                h, bits
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "get" => {
+                            let idx = self.emit_expr(&args[0].expr, env, ir)?;
+                            let raw = self.tmp();
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_vec_get(ptr {}, i64 {})\n  {} = bitcast i64 {} to double\n",
+                                raw, h, idx.reg, out, raw
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::F64,
+                            })
+                        }
+                        "set" => {
+                            let idx = self.emit_expr(&args[0].expr, env, ir)?;
+                            let v = self.emit_expr(&args[1].expr, env, ir)?;
+                            let bits = self.box_ty_to_i64(&v.reg, &TypeExpr::F64, ir);
+                            ir.push_str(&format!(
+                                "  call void @axiom_vec_set(ptr {}, i64 {}, i64 {})\n",
+                                h, idx.reg, bits
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "len" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_vec_len(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "sum" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call double @axiom_vec_sum_f64(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::F64,
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown Vec<f64> method '{}'", method)),
+                    }
+                }
+                _ if env
+                    .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("Vec<str>".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "push" => {
+                            let v = self.emit_expr(&args[0].expr, env, ir)?;
+                            let bits = self.box_ty_to_i64(&v.reg, &TypeExpr::Str, ir);
+                            ir.push_str(&format!(
+                                "  call void @axiom_vec_push(ptr {}, i64 {})\n",
+                                h, bits
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "get" => {
+                            let idx = self.emit_expr(&args[0].expr, env, ir)?;
+                            let raw = self.tmp();
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_vec_get(ptr {}, i64 {})\n  {} = inttoptr i64 {} to ptr\n",
+                                raw, h, idx.reg, out, raw
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Str,
+                            })
+                        }
+                        "set" => {
+                            let idx = self.emit_expr(&args[0].expr, env, ir)?;
+                            let v = self.emit_expr(&args[1].expr, env, ir)?;
+                            let bits = self.box_ty_to_i64(&v.reg, &TypeExpr::Str, ir);
+                            ir.push_str(&format!(
+                                "  call void @axiom_vec_set(ptr {}, i64 {}, i64 {})\n",
+                                h, idx.reg, bits
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "len" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_vec_len(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown Vec<str> method '{}'", method)),
+                    }
+                }
+                _ if env
+                    .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("Map<str,u64>".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "set" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let v = self.emit_expr(&args[1].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_smap_set(ptr {}, ptr {}, i64 {})\n",
+                                h, k.reg, v.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "get" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_smap_get(ptr {}, ptr {})\n",
+                                out, h, k.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "has" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let raw = self.tmp();
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_smap_has(ptr {}, ptr {})\n  {} = icmp ne i64 {}, 0\n",
+                                raw, h, k.reg, out, raw
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Bool,
+                            })
+                        }
+                        "len" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_smap_len(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown Map<str,u64> method '{}'", method)),
+                    }
+                }
+                _ if env
+                    .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("Channel".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "send" => {
+                            let v = self.emit_expr(&args[0].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_chan_send(ptr {}, i64 {})\n",
+                                h, v.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "recv" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_chan_recv(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "len" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_chan_len(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown Channel method '{}'", method)),
+                    }
+                }
+                _ if env
+                    .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("Tensor".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "rows" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_tensor_rows(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "cols" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_tensor_cols(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "get" => {
+                            let r = self.emit_expr(&args[0].expr, env, ir)?;
+                            let c = self.emit_expr(&args[1].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call double @axiom_tensor_get(ptr {}, i64 {}, i64 {})\n",
+                                out, h, r.reg, c.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::F64,
+                            })
+                        }
+                        "set" => {
+                            let r = self.emit_expr(&args[0].expr, env, ir)?;
+                            let c = self.emit_expr(&args[1].expr, env, ir)?;
+                            let v = self.emit_expr(&args[2].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_tensor_set(ptr {}, i64 {}, i64 {}, double {})\n",
+                                h, r.reg, c.reg, v.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "sum" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call double @axiom_tensor_sum(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::F64,
+                            })
+                        }
+                        "add" => {
+                            let b = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_tensor_add(ptr {}, ptr {})\n",
+                                out, h, b.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Named("Tensor".into()),
+                            })
+                        }
+                        "matmul" => {
+                            let b = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_tensor_matmul(ptr {}, ptr {})\n",
+                                out, h, b.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Named("Tensor".into()),
+                            })
+                        }
+                        "gelu" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_tensor_gelu(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Named("Tensor".into()),
+                            })
+                        }
+                        "softmax" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_tensor_softmax(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Named("Tensor".into()),
+                            })
+                        }
+                        "rmsnorm" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_tensor_rmsnorm(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Named("Tensor".into()),
+                            })
+                        }
+                        "mse_loss" => {
+                            let tgt = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call double @axiom_tensor_mse_loss(ptr {}, ptr {})\n",
+                                out, h, tgt.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::F64,
+                            })
+                        }
+                        "backward_mse" => {
+                            let tgt = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_tensor_backward_mse(ptr {}, ptr {})\n",
+                                out, h, tgt.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Named("Tensor".into()),
+                            })
+                        }
+                        "linear_backward_w" => {
+                            let dy = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_tensor_linear_backward_w(ptr {}, ptr {})\n",
+                                out, h, dy.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Named("Tensor".into()),
+                            })
+                        }
+                        "sgd_step" => {
+                            let g = self.emit_expr(&args[0].expr, env, ir)?;
+                            let lr = self.emit_expr(&args[1].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_tensor_sgd_step(ptr {}, ptr {}, double {})\n",
+                                h, g.reg, lr.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown Tensor method '{}'", method)),
+                    }
+                }
                 _ => Err(format!(
                     "codegen: unsupported method {}.{}",
                     receiver, method
                 )),
             },
-            Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
-                self.emit_expr(inner, env, ir)
-            }
+            Expr::Declassify { expr: inner, .. }
+            | Expr::Sanitize { expr: inner, .. }
+            | Expr::Comptime { expr: inner, .. }
+            | Expr::Try { expr: inner, .. } => self.emit_expr(inner, env, ir),
             Expr::TierRpc { body, .. } => {
                 let (_, tail) = self.emit_block(body, env, ir)?;
                 Ok(tail.unwrap_or(LlvmVal {

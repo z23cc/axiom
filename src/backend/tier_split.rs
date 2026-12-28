@@ -111,7 +111,7 @@ pub fn split_fullstack(m: &Module) -> Result<SplitBundle, String> {
                     }
                 }
             }
-            Item::TypeAlias(_) => {
+            Item::TypeAlias(_) | Item::Trait(_) | Item::Impl(_) => {
                 server_items.push(item.clone());
                 client_items.push(item.clone());
             }

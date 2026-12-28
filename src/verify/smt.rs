@@ -1233,7 +1233,10 @@ impl<'a> SmtBuilder<'a> {
                 }
                 self.exec_stmts(rest, tail, post_loop, initial, out_paths);
             }
-            Stmt::ForRange { .. } | Stmt::ParFor { .. } | Stmt::Parallel { .. } => {
+            Stmt::ForRange { .. }
+            | Stmt::ParFor { .. }
+            | Stmt::Parallel { .. }
+            | Stmt::Spawn { .. } => {
                 self.unsupported_reason = Some(
                     "loop/parallel block verification deferred to Tier 0 race-freedom + Tier 2 Simulation"
                         .into(),
@@ -1346,7 +1349,11 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
             Item::TypeAlias(td) => {
                 refinements.insert(td.name.clone(), td.clone());
             }
-            Item::ExternFn(_) | Item::Effect(_) | Item::Test(_) => {}
+            Item::ExternFn(_)
+            | Item::Effect(_)
+            | Item::Test(_)
+            | Item::Trait(_)
+            | Item::Impl(_) => {}
         }
     }
 
@@ -1521,7 +1528,11 @@ pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {
             Item::TypeAlias(td) => {
                 refinements.insert(td.name.clone(), td.clone());
             }
-            Item::ExternFn(_) | Item::Effect(_) | Item::Test(_) => {}
+            Item::ExternFn(_)
+            | Item::Effect(_)
+            | Item::Test(_)
+            | Item::Trait(_)
+            | Item::Impl(_) => {}
         }
     }
     let f = fns.get(fn_name)?;

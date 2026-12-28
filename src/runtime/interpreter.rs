@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::{c_void, CStr, CString};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -12,7 +13,12 @@ pub enum Value {
     Unit,
     Key(String, u64),
     VecHandle(usize),
+    VecF64Handle(usize),
+    VecStrHandle(usize),
     MapHandle(usize),
+    StrMapHandle(usize),
+    ChanHandle(usize),
+    TensorPtr(usize),
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
 }
@@ -28,7 +34,12 @@ impl Value {
             Value::Unit => "()".into(),
             Value::Key(t, id) => format!("Key<{}>#{}", t, id),
             Value::VecHandle(id) => format!("Vec#{}", id),
+            Value::VecF64Handle(id) => format!("Vec<f64>#{}", id),
+            Value::VecStrHandle(id) => format!("Vec<str>#{}", id),
             Value::MapHandle(id) => format!("Map#{}", id),
+            Value::StrMapHandle(id) => format!("Map<str,u64>#{}", id),
+            Value::ChanHandle(id) => format!("Channel#{}", id),
+            Value::TensorPtr(p) => format!("Tensor@0x{:x}", p),
             Value::Struct(n, fs) => {
                 let parts: Vec<String> = fs
                     .iter()
@@ -132,7 +143,11 @@ pub struct VirtualWorld {
     pub next_msg_id: u64,
     pub tables: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
     pub vecs: Vec<Vec<u64>>,
+    pub vec_f64s: Vec<Vec<f64>>,
+    pub vec_strs: Vec<Vec<String>>,
     pub maps: Vec<BTreeMap<u64, u64>>,
+    pub smaps: Vec<BTreeMap<String, u64>>,
+    pub chans: Vec<VecDeque<u64>>,
     pub audit_log: Vec<String>,
     pub console_out: Vec<String>,
     pub out_buf: String,
@@ -155,7 +170,11 @@ impl VirtualWorld {
             next_msg_id: 1,
             tables: BTreeMap::new(),
             vecs: Vec::new(),
+            vec_f64s: Vec::new(),
+            vec_strs: Vec::new(),
             maps: Vec::new(),
+            smaps: Vec::new(),
+            chans: Vec::new(),
             audit_log: Vec::new(),
             console_out: Vec::new(),
             out_buf: String::new(),
@@ -226,6 +245,11 @@ impl<'a> Interpreter<'a> {
                 }
                 Item::Fn(f) => {
                     fns.insert(f.name.clone(), f);
+                }
+                Item::Impl(im) => {
+                    for mf in &im.methods {
+                        fns.insert(format!("{}__{}", im.target_ty, mf.name), mf);
+                    }
                 }
                 _ => {}
             }
@@ -580,7 +604,7 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-                Stmt::Parallel { body, .. } => {
+                Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
                     // Deterministic sequential execution preserves Tier 2 replay & exact semantics!
                     if let ControlFlow::Return(v) = self.exec_block(body, env)? {
                         return Ok(ControlFlow::Return(v));
@@ -778,6 +802,9 @@ impl<'a> Interpreter<'a> {
                 res
             }
             Expr::Closure { .. } => Ok(Value::Unit),
+            Expr::Comptime { expr: inner, .. } | Expr::Try { expr: inner, .. } => {
+                self.eval_expr(inner, env, old_env, old_tables)
+            }
         }
     }
 
@@ -1409,6 +1436,40 @@ impl<'a> Interpreter<'a> {
             ("Clock", "now") => Ok(Value::U64(self.world.now())),
             ("Clock", "elapsed_us") => Ok(Value::U64(self.world.now())),
             ("Net", "node_id") => Ok(Value::U64(self.world.node_id)),
+            ("Net", "http_serve") => {
+                let port = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let body = match eval_args.get(1) {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "OK",
+                };
+                let cbody = CString::new(body).unwrap_or_default();
+                let bound = unsafe {
+                    crate::backend::jit_rt::axiom_net_http_serve_bg(port, cbody.as_ptr())
+                };
+                Ok(Value::U64(bound))
+            }
+            ("Net", "http_get") => {
+                let host = match eval_args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "127.0.0.1",
+                };
+                let port = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(80) as u64;
+                let path = match eval_args.get(2) {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "/",
+                };
+                let ch = CString::new(host).unwrap_or_default();
+                let cp = CString::new(path).unwrap_or_default();
+                let ptr = unsafe {
+                    crate::backend::jit_rt::axiom_net_http_get(ch.as_ptr(), port, cp.as_ptr())
+                };
+                let resp = if ptr.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+                };
+                Ok(Value::Str(resp))
+            }
             ("Net", "send") if eval_args.len() >= 3 => {
                 let dst = eval_args[0].as_i128().unwrap_or(0) as u64;
                 let kind = eval_args[1].as_i128().unwrap_or(0) as u64;
@@ -1683,15 +1744,60 @@ impl<'a> Interpreter<'a> {
                 let res = unsafe { crate::backend::jit_rt::axiom_gpu_transformer_block_f16(n) };
                 Ok(Value::F64(res))
             }
+            ("Gpu", "gemv_q4_f16") => {
+                let rows = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let cols = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let res = unsafe { crate::backend::jit_rt::axiom_gpu_gemv_q4_f16(rows, cols) };
+                Ok(Value::F64(res))
+            }
             ("Vec", "new") => {
                 let id = self.world.vecs.len();
                 self.world.vecs.push(Vec::new());
                 Ok(Value::VecHandle(id))
             }
+            ("Vec", "new_f64") => {
+                let id = self.world.vec_f64s.len();
+                self.world.vec_f64s.push(Vec::new());
+                Ok(Value::VecF64Handle(id))
+            }
+            ("Vec", "new_str") => {
+                let id = self.world.vec_strs.len();
+                self.world.vec_strs.push(Vec::new());
+                Ok(Value::VecStrHandle(id))
+            }
             ("Map", "new") => {
                 let id = self.world.maps.len();
                 self.world.maps.push(BTreeMap::new());
                 Ok(Value::MapHandle(id))
+            }
+            ("Map", "new_str") | ("StrMap", "new") => {
+                let id = self.world.smaps.len();
+                self.world.smaps.push(BTreeMap::new());
+                Ok(Value::StrMapHandle(id))
+            }
+            ("Channel", "new") => {
+                let id = self.world.chans.len();
+                self.world.chans.push(VecDeque::new());
+                Ok(Value::ChanHandle(id))
+            }
+            ("Tensor", "zeros") => {
+                let r = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let c = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let p = unsafe { crate::backend::jit_rt::axiom_tensor_zeros(r, c) };
+                Ok(Value::TensorPtr(p as usize))
+            }
+            ("Tensor", "fill") => {
+                let r = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let c = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let val = eval_args.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let p = unsafe { crate::backend::jit_rt::axiom_tensor_fill(r, c, val) };
+                Ok(Value::TensorPtr(p as usize))
+            }
+            ("Tensor", "arange") => {
+                let r = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let c = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let p = unsafe { crate::backend::jit_rt::axiom_tensor_arange(r, c) };
+                Ok(Value::TensorPtr(p as usize))
             }
             _ => {
                 if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
@@ -1771,6 +1877,239 @@ impl<'a> Interpreter<'a> {
                             method
                         ))),
                     };
+                }
+                if let Some(Value::VecF64Handle(vid)) = env.get(receiver).cloned() {
+                    let vec = self.world.vec_f64s.get_mut(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<f64> handle".into())
+                    })?;
+                    return match method {
+                        "push" => {
+                            let v = eval_args.first().and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            vec.push(v);
+                            Ok(Value::Unit)
+                        }
+                        "get" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            Ok(Value::F64(*vec.get(idx).unwrap_or(&0.0)))
+                        }
+                        "set" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            let v = eval_args.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            if let Some(slot) = vec.get_mut(idx) {
+                                *slot = v;
+                            }
+                            Ok(Value::Unit)
+                        }
+                        "len" => Ok(Value::U64(vec.len() as u64)),
+                        "sum" => Ok(Value::F64(vec.iter().copied().sum())),
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Vec<f64> method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::VecStrHandle(vid)) = env.get(receiver).cloned() {
+                    let vec = self.world.vec_strs.get_mut(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<str> handle".into())
+                    })?;
+                    return match method {
+                        "push" => {
+                            let s = match eval_args.first() {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            vec.push(s);
+                            Ok(Value::Unit)
+                        }
+                        "get" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            Ok(Value::Str(vec.get(idx).cloned().unwrap_or_default()))
+                        }
+                        "set" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            let s = match eval_args.get(1) {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            if let Some(slot) = vec.get_mut(idx) {
+                                *slot = s;
+                            }
+                            Ok(Value::Unit)
+                        }
+                        "len" => Ok(Value::U64(vec.len() as u64)),
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Vec<str> method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::StrMapHandle(mid)) = env.get(receiver).cloned() {
+                    let map = self.world.smaps.get_mut(mid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Map<str,u64> handle".into())
+                    })?;
+                    return match method {
+                        "set" => {
+                            let k = match eval_args.first() {
+                                Some(Value::Str(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            let v = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            map.insert(k, v);
+                            Ok(Value::Unit)
+                        }
+                        "get" => {
+                            let k = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            Ok(Value::U64(map.get(k).copied().unwrap_or(0)))
+                        }
+                        "has" => {
+                            let k = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            Ok(Value::Bool(map.contains_key(k)))
+                        }
+                        "len" => Ok(Value::U64(map.len() as u64)),
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Map<str,u64> method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::ChanHandle(cid)) = env.get(receiver).cloned() {
+                    let q = self.world.chans.get_mut(cid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Channel handle".into())
+                    })?;
+                    return match method {
+                        "send" => {
+                            let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            q.push_back(v);
+                            Ok(Value::Unit)
+                        }
+                        "recv" => Ok(Value::U64(q.pop_front().unwrap_or(0))),
+                        "len" => Ok(Value::U64(q.len() as u64)),
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Channel method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::TensorPtr(tp)) = env.get(receiver).cloned() {
+                    let p = tp as *mut c_void;
+                    return match method {
+                        "rows" => Ok(Value::U64(unsafe {
+                            crate::backend::jit_rt::axiom_tensor_rows(p)
+                        })),
+                        "cols" => Ok(Value::U64(unsafe {
+                            crate::backend::jit_rt::axiom_tensor_cols(p)
+                        })),
+                        "get" => {
+                            let r = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let c = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            Ok(Value::F64(unsafe {
+                                crate::backend::jit_rt::axiom_tensor_get(p, r, c)
+                            }))
+                        }
+                        "set" => {
+                            let r = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let c = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let val = eval_args.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            unsafe { crate::backend::jit_rt::axiom_tensor_set(p, r, c, val) };
+                            Ok(Value::Unit)
+                        }
+                        "sum" => Ok(Value::F64(unsafe {
+                            crate::backend::jit_rt::axiom_tensor_sum(p)
+                        })),
+                        "add" => {
+                            let b = match eval_args.first() {
+                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            Ok(Value::TensorPtr(unsafe {
+                                crate::backend::jit_rt::axiom_tensor_add(p, b) as usize
+                            }))
+                        }
+                        "matmul" => {
+                            let b = match eval_args.first() {
+                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            Ok(Value::TensorPtr(unsafe {
+                                crate::backend::jit_rt::axiom_tensor_matmul(p, b) as usize
+                            }))
+                        }
+                        "gelu" => Ok(Value::TensorPtr(unsafe {
+                            crate::backend::jit_rt::axiom_tensor_gelu(p) as usize
+                        })),
+                        "softmax" => Ok(Value::TensorPtr(unsafe {
+                            crate::backend::jit_rt::axiom_tensor_softmax(p) as usize
+                        })),
+                        "rmsnorm" => Ok(Value::TensorPtr(unsafe {
+                            crate::backend::jit_rt::axiom_tensor_rmsnorm(p) as usize
+                        })),
+                        "mse_loss" => {
+                            let tgt = match eval_args.first() {
+                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            Ok(Value::F64(unsafe {
+                                crate::backend::jit_rt::axiom_tensor_mse_loss(p, tgt)
+                            }))
+                        }
+                        "backward_mse" => {
+                            let tgt = match eval_args.first() {
+                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            Ok(Value::TensorPtr(unsafe {
+                                crate::backend::jit_rt::axiom_tensor_backward_mse(p, tgt) as usize
+                            }))
+                        }
+                        "linear_backward_w" => {
+                            let dy = match eval_args.first() {
+                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            Ok(Value::TensorPtr(unsafe {
+                                crate::backend::jit_rt::axiom_tensor_linear_backward_w(p, dy)
+                                    as usize
+                            }))
+                        }
+                        "sgd_step" => {
+                            let g = match eval_args.first() {
+                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            let lr = eval_args.get(1).and_then(|x| x.as_f64()).unwrap_or(0.01);
+                            unsafe { crate::backend::jit_rt::axiom_tensor_sgd_step(p, g, lr) };
+                            Ok(Value::Unit)
+                        }
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Tensor method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(recv_val) = env.get(receiver).cloned() {
+                    let tname = match &recv_val {
+                        Value::Struct(n, _) | Value::Variant(n, _, _) => Some(n.clone()),
+                        _ => None,
+                    };
+                    if let Some(tn) = tname {
+                        let mangled = format!("{}__{}", tn, method);
+                        if self.fns.contains_key(&mangled) {
+                            let mut cargs = Vec::with_capacity(1 + eval_args.len());
+                            cargs.push(recv_val);
+                            cargs.extend(eval_args);
+                            return self.call_fn(&mangled, &mut cargs);
+                        }
+                    }
                 }
                 // Dynamic Algebraic Effect Handler dispatch!
                 let matched_arm = self.handlers.iter().rev().find_map(|(eff, arms)| {

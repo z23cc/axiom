@@ -35,6 +35,42 @@ extern "C" {
     pub fn axiom_gpu_softmax(n: u64) -> f64;
     pub fn axiom_gpu_flash_attention_f16(n: u64) -> f64;
     pub fn axiom_gpu_transformer_block_f16(n: u64) -> f64;
+    pub fn axiom_gpu_gemv_q4_f16(rows: u64, cols: u64) -> f64;
+
+    // Typed Vec<f64> & Map<str, u64>
+    pub fn axiom_vec_sum_f64(v: *mut c_void) -> f64;
+    pub fn axiom_smap_new() -> *mut c_void;
+    pub fn axiom_smap_set(m: *mut c_void, key: *const i8, val: u64);
+    pub fn axiom_smap_get(m: *mut c_void, key: *const i8) -> u64;
+    pub fn axiom_smap_has(m: *mut c_void, key: *const i8) -> u64;
+    pub fn axiom_smap_len(m: *mut c_void) -> u64;
+
+    // Thread-Safe Channel & Native POSIX Socket Http
+    pub fn axiom_chan_new() -> *mut c_void;
+    pub fn axiom_chan_send(c: *mut c_void, val: u64);
+    pub fn axiom_chan_recv(c: *mut c_void) -> u64;
+    pub fn axiom_chan_len(c: *mut c_void) -> u64;
+    pub fn axiom_net_http_serve_bg(port: u64, body: *const i8) -> u64;
+    pub fn axiom_net_http_get(host: *const i8, port: u64, path: *const i8) -> *const i8;
+
+    // Programmable Unified-Memory Tensor + Reverse-Mode Autograd
+    pub fn axiom_tensor_zeros(rows: u64, cols: u64) -> *mut c_void;
+    pub fn axiom_tensor_fill(rows: u64, cols: u64, val: f64) -> *mut c_void;
+    pub fn axiom_tensor_arange(rows: u64, cols: u64) -> *mut c_void;
+    pub fn axiom_tensor_rows(t: *mut c_void) -> u64;
+    pub fn axiom_tensor_cols(t: *mut c_void) -> u64;
+    pub fn axiom_tensor_get(t: *mut c_void, r: u64, c: u64) -> f64;
+    pub fn axiom_tensor_set(t: *mut c_void, r: u64, c: u64, val: f64);
+    pub fn axiom_tensor_sum(t: *mut c_void) -> f64;
+    pub fn axiom_tensor_add(a: *mut c_void, b: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_matmul(a: *mut c_void, b: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_gelu(a: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_softmax(a: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_rmsnorm(a: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_mse_loss(pred: *mut c_void, tgt: *mut c_void) -> f64;
+    pub fn axiom_tensor_backward_mse(pred: *mut c_void, tgt: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_linear_backward_w(x: *mut c_void, dy: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_sgd_step(param: *mut c_void, grad: *mut c_void, lr: f64);
 
     // Native Str / Fs / Json helpers
     pub fn axiom_str_len(s: *const i8) -> u64;
@@ -84,6 +120,42 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
             axiom_gpu_transformer_block_f16 as *const () as usize as u64,
             true,
         ),
+        "axiom_gpu_gemv_q4_f16" => (axiom_gpu_gemv_q4_f16 as *const () as usize as u64, true),
+        "axiom_vec_sum_f64" => (axiom_vec_sum_f64 as *const () as usize as u64, true),
+        "axiom_smap_new" => (axiom_smap_new as *const () as usize as u64, false),
+        "axiom_smap_set" => (axiom_smap_set as *const () as usize as u64, false),
+        "axiom_smap_get" => (axiom_smap_get as *const () as usize as u64, false),
+        "axiom_smap_has" => (axiom_smap_has as *const () as usize as u64, false),
+        "axiom_smap_len" => (axiom_smap_len as *const () as usize as u64, false),
+        "axiom_chan_new" => (axiom_chan_new as *const () as usize as u64, false),
+        "axiom_chan_send" => (axiom_chan_send as *const () as usize as u64, false),
+        "axiom_chan_recv" => (axiom_chan_recv as *const () as usize as u64, false),
+        "axiom_chan_len" => (axiom_chan_len as *const () as usize as u64, false),
+        "axiom_net_http_serve_bg" => (axiom_net_http_serve_bg as *const () as usize as u64, false),
+        "axiom_net_http_get" => (axiom_net_http_get as *const () as usize as u64, false),
+        "axiom_tensor_zeros" => (axiom_tensor_zeros as *const () as usize as u64, false),
+        "axiom_tensor_fill" => (axiom_tensor_fill as *const () as usize as u64, false),
+        "axiom_tensor_arange" => (axiom_tensor_arange as *const () as usize as u64, false),
+        "axiom_tensor_rows" => (axiom_tensor_rows as *const () as usize as u64, false),
+        "axiom_tensor_cols" => (axiom_tensor_cols as *const () as usize as u64, false),
+        "axiom_tensor_get" => (axiom_tensor_get as *const () as usize as u64, true),
+        "axiom_tensor_set" => (axiom_tensor_set as *const () as usize as u64, false),
+        "axiom_tensor_sum" => (axiom_tensor_sum as *const () as usize as u64, true),
+        "axiom_tensor_add" => (axiom_tensor_add as *const () as usize as u64, false),
+        "axiom_tensor_matmul" => (axiom_tensor_matmul as *const () as usize as u64, false),
+        "axiom_tensor_gelu" => (axiom_tensor_gelu as *const () as usize as u64, false),
+        "axiom_tensor_softmax" => (axiom_tensor_softmax as *const () as usize as u64, false),
+        "axiom_tensor_rmsnorm" => (axiom_tensor_rmsnorm as *const () as usize as u64, false),
+        "axiom_tensor_mse_loss" => (axiom_tensor_mse_loss as *const () as usize as u64, true),
+        "axiom_tensor_backward_mse" => (
+            axiom_tensor_backward_mse as *const () as usize as u64,
+            false,
+        ),
+        "axiom_tensor_linear_backward_w" => (
+            axiom_tensor_linear_backward_w as *const () as usize as u64,
+            false,
+        ),
+        "axiom_tensor_sgd_step" => (axiom_tensor_sgd_step as *const () as usize as u64, false),
         "axiom_str_len" => (axiom_str_len as *const () as usize as u64, false),
         "axiom_str_eq" => (axiom_str_eq as *const () as usize as u64, false),
         "axiom_str_contains" => (axiom_str_contains as *const () as usize as u64, false),

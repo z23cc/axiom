@@ -938,11 +938,17 @@ fn count_slots_in_block_with_ret(
             }
             Stmt::ForRange {
                 start, end, body, ..
+            }
+            | Stmt::ParFor {
+                start, end, body, ..
             } => {
                 n += 2
                     + count_slots_in_expr(start, struct_defs, payload_enums)
                     + count_slots_in_expr(end, struct_defs, payload_enums)
                     + count_slots_in_block_with_ret(body, struct_defs, payload_enums, fn_ret_type);
+            }
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+                n += count_slots_in_block_with_ret(body, struct_defs, payload_enums, fn_ret_type);
             }
             Stmt::ExprStmt { expr, .. } => {
                 n += count_slots_in_expr(expr, struct_defs, payload_enums);
@@ -997,7 +1003,12 @@ struct Arm64Emitter {
     struct_scopes: Vec<HashMap<String, StructSlotBinding>>,
     enum_scopes: Vec<HashMap<String, (String, usize, usize)>>,
     vec_vars: BTreeSet<String>,
+    vec_f64_vars: BTreeSet<String>,
+    vec_str_vars: BTreeSet<String>,
     map_vars: BTreeSet<String>,
+    smap_vars: BTreeSet<String>,
+    chan_vars: BTreeSet<String>,
+    tensor_vars: BTreeSet<String>,
     next_slot: usize,
 }
 
@@ -1121,7 +1132,12 @@ impl Arm64Emitter {
             struct_scopes: Vec::new(),
             enum_scopes: Vec::new(),
             vec_vars: BTreeSet::new(),
+            vec_f64_vars: BTreeSet::new(),
+            vec_str_vars: BTreeSet::new(),
             map_vars: BTreeSet::new(),
+            smap_vars: BTreeSet::new(),
+            chan_vars: BTreeSet::new(),
+            tensor_vars: BTreeSet::new(),
             next_slot: 0,
         })
     }
@@ -1381,14 +1397,19 @@ impl Arm64Emitter {
             }
             Expr::MethodCall {
                 receiver, method, ..
-            } if receiver == "Gpu" => {
-                let _ = method;
+            } if receiver == "Gpu"
+                || (self.vec_f64_vars.contains(receiver)
+                    && (method == "get" || method == "sum"))
+                || (self.tensor_vars.contains(receiver)
+                    && matches!(method.as_str(), "get" | "sum" | "mse_loss")) =>
+            {
                 ValKind::Float
             }
             Expr::MethodCall {
                 receiver, method, ..
             } if (receiver == "Str" && (method == "eq" || method == "contains"))
-                || (self.map_vars.contains(receiver) && method == "has") =>
+                || ((self.map_vars.contains(receiver) || self.smap_vars.contains(receiver))
+                    && method == "has") =>
             {
                 ValKind::Bool
             }
@@ -1692,34 +1713,15 @@ impl Arm64Emitter {
         ) {
             return Ok(false);
         }
-        let rt = match self.reg_for_var(t_expr) {
-            Some(r) => r,
-            None => match t_expr {
-                Expr::IntLit(v, _) => {
-                    self.emit_imm64_reg(9, *v as u64);
-                    9
-                }
-                Expr::BoolLit(b, _) => {
-                    self.emit_imm64_reg(9, u64::from(*b));
-                    9
-                }
-                _ => return Ok(false),
-            },
-        };
-        let re = match self.reg_for_var(e_expr) {
-            Some(r) => r,
-            None => match e_expr {
-                Expr::IntLit(v, _) => {
-                    self.emit_imm64_reg(10, *v as u64);
-                    10
-                }
-                Expr::BoolLit(b, _) => {
-                    self.emit_imm64_reg(10, u64::from(*b));
-                    10
-                }
-                _ => return Ok(false),
-            },
-        };
+        // Verify both branches are trivial (register or constant) BEFORE emitting comparison!
+        let rt_is_trivial = self.reg_for_var(t_expr).is_some()
+            || matches!(t_expr, Expr::IntLit(_, _) | Expr::BoolLit(_, _));
+        let re_is_trivial = self.reg_for_var(e_expr).is_some()
+            || matches!(e_expr, Expr::IntLit(_, _) | Expr::BoolLit(_, _));
+        if !rt_is_trivial || !re_is_trivial {
+            return Ok(false);
+        }
+        // Emit comparison FIRST so spill-slot loads (which use X9) cannot clobber branch immediates!
         let is_float = self.expr_kind(lhs).is_float() || self.expr_kind(rhs).is_float();
         let true_cond = if is_float {
             self.emit_float_cmp(lhs, rhs)?;
@@ -1734,6 +1736,35 @@ impl Arm64Emitter {
                 return Ok(false);
             }
             cmp_cond_true(*op, signed)
+        };
+        // Load immediate operands into X9/X10 AFTER comparison (`MOVZ`/`MOVK` preserve NZCV flags!)
+        let rt = match self.reg_for_var(t_expr) {
+            Some(r) => r,
+            None => match t_expr {
+                Expr::IntLit(v, _) => {
+                    self.emit_imm64_reg(9, *v as u64);
+                    9
+                }
+                Expr::BoolLit(b, _) => {
+                    self.emit_imm64_reg(9, u64::from(*b));
+                    9
+                }
+                _ => unreachable!(),
+            },
+        };
+        let re = match self.reg_for_var(e_expr) {
+            Some(r) => r,
+            None => match e_expr {
+                Expr::IntLit(v, _) => {
+                    self.emit_imm64_reg(10, *v as u64);
+                    10
+                }
+                Expr::BoolLit(b, _) => {
+                    self.emit_imm64_reg(10, u64::from(*b));
+                    10
+                }
+                _ => unreachable!(),
+            },
         };
         self.emit(enc_csel(0, rt, re, true_cond));
         Ok(true)
@@ -2292,6 +2323,9 @@ impl Arm64Emitter {
                 }
                 Ok(())
             }
+            Expr::Comptime { expr: inner, .. } | Expr::Try { expr: inner, .. } => {
+                self.emit_expr(inner)
+            }
             other => Err(format!(
                 "`--fast` direct ARM64 backend does not support expression `{:?}` — use default `axiom build`",
                 std::mem::discriminant(other)
@@ -2401,16 +2435,96 @@ impl Arm64Emitter {
             .unwrap_or_else(|| self.expr_kind(value));
         let is_vec = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new");
+        let is_vec_f64 = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec<f64>")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_f64");
+        let is_vec_str = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec<str>")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_str");
         let is_map = matches!(ty, Some(TypeExpr::Named(n)) if n == "Map")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Map" && method == "new");
+        let is_smap = matches!(ty, Some(TypeExpr::Named(n)) if n == "Map<str,u64>")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if (receiver == "Map" && method == "new_str") || (receiver == "StrMap" && method == "new"));
+        let is_chan = matches!(ty, Some(TypeExpr::Named(n)) if n == "Channel")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Channel" && method == "new");
+        let is_tensor = matches!(ty, Some(TypeExpr::Named(n)) if n == "Tensor")
+            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tensor")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w"));
         self.emit_expr(value)?;
         let slot = self.alloc_slot(Some(name), kind);
-        if is_vec {
+        if is_vec_f64 {
+            self.vec_f64_vars.insert(name.to_string());
+        } else if is_vec_str {
+            self.vec_str_vars.insert(name.to_string());
+        } else if is_vec {
             self.vec_vars.insert(name.to_string());
+        } else if is_smap {
+            self.smap_vars.insert(name.to_string());
         } else if is_map {
             self.map_vars.insert(name.to_string());
+        } else if is_chan {
+            self.chan_vars.insert(name.to_string());
+        } else if is_tensor {
+            self.tensor_vars.insert(name.to_string());
         }
         self.emit_store_slot(slot, 0);
+        Ok(())
+    }
+
+    fn emit_jit_c_call_f64_last(
+        &mut self,
+        sym: &str,
+        int_exprs: &[&Expr],
+        f64_expr: &Expr,
+    ) -> Result<(), String> {
+        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
+            return Err(format!("unknown JIT runtime symbol `{}`", sym));
+        };
+        for e in int_exprs {
+            self.emit_expr(e)?;
+            self.emit(0xf81f_0fe0); // STR X0, [SP, #-16]!
+        }
+        self.emit_expr(f64_expr)?;
+        self.emit(enc_fmov_d_from_x(0, 0)); // FMOV D0, X0
+        for ri in (0..int_exprs.len()).rev() {
+            self.emit(0xf841_07e0 | (ri as u32));
+        }
+        self.emit_imm64_reg(16, addr);
+        self.emit(0xd63f_0200); // BLR X16
+        if ret_f64 {
+            self.emit(enc_fmov_x_from_d(0, 0));
+        }
+        Ok(())
+    }
+
+    fn emit_jit_c_handle_method_f64_last(
+        &mut self,
+        sym: &str,
+        recv_var: &str,
+        int_args: &[CallArg],
+        f64_arg: &CallArg,
+    ) -> Result<(), String> {
+        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
+            return Err(format!("unknown JIT runtime symbol `{}`", sym));
+        };
+        let (slot, _) = self
+            .lookup_var(recv_var)
+            .ok_or_else(|| format!("undefined JIT handle `{}`", recv_var))?;
+        self.emit_load_slot(slot);
+        self.emit(0xf81f_0fe0); // push handle
+        for a in int_args {
+            self.emit_expr(&a.expr)?;
+            self.emit(0xf81f_0fe0);
+        }
+        self.emit_expr(&f64_arg.expr)?;
+        self.emit(enc_fmov_d_from_x(0, 0)); // FMOV D0, X0
+        let total = 1 + int_args.len();
+        for ri in (0..total).rev() {
+            self.emit(0xf841_07e0 | (ri as u32));
+        }
+        self.emit_imm64_reg(16, addr);
+        self.emit(0xd63f_0200); // BLR X16
+        if ret_f64 {
+            self.emit(enc_fmov_x_from_d(0, 0));
+        }
         Ok(())
     }
 
@@ -2479,8 +2593,19 @@ impl Arm64Emitter {
     ) -> Result<(), String> {
         let exprs: Vec<&Expr> = args.iter().map(|a| &a.expr).collect();
         match (receiver, method) {
-            ("Vec", "new") => self.emit_jit_c_call("axiom_vec_new", &[]),
+            ("Vec", "new") | ("Vec", "new_f64") | ("Vec", "new_str") => {
+                self.emit_jit_c_call("axiom_vec_new", &[])
+            }
             ("Map", "new") => self.emit_jit_c_call("axiom_map_new", &[]),
+            ("Map", "new_str") | ("StrMap", "new") => self.emit_jit_c_call("axiom_smap_new", &[]),
+            ("Channel", "new") => self.emit_jit_c_call("axiom_chan_new", &[]),
+            ("Net", "http_serve") => self.emit_jit_c_call("axiom_net_http_serve_bg", &exprs),
+            ("Net", "http_get") => self.emit_jit_c_call("axiom_net_http_get", &exprs),
+            ("Tensor", "zeros") => self.emit_jit_c_call("axiom_tensor_zeros", &exprs),
+            ("Tensor", "fill") if exprs.len() == 3 => {
+                self.emit_jit_c_call_f64_last("axiom_tensor_fill", &exprs[0..2], exprs[2])
+            }
+            ("Tensor", "arange") => self.emit_jit_c_call("axiom_tensor_arange", &exprs),
             ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
             ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
             ("Gpu", "matmul_f16_relu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_relu", &exprs),
@@ -2494,6 +2619,7 @@ impl Arm64Emitter {
             ("Gpu", "transformer_block_f16") => {
                 self.emit_jit_c_call("axiom_gpu_transformer_block_f16", &exprs)
             }
+            ("Gpu", "gemv_q4_f16") => self.emit_jit_c_call("axiom_gpu_gemv_q4_f16", &exprs),
             ("Str", "len") => self.emit_jit_c_call("axiom_str_len", &exprs),
             ("Str", "eq") => self.emit_jit_c_call("axiom_str_eq", &exprs),
             ("Str", "contains") => self.emit_jit_c_call("axiom_str_contains", &exprs),
@@ -2503,7 +2629,7 @@ impl Arm64Emitter {
             ("Fs", "write_text") => self.emit_jit_c_call("axiom_fs_write_text", &exprs),
             ("Json", "get_u64") => self.emit_jit_c_call("axiom_json_get_u64", &exprs),
             ("Json", "get_str") => self.emit_jit_c_call("axiom_json_get_str", &exprs),
-            (r, m) if self.vec_vars.contains(r) => {
+            (r, m) if self.vec_vars.contains(r) || self.vec_str_vars.contains(r) => {
                 let sym = match m {
                     "push" => "axiom_vec_push",
                     "get" => "axiom_vec_get",
@@ -2512,6 +2638,17 @@ impl Arm64Emitter {
                     "pop" => "axiom_vec_pop",
                     "sum" => "axiom_vec_sum",
                     _ => return Err(format!("unknown Vec method `{}.{}` in --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.vec_f64_vars.contains(r) => {
+                let sym = match m {
+                    "push" => "axiom_vec_push",
+                    "get" => "axiom_vec_get",
+                    "set" => "axiom_vec_set",
+                    "len" => "axiom_vec_len",
+                    "sum" => "axiom_vec_sum_f64",
+                    _ => return Err(format!("unknown Vec<f64> method `{}.{}` in --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
@@ -2526,6 +2663,62 @@ impl Arm64Emitter {
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
+            (r, m) if self.smap_vars.contains(r) => {
+                let sym = match m {
+                    "set" => "axiom_smap_set",
+                    "get" => "axiom_smap_get",
+                    "has" => "axiom_smap_has",
+                    "len" => "axiom_smap_len",
+                    _ => {
+                        return Err(format!(
+                            "unknown Map<str,u64> method `{}.{}` in --jit",
+                            r, m
+                        ))
+                    }
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.chan_vars.contains(r) => {
+                let sym = match m {
+                    "send" => "axiom_chan_send",
+                    "recv" => "axiom_chan_recv",
+                    "len" => "axiom_chan_len",
+                    _ => return Err(format!("unknown Channel method `{}.{}` in --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.tensor_vars.contains(r) => match m {
+                "set" if args.len() == 3 => self.emit_jit_c_handle_method_f64_last(
+                    "axiom_tensor_set",
+                    r,
+                    &args[0..2],
+                    &args[2],
+                ),
+                "sgd_step" if args.len() == 2 => self.emit_jit_c_handle_method_f64_last(
+                    "axiom_tensor_sgd_step",
+                    r,
+                    &args[0..1],
+                    &args[1],
+                ),
+                _ => {
+                    let sym = match m {
+                        "rows" => "axiom_tensor_rows",
+                        "cols" => "axiom_tensor_cols",
+                        "get" => "axiom_tensor_get",
+                        "sum" => "axiom_tensor_sum",
+                        "add" => "axiom_tensor_add",
+                        "matmul" => "axiom_tensor_matmul",
+                        "gelu" => "axiom_tensor_gelu",
+                        "softmax" => "axiom_tensor_softmax",
+                        "rmsnorm" => "axiom_tensor_rmsnorm",
+                        "mse_loss" => "axiom_tensor_mse_loss",
+                        "backward_mse" => "axiom_tensor_backward_mse",
+                        "linear_backward_w" => "axiom_tensor_linear_backward_w",
+                        _ => return Err(format!("unknown Tensor method `{}.{}` in --jit", r, m)),
+                    };
+                    self.emit_jit_c_handle_method(sym, r, args)
+                }
+            },
             _ => Err(format!(
                 "`--jit` ARM64 backend does not support method `{}.{}` — use default `axiom build`",
                 receiver, method
@@ -2754,7 +2947,7 @@ impl Arm64Emitter {
                     self.words[j_exit] = enc_b_cond(j_exit, end_pos, false_cond);
                     self.pop_scope();
                 }
-                Stmt::Parallel { body, .. } => {
+                Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
                     self.emit_block_stmts(body)?;
                 }
                 Stmt::ExprStmt { expr, .. } => {
@@ -3107,12 +3300,38 @@ impl Arm64Emitter {
         self.struct_scopes.clear();
         self.enum_scopes.clear();
         self.vec_vars.clear();
+        self.vec_f64_vars.clear();
+        self.vec_str_vars.clear();
         self.map_vars.clear();
+        self.smap_vars.clear();
+        self.chan_vars.clear();
+        self.tensor_vars.clear();
         for p in &f.params {
-            if matches!(&p.ty, TypeExpr::Named(n) if n == "Vec") {
-                self.vec_vars.insert(p.name.clone());
-            } else if matches!(&p.ty, TypeExpr::Named(n) if n == "Map") {
-                self.map_vars.insert(p.name.clone());
+            if let TypeExpr::Named(n) = &p.ty {
+                match n.as_str() {
+                    "Vec" => {
+                        self.vec_vars.insert(p.name.clone());
+                    }
+                    "Vec<f64>" => {
+                        self.vec_f64_vars.insert(p.name.clone());
+                    }
+                    "Vec<str>" => {
+                        self.vec_str_vars.insert(p.name.clone());
+                    }
+                    "Map" => {
+                        self.map_vars.insert(p.name.clone());
+                    }
+                    "Map<str,u64>" => {
+                        self.smap_vars.insert(p.name.clone());
+                    }
+                    "Channel" => {
+                        self.chan_vars.insert(p.name.clone());
+                    }
+                    "Tensor" => {
+                        self.tensor_vars.insert(p.name.clone());
+                    }
+                    _ => {}
+                }
             }
         }
         self.push_scope();
@@ -3887,7 +4106,9 @@ fn block_uses_jit_trampoline(b: &Block) -> bool {
                     return true;
                 }
             }
-            Stmt::Parallel { body, .. } if block_uses_jit_trampoline(body) => {
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. }
+                if block_uses_jit_trampoline(body) =>
+            {
                 return true;
             }
             _ => {}

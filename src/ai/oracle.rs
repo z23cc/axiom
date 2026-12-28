@@ -530,7 +530,7 @@ pub fn build_context_pack(m: &Module) -> ContextPack {
             Item::Test(t) => {
                 skel.push_str(&format!("test \"{}\"\n", t.name));
             }
-            Item::TypeAlias(_) => {
+            Item::TypeAlias(_) | Item::Trait(_) | Item::Impl(_) => {
                 skel.push_str(&format!("{}\n", fmt::format_item(item)));
             }
         }
@@ -862,6 +862,20 @@ pub fn build_workspace_context_pack(
                     let key = (fi, td.name.clone());
                     all_symbols.insert(key.clone());
                     name_to_nodes.entry(td.name.clone()).or_default().push(key);
+                }
+                Item::Trait(tr) => {
+                    let key = (fi, tr.name.clone());
+                    all_symbols.insert(key.clone());
+                    name_to_nodes.entry(tr.name.clone()).or_default().push(key);
+                }
+                Item::Impl(im) => {
+                    for mf in &im.methods {
+                        let mname = format!("{}__{}", im.target_ty, mf.name);
+                        let key = (fi, mname.clone());
+                        all_symbols.insert(key.clone());
+                        fn_nodes.insert(key.clone());
+                        name_to_nodes.entry(mname).or_default().push(key);
+                    }
                 }
             }
         }

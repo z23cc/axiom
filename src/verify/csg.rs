@@ -75,6 +75,8 @@ impl SemanticGraph {
                 Item::ExternFn(ef) => ef.name.clone(),
                 Item::Test(t) => format!("test::{}", t.name),
                 Item::TypeAlias(td) => td.name.clone(),
+                Item::Trait(tr) => tr.name.clone(),
+                Item::Impl(im) => format!("impl::{}", im.target_ty),
             })
             .collect();
 
@@ -171,6 +173,21 @@ impl SemanticGraph {
                     deps.remove(&td.name);
                     let canon = fmt::format_item(item);
                     raw_nodes.insert(td.name.clone(), ("type".into(), canon.clone(), canon, deps));
+                }
+                Item::Trait(tr) => {
+                    let canon = fmt::format_item(item);
+                    raw_nodes.insert(
+                        tr.name.clone(),
+                        ("trait".into(), canon.clone(), canon, deps),
+                    );
+                }
+                Item::Impl(im) => {
+                    for mf in &im.methods {
+                        collect_block_deps(&mf.body, &all_names, &mut deps);
+                    }
+                    let key = format!("impl::{}", im.target_ty);
+                    let canon = fmt::format_item(item);
+                    raw_nodes.insert(key, ("impl".into(), canon.clone(), canon, deps));
                 }
             }
         }
@@ -355,7 +372,9 @@ fn collect_block_deps(b: &Block, all: &BTreeSet<String>, out: &mut BTreeSet<Stri
                 collect_expr_deps(end, all, out);
                 collect_block_deps(body, all, out);
             }
-            Stmt::Parallel { body, .. } => collect_block_deps(body, all, out),
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+                collect_block_deps(body, all, out)
+            }
             Stmt::ExprStmt { expr, .. } => collect_expr_deps(expr, all, out),
         }
     }
@@ -370,7 +389,9 @@ fn collect_expr_deps(e: &Expr, all: &BTreeSet<String>, out: &mut BTreeSet<String
         | Expr::Unary { expr: x, .. }
         | Expr::FieldAccess { expr: x, .. }
         | Expr::Declassify { expr: x, .. }
-        | Expr::Sanitize { expr: x, .. } => collect_expr_deps(x, all, out),
+        | Expr::Sanitize { expr: x, .. }
+        | Expr::Comptime { expr: x, .. }
+        | Expr::Try { expr: x, .. } => collect_expr_deps(x, all, out),
         Expr::Binary { lhs, rhs, .. } => {
             collect_expr_deps(lhs, all, out);
             collect_expr_deps(rhs, all, out);

@@ -38,7 +38,9 @@ pub fn simulate_module(m: &Module, seeds: usize, fixed_seed: Option<u64>) -> Vec
             | Item::ExternFn(_)
             | Item::Effect(_)
             | Item::Test(_)
-            | Item::TypeAlias(_) => {}
+            | Item::TypeAlias(_)
+            | Item::Trait(_)
+            | Item::Impl(_) => {}
         }
     }
 

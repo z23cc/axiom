@@ -9,8 +9,10 @@ use crate::ast::Item;
 use crate::autofix::auto_fix_source;
 use crate::fmt;
 use crate::json::esc;
+use crate::oracle::explain_module_perf;
 use crate::parser::parse_module;
 use crate::smt::VerifyStatus;
+use crate::synth::synth_from_spec;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 
@@ -75,7 +77,7 @@ pub fn handle_lsp_message(state: &mut LspState, msg: &str) -> Vec<String> {
         "initialize" => {
             let rid = id.unwrap_or_else(|| "null".into());
             vec![format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"codeActionProvider\":true}},\"serverInfo\":{{\"name\":\"axiom-lsp\",\"version\":\"1.0.0\"}}}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"codeActionProvider\":true}},\"serverInfo\":{{\"name\":\"axiom-lsp\",\"version\":\"1.7.0\"}}}}}}",
                 rid
             )]
         }
@@ -213,9 +215,16 @@ fn build_publish_diagnostics(uri: &str, src: &str) -> String {
 
 fn build_code_lenses(src: &str) -> Vec<String> {
     let mut lenses = Vec::new();
-    let Ok(rep) = acp::analyze_source(src) else {
+    let Ok(m) = parse_module(src) else {
         return lenses;
     };
+    let rep = acp::analyze_module(&m);
+    let perf = explain_module_perf(&m);
+    let perf_map: BTreeMap<String, Vec<String>> = perf
+        .functions
+        .into_iter()
+        .map(|f| (f.fn_name, f.optimizations_fired))
+        .collect();
     let fn_lines = collect_fn_lines(src);
     for v in &rep.tier1 {
         let l = fn_lines
@@ -229,19 +238,25 @@ fn build_code_lenses(src: &str) -> Vec<String> {
             .get(&v.fn_name)
             .map(|n| n.hash.as_str())
             .unwrap_or("0000");
+        let perf_suffix = perf_map
+            .get(&v.fn_name)
+            .filter(|hits| !hits.is_empty())
+            .map(|hits| format!(" | ⚡ {}", hits.join(", ")))
+            .unwrap_or_default();
         let title = match v.status {
             VerifyStatus::Proven => format!(
-                "✓ Z3 Proven ({}/{} obligations) | CSG #{}",
-                v.obligations_proven, v.obligations_checked, hash
+                "✓ Z3 Proven ({}/{} obligations) | CSG #{}{}",
+                v.obligations_proven, v.obligations_checked, hash, perf_suffix
             ),
             VerifyStatus::ProofFailed => format!(
-                "✗ Z3 ProofFailed ({}) — Quick Fix available",
-                v.note.as_deref().unwrap_or("counterexample")
+                "✗ Z3 ProofFailed ({}) — Quick Fix available{}",
+                v.note.as_deref().unwrap_or("counterexample"),
+                perf_suffix
             ),
             VerifyStatus::FallbackSim => {
-                format!("~ Tier-2 Sim Fallback | CSG #{}", hash)
+                format!("~ Tier-2 Sim Fallback | CSG #{}{}", hash, perf_suffix)
             }
-            VerifyStatus::Unchecked => format!("○ Unchecked | CSG #{}", hash),
+            VerifyStatus::Unchecked => format!("○ Unchecked | CSG #{}{}", hash, perf_suffix),
         };
         lenses.push(format!(
             "{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":1}}}},\"command\":{{\"title\":{},\"command\":\"axiom.inspect\",\"arguments\":[{}]}}}}",
@@ -253,7 +268,22 @@ fn build_code_lenses(src: &str) -> Vec<String> {
 
 fn build_hover_markdown(src: &str, target_line_1based: usize) -> Option<String> {
     let m = parse_module(src).ok()?;
+    // First check if hovering directly on a Z3 Refinement Type declaration!
+    for item in &m.items {
+        if let Item::TypeAlias(td) = item {
+            if td.span.line == target_line_1based {
+                return Some(format!(
+                    "```axiom\n{}\n```\n\n**Z3 Refinement Type**: `{}` refines `{}` with compile-time invariant `{}`",
+                    fmt::format_item(item),
+                    td.name,
+                    td.base_ty.display(),
+                    fmt::format_expr(&td.predicate)
+                ));
+            }
+        }
+    }
     let rep = acp::analyze_module(&m);
+    let perf = explain_module_perf(&m);
     let mut best_fn = None;
     for item in &m.items {
         if let Item::Fn(f) = item {
@@ -282,29 +312,67 @@ fn build_hover_markdown(src: &str, target_line_1based: usize) -> Option<String> 
             )
         })
         .unwrap_or_else(|| "`Unchecked`".into());
+    let mut extra = String::new();
+    if let Some(pi) = perf.functions.iter().find(|x| x.fn_name == f.name) {
+        if !pi.optimizations_fired.is_empty() {
+            extra.push_str(&format!(
+                "  \n**Performance Oracle**: ⚡ {}",
+                pi.optimizations_fired.join(" · ")
+            ));
+        }
+    }
+    for item in &m.items {
+        if let Item::TypeAlias(td) = item {
+            let referenced =
+                f.params.iter().any(|p| p.ty.display() == td.name) || f.ret_ty.display() == td.name;
+            if referenced {
+                extra.push_str(&format!(
+                    "  \n**Refinement Type `{}`**: `{} where {}`",
+                    td.name,
+                    td.base_ty.display(),
+                    fmt::format_expr(&td.predicate)
+                ));
+            }
+        }
+    }
     Some(format!(
-        "```axiom\n{}\n```\n\n**CSG Hash**: `{}#{}`  \n**Z3 Verification**: {}",
-        sig, f.name, hash, z3
+        "```axiom\n{}\n```\n\n**CSG Hash**: `{}#{}`  \n**Z3 Verification**: {}{}",
+        sig, f.name, hash, z3, extra
     ))
 }
 
 fn build_code_actions(uri: &str, src: &str) -> Vec<String> {
     let mut actions = Vec::new();
-    let Ok(rep) = auto_fix_source(src) else {
-        return actions;
-    };
-    if rep.applied_fixes.is_empty() || rep.fixed_source == src {
-        return actions;
-    }
     let line_count = src.lines().count() + 1;
-    let title = format!("Axiom Auto-Fix ({} repair(s))", rep.applied_fixes.len());
-    actions.push(format!(
-        "{{\"title\":{},\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
-        esc(&title),
-        esc(uri),
-        line_count,
-        esc(&rep.fixed_source)
-    ));
+    if src.contains('?') {
+        if let Ok(srep) = synth_from_spec(src) {
+            if !srep.synthesized_fns.is_empty() && srep.synthesized_source != src {
+                let title = format!(
+                    "✨ Synthesize ?synth via Z3 ({} fn(s))",
+                    srep.synthesized_fns.len()
+                );
+                actions.push(format!(
+                    "{{\"title\":{},\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
+                    esc(&title),
+                    esc(uri),
+                    line_count,
+                    esc(&srep.synthesized_source)
+                ));
+            }
+        }
+    }
+    if let Ok(rep) = auto_fix_source(src) {
+        if !rep.applied_fixes.is_empty() && rep.fixed_source != src {
+            let title = format!("Axiom Auto-Fix ({} repair(s))", rep.applied_fixes.len());
+            actions.push(format!(
+                "{{\"title\":{},\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
+                esc(&title),
+                esc(uri),
+                line_count,
+                esc(&rep.fixed_source)
+            ));
+        }
+    }
     actions
 }
 

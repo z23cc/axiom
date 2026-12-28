@@ -226,7 +226,7 @@ fn emit_msl_block(
                 emit_msl_block(body, out, indent + 1, false)?;
                 out.push_str(&format!("{}}}\n", pad));
             }
-            Stmt::Parallel { body, .. } => {
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
                 emit_msl_block(body, out, indent, false)?;
             }
             Stmt::ExprStmt { expr, .. } => {

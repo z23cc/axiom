@@ -1,0 +1,98 @@
+module v17_omnipotence
+
+// Axiom v1.7 "Omnipotence" Showcase:
+//   1. `comptime(fib(20))` -> folded at compile time (`0 ns` runtime)
+//   2. Zero-cost `trait` / `impl` static monomorphization (`0 ns`, zero vtables)
+//   3. Typed `Vec<f64>`, `Map<str, u64>`, Race-Free `Channel` + `spawn`, Native POSIX `Http`
+//   4. Unified-Memory `Tensor` + Reverse-Mode Autograd SGD + Metal 3 Q4_0 4-bit LLM Decode
+
+struct LayerSpec {
+    in_dim: u64,
+    out_dim: u64,
+}
+
+trait Parameterized {
+    fn param_count(self) -> u64;
+}
+
+impl Parameterized for LayerSpec {
+    fn param_count(self) -> u64 {
+        self.in_dim * self.out_dim
+    }
+}
+
+fn fib(n: u64) -> u64 {
+    if n <= 1 {
+        return n;
+    }
+    let mut a: u64 = 0;
+    let mut b: u64 = 1;
+    let mut i: u64 = 2;
+    while i <= n {
+        let next: u64 = a + b;
+        a = b;
+        b = next;
+        i += 1;
+    }
+    b
+}
+
+fn train_linear_step() -> bool {
+    let x = Tensor.fill(2, 2, 1.0);
+    let w = Tensor.fill(2, 2, 0.25);
+    let target = Tensor.fill(2, 2, 2.0);
+    let pred0 = x.matmul(w);
+    let loss0 = pred0.mse_loss(target);
+    let dy = pred0.backward_mse(target);
+    let dw = x.linear_backward_w(dy);
+    w.sgd_step(dw, 0.1);
+    let pred1 = x.matmul(w);
+    let loss1 = pred1.mse_loss(target);
+    loss1 < loss0
+}
+
+fn main() -> u64
+    uses { Net, Gpu }
+{
+    // 1. Compile-time pure folding (`comptime(fib(20))` == 6765 at 0 ns!)
+    let c_fib: u64 = comptime(fib(20));
+
+    // 2. Zero-cost static trait dispatch (`0 ns`, no vtable)
+    let spec = LayerSpec { in_dim: 16, out_dim: 32 };
+    let params: u64 = spec.param_count();
+
+    // 3. Typed `Vec<f64>` + `Map<str, u64>`
+    let mut weights: Vec<f64> = Vec.new_f64();
+    weights.push(1.5);
+    weights.push(2.5);
+    let wsum: f64 = weights.sum();
+
+    let mut cfg: Map<str, u64> = Map.new_str();
+    cfg.set("batch", 8);
+    cfg.set("heads", 32);
+    let heads: u64 = cfg.get("heads");
+
+    // 4. Race-free `Channel` + `spawn`
+    let ch = Channel.new();
+    spawn {
+        ch.send(100);
+    }
+    let msg: u64 = ch.recv();
+
+    // 5. Native POSIX Socket HTTP/1.1 Loopback (Zero-Trust Tainted -> sanitize)
+    let port: u64 = Net.http_serve(0, "axiom-v17-ok");
+    let resp: str = sanitize(Net.http_get("127.0.0.1", port, "/health"));
+    let http_ok: u64 = if Str.contains(resp, "axiom-v17-ok") { 1 } else { 0 };
+
+    // 6. Reverse-Mode Autograd SGD + Metal 3 Q4_0 4-bit LLM Decode
+    let trained: u64 = if train_linear_step() { 1 } else { 0 };
+    let q4: f64 = Gpu.gemv_q4_f16(64, 128);
+    let q4_ok: u64 = if q4 > 100.0 && wsum > 3.9 { 1 } else { 0 };
+
+    // 6765 + 512 + 32 + 100 + 1 + 1 + 1 = 7412
+    c_fib + params + heads + msg + http_ok + trained + q4_ok
+}
+
+test "v17 omnipotence full stack" {
+    assert_eq(main(), 7412);
+}

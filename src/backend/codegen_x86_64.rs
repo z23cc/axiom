@@ -127,6 +127,9 @@ fn count_slots_block(blk: &Block) -> usize {
             | Stmt::ParFor {
                 start, end, body, ..
             } => n += 2 + count_slots_expr(start) + count_slots_expr(end) + count_slots_block(body),
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+                n += count_slots_block(body);
+            }
             _ => {}
         }
     }
@@ -155,7 +158,12 @@ struct X86Emitter {
     cur_fn_default_kind: ValKind,
     scopes: Vec<HashMap<String, (usize, ValKind)>>,
     vec_vars: BTreeSet<String>,
+    vec_f64_vars: BTreeSet<String>,
+    vec_str_vars: BTreeSet<String>,
     map_vars: BTreeSet<String>,
+    smap_vars: BTreeSet<String>,
+    chan_vars: BTreeSet<String>,
+    tensor_vars: BTreeSet<String>,
     next_slot: usize,
 }
 
@@ -218,7 +226,12 @@ impl X86Emitter {
             cur_fn_default_kind: ValKind::Unsigned,
             scopes: Vec::new(),
             vec_vars: BTreeSet::new(),
+            vec_f64_vars: BTreeSet::new(),
+            vec_str_vars: BTreeSet::new(),
             map_vars: BTreeSet::new(),
+            smap_vars: BTreeSet::new(),
+            chan_vars: BTreeSet::new(),
+            tensor_vars: BTreeSet::new(),
             next_slot: 0,
         })
     }
@@ -413,14 +426,19 @@ impl X86Emitter {
             }
             Expr::MethodCall {
                 receiver, method, ..
-            } if receiver == "Gpu" => {
-                let _ = method;
+            } if receiver == "Gpu"
+                || (self.vec_f64_vars.contains(receiver)
+                    && (method == "get" || method == "sum"))
+                || (self.tensor_vars.contains(receiver)
+                    && matches!(method.as_str(), "get" | "sum" | "mse_loss")) =>
+            {
                 ValKind::Float
             }
             Expr::MethodCall {
                 receiver, method, ..
             } if (receiver == "Str" && (method == "eq" || method == "contains"))
-                || (self.map_vars.contains(receiver) && method == "has") =>
+                || ((self.map_vars.contains(receiver) || self.smap_vars.contains(receiver))
+                    && method == "has") =>
             {
                 ValKind::Bool
             }
@@ -906,6 +924,9 @@ impl X86Emitter {
                 }
                 Ok(())
             }
+            Expr::Comptime { expr: inner, .. } | Expr::Try { expr: inner, .. } => {
+                self.emit_expr(inner)
+            }
             other => Err(format!(
                 "`x86_64-fast` backend does not support `{:?}` — use `axiom build`",
                 std::mem::discriminant(other)
@@ -932,6 +953,51 @@ impl X86Emitter {
         Ok(false)
     }
 
+    fn emit_let_stmt(
+        &mut self,
+        name: &str,
+        ty: Option<&TypeExpr>,
+        value: &Expr,
+    ) -> Result<(), String> {
+        let kind = ty
+            .map(ValKind::from_type)
+            .unwrap_or_else(|| self.expr_kind(value));
+        let is_vec = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new");
+        let is_vec_f64 = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec<f64>")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_f64");
+        let is_vec_str = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec<str>")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_str");
+        let is_map = matches!(ty, Some(TypeExpr::Named(n)) if n == "Map")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Map" && method == "new");
+        let is_smap = matches!(ty, Some(TypeExpr::Named(n)) if n == "Map<str,u64>")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if (receiver == "Map" && method == "new_str") || (receiver == "StrMap" && method == "new"));
+        let is_chan = matches!(ty, Some(TypeExpr::Named(n)) if n == "Channel")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Channel" && method == "new");
+        let is_tensor = matches!(ty, Some(TypeExpr::Named(n)) if n == "Tensor")
+            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tensor")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w"));
+        self.emit_expr(value)?;
+        let slot = self.alloc_slot(Some(name), kind);
+        if is_vec_f64 {
+            self.vec_f64_vars.insert(name.to_string());
+        } else if is_vec_str {
+            self.vec_str_vars.insert(name.to_string());
+        } else if is_vec {
+            self.vec_vars.insert(name.to_string());
+        } else if is_smap {
+            self.smap_vars.insert(name.to_string());
+        } else if is_map {
+            self.map_vars.insert(name.to_string());
+        } else if is_chan {
+            self.chan_vars.insert(name.to_string());
+        } else if is_tensor {
+            self.tensor_vars.insert(name.to_string());
+        }
+        self.emit_store_slot(slot);
+        Ok(())
+    }
+
     fn emit_block_stmts(&mut self, blk: &Block) -> Result<(), String> {
         self.scopes.push(HashMap::new());
         for stmt in &blk.stmts {
@@ -939,13 +1005,7 @@ impl X86Emitter {
                 Stmt::Let {
                     name, ty, value, ..
                 } => {
-                    let kind = ty
-                        .as_ref()
-                        .map(ValKind::from_type)
-                        .unwrap_or_else(|| self.expr_kind(value));
-                    self.emit_expr(value)?;
-                    let slot = self.alloc_slot(Some(name), kind);
-                    self.emit_store_slot(slot);
+                    self.emit_let_stmt(name, ty.as_ref(), value)?;
                 }
                 Stmt::Assign {
                     target, op, value, ..
@@ -1085,7 +1145,7 @@ impl X86Emitter {
                     self.patch_rel32(j_exit, end_pos);
                     self.scopes.pop();
                 }
-                Stmt::Parallel { body, .. } => {
+                Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
                     self.emit_block_stmts(body)?;
                 }
                 Stmt::ExprStmt { expr, .. } => {
@@ -1110,13 +1170,7 @@ impl X86Emitter {
                 name, ty, value, ..
             } = stmt
             {
-                let kind = ty
-                    .as_ref()
-                    .map(ValKind::from_type)
-                    .unwrap_or_else(|| self.expr_kind(value));
-                self.emit_expr(value)?;
-                let slot = self.alloc_slot(Some(name), kind);
-                self.emit_store_slot(slot);
+                self.emit_let_stmt(name, ty.as_ref(), value)?;
             } else {
                 let single = Block {
                     stmts: vec![stmt.clone()],
@@ -1162,7 +1216,12 @@ impl X86Emitter {
         self.scopes.clear();
         self.scopes.push(HashMap::new());
         self.vec_vars.clear();
+        self.vec_f64_vars.clear();
+        self.vec_str_vars.clear();
         self.map_vars.clear();
+        self.smap_vars.clear();
+        self.chan_vars.clear();
+        self.tensor_vars.clear();
         self.next_slot = 0;
 
         // Prologue: PUSH RBP; MOV RBP, RSP; SUB RSP, frame_bytes; save RBX/R12..R15!
@@ -1179,10 +1238,31 @@ impl X86Emitter {
         for (pi, p) in f.params.iter().enumerate() {
             let kind = ValKind::from_type(&p.ty);
             let slot = self.alloc_slot(Some(&p.name), kind);
-            if matches!(&p.ty, TypeExpr::Named(n) if n == "Vec") {
-                self.vec_vars.insert(p.name.clone());
-            } else if matches!(&p.ty, TypeExpr::Named(n) if n == "Map") {
-                self.map_vars.insert(p.name.clone());
+            if let TypeExpr::Named(n) = &p.ty {
+                match n.as_str() {
+                    "Vec" => {
+                        self.vec_vars.insert(p.name.clone());
+                    }
+                    "Vec<f64>" => {
+                        self.vec_f64_vars.insert(p.name.clone());
+                    }
+                    "Vec<str>" => {
+                        self.vec_str_vars.insert(p.name.clone());
+                    }
+                    "Map" => {
+                        self.map_vars.insert(p.name.clone());
+                    }
+                    "Map<str,u64>" => {
+                        self.smap_vars.insert(p.name.clone());
+                    }
+                    "Channel" => {
+                        self.chan_vars.insert(p.name.clone());
+                    }
+                    "Tensor" => {
+                        self.tensor_vars.insert(p.name.clone());
+                    }
+                    _ => {}
+                }
             }
             match pi {
                 0 => self.emit(&[0x48, 0x89, 0xf8]), // MOV RAX, RDI
@@ -1203,22 +1283,7 @@ impl X86Emitter {
                 name, ty, value, ..
             } = stmt
             {
-                let kind = ty
-                    .as_ref()
-                    .map(ValKind::from_type)
-                    .unwrap_or_else(|| self.expr_kind(value));
-                let is_vec = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec")
-                    || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new");
-                let is_map = matches!(ty, Some(TypeExpr::Named(n)) if n == "Map")
-                    || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Map" && method == "new");
-                self.emit_expr(value)?;
-                let slot = self.alloc_slot(Some(name), kind);
-                if is_vec {
-                    self.vec_vars.insert(name.clone());
-                } else if is_map {
-                    self.map_vars.insert(name.clone());
-                }
-                self.emit_store_slot(slot);
+                self.emit_let_stmt(name, ty.as_ref(), value)?;
             } else {
                 let single = Block {
                     stmts: vec![stmt.clone()],
@@ -1307,6 +1372,81 @@ impl X86Emitter {
         Ok(())
     }
 
+    fn emit_jit_c_call_f64_last(
+        &mut self,
+        sym: &str,
+        int_exprs: &[&Expr],
+        f64_expr: &Expr,
+    ) -> Result<(), String> {
+        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
+            return Err(format!("unknown x86_64 JIT runtime symbol `{}`", sym));
+        };
+        for e in int_exprs {
+            self.emit_expr(e)?;
+            self.emit_push_aligned_rax();
+        }
+        self.emit_expr(f64_expr)?;
+        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+        for ri in (0..int_exprs.len()).rev() {
+            match ri {
+                0 => self.emit(&[0x5f]),
+                1 => self.emit(&[0x5e]),
+                2 => self.emit(&[0x5a]),
+                3 => self.emit(&[0x59]),
+                _ => unreachable!(),
+            }
+            self.emit(&[0x48, 0x83, 0xc4, 0x08]);
+        }
+        self.emit(&[0x49, 0xbb]);
+        self.emit_u64(addr);
+        self.emit(&[0x41, 0xff, 0xd3]);
+        if ret_f64 {
+            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+        }
+        Ok(())
+    }
+
+    fn emit_jit_c_handle_method_f64_last(
+        &mut self,
+        sym: &str,
+        recv_var: &str,
+        int_args: &[CallArg],
+        f64_arg: &CallArg,
+    ) -> Result<(), String> {
+        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
+            return Err(format!("unknown x86_64 JIT runtime symbol `{}`", sym));
+        };
+        let (slot, _) = self
+            .lookup_var(recv_var)
+            .ok_or_else(|| format!("undefined x86_64 JIT handle `{}`", recv_var))?;
+        self.emit_load_slot(slot);
+        self.emit_push_aligned_rax();
+        for a in int_args {
+            self.emit_expr(&a.expr)?;
+            self.emit_push_aligned_rax();
+        }
+        self.emit_expr(&f64_arg.expr)?;
+        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+        let total = 1 + int_args.len();
+        for ri in (0..total).rev() {
+            match ri {
+                0 => self.emit(&[0x5f]),
+                1 => self.emit(&[0x5e]),
+                2 => self.emit(&[0x5a]),
+                3 => self.emit(&[0x59]),
+                _ => unreachable!(),
+            }
+            self.emit(&[0x48, 0x83, 0xc4, 0x08]);
+        }
+        self.emit(&[0x49, 0xbb]);
+        self.emit_u64(addr);
+        self.emit(&[0x41, 0xff, 0xd3]);
+        if ret_f64 {
+            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+        }
+        Ok(())
+    }
+
     fn emit_jit_runtime_method(
         &mut self,
         receiver: &str,
@@ -1315,8 +1455,19 @@ impl X86Emitter {
     ) -> Result<(), String> {
         let exprs: Vec<&Expr> = args.iter().map(|a| &a.expr).collect();
         match (receiver, method) {
-            ("Vec", "new") => self.emit_jit_c_call("axiom_vec_new", &[]),
+            ("Vec", "new") | ("Vec", "new_f64") | ("Vec", "new_str") => {
+                self.emit_jit_c_call("axiom_vec_new", &[])
+            }
             ("Map", "new") => self.emit_jit_c_call("axiom_map_new", &[]),
+            ("Map", "new_str") | ("StrMap", "new") => self.emit_jit_c_call("axiom_smap_new", &[]),
+            ("Channel", "new") => self.emit_jit_c_call("axiom_chan_new", &[]),
+            ("Net", "http_serve") => self.emit_jit_c_call("axiom_net_http_serve_bg", &exprs),
+            ("Net", "http_get") => self.emit_jit_c_call("axiom_net_http_get", &exprs),
+            ("Tensor", "zeros") => self.emit_jit_c_call("axiom_tensor_zeros", &exprs),
+            ("Tensor", "fill") if exprs.len() == 3 => {
+                self.emit_jit_c_call_f64_last("axiom_tensor_fill", &exprs[0..2], exprs[2])
+            }
+            ("Tensor", "arange") => self.emit_jit_c_call("axiom_tensor_arange", &exprs),
             ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
             ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
             ("Gpu", "matmul_f16_relu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_relu", &exprs),
@@ -1330,6 +1481,7 @@ impl X86Emitter {
             ("Gpu", "transformer_block_f16") => {
                 self.emit_jit_c_call("axiom_gpu_transformer_block_f16", &exprs)
             }
+            ("Gpu", "gemv_q4_f16") => self.emit_jit_c_call("axiom_gpu_gemv_q4_f16", &exprs),
             ("Str", "len") => self.emit_jit_c_call("axiom_str_len", &exprs),
             ("Str", "eq") => self.emit_jit_c_call("axiom_str_eq", &exprs),
             ("Str", "contains") => self.emit_jit_c_call("axiom_str_contains", &exprs),
@@ -1339,7 +1491,7 @@ impl X86Emitter {
             ("Fs", "write_text") => self.emit_jit_c_call("axiom_fs_write_text", &exprs),
             ("Json", "get_u64") => self.emit_jit_c_call("axiom_json_get_u64", &exprs),
             ("Json", "get_str") => self.emit_jit_c_call("axiom_json_get_str", &exprs),
-            (r, m) if self.vec_vars.contains(r) => {
+            (r, m) if self.vec_vars.contains(r) || self.vec_str_vars.contains(r) => {
                 let sym = match m {
                     "push" => "axiom_vec_push",
                     "get" => "axiom_vec_get",
@@ -1348,6 +1500,22 @@ impl X86Emitter {
                     "pop" => "axiom_vec_pop",
                     "sum" => "axiom_vec_sum",
                     _ => return Err(format!("unknown Vec method `{}.{}` in x86_64 --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.vec_f64_vars.contains(r) => {
+                let sym = match m {
+                    "push" => "axiom_vec_push",
+                    "get" => "axiom_vec_get",
+                    "set" => "axiom_vec_set",
+                    "len" => "axiom_vec_len",
+                    "sum" => "axiom_vec_sum_f64",
+                    _ => {
+                        return Err(format!(
+                            "unknown Vec<f64> method `{}.{}` in x86_64 --jit",
+                            r, m
+                        ))
+                    }
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
@@ -1362,6 +1530,72 @@ impl X86Emitter {
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
+            (r, m) if self.smap_vars.contains(r) => {
+                let sym = match m {
+                    "set" => "axiom_smap_set",
+                    "get" => "axiom_smap_get",
+                    "has" => "axiom_smap_has",
+                    "len" => "axiom_smap_len",
+                    _ => {
+                        return Err(format!(
+                            "unknown Map<str,u64> method `{}.{}` in x86_64 --jit",
+                            r, m
+                        ))
+                    }
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.chan_vars.contains(r) => {
+                let sym = match m {
+                    "send" => "axiom_chan_send",
+                    "recv" => "axiom_chan_recv",
+                    "len" => "axiom_chan_len",
+                    _ => {
+                        return Err(format!(
+                            "unknown Channel method `{}.{}` in x86_64 --jit",
+                            r, m
+                        ))
+                    }
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.tensor_vars.contains(r) => match m {
+                "set" if args.len() == 3 => self.emit_jit_c_handle_method_f64_last(
+                    "axiom_tensor_set",
+                    r,
+                    &args[0..2],
+                    &args[2],
+                ),
+                "sgd_step" if args.len() == 2 => self.emit_jit_c_handle_method_f64_last(
+                    "axiom_tensor_sgd_step",
+                    r,
+                    &args[0..1],
+                    &args[1],
+                ),
+                _ => {
+                    let sym = match m {
+                        "rows" => "axiom_tensor_rows",
+                        "cols" => "axiom_tensor_cols",
+                        "get" => "axiom_tensor_get",
+                        "sum" => "axiom_tensor_sum",
+                        "add" => "axiom_tensor_add",
+                        "matmul" => "axiom_tensor_matmul",
+                        "gelu" => "axiom_tensor_gelu",
+                        "softmax" => "axiom_tensor_softmax",
+                        "rmsnorm" => "axiom_tensor_rmsnorm",
+                        "mse_loss" => "axiom_tensor_mse_loss",
+                        "backward_mse" => "axiom_tensor_backward_mse",
+                        "linear_backward_w" => "axiom_tensor_linear_backward_w",
+                        _ => {
+                            return Err(format!(
+                                "unknown Tensor method `{}.{}` in x86_64 --jit",
+                                r, m
+                            ))
+                        }
+                    };
+                    self.emit_jit_c_handle_method(sym, r, args)
+                }
+            },
             _ => Err(format!(
                 "`x86_64` JIT does not support method `{}.{}` — use default `axiom build`",
                 receiver, method

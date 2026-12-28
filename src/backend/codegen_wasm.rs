@@ -400,7 +400,7 @@ impl<'a> FnWasmCompiler<'a> {
                 out.push(0x0B);
                 Ok(false)
             }
-            Stmt::Parallel { body, .. } => {
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
                 let _ = self.emit_block(body, out)?;
                 Ok(false)
             }

@@ -13,15 +13,354 @@ pub struct MonoStats {
     pub generic_instances_created: usize,
     pub closures_inlined: usize,
     pub refinement_types_lowered: usize,
+    pub comptime_exprs_folded: usize,
+    pub trait_methods_monomorphized: usize,
 }
 
 pub fn specialize_module(m: &mut Module) -> MonoStats {
     let mut stats = MonoStats::default();
     lower_refinement_types(m, &mut stats);
+    monomorphize_traits_and_impls(m, &mut stats);
     specialize_effects(m, &mut stats);
     monomorphize_generics(m, &mut stats);
     defunctionalize_vec_closures(m, &mut stats);
+    eval_comptime_exprs(m, &mut stats);
     stats
+}
+
+// ============================================================================
+// PART 0B: ZERO-COST STATIC `trait` / `impl` MONOMORPHIZATION (`0 ns`, NO VTABLES!)
+// ============================================================================
+
+fn monomorphize_traits_and_impls(m: &mut Module, stats: &mut MonoStats) {
+    let mut impl_methods: BTreeMap<(String, String), String> = BTreeMap::new(); // (target_ty, method) -> mangled fn
+    let mut generated_fns: Vec<FnDef> = Vec::new();
+    for item in &m.items {
+        if let Item::Impl(im) = item {
+            for mf in &im.methods {
+                let mangled = format!("{}__{}", im.target_ty, mf.name);
+                impl_methods.insert((im.target_ty.clone(), mf.name.clone()), mangled.clone());
+                let mut cloned = mf.clone();
+                cloned.name = mangled;
+                generated_fns.push(cloned);
+                stats.trait_methods_monomorphized += 1;
+            }
+        }
+    }
+    if generated_fns.is_empty() {
+        return;
+    }
+    let fn_ret_types: BTreeMap<String, TypeExpr> = m
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) => Some((f.name.clone(), f.ret_ty.clone())),
+            _ => None,
+        })
+        .collect();
+    for item in &mut m.items {
+        match item {
+            Item::Fn(f) => {
+                let mut var_tys = BTreeMap::new();
+                for p in &f.params {
+                    if let TypeExpr::Named(n) = &p.ty {
+                        var_tys.insert(p.name.clone(), n.clone());
+                    }
+                }
+                rewrite_trait_calls_block(&mut f.body, &mut var_tys, &impl_methods, &fn_ret_types);
+            }
+            Item::Test(t) => {
+                let mut var_tys = BTreeMap::new();
+                rewrite_trait_calls_block(&mut t.body, &mut var_tys, &impl_methods, &fn_ret_types);
+            }
+            _ => {}
+        }
+    }
+    for mut gf in generated_fns {
+        let mut var_tys = BTreeMap::new();
+        for p in &gf.params {
+            if let TypeExpr::Named(n) = &p.ty {
+                var_tys.insert(p.name.clone(), n.clone());
+            }
+        }
+        rewrite_trait_calls_block(&mut gf.body, &mut var_tys, &impl_methods, &fn_ret_types);
+        m.items.push(Item::Fn(gf));
+    }
+}
+
+fn infer_named_ty(e: &Expr, fn_ret_types: &BTreeMap<String, TypeExpr>) -> Option<String> {
+    match e {
+        Expr::StructLit { name, .. } => Some(name.clone()),
+        Expr::VariantLit { typestate, .. } => Some(typestate.clone()),
+        Expr::Call { callee, .. } => match fn_ret_types.get(callee) {
+            Some(TypeExpr::Named(n)) => Some(n.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn rewrite_trait_calls_block(
+    blk: &mut Block,
+    var_tys: &mut BTreeMap<String, String>,
+    impl_methods: &BTreeMap<(String, String), String>,
+    fn_ret_types: &BTreeMap<String, TypeExpr>,
+) {
+    for stmt in &mut blk.stmts {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                rewrite_trait_calls_expr(value, var_tys, impl_methods);
+                if let Some(TypeExpr::Named(n)) = ty {
+                    var_tys.insert(name.clone(), n.clone());
+                } else if let Some(n) = infer_named_ty(value, fn_ret_types) {
+                    var_tys.insert(name.clone(), n);
+                }
+            }
+            Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                rewrite_trait_calls_expr(value, var_tys, impl_methods);
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                rewrite_trait_calls_expr(v, var_tys, impl_methods);
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                rewrite_trait_calls_expr(cond, var_tys, impl_methods);
+                rewrite_trait_calls_block(
+                    then_blk,
+                    &mut var_tys.clone(),
+                    impl_methods,
+                    fn_ret_types,
+                );
+                if let Some(eb) = else_blk {
+                    rewrite_trait_calls_block(eb, &mut var_tys.clone(), impl_methods, fn_ret_types);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                rewrite_trait_calls_expr(cond, var_tys, impl_methods);
+                rewrite_trait_calls_block(body, &mut var_tys.clone(), impl_methods, fn_ret_types);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            }
+            | Stmt::ParFor {
+                start, end, body, ..
+            } => {
+                rewrite_trait_calls_expr(start, var_tys, impl_methods);
+                rewrite_trait_calls_expr(end, var_tys, impl_methods);
+                rewrite_trait_calls_block(body, &mut var_tys.clone(), impl_methods, fn_ret_types);
+            }
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+                rewrite_trait_calls_block(body, &mut var_tys.clone(), impl_methods, fn_ret_types);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &mut blk.tail {
+        rewrite_trait_calls_expr(t, var_tys, impl_methods);
+    }
+}
+
+fn rewrite_trait_calls_expr(
+    expr: &mut Expr,
+    var_tys: &BTreeMap<String, String>,
+    impl_methods: &BTreeMap<(String, String), String>,
+) {
+    match expr {
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            span,
+        } => {
+            for a in args.iter_mut() {
+                rewrite_trait_calls_expr(&mut a.expr, var_tys, impl_methods);
+            }
+            if let Some(tname) = var_tys.get(receiver) {
+                if let Some(mangled) = impl_methods.get(&(tname.clone(), method.clone())) {
+                    let s = *span;
+                    let mut new_args = Vec::with_capacity(args.len() + 1);
+                    new_args.push(CallArg {
+                        mode: ParamMode::Read,
+                        expr: Expr::Var(receiver.clone(), s),
+                        span: s,
+                    });
+                    new_args.extend(args.clone());
+                    *expr = Expr::Call {
+                        callee: mangled.clone(),
+                        args: new_args,
+                        span: s,
+                    };
+                }
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            rewrite_trait_calls_expr(lhs, var_tys, impl_methods);
+            rewrite_trait_calls_expr(rhs, var_tys, impl_methods);
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Comptime { expr: inner, .. }
+        | Expr::Try { expr: inner, .. }
+        | Expr::Declassify { expr: inner, .. }
+        | Expr::Sanitize { expr: inner, .. } => {
+            rewrite_trait_calls_expr(inner, var_tys, impl_methods);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                rewrite_trait_calls_expr(&mut a.expr, var_tys, impl_methods);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            rewrite_trait_calls_expr(cond, var_tys, impl_methods);
+            if let Some(t) = &mut then_blk.tail {
+                rewrite_trait_calls_expr(t, var_tys, impl_methods);
+            }
+            if let Some(t) = &mut else_blk.tail {
+                rewrite_trait_calls_expr(t, var_tys, impl_methods);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ============================================================================
+// PART 4: COMPILE-TIME PURE EVALUATION (`comptime(expr)` -> `0 ns` CONSTANT!)
+// ============================================================================
+
+fn eval_comptime_exprs(m: &mut Module, stats: &mut MonoStats) {
+    let snapshot = m.clone();
+    for item in &mut m.items {
+        match item {
+            Item::Fn(f) => fold_comptime_block(&mut f.body, &snapshot, stats),
+            Item::Test(t) => fold_comptime_block(&mut t.body, &snapshot, stats),
+            _ => {}
+        }
+    }
+}
+
+fn fold_comptime_block(blk: &mut Block, snapshot: &Module, stats: &mut MonoStats) {
+    for s in &mut blk.stmts {
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt { expr: value, .. } => fold_comptime_expr(value, snapshot, stats),
+            Stmt::Return { value: Some(v), .. } => fold_comptime_expr(v, snapshot, stats),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                fold_comptime_expr(cond, snapshot, stats);
+                fold_comptime_block(then_blk, snapshot, stats);
+                if let Some(eb) = else_blk {
+                    fold_comptime_block(eb, snapshot, stats);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                fold_comptime_expr(cond, snapshot, stats);
+                fold_comptime_block(body, snapshot, stats);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            }
+            | Stmt::ParFor {
+                start, end, body, ..
+            } => {
+                fold_comptime_expr(start, snapshot, stats);
+                fold_comptime_expr(end, snapshot, stats);
+                fold_comptime_block(body, snapshot, stats);
+            }
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+                fold_comptime_block(body, snapshot, stats);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &mut blk.tail {
+        fold_comptime_expr(t, snapshot, stats);
+    }
+}
+
+fn fold_comptime_expr(expr: &mut Expr, snapshot: &Module, stats: &mut MonoStats) {
+    if let Expr::Comptime { expr: inner, span } = expr {
+        let s = *span;
+        // Build a synthetic 0-arg thunk in a cloned module and evaluate via deterministic Interpreter!
+        let mut eval_mod = snapshot.clone();
+        eval_mod.items.push(Item::Fn(FnDef {
+            tier: Tier::Shared,
+            reactive: false,
+            memo: false,
+            name: "__ax_comptime_eval".into(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            ret_ty: TypeExpr::U64,
+            uses: Vec::new(),
+            fails: Vec::new(),
+            requires: Vec::new(),
+            ensures_bind: None,
+            ensures: Vec::new(),
+            body: Block {
+                stmts: Vec::new(),
+                tail: Some(inner.clone()),
+                span: s,
+            },
+            span: s,
+        }));
+        let mut interp = crate::runtime::Interpreter::new(&eval_mod, 0xC0DE_0001);
+        if let Ok(val) = interp.call_fn("__ax_comptime_eval", &mut []) {
+            let folded = match val {
+                crate::runtime::Value::U64(u) => Some(Expr::IntLit(u as i128, s)),
+                crate::runtime::Value::I64(i) => Some(Expr::IntLit(i as i128, s)),
+                crate::runtime::Value::F64(f) => Some(Expr::FloatLit(f.to_bits(), s)),
+                crate::runtime::Value::Bool(b) => Some(Expr::BoolLit(b, s)),
+                crate::runtime::Value::Str(st) => Some(Expr::StrLit(st, s)),
+                _ => None,
+            };
+            if let Some(lit) = folded {
+                *expr = lit;
+                stats.comptime_exprs_folded += 1;
+                return;
+            }
+        }
+        return;
+    }
+    match expr {
+        Expr::Binary { lhs, rhs, .. } => {
+            fold_comptime_expr(lhs, snapshot, stats);
+            fold_comptime_expr(rhs, snapshot, stats);
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Try { expr: inner, .. }
+        | Expr::Declassify { expr: inner, .. }
+        | Expr::Sanitize { expr: inner, .. } => fold_comptime_expr(inner, snapshot, stats),
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+            for a in args {
+                fold_comptime_expr(&mut a.expr, snapshot, stats);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            fold_comptime_expr(cond, snapshot, stats);
+            fold_comptime_block(then_blk, snapshot, stats);
+            fold_comptime_block(else_blk, snapshot, stats);
+        }
+        _ => {}
+    }
 }
 
 // ============================================================================

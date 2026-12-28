@@ -42,11 +42,13 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v1.5 — Apex Domination: Cross-Platform Zero-Disk JIT (ARM64+x86_64), Zero-Data-Race Concurrency, Vec/Map, FlashAttention, & Supply-Chain Sandbox
+        "Axiom v1.7 — Omnipotence: Tensor+Autograd+Metal3 Q4_0, Comptime+Traits, Channel/Spawn+POSIX Http, JIT Concolic Fuzzer, C Bindgen & LSP v2
 
 USAGE:
   axiom check        <file.ax|dir> [--json] [--incremental]
   axiom test         <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
+  axiom fuzz         <file.ax> [--fn <name>] [--iters 100000] [--json] (in-process --jit million-exec/s concolic fuzzer)
+  axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]  (zero-trust C header -> Tainted extern fn bindgen)
   axiom fix          <file.ax> [--write] [--json]  (AI syntax normalize + Z3 CEGIS branched synthesis + auto-guards)
   axiom migrate      <file> [--from auto|python|go|rust|blood] [--json] (translate to verified, optimized Axiom)
   axiom pkg          <dir> [--json]                (audit axiom.toml capability sandbox & CSG dependency hashes)
@@ -164,6 +166,59 @@ pub fn run() {
     let path = Path::new(&args[2]);
 
     match cmd {
+        "fuzz" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let target_fn = flag_val(&args, "--fn");
+            let iters = flag_val(&args, "--iters")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(100_000);
+            match crate::ai::fuzzer::fuzz_source(&src, target_fn.as_deref(), iters) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::ai::fuzzer::render_fuzz_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::fuzzer::render_fuzz_human(&rep));
+                    }
+                    if !rep.all_passed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("fuzz error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "bindgen" => {
+            let hdr = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let mod_name = flag_val(&args, "--module").unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("c_ffi")
+                    .replace('-', "_")
+            });
+            let rep = crate::ai::bindgen::bindgen_c_header(&hdr, &mod_name);
+            if let Some(out_path) = flag_val(&args, "-o") {
+                if let Err(e) = fs::write(&out_path, &rep.axiom_source) {
+                    eprintln!("failed writing '{}': {}", out_path, e);
+                    process::exit(1);
+                }
+            }
+            if json_flag {
+                println!("{}", crate::ai::bindgen::render_bindgen_json(&rep));
+            } else {
+                println!(
+                    "=== Axiom Zero-Trust C Bindgen: {} function(s) bound (tier0_verified={}) ===\n{}",
+                    rep.functions_bound, rep.tier0_verified, rep.axiom_source
+                );
+            }
+        }
         "diff-verify" => {
             if args.len() < 4 {
                 eprintln!("usage: axiom diff-verify <old.ax> <new.ax> [--json]");

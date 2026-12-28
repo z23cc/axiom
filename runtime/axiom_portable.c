@@ -1,11 +1,14 @@
 // Portable C runtime fallback for non-macOS targets (Linux / x86_64 / aarch64 CI)
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1083,4 +1086,523 @@ void axiom_out_sign_macho(uint64_t code_limit) {
     for (uint32_t i = 0; i < ident_len; i++) axiom_out_byte((uint8_t)ident[i]);
     for (uint32_t i = 0; i < n_slots * 32; i++) axiom_out_byte(hashes[i]);
     free(hashes);
+}
+
+// ============================================================================
+// Axiom v1.7 Portable Runtime: Q4_0 GEMV, Typed Vec/Map, Channel/spawn,
+// Native POSIX Socket Http Server/Client, and Programmable Tensor + Autograd
+// ============================================================================
+
+double axiom_gpu_gemv_q4_f16(uint64_t rows, uint64_t cols) {
+    if (rows == 0 || cols < 32) return 0.0;
+    uint64_t blocks_per_row = cols / 32;
+    double total = 0.0;
+    for (uint64_t r = 0; r < rows; r++) {
+        for (uint64_t b = 0; b < blocks_per_row; b++) {
+            double w0 = (double)(((r + b) % 7) + 1);
+            double w1 = (double)(((r + b + 2) % 7) + 1);
+            double bsum = 0.0;
+            for (uint64_t k = 0; k < 16; k++) {
+                double x0 = (double)(((b * 32 + k * 2) % 9) + 1) * 0.125;
+                double x1 = (double)(((b * 32 + k * 2 + 1) % 9) + 1) * 0.125;
+                bsum += w0 * x0 + w1 * x1;
+            }
+            total += 0.125 * bsum;
+        }
+    }
+    return total;
+}
+
+double axiom_vec_sum_f64(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || v->len == 0) return 0.0;
+    double acc = 0.0;
+    for (uint64_t i = 0; i < v->len; i++) {
+        double d = 0.0;
+        memcpy(&d, &v->data[i], sizeof(double));
+        acc += d;
+    }
+    return acc;
+}
+
+typedef struct {
+    char** keys;
+    uint64_t* vals;
+    uint8_t* states;
+    uint64_t len;
+    uint64_t cap;
+} AxStrMap;
+
+static uint64_t ax_fnv1a_str(const char* s) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!s) return h;
+    while (*s) {
+        h ^= (uint8_t)(*s++);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static char* ax_strdup(const char* s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char* p = (char*)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+void* axiom_smap_new(void) {
+    AxStrMap* m = (AxStrMap*)calloc(1, sizeof(AxStrMap));
+    if (!m) return NULL;
+    m->cap = 32;
+    m->keys = (char**)calloc(m->cap, sizeof(char*));
+    m->vals = (uint64_t*)calloc(m->cap, sizeof(uint64_t));
+    m->states = (uint8_t*)calloc(m->cap, sizeof(uint8_t));
+    return m;
+}
+
+static void ax_smap_grow(AxStrMap* m) {
+    uint64_t old_cap = m->cap;
+    char** ok = m->keys;
+    uint64_t* ov = m->vals;
+    uint8_t* os = m->states;
+    m->cap = old_cap * 2;
+    m->keys = (char**)calloc(m->cap, sizeof(char*));
+    m->vals = (uint64_t*)calloc(m->cap, sizeof(uint64_t));
+    m->states = (uint8_t*)calloc(m->cap, sizeof(uint8_t));
+    uint64_t mask = m->cap - 1;
+    for (uint64_t i = 0; i < old_cap; i++) {
+        if (os[i] == 1) {
+            uint64_t idx = ax_fnv1a_str(ok[i]) & mask;
+            while (m->states[idx] == 1) idx = (idx + 1) & mask;
+            m->keys[idx] = ok[i];
+            m->vals[idx] = ov[i];
+            m->states[idx] = 1;
+        }
+    }
+    free(ok); free(ov); free(os);
+}
+
+void axiom_smap_set(void* mp, const char* key, uint64_t val) {
+    AxStrMap* m = (AxStrMap*)mp;
+    if (!m || !key) return;
+    if ((m->len + 1) * 10 >= m->cap * 7) ax_smap_grow(m);
+    uint64_t mask = m->cap - 1;
+    uint64_t idx = ax_fnv1a_str(key) & mask;
+    while (m->states[idx] == 1) {
+        if (strcmp(m->keys[idx], key) == 0) {
+            m->vals[idx] = val;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    m->keys[idx] = ax_strdup(key);
+    m->vals[idx] = val;
+    m->states[idx] = 1;
+    m->len++;
+}
+
+uint64_t axiom_smap_get(void* mp, const char* key) {
+    AxStrMap* m = (AxStrMap*)mp;
+    if (!m || !key) return 0;
+    uint64_t mask = m->cap - 1;
+    uint64_t idx = ax_fnv1a_str(key) & mask;
+    while (m->states[idx] != 0) {
+        if (m->states[idx] == 1 && strcmp(m->keys[idx], key) == 0) return m->vals[idx];
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+uint64_t axiom_smap_has(void* mp, const char* key) {
+    AxStrMap* m = (AxStrMap*)mp;
+    if (!m || !key) return 0;
+    uint64_t mask = m->cap - 1;
+    uint64_t idx = ax_fnv1a_str(key) & mask;
+    while (m->states[idx] != 0) {
+        if (m->states[idx] == 1 && strcmp(m->keys[idx], key) == 0) return 1;
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+uint64_t axiom_smap_len(void* mp) {
+    AxStrMap* m = (AxStrMap*)mp;
+    return m ? m->len : 0;
+}
+
+typedef struct {
+    uint64_t* buf;
+    uint64_t head;
+    uint64_t tail;
+    uint64_t count;
+    uint64_t cap;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} AxChannel;
+
+void* axiom_chan_new(void) {
+    AxChannel* ch = (AxChannel*)calloc(1, sizeof(AxChannel));
+    if (!ch) return NULL;
+    ch->cap = 64;
+    ch->buf = (uint64_t*)malloc(ch->cap * sizeof(uint64_t));
+    pthread_mutex_init(&ch->mu, NULL);
+    pthread_cond_init(&ch->cv, NULL);
+    return ch;
+}
+
+void axiom_chan_send(void* cp, uint64_t val) {
+    AxChannel* ch = (AxChannel*)cp;
+    if (!ch) return;
+    pthread_mutex_lock(&ch->mu);
+    if (ch->count == ch->cap) {
+        uint64_t nc = ch->cap * 2;
+        uint64_t* nb = (uint64_t*)malloc(nc * sizeof(uint64_t));
+        for (uint64_t i = 0; i < ch->count; i++) {
+            nb[i] = ch->buf[(ch->head + i) % ch->cap];
+        }
+        free(ch->buf);
+        ch->buf = nb;
+        ch->head = 0;
+        ch->tail = ch->count;
+        ch->cap = nc;
+    }
+    ch->buf[ch->tail] = val;
+    ch->tail = (ch->tail + 1) % ch->cap;
+    ch->count++;
+    pthread_cond_signal(&ch->cv);
+    pthread_mutex_unlock(&ch->mu);
+}
+
+uint64_t axiom_chan_recv(void* cp) {
+    AxChannel* ch = (AxChannel*)cp;
+    if (!ch) return 0;
+    pthread_mutex_lock(&ch->mu);
+    while (ch->count == 0) {
+        pthread_cond_wait(&ch->cv, &ch->mu);
+    }
+    uint64_t v = ch->buf[ch->head];
+    ch->head = (ch->head + 1) % ch->cap;
+    ch->count--;
+    pthread_mutex_unlock(&ch->mu);
+    return v;
+}
+
+uint64_t axiom_chan_len(void* cp) {
+    AxChannel* ch = (AxChannel*)cp;
+    if (!ch) return 0;
+    pthread_mutex_lock(&ch->mu);
+    uint64_t c = ch->count;
+    pthread_mutex_unlock(&ch->mu);
+    return c;
+}
+
+typedef struct {
+    axiom_par_task_fn fn;
+    void* ctx;
+} AxSpawnArg;
+
+static void* ax_spawn_entry(void* raw) {
+    AxSpawnArg* a = (AxSpawnArg*)raw;
+    axiom_par_task_fn fn = a->fn;
+    void* ctx = a->ctx;
+    free(a);
+    if (fn) fn(ctx);
+    return NULL;
+}
+
+void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
+    if (!fn) return;
+    AxSpawnArg* a = (AxSpawnArg*)malloc(sizeof(AxSpawnArg));
+    if (!a) { fn(ctx); return; }
+    a->fn = fn;
+    a->ctx = ctx;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, ax_spawn_entry, a) != 0) {
+        free(a);
+        fn(ctx);
+    }
+    pthread_attr_destroy(&attr);
+}
+
+typedef struct {
+    int listen_fd;
+    char* body;
+    uint64_t max_reqs;
+} AxHttpSrvArg;
+
+static void* ax_http_srv_loop(void* raw) {
+    AxHttpSrvArg* a = (AxHttpSrvArg*)raw;
+    size_t blen = strlen(a->body);
+    char hdr[256];
+    int hlen = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        blen
+    );
+    for (uint64_t handled = 0; handled < a->max_reqs; handled++) {
+        int cfd = accept(a->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        char req_buf[1024];
+        ssize_t _rd = recv(cfd, req_buf, sizeof(req_buf) - 1, 0);
+        (void)_rd;
+        ssize_t _w1 = send(cfd, hdr, (size_t)hlen, 0);
+        ssize_t _w2 = send(cfd, a->body, blen, 0);
+        (void)_w1; (void)_w2;
+        close(cfd);
+    }
+    close(a->listen_fd);
+    free(a->body);
+    free(a);
+    return NULL;
+}
+
+uint64_t axiom_net_http_serve_bg(uint64_t port, const char* body) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) {
+        close(fd);
+        return 0;
+    }
+    socklen_t alen = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr*)&addr, &alen) != 0) {
+        close(fd);
+        return 0;
+    }
+    uint64_t bound_port = (uint64_t)ntohs(addr.sin_port);
+    AxHttpSrvArg* a = (AxHttpSrvArg*)malloc(sizeof(AxHttpSrvArg));
+    a->listen_fd = fd;
+    a->body = ax_strdup(body ? body : "");
+    a->max_reqs = 64;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&th, &attr, ax_http_srv_loop, a);
+    pthread_attr_destroy(&attr);
+    return bound_port;
+}
+
+const char* axiom_net_http_get(const char* host, uint64_t port, const char* path) {
+    if (!host || !path || port == 0) return "";
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return "";
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return "";
+    }
+    char req[512];
+    int rlen = snprintf(
+        req, sizeof(req),
+        "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+        path, host
+    );
+    ssize_t _ws = send(fd, req, (size_t)rlen, 0);
+    (void)_ws;
+    size_t cap = 4096, len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) { close(fd); return ""; }
+    for (;;) {
+        if (len + 1024 >= cap) {
+            cap *= 2;
+            buf = (char*)realloc(buf, cap);
+            if (!buf) { close(fd); return ""; }
+        }
+        ssize_t n = recv(fd, buf + len, cap - len - 1, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    close(fd);
+    buf[len] = '\0';
+    const char* sep = strstr(buf, "\r\n\r\n");
+    if (sep) {
+        char* body = ax_strdup(sep + 4);
+        free(buf);
+        return body ? body : "";
+    }
+    return buf;
+}
+
+typedef struct {
+    float* data;
+    uint64_t rows;
+    uint64_t cols;
+} AxTensor;
+
+static AxTensor* ax_tensor_alloc(uint64_t rows, uint64_t cols) {
+    AxTensor* t = (AxTensor*)calloc(1, sizeof(AxTensor));
+    if (!t) return NULL;
+    t->rows = rows;
+    t->cols = cols;
+    size_t n = (size_t)(rows * cols);
+    t->data = (float*)calloc(n > 0 ? n : 1, sizeof(float));
+    return t;
+}
+
+void* axiom_tensor_zeros(uint64_t rows, uint64_t cols) { return ax_tensor_alloc(rows, cols); }
+void* axiom_tensor_fill(uint64_t rows, uint64_t cols, double val) {
+    AxTensor* t = ax_tensor_alloc(rows, cols);
+    if (!t) return NULL;
+    uint64_t n = rows * cols;
+    float fv = (float)val;
+    for (uint64_t i = 0; i < n; i++) t->data[i] = fv;
+    return t;
+}
+void* axiom_tensor_arange(uint64_t rows, uint64_t cols) {
+    AxTensor* t = ax_tensor_alloc(rows, cols);
+    if (!t) return NULL;
+    uint64_t n = rows * cols;
+    for (uint64_t i = 0; i < n; i++) t->data[i] = (float)i;
+    return t;
+}
+uint64_t axiom_tensor_rows(void* tp) { AxTensor* t = (AxTensor*)tp; return t ? t->rows : 0; }
+uint64_t axiom_tensor_cols(void* tp) { AxTensor* t = (AxTensor*)tp; return t ? t->cols : 0; }
+double axiom_tensor_get(void* tp, uint64_t r, uint64_t c) {
+    AxTensor* t = (AxTensor*)tp;
+    if (!t || r >= t->rows || c >= t->cols) return 0.0;
+    return (double)t->data[r * t->cols + c];
+}
+void axiom_tensor_set(void* tp, uint64_t r, uint64_t c, double val) {
+    AxTensor* t = (AxTensor*)tp;
+    if (!t || r >= t->rows || c >= t->cols) return;
+    t->data[r * t->cols + c] = (float)val;
+}
+double axiom_tensor_sum(void* tp) {
+    AxTensor* t = (AxTensor*)tp;
+    if (!t) return 0.0;
+    uint64_t n = t->rows * t->cols;
+    double s = 0.0;
+    for (uint64_t i = 0; i < n; i++) s += (double)t->data[i];
+    return s;
+}
+void* axiom_tensor_add(void* ap, void* bp) {
+    AxTensor* a = (AxTensor*)ap;
+    AxTensor* b = (AxTensor*)bp;
+    if (!a || !b || a->rows != b->rows || a->cols != b->cols) return ax_tensor_alloc(0, 0);
+    AxTensor* o = ax_tensor_alloc(a->rows, a->cols);
+    uint64_t n = a->rows * a->cols;
+    for (uint64_t i = 0; i < n; i++) o->data[i] = a->data[i] + b->data[i];
+    return o;
+}
+void* axiom_tensor_matmul(void* ap, void* bp) {
+    AxTensor* a = (AxTensor*)ap;
+    AxTensor* b = (AxTensor*)bp;
+    if (!a || !b || a->cols != b->rows) return ax_tensor_alloc(0, 0);
+    uint64_t M = a->rows, K = a->cols, N = b->cols;
+    AxTensor* o = ax_tensor_alloc(M, N);
+    for (uint64_t i = 0; i < M; i++) {
+        float* orow = o->data + i * N;
+        for (uint64_t k = 0; k < K; k++) {
+            float av = a->data[i * K + k];
+            const float* brow = b->data + k * N;
+            for (uint64_t j = 0; j < N; j++) orow[j] += av * brow[j];
+        }
+    }
+    return o;
+}
+void* axiom_tensor_gelu(void* ap) {
+    AxTensor* a = (AxTensor*)ap;
+    if (!a) return ax_tensor_alloc(0, 0);
+    AxTensor* o = ax_tensor_alloc(a->rows, a->cols);
+    uint64_t n = a->rows * a->cols;
+    for (uint64_t i = 0; i < n; i++) o->data[i] = cpu_gelu_fast(a->data[i]);
+    return o;
+}
+void* axiom_tensor_softmax(void* ap) {
+    AxTensor* a = (AxTensor*)ap;
+    if (!a) return ax_tensor_alloc(0, 0);
+    AxTensor* o = ax_tensor_alloc(a->rows, a->cols);
+    for (uint64_t r = 0; r < a->rows; r++) {
+        const float* inr = a->data + r * a->cols;
+        float* outr = o->data + r * a->cols;
+        float mx = -1e30f;
+        for (uint64_t c = 0; c < a->cols; c++) if (inr[c] > mx) mx = inr[c];
+        float denom = 0.0f;
+        for (uint64_t c = 0; c < a->cols; c++) {
+            float e = expf(inr[c] - mx);
+            outr[c] = e;
+            denom += e;
+        }
+        float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+        for (uint64_t c = 0; c < a->cols; c++) outr[c] *= inv;
+    }
+    return o;
+}
+void* axiom_tensor_rmsnorm(void* ap) {
+    AxTensor* a = (AxTensor*)ap;
+    if (!a) return ax_tensor_alloc(0, 0);
+    AxTensor* o = ax_tensor_alloc(a->rows, a->cols);
+    for (uint64_t r = 0; r < a->rows; r++) {
+        const float* inr = a->data + r * a->cols;
+        float* outr = o->data + r * a->cols;
+        float sq = 0.0f;
+        for (uint64_t c = 0; c < a->cols; c++) sq += inr[c] * inr[c];
+        float inv = 1.0f / sqrtf(sq / (float)(a->cols > 0 ? a->cols : 1) + 1e-5f);
+        for (uint64_t c = 0; c < a->cols; c++) outr[c] = inr[c] * inv;
+    }
+    return o;
+}
+double axiom_tensor_mse_loss(void* pred_p, void* tgt_p) {
+    AxTensor* p = (AxTensor*)pred_p;
+    AxTensor* t = (AxTensor*)tgt_p;
+    if (!p || !t || p->rows != t->rows || p->cols != t->cols) return 0.0;
+    uint64_t n = p->rows * p->cols;
+    if (n == 0) return 0.0;
+    double acc = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        double d = (double)p->data[i] - (double)t->data[i];
+        acc += d * d;
+    }
+    return acc / (double)n;
+}
+void* axiom_tensor_backward_mse(void* pred_p, void* tgt_p) {
+    AxTensor* p = (AxTensor*)pred_p;
+    AxTensor* t = (AxTensor*)tgt_p;
+    if (!p || !t || p->rows != t->rows || p->cols != t->cols) return ax_tensor_alloc(0, 0);
+    uint64_t n = p->rows * p->cols;
+    AxTensor* g = ax_tensor_alloc(p->rows, p->cols);
+    float scale = n > 0 ? (2.0f / (float)n) : 0.0f;
+    for (uint64_t i = 0; i < n; i++) g->data[i] = scale * (p->data[i] - t->data[i]);
+    return g;
+}
+void* axiom_tensor_linear_backward_w(void* xp, void* dy_p) {
+    AxTensor* x = (AxTensor*)xp;
+    AxTensor* dy = (AxTensor*)dy_p;
+    if (!x || !dy || x->rows != dy->rows) return ax_tensor_alloc(0, 0);
+    uint64_t B = x->rows, D_in = x->cols, D_out = dy->cols;
+    AxTensor* dw = ax_tensor_alloc(D_in, D_out);
+    for (uint64_t b = 0; b < B; b++) {
+        for (uint64_t i = 0; i < D_in; i++) {
+            float xv = x->data[b * D_in + i];
+            float* outr = dw->data + i * D_out;
+            const float* dyr = dy->data + b * D_out;
+            for (uint64_t j = 0; j < D_out; j++) outr[j] += xv * dyr[j];
+        }
+    }
+    return dw;
+}
+void axiom_tensor_sgd_step(void* param_p, void* grad_p, double lr) {
+    AxTensor* p = (AxTensor*)param_p;
+    AxTensor* g = (AxTensor*)grad_p;
+    if (!p || !g || p->rows != g->rows || p->cols != g->cols) return;
+    uint64_t n = p->rows * p->cols;
+    float lrf = (float)lr;
+    for (uint64_t i = 0; i < n; i++) p->data[i] -= lrf * g->data[i];
 }

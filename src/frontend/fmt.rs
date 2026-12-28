@@ -44,6 +44,32 @@ pub fn format_item(item: &Item) -> String {
             td.base_ty.display(),
             format_expr(&td.predicate)
         ),
+        Item::Trait(tr) => {
+            let mut out = format!("trait {} {{\n", tr.name);
+            for m in &tr.methods {
+                let ps: Vec<String> = m
+                    .params
+                    .iter()
+                    .map(|p| format!("{}{}: {}", p.mode.prefix(), p.name, p.ty.display()))
+                    .collect();
+                out.push_str(&format!(
+                    "    fn {}({}) -> {};\n",
+                    m.name,
+                    ps.join(", "),
+                    m.ret_ty.display()
+                ));
+            }
+            out.push('}');
+            out
+        }
+        Item::Impl(im) => {
+            let mut out = format!("impl {} for {} {{\n", im.trait_name, im.target_ty);
+            for m in &im.methods {
+                out.push_str(&format!("    {}\n", format_fn(m, true)));
+            }
+            out.push('}');
+            out
+        }
     }
 }
 
@@ -294,6 +320,7 @@ fn format_stmt(s: &Stmt, level: usize) -> String {
             format_block(body, level)
         ),
         Stmt::Parallel { body, .. } => format!("parallel {}", format_block(body, level)),
+        Stmt::Spawn { body, .. } => format!("spawn {}", format_block(body, level)),
         Stmt::ExprStmt { expr, .. } => format!("{};", format_expr(expr)),
     }
 }
@@ -427,6 +454,8 @@ pub fn format_expr(e: &Expr) -> String {
         Expr::Closure { params, body, .. } => {
             format!("|{}| {}", params.join(", "), format_expr(body))
         }
+        Expr::Comptime { expr, .. } => format!("comptime({})", format_expr(expr)),
+        Expr::Try { expr, .. } => format!("{}?", format_expr(expr)),
     }
 }
 

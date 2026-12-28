@@ -1,16 +1,18 @@
 use axiom::acp;
 use axiom::autofix::auto_fix_source;
 use axiom::bench;
+use axiom::bindgen::bindgen_c_header;
 use axiom::cluster_sim::{simulate_cluster, ChaosConfig};
 use axiom::codegen_arm64::{compile_to_arm64_fast, compile_to_arm64_jit_words, jit_run_arm64};
 use axiom::codegen_llvm::{compile_to_native, emit_llvm_ir, link_llvm_ir_with_runtime};
 use axiom::codegen_wasm::emit_wasm_module;
-use axiom::codegen_x86_64::{compile_to_x86_64_fast, compile_to_x86_64_jit_bytes};
+use axiom::codegen_x86_64::{compile_to_x86_64_fast, compile_to_x86_64_jit_bytes, jit_run_native};
 use axiom::compare_bench;
 use axiom::csg::SemanticGraph;
 use axiom::durable_sqlite::SqliteStore;
 use axiom::egraph::{optimize_expr_egraph, optimize_module, verify_gpu_fusion_z3};
 use axiom::fmt;
+use axiom::fuzzer::fuzz_source;
 use axiom::incremental::IncrementalDb;
 use axiom::lsp::{handle_lsp_message, LspState};
 use axiom::migrate::{migrate_to_axiom, verify_package_manifest};
@@ -3294,4 +3296,492 @@ fn v16_self_hosted_compiler_direct_linux_x86_64_elf64_backend() {
 
 fn serde_esc_path(p: &Path) -> String {
     format!("\"{}\"", p.display().to_string().replace('\\', "\\\\"))
+}
+
+#[test]
+fn v17_typed_vec_smap_channel_spawn_and_native_posix_http_loopback() {
+    // 1. Compile-time Data Race rejection: mutating outer variable inside `spawn` MUST fail Tier 0!
+    let racy_spawn = r#"module racy_spawn
+fn bad() -> u64 {
+    let mut counter: u64 = 0;
+    spawn {
+        counter += 1;
+    }
+    counter
+}
+"#;
+    let racy_rep = acp::analyze_source(racy_spawn).expect("analyze racy_spawn");
+    assert!(
+        racy_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "DATA_RACE_SPAWN_SHARED_MUT"),
+        "expected DATA_RACE_SPAWN_SHARED_MUT on racy spawn: {:?}",
+        racy_rep.tier0.diagnostics
+    );
+
+    // 2. Zero-Trust HTTP taint enforcement: unsanitized `Net.http_get` into `AuditLog` MUST fail!
+    let tainted_http = r#"module tainted_http
+fn bad() uses { Net, AuditLog } {
+    let body = Net.http_get("127.0.0.1", 8080, "/");
+    let _id = AuditLog.record(body);
+}
+"#;
+    let th_rep = acp::analyze_source(tainted_http).expect("analyze tainted_http");
+    assert!(
+        th_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "INFO_FLOW_TAINTED_SINK"),
+        "unsanitized Net.http_get must trigger INFO_FLOW_TAINTED_SINK: {:?}",
+        th_rep.tier0.diagnostics
+    );
+
+    // 3. Full native POSIX socket HTTP/1.1 loopback + Channel + spawn + Vec<f64> + Vec<str> + Map<str,u64>!
+    let src = r#"module v17_net_conc
+fn main() -> u64 uses { Net } {
+    let mut vf: Vec<f64> = Vec.new_f64();
+    vf.push(1.25);
+    vf.push(2.75);
+    let fsum: f64 = vf.sum();
+
+    let mut vs: Vec<str> = Vec.new_str();
+    vs.push("alpha");
+    vs.push("beta");
+    let vs_ok: u64 = if Str.eq(vs.get(1), "beta") && vs.len() == 2 { 10 } else { 0 };
+
+    let mut sm: Map<str, u64> = Map.new_str();
+    sm.set("tokens", 42);
+    sm.set("layers", 32);
+    let sm_val: u64 = if sm.has("tokens") { sm.get("tokens") + sm.len() } else { 0 };
+
+    let ch = Channel.new();
+    spawn {
+        ch.send(700);
+        ch.send(77);
+    }
+    let a: u64 = ch.recv();
+    let b: u64 = ch.recv();
+
+    let port: u64 = Net.http_serve(0, "hello-from-axiom-socket");
+    let resp: str = sanitize(Net.http_get("127.0.0.1", port, "/ping"));
+    let net_ok: u64 = if Str.contains(resp, "hello-from-axiom-socket") && fsum > 3.99 { 1000 } else { 0 };
+
+    // 10 + (42 + 2) + 700 + 77 + 1000 = 1831
+    vs_ok + sm_val + a + b + net_ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v17_net_conc");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v17_net_conc Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v17_net_conc");
+
+    // 3a. Interpreter execution (real live POSIX socket loopback!)
+    let mut interp = Interpreter::new(&m, 1);
+    let iv = interp
+        .call_fn("main", &mut [])
+        .expect("interp v17_net_conc");
+    assert_eq!(iv.as_i128(), Some(1831));
+
+    // 3b. Native LLVM binary execution (real OS pthread `spawn` + POSIX mutex/condvar `Channel` + POSIX HTTP!)
+    let bin = std::env::temp_dir().join("axiom_v17_net_conc_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v17_net_conc");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v17_net_conc");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 1831"),
+        "unexpected v17_net_conc native stdout:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3c. Cross-platform zero-LLVM `--jit` compilation (x86_64 + ARM64) & live native execution!
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("compile v17_net_conc x86_64 JIT");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v17_net_conc");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(1831));
+}
+
+#[test]
+fn v17_programmable_tensor_autograd_sgd_and_metal3_q4_0_llm_decode() {
+    let src = r#"module v17_tensor_ai
+fn main() -> u64 uses { Gpu } {
+    // 1. Unified-memory Tensor ops: fill, set, get, add, matmul, gelu, softmax, rmsnorm
+    let x = Tensor.fill(2, 3, 1.0);
+    let w = Tensor.fill(3, 2, 0.2);
+    let target = Tensor.fill(2, 2, 3.0);
+
+    let pred0 = x.matmul(w);
+    let loss0: f64 = pred0.mse_loss(target);
+
+    // 2. Multi-step Reverse-Mode Autograd SGD training loop -> loss MUST monotonically decrease!
+    let mut step: u64 = 0;
+    while step < 5 {
+        let p = x.matmul(w);
+        let dy = p.backward_mse(target);
+        let dw = x.linear_backward_w(dy);
+        w.sgd_step(dw, 0.1);
+        step += 1;
+    }
+    let pred_final = x.matmul(w);
+    let loss_final: f64 = pred_final.mse_loss(target);
+
+    // Verify activation & normalization layers return finite tensors
+    let sm = pred_final.softmax();
+    let sm_sum: f64 = sm.sum();
+    let rn = pred_final.rmsnorm();
+    let gl = rn.gelu();
+    let gl_sum: f64 = gl.sum();
+
+    // 3. Apple Silicon Metal 3 Q4_0 4-bit quantized LLM decode (`Gpu.gemv_q4_f16`)
+    let q4_out: f64 = Gpu.gemv_q4_f16(64, 128);
+
+    // Check monotonic convergence (loss_final < loss0 * 0.2), softmax row-sum == 2.0, finite gelu & q4_out > 100
+    let ok_train: u64 = if loss_final < loss0 * 0.2 { 1000 } else { 0 };
+    let ok_sm: u64 = if sm_sum > 1.99 && sm_sum < 2.01 { 200 } else { 0 };
+    let ok_q4: u64 = if q4_out > 100.0 && gl_sum > -1000.0 { 34 } else { 0 };
+    ok_train + ok_sm + ok_q4
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v17_tensor_ai");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v17_tensor_ai Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v17_tensor_ai");
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 9);
+    let iv = interp
+        .call_fn("main", &mut [])
+        .expect("interp v17_tensor_ai");
+    assert_eq!(iv.as_i128(), Some(1234));
+
+    // 2. Native LLVM binary (Metal 3 Q4_0 on macOS / portable C on Linux)
+    let bin = std::env::temp_dir().join("axiom_v17_tensor_ai_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v17_tensor_ai");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v17_tensor_ai");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 1234"),
+        "unexpected v17_tensor_ai native stdout:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM `--jit` compilation (x86_64 + ARM64) & live execution (`f64_last` D0/XMM0 trampolines!)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("compile v17_tensor_ai x86_64 JIT");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v17_tensor_ai");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(1234));
+}
+
+#[test]
+fn v17_comptime_folding_zero_cost_trait_impl_and_try_propagation() {
+    // 1. Impure `comptime(...)` MUST be rejected at Tier 0 with `COMPTIME_IMPURE`!
+    let impure_ct = r#"module impure_ct
+fn bad() -> u64 uses { Clock } {
+    comptime(Clock.now())
+}
+"#;
+    let imp_rep = acp::analyze_source(impure_ct).expect("analyze impure_ct");
+    assert!(
+        imp_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "COMPTIME_IMPURE"),
+        "impure comptime must trigger COMPTIME_IMPURE: {:?}",
+        imp_rep.tier0.diagnostics
+    );
+
+    // 2. Missing trait method MUST be caught with `TRAIT_MISSING_METHOD`!
+    let bad_trait = r#"module bad_trait
+struct Box2 { w: u64, h: u64 }
+trait Area { fn area(self) -> u64; fn perim(self) -> u64; }
+impl Area for Box2 {
+    fn area(self) -> u64 { self.w * self.h }
+}
+"#;
+    let bt_rep = acp::analyze_source(bad_trait).expect("analyze bad_trait");
+    assert!(
+        bt_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TRAIT_MISSING_METHOD"),
+        "incomplete trait impl must trigger TRAIT_MISSING_METHOD: {:?}",
+        bt_rep.tier0.diagnostics
+    );
+
+    // 3. Full `examples/v17_omnipotence.ax` showcase: comptime fold + static trait impl + ? propagation!
+    let showcase = include_str!("../examples/v17_omnipotence.ax");
+    let show_rep = acp::analyze_source(showcase).expect("analyze v17_omnipotence");
+    assert!(
+        !show_rep.tier0.has_errors(),
+        "v17_omnipotence Tier 0 errors: {:?}",
+        show_rep.tier0.diagnostics
+    );
+    let m_show = parse_module(showcase).expect("parse v17_omnipotence");
+    let mut m_mono = m_show.clone();
+    let mstats = specialize_module(&mut m_mono);
+    assert!(
+        mstats.comptime_exprs_folded >= 1 && mstats.trait_methods_monomorphized >= 1,
+        "expected comptime folded & trait monomorphized: {:?}",
+        mstats
+    );
+
+    // Run showcase embedded test & LLVM native binary
+    for it in &m_show.items {
+        if let axiom::ast::Item::Test(t) = it {
+            let mut interp = Interpreter::new(&m_show, 7);
+            interp.run_test(t).unwrap_or_else(|e| {
+                panic!("v17 showcase test `{}` failed: {}", t.name, e.display())
+            });
+        }
+    }
+    let bin = std::env::temp_dir().join("axiom_v17_showcase_bin");
+    let built =
+        compile_to_native(&m_show, &BTreeSet::new(), &bin, false).expect("build v17 showcase");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v17 showcase");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 7412"),
+        "unexpected v17 showcase native stdout:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 4. Test `?` error propagation operator in interpreter!
+    let try_src = r#"module v17_try
+fn checked_div(a: u64, b: u64) -> u64
+    fails { DivZero }
+{
+    if b == 0 {
+        fail DivZero("zero denominator");
+    }
+    a / b
+}
+
+fn pipeline(x: u64, d: u64) -> u64
+    fails { DivZero }
+{
+    let q: u64 = checked_div(x, d)?;
+    q + 10
+}
+"#;
+    let try_rep = acp::analyze_source(try_src).expect("analyze v17_try");
+    assert!(
+        !try_rep.tier0.has_errors(),
+        "{:?}",
+        try_rep.tier0.diagnostics
+    );
+    let m_try = parse_module(try_src).expect("parse v17_try");
+    let mut interp = Interpreter::new(&m_try, 1);
+    let ok_val = interp
+        .call_fn("pipeline", &mut [Value::U64(40), Value::U64(4)])
+        .expect("pipeline ok");
+    assert_eq!(ok_val.as_i128(), Some(20));
+    let err_res = interp.call_fn("pipeline", &mut [Value::U64(40), Value::U64(0)]);
+    assert!(
+        matches!(err_res, Err(axiom::runtime::RuntimeFault::DeclaredFail(ref e, _)) if e == "DivZero"),
+        "expected ? operator to propagate DeclaredFail(DivZero), got {:?}",
+        err_res
+    );
+}
+
+#[test]
+fn v17_in_process_jit_concolic_fuzzer_finds_bug_and_generates_regression_test() {
+    // 1. Function with a hidden nonlinear/magic bug AND a clean function running at high JIT speed!
+    let src = r#"module v17_fuzz_target
+fn buggy_hash(x: u64) -> u64
+    requires { x < 100000 }
+    ensures |r| { r > 0 }
+{
+    if x == 1337 {
+        return 0;
+    }
+    x + 1
+}
+
+fn clean_scale(x: u64) -> u64
+    requires { x < 1000000 }
+    ensures |r| { r >= x }
+{
+    x * 2 + 1
+}
+"#;
+    let rep = fuzz_source(src, None, 200_000).expect("fuzz_source");
+    assert!(
+        !rep.all_passed,
+        "fuzzer must catch hidden bug at x == 1337!"
+    );
+    let buggy = rep
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "buggy_hash")
+        .expect("buggy_hash report");
+    let finding = buggy.finding.as_ref().expect("buggy_hash finding");
+    assert!(
+        finding
+            .shrunk_inputs
+            .iter()
+            .any(|(k, v)| k == "x" && v == "1337"),
+        "expected shrunk input x=1337: {:?}",
+        finding
+    );
+    assert!(
+        finding
+            .regression_test
+            .contains("test \"fuzz_regression_buggy_hash\"")
+            && finding.regression_test.contains("buggy_hash(1337)"),
+        "expected generated regression test snippet: {}",
+        finding.regression_test
+    );
+
+    let clean = rep
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "clean_scale")
+        .expect("clean_scale report");
+    assert!(clean.finding.is_none());
+    assert_eq!(clean.engine, "jit_native");
+    assert!(
+        clean.iterations_run >= 200_000 && clean.execs_per_sec > 100_000.0,
+        "expected high-speed in-process JIT fuzzing (>100k execs/s): {} iters, {:.0} execs/s",
+        clean.iterations_run,
+        clean.execs_per_sec
+    );
+}
+
+#[test]
+fn v17_zero_trust_c_bindgen_and_ai_native_lsp_v2_perf_codelens_synth() {
+    // 1. Zero-Trust C Header Bindgen (`axiom bindgen`)
+    let c_hdr = r#"
+// Minimal SQLite / C math header
+#include <stdint.h>
+typedef struct sqlite3 sqlite3;
+int sqlite3_open(const char *filename, void **ppDb);
+double fast_hypot(double a, double b);
+uint64_t crc64_update(uint64_t acc, const void *buf, size_t len);
+void cleanup_ctx(void *ctx);
+"#;
+    let bg = bindgen_c_header(c_hdr, "c_interop");
+    assert!(
+        bg.tier0_verified && bg.functions_bound == 4,
+        "expected 4 valid Tier-0 verified extern fns: {:?}\n{}",
+        bg.functions,
+        bg.axiom_source
+    );
+    assert!(bg
+        .axiom_source
+        .contains("extern fn sqlite3_open(filename: str, ppDb: u64) -> i64"));
+    assert!(bg
+        .axiom_source
+        .contains("extern fn fast_hypot(a: f64, b: f64) -> f64"));
+    assert!(bg
+        .axiom_source
+        .contains("extern fn crc64_update(acc: u64, buf: u64, len: u64) -> u64"));
+    assert!(bg.axiom_source.contains("extern fn cleanup_ctx(ctx: u64)"));
+
+    // 2. AI-Native LSP v2: Performance Oracle CodeLens + Refinement Type Hover + 1-click Z3 Synth CodeAction!
+    let mut state = LspState::default();
+    let init = handle_lsp_message(
+        &mut state,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    assert!(
+        init[0].contains("1.7.0"),
+        "LSP v2 must report version 1.7.0: {}",
+        init[0]
+    );
+
+    let uri = "file:///v17_lsp_demo.ax";
+    let doc_src = r#"module v17_lsp_demo
+type Port = u64 where self >= 1 && self <= 65535;
+
+fn sum_closed(n: u64) -> u64
+    requires { n < 10000 }
+{
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += i;
+        i += 1;
+    }
+    acc
+}
+
+fn next_port(p: Port) -> Port {
+    if p < 65535 { p + 1 } else { 1 }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64
+    ensures |r| { r <= a }
+{
+    ?synth
+}
+
+test "sat" {
+    assert_eq(sat_sub(10, 3), 7);
+    assert_eq(sat_sub(3, 10), 0);
+}
+"#;
+    let open_msg = format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"text":{}}}}}}}"#,
+        axiom::json::esc(uri),
+        axiom::json::esc(doc_src)
+    );
+    let _ = handle_lsp_message(&mut state, &open_msg);
+
+    // 2a. CodeLens MUST contain Performance Oracle `⚡` O(1) closed-form badge!
+    let cl_msg = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/codeLens","params":{{"textDocument":{{"uri":{}}}}}}}"#,
+        axiom::json::esc(uri)
+    );
+    let cl_resp = handle_lsp_message(&mut state, &cl_msg);
+    assert!(
+        cl_resp[0].contains("Z3-proven O(1) closed-form") && cl_resp[0].contains("Z3 Proven"),
+        "LSP v2 CodeLens must show Performance Oracle O(1) badge + Z3 Proven: {}",
+        cl_resp[0]
+    );
+
+    // 2b. Hover on line 1 (0-based line 1 = `type Port = u64 where ...`) MUST show Z3 Refinement Type!
+    let hov_msg = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{{"textDocument":{{"uri":{}}},"position":{{"line":1,"character":5}}}}}}"#,
+        axiom::json::esc(uri)
+    );
+    let hov_resp = handle_lsp_message(&mut state, &hov_msg);
+    assert!(
+        hov_resp[0].contains("Z3 Refinement Type") && hov_resp[0].contains("65535"),
+        "LSP v2 Hover must show Z3 Refinement Type predicate: {}",
+        hov_resp[0]
+    );
+
+    // 2c. CodeAction MUST offer 1-click `Synthesize ?synth via Z3`!
+    let ca_msg = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":{}}}}}}}"#,
+        axiom::json::esc(uri)
+    );
+    let ca_resp = handle_lsp_message(&mut state, &ca_msg);
+    assert!(
+        ca_resp[0].contains("Synthesize ?synth via Z3"),
+        "LSP v2 CodeAction must offer 1-click Z3 synthesis for ?synth: {}",
+        ca_resp[0]
+    );
 }
