@@ -622,12 +622,19 @@ uint64_t axiom_fs_write_text(const char* path, const char* content) {
     return wrote == len ? 1 : 0;
 }
 // === High-Speed Zero-Malloc JSON Scanner + Full Single-Pass RFC-8259 `Json.parse` Document ===
-static __thread char g_ax_json_slab[262144];
+// Lazily heap-allocated per-thread 256 KB slab (only 16 bytes in static TLS so Linux glibc
+// thread stacks are never inflated!).
+static __thread char* g_ax_json_slab = NULL;
 static __thread size_t g_ax_json_slab_pos = 0;
+#define AX_JSON_SLAB_BYTES 262144u
 
 static inline char* ax_json_alloc_str(size_t n) {
     if (n + 1 <= 4096) {
-        if (g_ax_json_slab_pos + n + 1 > sizeof(g_ax_json_slab)) {
+        if (__builtin_expect(!g_ax_json_slab, 0)) {
+            g_ax_json_slab = (char*)malloc(AX_JSON_SLAB_BYTES);
+            if (!g_ax_json_slab) return NULL;
+        }
+        if (g_ax_json_slab_pos + n + 1 > AX_JSON_SLAB_BYTES) {
             g_ax_json_slab_pos = 0;
         }
         char* p = g_ax_json_slab + g_ax_json_slab_pos;
