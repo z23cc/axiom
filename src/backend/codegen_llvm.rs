@@ -192,6 +192,7 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare i64 @axiom_gpu_map_reduce_sum_u64(ptr, i64, i64, i64)\n");
     header.push_str("declare void @axiom_gpu_run_custom_msl(ptr, i64, i64, ptr, ptr, ptr)\n");
     header.push_str("declare double @axiom_gpu_matmul_f32(i64)\n");
+    header.push_str("declare double @axiom_gpu_matmul_f16(i64)\n");
     header.push_str("declare void @axiom_io_set_args(i32, ptr)\n");
     header.push_str("declare i64 @axiom_io_argc()\n");
     header.push_str("declare ptr @axiom_io_arg(i64)\n");
@@ -586,21 +587,62 @@ impl LlvmCodegen {
         }
 
         let mut ir = String::new();
+        let is_memo_u64 = f.memo
+            && f.params.len() == 1
+            && f.params[0].mode == ParamMode::Read
+            && matches!(f.params[0].ty, TypeExpr::U64 | TypeExpr::I64)
+            && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64);
         if self.current_fn_proven {
             ir.push_str(&format!(
                 "; [✓ Z3 PROVEN] `{}`: overflow checks elided via `nuw`\n",
                 f.name
             ));
         }
-        let inline_attr = if self.current_fn_proven && f.body.stmts.len() <= 8 {
+        if is_memo_u64 {
+            // Zero-lock direct-mapped L1-hot memoization cache for pure `@memo` functions!
+            ir.push_str(&format!(
+                "@__memo_{n}_valid = internal global [4096 x i8] zeroinitializer\n\
+                 @__memo_{n}_vals = internal global [4096 x i64] zeroinitializer\n\
+                 define i64 @axiom_fn_{n}(i64 %k) {{\n\
+                 entry:\n\
+                   %in_rng = icmp ult i64 %k, 4096\n\
+                   br i1 %in_rng, label %chk, label %uncached\n\
+                 chk:\n\
+                   %vp = getelementptr inbounds [4096 x i8], ptr @__memo_{n}_valid, i64 0, i64 %k\n\
+                   %v = load i8, ptr %vp\n\
+                   %hit = icmp ne i8 %v, 0\n\
+                   br i1 %hit, label %ret_hit, label %miss\n\
+                 ret_hit:\n\
+                   %dp = getelementptr inbounds [4096 x i64], ptr @__memo_{n}_vals, i64 0, i64 %k\n\
+                   %cv = load i64, ptr %dp\n\
+                   ret i64 %cv\n\
+                 miss:\n\
+                   %res = call i64 @axiom_fn_{n}__memo_impl(i64 %k)\n\
+                   %dp2 = getelementptr inbounds [4096 x i64], ptr @__memo_{n}_vals, i64 0, i64 %k\n\
+                   store i64 %res, ptr %dp2\n\
+                   store i8 1, ptr %vp\n\
+                   ret i64 %res\n\
+                 uncached:\n\
+                   %res2 = call i64 @axiom_fn_{n}__memo_impl(i64 %k)\n\
+                   ret i64 %res2\n\
+                 }}\n",
+                n = f.name
+            ));
+        }
+        let inline_attr = if self.current_fn_proven && f.body.stmts.len() <= 8 && !is_memo_u64 {
             " alwaysinline"
         } else {
             ""
         };
+        let fn_sym = if is_memo_u64 {
+            format!("axiom_fn_{}__memo_impl", f.name)
+        } else {
+            format!("axiom_fn_{}", f.name)
+        };
         ir.push_str(&format!(
-            "define {} @axiom_fn_{}({}){} {{\nentry:\n",
+            "define {} @{}({}){} {{\nentry:\n",
             ret_ty,
-            f.name,
+            fn_sym,
             param_sigs.join(", "),
             inline_attr
         ));
@@ -1689,6 +1731,18 @@ impl LlvmCodegen {
                     let out = self.tmp();
                     ir.push_str(&format!(
                         "  {} = call double @axiom_gpu_matmul_f32(i64 {})\n",
+                        out, n.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::F64,
+                    })
+                }
+                ("Gpu", "matmul_f16") => {
+                    let n = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call double @axiom_gpu_matmul_f16(i64 {})\n",
                         out, n.reg
                     ));
                     Ok(LlvmVal {

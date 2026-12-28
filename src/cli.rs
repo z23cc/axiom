@@ -5,6 +5,7 @@ use crate::bench;
 use crate::cluster_sim::{
     render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
 };
+use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::codegen_llvm::{compile_to_native, link_llvm_ir_with_runtime};
 use crate::codegen_wasm::emit_wasm_module;
 use crate::compare_bench;
@@ -31,13 +32,13 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v1.0 — AI-Native, Proof-Carrying, Zero-Cost Effect + GPU Tensor + Self-Hosting Language
+        "Axiom v1.1 — AI-Native, Proof-Carrying, HyperSpeed Zero-Cost Effect + GPU Tensor + Self-Hosting Language
 
 USAGE:
   axiom check     <file.ax|dir> [--json] [--incremental]
   axiom test      <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
   axiom fix       <file.ax> [--write] [--json]  (auto-infer uses/fails, guards, ?holes & loop invariants)
-  axiom build     <file.ax|dir> [--target native|wasm] [-o out] [--emit-llvm] [--run]
+  axiom build     <file.ax|dir> [--fast|--target native|arm64-fast|wasm] [-o out] [--emit-llvm] [--run]
   axiom bootstrap [bootstrap/axiomc_self.ax]    (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
   axiom split     <file.ax|dir> [-o dist_dir]
   axiom serve     <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
@@ -278,7 +279,48 @@ pub fn run() {
                 process::exit(2);
             }
 
-            let target = flag_val(&args, "--target").unwrap_or_else(|| "native".into());
+            let fast_flag = args.iter().any(|a| a == "--fast");
+            let target = if fast_flag {
+                "arm64-fast".into()
+            } else {
+                flag_val(&args, "--target").unwrap_or_else(|| "native".into())
+            };
+            if target == "arm64-fast" {
+                let out_bin = flag_val(&args, "-o")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
+                let run_after = args.iter().any(|a| a == "--run");
+                match compile_to_arm64_fast(&ws.merged, &out_bin) {
+                    Ok(res) => {
+                        println!(
+                            "⚡ Built Direct ARM64 Mach-O `{}` in {:.3} ms (ZERO LLVM/clang/ld/codesign!)",
+                            res.bin_path.display(),
+                            res.compile_us as f64 / 1000.0
+                        );
+                        println!(
+                            "  Instructions: {} | Mach-O: {} bytes | Z3 closed-form loops: {} | @memo caches: {}",
+                            res.insn_count,
+                            res.macho_bytes,
+                            res.opt_stats.closed_form_loops_synthesized,
+                            res.memo_fn_count
+                        );
+                        if run_after {
+                            println!("--- Running direct ARM64 binary ---");
+                            let status = Command::new(&res.bin_path).status();
+                            if let Ok(st) = status {
+                                if !st.success() {
+                                    process::exit(st.code().unwrap_or(1));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("fast arm64 build error: {}", e);
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
             if target == "wasm" {
                 let out_wasm = flag_val(&args, "-o")
                     .map(PathBuf::from)
@@ -331,8 +373,9 @@ pub fn run() {
                         res.guarded_overflow_checks
                     );
                     println!(
-                        "  E-Graph Optimizer: {} exprs simplified | {} GPU kernels fused | {} map-reduce fusions | {} Z3 translation validations proven | Metal shaders: [{}]",
+                        "  E-Graph Optimizer: {} exprs simplified | {} closed-form O(1) loops | {} GPU kernels fused | {} map-reduce fusions | {} Z3 validations | Metal shaders: [{}]",
                         res.opt_stats.exprs_optimized,
+                        res.opt_stats.closed_form_loops_synthesized,
                         res.opt_stats.gpu_kernels_fused,
                         res.opt_stats.map_reduce_fusions,
                         res.opt_stats.translation_validations_proven,

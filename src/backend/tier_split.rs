@@ -340,6 +340,7 @@ fn extract_rpcs_from_expr(
             let rpc_fn = FnDef {
                 tier: Tier::Server,
                 reactive: false,
+                memo: false,
                 name: rpc_name.clone(),
                 type_params: Vec::new(),
                 params: captured_params.clone(),

@@ -170,6 +170,7 @@ pub struct Interpreter<'a> {
     tables_def: BTreeMap<String, &'a TableDef>,
     fns: BTreeMap<String, &'a FnDef>,
     handlers: Vec<(String, Vec<HandlerArm>)>,
+    memo_cache: BTreeMap<(String, i128), Value>,
     pub world: VirtualWorld,
 }
 
@@ -192,6 +193,7 @@ impl<'a> Interpreter<'a> {
             tables_def,
             fns,
             handlers: Vec::new(),
+            memo_cache: BTreeMap::new(),
             world: VirtualWorld::new(seed),
         }
     }
@@ -217,17 +219,33 @@ impl<'a> Interpreter<'a> {
             )));
         }
 
+        let memo_key = if f.memo && args.len() == 1 {
+            args[0].as_i128().map(|k| (name.to_string(), k))
+        } else {
+            None
+        };
+        if let Some(ref mk) = memo_key {
+            if let Some(cached) = self.memo_cache.get(mk) {
+                return Ok(cached.clone());
+            }
+        }
+
         let mut env: BTreeMap<String, Value> = BTreeMap::new();
         for (p, val) in f.params.iter().zip(args.iter()) {
             env.insert(p.name.clone(), val.clone());
         }
 
-        let old_env = env.clone();
-        let old_tables = self.world.tables.clone();
+        let need_old = !f.requires.is_empty() || !f.ensures.is_empty();
+        let old_env = if need_old { Some(env.clone()) } else { None };
+        let old_tables = if need_old {
+            Some(self.world.tables.clone())
+        } else {
+            None
+        };
 
         // Check `requires`
         for req in &f.requires {
-            let rv = self.eval_expr(req, &mut env, Some(&old_env), Some(&old_tables))?;
+            let rv = self.eval_expr(req, &mut env, old_env.as_ref(), old_tables.as_ref())?;
             if rv.as_bool() != Some(true) {
                 return Err(RuntimeFault::RequiresViolated(fmt::format_expr(req)));
             }
@@ -244,7 +262,8 @@ impl<'a> Interpreter<'a> {
                 ens_env.insert(bind.clone(), ret_val.clone());
             }
             for ens in &f.ensures {
-                let ev = self.eval_expr(ens, &mut ens_env, Some(&old_env), Some(&old_tables))?;
+                let ev =
+                    self.eval_expr(ens, &mut ens_env, old_env.as_ref(), old_tables.as_ref())?;
                 if ev.as_bool() != Some(true) {
                     return Err(RuntimeFault::EnsuresViolated(fmt::format_expr(ens)));
                 }
@@ -260,6 +279,9 @@ impl<'a> Interpreter<'a> {
             }
         }
 
+        if let Some(mk) = memo_key {
+            self.memo_cache.insert(mk, ret_val.clone());
+        }
         Ok(ret_val)
     }
 
@@ -483,84 +505,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
-                if *op == BinOp::And {
-                    let l = self.eval_expr(lhs, env, old_env, old_tables)?;
-                    if l.as_bool() == Some(false) {
-                        return Ok(Value::Bool(false));
-                    }
-                    return self.eval_expr(rhs, env, old_env, old_tables);
-                }
-                if *op == BinOp::Or {
-                    let l = self.eval_expr(lhs, env, old_env, old_tables)?;
-                    if l.as_bool() == Some(true) {
-                        return Ok(Value::Bool(true));
-                    }
-                    return self.eval_expr(rhs, env, old_env, old_tables);
-                }
-                let l = self.eval_expr(lhs, env, old_env, old_tables)?;
-                let r = self.eval_expr(rhs, env, old_env, old_tables)?;
-                let expr_str = fmt::format_expr(expr);
-                let is_float = matches!(l, Value::F64(_)) || matches!(r, Value::F64(_));
-                if is_float {
-                    let lf = l.as_f64().unwrap_or(0.0);
-                    let rf = r.as_f64().unwrap_or(0.0);
-                    return match op {
-                        BinOp::Eq => Ok(Value::Bool((lf - rf).abs() < 1e-12)),
-                        BinOp::Ne => Ok(Value::Bool((lf - rf).abs() >= 1e-12)),
-                        BinOp::Lt => Ok(Value::Bool(lf < rf)),
-                        BinOp::Le => Ok(Value::Bool(lf <= rf)),
-                        BinOp::Gt => Ok(Value::Bool(lf > rf)),
-                        BinOp::Ge => Ok(Value::Bool(lf >= rf)),
-                        BinOp::Add => Ok(Value::F64(lf + rf)),
-                        BinOp::Sub => Ok(Value::F64(lf - rf)),
-                        BinOp::Mul => Ok(Value::F64(lf * rf)),
-                        BinOp::Div => Ok(Value::F64(lf / rf)),
-                        BinOp::Mod => Ok(Value::F64(lf % rf)),
-                        _ => Err(RuntimeFault::RuntimeError(format!(
-                            "unsupported float op {}",
-                            op.as_str()
-                        ))),
-                    };
-                }
-                match op {
-                    BinOp::Eq => Ok(Value::Bool(values_eq(&l, &r))),
-                    BinOp::Ne => Ok(Value::Bool(!values_eq(&l, &r))),
-                    BinOp::Lt => Ok(Value::Bool(l.as_i128() < r.as_i128())),
-                    BinOp::Le => Ok(Value::Bool(l.as_i128() <= r.as_i128())),
-                    BinOp::Gt => Ok(Value::Bool(l.as_i128() > r.as_i128())),
-                    BinOp::Ge => Ok(Value::Bool(l.as_i128() >= r.as_i128())),
-                    BinOp::Add => eval_arith_add(&l, &r, &expr_str),
-                    BinOp::Sub => eval_arith_sub(&l, &r, &expr_str),
-                    BinOp::Mul => eval_arith_mul(&l, &r, &expr_str),
-                    BinOp::Div => eval_arith_div(&l, &r, &expr_str),
-                    BinOp::Mod => eval_arith_mod(&l, &r, &expr_str),
-                    BinOp::BitAnd => {
-                        let a = l.as_i128().unwrap_or(0) as u64;
-                        let b = r.as_i128().unwrap_or(0) as u64;
-                        Ok(Value::U64(a & b))
-                    }
-                    BinOp::BitOr => {
-                        let a = l.as_i128().unwrap_or(0) as u64;
-                        let b = r.as_i128().unwrap_or(0) as u64;
-                        Ok(Value::U64(a | b))
-                    }
-                    BinOp::BitXor => {
-                        let a = l.as_i128().unwrap_or(0) as u64;
-                        let b = r.as_i128().unwrap_or(0) as u64;
-                        Ok(Value::U64(a ^ b))
-                    }
-                    BinOp::Shl => {
-                        let a = l.as_i128().unwrap_or(0) as u64;
-                        let b = (r.as_i128().unwrap_or(0) as u32) & 63;
-                        Ok(Value::U64(a.wrapping_shl(b)))
-                    }
-                    BinOp::Shr => {
-                        let a = l.as_i128().unwrap_or(0) as u64;
-                        let b = (r.as_i128().unwrap_or(0) as u32) & 63;
-                        Ok(Value::U64(a.wrapping_shr(b)))
-                    }
-                    _ => unreachable!(),
-                }
+                self.eval_binary(*op, lhs, rhs, expr, env, old_env, old_tables)
             }
             Expr::FieldAccess {
                 expr: inner, field, ..
@@ -616,469 +561,14 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Variant(typestate.clone(), variant.clone(), map))
             }
             Expr::Call { callee, args, .. } => {
-                if (callee == "secret" || callee == "taint") && args.len() == 1 {
-                    return self.eval_expr(&args[0].expr, env, old_env, old_tables);
-                }
-                if callee == "assert" && args.len() == 1 {
-                    let v = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
-                    if v.as_bool() != Some(true) {
-                        return Err(RuntimeFault::AssertionFailed(fmt::format_expr(
-                            &args[0].expr,
-                        )));
-                    }
-                    return Ok(Value::Unit);
-                }
-                if callee == "assert_eq" && args.len() == 2 {
-                    let a = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
-                    let b = self.eval_expr(&args[1].expr, env, old_env, old_tables)?;
-                    if !values_eq(&a, &b) {
-                        return Err(RuntimeFault::AssertionFailed(format!(
-                            "assert_eq failed: left = {}, right = {}",
-                            a.display(),
-                            b.display()
-                        )));
-                    }
-                    return Ok(Value::Unit);
-                }
-                let mut evaluated = Vec::with_capacity(args.len());
-                let mut mut_targets: Vec<(usize, Option<String>)> = Vec::new();
-                for (idx, a) in args.iter().enumerate() {
-                    evaluated.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
-                    if a.mode == ParamMode::Mut {
-                        if let Expr::Var(vname, _) = &a.expr {
-                            mut_targets.push((idx, Some(vname.clone())));
-                        }
-                    }
-                }
-                if !self.fns.contains_key(callee.as_str()) {
-                    // Built-in deterministic interpreter shims for standard C `extern fn`s
-                    if callee == "labs" || callee == "abs" {
-                        let v = evaluated.first().and_then(|x| x.as_i128()).unwrap_or(0);
-                        return Ok(Value::I64(v.unsigned_abs() as i64));
-                    }
-                }
-                let res = self.call_fn(callee, &mut evaluated)?;
-                for (idx, vopt) in mut_targets {
-                    if let Some(vname) = vopt {
-                        env.insert(vname, evaluated[idx].clone());
-                    }
-                }
-                Ok(res)
+                self.eval_call(callee, args, env, old_env, old_tables)
             }
             Expr::MethodCall {
                 receiver,
                 method,
                 args,
                 ..
-            } => {
-                // Declarative columnar ops pass column name as first ident arg
-                if self.tables_def.contains_key(receiver.as_str())
-                    && matches!(
-                        method.as_str(),
-                        "sum" | "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply"
-                    )
-                {
-                    let col_name = match args.first().map(|a| &a.expr) {
-                        Some(Expr::Var(n, _)) => n.clone(),
-                        _ => return Err(RuntimeFault::RuntimeError("expected column name".into())),
-                    };
-                    match method.as_str() {
-                        "sum" => {
-                            let mut total: u64 = 0;
-                            if let Some(rows) = self.world.tables.get(receiver) {
-                                for r in rows {
-                                    let v = r.get(&col_name).and_then(|x| x.as_i128()).unwrap_or(0)
-                                        as u64;
-                                    total = total.wrapping_add(v);
-                                }
-                            }
-                            return Ok(Value::U64(total));
-                        }
-                        "add_all" => {
-                            let delta = self
-                                .eval_expr(&args[1].expr, env, old_env, old_tables)?
-                                .as_i128()
-                                .unwrap_or(0) as u64;
-                            if let Some(rows) = self.world.tables.get_mut(receiver) {
-                                for r in rows {
-                                    if let Some(Value::U64(v)) = r.get_mut(&col_name) {
-                                        *v = v.wrapping_add(delta);
-                                    }
-                                }
-                            }
-                            return Ok(Value::Unit);
-                        }
-                        "map_gpu" => {
-                            let mul = self
-                                .eval_expr(&args[1].expr, env, old_env, old_tables)?
-                                .as_i128()
-                                .unwrap_or(1) as u64;
-                            let add = self
-                                .eval_expr(&args[2].expr, env, old_env, old_tables)?
-                                .as_i128()
-                                .unwrap_or(0) as u64;
-                            if let Some(rows) = self.world.tables.get_mut(receiver) {
-                                for r in rows {
-                                    if let Some(Value::U64(v)) = r.get_mut(&col_name) {
-                                        *v = v.wrapping_mul(mul).wrapping_add(add);
-                                    }
-                                }
-                            }
-                            return Ok(Value::Unit);
-                        }
-                        "map_reduce_sum_gpu" => {
-                            let mul = self
-                                .eval_expr(&args[1].expr, env, old_env, old_tables)?
-                                .as_i128()
-                                .unwrap_or(1) as u64;
-                            let add = self
-                                .eval_expr(&args[2].expr, env, old_env, old_tables)?
-                                .as_i128()
-                                .unwrap_or(0) as u64;
-                            let mut total: u64 = 0;
-                            if let Some(rows) = self.world.tables.get_mut(receiver) {
-                                for r in rows {
-                                    if let Some(Value::U64(v)) = r.get_mut(&col_name) {
-                                        *v = v.wrapping_mul(mul).wrapping_add(add);
-                                        total = total.wrapping_add(*v);
-                                    }
-                                }
-                            }
-                            return Ok(Value::U64(total));
-                        }
-                        "gpu_apply" => {
-                            let gpu_fn = match args.get(1).map(|a| &a.expr) {
-                                Some(Expr::Var(n, _)) => n.clone(),
-                                _ => {
-                                    return Err(RuntimeFault::RuntimeError(
-                                        "gpu_apply expects @gpu fn name".into(),
-                                    ))
-                                }
-                            };
-                            let extra_arg = if let Some(a2) = args.get(2) {
-                                Some(self.eval_expr(&a2.expr, env, old_env, old_tables)?)
-                            } else {
-                                None
-                            };
-                            let n = self
-                                .world
-                                .tables
-                                .get(receiver)
-                                .map(|r| r.len())
-                                .unwrap_or(0);
-                            for idx in 0..n {
-                                let cur_val = self.world.tables[receiver][idx]
-                                    .get(&col_name)
-                                    .cloned()
-                                    .unwrap_or(Value::U64(0));
-                                let mut cargs = match &extra_arg {
-                                    Some(ea) => vec![cur_val, ea.clone()],
-                                    None => vec![cur_val],
-                                };
-                                let new_val = self.call_fn(&gpu_fn, &mut cargs)?;
-                                if let Some(rows) = self.world.tables.get_mut(receiver) {
-                                    rows[idx].insert(col_name.clone(), new_val);
-                                }
-                            }
-                            return Ok(Value::Unit);
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-                let mut eval_args = Vec::new();
-                for a in args {
-                    eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
-                }
-                match (receiver.as_str(), method.as_str()) {
-                    ("Str", "len") => {
-                        let s = match eval_args.first() {
-                            Some(Value::Str(s)) => s.len() as u64,
-                            _ => 0,
-                        };
-                        Ok(Value::U64(s))
-                    }
-                    ("Str", "byte_at") => {
-                        let b = match (eval_args.first(), eval_args.get(1)) {
-                            (Some(Value::Str(s)), Some(v)) => {
-                                let idx = v.as_i128().unwrap_or(0) as usize;
-                                s.as_bytes().get(idx).copied().unwrap_or(0) as u64
-                            }
-                            _ => 0,
-                        };
-                        Ok(Value::U64(b))
-                    }
-                    ("Str", "eq_slice") => {
-                        let ok = match (
-                            eval_args.first(),
-                            eval_args.get(1),
-                            eval_args.get(2),
-                            eval_args.get(3),
-                        ) {
-                            (Some(Value::Str(src)), Some(st), Some(ln), Some(Value::Str(lit))) => {
-                                let s = st.as_i128().unwrap_or(0) as usize;
-                                let l = ln.as_i128().unwrap_or(0) as usize;
-                                src.as_bytes()
-                                    .get(s..s.saturating_add(l))
-                                    .map(|sl| sl == lit.as_bytes())
-                                    .unwrap_or(false)
-                            }
-                            _ => false,
-                        };
-                        Ok(Value::Bool(ok))
-                    }
-                    ("Str", "slice_eq") => {
-                        let ok = match (
-                            eval_args.first(),
-                            eval_args.get(1),
-                            eval_args.get(2),
-                            eval_args.get(3),
-                            eval_args.get(4),
-                        ) {
-                            (Some(Value::Str(src)), Some(s1), Some(l1), Some(s2), Some(l2)) => {
-                                let a = s1.as_i128().unwrap_or(0) as usize;
-                                let al = l1.as_i128().unwrap_or(0) as usize;
-                                let b = s2.as_i128().unwrap_or(0) as usize;
-                                let bl = l2.as_i128().unwrap_or(0) as usize;
-                                match (
-                                    src.as_bytes().get(a..a.saturating_add(al)),
-                                    src.as_bytes().get(b..b.saturating_add(bl)),
-                                ) {
-                                    (Some(x), Some(y)) => x == y,
-                                    _ => false,
-                                }
-                            }
-                            _ => false,
-                        };
-                        Ok(Value::Bool(ok))
-                    }
-                    ("Io", "argc") => Ok(Value::U64(self.world.cli_args.len() as u64)),
-                    ("Io", "arg") => {
-                        let idx = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
-                        Ok(Value::Str(
-                            self.world.cli_args.get(idx).cloned().unwrap_or_default(),
-                        ))
-                    }
-                    ("Io", "read_file") => {
-                        let p = match eval_args.first() {
-                            Some(Value::Str(s)) => s.as_str(),
-                            _ => "",
-                        };
-                        Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
-                    }
-                    ("Io", "read_sibling") => {
-                        if let (Some(Value::Str(bp)), Some(Value::Str(src)), Some(st), Some(ln)) = (
-                            eval_args.first(),
-                            eval_args.get(1),
-                            eval_args.get(2),
-                            eval_args.get(3),
-                        ) {
-                            let s = st.as_i128().unwrap_or(0) as usize;
-                            let l = ln.as_i128().unwrap_or(0) as usize;
-                            let name = src.get(s..s.saturating_add(l)).unwrap_or("");
-                            let dir = std::path::Path::new(bp)
-                                .parent()
-                                .unwrap_or_else(|| std::path::Path::new(""));
-                            let p = dir.join(format!("{}.ax", name));
-                            Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
-                        } else {
-                            Ok(Value::Str(String::new()))
-                        }
-                    }
-                    ("Io", "check_z3_buf") => Ok(Value::U64(2)),
-                    ("Out", "reset") => {
-                        self.world.out_buf.clear();
-                        Ok(Value::Unit)
-                    }
-                    ("Out", "str") => {
-                        if let Some(Value::Str(s)) = eval_args.first() {
-                            self.world.out_buf.push_str(s);
-                        }
-                        Ok(Value::Unit)
-                    }
-                    ("Out", "u64") => {
-                        let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                        self.world.out_buf.push_str(&v.to_string());
-                        Ok(Value::Unit)
-                    }
-                    ("Out", "byte") => {
-                        let b = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u8;
-                        self.world.out_buf.push(b as char);
-                        Ok(Value::Unit)
-                    }
-                    ("Out", "snapshot") => Ok(Value::Str(self.world.out_buf.clone())),
-                    ("Out", "sign_macho") => Ok(Value::Unit),
-                    ("Out", "slice") => {
-                        if let (Some(Value::Str(src)), Some(st), Some(ln)) =
-                            (eval_args.first(), eval_args.get(1), eval_args.get(2))
-                        {
-                            let s = st.as_i128().unwrap_or(0) as usize;
-                            let l = ln.as_i128().unwrap_or(0) as usize;
-                            if let Some(sub) = src.get(s..s.saturating_add(l)) {
-                                self.world.out_buf.push_str(sub);
-                            }
-                        }
-                        Ok(Value::Unit)
-                    }
-                    ("Out", "len") => Ok(Value::U64(self.world.out_buf.len() as u64)),
-                    ("Out", "write_file") | ("Out", "write_exec_file") => {
-                        let ok = match eval_args.first() {
-                            Some(Value::Str(p)) => std::fs::write(p, &self.world.out_buf).is_ok(),
-                            _ => false,
-                        };
-                        Ok(Value::Bool(ok))
-                    }
-                    (tbl, "clear") if self.tables_def.contains_key(tbl) => {
-                        if let Some(rows) = self.world.tables.get_mut(tbl) {
-                            rows.clear();
-                        }
-                        Ok(Value::Unit)
-                    }
-                    ("Clock", "now") => Ok(Value::U64(self.world.now())),
-                    ("Clock", "elapsed_us") => Ok(Value::U64(self.world.now())),
-                    ("Net", "node_id") => Ok(Value::U64(self.world.node_id)),
-                    ("Net", "send") if eval_args.len() >= 3 => {
-                        let dst = eval_args[0].as_i128().unwrap_or(0) as u64;
-                        let kind = eval_args[1].as_i128().unwrap_or(0) as u64;
-                        let payload = eval_args[2].as_i128().unwrap_or(0) as u64;
-                        let msg_id = if let Some(a3) = eval_args.get(3) {
-                            a3.as_i128().unwrap_or(0) as u64
-                        } else {
-                            let id = self.world.next_msg_id;
-                            self.world.next_msg_id += 1;
-                            (self.world.node_id << 32) | id
-                        };
-                        self.world.outbox.push(NetMessage {
-                            src: self.world.node_id,
-                            dst,
-                            kind,
-                            payload,
-                            msg_id,
-                        });
-                        Ok(Value::Unit)
-                    }
-                    ("Rand", "next_u64") => Ok(Value::U64(self.world.next_u64())),
-                    ("Rand", "range") if eval_args.len() == 2 => {
-                        let lo = eval_args[0].as_i128().unwrap_or(0) as u64;
-                        let hi = eval_args[1].as_i128().unwrap_or(1) as u64;
-                        let span = hi.saturating_sub(lo).max(1);
-                        Ok(Value::U64(lo + (self.world.next_u64() % span)))
-                    }
-                    ("Console", "print") => {
-                        let line = eval_args
-                            .iter()
-                            .map(|v| match v {
-                                Value::Str(s) => s.clone(),
-                                other => other.display(),
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        self.world.console_out.push(line);
-                        Ok(Value::Unit)
-                    }
-                    ("AuditLog", "record") => {
-                        let entry = eval_args
-                            .iter()
-                            .map(|v| v.display())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        self.world.audit_log.push(entry);
-                        Ok(Value::U64(self.world.audit_log.len() as u64))
-                    }
-                    (tbl, "insert") if self.tables_def.contains_key(tbl) => {
-                        let tdef = self.tables_def[tbl];
-                        let row = if eval_args.len() == 1 {
-                            if let Value::Struct(_, fs) = &eval_args[0] {
-                                fs.clone()
-                            } else {
-                                let mut m = BTreeMap::new();
-                                if let Some(f0) = tdef.fields.first() {
-                                    m.insert(f0.name.clone(), eval_args[0].clone());
-                                }
-                                m
-                            }
-                        } else {
-                            let mut m = BTreeMap::new();
-                            for (fdef, val) in tdef.fields.iter().zip(eval_args) {
-                                m.insert(fdef.name.clone(), val);
-                            }
-                            m
-                        };
-                        let rows = self.world.tables.entry(tbl.to_string()).or_default();
-                        let id = rows.len() as u64;
-                        rows.push(row);
-                        Ok(Value::Key(tbl.to_string(), id))
-                    }
-                    (tbl, "len") if self.tables_def.contains_key(tbl) => {
-                        let n = self.world.tables.get(tbl).map(|r| r.len()).unwrap_or(0);
-                        Ok(Value::U64(n as u64))
-                    }
-                    (tbl, "reserve") if self.tables_def.contains_key(tbl) => {
-                        let cap = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
-                        self.world
-                            .tables
-                            .entry(tbl.to_string())
-                            .or_default()
-                            .reserve(cap);
-                        Ok(Value::Unit)
-                    }
-                    (tbl, "fill_seq") if self.tables_def.contains_key(tbl) => {
-                        let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                        let start = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                        let tdef = self.tables_def[tbl];
-                        let rows = self.world.tables.entry(tbl.to_string()).or_default();
-                        rows.reserve(n as usize);
-                        for i in 0..n {
-                            let mut row = BTreeMap::new();
-                            for col in &tdef.fields {
-                                let v = match col.ty {
-                                    TypeExpr::Str => Value::Str(String::new()),
-                                    TypeExpr::Bool => Value::Bool(false),
-                                    _ => Value::U64(start + i),
-                                };
-                                row.insert(col.name.clone(), v);
-                            }
-                            rows.push(row);
-                        }
-                        Ok(Value::Unit)
-                    }
-                    ("Gpu", "matmul_f32") => {
-                        let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
-                        // Deterministic reference checksum matching Metal simdgroup_float8x8 kernel
-                        let mut sum = 0.0f64;
-                        for i in 0..n {
-                            for k in 0..n {
-                                let a = (((i + k) % 7) as f32) * 0.25f32;
-                                for j in 0..n {
-                                    let b = (((k + 2 * j) % 5) as f32) * 0.25f32;
-                                    sum += (a * b) as f64;
-                                }
-                            }
-                        }
-                        Ok(Value::F64(sum))
-                    }
-                    _ => {
-                        // Dynamic Algebraic Effect Handler dispatch!
-                        let matched_arm = self.handlers.iter().rev().find_map(|(eff, arms)| {
-                            if eff == receiver {
-                                arms.iter().find(|a| a.op_name == *method).cloned()
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(arm) = matched_arm {
-                            let mut arm_env = env.clone();
-                            for (pname, val) in arm.params.iter().zip(eval_args) {
-                                arm_env.insert(pname.clone(), val);
-                            }
-                            return self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
-                        }
-                        Err(RuntimeFault::RuntimeError(format!(
-                            "unsupported method call '{}.{}'",
-                            receiver, method
-                        )))
-                    }
-                }
-            }
+            } => self.eval_method_call(receiver, method, args, env, old_env, old_tables),
             Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
                 self.eval_expr(inner, env, old_env, old_tables)
             }
@@ -1138,6 +628,571 @@ impl<'a> Interpreter<'a> {
                 let res = self.eval_expr(body, env, old_env, old_tables);
                 self.handlers.pop();
                 res
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        expr: &Expr,
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        if op == BinOp::And {
+            let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+            if l.as_bool() == Some(false) {
+                return Ok(Value::Bool(false));
+            }
+            return self.eval_expr(rhs, env, old_env, old_tables);
+        }
+        if op == BinOp::Or {
+            let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+            if l.as_bool() == Some(true) {
+                return Ok(Value::Bool(true));
+            }
+            return self.eval_expr(rhs, env, old_env, old_tables);
+        }
+        let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+        let r = self.eval_expr(rhs, env, old_env, old_tables)?;
+        let is_float = matches!(l, Value::F64(_)) || matches!(r, Value::F64(_));
+        if is_float {
+            let lf = l.as_f64().unwrap_or(0.0);
+            let rf = r.as_f64().unwrap_or(0.0);
+            return match op {
+                BinOp::Eq => Ok(Value::Bool((lf - rf).abs() < 1e-12)),
+                BinOp::Ne => Ok(Value::Bool((lf - rf).abs() >= 1e-12)),
+                BinOp::Lt => Ok(Value::Bool(lf < rf)),
+                BinOp::Le => Ok(Value::Bool(lf <= rf)),
+                BinOp::Gt => Ok(Value::Bool(lf > rf)),
+                BinOp::Ge => Ok(Value::Bool(lf >= rf)),
+                BinOp::Add => Ok(Value::F64(lf + rf)),
+                BinOp::Sub => Ok(Value::F64(lf - rf)),
+                BinOp::Mul => Ok(Value::F64(lf * rf)),
+                BinOp::Div => Ok(Value::F64(lf / rf)),
+                BinOp::Mod => Ok(Value::F64(lf % rf)),
+                _ => Err(RuntimeFault::RuntimeError(format!(
+                    "unsupported float op {}",
+                    op.as_str()
+                ))),
+            };
+        }
+        match op {
+            BinOp::Eq => Ok(Value::Bool(values_eq(&l, &r))),
+            BinOp::Ne => Ok(Value::Bool(!values_eq(&l, &r))),
+            BinOp::Lt => Ok(Value::Bool(l.as_i128() < r.as_i128())),
+            BinOp::Le => Ok(Value::Bool(l.as_i128() <= r.as_i128())),
+            BinOp::Gt => Ok(Value::Bool(l.as_i128() > r.as_i128())),
+            BinOp::Ge => Ok(Value::Bool(l.as_i128() >= r.as_i128())),
+            BinOp::Add => eval_arith_add(&l, &r, &fmt::format_expr(expr)),
+            BinOp::Sub => eval_arith_sub(&l, &r, &fmt::format_expr(expr)),
+            BinOp::Mul => eval_arith_mul(&l, &r, &fmt::format_expr(expr)),
+            BinOp::Div => eval_arith_div(&l, &r, &fmt::format_expr(expr)),
+            BinOp::Mod => eval_arith_mod(&l, &r, &fmt::format_expr(expr)),
+            BinOp::BitAnd => {
+                let a = l.as_i128().unwrap_or(0) as u64;
+                let b = r.as_i128().unwrap_or(0) as u64;
+                Ok(Value::U64(a & b))
+            }
+            BinOp::BitOr => {
+                let a = l.as_i128().unwrap_or(0) as u64;
+                let b = r.as_i128().unwrap_or(0) as u64;
+                Ok(Value::U64(a | b))
+            }
+            BinOp::BitXor => {
+                let a = l.as_i128().unwrap_or(0) as u64;
+                let b = r.as_i128().unwrap_or(0) as u64;
+                Ok(Value::U64(a ^ b))
+            }
+            BinOp::Shl => {
+                let a = l.as_i128().unwrap_or(0) as u64;
+                let b = (r.as_i128().unwrap_or(0) as u32) & 63;
+                Ok(Value::U64(a.wrapping_shl(b)))
+            }
+            BinOp::Shr => {
+                let a = l.as_i128().unwrap_or(0) as u64;
+                let b = (r.as_i128().unwrap_or(0) as u32) & 63;
+                Ok(Value::U64(a.wrapping_shr(b)))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_call(
+        &mut self,
+        callee: &str,
+        args: &[CallArg],
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        if (callee == "secret" || callee == "taint") && args.len() == 1 {
+            return self.eval_expr(&args[0].expr, env, old_env, old_tables);
+        }
+        if callee == "assert" && args.len() == 1 {
+            let v = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
+            if v.as_bool() != Some(true) {
+                return Err(RuntimeFault::AssertionFailed(fmt::format_expr(
+                    &args[0].expr,
+                )));
+            }
+            return Ok(Value::Unit);
+        }
+        if callee == "assert_eq" && args.len() == 2 {
+            let a = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
+            let b = self.eval_expr(&args[1].expr, env, old_env, old_tables)?;
+            if !values_eq(&a, &b) {
+                return Err(RuntimeFault::AssertionFailed(format!(
+                    "assert_eq failed: left = {}, right = {}",
+                    a.display(),
+                    b.display()
+                )));
+            }
+            return Ok(Value::Unit);
+        }
+        let mut evaluated = Vec::with_capacity(args.len());
+        let mut mut_targets: Vec<(usize, Option<String>)> = Vec::new();
+        for (idx, a) in args.iter().enumerate() {
+            evaluated.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+            if a.mode == ParamMode::Mut {
+                if let Expr::Var(vname, _) = &a.expr {
+                    mut_targets.push((idx, Some(vname.clone())));
+                }
+            }
+        }
+        if !self.fns.contains_key(callee) && (callee == "labs" || callee == "abs") {
+            let v = evaluated.first().and_then(|x| x.as_i128()).unwrap_or(0);
+            return Ok(Value::I64(v.unsigned_abs() as i64));
+        }
+        let res = self.call_fn(callee, &mut evaluated)?;
+        for (idx, vopt) in mut_targets {
+            if let Some(vname) = vopt {
+                env.insert(vname, evaluated[idx].clone());
+            }
+        }
+        Ok(res)
+    }
+
+    #[inline(never)]
+    fn eval_method_call(
+        &mut self,
+        receiver: &str,
+        method: &str,
+        args: &[CallArg],
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        // Declarative columnar ops pass column name as first ident arg
+        if self.tables_def.contains_key(receiver)
+            && matches!(
+                method,
+                "sum" | "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply"
+            )
+        {
+            let col_name = match args.first().map(|a| &a.expr) {
+                Some(Expr::Var(n, _)) => n.clone(),
+                _ => return Err(RuntimeFault::RuntimeError("expected column name".into())),
+            };
+            match method {
+                "sum" => {
+                    let mut total: u64 = 0;
+                    if let Some(rows) = self.world.tables.get(receiver) {
+                        for r in rows {
+                            let v = r.get(&col_name).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            total = total.wrapping_add(v);
+                        }
+                    }
+                    return Ok(Value::U64(total));
+                }
+                "add_all" => {
+                    let delta = self
+                        .eval_expr(&args[1].expr, env, old_env, old_tables)?
+                        .as_i128()
+                        .unwrap_or(0) as u64;
+                    if let Some(rows) = self.world.tables.get_mut(receiver) {
+                        for r in rows {
+                            if let Some(Value::U64(v)) = r.get_mut(&col_name) {
+                                *v = v.wrapping_add(delta);
+                            }
+                        }
+                    }
+                    return Ok(Value::Unit);
+                }
+                "map_gpu" => {
+                    let mul = self
+                        .eval_expr(&args[1].expr, env, old_env, old_tables)?
+                        .as_i128()
+                        .unwrap_or(1) as u64;
+                    let add = self
+                        .eval_expr(&args[2].expr, env, old_env, old_tables)?
+                        .as_i128()
+                        .unwrap_or(0) as u64;
+                    if let Some(rows) = self.world.tables.get_mut(receiver) {
+                        for r in rows {
+                            if let Some(Value::U64(v)) = r.get_mut(&col_name) {
+                                *v = v.wrapping_mul(mul).wrapping_add(add);
+                            }
+                        }
+                    }
+                    return Ok(Value::Unit);
+                }
+                "map_reduce_sum_gpu" => {
+                    let mul = self
+                        .eval_expr(&args[1].expr, env, old_env, old_tables)?
+                        .as_i128()
+                        .unwrap_or(1) as u64;
+                    let add = self
+                        .eval_expr(&args[2].expr, env, old_env, old_tables)?
+                        .as_i128()
+                        .unwrap_or(0) as u64;
+                    let mut total: u64 = 0;
+                    if let Some(rows) = self.world.tables.get_mut(receiver) {
+                        for r in rows {
+                            if let Some(Value::U64(v)) = r.get_mut(&col_name) {
+                                *v = v.wrapping_mul(mul).wrapping_add(add);
+                                total = total.wrapping_add(*v);
+                            }
+                        }
+                    }
+                    return Ok(Value::U64(total));
+                }
+                "gpu_apply" => {
+                    let gpu_fn = match args.get(1).map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => {
+                            return Err(RuntimeFault::RuntimeError(
+                                "gpu_apply expects @gpu fn name".into(),
+                            ))
+                        }
+                    };
+                    let extra_arg = if let Some(a2) = args.get(2) {
+                        Some(self.eval_expr(&a2.expr, env, old_env, old_tables)?)
+                    } else {
+                        None
+                    };
+                    let n = self
+                        .world
+                        .tables
+                        .get(receiver)
+                        .map(|r| r.len())
+                        .unwrap_or(0);
+                    for idx in 0..n {
+                        let cur_val = self.world.tables[receiver][idx]
+                            .get(&col_name)
+                            .cloned()
+                            .unwrap_or(Value::U64(0));
+                        let mut cargs = match &extra_arg {
+                            Some(ea) => vec![cur_val, ea.clone()],
+                            None => vec![cur_val],
+                        };
+                        let new_val = self.call_fn(&gpu_fn, &mut cargs)?;
+                        if let Some(rows) = self.world.tables.get_mut(receiver) {
+                            rows[idx].insert(col_name.clone(), new_val);
+                        }
+                    }
+                    return Ok(Value::Unit);
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut eval_args = Vec::new();
+        for a in args {
+            eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+        }
+        match (receiver, method) {
+            ("Str", "len") => {
+                let s = match eval_args.first() {
+                    Some(Value::Str(s)) => s.len() as u64,
+                    _ => 0,
+                };
+                Ok(Value::U64(s))
+            }
+            ("Str", "byte_at") => {
+                let b = match (eval_args.first(), eval_args.get(1)) {
+                    (Some(Value::Str(s)), Some(v)) => {
+                        let idx = v.as_i128().unwrap_or(0) as usize;
+                        s.as_bytes().get(idx).copied().unwrap_or(0) as u64
+                    }
+                    _ => 0,
+                };
+                Ok(Value::U64(b))
+            }
+            ("Str", "eq_slice") => {
+                let ok = match (
+                    eval_args.first(),
+                    eval_args.get(1),
+                    eval_args.get(2),
+                    eval_args.get(3),
+                ) {
+                    (Some(Value::Str(src)), Some(st), Some(ln), Some(Value::Str(lit))) => {
+                        let s = st.as_i128().unwrap_or(0) as usize;
+                        let l = ln.as_i128().unwrap_or(0) as usize;
+                        src.as_bytes()
+                            .get(s..s.saturating_add(l))
+                            .map(|sl| sl == lit.as_bytes())
+                            .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                Ok(Value::Bool(ok))
+            }
+            ("Str", "slice_eq") => {
+                let ok = match (
+                    eval_args.first(),
+                    eval_args.get(1),
+                    eval_args.get(2),
+                    eval_args.get(3),
+                    eval_args.get(4),
+                ) {
+                    (Some(Value::Str(src)), Some(s1), Some(l1), Some(s2), Some(l2)) => {
+                        let a = s1.as_i128().unwrap_or(0) as usize;
+                        let al = l1.as_i128().unwrap_or(0) as usize;
+                        let b = s2.as_i128().unwrap_or(0) as usize;
+                        let bl = l2.as_i128().unwrap_or(0) as usize;
+                        match (
+                            src.as_bytes().get(a..a.saturating_add(al)),
+                            src.as_bytes().get(b..b.saturating_add(bl)),
+                        ) {
+                            (Some(x), Some(y)) => x == y,
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                Ok(Value::Bool(ok))
+            }
+            ("Io", "argc") => Ok(Value::U64(self.world.cli_args.len() as u64)),
+            ("Io", "arg") => {
+                let idx = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                Ok(Value::Str(
+                    self.world.cli_args.get(idx).cloned().unwrap_or_default(),
+                ))
+            }
+            ("Io", "read_file") => {
+                let p = match eval_args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
+            }
+            ("Io", "read_sibling") => {
+                if let (Some(Value::Str(bp)), Some(Value::Str(src)), Some(st), Some(ln)) = (
+                    eval_args.first(),
+                    eval_args.get(1),
+                    eval_args.get(2),
+                    eval_args.get(3),
+                ) {
+                    let s = st.as_i128().unwrap_or(0) as usize;
+                    let l = ln.as_i128().unwrap_or(0) as usize;
+                    let name = src.get(s..s.saturating_add(l)).unwrap_or("");
+                    let dir = std::path::Path::new(bp)
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new(""));
+                    let p = dir.join(format!("{}.ax", name));
+                    Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
+                } else {
+                    Ok(Value::Str(String::new()))
+                }
+            }
+            ("Io", "check_z3_buf") => Ok(Value::U64(2)),
+            ("Out", "reset") => {
+                self.world.out_buf.clear();
+                Ok(Value::Unit)
+            }
+            ("Out", "str") => {
+                if let Some(Value::Str(s)) = eval_args.first() {
+                    self.world.out_buf.push_str(s);
+                }
+                Ok(Value::Unit)
+            }
+            ("Out", "u64") => {
+                let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                self.world.out_buf.push_str(&v.to_string());
+                Ok(Value::Unit)
+            }
+            ("Out", "byte") => {
+                let b = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u8;
+                self.world.out_buf.push(b as char);
+                Ok(Value::Unit)
+            }
+            ("Out", "snapshot") => Ok(Value::Str(self.world.out_buf.clone())),
+            ("Out", "sign_macho") => Ok(Value::Unit),
+            ("Out", "slice") => {
+                if let (Some(Value::Str(src)), Some(st), Some(ln)) =
+                    (eval_args.first(), eval_args.get(1), eval_args.get(2))
+                {
+                    let s = st.as_i128().unwrap_or(0) as usize;
+                    let l = ln.as_i128().unwrap_or(0) as usize;
+                    if let Some(sub) = src.get(s..s.saturating_add(l)) {
+                        self.world.out_buf.push_str(sub);
+                    }
+                }
+                Ok(Value::Unit)
+            }
+            ("Out", "len") => Ok(Value::U64(self.world.out_buf.len() as u64)),
+            ("Out", "write_file") | ("Out", "write_exec_file") => {
+                let ok = match eval_args.first() {
+                    Some(Value::Str(p)) => std::fs::write(p, &self.world.out_buf).is_ok(),
+                    _ => false,
+                };
+                Ok(Value::Bool(ok))
+            }
+            (tbl, "clear") if self.tables_def.contains_key(tbl) => {
+                if let Some(rows) = self.world.tables.get_mut(tbl) {
+                    rows.clear();
+                }
+                Ok(Value::Unit)
+            }
+            ("Clock", "now") => Ok(Value::U64(self.world.now())),
+            ("Clock", "elapsed_us") => Ok(Value::U64(self.world.now())),
+            ("Net", "node_id") => Ok(Value::U64(self.world.node_id)),
+            ("Net", "send") if eval_args.len() >= 3 => {
+                let dst = eval_args[0].as_i128().unwrap_or(0) as u64;
+                let kind = eval_args[1].as_i128().unwrap_or(0) as u64;
+                let payload = eval_args[2].as_i128().unwrap_or(0) as u64;
+                let msg_id = if let Some(a3) = eval_args.get(3) {
+                    a3.as_i128().unwrap_or(0) as u64
+                } else {
+                    let id = self.world.next_msg_id;
+                    self.world.next_msg_id += 1;
+                    (self.world.node_id << 32) | id
+                };
+                self.world.outbox.push(NetMessage {
+                    src: self.world.node_id,
+                    dst,
+                    kind,
+                    payload,
+                    msg_id,
+                });
+                Ok(Value::Unit)
+            }
+            ("Rand", "next_u64") => Ok(Value::U64(self.world.next_u64())),
+            ("Rand", "range") if eval_args.len() == 2 => {
+                let lo = eval_args[0].as_i128().unwrap_or(0) as u64;
+                let hi = eval_args[1].as_i128().unwrap_or(1) as u64;
+                let span = hi.saturating_sub(lo).max(1);
+                Ok(Value::U64(lo + (self.world.next_u64() % span)))
+            }
+            ("Console", "print") => {
+                let line = eval_args
+                    .iter()
+                    .map(|v| match v {
+                        Value::Str(s) => s.clone(),
+                        other => other.display(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.world.console_out.push(line);
+                Ok(Value::Unit)
+            }
+            ("AuditLog", "record") => {
+                let entry = eval_args
+                    .iter()
+                    .map(|v| v.display())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.world.audit_log.push(entry);
+                Ok(Value::U64(self.world.audit_log.len() as u64))
+            }
+            (tbl, "insert") if self.tables_def.contains_key(tbl) => {
+                let tdef = self.tables_def[tbl];
+                let row = if eval_args.len() == 1 {
+                    if let Value::Struct(_, fs) = &eval_args[0] {
+                        fs.clone()
+                    } else {
+                        let mut m = BTreeMap::new();
+                        if let Some(f0) = tdef.fields.first() {
+                            m.insert(f0.name.clone(), eval_args[0].clone());
+                        }
+                        m
+                    }
+                } else {
+                    let mut m = BTreeMap::new();
+                    for (fdef, val) in tdef.fields.iter().zip(eval_args) {
+                        m.insert(fdef.name.clone(), val);
+                    }
+                    m
+                };
+                let rows = self.world.tables.entry(tbl.to_string()).or_default();
+                let id = rows.len() as u64;
+                rows.push(row);
+                Ok(Value::Key(tbl.to_string(), id))
+            }
+            (tbl, "len") if self.tables_def.contains_key(tbl) => {
+                let n = self.world.tables.get(tbl).map(|r| r.len()).unwrap_or(0);
+                Ok(Value::U64(n as u64))
+            }
+            (tbl, "reserve") if self.tables_def.contains_key(tbl) => {
+                let cap = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                self.world
+                    .tables
+                    .entry(tbl.to_string())
+                    .or_default()
+                    .reserve(cap);
+                Ok(Value::Unit)
+            }
+            (tbl, "fill_seq") if self.tables_def.contains_key(tbl) => {
+                let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let start = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let tdef = self.tables_def[tbl];
+                let rows = self.world.tables.entry(tbl.to_string()).or_default();
+                rows.reserve(n as usize);
+                for i in 0..n {
+                    let mut row = BTreeMap::new();
+                    for col in &tdef.fields {
+                        let v = match col.ty {
+                            TypeExpr::Str => Value::Str(String::new()),
+                            TypeExpr::Bool => Value::Bool(false),
+                            _ => Value::U64(start + i),
+                        };
+                        row.insert(col.name.clone(), v);
+                    }
+                    rows.push(row);
+                }
+                Ok(Value::Unit)
+            }
+            ("Gpu", "matmul_f32") | ("Gpu", "matmul_f16") => {
+                let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                // Deterministic reference checksum matching Metal simdgroup_float8x8 kernel
+                let mut sum = 0.0f64;
+                for i in 0..n {
+                    for k in 0..n {
+                        let a = (((i + k) % 7) as f32) * 0.25f32;
+                        for j in 0..n {
+                            let b = (((k + 2 * j) % 5) as f32) * 0.25f32;
+                            sum += (a * b) as f64;
+                        }
+                    }
+                }
+                Ok(Value::F64(sum))
+            }
+            _ => {
+                // Dynamic Algebraic Effect Handler dispatch!
+                let matched_arm = self.handlers.iter().rev().find_map(|(eff, arms)| {
+                    if eff == receiver {
+                        arms.iter().find(|a| a.op_name == method).cloned()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(arm) = matched_arm {
+                    let mut arm_env = env.clone();
+                    for (pname, val) in arm.params.iter().zip(eval_args) {
+                        arm_env.insert(pname.clone(), val);
+                    }
+                    return self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
+                }
+                Err(RuntimeFault::RuntimeError(format!(
+                    "unsupported method call '{}.{}'",
+                    receiver, method
+                )))
             }
         }
     }

@@ -214,6 +214,7 @@ pub struct Param {
 pub struct FnDef {
     pub tier: Tier,
     pub reactive: bool,
+    pub memo: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub params: Vec<Param>,

@@ -180,6 +180,7 @@ impl EffectSpecializer {
                         let helper = FnDef {
                             tier: Tier::Shared,
                             reactive: false,
+                            memo: false,
                             name: helper_name.clone(),
                             type_params: Vec::new(),
                             params,

@@ -154,7 +154,24 @@ impl Parser {
     }
 
     fn parse_item(&mut self) -> Result<Item, ParseError> {
-        let tier = self.parse_tier_opt()?;
+        let mut tier = Tier::Shared;
+        let mut memo = false;
+        while let TokenKind::AtIdent(name) = self.peek().kind.clone() {
+            let span = self.bump().span;
+            match name.as_str() {
+                "server" => tier = Tier::Server,
+                "client" => tier = Tier::Client,
+                "edge" => tier = Tier::Edge,
+                "gpu" => tier = Tier::Gpu,
+                "memo" => memo = true,
+                _ => {
+                    return Err(ParseError {
+                        message: format!("unknown annotation '@{}'", name),
+                        span,
+                    });
+                }
+            }
+        }
         let durable = self.eat(&TokenKind::Durable);
         let reactive = self.eat(&TokenKind::Reactive);
 
@@ -205,7 +222,7 @@ impl Parser {
                         span: self.peek().span,
                     });
                 }
-                Ok(Item::Fn(self.parse_fn(tier, reactive)?))
+                Ok(Item::Fn(self.parse_fn(tier, reactive, memo)?))
             }
             _ => Err(ParseError {
                 message: format!(
@@ -471,7 +488,7 @@ impl Parser {
         })
     }
 
-    fn parse_fn(&mut self, tier: Tier, reactive: bool) -> Result<FnDef, ParseError> {
+    fn parse_fn(&mut self, tier: Tier, reactive: bool, memo: bool) -> Result<FnDef, ParseError> {
         let span = self.expect(&TokenKind::Fn, "'fn'")?.span;
         let (name, _) = self.expect_ident("function name")?;
         let mut type_params = Vec::new();
@@ -546,6 +563,7 @@ impl Parser {
         Ok(FnDef {
             tier,
             reactive,
+            memo,
             name,
             type_params,
             params,

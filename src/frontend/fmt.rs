@@ -115,6 +115,9 @@ fn format_fn(f: &FnDef, include_body: bool) -> String {
         out.push_str(f.tier.as_str());
         out.push(' ');
     }
+    if f.memo {
+        out.push_str("@memo ");
+    }
     if f.reactive {
         out.push_str("reactive ");
     }

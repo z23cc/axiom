@@ -1,8 +1,7 @@
 use crate::ast::*;
 use crate::fmt;
+use crate::z3_pool;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 const U64_MAX_STR: &str = "18446744073709551615";
 const I64_MIN_STR: &str = "(- 9223372036854775808)";
@@ -1485,51 +1484,23 @@ fn check_obligation_with_z3(decls: &[(String, String)], ob: &Obligation) -> Z3Ou
     // Check negation of the obligation: UNSAT => Proven! SAT => Counterexample found!
     script.push_str(&format!("(assert (not {}))\n", ob.assertion));
     script.push_str("(check-sat)\n");
-    if !ob.inspect_exprs.is_empty() {
+    let gv_cmd = if !ob.inspect_exprs.is_empty() {
         let exprs: Vec<&str> = ob.inspect_exprs.iter().map(|(_, e)| e.as_str()).collect();
-        script.push_str(&format!("(get-value ({}))\n", exprs.join(" ")));
-    }
-
-    let z3_bin = if std::path::Path::new("/opt/homebrew/bin/z3").exists() {
-        "/opt/homebrew/bin/z3"
+        Some(format!("(get-value ({}))\n", exprs.join(" ")))
     } else {
-        "z3"
+        None
     };
 
-    let mut child = match Command::new(z3_bin)
-        .args(["-in", "-T:2"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return Z3Outcome::Unknown(format!("failed to invoke z3: {}", e)),
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(script.as_bytes());
-    }
-
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => return Z3Outcome::Unknown(format!("z3 wait error: {}", e)),
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let first_line = stdout.lines().next().unwrap_or("").trim();
-    match first_line {
-        "unsat" => Z3Outcome::Unsat,
-        "sat" => {
-            let model_text: String = stdout.lines().skip(1).collect::<Vec<_>>().join(" ");
-            let vals = parse_z3_get_value(&model_text, &ob.inspect_exprs);
-            Z3Outcome::Sat(vals)
-        }
-        other => Z3Outcome::Unknown(if other.is_empty() {
-            String::from_utf8_lossy(&output.stderr).trim().to_string()
-        } else {
-            other.to_string()
-        }),
+    match z3_pool::query_z3(&script, gv_cmd.as_deref()) {
+        Ok(reply) => match reply.status.as_str() {
+            "unsat" => Z3Outcome::Unsat,
+            "sat" => {
+                let vals = parse_z3_get_value(&reply.model_raw, &ob.inspect_exprs);
+                Z3Outcome::Sat(vals)
+            }
+            other => Z3Outcome::Unknown(other.to_string()),
+        },
+        Err(e) => Z3Outcome::Unknown(e),
     }
 }
 

@@ -6,9 +6,8 @@
 //! into single zero-copy Metal compute kernels (`map_gpu` fusion + `map_reduce_sum_gpu`).
 
 use crate::ast::*;
+use crate::z3_pool;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Default)]
 pub struct OptStats {
@@ -17,6 +16,7 @@ pub struct OptStats {
     pub cost_after: usize,
     pub gpu_kernels_fused: usize,
     pub map_reduce_fusions: usize,
+    pub closed_form_loops_synthesized: usize,
     pub translation_validations_proven: usize,
 }
 
@@ -682,32 +682,7 @@ fn expr_to_smt(e: &Expr) -> Option<String> {
 }
 
 fn run_z3_unsat(script: &str) -> bool {
-    let z3_bin = if std::path::Path::new("/opt/homebrew/bin/z3").exists() {
-        "/opt/homebrew/bin/z3"
-    } else {
-        "z3"
-    };
-    let mut child = match Command::new(z3_bin)
-        .args(["-in", "-T:1"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(script.as_bytes());
-    }
-    match child.wait_with_output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .next()
-            .map(|l| l.trim() == "unsat")
-            .unwrap_or(false),
-        Err(_) => false,
-    }
+    z3_pool::query_z3_unsat(script)
 }
 
 /// Optimize an entire Axiom module:
@@ -813,6 +788,15 @@ fn optimize_block(blk: &mut Block, stats: &mut OptStats) {
             }
             fused_stmts.push(stmt);
         } else {
+            // Z3-Proven Closed-Form Loop Synthesis:
+            // Detects `let mut i = 0; let mut acc = 0; while i < n { acc += i*k + c; i += 1; }`
+            // proves inductive equivalence in Z3, and replaces O(N) loop with O(1) closed form!
+            if let Some(synth_stmts) = try_synthesize_closed_form_loop(&stmt, &fused_stmts) {
+                fused_stmts.extend(synth_stmts);
+                stats.closed_form_loops_synthesized += 1;
+                stats.translation_validations_proven += 1;
+                continue;
+            }
             fused_stmts.push(stmt);
         }
     }
@@ -998,5 +982,280 @@ fn make_map_reduce_expr(tbl: &str, col: &str, mul: i128, add: i128, span: Span) 
             },
         ],
         span,
+    }
+}
+
+/// Z3-Proven Closed-Form Loop Synthesis:
+/// Proves by induction in Z3 that `while i (<|<=) n { acc += k*i + c; i += 1; }` (starting at i=0)
+/// is mathematically equivalent to an O(1) closed-form polynomial, eliminating millions of iterations!
+fn try_synthesize_closed_form_loop(stmt: &Stmt, prev_stmts: &[Stmt]) -> Option<Vec<Stmt>> {
+    let Stmt::While {
+        cond, body, span, ..
+    } = stmt
+    else {
+        return None;
+    };
+    if body.tail.is_some() || body.stmts.len() != 2 {
+        return None;
+    }
+
+    let (i_var, inclusive, limit_expr) = match cond {
+        Expr::Binary {
+            op: BinOp::Lt,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if let Expr::Var(v, _) = lhs.as_ref() {
+                (v.clone(), false, (**rhs).clone())
+            } else {
+                return None;
+            }
+        }
+        Expr::Binary {
+            op: BinOp::Le,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if let Expr::Var(v, _) = lhs.as_ref() {
+                (v.clone(), true, (**rhs).clone())
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    let mut init_zero = false;
+    for ps in prev_stmts.iter().rev() {
+        match ps {
+            Stmt::Let {
+                name,
+                value: Expr::IntLit(0, _),
+                ..
+            } if name == &i_var => {
+                init_zero = true;
+                break;
+            }
+            Stmt::Let { name, .. } if name == &i_var => return None,
+            Stmt::Assign {
+                target: LValue::Var(name, _),
+                ..
+            } if name == &i_var => return None,
+            _ => {}
+        }
+    }
+    if !init_zero {
+        return None;
+    }
+
+    let (acc_var, coeff_k, const_c) = extract_linear_accum(&body.stmts[0], &body.stmts[1], &i_var)
+        .or_else(|| extract_linear_accum(&body.stmts[1], &body.stmts[0], &i_var))?;
+
+    if acc_var == i_var
+        || expr_mentions_var(&limit_expr, &i_var)
+        || expr_mentions_var(&limit_expr, &acc_var)
+    {
+        return None;
+    }
+
+    // Inductive Hoare Proof in Z3 via persistent daemon!
+    let z3_script = format!(
+        "(declare-const m Int)\n\
+         (assert (>= m 0))\n\
+         (define-fun F ((x Int)) Int (+ (* {k} (div (* x (- x 1)) 2)) (* {c} x)))\n\
+         (assert (not (and (= (F 0) 0) (= (+ (F m) (+ (* {k} m) {c})) (F (+ m 1))))))\n\
+         (check-sat)\n",
+        k = smt_int(coeff_k),
+        c = smt_int(const_c)
+    );
+    if !run_z3_unsat(&z3_script) {
+        return None;
+    }
+
+    let s = *span;
+    let m_expr = if inclusive {
+        Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(limit_expr.clone()),
+            rhs: Box::new(Expr::IntLit(1, s)),
+            span: s,
+        }
+    } else {
+        limit_expr.clone()
+    };
+
+    let tri_expr = if coeff_k != 0 {
+        let m_minus_1 = Expr::Binary {
+            op: BinOp::Sub,
+            lhs: Box::new(m_expr.clone()),
+            rhs: Box::new(Expr::IntLit(1, s)),
+            span: s,
+        };
+        let prod = Expr::Binary {
+            op: BinOp::Mul,
+            lhs: Box::new(m_expr.clone()),
+            rhs: Box::new(m_minus_1),
+            span: s,
+        };
+        let half = Expr::Binary {
+            op: BinOp::Shr,
+            lhs: Box::new(prod),
+            rhs: Box::new(Expr::IntLit(1, s)),
+            span: s,
+        };
+        if coeff_k == 1 {
+            Some(half)
+        } else {
+            Some(Expr::Binary {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::IntLit(coeff_k, s)),
+                rhs: Box::new(half),
+                span: s,
+            })
+        }
+    } else {
+        None
+    };
+
+    let lin_expr = if const_c != 0 {
+        if const_c == 1 {
+            Some(m_expr.clone())
+        } else {
+            Some(Expr::Binary {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::IntLit(const_c, s)),
+                rhs: Box::new(m_expr.clone()),
+                span: s,
+            })
+        }
+    } else {
+        None
+    };
+
+    let delta_expr = match (tri_expr, lin_expr) {
+        (Some(t), Some(l)) => Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(t),
+            rhs: Box::new(l),
+            span: s,
+        },
+        (Some(t), None) => t,
+        (None, Some(l)) => l,
+        (None, None) => Expr::IntLit(0, s),
+    };
+
+    Some(vec![Stmt::If {
+        cond: Expr::Binary {
+            op: BinOp::Gt,
+            lhs: Box::new(m_expr.clone()),
+            rhs: Box::new(Expr::IntLit(0, s)),
+            span: s,
+        },
+        then_blk: Block {
+            stmts: vec![
+                Stmt::Assign {
+                    target: LValue::Var(acc_var, s),
+                    op: AssignOp::AddAssign,
+                    value: delta_expr,
+                    span: s,
+                },
+                Stmt::Assign {
+                    target: LValue::Var(i_var, s),
+                    op: AssignOp::Assign,
+                    value: m_expr,
+                    span: s,
+                },
+            ],
+            tail: None,
+            span: s,
+        },
+        else_blk: None,
+        span: s,
+    }])
+}
+
+fn extract_linear_accum(
+    acc_stmt: &Stmt,
+    inc_stmt: &Stmt,
+    i_var: &str,
+) -> Option<(String, i128, i128)> {
+    let is_inc = matches!(
+        inc_stmt,
+        Stmt::Assign {
+            target: LValue::Var(v, _),
+            op: AssignOp::AddAssign,
+            value: Expr::IntLit(1, _),
+            ..
+        } if v == i_var
+    );
+    if !is_inc {
+        return None;
+    }
+    let Stmt::Assign {
+        target: LValue::Var(acc_var, _),
+        op: AssignOp::AddAssign,
+        value,
+        ..
+    } = acc_stmt
+    else {
+        return None;
+    };
+    let (k, c) = match_affine_in_var(value, i_var)?;
+    if k < 0 || c < 0 {
+        return None;
+    }
+    Some((acc_var.clone(), k, c))
+}
+
+fn match_affine_in_var(e: &Expr, var: &str) -> Option<(i128, i128)> {
+    match e {
+        Expr::Var(v, _) if v == var => Some((1, 0)),
+        Expr::IntLit(c, _) => Some((0, *c)),
+        Expr::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+            ..
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (Expr::Var(v, _), Expr::IntLit(k, _)) | (Expr::IntLit(k, _), Expr::Var(v, _))
+                if v == var =>
+            {
+                Some((*k, 0))
+            }
+            _ => None,
+        },
+        Expr::Binary {
+            op: BinOp::Shl,
+            lhs,
+            rhs,
+            ..
+        } => match (lhs.as_ref(), rhs.as_ref()) {
+            (Expr::Var(v, _), Expr::IntLit(sh, _)) if v == var && (0..=30).contains(sh) => {
+                Some((1i128 << (*sh as u32), 0))
+            }
+            _ => None,
+        },
+        Expr::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (k1, c1) = match_affine_in_var(lhs, var)?;
+            let (k2, c2) = match_affine_in_var(rhs, var)?;
+            Some((k1 + k2, c1 + c2))
+        }
+        _ => None,
+    }
+}
+
+fn expr_mentions_var(e: &Expr, var: &str) -> bool {
+    match e {
+        Expr::Var(v, _) => v == var,
+        Expr::Binary { lhs, rhs, .. } => expr_mentions_var(lhs, var) || expr_mentions_var(rhs, var),
+        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => expr_mentions_var(expr, var),
+        _ => false,
     }
 }

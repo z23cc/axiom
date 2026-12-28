@@ -1,4 +1,5 @@
 // Portable C runtime fallback for non-macOS targets (Linux / x86_64 / aarch64 CI)
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,6 +99,10 @@ double axiom_gpu_matmul_f32(uint64_t n) {
         }
     }
     return total;
+}
+
+double axiom_gpu_matmul_f16(uint64_t n) {
+    return axiom_gpu_matmul_f32(n);
 }
 
 static int g_axiom_argc = 0;
@@ -263,34 +268,59 @@ const char* axiom_io_read_sibling(const char* base_path, const char* src, uint64
     return res;
 }
 
-uint64_t axiom_io_check_z3_buf(void) {
-    char tmpl[] = "/tmp/axiom_s2_z3_XXXXXX";
-    int fd = mkstemp(tmpl);
-    if (fd < 0) return 2;
-    if (g_out_len > 0 && g_out_buf) {
-        ssize_t written = write(fd, g_out_buf, g_out_len);
-        (void)written;
-    }
-    close(fd);
+static FILE* g_z3_in = NULL;
+static FILE* g_z3_out = NULL;
 
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd), "z3 -smt2 -T:2 %s 2>/dev/null", tmpl);
-    FILE* pipe = popen(cmd, "r");
-    if (!pipe) {
-        unlink(tmpl);
-        return 2;
+static int ensure_z3_daemon(void) {
+    if (g_z3_in && g_z3_out) return 1;
+    int to_child[2], from_child[2];
+    if (pipe(to_child) != 0) return 0;
+    if (pipe(from_child) != 0) {
+        close(to_child[0]); close(to_child[1]);
+        return 0;
     }
-    char line[128] = {0};
-    if (fgets(line, sizeof(line), pipe) == NULL) {
-        pclose(pipe);
-        unlink(tmpl);
-        return 2;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(to_child[0]); close(to_child[1]);
+        close(from_child[0]); close(from_child[1]);
+        return 0;
     }
-    pclose(pipe);
-    unlink(tmpl);
-    if (strncmp(line, "unsat", 5) == 0) return 0;
-    if (strncmp(line, "sat", 3) == 0) return 1;
-    return 2;
+    if (pid == 0) {
+        dup2(to_child[0], STDIN_FILENO);
+        dup2(from_child[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+        close(to_child[0]); close(to_child[1]);
+        close(from_child[0]); close(from_child[1]);
+        execlp("z3", "z3", "-in", "-smt2", (char*)NULL);
+        _exit(127);
+    }
+    close(to_child[0]);
+    close(from_child[1]);
+    g_z3_in = fdopen(to_child[1], "w");
+    g_z3_out = fdopen(from_child[0], "r");
+    return (g_z3_in && g_z3_out) ? 1 : 0;
+}
+
+uint64_t axiom_io_check_z3_buf(void) {
+    if (!ensure_z3_daemon()) return 2;
+    fputs("(reset)\n", g_z3_in);
+    if (g_out_len > 0 && g_out_buf) {
+        fwrite(g_out_buf, 1, g_out_len, g_z3_in);
+    }
+    fputs("\n(echo \"__AX_Z3_DONE__\")\n", g_z3_in);
+    fflush(g_z3_in);
+
+    uint64_t result = 2;
+    char line[256];
+    while (fgets(line, sizeof(line), g_z3_out) != NULL) {
+        if (strstr(line, "__AX_Z3_DONE__") != NULL) break;
+        if (result == 2) {
+            if (strncmp(line, "unsat", 5) == 0) result = 0;
+            else if (strncmp(line, "sat", 3) == 0) result = 1;
+        }
+    }
+    return result;
 }
 
 static uint32_t ax_rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }

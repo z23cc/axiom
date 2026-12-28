@@ -3097,6 +3097,44 @@ fn a64_cbnz_x0(from_idx: u64, to_idx: u64) -> u64 {
     3036676096 + (524288 - (from_idx - to_idx)) * 32
 }
 
+fn a64_b_cond(from_idx: u64, to_idx: u64, cond: u64) -> u64 {
+    if to_idx >= from_idx {
+        return 1409286144 + (to_idx - from_idx) * 32 + cond;
+    }
+    1409286144 + (524288 - (from_idx - to_idx)) * 32 + cond
+}
+
+fn a64_false_cond(op: u64) -> u64 {
+    if op == 60 {
+        return 1; // == -> false is NE
+    }
+    if op == 61 {
+        return 0; // != -> false is EQ
+    }
+    if op == 62 {
+        return 2; // < (unsigned) -> false is HS (>=)
+    }
+    if op == 63 {
+        return 8; // <= (unsigned) -> false is HI (>)
+    }
+    if op == 64 {
+        return 9; // > (unsigned) -> false is LS (<=)
+    }
+    3 // >= (unsigned) -> false is LO (<)
+}
+
+fn a64_patch_branch_false(packed: u64, target: u64)
+    uses { A64Words }
+{
+    let jpos = packed / 16;
+    let tag = packed % 16;
+    if tag == 15 {
+        A64Words[jpos].insn = a64_cbz_x0(jpos, target);
+    } else {
+        A64Words[jpos].insn = a64_b_cond(jpos, target, tag);
+    }
+}
+
 fn a64_emit_imm64(val: u64)
     uses { A64Words }
 {
@@ -3269,7 +3307,53 @@ fn emit_a64_expr(src: str, nid: u64)
             return;
         }
 
-        // 2. Zero-stack immediate-RHS fast path (ADD/SUB/CMP X0, #imm12)!
+        // 2a. Register-direct LHS + imm12 RHS (`ADD/SUB X0, X_rn, #imm`, `CMP X_rn, #imm`)!
+        if AstNodes[ln].kind == 2 && AstNodes[ln].e < 8 && AstNodes[rn].kind == 1 && AstNodes[rn].a < 4096 {
+            let r_l = 19 + AstNodes[ln].e;
+            let imm = AstNodes[rn].a;
+            if op == 40 {
+                let _i = a64_emit(2432696320 + r_l * 32 + imm * 1024);
+                return;
+            }
+            if op == 41 {
+                let _i = a64_emit(3506438144 + r_l * 32 + imm * 1024);
+                return;
+            }
+            if op >= 60 && op <= 65 {
+                let _c = a64_emit(4043309087 + r_l * 32 + imm * 1024);
+                a64_emit_cset(op);
+                return;
+            }
+        }
+
+        // 2b. Register-direct LHS + register-direct RHS (ZERO mov, ZERO stack)!
+        if AstNodes[ln].kind == 2 && AstNodes[ln].e < 8 && AstNodes[rn].kind == 2 && AstNodes[rn].e < 8 {
+            let r_l = 19 + AstNodes[ln].e;
+            let r_r = 19 + AstNodes[rn].e;
+            if op == 40 {
+                let _o = a64_emit(2332033024 + r_l * 32 + r_r * 65536);
+                return;
+            }
+            if op == 41 {
+                let _o = a64_emit(3405774848 + r_l * 32 + r_r * 65536);
+                return;
+            }
+            if op == 42 {
+                let _o = a64_emit(2600500224 + r_l * 32 + r_r * 65536);
+                return;
+            }
+            if op == 43 {
+                let _o = a64_emit(2596276224 + r_l * 32 + r_r * 65536);
+                return;
+            }
+            if op >= 60 && op <= 65 {
+                let _cmp = a64_emit(3942645791 + r_l * 32 + r_r * 65536);
+                a64_emit_cset(op);
+                return;
+            }
+        }
+
+        // 2c. Zero-stack immediate-RHS fast path (ADD/SUB/CMP X0, #imm12)!
         if AstNodes[rn].kind == 1 && AstNodes[rn].a < 4096 {
             let imm = AstNodes[rn].a;
             if op == 40 {
@@ -3416,6 +3500,56 @@ fn a64_try_emit_tail_call(src: str, expr_id: u64) -> bool
     true
 }
 
+fn a64_emit_branch_false(src: str, cond_nid: u64) -> u64
+    uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls }
+{
+    // Register-Direct Compare-Branch Fusion (`CMP` + inverted `B.cond`, zero `CSET`/`CBZ`)!
+    if cond_nid != 0 && AstNodes[cond_nid].kind == 3 {
+        let op = AstNodes[cond_nid].a;
+        if op >= 60 && op <= 65 {
+            let ln = AstNodes[cond_nid].b;
+            let rn = AstNodes[cond_nid].c;
+            let fc = a64_false_cond(op);
+            if AstNodes[ln].kind == 2 && AstNodes[ln].e < 8 && AstNodes[rn].kind == 1 && AstNodes[rn].a < 4096 {
+                let r_l = 19 + AstNodes[ln].e;
+                let _c = a64_emit(4043309087 + r_l * 32 + AstNodes[rn].a * 1024);
+                let jpos = a64_emit(0);
+                return jpos * 16 + fc;
+            }
+            if AstNodes[ln].kind == 2 && AstNodes[ln].e < 8 && AstNodes[rn].kind == 2 && AstNodes[rn].e < 8 {
+                let r_l = 19 + AstNodes[ln].e;
+                let r_r = 19 + AstNodes[rn].e;
+                let _c = a64_emit(3942645791 + r_l * 32 + r_r * 65536);
+                let jpos = a64_emit(0);
+                return jpos * 16 + fc;
+            }
+            if AstNodes[rn].kind == 1 && AstNodes[rn].a < 4096 {
+                emit_a64_expr(src, ln);
+                let _c = a64_emit(4043309087 + AstNodes[rn].a * 1024);
+                let jpos = a64_emit(0);
+                return jpos * 16 + fc;
+            }
+            if AstNodes[rn].kind == 2 && AstNodes[rn].e < 8 {
+                let r_r = 19 + AstNodes[rn].e;
+                emit_a64_expr(src, ln);
+                let _c = a64_emit(3942645791 + r_r * 65536);
+                let jpos = a64_emit(0);
+                return jpos * 16 + fc;
+            }
+            emit_a64_expr(src, ln);
+            let _push = a64_emit(4162785248);
+            emit_a64_expr(src, rn);
+            let _pop = a64_emit(4165011425);
+            let _cmp = a64_emit(3942645823);
+            let jpos = a64_emit(0);
+            return jpos * 16 + fc;
+        }
+    }
+    emit_a64_expr(src, cond_nid);
+    let jpos = a64_emit(0);
+    jpos * 16 + 15
+}
+
 fn emit_a64_block(src: str, blk_id: u64)
     uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls, A64FnCtx }
 {
@@ -3480,29 +3614,27 @@ fn emit_a64_block(src: str, blk_id: u64)
                 a64_emit_epilogue();
             }
         } else if sk == 13 {
-            emit_a64_expr(src, AstNodes[sid].a);
-            let cbz_pos = a64_emit(0);
+            let br_false = a64_emit_branch_false(src, AstNodes[sid].a);
             emit_a64_block(src, AstNodes[sid].b);
             if AstNodes[sid].c != 0 {
                 let b_end = a64_emit(0);
                 let else_pos = A64Words.len();
-                A64Words[cbz_pos].insn = a64_cbz_x0(cbz_pos, else_pos);
+                a64_patch_branch_false(br_false, else_pos);
                 emit_a64_block(src, AstNodes[sid].c);
                 let end_pos = A64Words.len();
                 A64Words[b_end].insn = a64_b(b_end, end_pos);
             } else {
                 let end_pos = A64Words.len();
-                A64Words[cbz_pos].insn = a64_cbz_x0(cbz_pos, end_pos);
+                a64_patch_branch_false(br_false, end_pos);
             }
         } else if sk == 14 {
             let loop_top = A64Words.len();
-            emit_a64_expr(src, AstNodes[sid].a);
-            let cbz_pos = a64_emit(0);
+            let br_exit = a64_emit_branch_false(src, AstNodes[sid].a);
             emit_a64_block(src, AstNodes[sid].b);
             let back_pos = A64Words.len();
             let _jb = a64_emit(a64_b(back_pos, loop_top));
             let end_pos = A64Words.len();
-            A64Words[cbz_pos].insn = a64_cbz_x0(cbz_pos, end_pos);
+            a64_patch_branch_false(br_exit, end_pos);
         } else if sk == 15 {
             emit_a64_expr(src, AstNodes[sid].a);
         }

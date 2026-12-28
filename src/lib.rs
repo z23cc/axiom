@@ -12,10 +12,10 @@ pub mod verify;
 
 // Ergonomic flat re-exports so internal modules and tests stay concise.
 pub use ai::{acp, autofix, lsp, patch, studio};
-pub use backend::{codegen_llvm, codegen_metal, codegen_wasm, tier_split};
+pub use backend::{codegen_arm64, codegen_llvm, codegen_metal, codegen_wasm, tier_split};
 pub use bench::compare as compare_bench;
 pub use frontend::{ast, fmt, lexer, parser, workspace};
 pub use opt::{egraph, mono};
 pub use runtime::{cluster_sim, durable_sqlite, server, sim};
 pub use util::{json, sha256};
-pub use verify::{check, csg, incremental, smt};
+pub use verify::{check, csg, incremental, smt, z3_pool};

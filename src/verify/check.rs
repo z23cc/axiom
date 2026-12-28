@@ -99,6 +99,7 @@ pub fn check_module(m: &Module) -> CheckResult {
                 let synth = FnDef {
                     tier: Tier::Shared,
                     reactive: false,
+                    memo: false,
                     name: format!("test::{}", t.name),
                     type_params: Vec::new(),
                     params: Vec::new(),
@@ -171,6 +172,19 @@ impl Checker {
     }
 
     fn check_fn(&mut self, f: &FnDef) {
+        if f.memo && !f.uses.is_empty() {
+            self.error(
+                "MEMO_IMPURE_FN",
+                &f.name,
+                f.span,
+                format!(
+                    "@memo function '{}' must be pure (cannot declare `uses {{ {} }}`)",
+                    f.name,
+                    f.uses.join(", ")
+                ),
+                vec!["remove side effects from @memo function or remove @memo annotation".into()],
+            );
+        }
         self.active_type_params = f.type_params.iter().cloned().collect();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
         for p in &f.params {
@@ -1481,7 +1495,7 @@ impl Checker {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
                         match method.as_str() {
-                            "matmul_f32" => TypeExpr::F64,
+                            "matmul_f32" | "matmul_f16" => TypeExpr::F64,
                             _ => TypeExpr::U64,
                         }
                     }

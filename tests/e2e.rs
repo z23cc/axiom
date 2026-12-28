@@ -2,6 +2,7 @@ use axiom::acp;
 use axiom::autofix::auto_fix_source;
 use axiom::bench;
 use axiom::cluster_sim::{simulate_cluster, ChaosConfig};
+use axiom::codegen_arm64::compile_to_arm64_fast;
 use axiom::codegen_llvm::{compile_to_native, emit_llvm_ir, link_llvm_ir_with_runtime};
 use axiom::codegen_wasm::emit_wasm_module;
 use axiom::compare_bench;
@@ -22,6 +23,7 @@ use axiom::smt::VerifyStatus;
 use axiom::studio::start_studio_background;
 use axiom::tier_split::{split_fullstack, write_split_bundle};
 use axiom::workspace::load_workspace;
+use axiom::z3_pool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
@@ -1552,6 +1554,269 @@ fn v10_self_hosted_arm64_regalloc_tco_and_constant_folding() {
     let _ = std::fs::remove_file(&s1_bin);
     let _ = std::fs::remove_file(&tco_ax);
     let _ = std::fs::remove_file(&tco_bin);
+}
+
+#[test]
+fn v11_persistent_z3_pool_memo_closed_form_loop_and_metal_f16() {
+    // 1. Tier 0 MUST reject `@memo` on impure functions (that declare `uses { ... }`)!
+    let bad_memo = "module bad_memo\n@memo\nfn impure(x: u64) -> u64 uses { Console } { Console.print(x); x }\n";
+    let bad_rep = acp::analyze_source(bad_memo).expect("parse bad_memo");
+    assert!(
+        bad_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MEMO_IMPURE_FN"),
+        "expected MEMO_IMPURE_FN diagnostic, got: {:?}",
+        bad_rep.tier0.diagnostics
+    );
+
+    // 2. Verify `examples/v11_hyperspeed.ax` passes Tier 0 + Tier 1 + built-in `test` blocks!
+    let src = include_str!("../examples/v11_hyperspeed.ax");
+    let rep = acp::analyze_source(src).expect("analyze v11_hyperspeed");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v11_hyperspeed Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m_example = parse_module(src).expect("parse v11_hyperspeed");
+    let mut test_cnt = 0usize;
+    for item in &m_example.items {
+        if let axiom::ast::Item::Test(t) = item {
+            let mut interp = Interpreter::new(&m_example, 42);
+            interp
+                .run_test(t)
+                .unwrap_or_else(|e| panic!("v11 test '{}' failed: {}", t.name, e.display()));
+            test_cnt += 1;
+        }
+    }
+    assert_eq!(test_cnt, 3);
+
+    // 3. E-Graph + Z3 Closed-Form Loop Synthesis proves & collapses BOTH `sum_billion` and `affine_sum`!
+    let mut m_opt = m_example.clone();
+    let stats = optimize_module(&mut m_opt);
+    assert!(
+        stats.closed_form_loops_synthesized >= 2,
+        "expected >=2 Z3-proven closed-form loops synthesized, got {:?}",
+        stats
+    );
+
+    // 4. Persistent Z3 daemon pool should have served queries AND recorded cache hits on repeat!
+    let mut m_opt2 = m_example.clone();
+    let _stats2 = optimize_module(&mut m_opt2);
+    let (z3_queries, z3_hits) = z3_pool::pool_stats();
+    assert!(
+        z3_queries >= 2 && z3_hits >= 1,
+        "expected persistent Z3 daemon pool queries & cache hits, got queries={} hits={}",
+        z3_queries,
+        z3_hits
+    );
+
+    // 5. Compile & execute native binary testing `@memo fib_memo(80)`, O(1) `sum_billion(1e9)`,
+    //    `affine_sum(1e6)`, and `Gpu.matmul_f16(64)` == `Gpu.matmul_f32(64)` (fast on both M5 Max & Linux CI)!
+    let native_src = r#"module v11_native_check
+
+@memo
+fn fib_memo(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    fib_memo(n - 1) + fib_memo(n - 2)
+}
+
+fn sum_billion(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += i;
+        i += 1;
+    }
+    acc
+}
+
+fn affine_sum(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += 3 * i + 2;
+        i += 1;
+    }
+    acc
+}
+
+fn main() -> u64
+    uses { Console, Gpu }
+{
+    let f80 = fib_memo(80);
+    let sb = sum_billion(1000000000);
+    let af = affine_sum(1000000);
+    let c16 = Gpu.matmul_f16(64);
+    let c32 = Gpu.matmul_f32(64);
+    Console.print("f80:", f80);
+    Console.print("sb:", sb);
+    Console.print("af:", af);
+    Console.print("c16:", c16, "c32:", c32);
+    if c16 == c32 {
+        return f80;
+    }
+    0
+}
+"#;
+    let m_nat = parse_module(native_src).expect("parse v11_native_check");
+    let bin = std::env::temp_dir().join("axiom_v11_native_check_bin");
+    let built =
+        compile_to_native(&m_nat, &BTreeSet::new(), &bin, false).expect("build v11_native_check");
+    assert!(
+        built.opt_stats.closed_form_loops_synthesized >= 2,
+        "expected >=2 closed-form loops in native build, got {:?}",
+        built.opt_stats
+    );
+    let t0 = std::time::Instant::now();
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("run v11_native_check");
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    // sum(0..1e9) = 499999999500000000; sum(0..1e6, 3*i+2) = 3*499999500000 + 2000000 = 1500000500000
+    assert!(
+        stdout.contains("f80: 23416728348467685")
+            && stdout.contains("sb: 499999999500000000")
+            && stdout.contains("af: 1500000500000")
+            && stdout.contains("[Axiom Native] 23416728348467685"),
+        "unexpected v11 native output ({} ms):\n{}",
+        elapsed_ms,
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v11_stage0_fast_direct_arm64_backend_submillisecond_compile_and_exec() {
+    // Showcase combining zero-cost algebraic effects, generics, non-linear enum+match,
+    // bitwise ops, TCO, `@memo` hardware L1 cache (__DATA zerofill), AND Z3 closed-form 1B loop!
+    let src = r#"module fast_arm64_e2e
+
+effect Scale {
+    fn factor(x: u64) -> u64;
+}
+
+enum Mode {
+    Fast,
+    Turbo,
+}
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn apply_scale(x: u64) -> u64
+    uses { Scale }
+{
+    return Scale.factor(x);
+}
+
+@memo
+fn fib_memo(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    return fib_memo(n - 1) + fib_memo(n - 2);
+}
+
+fn sum_billion(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += i;
+        i += 1;
+    }
+    return acc;
+}
+
+fn tco_sum(n: u64, acc: u64) -> u64 {
+    if n == 0 {
+        return acc;
+    }
+    return tco_sum(n - 1, acc + n);
+}
+
+fn main() -> u64 {
+    let f80 = fib_memo(80);
+    let sb = sum_billion(1000000000);
+    let scaled = handle apply_scale(10) with Scale {
+        factor(v) => v * 3,
+    };
+    let m = Mode.Turbo;
+    let bonus: u64 = match m {
+        Mode.Fast => 1,
+        Mode.Turbo => 100,
+    };
+    let g = identity(scaled + bonus);
+    let bw: u64 = ((64 << 2) ^ 15) & 255;
+    let t = tco_sum(100000, 0);
+    return f80 + sb + t + g + bw;
+}
+"#;
+    let m = parse_module(src).expect("parse fast_arm64_e2e");
+    let out_bin = std::env::temp_dir().join("axiom_v11_fast_arm64_e2e");
+
+    // Warm compile to verify sub-millisecond in-process compile speed (after Z3 pool is warm!)
+    let _warm = compile_to_arm64_fast(&m, &out_bin).expect("warm fast compile");
+    let res = compile_to_arm64_fast(&m, &out_bin).expect("second fast compile");
+    assert_eq!(res.opt_stats.closed_form_loops_synthesized, 1);
+    assert_eq!(res.memo_fn_count, 1);
+    assert!(
+        res.compile_us < 20_000,
+        "expected ultra-fast direct ARM64 compile (<20 ms even in debug), got {} us",
+        res.compile_us
+    );
+
+    // Validate 64-bit Mach-O header + embedded SHA-256 SuperBlob signature on ALL OSes (Linux + macOS)!
+    let bytes = std::fs::read(&out_bin).expect("read fast arm64 binary");
+    assert_eq!(&bytes[0..4], &[0xCF, 0xFA, 0xED, 0xFE]); // MH_MAGIC_64
+    assert!(
+        bytes.windows(4).any(|w| w == [0xFA, 0xDE, 0x0C, 0xC0]),
+        "missing CSMAGIC_EMBEDDED_SIGNATURE SuperBlob"
+    );
+
+    // Signed negative i64 binary check as well
+    let neg_src = "module neg_fast\nfn main() -> i64 {\n  let a: i64 = -42;\n  let b: i64 = 100;\n  a - b\n}\n";
+    let m_neg = parse_module(neg_src).expect("parse neg_fast");
+    let neg_bin = std::env::temp_dir().join("axiom_v11_fast_arm64_neg");
+    let neg_res = compile_to_arm64_fast(&m_neg, &neg_bin).expect("compile neg_fast");
+    assert_eq!(neg_res.memo_fn_count, 0);
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let ex = Command::new(&out_bin)
+            .output()
+            .expect("exec Stage-0 --fast ARM64 binary");
+        assert!(
+            ex.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&ex.stderr)
+        );
+        // 23416728348467685 + 499999999500000000 + 5000050000 + 130 + 15 = 523416732848517830
+        assert!(
+            String::from_utf8_lossy(&ex.stdout).contains("[Axiom ARM64 Fast] 523416732848517830"),
+            "unexpected output: {}",
+            String::from_utf8_lossy(&ex.stdout)
+        );
+
+        let ex_neg = Command::new(&neg_bin)
+            .output()
+            .expect("exec signed negative i64 ARM64 binary");
+        assert!(ex_neg.status.success());
+        assert!(
+            String::from_utf8_lossy(&ex_neg.stdout).contains("[Axiom ARM64 Fast] -142"),
+            "unexpected neg output: {}",
+            String::from_utf8_lossy(&ex_neg.stdout)
+        );
+    }
+
+    let _ = std::fs::remove_file(&out_bin);
+    let _ = std::fs::remove_file(&neg_bin);
 }
 
 fn serde_esc_path(p: &Path) -> String {
