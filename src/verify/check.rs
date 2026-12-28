@@ -53,6 +53,7 @@ pub fn check_module(m: &Module) -> CheckResult {
     let mut effects: BTreeMap<String, EffectDef> = BTreeMap::new();
     let mut fns: BTreeMap<String, FnDef> = BTreeMap::new();
     let mut extern_fns: BTreeMap<String, ExternFnDef> = BTreeMap::new();
+    let mut type_aliases: BTreeMap<String, RefinementTypeDef> = BTreeMap::new();
 
     for item in &m.items {
         match item {
@@ -74,6 +75,9 @@ pub fn check_module(m: &Module) -> CheckResult {
             Item::ExternFn(ef) => {
                 extern_fns.insert(ef.name.clone(), ef.clone());
             }
+            Item::TypeAlias(td) => {
+                type_aliases.insert(td.name.clone(), td.clone());
+            }
             Item::Test(_) => {}
         }
     }
@@ -85,6 +89,7 @@ pub fn check_module(m: &Module) -> CheckResult {
         effects,
         fns,
         extern_fns,
+        type_aliases,
         handled_effects: Vec::new(),
         active_type_params: BTreeSet::new(),
         diagnostics: Vec::new(),
@@ -143,6 +148,7 @@ struct Checker {
     effects: BTreeMap<String, EffectDef>,
     fns: BTreeMap<String, FnDef>,
     extern_fns: BTreeMap<String, ExternFnDef>,
+    type_aliases: BTreeMap<String, RefinementTypeDef>,
     handled_effects: Vec<String>,
     active_type_params: BTreeSet<String>,
     diagnostics: Vec<Diagnostic>,
@@ -863,6 +869,7 @@ impl Checker {
                         TypeExpr::Bool
                     }
                     UnaryOp::Neg => {
+                        let ity = self.resolve_alias(&ity).clone();
                         if !ity.is_numeric() {
                             self.error(
                                 "TYPE_MISMATCH",
@@ -881,8 +888,10 @@ impl Checker {
                 }
             }
             Expr::Binary { op, lhs, rhs, span } => {
-                let lty = self.check_expr(lhs, f, active_tier, env, None, in_contract);
-                let rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
+                let raw_lty = self.check_expr(lhs, f, active_tier, env, None, in_contract);
+                let lty = self.resolve_alias(&raw_lty).clone();
+                let raw_rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
+                let rty = self.resolve_alias(&raw_rty).clone();
                 let lhs_tp =
                     matches!(&lty, TypeExpr::Named(n) if self.active_type_params.contains(n));
                 let rhs_tp =
@@ -1489,9 +1498,46 @@ impl Checker {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
                         match method.as_str() {
-                            "len" | "byte_at" => TypeExpr::U64,
-                            "eq_slice" | "slice_eq" => TypeExpr::Bool,
+                            "len" | "byte_at" | "to_u64" => TypeExpr::U64,
+                            "eq_slice" | "slice_eq" | "eq" | "contains" => TypeExpr::Bool,
+                            "concat" => TypeExpr::Str,
                             _ => TypeExpr::U64,
+                        }
+                    }
+                    "Fs" => {
+                        self.require_effect("Fs", f, *span);
+                        for a in args {
+                            let aty =
+                                self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                            if aty.is_secret() {
+                                self.error(
+                                    "INFO_FLOW_SECRET_LEAK",
+                                    &f.name,
+                                    a.span,
+                                    format!(
+                                        "cannot write Secret value ({}) to filesystem via Fs.{}",
+                                        aty.display(),
+                                        method
+                                    ),
+                                    vec!["use `audit declassify(...)` at an explicit boundary"
+                                        .into()],
+                                );
+                            }
+                        }
+                        match method.as_str() {
+                            "read_text" => TypeExpr::Tainted(Box::new(TypeExpr::Str)),
+                            "write_text" => TypeExpr::Bool,
+                            _ => TypeExpr::Unit,
+                        }
+                    }
+                    "Json" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        match method.as_str() {
+                            "get_u64" => TypeExpr::Tainted(Box::new(TypeExpr::U64)),
+                            "get_str" => TypeExpr::Tainted(Box::new(TypeExpr::Str)),
+                            _ => TypeExpr::Tainted(Box::new(TypeExpr::U64)),
                         }
                     }
                     "Io" => {
@@ -1580,7 +1626,8 @@ impl Checker {
                             | "rmsnorm"
                             | "mlp_f16"
                             | "softmax"
-                            | "flash_attention_f16" => TypeExpr::F64,
+                            | "flash_attention_f16"
+                            | "transformer_block_f16" => TypeExpr::F64,
                             _ => TypeExpr::U64,
                         }
                     }
@@ -1625,7 +1672,8 @@ impl Checker {
                                 }
                                 return match method.as_str() {
                                     "push" | "set" => TypeExpr::Unit,
-                                    "get" | "len" | "pop" | "sum" => TypeExpr::U64,
+                                    "get" | "len" | "pop" | "sum" | "fold" => TypeExpr::U64,
+                                    "map" | "filter" => TypeExpr::Named("Vec".into()),
                                     _ => {
                                         self.error(
                                             "UNKNOWN_METHOD",
@@ -1737,17 +1785,25 @@ impl Checker {
                             self.check_effect_and_tier_for_table(other, f, active_tier, *span);
                             let is_col_op = matches!(
                                 method.as_str(),
-                                "sum" | "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply"
+                                "sum"
+                                    | "add_all"
+                                    | "map_gpu"
+                                    | "map_reduce_sum_gpu"
+                                    | "gpu_apply"
+                                    | "gpu_apply2"
                             );
                             for (aidx, a) in args.iter().enumerate() {
-                                if is_col_op && aidx == 0 {
+                                if is_col_op && (aidx == 0 || (method == "gpu_apply2" && aidx == 1))
+                                {
                                     if let Expr::Var(col_name, cspan) = &a.expr {
                                         let _ = self
                                             .lookup_table_field(other, col_name, &f.name, *cspan);
                                         continue;
                                     }
                                 }
-                                if method == "gpu_apply" && aidx == 1 {
+                                if (method == "gpu_apply" && aidx == 1)
+                                    || (method == "gpu_apply2" && aidx == 2)
+                                {
                                     if let Expr::Var(gpu_fn_name, gspan) = &a.expr {
                                         if let Some(gfn) = self.fns.get(gpu_fn_name).cloned() {
                                             if gfn.tier != Tier::Gpu {
@@ -2065,6 +2121,22 @@ impl Checker {
                 self.handled_effects.pop();
                 res_ty
             }
+            Expr::Closure { params, body, .. } => {
+                let mut cenv = env.clone();
+                for p in params {
+                    cenv.insert(
+                        p.clone(),
+                        VarInfo {
+                            ty: TypeExpr::U64,
+                            mutable: false,
+                            linear: false,
+                            moved: false,
+                            moved_line: None,
+                        },
+                    );
+                }
+                self.check_expr(body, f, active_tier, &mut cenv, None, in_contract)
+            }
         }
     }
 
@@ -2195,7 +2267,18 @@ impl Checker {
         }
     }
 
+    fn resolve_alias<'a>(&'a self, ty: &'a TypeExpr) -> &'a TypeExpr {
+        if let TypeExpr::Named(n) = ty {
+            if let Some(td) = self.type_aliases.get(n) {
+                return &td.base_ty;
+            }
+        }
+        ty
+    }
+
     fn type_assignable(&self, got: &TypeExpr, expected: &TypeExpr) -> bool {
+        let got = self.resolve_alias(got);
+        let expected = self.resolve_alias(expected);
         if got == expected {
             return true;
         }

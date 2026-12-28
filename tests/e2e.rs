@@ -27,6 +27,7 @@ use axiom::sha256::sha256_hex;
 use axiom::sim::simulate_module;
 use axiom::smt::VerifyStatus;
 use axiom::studio::start_studio_background;
+use axiom::synth::{diff_verify_modules, synth_from_spec, DiffStatus};
 use axiom::tier_split::{split_fullstack, write_split_bundle};
 use axiom::workspace::load_workspace;
 use axiom::z3_pool;
@@ -2888,6 +2889,407 @@ pure_math = { path = "deps/pure_math", csg_hash = "#deadbeef00000000" }
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v16_zero_llvm_jit_runtime_bridge_vec_map_closures_and_metal_gpu() {
+    let src = include_str!("../examples/v16_singularity.ax");
+    let rep = acp::analyze_source(src).expect("analyze v16_singularity");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v16_singularity Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    // `safe_next_port(p: Port) -> Port` MUST be Z3-proven with ZERO hand-written requires/ensures!
+    let port_verif = rep
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == "safe_next_port")
+        .expect("safe_next_port should be verified by Z3 refinement type");
+    assert_eq!(
+        port_verif.status,
+        VerifyStatus::Proven,
+        "safe_next_port must be Z3 Proven via refinement type Port: {:?}",
+        port_verif
+    );
+
+    let m = parse_module(src).expect("parse v16_singularity");
+    // 1. Run embedded tests in deterministic interpreter
+    for it in &m.items {
+        if let axiom::ast::Item::Test(t) = it {
+            let mut interp = Interpreter::new(&m, 42);
+            interp
+                .run_test(t)
+                .unwrap_or_else(|e| panic!("v16 test `{}` failed: {}", t.name, e.display()));
+        }
+    }
+
+    // 2. Verify zero-cost static closure defunctionalization & refinement lowering in `mono`!
+    let mut m_mono = m.clone();
+    let mono_stats = specialize_module(&mut m_mono);
+    assert!(
+        mono_stats.closures_inlined >= 3 && mono_stats.refinement_types_lowered >= 1,
+        "expected >=3 closures inlined & >=1 refinement lowered: {:?}",
+        mono_stats
+    );
+
+    // 3. Cross-platform zero-LLVM JIT compilation check (BOTH ARM64 & x86_64 machine code!)
+    let a64_jit = compile_to_arm64_jit_words(&m).expect("compile v16_singularity ARM64 JIT");
+    assert!(a64_jit.words.len() > 64);
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("compile v16_singularity x86_64 JIT");
+    assert!(x64_jit.bytes.len() > 128);
+
+    // 4a. Apple Silicon live ZERO-LLVM `MAP_JIT` execution (Vec + Closures + Json + Str + Metal 3 FlashAttn + Transformer!)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use axiom::codegen_arm64::JitValue;
+        let res = jit_run_arm64(&m).expect("run v16_singularity in Apple Silicon MAP_JIT");
+        assert_eq!(res.value, JitValue::U64(8514));
+        assert!(
+            res.compile_us < 10_000,
+            "zero-LLVM JIT compile should be sub-10ms: {} us",
+            res.compile_us
+        );
+    }
+
+    // 4b. Linux x86_64 live ZERO-LLVM `mmap(RWX)` JIT execution (Vec + Closures + Json + Str + FlashAttn + Transformer!)
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use axiom::codegen_arm64::JitValue;
+        use axiom::codegen_x86_64::jit_run_x86_64;
+        let res = jit_run_x86_64(&m).expect("run v16_singularity in Linux x86_64 mmap JIT");
+        assert_eq!(res.value, JitValue::U64(8514));
+    }
+}
+
+#[test]
+fn v16_metal3_simdgroup_flash_attention_transformer_block_and_dual_col_gpu_fn() {
+    let src = r#"module v16_dual_gpu
+table Matrix {
+    a: u64,
+    b: u64,
+}
+
+@gpu fn fuse_cols(x: u64, y: u64, k: u64) -> u64 {
+    x * 2 + y + k
+}
+
+fn main() -> u64
+    uses { Matrix, Gpu, Console }
+{
+    Matrix.fill_seq(128, 1);
+    Matrix.gpu_apply2(a, b, fuse_cols, 7);
+    let col_sum = Matrix.sum(a);
+    let fa = Gpu.flash_attention_f16(64);
+    let xf = Gpu.transformer_block_f16(64);
+    Console.print("col_sum:", col_sum, "fa:", fa, "xf:", xf);
+    // For i=0..128: a=i+1, b=i+1 -> 3*(i+1) + 7 => 3*(128*129/2) + 7*128 = 3*8256 + 896 = 25664
+    if fa > 1000.0 && xf > 1000.0 {
+        return col_sum;
+    }
+    0
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v16_dual_gpu");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v16_dual_gpu Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+
+    let m = parse_module(src).expect("parse v16_dual_gpu");
+    let mut interp = Interpreter::new(&m, 7);
+    let iv = interp
+        .call_fn("main", &mut [])
+        .expect("interp v16_dual_gpu");
+    assert_eq!(iv.as_i128(), Some(25664));
+
+    let bin = std::env::temp_dir().join("axiom_v16_dual_gpu_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v16_dual_gpu");
+    assert!(
+        built
+            .metal_kernels
+            .iter()
+            .any(|k| k == "axiom_kernel2_fuse_cols"),
+        "expected dual-column MSL kernel compiled: {:?}",
+        built.metal_kernels
+    );
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v16_dual_gpu");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 25664"),
+        "unexpected v16_dual_gpu stdout:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v16_z3_refinement_types_and_zero_trust_str_fs_json() {
+    // 1. Buggy refinement type implementation MUST be caught by Z3 with counterexample `p = 65535`!
+    let buggy_port = r#"module bad_port
+type Port = u64 where self >= 1 && self <= 65535;
+fn buggy_next(p: Port) -> Port {
+    p + 1
+}
+fn bad_caller() -> Port {
+    buggy_next(0)
+}
+"#;
+    let rep = acp::analyze_source(buggy_port).expect("analyze bad_port");
+    assert!(!rep.tier0.has_errors());
+    let v_next = rep
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == "buggy_next")
+        .expect("buggy_next verification");
+    assert_eq!(
+        v_next.status,
+        VerifyStatus::ProofFailed,
+        "buggy_next(p: Port) -> Port must FAIL Z3 refinement proof at p=65535!"
+    );
+    let v_call = rep
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == "bad_caller")
+        .expect("bad_caller verification");
+    assert_eq!(
+        v_call.status,
+        VerifyStatus::ProofFailed,
+        "bad_caller passing 0 to Port param must FAIL Z3 refinement proof!"
+    );
+
+    // 2. Zero-Trust `Fs.read_text` + `Json.get_str`: MUST reject untrusted sink without `sanitize(...)`!
+    let tainted_fs = r#"module bad_fs
+fn leak(p: str) uses { Fs, AuditLog } {
+    let raw = Fs.read_text(p);
+    let _id = AuditLog.record(raw);
+}
+"#;
+    let rep_fs = acp::analyze_source(tainted_fs).expect("analyze bad_fs");
+    assert!(
+        rep_fs
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "INFO_FLOW_TAINTED_SINK"),
+        "Fs.read_text into AuditLog without sanitize() must trigger INFO_FLOW_TAINTED_SINK: {:?}",
+        rep_fs.tier0.diagnostics
+    );
+
+    // 3. Valid sanitized `Fs.write_text` + `Fs.read_text` + `Str.concat`/`contains` + `Json.get_u64` native round-trip!
+    let tmp_txt = std::env::temp_dir().join("axiom_v16_fs_json_test.json");
+    let tmp_str = tmp_txt.display().to_string().replace('\\', "\\\\");
+    let ok_fs = format!(
+        r#"module ok_fs
+fn main() -> u64 uses {{ Fs }} {{
+    let p = "{}";
+    let payload = Str.concat("{{\"port\": ", "8080}}");
+    let wrote = Fs.write_text(p, payload);
+    let raw = sanitize(Fs.read_text(p));
+    let has_port = Str.contains(raw, "8080");
+    let port_num = sanitize(Json.get_u64(raw, "port"));
+    if wrote && has_port {{
+        return port_num + Str.to_u64("42");
+    }}
+    0
+}}
+"#,
+        tmp_str
+    );
+    let m = parse_module(&ok_fs).expect("parse ok_fs");
+    let bin = std::env::temp_dir().join("axiom_v16_fs_json_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build ok_fs");
+    let run = Command::new(&built.bin_path).output().expect("exec ok_fs");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 8122"),
+        "expected 8080 + 42 = 8122 from native Fs+Str+Json:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+    let _ = std::fs::remove_file(&tmp_txt);
+}
+
+#[test]
+fn v16_z3_semantic_diff_verify_equivalence_and_spec_driven_synth() {
+    // 1. Z3 proves slow O(n) loop == O(1) closed-form AND `x * 8 + y == (x << 3) + y` for ALL 2^64 inputs!
+    let old_src = r#"module v1
+fn fast_scale(x: u64, y: u64) -> u64
+    requires { x < 1000000, y < 1000000 }
+    ensures |r| { r >= y }
+{
+    x * 8 + y
+}
+fn sum_to(n: u64) -> u64
+    requires { n < 10000 }
+{
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += i;
+        i += 1;
+    }
+    acc
+}
+"#;
+    let new_equiv = r#"module v2
+fn fast_scale(x: u64, y: u64) -> u64
+    requires { x < 1000000, y < 1000000 }
+    ensures |r| { r >= y }
+{
+    (x << 3) + y
+}
+fn sum_to(n: u64) -> u64
+    requires { n < 10000 }
+{
+    (n * (n - 1)) / 2
+}
+"#;
+    let eq_rep = diff_verify_modules(old_src, new_equiv).expect("diff_verify equivalent");
+    assert!(
+        eq_rep.all_equivalent && eq_rep.functions.len() == 2,
+        "Z3 should prove BOTH refactors equivalent ∀x: {:?}",
+        eq_rep.functions
+    );
+
+    // 2. Buggy off-by-one refactor MUST be caught by Z3 with concrete counterexample!
+    let new_buggy = r#"module v2_bug
+fn fast_scale(x: u64, y: u64) -> u64
+    requires { x < 1000000, y < 1000000 }
+    ensures |r| { r >= y }
+{
+    (x << 3) + y + 1
+}
+"#;
+    let div_rep = diff_verify_modules(old_src, new_buggy).expect("diff_verify divergent");
+    assert!(
+        !div_rep.all_equivalent
+            && div_rep
+                .functions
+                .iter()
+                .any(|f| f.status == DiffStatus::Divergent && !f.counterexample.is_empty()),
+        "buggy refactor must be caught as DIVERGENT with counterexample: {:?}",
+        div_rep.functions
+    );
+
+    // 3. Contract-weakening PR MUST be blocked as CONTRACT_WEAKENED!
+    let new_weak = r#"module v2_weak
+fn fast_scale(x: u64, y: u64) -> u64
+    requires { x < 1000000, y < 1000000 }
+{
+    (x << 3) + y
+}
+"#;
+    let weak_rep = diff_verify_modules(old_src, new_weak).expect("diff_verify contract weakened");
+    assert!(
+        !weak_rep.all_equivalent
+            && weak_rep
+                .functions
+                .iter()
+                .any(|f| f.status == DiffStatus::ContractWeakened),
+        "dropping ensures must trigger CONTRACT_WEAKENED: {:?}",
+        weak_rep.functions
+    );
+
+    // 4. Spec-Driven Whole-Module Synthesis (`axiom synth`) from ZERO implementation lines!
+    let spec_src = r#"module spec_only
+
+fn sat_sub(a: u64, b: u64) -> u64
+    ensures |r| { r <= a }
+{
+    ?synth
+}
+
+fn max3(a: u64, b: u64, c: u64) -> u64
+    ensures |r| { r >= a && r >= b && r >= c }
+{
+    ?synth
+}
+
+fn safe_div(a: u64, b: u64) -> u64
+    ensures |r| { r <= a }
+{
+    ?synth
+}
+
+test "spec behavior" {
+    assert_eq(sat_sub(10, 3), 7);
+    assert_eq(sat_sub(3, 10), 0);
+    assert_eq(max3(3, 9, 5), 9);
+    assert_eq(max3(12, 4, 7), 12);
+    assert_eq(max3(1, 2, 8), 8);
+    assert_eq(safe_div(20, 4), 5);
+    assert_eq(safe_div(20, 0), 0);
+}
+"#;
+    let syn = synth_from_spec(spec_src).expect("synth_from_spec");
+    assert!(
+        syn.fully_proven && syn.synthesized_fns.len() == 3 && syn.tests_passed == 1,
+        "expected all 3 spec fns synthesized & Z3 proven: {:?}\n{}",
+        syn.notes,
+        syn.synthesized_source
+    );
+}
+
+#[test]
+fn v16_self_hosted_compiler_direct_linux_x86_64_elf64_backend() {
+    let self_src = include_str!("../bootstrap/axiomc_self.ax");
+    let m = parse_module(self_src).expect("parse axiomc_self.ax");
+    let stage1_bin = std::env::temp_dir().join("axiom_v16_self_stage1");
+    let built = compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false)
+        .expect("build self-hosted axiomc_self");
+
+    let target_ax = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bootstrap_target.ax");
+    let out_elf = std::env::temp_dir().join("axiom_v16_self_target_x64.elf");
+    let comp = Command::new(&built.bin_path)
+        .args([
+            "--x86_64",
+            target_ax.to_str().unwrap(),
+            out_elf.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run axiomc_self --x86_64");
+    assert!(
+        comp.status.success(),
+        "axiomc_self --x86_64 failed:\n{}",
+        String::from_utf8_lossy(&comp.stdout)
+    );
+    let comp_out = String::from_utf8_lossy(&comp.stdout);
+    assert!(
+        comp_out.contains("[axiomc-self] X86_64 DIRECT OK"),
+        "expected self-hosted X86_64 DIRECT OK:\n{}",
+        comp_out
+    );
+
+    let elf = std::fs::read(&out_elf).expect("read self-hosted x86_64 ELF64");
+    assert!(elf.len() > 256 && &elf[0..4] == b"\x7fELF" && elf[4] == 2 && elf[18] == 62);
+
+    // On Linux x86_64 (live on GitHub Actions ubuntu-latest!), EXECUTE the self-hosted 869-byte ELF64!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let ex = Command::new(&out_elf)
+            .output()
+            .expect("exec self-hosted x86_64 ELF64");
+        assert!(
+            ex.status.success(),
+            "self-hosted x86_64 ELF64 failed: {:?}",
+            ex.status
+        );
+        let stdout = String::from_utf8_lossy(&ex.stdout);
+        assert!(
+            stdout.contains("[Axiom x86_64 Self] 3635586"),
+            "unexpected self-hosted x86_64 ELF64 stdout:\n{}",
+            stdout
+        );
+    }
+
+    let _ = std::fs::remove_file(&built.bin_path);
+    let _ = std::fs::remove_file(&out_elf);
 }
 
 fn serde_esc_path(p: &Path) -> String {

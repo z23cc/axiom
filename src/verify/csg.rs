@@ -74,6 +74,7 @@ impl SemanticGraph {
                 Item::Fn(f) => f.name.clone(),
                 Item::ExternFn(ef) => ef.name.clone(),
                 Item::Test(t) => format!("test::{}", t.name),
+                Item::TypeAlias(td) => td.name.clone(),
             })
             .collect();
 
@@ -163,6 +164,13 @@ impl SemanticGraph {
                         ef.name.clone(),
                         ("extern_fn".into(), canon.clone(), canon, deps),
                     );
+                }
+                Item::TypeAlias(td) => {
+                    collect_type_deps(&td.base_ty, &all_names, &mut deps);
+                    collect_expr_deps(&td.predicate, &all_names, &mut deps);
+                    deps.remove(&td.name);
+                    let canon = fmt::format_item(item);
+                    raw_nodes.insert(td.name.clone(), ("type".into(), canon.clone(), canon, deps));
                 }
             }
         }

@@ -112,6 +112,7 @@ struct SmtBuilder<'a> {
     tables: &'a BTreeMap<String, TableDef>,
     typestates: &'a BTreeMap<String, TypestateDef>,
     fns: &'a BTreeMap<String, FnDef>,
+    refinements: &'a BTreeMap<String, RefinementTypeDef>,
     decls: Vec<(String, String)>, // (sym_name, sort)
     decl_set: BTreeSet<String>,
     fresh_counter: usize,
@@ -187,6 +188,15 @@ impl<'a> SmtBuilder<'a> {
                 self.make_param_val(prefix, human_prefix, inner, assumptions, inspect)
             }
             TypeExpr::Named(sname) => {
+                if let Some(td) = self.refinements.get(sname) {
+                    return self.make_param_val(
+                        prefix,
+                        human_prefix,
+                        &td.base_ty,
+                        assumptions,
+                        inspect,
+                    );
+                }
                 let mut fields = BTreeMap::new();
                 if let Some(sdef) = self.structs.get(sname) {
                     for f in &sdef.fields {
@@ -276,6 +286,44 @@ impl<'a> SmtBuilder<'a> {
         let mut eval_args = Vec::with_capacity(args.len());
         for a in args {
             eval_args.push(self.eval_expr(&a.expr, state, initial, check_safety)?);
+        }
+
+        // Verify every refined parameter type at EVERY call site (both contracted and pure inlined)!
+        if check_safety {
+            for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
+                if let TypeExpr::Named(aname) = &p.ty {
+                    if let Some(td) = self.refinements.get(aname) {
+                        let mut rstate = state.clone();
+                        rstate.vars.insert("self".into(), v.clone());
+                        let rsnap = rstate.clone();
+                        if let Some(rv) = self.eval_expr(&td.predicate, &mut rstate, &rsnap, false)
+                        {
+                            if let Some(rsmt) = rv.smt_expr() {
+                                self.obligations.push(Obligation {
+                                    clause_label: format!(
+                                        "refinement `{}` on `{}({})`: {}",
+                                        aname,
+                                        callee,
+                                        p.name,
+                                        fmt::format_expr(&td.predicate)
+                                    ),
+                                    fault_kind: format!("refinement_violated({})", aname),
+                                    path_conds: state.path_conds.clone(),
+                                    assertion: rsmt,
+                                    extra_assumptions: state.assumptions.clone(),
+                                    suggestions: vec![format!(
+                                        "ensure `{}` satisfies `{}` before calling `{}`",
+                                        p.name,
+                                        fmt::format_expr(&td.predicate),
+                                        callee
+                                    )],
+                                    inspect_exprs: state.inspect_exprs.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Case 1: Contract-bearing callee -> Modular Hoare-logic verification!
@@ -870,8 +918,41 @@ impl<'a> SmtBuilder<'a> {
 
         let mut cur = state;
         match first {
-            Stmt::Let { name, value, .. } => {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
                 if let Some(v) = self.eval_expr(value, &mut cur, initial, true) {
+                    if let Some(TypeExpr::Named(aname)) = ty {
+                        if let Some(td) = self.refinements.get(aname) {
+                            let mut rstate = cur.clone();
+                            rstate.vars.insert("self".into(), v.clone());
+                            let rsnap = rstate.clone();
+                            if let Some(rv) =
+                                self.eval_expr(&td.predicate, &mut rstate, &rsnap, false)
+                            {
+                                if let Some(rsmt) = rv.smt_expr() {
+                                    self.obligations.push(Obligation {
+                                        clause_label: format!(
+                                            "let refinement `{}: {}`: {}",
+                                            name,
+                                            aname,
+                                            fmt::format_expr(&td.predicate)
+                                        ),
+                                        fault_kind: format!("refinement_violated({})", aname),
+                                        path_conds: cur.path_conds.clone(),
+                                        assertion: rsmt,
+                                        extra_assumptions: cur.assumptions.clone(),
+                                        suggestions: vec![format!(
+                                            "ensure value assigned to `{}` satisfies `{}`",
+                                            name,
+                                            fmt::format_expr(&td.predicate)
+                                        )],
+                                        inspect_exprs: cur.inspect_exprs.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
                     cur.vars.insert(name.clone(), v);
                 }
                 self.exec_stmts(rest, tail, cur, initial, out_paths);
@@ -1246,6 +1327,7 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
     let mut tables = BTreeMap::new();
     let mut typestates = BTreeMap::new();
     let mut fns = BTreeMap::new();
+    let mut refinements = BTreeMap::new();
 
     for item in &m.items {
         match item {
@@ -1260,6 +1342,9 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
             }
             Item::Fn(f) => {
                 fns.insert(f.name.clone(), f.clone());
+            }
+            Item::TypeAlias(td) => {
+                refinements.insert(td.name.clone(), td.clone());
             }
             Item::ExternFn(_) | Item::Effect(_) | Item::Test(_) => {}
         }
@@ -1276,13 +1361,13 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
 
     let contract_fns = fn_list
         .iter()
-        .filter(|f| !f.requires.is_empty() || !f.ensures.is_empty())
+        .filter(|f| fn_has_smt_obligations(f, &refinements, &fns))
         .count();
 
     if contract_fns <= 1 {
         return fn_list
             .iter()
-            .map(|f| verify_fn(f, &structs, &tables, &typestates, &fns))
+            .map(|f| verify_fn(f, &structs, &tables, &typestates, &fns, &refinements))
             .collect();
     }
 
@@ -1294,6 +1379,7 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
     let tables_ref = &tables;
     let typestates_ref = &typestates;
     let fns_ref = &fns;
+    let ref_ref = &refinements;
 
     std::thread::scope(|s| {
         let mut handles = Vec::new();
@@ -1304,7 +1390,7 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
                 for (off, f) in chunk.iter().enumerate() {
                     local.push((
                         base + off,
-                        verify_fn(f, structs_ref, tables_ref, typestates_ref, fns_ref),
+                        verify_fn(f, structs_ref, tables_ref, typestates_ref, fns_ref, ref_ref),
                     ));
                 }
                 local
@@ -1322,11 +1408,102 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
     results.into_iter().flatten().collect()
 }
 
+fn fn_has_smt_obligations(
+    f: &FnDef,
+    refinements: &BTreeMap<String, RefinementTypeDef>,
+    fns: &BTreeMap<String, FnDef>,
+) -> bool {
+    if !f.requires.is_empty() || !f.ensures.is_empty() {
+        return true;
+    }
+    if refinements.is_empty() {
+        return false;
+    }
+    let is_ref = |ty: &TypeExpr| matches!(ty, TypeExpr::Named(n) if refinements.contains_key(n));
+    if is_ref(&f.ret_ty) || f.params.iter().any(|p| is_ref(&p.ty)) {
+        return true;
+    }
+    fn block_uses_refinement(
+        blk: &Block,
+        refinements: &BTreeMap<String, RefinementTypeDef>,
+        fns: &BTreeMap<String, FnDef>,
+    ) -> bool {
+        let is_ref =
+            |ty: &TypeExpr| matches!(ty, TypeExpr::Named(n) if refinements.contains_key(n));
+        fn expr_calls_refined(
+            e: &Expr,
+            refinements: &BTreeMap<String, RefinementTypeDef>,
+            fns: &BTreeMap<String, FnDef>,
+        ) -> bool {
+            match e {
+                Expr::Call { callee, args, .. } => {
+                    if let Some(cf) = fns.get(callee) {
+                        if cf.params.iter().any(
+                            |p| matches!(&p.ty, TypeExpr::Named(n) if refinements.contains_key(n)),
+                        ) {
+                            return true;
+                        }
+                    }
+                    args.iter()
+                        .any(|a| expr_calls_refined(&a.expr, refinements, fns))
+                }
+                Expr::Binary { lhs, rhs, .. } => {
+                    expr_calls_refined(lhs, refinements, fns)
+                        || expr_calls_refined(rhs, refinements, fns)
+                }
+                Expr::IfExpr {
+                    cond,
+                    then_blk,
+                    else_blk,
+                    ..
+                } => {
+                    expr_calls_refined(cond, refinements, fns)
+                        || block_uses_refinement(then_blk, refinements, fns)
+                        || block_uses_refinement(else_blk, refinements, fns)
+                }
+                _ => false,
+            }
+        }
+        for s in &blk.stmts {
+            match s {
+                Stmt::Let { ty: Some(t), .. } if is_ref(t) => return true,
+                Stmt::Let { value, .. }
+                | Stmt::Assign { value, .. }
+                | Stmt::ExprStmt { expr: value, .. } => {
+                    if expr_calls_refined(value, refinements, fns) {
+                        return true;
+                    }
+                }
+                Stmt::Return { value: Some(v), .. } => {
+                    if expr_calls_refined(v, refinements, fns) {
+                        return true;
+                    }
+                }
+                Stmt::If {
+                    then_blk, else_blk, ..
+                } if block_uses_refinement(then_blk, refinements, fns)
+                    || else_blk
+                        .as_ref()
+                        .is_some_and(|e| block_uses_refinement(e, refinements, fns)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        blk.tail
+            .as_deref()
+            .is_some_and(|t| expr_calls_refined(t, refinements, fns))
+    }
+    block_uses_refinement(&f.body, refinements, fns)
+}
+
 pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {
     let mut structs = BTreeMap::new();
     let mut tables = BTreeMap::new();
     let mut typestates = BTreeMap::new();
     let mut fns = BTreeMap::new();
+    let mut refinements = BTreeMap::new();
     for item in &m.items {
         match item {
             Item::Struct(s) => {
@@ -1341,11 +1518,21 @@ pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {
             Item::Fn(f) => {
                 fns.insert(f.name.clone(), f.clone());
             }
+            Item::TypeAlias(td) => {
+                refinements.insert(td.name.clone(), td.clone());
+            }
             Item::ExternFn(_) | Item::Effect(_) | Item::Test(_) => {}
         }
     }
     let f = fns.get(fn_name)?;
-    Some(verify_fn(f, &structs, &tables, &typestates, &fns))
+    Some(verify_fn(
+        f,
+        &structs,
+        &tables,
+        &typestates,
+        &fns,
+        &refinements,
+    ))
 }
 
 fn verify_fn(
@@ -1354,8 +1541,9 @@ fn verify_fn(
     tables: &BTreeMap<String, TableDef>,
     typestates: &BTreeMap<String, TypestateDef>,
     fns: &BTreeMap<String, FnDef>,
+    refinements: &BTreeMap<String, RefinementTypeDef>,
 ) -> FnVerification {
-    if f.requires.is_empty() && f.ensures.is_empty() {
+    if !fn_has_smt_obligations(f, refinements, fns) {
         return FnVerification {
             fn_name: f.name.clone(),
             status: VerifyStatus::Unchecked,
@@ -1371,6 +1559,7 @@ fn verify_fn(
         tables,
         typestates,
         fns,
+        refinements,
         decls: Vec::new(),
         decl_set: BTreeSet::new(),
         fresh_counter: 0,
@@ -1395,9 +1584,22 @@ fn verify_fn(
         let mut assump = Vec::new();
         let mut insp = Vec::new();
         let v = builder.make_param_val(&p.name, &p.name, &p.ty, &mut assump, &mut insp);
-        init_state.vars.insert(p.name.clone(), v);
+        init_state.vars.insert(p.name.clone(), v.clone());
         init_state.assumptions.extend(assump);
         init_state.inspect_exprs.extend(insp);
+        // Automatically assume refinement predicate for refined parameter types!
+        if let TypeExpr::Named(aname) = &p.ty {
+            if let Some(td) = refinements.get(aname) {
+                let mut rstate = init_state.clone();
+                rstate.vars.insert("self".into(), v);
+                let rsnap = rstate.clone();
+                if let Some(rv) = builder.eval_expr(&td.predicate, &mut rstate, &rsnap, false) {
+                    if let Some(s) = rv.smt_expr() {
+                        init_state.assumptions.push(s);
+                    }
+                }
+            }
+        }
     }
 
     // Encode `requires` as assumptions
@@ -1455,6 +1657,35 @@ fn verify_fn(
                         ],
                         inspect_exprs: post_state.inspect_exprs.clone(),
                     });
+                }
+            }
+        }
+        // Automatically verify return refinement type predicate on every normal return path!
+        if let (TypeExpr::Named(aname), Some(ref rv)) = (&f.ret_ty, &path.return_val) {
+            if let Some(td) = refinements.get(aname) {
+                let mut rstate = post_state.clone();
+                rstate.vars.insert("self".into(), rv.clone());
+                if let Some(ev) =
+                    builder.eval_expr(&td.predicate, &mut rstate, &initial_snapshot, false)
+                {
+                    if let Some(esmt) = ev.smt_expr() {
+                        builder.obligations.push(Obligation {
+                            clause_label: format!(
+                                "return refinement `{}`: {}",
+                                aname,
+                                fmt::format_expr(&td.predicate)
+                            ),
+                            fault_kind: format!("refinement_violated({})", aname),
+                            path_conds: post_state.path_conds.clone(),
+                            assertion: esmt,
+                            extra_assumptions: post_state.assumptions.clone(),
+                            suggestions: vec![format!(
+                                "ensure returned value always satisfies `{}`",
+                                fmt::format_expr(&td.predicate)
+                            )],
+                            inspect_exprs: post_state.inspect_exprs.clone(),
+                        });
+                    }
                 }
             }
         }

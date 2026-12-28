@@ -23,6 +23,15 @@ pub enum Item {
     Fn(FnDef),
     ExternFn(ExternFnDef),
     Test(TestDef),
+    TypeAlias(RefinementTypeDef),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefinementTypeDef {
+    pub name: String,
+    pub base_ty: TypeExpr,
+    pub predicate: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -493,6 +502,11 @@ pub enum Expr {
         arms: Vec<HandlerArm>,
         span: Span,
     },
+    Closure {
+        params: Vec<String>,
+        body: Box<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -519,7 +533,8 @@ impl Expr {
             | Expr::TierRpc { span: s, .. }
             | Expr::Match { span: s, .. }
             | Expr::IfExpr { span: s, .. }
-            | Expr::Handle { span: s, .. } => *s,
+            | Expr::Handle { span: s, .. }
+            | Expr::Closure { span: s, .. } => *s,
         }
     }
 }

@@ -67,8 +67,10 @@ USAGE:
   axiom cluster-sim <file.ax|dir> [--nodes 3] [--seeds 150] [--drop-pct 15] [--dup-pct 20] [--seed 0x...] [--json]
   axiom slice       <file.ax|dir> <symbol> [--budget 500] [--json]
   axiom holes     <file.ax|dir> [--json]
-  axiom audit     <file.ax|dir> [--json]
-  axiom fmt       <file.ax>
+  axiom audit       <file.ax|dir> [--json]
+  axiom diff-verify <old.ax> <new.ax> [--json]
+  axiom synth       <spec.ax> [--write] [--json]
+  axiom fmt         <file.ax>
   axiom bench     (run AI closed-loop, early-cutoff, 1M LLVM SoA & 10M Apple Metal GPU benchmarks)
   axiom compare   (run objective Axiom vs Rust+SQL+TS vs TypeScript full-stack comparison)"
     );
@@ -162,6 +164,72 @@ pub fn run() {
     let path = Path::new(&args[2]);
 
     match cmd {
+        "diff-verify" => {
+            if args.len() < 4 {
+                eprintln!("usage: axiom diff-verify <old.ax> <new.ax> [--json]");
+                process::exit(1);
+            }
+            let old_src = fs::read_to_string(&args[2]).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", args[2], e);
+                process::exit(1);
+            });
+            let new_src = fs::read_to_string(&args[3]).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", args[3], e);
+                process::exit(1);
+            });
+            match crate::ai::synth::diff_verify_modules(&old_src, &new_src) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::ai::synth::render_diff_verify_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::synth::render_diff_verify_human(&rep));
+                    }
+                    if !rep.all_equivalent {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("diff-verify error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "synth" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let write_disk = args.iter().any(|a| a == "--write");
+            match crate::ai::synth::synth_from_spec(&src) {
+                Ok(rep) => {
+                    if write_disk {
+                        let _ = fs::write(path, &rep.synthesized_source);
+                    }
+                    if json_flag {
+                        println!("{}", crate::ai::synth::render_synth_json(&rep));
+                    } else {
+                        println!(
+                            "=== Axiom Spec-Driven Synth: {} fn(s) synthesized | tests={}/{} | fully_proven={} ===",
+                            rep.synthesized_fns.len(),
+                            rep.tests_passed,
+                            rep.tests_total,
+                            rep.fully_proven
+                        );
+                        for n in &rep.notes {
+                            println!("  ✨ {}", n);
+                        }
+                        println!("\n{}", rep.synthesized_source);
+                    }
+                    if !rep.fully_proven {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("synth error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
         "fix" => {
             let src = fs::read_to_string(path).unwrap_or_else(|e| {
                 eprintln!("error reading '{}': {}", path.display(), e);

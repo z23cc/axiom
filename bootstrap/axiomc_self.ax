@@ -3999,6 +3999,690 @@ fn emit_arm64_macho(src: str) -> u64
 }
 
 // ============================================================================
+// SECTION 8B: SELF-HOSTED DIRECT LINUX x86_64 ELF64 BACKEND (`--x86_64`, ZERO LLVM/CLANG/LD!)
+// ============================================================================
+
+fn x64_u32le(v: u64)
+    uses { WasmBuf }
+{
+    wb_push(v % 256);
+    wb_push((v / 256) % 256);
+    wb_push((v / 65536) % 256);
+    wb_push((v / 16777216) % 256);
+}
+
+fn x64_u64le(v: u64)
+    uses { WasmBuf }
+{
+    x64_u32le(v % 4294967296);
+    x64_u32le(v / 4294967296);
+}
+
+fn x64_patch_rel32(pos: u64, target: u64)
+    uses { WasmBuf }
+{
+    let next_ip = pos + 4;
+    let mut d: u64 = 0;
+    if target >= next_ip {
+        d = target - next_ip;
+    } else {
+        d = 4294967296 - (next_ip - target);
+    }
+    WasmBuf[pos].b = d % 256;
+    WasmBuf[pos + 1].b = (d / 256) % 256;
+    WasmBuf[pos + 2].b = (d / 65536) % 256;
+    WasmBuf[pos + 3].b = (d / 16777216) % 256;
+}
+
+fn x64_emit_imm64(val: u64)
+    uses { WasmBuf }
+{
+    if val == 0 {
+        wb_push(49);  // 0x31
+        wb_push(192); // 0xc0: XOR EAX, EAX
+        return;
+    }
+    if val < 4294967296 {
+        wb_push(184); // 0xb8: MOV EAX, imm32
+        x64_u32le(val);
+        return;
+    }
+    wb_push(72);  // 0x48
+    wb_push(184); // 0xb8: MOV RAX, imm64
+    x64_u64le(val);
+}
+
+fn x64_emit_load_slot(slot: u64)
+    uses { WasmBuf }
+{
+    let disp = 4294967296 - (slot + 1) * 8;
+    wb_push(72);  // 0x48
+    wb_push(139); // 0x8b
+    wb_push(133); // 0x85: MOV RAX, [RBP + disp32]
+    x64_u32le(disp);
+}
+
+fn x64_emit_store_slot(slot: u64)
+    uses { WasmBuf }
+{
+    let disp = 4294967296 - (slot + 1) * 8;
+    wb_push(72);  // 0x48
+    wb_push(137); // 0x89
+    wb_push(133); // 0x85: MOV [RBP + disp32], RAX
+    x64_u32le(disp);
+}
+
+fn x64_push_rax()
+    uses { WasmBuf }
+{
+    wb_push(72);  // SUB RSP, 8; PUSH RAX
+    wb_push(131);
+    wb_push(236);
+    wb_push(8);
+    wb_push(80);
+}
+
+fn x64_pop_rcx()
+    uses { WasmBuf }
+{
+    wb_push(89);  // POP RCX; ADD RSP, 8
+    wb_push(72);
+    wb_push(131);
+    wb_push(196);
+    wb_push(8);
+}
+
+fn x64_emit_epilogue()
+    uses { WasmBuf }
+{
+    wb_push(72);  // MOV RSP, RBP; POP RBP; RET
+    wb_push(137);
+    wb_push(236);
+    wb_push(93);
+    wb_push(195);
+}
+
+fn x64_emit_jmp_placeholder() -> u64
+    uses { WasmBuf }
+{
+    wb_push(233); // 0xe9: JMP rel32
+    let p = WasmBuf.len();
+    x64_u32le(0);
+    p
+}
+
+fn x64_emit_je_zero_placeholder() -> u64
+    uses { WasmBuf }
+{
+    wb_push(72);  // TEST RAX, RAX; JE rel32
+    wb_push(133);
+    wb_push(192);
+    wb_push(15);
+    wb_push(132);
+    let p = WasmBuf.len();
+    x64_u32le(0);
+    p
+}
+
+fn x64_emit_jne_zero_placeholder() -> u64
+    uses { WasmBuf }
+{
+    wb_push(72);  // TEST RAX, RAX; JNE rel32
+    wb_push(133);
+    wb_push(192);
+    wb_push(15);
+    wb_push(133);
+    let p = WasmBuf.len();
+    x64_u32le(0);
+    p
+}
+
+fn emit_x64_expr(src: str, nid: u64)
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, WasmBuf, A64Calls }
+{
+    if nid == 0 {
+        x64_emit_imm64(0);
+        return;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 1 {
+        x64_emit_imm64(AstNodes[nid].a);
+        return;
+    }
+    if k == 2 {
+        x64_emit_load_slot(AstNodes[nid].e);
+        return;
+    }
+    if k == 6 {
+        emit_x64_expr(src, AstNodes[nid].a);
+        // TEST RAX, RAX; SETE AL; MOVZX RAX, AL
+        wb_push(72);
+        wb_push(133);
+        wb_push(192);
+        wb_push(15);
+        wb_push(148);
+        wb_push(192);
+        wb_push(72);
+        wb_push(15);
+        wb_push(182);
+        wb_push(192);
+        return;
+    }
+    if k == 3 {
+        let op = AstNodes[nid].a;
+        let ln = AstNodes[nid].b;
+        let rn = AstNodes[nid].c;
+        if op == 70 {
+            emit_x64_expr(src, ln);
+            let j_false = x64_emit_je_zero_placeholder();
+            emit_x64_expr(src, rn);
+            // TEST RAX, RAX; SETNE AL; MOVZX RAX, AL
+            wb_push(72);
+            wb_push(133);
+            wb_push(192);
+            wb_push(15);
+            wb_push(149);
+            wb_push(192);
+            wb_push(72);
+            wb_push(15);
+            wb_push(182);
+            wb_push(192);
+            let j_end = x64_emit_jmp_placeholder();
+            x64_patch_rel32(j_false, WasmBuf.len());
+            x64_emit_imm64(0);
+            x64_patch_rel32(j_end, WasmBuf.len());
+            return;
+        }
+        if op == 71 {
+            emit_x64_expr(src, ln);
+            let j_true = x64_emit_jne_zero_placeholder();
+            emit_x64_expr(src, rn);
+            wb_push(72);
+            wb_push(133);
+            wb_push(192);
+            wb_push(15);
+            wb_push(149);
+            wb_push(192);
+            wb_push(72);
+            wb_push(15);
+            wb_push(182);
+            wb_push(192);
+            let j_end = x64_emit_jmp_placeholder();
+            x64_patch_rel32(j_true, WasmBuf.len());
+            x64_emit_imm64(1);
+            x64_patch_rel32(j_end, WasmBuf.len());
+            return;
+        }
+        emit_x64_expr(src, ln);
+        x64_push_rax();
+        emit_x64_expr(src, rn);
+        x64_pop_rcx();
+        // RCX = LHS, RAX = RHS
+        if op == 40 {
+            // ADD RAX, RCX
+            wb_push(72);
+            wb_push(1);
+            wb_push(200);
+        } else if op == 41 {
+            // SUB RCX, RAX; MOV RAX, RCX
+            wb_push(72);
+            wb_push(41);
+            wb_push(193);
+            wb_push(72);
+            wb_push(137);
+            wb_push(200);
+        } else if op == 42 {
+            // IMUL RAX, RCX
+            wb_push(72);
+            wb_push(15);
+            wb_push(175);
+            wb_push(193);
+        } else if op == 43 {
+            // MOV R10, RAX; MOV RAX, RCX; XOR EDX, EDX; DIV R10
+            wb_push(73);
+            wb_push(137);
+            wb_push(194);
+            wb_push(72);
+            wb_push(137);
+            wb_push(200);
+            wb_push(49);
+            wb_push(210);
+            wb_push(73);
+            wb_push(247);
+            wb_push(242);
+        } else if op == 44 {
+            // MOV R10, RAX; MOV RAX, RCX; XOR EDX, EDX; DIV R10; MOV RAX, RDX
+            wb_push(73);
+            wb_push(137);
+            wb_push(194);
+            wb_push(72);
+            wb_push(137);
+            wb_push(200);
+            wb_push(49);
+            wb_push(210);
+            wb_push(73);
+            wb_push(247);
+            wb_push(242);
+            wb_push(72);
+            wb_push(137);
+            wb_push(208);
+        } else {
+            // CMP RCX, RAX; SETcc AL; MOVZX RAX, AL
+            wb_push(72);
+            wb_push(57);
+            wb_push(193);
+            wb_push(15);
+            if op == 60 {
+                wb_push(148); // SETE
+            } else if op == 61 {
+                wb_push(149); // SETNE
+            } else if op == 62 {
+                wb_push(146); // SETB (unsigned <)
+            } else if op == 63 {
+                wb_push(150); // SETBE (unsigned <=)
+            } else if op == 64 {
+                wb_push(151); // SETA (unsigned >)
+            } else {
+                wb_push(147); // SETAE (unsigned >=)
+            }
+            wb_push(192);
+            wb_push(72);
+            wb_push(15);
+            wb_push(182);
+            wb_push(192);
+        }
+        return;
+    }
+    if k == 4 {
+        let mut argc: u64 = 0;
+        let mut acur = AstNodes[nid].b;
+        while acur != 0 {
+            emit_x64_expr(src, ListItems[acur].node_id);
+            x64_push_rax();
+            argc += 1;
+            acur = ListItems[acur].next;
+        }
+        let mut ri = argc;
+        while ri > 0 {
+            ri -= 1;
+            if ri == 0 {
+                wb_push(95); // POP RDI
+            } else if ri == 1 {
+                wb_push(94); // POP RSI
+            } else if ri == 2 {
+                wb_push(90); // POP RDX
+            } else if ri == 3 {
+                wb_push(89); // POP RCX
+            } else if ri == 4 {
+                wb_push(65);
+                wb_push(88); // POP R8
+            } else {
+                wb_push(65);
+                wb_push(89); // POP R9
+            }
+            wb_push(72); // ADD RSP, 8
+            wb_push(131);
+            wb_push(196);
+            wb_push(8);
+        }
+        let fp1 = fn_lookup(src, AstNodes[nid].a);
+        wb_push(232); // CALL rel32
+        let call_site = WasmBuf.len();
+        x64_u32le(0);
+        let _ck = A64Calls.insert(call_site, fp1 - 1);
+        return;
+    }
+    x64_emit_imm64(0);
+}
+
+fn emit_x64_block(src: str, blk_id: u64)
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, WasmBuf, A64Calls }
+{
+    if blk_id == 0 {
+        return;
+    }
+    let mut cur = AstNodes[blk_id].a;
+    while cur != 0 {
+        let sid = ListItems[cur].node_id;
+        let sk = AstNodes[sid].kind;
+        if sk == 10 {
+            emit_x64_expr(src, AstNodes[sid].c);
+            x64_emit_store_slot(AstNodes[sid].e);
+        } else if sk == 11 {
+            let op = AstNodes[sid].a;
+            let slot = AstNodes[sid].e;
+            let rhs = AstNodes[sid].c;
+            if op == 50 {
+                emit_x64_expr(src, rhs);
+                x64_emit_store_slot(slot);
+            } else {
+                x64_emit_load_slot(slot);
+                x64_push_rax();
+                emit_x64_expr(src, rhs);
+                x64_pop_rcx();
+                if op == 51 {
+                    wb_push(72); // ADD RAX, RCX
+                    wb_push(1);
+                    wb_push(200);
+                } else {
+                    wb_push(72); // SUB RCX, RAX; MOV RAX, RCX
+                    wb_push(41);
+                    wb_push(193);
+                    wb_push(72);
+                    wb_push(137);
+                    wb_push(200);
+                }
+                x64_emit_store_slot(slot);
+            }
+        } else if sk == 12 {
+            emit_x64_expr(src, AstNodes[sid].a);
+            x64_emit_epilogue();
+        } else if sk == 13 {
+            emit_x64_expr(src, AstNodes[sid].a);
+            let j_false = x64_emit_je_zero_placeholder();
+            emit_x64_block(src, AstNodes[sid].b);
+            if AstNodes[sid].c != 0 {
+                let j_end = x64_emit_jmp_placeholder();
+                x64_patch_rel32(j_false, WasmBuf.len());
+                emit_x64_block(src, AstNodes[sid].c);
+                x64_patch_rel32(j_end, WasmBuf.len());
+            } else {
+                x64_patch_rel32(j_false, WasmBuf.len());
+            }
+        } else if sk == 14 {
+            let loop_top = WasmBuf.len();
+            emit_x64_expr(src, AstNodes[sid].a);
+            let j_exit = x64_emit_je_zero_placeholder();
+            emit_x64_block(src, AstNodes[sid].b);
+            let j_back = x64_emit_jmp_placeholder();
+            x64_patch_rel32(j_back, loop_top);
+            x64_patch_rel32(j_exit, WasmBuf.len());
+        } else if sk == 15 {
+            emit_x64_expr(src, AstNodes[sid].a);
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
+fn emit_x86_64_elf(src: str) -> u64
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, SymTab, WasmBuf, A64FnOff, A64Calls, Out }
+{
+    WasmBuf.clear();
+    A64FnOff.clear();
+    A64Calls.clear();
+
+    let fn_count = Fns.len();
+    let mut main_fi: u64 = 0;
+    let mut fi: u64 = 0;
+    while fi < fn_count {
+        let nt = Fns[fi].name_tok;
+        if Str.eq_slice(src, Tokens[nt].start, Tokens[nt].len, "main") {
+            main_fi = fi;
+        }
+        fi += 1;
+    }
+
+    // `_start`: align RSP, CALL main, convert RAX to decimal + '\n' on stack, SYS_write, SYS_exit(0)
+    wb_push(72);
+    wb_push(131);
+    wb_push(228);
+    wb_push(240); // AND RSP, -16
+    wb_push(232); // CALL main
+    let start_call = WasmBuf.len();
+    x64_u32le(0);
+    let _sc = A64Calls.insert(start_call, main_fi);
+
+    // MOV RBX, RAX
+    wb_push(72);
+    wb_push(137);
+    wb_push(195);
+    // Write banner "[Axiom x86_64 Self] " (20 bytes) via PC-relative LEA RSI, [RIP + rel32]
+    wb_push(184);
+    x64_u32le(1); // MOV EAX, 1 (SYS_write)
+    wb_push(191);
+    x64_u32le(1); // MOV EDI, 1 (stdout)
+    wb_push(72);
+    wb_push(141);
+    wb_push(53); // LEA RSI, [RIP + rel32]
+    let banner_patch = WasmBuf.len();
+    x64_u32le(0);
+    wb_push(186);
+    x64_u32le(20); // MOV EDX, 20
+    wb_push(15);
+    wb_push(5); // SYSCALL
+
+    // Format RBX as decimal + '\n' into 32-byte stack buffer
+    wb_push(72);
+    wb_push(131);
+    wb_push(236);
+    wb_push(32); // SUB RSP, 32
+    wb_push(76);
+    wb_push(141);
+    wb_push(68);
+    wb_push(36);
+    wb_push(32); // LEA R8, [RSP + 32]
+    wb_push(77);
+    wb_push(137);
+    wb_push(193); // MOV R9, R8
+    wb_push(73);
+    wb_push(255);
+    wb_push(200); // DEC R8
+    wb_push(65);
+    wb_push(198);
+    wb_push(0);
+    wb_push(10); // MOV BYTE [R8], '\n'
+    wb_push(72);
+    wb_push(137);
+    wb_push(216); // MOV RAX, RBX
+    wb_push(65);
+    wb_push(186);
+    x64_u32le(10); // MOV R10D, 10
+    let dig_loop = WasmBuf.len();
+    wb_push(49);
+    wb_push(210); // XOR EDX, EDX
+    wb_push(73);
+    wb_push(247);
+    wb_push(242); // DIV R10
+    wb_push(128);
+    wb_push(194);
+    wb_push(48); // ADD DL, '0'
+    wb_push(73);
+    wb_push(255);
+    wb_push(200); // DEC R8
+    wb_push(65);
+    wb_push(136);
+    wb_push(16); // MOV [R8], DL
+    wb_push(72);
+    wb_push(133);
+    wb_push(192); // TEST RAX, RAX
+    wb_push(15);
+    wb_push(133); // JNE dig_loop
+    let dj = WasmBuf.len();
+    x64_u32le(0);
+    x64_patch_rel32(dj, dig_loop);
+
+    // SYS_write(1, R8, R9 - R8)
+    wb_push(184);
+    x64_u32le(1);
+    wb_push(191);
+    x64_u32le(1);
+    wb_push(76);
+    wb_push(137);
+    wb_push(198); // MOV RSI, R8
+    wb_push(76);
+    wb_push(137);
+    wb_push(202); // MOV RDX, R9
+    wb_push(76);
+    wb_push(41);
+    wb_push(194); // SUB RDX, R8
+    wb_push(15);
+    wb_push(5); // SYSCALL
+    // SYS_exit(0)
+    wb_push(184);
+    x64_u32le(60);
+    wb_push(49);
+    wb_push(255); // XOR EDI, EDI
+    wb_push(15);
+    wb_push(5); // SYSCALL
+
+    // Emit every Axiom function as native System V AMD64 machine code!
+    fi = 0;
+    while fi < fn_count {
+        let f_off = WasmBuf.len();
+        let _fo = A64FnOff.insert(f_off);
+
+        let pc = Fns[fi].param_count;
+        let mut max_slot = pc;
+        let sn = SymTab.len();
+        let mut si: u64 = 1;
+        while si < sn {
+            if SymTab[si].fn_id == fi && SymTab[si].slot_id >= max_slot {
+                max_slot = SymTab[si].slot_id + 1;
+            }
+            si += 1;
+        }
+        let frame_bytes = ((max_slot * 8 + 15) / 16) * 16;
+
+        // Prologue: PUSH RBP; MOV RBP, RSP; SUB RSP, frame_bytes
+        wb_push(85);
+        wb_push(72);
+        wb_push(137);
+        wb_push(229);
+        if frame_bytes > 0 {
+            wb_push(72);
+            wb_push(129);
+            wb_push(236);
+            x64_u32le(frame_bytes);
+        }
+
+        // Spill System V ABI register params (RDI, RSI, RDX, RCX, R8, R9) into slots 0..pc
+        let mut pk: u64 = 0;
+        while pk < pc {
+            if pk == 0 {
+                wb_push(72);
+                wb_push(137);
+                wb_push(248); // MOV RAX, RDI
+            } else if pk == 1 {
+                wb_push(72);
+                wb_push(137);
+                wb_push(240); // MOV RAX, RSI
+            } else if pk == 2 {
+                wb_push(72);
+                wb_push(137);
+                wb_push(208); // MOV RAX, RDX
+            } else if pk == 3 {
+                wb_push(72);
+                wb_push(137);
+                wb_push(200); // MOV RAX, RCX
+            } else if pk == 4 {
+                wb_push(76);
+                wb_push(137);
+                wb_push(192); // MOV RAX, R8
+            } else {
+                wb_push(76);
+                wb_push(137);
+                wb_push(200); // MOV RAX, R9
+            }
+            x64_emit_store_slot(pk);
+            pk += 1;
+        }
+
+        let body_id = Fns[fi].body_node;
+        emit_x64_block(src, body_id);
+        let tail_id = AstNodes[body_id].b;
+        if tail_id != 0 {
+            emit_x64_expr(src, tail_id);
+        } else {
+            x64_emit_imm64(0);
+        }
+        x64_emit_epilogue();
+        fi += 1;
+    }
+
+    // Append banner string "[Axiom x86_64 Self] " at end of code buffer and patch LEA RSI!
+    let banner_pos = WasmBuf.len();
+    x64_patch_rel32(banner_patch, banner_pos);
+    let bstr = "[Axiom x86_64 Self] ";
+    let mut bi: u64 = 0;
+    while bi < 20 {
+        wb_push(Str.byte_at(bstr, bi));
+        bi += 1;
+    }
+
+    // Patch all CALL rel32 targets!
+    let cn = A64Calls.len();
+    let mut ci: u64 = 0;
+    while ci < cn {
+        let site = A64Calls[ci].patch_idx;
+        let tgt_fn = A64Calls[ci].target_fn;
+        let tgt_off = A64FnOff[tgt_fn].word_idx;
+        x64_patch_rel32(site, tgt_off);
+        ci += 1;
+    }
+
+    // Package standalone 64-bit Linux x86_64 ELF64 Executable (Ehdr 64B + Phdr 56B + code)!
+    let base_vaddr: u64 = 4194304; // 0x400000
+    let code_off: u64 = 120;       // 0x78
+    let total_sz = code_off + WasmBuf.len();
+
+    Out.reset();
+    // 1. Elf64_Ehdr (64 bytes)
+    Out.byte(127);
+    Out.byte(69);
+    Out.byte(76);
+    Out.byte(70);
+    Out.byte(2); // ELFCLASS64
+    Out.byte(1); // ELFDATA2LSB
+    Out.byte(1); // EV_CURRENT
+    Out.byte(0); // ELFOSABI_NONE
+    let mut zi: u64 = 0;
+    while zi < 8 {
+        Out.byte(0);
+        zi += 1;
+    }
+    Out.byte(2); // e_type = ET_EXEC (2)
+    Out.byte(0);
+    Out.byte(62); // e_machine = EM_X86_64 (62)
+    Out.byte(0);
+    out_u32le(1); // e_version = 1
+    out_u64le(base_vaddr + code_off); // e_entry = 0x400078
+    out_u64le(64); // e_phoff = 64
+    out_u64le(0);  // e_shoff = 0
+    out_u32le(0);  // e_flags
+    Out.byte(64);  // e_ehsize = 64
+    Out.byte(0);
+    Out.byte(56);  // e_phentsize = 56
+    Out.byte(0);
+    Out.byte(1);   // e_phnum = 1
+    Out.byte(0);
+    Out.byte(0);   // e_shentsize = 0
+    Out.byte(0);
+    Out.byte(0);   // e_shnum = 0
+    Out.byte(0);
+    Out.byte(0);   // e_shstrndx = 0
+    Out.byte(0);
+
+    // 2. Elf64_Phdr (56 bytes): PT_LOAD RX
+    out_u32le(1);          // p_type = PT_LOAD
+    out_u32le(5);          // p_flags = PF_R | PF_X
+    out_u64le(0);          // p_offset = 0
+    out_u64le(base_vaddr); // p_vaddr
+    out_u64le(base_vaddr); // p_paddr
+    out_u64le(total_sz);   // p_filesz
+    out_u64le(total_sz);   // p_memsz
+    out_u64le(4096);       // p_align = 0x1000
+
+    // 3. Emit raw x86_64 machine bytes + banner
+    let wn = WasmBuf.len();
+    let mut wi: u64 = 0;
+    while wi < wn {
+        Out.byte(WasmBuf[wi].b);
+        wi += 1;
+    }
+    Out.len()
+}
+
+// ============================================================================
 // SECTION 9: SELF-HOSTING CLI ENTRY POINT
 //   Modes:
 //     0 = LLVM 23 IR (default: `axiomc_self <in.ax> <out.ll>` or `--llvm`)
@@ -4078,6 +4762,25 @@ fn compile_file(mode: u64, in_path: str, out_path: str) -> u64
         );
         return 0;
     }
+    if mode == 4 {
+        let xbytes = emit_x86_64_elf(src);
+        let ok = Out.write_exec_file(out_path);
+        if !ok {
+            Console.print("[axiomc-self] failed writing x86_64 elf executable");
+            return 4;
+        }
+        Console.print(
+            "[axiomc-self] X86_64 DIRECT OK | modules:",
+            LoadedMods.len(),
+            "| fns:",
+            Fns.len(),
+            "| code_bytes:",
+            WasmBuf.len(),
+            "| elf64_bytes:",
+            xbytes
+        );
+        return 0;
+    }
     let ir_bytes = emit_llvm_module(src);
     let ok = Out.write_file(out_path);
     if !ok {
@@ -4104,7 +4807,7 @@ fn main() -> u64
 {
     let ac = Io.argc();
     if ac < 3 {
-        Console.print("Usage: axiomc_self [--llvm|--wasm|--arm64|--verify-only] <input.ax> [output]");
+        Console.print("Usage: axiomc_self [--llvm|--wasm|--arm64|--x86_64|--verify-only] <input.ax> [output]");
         return 1;
     }
     let a1 = Io.arg(1);
@@ -4120,6 +4823,12 @@ fn main() -> u64
             return 1;
         }
         return compile_file(2, Io.arg(2), Io.arg(3));
+    }
+    if Str.eq_slice(a1, 0, l1, "--x86_64") {
+        if ac < 4 {
+            return 1;
+        }
+        return compile_file(4, Io.arg(2), Io.arg(3));
     }
     if Str.eq_slice(a1, 0, l1, "--llvm") {
         if ac < 4 {

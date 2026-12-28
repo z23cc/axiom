@@ -215,6 +215,9 @@ impl Parser {
             TokenKind::Effect => Ok(Item::Effect(self.parse_effect()?)),
             TokenKind::Test => Ok(Item::Test(self.parse_test()?)),
             TokenKind::Extern => Ok(Item::ExternFn(self.parse_extern_fn()?)),
+            TokenKind::Ident(ref kw) if kw == "type" => {
+                Ok(Item::TypeAlias(self.parse_type_alias()?))
+            }
             TokenKind::Fn => {
                 if durable {
                     return Err(ParseError {
@@ -248,6 +251,26 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(fields)
+    }
+
+    fn parse_type_alias(&mut self) -> Result<RefinementTypeDef, ParseError> {
+        let start = self.bump().span; // contextual `type`
+        let (name, _) = self.expect_ident("refinement type name")?;
+        self.expect(&TokenKind::Eq, "'='")?;
+        let base_ty = self.parse_type()?;
+        let predicate = if matches!(&self.peek().kind, TokenKind::Ident(w) if w == "where") {
+            self.bump();
+            self.parse_expr()?
+        } else {
+            Expr::BoolLit(true, start)
+        };
+        let _ = self.eat(&TokenKind::Semi);
+        Ok(RefinementTypeDef {
+            name,
+            base_ty,
+            predicate,
+            span: start,
+        })
     }
 
     fn parse_struct(&mut self) -> Result<StructDef, ParseError> {
@@ -1255,6 +1278,33 @@ impl Parser {
                     cond: Box::new(cond),
                     then_blk,
                     else_blk,
+                    span: tok.span,
+                })
+            }
+            TokenKind::Pipe => {
+                self.bump();
+                let mut params = Vec::new();
+                while !self.check(&TokenKind::Pipe) && !self.check(&TokenKind::Eof) {
+                    let (pname, _) = self.expect_ident("closure parameter")?;
+                    params.push(pname);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::Pipe, "'|'")?;
+                let body = self.parse_expr()?;
+                Ok(Expr::Closure {
+                    params,
+                    body: Box::new(body),
+                    span: tok.span,
+                })
+            }
+            TokenKind::OrOr => {
+                self.bump();
+                let body = self.parse_expr()?;
+                Ok(Expr::Closure {
+                    params: Vec::new(),
+                    body: Box::new(body),
                     span: tok.span,
                 })
             }

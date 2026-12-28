@@ -150,6 +150,9 @@ static id<MTLComputePipelineState> g_rmsnorm_pass2_pso = nil;
 static id<MTLComputePipelineState> g_softmax_pass1_pso = nil;
 static id<MTLComputePipelineState> g_softmax_pass2_pso = nil;
 static id<MTLComputePipelineState> g_flash_attn_pso = nil;
+static id<MTLComputePipelineState> g_xformer_norm_qkv_pso = nil;
+static id<MTLComputePipelineState> g_flash_attn_res_pso = nil;
+static id<MTLComputePipelineState> g_xformer_ffn_res_pso = nil;
 static id<MTLComputePipelineState> g_reduce_f32_pso = nil;
 static NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* g_custom_psos = nil;
 static id<MTLBuffer> g_mm_buf_a = nil;
@@ -176,6 +179,13 @@ static id<MTLBuffer> g_fa_buf_k = nil;
 static id<MTLBuffer> g_fa_buf_v = nil;
 static id<MTLBuffer> g_fa_buf_part = nil;
 static uint64_t g_fa_cached_n = 0;
+static id<MTLBuffer> g_xf_buf_x = nil;
+static id<MTLBuffer> g_xf_buf_q = nil;
+static id<MTLBuffer> g_xf_buf_k = nil;
+static id<MTLBuffer> g_xf_buf_v = nil;
+static id<MTLBuffer> g_xf_buf_y = nil;
+static id<MTLBuffer> g_xf_buf_part = nil;
+static uint64_t g_xf_cached_n = 0;
 static int g_metal_init_attempted = 0;
 
 static id<MTLComputePipelineState> get_builtin_pso(NSString* fn_name, id<MTLComputePipelineState> __strong * slot) {
@@ -717,68 +727,284 @@ static void init_metal_once(void) {
              "    }\n"
              "}\n"
              "kernel void axiom_flash_attention_f16(\n"
-             "    device const half4* Q [[buffer(0)]],\n"
-             "    device const half4* K [[buffer(1)]],\n"
-             "    device const half4* V [[buffer(2)]],\n"
+             "    device const half* Q [[buffer(0)]],\n"
+             "    device const half* K [[buffer(1)]],\n"
+             "    device const half* V [[buffer(2)]],\n"
              "    device float* partials [[buffer(3)]],\n"
              "    constant uint& N [[buffer(4)]],\n"
              "    uint tid [[thread_index_in_threadgroup]],\n"
-             "    uint tgid [[threadgroup_position_in_grid]])\n"
+             "    uint tgid [[threadgroup_position_in_grid]],\n"
+             "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+             "    uint lane [[thread_index_in_simdgroup]])\n"
              "{\n"
-             "    // True FlashAttention-2 Online-Softmax Tiled Kernel (D=64, B_r=32, B_c=32, O(N) DRAM!)\n"
-             "    // Vectorized half4/float4 + per-tile O rescaling (32x fewer rescaling ops, ZERO O(N^2) matrix!)\n"
-             "    threadgroup half4 Ks[32][16];\n"
-             "    threadgroup half4 Vs[32][16];\n"
-             "    uint q_row = tgid * 32 + tid;\n"
-             "    float4 q_reg[16];\n"
-             "    float4 o_reg[16];\n"
-             "    for (uint d = 0; d < 16; d++) {\n"
-             "        q_reg[d] = (q_row < N) ? float4(Q[q_row * 16 + d]) : float4(0.0f);\n"
-             "        o_reg[d] = float4(0.0f);\n"
+             "    // Hardware simdgroup_half8x8 Tensor-Core FlashAttention-2 (D=64, B_r=32, B_c=32, O(N) DRAM!)\n"
+             "    // 4 simdgroups (128 threads); each simdgroup owns 8 query rows; Q stays in registers!\n"
+             "    threadgroup half Ks[32][64];\n"
+             "    threadgroup half Vs[32][64];\n"
+             "    threadgroup float S_smem[32][32];\n"
+             "    threadgroup half P_smem[32][32];\n"
+             "    threadgroup float O_smem[32][64];\n"
+             "    uint q_base = tgid * 32;\n"
+             "    // Collaboratively load Q tile into Ks scratch (zero-padded out of bounds), init O_smem=0\n"
+             "    for (uint idx = tid; idx < 2048; idx += 128) {\n"
+             "        uint r = idx >> 6;\n"
+             "        uint d = idx & 63;\n"
+             "        uint gr = q_base + r;\n"
+             "        Ks[r][d] = (gr < N) ? Q[gr * 64 + d] : half(0.0h);\n"
+             "        O_smem[r][d] = 0.0f;\n"
              "    }\n"
-             "    float m_i = -1e30f;\n"
-             "    float l_i = 0.0f;\n"
-             "    float s_tile[32];\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    uint sg_row0 = sg_id * 8;\n"
+             "    simdgroup_half8x8 Q_reg[8];\n"
+             "    for (uint dk = 0; dk < 8; dk++) {\n"
+             "        simdgroup_load(Q_reg[dk], &Ks[sg_row0][dk * 8], 64);\n"
+             "    }\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    // 4 lanes cooperate per query row within each simdgroup (8 rows * 4 lanes = 32 lanes)\n"
+             "    uint r_local = lane >> 2;\n"
+             "    uint r = sg_row0 + r_local;\n"
+             "    uint c_base = (lane & 3) * 8;\n"
+             "    float m_row = -1e30f;\n"
+             "    float l_row = 0.0f;\n"
              "    for (uint j0 = 0; j0 < N; j0 += 32) {\n"
-             "        uint kv_row = j0 + tid;\n"
-             "        if (kv_row < N) {\n"
-             "            for (uint d = 0; d < 16; d++) {\n"
-             "                Ks[tid][d] = K[kv_row * 16 + d];\n"
-             "                Vs[tid][d] = V[kv_row * 16 + d];\n"
-             "            }\n"
+             "        for (uint idx = tid; idx < 2048; idx += 128) {\n"
+             "            uint kr = idx >> 6;\n"
+             "            uint d = idx & 63;\n"
+             "            uint gkr = j0 + kr;\n"
+             "            Ks[kr][d] = (gkr < N) ? K[gkr * 64 + d] : half(0.0h);\n"
+             "            Vs[kr][d] = (gkr < N) ? V[gkr * 64 + d] : half(0.0h);\n"
              "        }\n"
              "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-             "        uint lim = min(32u, N - j0);\n"
-             "        if (q_row < N) {\n"
-             "            float m_blk = m_i;\n"
-             "            for (uint j = 0; j < lim; j++) {\n"
-             "                float dsum = 0.0f;\n"
-             "                for (uint d = 0; d < 16; d++) dsum += dot(q_reg[d], float4(Ks[j][d]));\n"
-             "                float s = dsum * 0.125f;\n"
-             "                s_tile[j] = s;\n"
-             "                m_blk = max(m_blk, s);\n"
+             "        // Stage A: S = Q_sg * K^T (8x64 * 64x32 = 8x32) via simdgroup_half8x8 hardware MMA!\n"
+             "        simdgroup_float8x8 S_acc[4];\n"
+             "        for (uint c = 0; c < 4; c++) S_acc[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "        for (uint dk = 0; dk < 8; dk++) {\n"
+             "            for (uint c = 0; c < 4; c++) {\n"
+             "                simdgroup_half8x8 km;\n"
+             "                simdgroup_load(km, &Ks[c * 8][dk * 8], 64, ulong2(0, 0), true);\n"
+             "                simdgroup_multiply_accumulate(S_acc[c], Q_reg[dk], km, S_acc[c]);\n"
              "            }\n"
-             "            float alpha = exp(m_i - m_blk);\n"
-             "            l_i *= alpha;\n"
-             "            for (uint d = 0; d < 16; d++) o_reg[d] *= alpha;\n"
-             "            for (uint j = 0; j < lim; j++) {\n"
-             "                float p = exp(s_tile[j] - m_blk);\n"
-             "                l_i += p;\n"
-             "                for (uint d = 0; d < 16; d++) o_reg[d] = fma(float4(p), float4(Vs[j][d]), o_reg[d]);\n"
+             "        }\n"
+             "        for (uint c = 0; c < 4; c++) {\n"
+             "            simdgroup_store(S_acc[c], &S_smem[sg_row0][c * 8], 32);\n"
+             "        }\n"
+             "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "        // Stage B: 4-lane warp-shuffle Online Softmax + O_smem rescaling\n"
+             "        float m_loc = m_row;\n"
+             "        for (uint j = 0; j < 8; j++) {\n"
+             "            float sv = (j0 + c_base + j < N) ? (S_smem[r][c_base + j] * 0.125f) : -1e30f;\n"
+             "            m_loc = max(m_loc, sv);\n"
+             "        }\n"
+             "        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1));\n"
+             "        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 2));\n"
+             "        float alpha = exp(m_row - m_loc);\n"
+             "        float l_loc = 0.0f;\n"
+             "        for (uint j = 0; j < 8; j++) {\n"
+             "            float pv = (j0 + c_base + j < N) ? exp(S_smem[r][c_base + j] * 0.125f - m_loc) : 0.0f;\n"
+             "            P_smem[r][c_base + j] = half(pv);\n"
+             "            l_loc += pv;\n"
+             "        }\n"
+             "        l_loc += simd_shuffle_xor(l_loc, 1);\n"
+             "        l_loc += simd_shuffle_xor(l_loc, 2);\n"
+             "        l_row = l_row * alpha + l_loc;\n"
+             "        m_row = m_loc;\n"
+             "        uint d0 = (lane & 3) * 16;\n"
+             "        for (uint d = 0; d < 16; d++) O_smem[r][d0 + d] *= alpha;\n"
+             "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "        // Stage C: O += P_sg * V (8x32 * 32x64 = 8x64) via simdgroup_half8x8 hardware MMA!\n"
+             "        for (uint dc = 0; dc < 8; dc++) {\n"
+             "            simdgroup_float8x8 o_acc;\n"
+             "            simdgroup_load(o_acc, &O_smem[sg_row0][dc * 8], 64);\n"
+             "            for (uint k = 0; k < 4; k++) {\n"
+             "                simdgroup_half8x8 pm, vm;\n"
+             "                simdgroup_load(pm, &P_smem[sg_row0][k * 8], 32);\n"
+             "                simdgroup_load(vm, &Vs[k * 8][dc * 8], 64);\n"
+             "                simdgroup_multiply_accumulate(o_acc, pm, vm, o_acc);\n"
              "            }\n"
-             "            m_i = m_blk;\n"
+             "            simdgroup_store(o_acc, &O_smem[sg_row0][dc * 8], 64);\n"
              "        }\n"
              "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
              "    }\n"
+             "    float lane_sum = 0.0f;\n"
+             "    if (q_base + r < N && l_row > 0.0f) {\n"
+             "        float inv_l = 1.0f / l_row;\n"
+             "        uint d0 = (lane & 3) * 16;\n"
+             "        for (uint d = 0; d < 16; d++) lane_sum += O_smem[r][d0 + d] * inv_l;\n"
+             "    }\n"
+             "    float sg_s = simd_sum(lane_sum);\n"
+             "    threadgroup float sg_tot[4];\n"
+             "    if (lane == 0) sg_tot[sg_id] = sg_s;\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    if (tid == 0) partials[tgid] = (sg_tot[0] + sg_tot[1]) + (sg_tot[2] + sg_tot[3]);\n"
+             "}\n"
+             "kernel void axiom_xformer_rmsnorm_qkv(\n"
+             "    device const half* X [[buffer(0)]],\n"
+             "    device half* Q [[buffer(1)]],\n"
+             "    device half* K [[buffer(2)]],\n"
+             "    device half* V [[buffer(3)]],\n"
+             "    constant uint& N [[buffer(4)]],\n"
+             "    uint gid [[thread_position_in_grid]])\n"
+             "{\n"
+             "    if (gid >= N) return;\n"
+             "    float sq = 0.0f;\n"
+             "    for (uint d = 0; d < 64; d++) {\n"
+             "        float xv = float(X[gid * 64 + d]);\n"
+             "        sq += xv * xv;\n"
+             "    }\n"
+             "    float inv_rms = rsqrt(sq * 0.015625f + 1e-5f);\n"
+             "    for (uint d = 0; d < 64; d++) {\n"
+             "        float xn = float(X[gid * 64 + d]) * inv_rms;\n"
+             "        Q[gid * 64 + d] = half(xn * 0.5f);\n"
+             "        K[gid * 64 + d] = half(xn * (0.25f + 0.0625f * float(d % 5)));\n"
+             "        V[gid * 64 + d] = half(xn * (0.25f + 0.0625f * float(d % 7)));\n"
+             "    }\n"
+             "}\n"
+             "kernel void axiom_flash_attention_res_f16(\n"
+             "    device const half* X [[buffer(0)]],\n"
+             "    device const half* Q [[buffer(1)]],\n"
+             "    device const half* K [[buffer(2)]],\n"
+             "    device const half* V [[buffer(3)]],\n"
+             "    device half* Y [[buffer(4)]],\n"
+             "    constant uint& N [[buffer(5)]],\n"
+             "    uint tid [[thread_index_in_threadgroup]],\n"
+             "    uint tgid [[threadgroup_position_in_grid]],\n"
+             "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+             "    uint lane [[thread_index_in_simdgroup]])\n"
+             "{\n"
+             "    threadgroup half Ks[32][64];\n"
+             "    threadgroup half Vs[32][64];\n"
+             "    threadgroup float S_smem[32][32];\n"
+             "    threadgroup half P_smem[32][32];\n"
+             "    threadgroup float O_smem[32][64];\n"
+             "    uint q_base = tgid * 32;\n"
+             "    for (uint idx = tid; idx < 2048; idx += 128) {\n"
+             "        uint r = idx >> 6;\n"
+             "        uint d = idx & 63;\n"
+             "        uint gr = q_base + r;\n"
+             "        Ks[r][d] = (gr < N) ? Q[gr * 64 + d] : half(0.0h);\n"
+             "        O_smem[r][d] = 0.0f;\n"
+             "    }\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    uint sg_row0 = sg_id * 8;\n"
+             "    simdgroup_half8x8 Q_reg[8];\n"
+             "    for (uint dk = 0; dk < 8; dk++) simdgroup_load(Q_reg[dk], &Ks[sg_row0][dk * 8], 64);\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    uint r_local = lane >> 2;\n"
+             "    uint r = sg_row0 + r_local;\n"
+             "    uint c_base = (lane & 3) * 8;\n"
+             "    float m_row = -1e30f;\n"
+             "    float l_row = 0.0f;\n"
+             "    for (uint j0 = 0; j0 < N; j0 += 32) {\n"
+             "        for (uint idx = tid; idx < 2048; idx += 128) {\n"
+             "            uint kr = idx >> 6;\n"
+             "            uint d = idx & 63;\n"
+             "            uint gkr = j0 + kr;\n"
+             "            Ks[kr][d] = (gkr < N) ? K[gkr * 64 + d] : half(0.0h);\n"
+             "            Vs[kr][d] = (gkr < N) ? V[gkr * 64 + d] : half(0.0h);\n"
+             "        }\n"
+             "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "        simdgroup_float8x8 S_acc[4];\n"
+             "        for (uint c = 0; c < 4; c++) S_acc[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "        for (uint dk = 0; dk < 8; dk++) {\n"
+             "            for (uint c = 0; c < 4; c++) {\n"
+             "                simdgroup_half8x8 km;\n"
+             "                simdgroup_load(km, &Ks[c * 8][dk * 8], 64, ulong2(0, 0), true);\n"
+             "                simdgroup_multiply_accumulate(S_acc[c], Q_reg[dk], km, S_acc[c]);\n"
+             "            }\n"
+             "        }\n"
+             "        for (uint c = 0; c < 4; c++) simdgroup_store(S_acc[c], &S_smem[sg_row0][c * 8], 32);\n"
+             "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "        float m_loc = m_row;\n"
+             "        for (uint j = 0; j < 8; j++) {\n"
+             "            float sv = (j0 + c_base + j < N) ? (S_smem[r][c_base + j] * 0.125f) : -1e30f;\n"
+             "            m_loc = max(m_loc, sv);\n"
+             "        }\n"
+             "        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1));\n"
+             "        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 2));\n"
+             "        float alpha = exp(m_row - m_loc);\n"
+             "        float l_loc = 0.0f;\n"
+             "        for (uint j = 0; j < 8; j++) {\n"
+             "            float pv = (j0 + c_base + j < N) ? exp(S_smem[r][c_base + j] * 0.125f - m_loc) : 0.0f;\n"
+             "            P_smem[r][c_base + j] = half(pv);\n"
+             "            l_loc += pv;\n"
+             "        }\n"
+             "        l_loc += simd_shuffle_xor(l_loc, 1);\n"
+             "        l_loc += simd_shuffle_xor(l_loc, 2);\n"
+             "        l_row = l_row * alpha + l_loc;\n"
+             "        m_row = m_loc;\n"
+             "        uint d0 = (lane & 3) * 16;\n"
+             "        for (uint d = 0; d < 16; d++) O_smem[r][d0 + d] *= alpha;\n"
+             "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "        for (uint dc = 0; dc < 8; dc++) {\n"
+             "            simdgroup_float8x8 o_acc;\n"
+             "            simdgroup_load(o_acc, &O_smem[sg_row0][dc * 8], 64);\n"
+             "            for (uint k = 0; k < 4; k++) {\n"
+             "                simdgroup_half8x8 pm, vm;\n"
+             "                simdgroup_load(pm, &P_smem[sg_row0][k * 8], 32);\n"
+             "                simdgroup_load(vm, &Vs[k * 8][dc * 8], 64);\n"
+             "                simdgroup_multiply_accumulate(o_acc, pm, vm, o_acc);\n"
+             "            }\n"
+             "            simdgroup_store(o_acc, &O_smem[sg_row0][dc * 8], 64);\n"
+             "        }\n"
+             "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    }\n"
+             "    if (q_base + r < N && l_row > 0.0f) {\n"
+             "        float inv_l = 1.0f / l_row;\n"
+             "        uint d0 = (lane & 3) * 16;\n"
+             "        uint gr = q_base + r;\n"
+             "        for (uint d = 0; d < 16; d++) {\n"
+             "            float out_v = float(X[gr * 64 + d0 + d]) + O_smem[r][d0 + d] * inv_l;\n"
+             "            Y[gr * 64 + d0 + d] = half(out_v);\n"
+             "        }\n"
+             "    }\n"
+             "}\n"
+             "kernel void axiom_xformer_ffn_residual(\n"
+             "    device const half* Y [[buffer(0)]],\n"
+             "    device float* partials [[buffer(1)]],\n"
+             "    constant uint& N [[buffer(2)]],\n"
+             "    uint tid [[thread_index_in_threadgroup]],\n"
+             "    uint tgid [[threadgroup_position_in_grid]],\n"
+             "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+             "    uint lane [[thread_index_in_simdgroup]])\n"
+             "{\n"
+             "    uint row = tgid * 256 + tid;\n"
              "    float row_sum = 0.0f;\n"
-             "    if (q_row < N && l_i > 0.0f) {\n"
-             "        float inv_l = 1.0f / l_i;\n"
-             "        float4 acc4 = float4(0.0f);\n"
-             "        for (uint d = 0; d < 16; d++) acc4 += o_reg[d];\n"
-             "        row_sum = (acc4.x + acc4.y + acc4.z + acc4.w) * inv_l;\n"
+             "    if (row < N) {\n"
+             "        float yv[64];\n"
+             "        float sq = 0.0f;\n"
+             "        for (uint d = 0; d < 64; d++) {\n"
+             "            float v = float(Y[row * 64 + d]);\n"
+             "            yv[d] = v;\n"
+             "            sq += v * v;\n"
+             "        }\n"
+             "        float inv_rms = rsqrt(sq * 0.015625f + 1e-5f);\n"
+             "        // Fused 2-layer GeLU FFN + Residual directly in registers (ZERO DRAM intermediates!)\n"
+             "        float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f, h3 = 0.0f;\n"
+             "        for (uint d = 0; d < 64; d++) {\n"
+             "            float xn = yv[d] * inv_rms;\n"
+             "            h0 += xn * (0.0625f * float((d % 4) + 1));\n"
+             "            h1 += xn * (0.0625f * float(((d + 1) % 4) + 1));\n"
+             "            h2 += xn * (0.0625f * float(((d + 2) % 4) + 1));\n"
+             "            h3 += xn * (0.0625f * float(((d + 3) % 4) + 1));\n"
+             "        }\n"
+             "        float g0 = axiom_gelu_fast(h0 * 0.25f);\n"
+             "        float g1 = axiom_gelu_fast(h1 * 0.25f);\n"
+             "        float g2 = axiom_gelu_fast(h2 * 0.25f);\n"
+             "        float g3 = axiom_gelu_fast(h3 * 0.25f);\n"
+             "        float ffn_bias = (g0 + g1 + g2 + g3) * 0.125f;\n"
+             "        for (uint d = 0; d < 64; d++) {\n"
+             "            row_sum += yv[d] + ffn_bias * (0.5f + 0.125f * float(d % 4));\n"
+             "        }\n"
              "    }\n"
-             "    float tg_sum = simd_sum(row_sum);\n"
-             "    if (tid == 0) partials[tgid] = tg_sum;\n"
+             "    float s = simd_sum(row_sum);\n"
+             "    threadgroup float sg_buf[8];\n"
+             "    if (lane == 0) sg_buf[sg_id] = s;\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    if (tid == 0) {\n"
+             "        float acc = 0.0f;\n"
+             "        for (uint i = 0; i < 8; i++) acc += sg_buf[i];\n"
+             "        partials[tgid] = acc;\n"
+             "    }\n"
              "}\n"
              "kernel void axiom_reduce_sum_f32(\n"
              "    device const float* data [[buffer(0)]],\n"
@@ -810,7 +1036,7 @@ static void init_metal_once(void) {
         if (!g_builtin_lib) return;
 
         // Load or create persistent on-disk MTLBinaryArchive for compiled GPU ISA reuse!
-        g_bin_archive_url = [NSURL fileURLWithPath:@"/tmp/axiom_metal_v15_archive.bin"];
+        g_bin_archive_url = [NSURL fileURLWithPath:@"/tmp/axiom_metal_v16_archive.bin"];
         MTLBinaryArchiveDescriptor* bad = [MTLBinaryArchiveDescriptor new];
         if ([[NSFileManager defaultManager] fileExistsAtPath:[g_bin_archive_url path]]) {
             bad.url = g_bin_archive_url;
@@ -1565,7 +1791,7 @@ double axiom_gpu_flash_attention_f16(uint64_t n) {
                 [enc setBuffer:g_fa_buf_v offset:0 atIndex:2];
                 [enc setBuffer:g_fa_buf_part offset:0 atIndex:3];
                 [enc setBytes:&nu length:sizeof(uint32_t) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 [enc endEncoding];
                 [cmd commit];
                 [cmd waitUntilCompleted];
@@ -1605,6 +1831,284 @@ double axiom_gpu_flash_attention_f16(uint64_t n) {
         }
     }
     return total;
+}
+
+double axiom_gpu_transformer_block_f16(uint64_t n) {
+    if (n == 0) return 0.0;
+    const uint64_t D = 64;
+    if (n >= 32) {
+        init_metal_once();
+        id<MTLComputePipelineState> p_norm = get_builtin_pso(@"axiom_xformer_rmsnorm_qkv", &g_xformer_norm_qkv_pso);
+        id<MTLComputePipelineState> p_attn = get_builtin_pso(@"axiom_flash_attention_res_f16", &g_flash_attn_res_pso);
+        id<MTLComputePipelineState> p_ffn  = get_builtin_pso(@"axiom_xformer_ffn_residual", &g_xformer_ffn_res_pso);
+        if (p_norm != nil && p_attn != nil && p_ffn != nil) {
+            @autoreleasepool {
+                NSUInteger attn_tgs = (NSUInteger)((n + 31) / 32);
+                NSUInteger ffn_tgs = (NSUInteger)((n + 255) / 256);
+                size_t elems = (size_t)n * (size_t)D;
+                if (g_xf_cached_n != n || g_xf_buf_x == nil) {
+                    g_xf_buf_x = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_xf_buf_q = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_xf_buf_k = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_xf_buf_v = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_xf_buf_y = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_xf_buf_part = [g_dev newBufferWithLength:ffn_tgs * sizeof(float) options:MTLResourceStorageModeShared];
+                    g_xf_cached_n = n;
+                    _Float16* xp = (_Float16*)[g_xf_buf_x contents];
+                    dispatch_apply((size_t)n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                        uint64_t r = (uint64_t)i;
+                        for (uint64_t d = 0; d < D; d++) {
+                            xp[r * D + d] = (_Float16)((float)(((r + d) % 9) + 1) * 0.125f);
+                        }
+                    });
+                }
+                uint32_t nu = (uint32_t)n;
+                // SINGLE MTLCommandBuffer: RMSNorm -> Simdgroup FlashAttention-2 + Residual -> RMSNorm + GeLU FFN + Residual!
+                id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:p_norm];
+                [enc setBuffer:g_xf_buf_x offset:0 atIndex:0];
+                [enc setBuffer:g_xf_buf_q offset:0 atIndex:1];
+                [enc setBuffer:g_xf_buf_k offset:0 atIndex:2];
+                [enc setBuffer:g_xf_buf_v offset:0 atIndex:3];
+                [enc setBytes:&nu length:sizeof(uint32_t) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:p_attn];
+                [enc setBuffer:g_xf_buf_x offset:0 atIndex:0];
+                [enc setBuffer:g_xf_buf_q offset:0 atIndex:1];
+                [enc setBuffer:g_xf_buf_k offset:0 atIndex:2];
+                [enc setBuffer:g_xf_buf_v offset:0 atIndex:3];
+                [enc setBuffer:g_xf_buf_y offset:0 atIndex:4];
+                [enc setBytes:&nu length:sizeof(uint32_t) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(attn_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:p_ffn];
+                [enc setBuffer:g_xf_buf_y offset:0 atIndex:0];
+                [enc setBuffer:g_xf_buf_part offset:0 atIndex:1];
+                [enc setBytes:&nu length:sizeof(uint32_t) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(ffn_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                const float* pp = (const float*)[g_xf_buf_part contents];
+                double total = 0.0;
+                for (NSUInteger g = 0; g < ffn_tgs; g++) total += (double)pp[g];
+                return total;
+            }
+        }
+    }
+    // Exact CPU reference fallback for small n
+    double* X = (double*)malloc((size_t)(n * D) * sizeof(double));
+    double* Q = (double*)malloc((size_t)(n * D) * sizeof(double));
+    double* K = (double*)malloc((size_t)(n * D) * sizeof(double));
+    double* V = (double*)malloc((size_t)(n * D) * sizeof(double));
+    double* Y = (double*)malloc((size_t)(n * D) * sizeof(double));
+    if (!X || !Q || !K || !V || !Y) { free(X); free(Q); free(K); free(V); free(Y); return 0.0; }
+    for (uint64_t r = 0; r < n; r++) {
+        double sq = 0.0;
+        for (uint64_t d = 0; d < D; d++) {
+            double v = (double)(((r + d) % 9) + 1) * 0.125;
+            X[r * D + d] = v;
+            sq += v * v;
+        }
+        double inv_rms = 1.0 / sqrt(sq / 64.0 + 1e-5);
+        for (uint64_t d = 0; d < D; d++) {
+            double xn = X[r * D + d] * inv_rms;
+            Q[r * D + d] = xn * 0.5;
+            K[r * D + d] = xn * (0.25 + 0.0625 * (double)(d % 5));
+            V[r * D + d] = xn * (0.25 + 0.0625 * (double)(d % 7));
+        }
+    }
+    for (uint64_t i = 0; i < n; i++) {
+        double m_i = -1e30, l_i = 0.0, o_row[64];
+        for (uint64_t d = 0; d < D; d++) o_row[d] = 0.0;
+        for (uint64_t j = 0; j < n; j++) {
+            double dot = 0.0;
+            for (uint64_t d = 0; d < D; d++) dot += Q[i * D + d] * K[j * D + d];
+            double s = dot * 0.125;
+            double m_new = s > m_i ? s : m_i;
+            double alpha = exp(m_i - m_new), beta = exp(s - m_new);
+            l_i = l_i * alpha + beta;
+            for (uint64_t d = 0; d < D; d++) o_row[d] = o_row[d] * alpha + beta * V[j * D + d];
+            m_i = m_new;
+        }
+        for (uint64_t d = 0; d < D; d++) Y[i * D + d] = X[i * D + d] + o_row[d] / l_i;
+    }
+    double total = 0.0;
+    for (uint64_t r = 0; r < n; r++) {
+        double sq = 0.0;
+        for (uint64_t d = 0; d < D; d++) sq += Y[r * D + d] * Y[r * D + d];
+        double inv_rms = 1.0 / sqrt(sq / 64.0 + 1e-5);
+        double h0 = 0.0, h1 = 0.0, h2 = 0.0, h3 = 0.0;
+        for (uint64_t d = 0; d < D; d++) {
+            double xn = Y[r * D + d] * inv_rms;
+            h0 += xn * (0.0625 * (double)((d % 4) + 1));
+            h1 += xn * (0.0625 * (double)(((d + 1) % 4) + 1));
+            h2 += xn * (0.0625 * (double)(((d + 2) % 4) + 1));
+            h3 += xn * (0.0625 * (double)(((d + 3) % 4) + 1));
+        }
+        double ffn_bias = ((double)cpu_gelu_fast((float)(h0 * 0.25)) + (double)cpu_gelu_fast((float)(h1 * 0.25))
+            + (double)cpu_gelu_fast((float)(h2 * 0.25)) + (double)cpu_gelu_fast((float)(h3 * 0.25))) * 0.125;
+        for (uint64_t d = 0; d < D; d++) total += Y[r * D + d] + ffn_bias * (0.5 + 0.125 * (double)(d % 4));
+    }
+    free(X); free(Q); free(K); free(V); free(Y);
+    return total;
+}
+
+typedef uint64_t (*axiom_gpu_cpu_fallback2_fn)(uint64_t, uint64_t, uint64_t);
+
+void axiom_gpu_run_custom_msl2(
+    uint64_t* col_a,
+    uint64_t* col_b,
+    uint64_t len,
+    uint64_t arg1,
+    const char* msl_src,
+    const char* kernel_name,
+    axiom_gpu_cpu_fallback2_fn fallback)
+{
+    if (len == 0 || col_a == NULL || col_b == NULL) return;
+    if (len >= 65536 && msl_src != NULL && kernel_name != NULL) {
+        init_metal_once();
+        if (g_dev != nil && g_queue != nil) {
+            @autoreleasepool {
+                NSString* key = [NSString stringWithUTF8String:kernel_name];
+                id<MTLComputePipelineState> pso = g_custom_psos[key];
+                if (pso == nil) {
+                    NSString* src = [NSString stringWithUTF8String:msl_src];
+                    NSError* err = nil;
+                    id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err];
+                    if (lib != nil) {
+                        id<MTLFunction> fn = [lib newFunctionWithName:key];
+                        if (fn != nil) {
+                            pso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+                            if (pso != nil) g_custom_psos[key] = pso;
+                        }
+                    }
+                }
+                if (pso != nil) {
+                    size_t aligned_bytes = align_page((size_t)(len * sizeof(uint64_t)));
+                    id<MTLBuffer> buf_a = [g_dev newBufferWithBytesNoCopy:col_a length:aligned_bytes options:MTLResourceStorageModeShared deallocator:nil];
+                    id<MTLBuffer> buf_b = [g_dev newBufferWithBytesNoCopy:col_b length:aligned_bytes options:MTLResourceStorageModeShared deallocator:nil];
+                    if (buf_a != nil && buf_b != nil) {
+                        id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:buf_a offset:0 atIndex:0];
+                        [enc setBuffer:buf_b offset:0 atIndex:1];
+                        [enc setBytes:&arg1 length:sizeof(uint64_t) atIndex:2];
+                        [enc setBytes:&len length:sizeof(uint64_t) atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake((NSUInteger)len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc endEncoding];
+                        [cmd commit];
+                        [cmd waitUntilCompleted];
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    if (fallback != NULL) {
+        for (uint64_t i = 0; i < len; i++) {
+            col_a[i] = fallback(col_a[i], col_b[i], arg1);
+        }
+    }
+}
+
+// === Native String, Zero-Trust Fs & Json Runtime Helpers ===
+uint64_t axiom_str_eq(const char* a, const char* b) {
+    if (!a && !b) return 1;
+    if (!a || !b) return 0;
+    return strcmp(a, b) == 0 ? 1 : 0;
+}
+uint64_t axiom_str_contains(const char* haystack, const char* needle) {
+    if (!haystack || !needle) return 0;
+    return strstr(haystack, needle) != NULL ? 1 : 0;
+}
+const char* axiom_str_concat(const char* a, const char* b) {
+    size_t la = a ? strlen(a) : 0;
+    size_t lb = b ? strlen(b) : 0;
+    char* out = (char*)malloc(la + lb + 1);
+    if (!out) return "";
+    if (la > 0) memcpy(out, a, la);
+    if (lb > 0) memcpy(out + la, b, lb);
+    out[la + lb] = '\0';
+    return out;
+}
+uint64_t axiom_str_to_u64(const char* s) {
+    if (!s) return 0;
+    return (uint64_t)strtoull(s, NULL, 10);
+}
+const char* axiom_fs_read_text(const char* path) {
+    if (!path) return "";
+    FILE* f = fopen(path, "rb");
+    if (!f) return "";
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return ""; }
+    rewind(f);
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return ""; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+uint64_t axiom_fs_write_text(const char* path, const char* content) {
+    if (!path || !content) return 0;
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t len = strlen(content);
+    size_t wrote = fwrite(content, 1, len, f);
+    fclose(f);
+    return wrote == len ? 1 : 0;
+}
+uint64_t axiom_json_get_u64(const char* json, const char* key) {
+    if (!json || !key) return 0;
+    size_t klen = strlen(key);
+    const char* p = json;
+    while ((p = strstr(p, key)) != NULL) {
+        if (p > json && p[-1] == '"' && p[klen] == '"') {
+            const char* q = p + klen + 1;
+            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+            if (*q == ':') {
+                q++;
+                while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+                return (uint64_t)strtoull(q, NULL, 10);
+            }
+        }
+        p += klen;
+    }
+    return 0;
+}
+const char* axiom_json_get_str(const char* json, const char* key) {
+    if (!json || !key) return "";
+    size_t klen = strlen(key);
+    const char* p = json;
+    while ((p = strstr(p, key)) != NULL) {
+        if (p > json && p[-1] == '"' && p[klen] == '"') {
+            const char* q = p + klen + 1;
+            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+            if (*q == ':') {
+                q++;
+                while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+                if (*q == '"') {
+                    q++;
+                    const char* end = strchr(q, '"');
+                    if (end) {
+                        size_t n = (size_t)(end - q);
+                        char* out = (char*)malloc(n + 1);
+                        if (!out) return "";
+                        memcpy(out, q, n);
+                        out[n] = '\0';
+                        return out;
+                    }
+                }
+            }
+        }
+        p += klen;
+    }
+    return "";
 }
 
 // === Zero-GC, Zero-Lifetime Arena-Backed Vec & Open-Addressed Map Runtime ===

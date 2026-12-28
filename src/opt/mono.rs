@@ -11,13 +11,70 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct MonoStats {
     pub effect_handlers_inlined: usize,
     pub generic_instances_created: usize,
+    pub closures_inlined: usize,
+    pub refinement_types_lowered: usize,
 }
 
 pub fn specialize_module(m: &mut Module) -> MonoStats {
     let mut stats = MonoStats::default();
+    lower_refinement_types(m, &mut stats);
     specialize_effects(m, &mut stats);
     monomorphize_generics(m, &mut stats);
+    defunctionalize_vec_closures(m, &mut stats);
     stats
+}
+
+// ============================================================================
+// PART 0: ZERO-COST Z3 REFINEMENT TYPE LOWERING (AFTER Z3 PROOF!)
+// ============================================================================
+
+fn lower_refinement_types(m: &mut Module, stats: &mut MonoStats) {
+    let mut alias_map = BTreeMap::new();
+    for item in &m.items {
+        if let Item::TypeAlias(td) = item {
+            alias_map.insert(td.name.clone(), td.base_ty.clone());
+        }
+    }
+    if alias_map.is_empty() {
+        return;
+    }
+    stats.refinement_types_lowered = alias_map.len();
+    for item in &mut m.items {
+        match item {
+            Item::Fn(f) => {
+                for p in &mut f.params {
+                    p.ty = subst_ty(&p.ty, &alias_map);
+                }
+                f.ret_ty = subst_ty(&f.ret_ty, &alias_map);
+                subst_block_types(&mut f.body, &alias_map);
+            }
+            Item::Struct(sd) => {
+                for fl in &mut sd.fields {
+                    fl.ty = subst_ty(&fl.ty, &alias_map);
+                }
+            }
+            Item::Table(tb) => {
+                for fl in &mut tb.fields {
+                    fl.ty = subst_ty(&fl.ty, &alias_map);
+                }
+            }
+            Item::Typestate(ts) => {
+                for v in &mut ts.variants {
+                    for fl in &mut v.fields {
+                        fl.ty = subst_ty(&fl.ty, &alias_map);
+                    }
+                }
+            }
+            Item::ExternFn(ef) => {
+                for p in &mut ef.params {
+                    p.ty = subst_ty(&p.ty, &alias_map);
+                }
+                ef.ret_ty = subst_ty(&ef.ret_ty, &alias_map);
+            }
+            Item::Test(t) => subst_block_types(&mut t.body, &alias_map),
+            _ => {}
+        }
+    }
 }
 
 // ============================================================================
@@ -593,10 +650,614 @@ fn subst_block_types(blk: &mut Block, subst: &BTreeMap<String, TypeExpr>) {
                     subst_block_types(eb, subst);
                 }
             }
-            Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ParFor { body, .. }
+            | Stmt::Parallel { body, .. } => {
                 subst_block_types(body, subst);
             }
             _ => {}
+        }
+    }
+}
+
+// ============================================================================
+// PART 3: ZERO-COST STATIC CLOSURE DEFUNCTIONALIZATION (`Vec.map/filter/fold`)
+// ============================================================================
+
+struct ClosureDefunc {
+    counter: usize,
+    generated: Vec<FnDef>,
+    inlined: usize,
+}
+
+fn collect_free_vars_expr(e: &Expr, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::Var(n, _) => {
+            if !bound.contains(n) {
+                out.insert(n.clone());
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Old(expr, _) => collect_free_vars_expr(expr, bound, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_free_vars_expr(lhs, bound, out);
+            collect_free_vars_expr(rhs, bound, out);
+        }
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+            for a in args {
+                collect_free_vars_expr(&a.expr, bound, out);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_free_vars_expr(cond, bound, out);
+            if let Some(t) = &then_blk.tail {
+                collect_free_vars_expr(t, bound, out);
+            }
+            if let Some(t) = &else_blk.tail {
+                collect_free_vars_expr(t, bound, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn defunctionalize_vec_closures(m: &mut Module, stats: &mut MonoStats) {
+    let mut df = ClosureDefunc {
+        counter: 0,
+        generated: Vec::new(),
+        inlined: 0,
+    };
+    for item in &mut m.items {
+        match item {
+            Item::Fn(f) => {
+                let mut locals = BTreeSet::new();
+                for p in &f.params {
+                    locals.insert(p.name.clone());
+                }
+                df.rewrite_block(&mut f.body, &mut locals);
+            }
+            Item::Test(t) => {
+                let mut locals = BTreeSet::new();
+                df.rewrite_block(&mut t.body, &mut locals);
+            }
+            _ => {}
+        }
+    }
+    stats.closures_inlined = df.inlined;
+    for gf in df.generated {
+        m.items.push(Item::Fn(gf));
+    }
+}
+
+impl ClosureDefunc {
+    fn rewrite_block(&mut self, blk: &mut Block, locals: &mut BTreeSet<String>) {
+        for stmt in &mut blk.stmts {
+            match stmt {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
+                    let produced_vec = self.rewrite_expr(value, locals);
+                    if produced_vec && ty.is_none() {
+                        *ty = Some(TypeExpr::Named("Vec".into()));
+                    }
+                    locals.insert(name.clone());
+                }
+                Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                    let _ = self.rewrite_expr(value, locals);
+                }
+                Stmt::Return { value: Some(v), .. } => {
+                    let _ = self.rewrite_expr(v, locals);
+                }
+                Stmt::If {
+                    cond,
+                    then_blk,
+                    else_blk,
+                    ..
+                } => {
+                    let _ = self.rewrite_expr(cond, locals);
+                    self.rewrite_block(then_blk, &mut locals.clone());
+                    if let Some(eb) = else_blk {
+                        self.rewrite_block(eb, &mut locals.clone());
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    let _ = self.rewrite_expr(cond, locals);
+                    self.rewrite_block(body, &mut locals.clone());
+                }
+                Stmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                }
+                | Stmt::ParFor {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                } => {
+                    let _ = self.rewrite_expr(start, locals);
+                    let _ = self.rewrite_expr(end, locals);
+                    let mut inner = locals.clone();
+                    inner.insert(var.clone());
+                    self.rewrite_block(body, &mut inner);
+                }
+                Stmt::Parallel { body, .. } => {
+                    self.rewrite_block(body, &mut locals.clone());
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = &mut blk.tail {
+            let _ = self.rewrite_expr(t, locals);
+        }
+    }
+
+    /// Rewrites `v.map(|x| body)`, `v.filter(|x| pred)`, `v.fold(init, |a, x| body)`.
+    /// Returns `true` if the resulting expression returns a `Vec`.
+    fn rewrite_expr(&mut self, expr: &mut Expr, locals: &BTreeSet<String>) -> bool {
+        match expr {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                span,
+            } if matches!(method.as_str(), "map" | "filter" | "fold") => {
+                let s = *span;
+                if method == "map" && args.len() == 1 {
+                    if let Expr::Closure { params, body, .. } = &args[0].expr {
+                        if params.len() == 1 {
+                            let elem_var = params[0].clone();
+                            let bound: BTreeSet<String> = [elem_var.clone()].into_iter().collect();
+                            let mut free = BTreeSet::new();
+                            collect_free_vars_expr(body, &bound, &mut free);
+                            let captures: Vec<String> =
+                                free.into_iter().filter(|v| locals.contains(v)).collect();
+
+                            self.counter += 1;
+                            self.inlined += 1;
+                            let fn_name = format!("__ax_vec_map_{}", self.counter);
+                            let mut fn_params = vec![Param {
+                                mode: ParamMode::Read,
+                                name: "__src".into(),
+                                ty: TypeExpr::Named("Vec".into()),
+                                span: s,
+                            }];
+                            for c in &captures {
+                                fn_params.push(Param {
+                                    mode: ParamMode::Read,
+                                    name: c.clone(),
+                                    ty: TypeExpr::U64,
+                                    span: s,
+                                });
+                            }
+                            let helper = FnDef {
+                                tier: Tier::Shared,
+                                reactive: false,
+                                memo: false,
+                                name: fn_name.clone(),
+                                type_params: Vec::new(),
+                                params: fn_params,
+                                ret_ty: TypeExpr::Named("Vec".into()),
+                                uses: Vec::new(),
+                                fails: Vec::new(),
+                                requires: Vec::new(),
+                                ensures_bind: None,
+                                ensures: Vec::new(),
+                                body: Block {
+                                    stmts: vec![
+                                        Stmt::Let {
+                                            mutable: true,
+                                            name: "__out".into(),
+                                            ty: Some(TypeExpr::Named("Vec".into())),
+                                            value: Expr::MethodCall {
+                                                receiver: "Vec".into(),
+                                                method: "new".into(),
+                                                args: Vec::new(),
+                                                span: s,
+                                            },
+                                            span: s,
+                                        },
+                                        Stmt::Let {
+                                            mutable: false,
+                                            name: "__n".into(),
+                                            ty: Some(TypeExpr::U64),
+                                            value: Expr::MethodCall {
+                                                receiver: "__src".into(),
+                                                method: "len".into(),
+                                                args: Vec::new(),
+                                                span: s,
+                                            },
+                                            span: s,
+                                        },
+                                        Stmt::ForRange {
+                                            var: "__i".into(),
+                                            start: Expr::IntLit(0, s),
+                                            end: Expr::Var("__n".into(), s),
+                                            body: Block {
+                                                stmts: vec![
+                                                    Stmt::Let {
+                                                        mutable: false,
+                                                        name: elem_var,
+                                                        ty: Some(TypeExpr::U64),
+                                                        value: Expr::MethodCall {
+                                                            receiver: "__src".into(),
+                                                            method: "get".into(),
+                                                            args: vec![CallArg {
+                                                                mode: ParamMode::Read,
+                                                                expr: Expr::Var("__i".into(), s),
+                                                                span: s,
+                                                            }],
+                                                            span: s,
+                                                        },
+                                                        span: s,
+                                                    },
+                                                    Stmt::ExprStmt {
+                                                        expr: Expr::MethodCall {
+                                                            receiver: "__out".into(),
+                                                            method: "push".into(),
+                                                            args: vec![CallArg {
+                                                                mode: ParamMode::Read,
+                                                                expr: (**body).clone(),
+                                                                span: s,
+                                                            }],
+                                                            span: s,
+                                                        },
+                                                        span: s,
+                                                    },
+                                                ],
+                                                tail: None,
+                                                span: s,
+                                            },
+                                            span: s,
+                                        },
+                                    ],
+                                    tail: Some(Box::new(Expr::Var("__out".into(), s))),
+                                    span: s,
+                                },
+                                span: s,
+                            };
+                            self.generated.push(helper);
+
+                            let mut call_args = vec![CallArg {
+                                mode: ParamMode::Read,
+                                expr: Expr::Var(receiver.clone(), s),
+                                span: s,
+                            }];
+                            for c in captures {
+                                call_args.push(CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: Expr::Var(c, s),
+                                    span: s,
+                                });
+                            }
+                            *expr = Expr::Call {
+                                callee: fn_name,
+                                args: call_args,
+                                span: s,
+                            };
+                            return true;
+                        }
+                    }
+                } else if method == "filter" && args.len() == 1 {
+                    if let Expr::Closure { params, body, .. } = &args[0].expr {
+                        if params.len() == 1 {
+                            let elem_var = params[0].clone();
+                            let bound: BTreeSet<String> = [elem_var.clone()].into_iter().collect();
+                            let mut free = BTreeSet::new();
+                            collect_free_vars_expr(body, &bound, &mut free);
+                            let captures: Vec<String> =
+                                free.into_iter().filter(|v| locals.contains(v)).collect();
+
+                            self.counter += 1;
+                            self.inlined += 1;
+                            let fn_name = format!("__ax_vec_filter_{}", self.counter);
+                            let mut fn_params = vec![Param {
+                                mode: ParamMode::Read,
+                                name: "__src".into(),
+                                ty: TypeExpr::Named("Vec".into()),
+                                span: s,
+                            }];
+                            for c in &captures {
+                                fn_params.push(Param {
+                                    mode: ParamMode::Read,
+                                    name: c.clone(),
+                                    ty: TypeExpr::U64,
+                                    span: s,
+                                });
+                            }
+                            let helper = FnDef {
+                                tier: Tier::Shared,
+                                reactive: false,
+                                memo: false,
+                                name: fn_name.clone(),
+                                type_params: Vec::new(),
+                                params: fn_params,
+                                ret_ty: TypeExpr::Named("Vec".into()),
+                                uses: Vec::new(),
+                                fails: Vec::new(),
+                                requires: Vec::new(),
+                                ensures_bind: None,
+                                ensures: Vec::new(),
+                                body: Block {
+                                    stmts: vec![
+                                        Stmt::Let {
+                                            mutable: true,
+                                            name: "__out".into(),
+                                            ty: Some(TypeExpr::Named("Vec".into())),
+                                            value: Expr::MethodCall {
+                                                receiver: "Vec".into(),
+                                                method: "new".into(),
+                                                args: Vec::new(),
+                                                span: s,
+                                            },
+                                            span: s,
+                                        },
+                                        Stmt::Let {
+                                            mutable: false,
+                                            name: "__n".into(),
+                                            ty: Some(TypeExpr::U64),
+                                            value: Expr::MethodCall {
+                                                receiver: "__src".into(),
+                                                method: "len".into(),
+                                                args: Vec::new(),
+                                                span: s,
+                                            },
+                                            span: s,
+                                        },
+                                        Stmt::ForRange {
+                                            var: "__i".into(),
+                                            start: Expr::IntLit(0, s),
+                                            end: Expr::Var("__n".into(), s),
+                                            body: Block {
+                                                stmts: vec![
+                                                    Stmt::Let {
+                                                        mutable: false,
+                                                        name: elem_var.clone(),
+                                                        ty: Some(TypeExpr::U64),
+                                                        value: Expr::MethodCall {
+                                                            receiver: "__src".into(),
+                                                            method: "get".into(),
+                                                            args: vec![CallArg {
+                                                                mode: ParamMode::Read,
+                                                                expr: Expr::Var("__i".into(), s),
+                                                                span: s,
+                                                            }],
+                                                            span: s,
+                                                        },
+                                                        span: s,
+                                                    },
+                                                    Stmt::If {
+                                                        cond: (**body).clone(),
+                                                        then_blk: Block {
+                                                            stmts: vec![Stmt::ExprStmt {
+                                                                expr: Expr::MethodCall {
+                                                                    receiver: "__out".into(),
+                                                                    method: "push".into(),
+                                                                    args: vec![CallArg {
+                                                                        mode: ParamMode::Read,
+                                                                        expr: Expr::Var(
+                                                                            elem_var, s,
+                                                                        ),
+                                                                        span: s,
+                                                                    }],
+                                                                    span: s,
+                                                                },
+                                                                span: s,
+                                                            }],
+                                                            tail: None,
+                                                            span: s,
+                                                        },
+                                                        else_blk: None,
+                                                        span: s,
+                                                    },
+                                                ],
+                                                tail: None,
+                                                span: s,
+                                            },
+                                            span: s,
+                                        },
+                                    ],
+                                    tail: Some(Box::new(Expr::Var("__out".into(), s))),
+                                    span: s,
+                                },
+                                span: s,
+                            };
+                            self.generated.push(helper);
+
+                            let mut call_args = vec![CallArg {
+                                mode: ParamMode::Read,
+                                expr: Expr::Var(receiver.clone(), s),
+                                span: s,
+                            }];
+                            for c in captures {
+                                call_args.push(CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: Expr::Var(c, s),
+                                    span: s,
+                                });
+                            }
+                            *expr = Expr::Call {
+                                callee: fn_name,
+                                args: call_args,
+                                span: s,
+                            };
+                            return true;
+                        }
+                    }
+                } else if method == "fold" && args.len() == 2 {
+                    let init_expr = args[0].expr.clone();
+                    if let Expr::Closure { params, body, .. } = &args[1].expr {
+                        if params.len() == 2 {
+                            let acc_var = params[0].clone();
+                            let elem_var = params[1].clone();
+                            let bound: BTreeSet<String> =
+                                [acc_var.clone(), elem_var.clone()].into_iter().collect();
+                            let mut free = BTreeSet::new();
+                            collect_free_vars_expr(body, &bound, &mut free);
+                            let captures: Vec<String> =
+                                free.into_iter().filter(|v| locals.contains(v)).collect();
+
+                            self.counter += 1;
+                            self.inlined += 1;
+                            let fn_name = format!("__ax_vec_fold_{}", self.counter);
+                            let mut fn_params = vec![
+                                Param {
+                                    mode: ParamMode::Read,
+                                    name: "__src".into(),
+                                    ty: TypeExpr::Named("Vec".into()),
+                                    span: s,
+                                },
+                                Param {
+                                    mode: ParamMode::Read,
+                                    name: "__init".into(),
+                                    ty: TypeExpr::U64,
+                                    span: s,
+                                },
+                            ];
+                            for c in &captures {
+                                fn_params.push(Param {
+                                    mode: ParamMode::Read,
+                                    name: c.clone(),
+                                    ty: TypeExpr::U64,
+                                    span: s,
+                                });
+                            }
+                            let helper = FnDef {
+                                tier: Tier::Shared,
+                                reactive: false,
+                                memo: false,
+                                name: fn_name.clone(),
+                                type_params: Vec::new(),
+                                params: fn_params,
+                                ret_ty: TypeExpr::U64,
+                                uses: Vec::new(),
+                                fails: Vec::new(),
+                                requires: Vec::new(),
+                                ensures_bind: None,
+                                ensures: Vec::new(),
+                                body: Block {
+                                    stmts: vec![
+                                        Stmt::Let {
+                                            mutable: true,
+                                            name: acc_var.clone(),
+                                            ty: Some(TypeExpr::U64),
+                                            value: Expr::Var("__init".into(), s),
+                                            span: s,
+                                        },
+                                        Stmt::Let {
+                                            mutable: false,
+                                            name: "__n".into(),
+                                            ty: Some(TypeExpr::U64),
+                                            value: Expr::MethodCall {
+                                                receiver: "__src".into(),
+                                                method: "len".into(),
+                                                args: Vec::new(),
+                                                span: s,
+                                            },
+                                            span: s,
+                                        },
+                                        Stmt::ForRange {
+                                            var: "__i".into(),
+                                            start: Expr::IntLit(0, s),
+                                            end: Expr::Var("__n".into(), s),
+                                            body: Block {
+                                                stmts: vec![
+                                                    Stmt::Let {
+                                                        mutable: false,
+                                                        name: elem_var,
+                                                        ty: Some(TypeExpr::U64),
+                                                        value: Expr::MethodCall {
+                                                            receiver: "__src".into(),
+                                                            method: "get".into(),
+                                                            args: vec![CallArg {
+                                                                mode: ParamMode::Read,
+                                                                expr: Expr::Var("__i".into(), s),
+                                                                span: s,
+                                                            }],
+                                                            span: s,
+                                                        },
+                                                        span: s,
+                                                    },
+                                                    Stmt::Assign {
+                                                        target: LValue::Var(acc_var.clone(), s),
+                                                        op: AssignOp::Assign,
+                                                        value: (**body).clone(),
+                                                        span: s,
+                                                    },
+                                                ],
+                                                tail: None,
+                                                span: s,
+                                            },
+                                            span: s,
+                                        },
+                                    ],
+                                    tail: Some(Box::new(Expr::Var(acc_var, s))),
+                                    span: s,
+                                },
+                                span: s,
+                            };
+                            self.generated.push(helper);
+
+                            let mut call_args = vec![
+                                CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: Expr::Var(receiver.clone(), s),
+                                    span: s,
+                                },
+                                CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: init_expr,
+                                    span: s,
+                                },
+                            ];
+                            for c in captures {
+                                call_args.push(CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: Expr::Var(c, s),
+                                    span: s,
+                                });
+                            }
+                            *expr = Expr::Call {
+                                callee: fn_name,
+                                args: call_args,
+                                span: s,
+                            };
+                            return false;
+                        }
+                    }
+                }
+                false
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                let _ = self.rewrite_expr(lhs, locals);
+                let _ = self.rewrite_expr(rhs, locals);
+                false
+            }
+            Expr::Unary { expr: inner, .. }
+            | Expr::Declassify { expr: inner, .. }
+            | Expr::Sanitize { expr: inner, .. } => {
+                let _ = self.rewrite_expr(inner, locals);
+                false
+            }
+            Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+                for a in args {
+                    let _ = self.rewrite_expr(&mut a.expr, locals);
+                }
+                false
+            }
+            _ => false,
         }
     }
 }

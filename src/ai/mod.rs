@@ -6,3 +6,4 @@ pub mod migrate;
 pub mod oracle;
 pub mod patch;
 pub mod studio;
+pub mod synth;

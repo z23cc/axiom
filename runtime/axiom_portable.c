@@ -382,6 +382,180 @@ double axiom_gpu_flash_attention_f16(uint64_t n) {
     return total;
 }
 
+double axiom_gpu_transformer_block_f16(uint64_t n) {
+    if (n == 0) return 0.0;
+    const uint64_t D = 64;
+    double* X = (double*)malloc((size_t)(n * D) * sizeof(double));
+    double* Q = (double*)malloc((size_t)(n * D) * sizeof(double));
+    double* K = (double*)malloc((size_t)(n * D) * sizeof(double));
+    double* V = (double*)malloc((size_t)(n * D) * sizeof(double));
+    double* Y = (double*)malloc((size_t)(n * D) * sizeof(double));
+    if (!X || !Q || !K || !V || !Y) { free(X); free(Q); free(K); free(V); free(Y); return 0.0; }
+    for (uint64_t r = 0; r < n; r++) {
+        double sq = 0.0;
+        for (uint64_t d = 0; d < D; d++) {
+            double v = (double)(((r + d) % 9) + 1) * 0.125;
+            X[r * D + d] = v;
+            sq += v * v;
+        }
+        double inv_rms = 1.0 / sqrt(sq / 64.0 + 1e-5);
+        for (uint64_t d = 0; d < D; d++) {
+            double xn = X[r * D + d] * inv_rms;
+            Q[r * D + d] = xn * 0.5;
+            K[r * D + d] = xn * (0.25 + 0.0625 * (double)(d % 5));
+            V[r * D + d] = xn * (0.25 + 0.0625 * (double)(d % 7));
+        }
+    }
+    for (uint64_t i = 0; i < n; i++) {
+        double m_i = -1e30, l_i = 0.0, o_row[64];
+        for (uint64_t d = 0; d < D; d++) o_row[d] = 0.0;
+        for (uint64_t j = 0; j < n; j++) {
+            double dot = 0.0;
+            for (uint64_t d = 0; d < D; d++) dot += Q[i * D + d] * K[j * D + d];
+            double s = dot * 0.125;
+            double m_new = s > m_i ? s : m_i;
+            double alpha = exp(m_i - m_new), beta = exp(s - m_new);
+            l_i = l_i * alpha + beta;
+            for (uint64_t d = 0; d < D; d++) o_row[d] = o_row[d] * alpha + beta * V[j * D + d];
+            m_i = m_new;
+        }
+        for (uint64_t d = 0; d < D; d++) Y[i * D + d] = X[i * D + d] + o_row[d] / l_i;
+    }
+    double total = 0.0;
+    for (uint64_t r = 0; r < n; r++) {
+        double sq = 0.0;
+        for (uint64_t d = 0; d < D; d++) sq += Y[r * D + d] * Y[r * D + d];
+        double inv_rms = 1.0 / sqrt(sq / 64.0 + 1e-5);
+        double h0 = 0.0, h1 = 0.0, h2 = 0.0, h3 = 0.0;
+        for (uint64_t d = 0; d < D; d++) {
+            double xn = Y[r * D + d] * inv_rms;
+            h0 += xn * (0.0625 * (double)((d % 4) + 1));
+            h1 += xn * (0.0625 * (double)(((d + 1) % 4) + 1));
+            h2 += xn * (0.0625 * (double)(((d + 2) % 4) + 1));
+            h3 += xn * (0.0625 * (double)(((d + 3) % 4) + 1));
+        }
+        double ffn_bias = ((double)cpu_gelu_fast((float)(h0 * 0.25)) + (double)cpu_gelu_fast((float)(h1 * 0.25))
+            + (double)cpu_gelu_fast((float)(h2 * 0.25)) + (double)cpu_gelu_fast((float)(h3 * 0.25))) * 0.125;
+        for (uint64_t d = 0; d < D; d++) total += Y[r * D + d] + ffn_bias * (0.5 + 0.125 * (double)(d % 4));
+    }
+    free(X); free(Q); free(K); free(V); free(Y);
+    return total;
+}
+
+typedef uint64_t (*axiom_gpu_cpu_fallback2_fn)(uint64_t, uint64_t, uint64_t);
+
+void axiom_gpu_run_custom_msl2(
+    uint64_t* col_a,
+    uint64_t* col_b,
+    uint64_t len,
+    uint64_t arg1,
+    const char* msl_src,
+    const char* kernel_name,
+    axiom_gpu_cpu_fallback2_fn fallback)
+{
+    (void)msl_src;
+    (void)kernel_name;
+    if (len == 0 || col_a == NULL || col_b == NULL || fallback == NULL) return;
+    for (uint64_t i = 0; i < len; i++) {
+        col_a[i] = fallback(col_a[i], col_b[i], arg1);
+    }
+}
+
+uint64_t axiom_str_eq(const char* a, const char* b) {
+    if (!a && !b) return 1;
+    if (!a || !b) return 0;
+    return strcmp(a, b) == 0 ? 1 : 0;
+}
+uint64_t axiom_str_contains(const char* haystack, const char* needle) {
+    if (!haystack || !needle) return 0;
+    return strstr(haystack, needle) != NULL ? 1 : 0;
+}
+const char* axiom_str_concat(const char* a, const char* b) {
+    size_t la = a ? strlen(a) : 0;
+    size_t lb = b ? strlen(b) : 0;
+    char* out = (char*)malloc(la + lb + 1);
+    if (!out) return "";
+    if (la > 0) memcpy(out, a, la);
+    if (lb > 0) memcpy(out + la, b, lb);
+    out[la + lb] = '\0';
+    return out;
+}
+uint64_t axiom_str_to_u64(const char* s) {
+    if (!s) return 0;
+    return (uint64_t)strtoull(s, NULL, 10);
+}
+const char* axiom_fs_read_text(const char* path) {
+    if (!path) return "";
+    FILE* f = fopen(path, "rb");
+    if (!f) return "";
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return ""; }
+    rewind(f);
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return ""; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+uint64_t axiom_fs_write_text(const char* path, const char* content) {
+    if (!path || !content) return 0;
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t len = strlen(content);
+    size_t wrote = fwrite(content, 1, len, f);
+    fclose(f);
+    return wrote == len ? 1 : 0;
+}
+uint64_t axiom_json_get_u64(const char* json, const char* key) {
+    if (!json || !key) return 0;
+    size_t klen = strlen(key);
+    const char* p = json;
+    while ((p = strstr(p, key)) != NULL) {
+        if (p > json && p[-1] == '"' && p[klen] == '"') {
+            const char* q = p + klen + 1;
+            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+            if (*q == ':') {
+                q++;
+                while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+                return (uint64_t)strtoull(q, NULL, 10);
+            }
+        }
+        p += klen;
+    }
+    return 0;
+}
+const char* axiom_json_get_str(const char* json, const char* key) {
+    if (!json || !key) return "";
+    size_t klen = strlen(key);
+    const char* p = json;
+    while ((p = strstr(p, key)) != NULL) {
+        if (p > json && p[-1] == '"' && p[klen] == '"') {
+            const char* q = p + klen + 1;
+            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+            if (*q == ':') {
+                q++;
+                while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+                if (*q == '"') {
+                    q++;
+                    const char* end = strchr(q, '"');
+                    if (end) {
+                        size_t n = (size_t)(end - q);
+                        char* out = (char*)malloc(n + 1);
+                        if (!out) return "";
+                        memcpy(out, q, n);
+                        out[n] = '\0';
+                        return out;
+                    }
+                }
+            }
+        }
+        p += klen;
+    }
+    return "";
+}
+
 typedef struct {
     uint64_t* data;
     uint64_t len;

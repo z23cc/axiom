@@ -76,7 +76,7 @@ pub fn emit_llvm_ir_full(
             Item::ExternFn(ef) => {
                 extern_fns.insert(ef.name.clone(), ef.clone());
             }
-            Item::Effect(_) | Item::Test(_) => {}
+            Item::Effect(_) | Item::Test(_) | Item::TypeAlias(_) => {}
         }
     }
 
@@ -199,6 +199,7 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare void @axiom_gpu_map_u64(ptr, i64, i64, i64)\n");
     header.push_str("declare i64 @axiom_gpu_map_reduce_sum_u64(ptr, i64, i64, i64)\n");
     header.push_str("declare void @axiom_gpu_run_custom_msl(ptr, i64, i64, ptr, ptr, ptr)\n");
+    header.push_str("declare void @axiom_gpu_run_custom_msl2(ptr, ptr, i64, i64, ptr, ptr, ptr)\n");
     header.push_str("declare double @axiom_gpu_matmul_f32(i64)\n");
     header.push_str("declare double @axiom_gpu_matmul_f16(i64)\n");
     header.push_str("declare double @axiom_gpu_matmul_f16_relu(i64)\n");
@@ -207,6 +208,15 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare double @axiom_gpu_mlp_f16(i64)\n");
     header.push_str("declare double @axiom_gpu_softmax(i64)\n");
     header.push_str("declare double @axiom_gpu_flash_attention_f16(i64)\n");
+    header.push_str("declare double @axiom_gpu_transformer_block_f16(i64)\n");
+    header.push_str("declare i64 @axiom_str_eq(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_str_contains(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_str_concat(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_str_to_u64(ptr)\n");
+    header.push_str("declare ptr @axiom_fs_read_text(ptr)\n");
+    header.push_str("declare i64 @axiom_fs_write_text(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_json_get_u64(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_json_get_str(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_vec_new()\n");
     header.push_str("declare void @axiom_vec_push(ptr, i64)\n");
     header.push_str("declare i64 @axiom_vec_get(ptr, i64)\n");
@@ -1760,6 +1770,111 @@ impl LlvmCodegen {
                         ty: TypeExpr::U64,
                     })
                 }
+                ("Str", "eq") => {
+                    let a = self.emit_expr(&args[0].expr, env, ir)?;
+                    let b = self.emit_expr(&args[1].expr, env, ir)?;
+                    let raw = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_str_eq(ptr {}, ptr {})\n  {} = icmp ne i64 {}, 0\n",
+                        raw, a.reg, b.reg, out, raw
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Bool,
+                    })
+                }
+                ("Str", "contains") => {
+                    let a = self.emit_expr(&args[0].expr, env, ir)?;
+                    let b = self.emit_expr(&args[1].expr, env, ir)?;
+                    let raw = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_str_contains(ptr {}, ptr {})\n  {} = icmp ne i64 {}, 0\n",
+                        raw, a.reg, b.reg, out, raw
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Bool,
+                    })
+                }
+                ("Str", "concat") => {
+                    let a = self.emit_expr(&args[0].expr, env, ir)?;
+                    let b = self.emit_expr(&args[1].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_str_concat(ptr {}, ptr {})\n",
+                        out, a.reg, b.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Str,
+                    })
+                }
+                ("Str", "to_u64") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_str_to_u64(ptr {})\n",
+                        out, s.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Fs", "read_text") => {
+                    let p = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_fs_read_text(ptr {})\n",
+                        out, p.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Tainted(Box::new(TypeExpr::Str)),
+                    })
+                }
+                ("Fs", "write_text") => {
+                    let p = self.emit_expr(&args[0].expr, env, ir)?;
+                    let c = self.emit_expr(&args[1].expr, env, ir)?;
+                    let raw = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_fs_write_text(ptr {}, ptr {})\n  {} = icmp ne i64 {}, 0\n",
+                        raw, p.reg, c.reg, out, raw
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Bool,
+                    })
+                }
+                ("Json", "get_u64") => {
+                    let j = self.emit_expr(&args[0].expr, env, ir)?;
+                    let k = self.emit_expr(&args[1].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_json_get_u64(ptr {}, ptr {})\n",
+                        out, j.reg, k.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Tainted(Box::new(TypeExpr::U64)),
+                    })
+                }
+                ("Json", "get_str") => {
+                    let j = self.emit_expr(&args[0].expr, env, ir)?;
+                    let k = self.emit_expr(&args[1].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_json_get_str(ptr {}, ptr {})\n",
+                        out, j.reg, k.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Tainted(Box::new(TypeExpr::Str)),
+                    })
+                }
                 ("Str", "byte_at") => {
                     let s = self.emit_expr(&args[0].expr, env, ir)?;
                     let i = self.emit_expr(&args[1].expr, env, ir)?;
@@ -2084,6 +2199,18 @@ impl LlvmCodegen {
                         ty: TypeExpr::F64,
                     })
                 }
+                ("Gpu", "transformer_block_f16") => {
+                    let n = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call double @axiom_gpu_transformer_block_f16(i64 {})\n",
+                        out, n.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::F64,
+                    })
+                }
                 ("Vec", "new") => {
                     let out = self.tmp();
                     ir.push_str(&format!("  {} = call ptr @axiom_vec_new()\n", out));
@@ -2310,6 +2437,50 @@ impl LlvmCodegen {
                            {} = load i64, ptr @tbl_{}_len\n\
                            call void @axiom_gpu_run_custom_msl(ptr {}, i64 {}, i64 {}, ptr {}, ptr {}, ptr @axiom_fn_{})\n",
                         ptr, tbl, col_name, len, tbl, ptr, len, arg1_reg, msl_sym, kname_sym, gpu_fn_name
+                    ));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                (tbl, "gpu_apply2") if self.tables.contains_key(tbl) => {
+                    let col_a = match args.first().map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err("codegen: gpu_apply2 expects first column ident".into()),
+                    };
+                    let col_b = match args.get(1).map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err("codegen: gpu_apply2 expects second column ident".into()),
+                    };
+                    let gpu_fn_name = match args.get(2).map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err("codegen: gpu_apply2 expects @gpu fn name".into()),
+                    };
+                    let gfn = self
+                        .fns
+                        .get(&gpu_fn_name)
+                        .cloned()
+                        .ok_or_else(|| format!("codegen: unknown @gpu fn '{}'", gpu_fn_name))?;
+                    let compiled = crate::backend::codegen_metal::compile_gpu_fn2_to_msl(&gfn)?;
+                    if !self.metal_kernels.contains(&compiled.kernel_name) {
+                        self.metal_kernels.push(compiled.kernel_name.clone());
+                    }
+                    let msl_sym = self.intern_str(&compiled.msl_source);
+                    let kname_sym = self.intern_str(&compiled.kernel_name);
+                    let arg1_reg = if let Some(a3) = args.get(3) {
+                        self.emit_expr(&a3.expr, env, ir)?.reg
+                    } else {
+                        "0".to_string()
+                    };
+                    let ptr_a = self.tmp();
+                    let ptr_b = self.tmp();
+                    let len = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = load ptr, ptr @tbl_{}_col_{}\n\
+                           {} = load ptr, ptr @tbl_{}_col_{}\n\
+                           {} = load i64, ptr @tbl_{}_len\n\
+                           call void @axiom_gpu_run_custom_msl2(ptr {}, ptr {}, i64 {}, i64 {}, ptr {}, ptr {}, ptr @axiom_fn_{})\n",
+                        ptr_a, tbl, col_a, ptr_b, tbl, col_b, len, tbl, ptr_a, ptr_b, len, arg1_reg, msl_sym, kname_sym, gpu_fn_name
                     ));
                     Ok(LlvmVal {
                         reg: "0".into(),

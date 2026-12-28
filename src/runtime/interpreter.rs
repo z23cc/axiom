@@ -777,6 +777,7 @@ impl<'a> Interpreter<'a> {
                 self.handlers.pop();
                 res
             }
+            Expr::Closure { .. } => Ok(Value::Unit),
         }
     }
 
@@ -937,11 +938,93 @@ impl<'a> Interpreter<'a> {
         old_env: Option<&BTreeMap<String, Value>>,
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
+        // Zero-cost higher-order Vec combinators (`v.map(|x| ...)`, `v.filter(|x| ...)`, `v.fold(init, |a, x| ...)`)
+        if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
+            if matches!(method, "map" | "filter" | "fold") {
+                let items = self.world.vecs.get(vid).cloned().unwrap_or_default();
+                return match method {
+                    "map" => {
+                        let Some(Expr::Closure { params, body, .. }) =
+                            args.first().map(|a| &a.expr)
+                        else {
+                            return Err(RuntimeFault::RuntimeError(
+                                "Vec.map expects a closure `|x| expr`".into(),
+                            ));
+                        };
+                        let p = params.first().cloned().unwrap_or_else(|| "x".into());
+                        let mut out_vec = Vec::with_capacity(items.len());
+                        for val in items {
+                            let mut cenv = env.clone();
+                            cenv.insert(p.clone(), Value::U64(val));
+                            let res = self.eval_expr(body, &mut cenv, old_env, old_tables)?;
+                            out_vec.push(res.as_i128().unwrap_or(0) as u64);
+                        }
+                        let new_id = self.world.vecs.len();
+                        self.world.vecs.push(out_vec);
+                        Ok(Value::VecHandle(new_id))
+                    }
+                    "filter" => {
+                        let Some(Expr::Closure { params, body, .. }) =
+                            args.first().map(|a| &a.expr)
+                        else {
+                            return Err(RuntimeFault::RuntimeError(
+                                "Vec.filter expects a closure `|x| pred`".into(),
+                            ));
+                        };
+                        let p = params.first().cloned().unwrap_or_else(|| "x".into());
+                        let mut out_vec = Vec::new();
+                        for val in items {
+                            let mut cenv = env.clone();
+                            cenv.insert(p.clone(), Value::U64(val));
+                            let keep = matches!(
+                                self.eval_expr(body, &mut cenv, old_env, old_tables)?,
+                                Value::Bool(true)
+                            );
+                            if keep {
+                                out_vec.push(val);
+                            }
+                        }
+                        let new_id = self.world.vecs.len();
+                        self.world.vecs.push(out_vec);
+                        Ok(Value::VecHandle(new_id))
+                    }
+                    "fold" => {
+                        let init = if let Some(a0) = args.first() {
+                            self.eval_expr(&a0.expr, env, old_env, old_tables)?
+                                .as_i128()
+                                .unwrap_or(0) as u64
+                        } else {
+                            0
+                        };
+                        let Some(Expr::Closure { params, body, .. }) = args.get(1).map(|a| &a.expr)
+                        else {
+                            return Err(RuntimeFault::RuntimeError(
+                                "Vec.fold expects `(init, |acc, x| expr)`".into(),
+                            ));
+                        };
+                        let ap = params.first().cloned().unwrap_or_else(|| "acc".into());
+                        let xp = params.get(1).cloned().unwrap_or_else(|| "x".into());
+                        let mut acc = init;
+                        for val in items {
+                            let mut cenv = env.clone();
+                            cenv.insert(ap.clone(), Value::U64(acc));
+                            cenv.insert(xp.clone(), Value::U64(val));
+                            acc = self
+                                .eval_expr(body, &mut cenv, old_env, old_tables)?
+                                .as_i128()
+                                .unwrap_or(0) as u64;
+                        }
+                        Ok(Value::U64(acc))
+                    }
+                    _ => unreachable!(),
+                };
+            }
+        }
         // Declarative columnar ops pass column name as first ident arg
         if self.tables_def.contains_key(receiver)
             && matches!(
                 method,
-                "sum" | "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply"
+                "sum" | "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply" | "gpu_apply2"
             )
         {
             let col_name = match args.first().map(|a| &a.expr) {
@@ -1047,6 +1130,54 @@ impl<'a> Interpreter<'a> {
                     }
                     return Ok(Value::Unit);
                 }
+                "gpu_apply2" => {
+                    let col_b = match args.get(1).map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => {
+                            return Err(RuntimeFault::RuntimeError(
+                                "gpu_apply2 expects second column name".into(),
+                            ))
+                        }
+                    };
+                    let gpu_fn = match args.get(2).map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => {
+                            return Err(RuntimeFault::RuntimeError(
+                                "gpu_apply2 expects @gpu fn name".into(),
+                            ))
+                        }
+                    };
+                    let extra_arg = if let Some(a3) = args.get(3) {
+                        Some(self.eval_expr(&a3.expr, env, old_env, old_tables)?)
+                    } else {
+                        None
+                    };
+                    let n = self
+                        .world
+                        .tables
+                        .get(receiver)
+                        .map(|r| r.len())
+                        .unwrap_or(0);
+                    for idx in 0..n {
+                        let va = self.world.tables[receiver][idx]
+                            .get(&col_name)
+                            .cloned()
+                            .unwrap_or(Value::U64(0));
+                        let vb = self.world.tables[receiver][idx]
+                            .get(&col_b)
+                            .cloned()
+                            .unwrap_or(Value::U64(0));
+                        let mut cargs = match &extra_arg {
+                            Some(ea) => vec![va, vb, ea.clone()],
+                            None => vec![va, vb],
+                        };
+                        let new_val = self.call_fn(&gpu_fn, &mut cargs)?;
+                        if let Some(rows) = self.world.tables.get_mut(receiver) {
+                            rows[idx].insert(col_name.clone(), new_val);
+                        }
+                    }
+                    return Ok(Value::Unit);
+                }
                 _ => unreachable!(),
             }
         }
@@ -1061,6 +1192,83 @@ impl<'a> Interpreter<'a> {
                     _ => 0,
                 };
                 Ok(Value::U64(s))
+            }
+            ("Str", "eq") => {
+                let ok = matches!(
+                    (eval_args.first(), eval_args.get(1)),
+                    (Some(Value::Str(a)), Some(Value::Str(b))) if a == b
+                );
+                Ok(Value::Bool(ok))
+            }
+            ("Str", "contains") => {
+                let ok = matches!(
+                    (eval_args.first(), eval_args.get(1)),
+                    (Some(Value::Str(a)), Some(Value::Str(b))) if a.contains(b.as_str())
+                );
+                Ok(Value::Bool(ok))
+            }
+            ("Str", "concat") => {
+                let out = match (eval_args.first(), eval_args.get(1)) {
+                    (Some(Value::Str(a)), Some(Value::Str(b))) => format!("{}{}", a, b),
+                    _ => String::new(),
+                };
+                Ok(Value::Str(out))
+            }
+            ("Str", "to_u64") => {
+                let v = match eval_args.first() {
+                    Some(Value::Str(s)) => s.trim().parse::<u64>().unwrap_or(0),
+                    _ => 0,
+                };
+                Ok(Value::U64(v))
+            }
+            ("Fs", "read_text") => {
+                let p = match eval_args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
+            }
+            ("Fs", "write_text") => {
+                let ok = match (eval_args.first(), eval_args.get(1)) {
+                    (Some(Value::Str(p)), Some(Value::Str(c))) => std::fs::write(p, c).is_ok(),
+                    _ => false,
+                };
+                Ok(Value::Bool(ok))
+            }
+            ("Json", "get_u64") => {
+                let v = match (eval_args.first(), eval_args.get(1)) {
+                    (Some(Value::Str(j)), Some(Value::Str(k))) => {
+                        let pat = format!("\"{}\"", k);
+                        j.find(&pat)
+                            .and_then(|pos| j[pos + pat.len()..].split_once(':'))
+                            .map(|(_, rest)| {
+                                rest.trim_start()
+                                    .chars()
+                                    .take_while(|c| c.is_ascii_digit())
+                                    .collect::<String>()
+                                    .parse::<u64>()
+                                    .unwrap_or(0)
+                            })
+                            .unwrap_or(0)
+                    }
+                    _ => 0,
+                };
+                Ok(Value::U64(v))
+            }
+            ("Json", "get_str") => {
+                let v = match (eval_args.first(), eval_args.get(1)) {
+                    (Some(Value::Str(j)), Some(Value::Str(k))) => {
+                        let pat = format!("\"{}\"", k);
+                        j.find(&pat)
+                            .and_then(|pos| j[pos + pat.len()..].split_once(':'))
+                            .and_then(|(_, rest)| rest.trim_start().strip_prefix('"'))
+                            .and_then(|after| after.split_once('"'))
+                            .map(|(val, _)| val.to_string())
+                            .unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                Ok(Value::Str(v))
             }
             ("Str", "byte_at") => {
                 let b = match (eval_args.first(), eval_args.get(1)) {
@@ -1469,6 +1677,11 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Ok(Value::F64(total))
+            }
+            ("Gpu", "transformer_block_f16") => {
+                let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                let res = unsafe { crate::backend::jit_rt::axiom_gpu_transformer_block_f16(n) };
+                Ok(Value::F64(res))
             }
             ("Vec", "new") => {
                 let id = self.world.vecs.len();

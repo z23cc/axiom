@@ -34,7 +34,11 @@ pub fn simulate_module(m: &Module, seeds: usize, fixed_seed: Option<u64>) -> Vec
             Item::Table(t) => {
                 tables.insert(t.name.clone(), t.clone());
             }
-            Item::Fn(_) | Item::ExternFn(_) | Item::Effect(_) | Item::Test(_) => {}
+            Item::Fn(_)
+            | Item::ExternFn(_)
+            | Item::Effect(_)
+            | Item::Test(_)
+            | Item::TypeAlias(_) => {}
         }
     }
 

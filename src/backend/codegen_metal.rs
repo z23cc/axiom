@@ -70,9 +70,69 @@ pub fn compile_gpu_fn_to_msl(f: &FnDef) -> Result<CompiledMetalKernel, String> {
     })
 }
 
+/// Compile a dual-column `@gpu fn(a: u64, b: u64, arg: u64) -> u64` (2 or 3 params) into
+/// a Metal Shading Language compute shader operating zero-copy across TWO SoA columns (`col_a`, `col_b`).
+pub fn compile_gpu_fn2_to_msl(f: &FnDef) -> Result<CompiledMetalKernel, String> {
+    if f.params.len() < 2 || f.params.len() > 3 {
+        return Err(format!(
+            "dual-column @gpu fn `{}` must take 2 or 3 scalar parameters (col_a, col_b[, arg])",
+            f.name
+        ));
+    }
+
+    let mut msl = String::new();
+    msl.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
+
+    let dev_params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| format!("{} {}", msl_ty(&p.ty), p.name))
+        .collect();
+    let ret_ty = msl_ty(&f.ret_ty);
+    msl.push_str(&format!(
+        "inline {} axiom_dev_{}({}) {{\n",
+        ret_ty,
+        f.name,
+        dev_params.join(", ")
+    ));
+    emit_msl_block(&f.body, &mut msl, 1, true)?;
+    msl.push_str("}\n\n");
+
+    let kernel_name = format!("axiom_kernel2_{}", f.name);
+    let call_args = if f.params.len() == 2 {
+        "col_a[gid], col_b[gid]".to_string()
+    } else {
+        "col_a[gid], col_b[gid], arg1".to_string()
+    };
+
+    msl.push_str(&format!(
+        "kernel void {kname}(\n\
+         \x20   device ulong* col_a [[buffer(0)]],\n\
+         \x20   device const ulong* col_b [[buffer(1)]],\n\
+         \x20   constant ulong& arg1 [[buffer(2)]],\n\
+         \x20   constant ulong& count [[buffer(3)]],\n\
+         \x20   uint gid [[thread_position_in_grid]])\n\
+         {{\n\
+         \x20   if (gid < count) {{\n\
+         \x20       col_a[gid] = (ulong)axiom_dev_{fname}({cargs});\n\
+         \x20   }}\n\
+         }}\n",
+        kname = kernel_name,
+        fname = f.name,
+        cargs = call_args
+    ));
+
+    Ok(CompiledMetalKernel {
+        fn_name: f.name.clone(),
+        kernel_name,
+        msl_source: msl,
+    })
+}
+
 fn msl_ty(ty: &TypeExpr) -> &'static str {
     match ty {
         TypeExpr::I64 => "long",
+        TypeExpr::F64 => "float",
         TypeExpr::Bool => "bool",
         _ => "ulong",
     }
@@ -196,6 +256,7 @@ fn emit_msl_expr(e: &Expr) -> Result<String, String> {
                 Ok(format!("{}ULL", v))
             }
         }
+        Expr::FloatLit(bits, _) => Ok(format!("({:.8}f)", f64::from_bits(*bits) as f32)),
         Expr::BoolLit(b, _) => Ok(if *b { "true" } else { "false" }.into()),
         Expr::Var(n, _) => Ok(n.clone()),
         Expr::Unary { op, expr, .. } => {

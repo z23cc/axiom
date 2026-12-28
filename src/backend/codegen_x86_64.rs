@@ -19,7 +19,7 @@ use crate::ast::*;
 use crate::codegen_arm64::Arm64JitResult;
 use crate::egraph::{optimize_module, OptStats};
 use crate::mono::specialize_module;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -36,6 +36,7 @@ pub struct X86FastBuildResult {
 #[derive(Debug, Clone)]
 pub struct X86JitCompiled {
     pub bytes: Vec<u8>,
+    pub pinned_strings: Vec<std::ffi::CString>,
     pub main_kind_tag: u8, // 0=u64, 1=i64, 2=f64, 3=bool
     pub compile_us: u128,
     pub opt_stats: OptStats,
@@ -145,12 +146,16 @@ struct X86Emitter {
     str_patches: Vec<(usize, Vec<u8>)>, // offset of rel32 inside 48 8D 35 rel32 (LEA RSI)
     needs_print_u64: bool,
     needs_print_i64: bool,
+    jit_mode: bool,
+    pinned_strings: Vec<std::ffi::CString>,
 
     // Per-function state
     cur_fn_name: String,
     cur_fn_body_start: usize,
     cur_fn_default_kind: ValKind,
     scopes: Vec<HashMap<String, (usize, ValKind)>>,
+    vec_vars: BTreeSet<String>,
+    map_vars: BTreeSet<String>,
     next_slot: usize,
 }
 
@@ -206,10 +211,14 @@ impl X86Emitter {
             str_patches: Vec::new(),
             needs_print_u64: false,
             needs_print_i64: false,
+            jit_mode: false,
+            pinned_strings: Vec::new(),
             cur_fn_name: String::new(),
             cur_fn_body_start: 0,
             cur_fn_default_kind: ValKind::Unsigned,
             scopes: Vec::new(),
+            vec_vars: BTreeSet::new(),
+            map_vars: BTreeSet::new(),
             next_slot: 0,
         })
     }
@@ -257,13 +266,32 @@ impl X86Emitter {
     }
 
     fn emit_load_slot(&mut self, slot: usize) {
-        self.emit(&[0x48, 0x8b, 0x85]); // MOV RAX, [RBP + disp32]
-        self.emit_i32(Self::slot_disp(slot));
+        // Hardware callee-saved register allocation for hot slots 0..4 (`RBX`, `R12`..`R15`)!
+        match slot {
+            0 => self.emit(&[0x48, 0x89, 0xd8]), // MOV RAX, RBX
+            1 => self.emit(&[0x4c, 0x89, 0xe0]), // MOV RAX, R12
+            2 => self.emit(&[0x4c, 0x89, 0xe8]), // MOV RAX, R13
+            3 => self.emit(&[0x4c, 0x89, 0xf0]), // MOV RAX, R14
+            4 => self.emit(&[0x4c, 0x89, 0xf8]), // MOV RAX, R15
+            _ => {
+                self.emit(&[0x48, 0x8b, 0x85]); // MOV RAX, [RBP + disp32]
+                self.emit_i32(Self::slot_disp(slot));
+            }
+        }
     }
 
     fn emit_store_slot(&mut self, slot: usize) {
-        self.emit(&[0x48, 0x89, 0x85]); // MOV [RBP + disp32], RAX
-        self.emit_i32(Self::slot_disp(slot));
+        match slot {
+            0 => self.emit(&[0x48, 0x89, 0xc3]), // MOV RBX, RAX
+            1 => self.emit(&[0x49, 0x89, 0xc4]), // MOV R12, RAX
+            2 => self.emit(&[0x49, 0x89, 0xc5]), // MOV R13, RAX
+            3 => self.emit(&[0x49, 0x89, 0xc6]), // MOV R14, RAX
+            4 => self.emit(&[0x49, 0x89, 0xc7]), // MOV R15, RAX
+            _ => {
+                self.emit(&[0x48, 0x89, 0x85]); // MOV [RBP + disp32], RAX
+                self.emit_i32(Self::slot_disp(slot));
+            }
+        }
     }
 
     /// Push RAX preserving 16-byte stack alignment (sub rsp, 8; push rax).
@@ -277,6 +305,12 @@ impl X86Emitter {
     }
 
     fn emit_epilogue(&mut self) {
+        // Restore callee-saved hardware registers RBX, R12..R15 saved at [RBP - 8..-40]
+        self.emit(&[0x48, 0x8b, 0x5d, 0xf8]); // MOV RBX, [RBP - 8]
+        self.emit(&[0x4c, 0x8b, 0x65, 0xf0]); // MOV R12, [RBP - 16]
+        self.emit(&[0x4c, 0x8b, 0x6d, 0xe8]); // MOV R13, [RBP - 24]
+        self.emit(&[0x4c, 0x8b, 0x75, 0xe0]); // MOV R14, [RBP - 32]
+        self.emit(&[0x4c, 0x8b, 0x7d, 0xd8]); // MOV R15, [RBP - 40]
         self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]); // MOV RSP, RBP; POP RBP; RET
     }
 
@@ -377,6 +411,19 @@ impl X86Emitter {
                     ValKind::Unsigned
                 }
             }
+            Expr::MethodCall {
+                receiver, method, ..
+            } if receiver == "Gpu" => {
+                let _ = method;
+                ValKind::Float
+            }
+            Expr::MethodCall {
+                receiver, method, ..
+            } if (receiver == "Str" && (method == "eq" || method == "contains"))
+                || (self.map_vars.contains(receiver) && method == "has") =>
+            {
+                ValKind::Bool
+            }
             Expr::IfExpr { then_blk, .. } => then_blk
                 .tail
                 .as_deref()
@@ -450,7 +497,7 @@ impl X86Emitter {
         self.emit(&[0x4c, 0x89, 0xca]); // MOV RDX, R9
         self.emit(&[0x4c, 0x29, 0xc2]); // SUB RDX, R8
         self.emit(&[0x0f, 0x05]); // SYSCALL
-        self.emit_epilogue();
+        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]); // MOV RSP, RBP; POP RBP; RET (helper preserves RBX/R12..R15)
     }
 
     fn emit_start_stub(&mut self, main_kind: ValKind) {
@@ -548,6 +595,13 @@ impl X86Emitter {
             }
             Expr::UnitLit(_) => {
                 self.emit_imm64_rax(0);
+                Ok(())
+            }
+            Expr::StrLit(s, _) if self.jit_mode => {
+                let cs = std::ffi::CString::new(s.as_str()).unwrap_or_default();
+                let ptr = cs.as_ptr() as usize as u64;
+                self.pinned_strings.push(cs);
+                self.emit_imm64_rax(ptr);
                 Ok(())
             }
             Expr::Var(name, _) => {
@@ -715,6 +769,12 @@ impl X86Emitter {
                 self.emit_imm64_rax(0);
                 Ok(())
             }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if self.jit_mode => self.emit_jit_runtime_method(receiver, method, args),
             Expr::Call { callee, args, .. } => {
                 let Some(&arity) = self.fn_param_counts.get(callee) else {
                     return Err(format!(
@@ -1086,7 +1146,7 @@ impl X86Emitter {
         let f_off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), f_off);
 
-        let max_slot = f.params.len() + count_slots_block(&f.body);
+        let max_slot = (f.params.len() + count_slots_block(&f.body)).max(5);
         let frame_bytes = (max_slot * 8).div_ceil(16) * 16;
 
         self.cur_fn_name = f.name.clone();
@@ -1101,30 +1161,39 @@ impl X86Emitter {
         };
         self.scopes.clear();
         self.scopes.push(HashMap::new());
+        self.vec_vars.clear();
+        self.map_vars.clear();
         self.next_slot = 0;
 
-        // Prologue: PUSH RBP; MOV RBP, RSP; SUB RSP, frame_bytes
+        // Prologue: PUSH RBP; MOV RBP, RSP; SUB RSP, frame_bytes; save RBX/R12..R15!
         self.emit(&[0x55, 0x48, 0x89, 0xe5]);
-        if frame_bytes > 0 {
-            self.emit(&[0x48, 0x81, 0xec]);
-            self.emit_u32(frame_bytes as u32);
-        }
+        self.emit(&[0x48, 0x81, 0xec]);
+        self.emit_u32(frame_bytes as u32);
+        self.emit(&[0x48, 0x89, 0x5d, 0xf8]); // MOV [RBP - 8], RBX
+        self.emit(&[0x4c, 0x89, 0x65, 0xf0]); // MOV [RBP - 16], R12
+        self.emit(&[0x4c, 0x89, 0x6d, 0xe8]); // MOV [RBP - 24], R13
+        self.emit(&[0x4c, 0x89, 0x75, 0xe0]); // MOV [RBP - 32], R14
+        self.emit(&[0x4c, 0x89, 0x7d, 0xd8]); // MOV [RBP - 40], R15
 
-        // Spill System V ABI register parameters into slots 0..k
+        // Load System V ABI register parameters into hardware-allocated slots 0..k
         for (pi, p) in f.params.iter().enumerate() {
             let kind = ValKind::from_type(&p.ty);
             let slot = self.alloc_slot(Some(&p.name), kind);
-            let disp = Self::slot_disp(slot);
+            if matches!(&p.ty, TypeExpr::Named(n) if n == "Vec") {
+                self.vec_vars.insert(p.name.clone());
+            } else if matches!(&p.ty, TypeExpr::Named(n) if n == "Map") {
+                self.map_vars.insert(p.name.clone());
+            }
             match pi {
-                0 => self.emit(&[0x48, 0x89, 0xbd]), // MOV [RBP+disp32], RDI
-                1 => self.emit(&[0x48, 0x89, 0xb5]), // MOV [RBP+disp32], RSI
-                2 => self.emit(&[0x48, 0x89, 0x95]), // MOV [RBP+disp32], RDX
-                3 => self.emit(&[0x48, 0x89, 0x8d]), // MOV [RBP+disp32], RCX
-                4 => self.emit(&[0x4c, 0x89, 0x85]), // MOV [RBP+disp32], R8
-                5 => self.emit(&[0x4c, 0x89, 0x8d]), // MOV [RBP+disp32], R9
+                0 => self.emit(&[0x48, 0x89, 0xf8]), // MOV RAX, RDI
+                1 => self.emit(&[0x48, 0x89, 0xf0]), // MOV RAX, RSI
+                2 => self.emit(&[0x48, 0x89, 0xd0]), // MOV RAX, RDX
+                3 => self.emit(&[0x48, 0x89, 0xc8]), // MOV RAX, RCX
+                4 => self.emit(&[0x4c, 0x89, 0xc0]), // MOV RAX, R8
+                5 => self.emit(&[0x4c, 0x89, 0xc8]), // MOV RAX, R9
                 _ => unreachable!(),
             }
-            self.emit_i32(disp);
+            self.emit_store_slot(slot);
         }
 
         self.cur_fn_body_start = self.code.len();
@@ -1138,8 +1207,17 @@ impl X86Emitter {
                     .as_ref()
                     .map(ValKind::from_type)
                     .unwrap_or_else(|| self.expr_kind(value));
+                let is_vec = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec")
+                    || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new");
+                let is_map = matches!(ty, Some(TypeExpr::Named(n)) if n == "Map")
+                    || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Map" && method == "new");
                 self.emit_expr(value)?;
                 let slot = self.alloc_slot(Some(name), kind);
+                if is_vec {
+                    self.vec_vars.insert(name.clone());
+                } else if is_map {
+                    self.map_vars.insert(name.clone());
+                }
                 self.emit_store_slot(slot);
             } else {
                 let single = Block {
@@ -1160,6 +1238,135 @@ impl X86Emitter {
             self.emit_epilogue();
         }
         Ok(())
+    }
+
+    fn emit_jit_c_call(&mut self, sym: &str, arg_exprs: &[&Expr]) -> Result<(), String> {
+        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
+            return Err(format!("unknown x86_64 JIT runtime symbol `{}`", sym));
+        };
+        for e in arg_exprs {
+            self.emit_expr(e)?;
+            self.emit_push_aligned_rax();
+        }
+        for ri in (0..arg_exprs.len()).rev() {
+            match ri {
+                0 => self.emit(&[0x5f]),       // POP RDI
+                1 => self.emit(&[0x5e]),       // POP RSI
+                2 => self.emit(&[0x5a]),       // POP RDX
+                3 => self.emit(&[0x59]),       // POP RCX
+                4 => self.emit(&[0x41, 0x58]), // POP R8
+                5 => self.emit(&[0x41, 0x59]), // POP R9
+                _ => unreachable!(),
+            }
+            self.emit(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
+        }
+        self.emit(&[0x49, 0xbb]); // MOV R11, imm64
+        self.emit_u64(addr);
+        self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+        if ret_f64 {
+            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
+        }
+        Ok(())
+    }
+
+    fn emit_jit_c_handle_method(
+        &mut self,
+        sym: &str,
+        recv_var: &str,
+        args: &[CallArg],
+    ) -> Result<(), String> {
+        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
+            return Err(format!("unknown x86_64 JIT runtime symbol `{}`", sym));
+        };
+        let (slot, _) = self
+            .lookup_var(recv_var)
+            .ok_or_else(|| format!("undefined x86_64 JIT handle `{}`", recv_var))?;
+        self.emit_load_slot(slot);
+        self.emit_push_aligned_rax();
+        for a in args {
+            self.emit_expr(&a.expr)?;
+            self.emit_push_aligned_rax();
+        }
+        let total = 1 + args.len();
+        for ri in (0..total).rev() {
+            match ri {
+                0 => self.emit(&[0x5f]),
+                1 => self.emit(&[0x5e]),
+                2 => self.emit(&[0x5a]),
+                3 => self.emit(&[0x59]),
+                _ => unreachable!(),
+            }
+            self.emit(&[0x48, 0x83, 0xc4, 0x08]);
+        }
+        self.emit(&[0x49, 0xbb]); // MOV R11, imm64
+        self.emit_u64(addr);
+        self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+        if ret_f64 {
+            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+        }
+        Ok(())
+    }
+
+    fn emit_jit_runtime_method(
+        &mut self,
+        receiver: &str,
+        method: &str,
+        args: &[CallArg],
+    ) -> Result<(), String> {
+        let exprs: Vec<&Expr> = args.iter().map(|a| &a.expr).collect();
+        match (receiver, method) {
+            ("Vec", "new") => self.emit_jit_c_call("axiom_vec_new", &[]),
+            ("Map", "new") => self.emit_jit_c_call("axiom_map_new", &[]),
+            ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
+            ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
+            ("Gpu", "matmul_f16_relu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_relu", &exprs),
+            ("Gpu", "matmul_f16_gelu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_gelu", &exprs),
+            ("Gpu", "rmsnorm") => self.emit_jit_c_call("axiom_gpu_rmsnorm", &exprs),
+            ("Gpu", "mlp_f16") => self.emit_jit_c_call("axiom_gpu_mlp_f16", &exprs),
+            ("Gpu", "softmax") => self.emit_jit_c_call("axiom_gpu_softmax", &exprs),
+            ("Gpu", "flash_attention_f16") => {
+                self.emit_jit_c_call("axiom_gpu_flash_attention_f16", &exprs)
+            }
+            ("Gpu", "transformer_block_f16") => {
+                self.emit_jit_c_call("axiom_gpu_transformer_block_f16", &exprs)
+            }
+            ("Str", "len") => self.emit_jit_c_call("axiom_str_len", &exprs),
+            ("Str", "eq") => self.emit_jit_c_call("axiom_str_eq", &exprs),
+            ("Str", "contains") => self.emit_jit_c_call("axiom_str_contains", &exprs),
+            ("Str", "concat") => self.emit_jit_c_call("axiom_str_concat", &exprs),
+            ("Str", "to_u64") => self.emit_jit_c_call("axiom_str_to_u64", &exprs),
+            ("Fs", "read_text") => self.emit_jit_c_call("axiom_fs_read_text", &exprs),
+            ("Fs", "write_text") => self.emit_jit_c_call("axiom_fs_write_text", &exprs),
+            ("Json", "get_u64") => self.emit_jit_c_call("axiom_json_get_u64", &exprs),
+            ("Json", "get_str") => self.emit_jit_c_call("axiom_json_get_str", &exprs),
+            (r, m) if self.vec_vars.contains(r) => {
+                let sym = match m {
+                    "push" => "axiom_vec_push",
+                    "get" => "axiom_vec_get",
+                    "set" => "axiom_vec_set",
+                    "len" => "axiom_vec_len",
+                    "pop" => "axiom_vec_pop",
+                    "sum" => "axiom_vec_sum",
+                    _ => return Err(format!("unknown Vec method `{}.{}` in x86_64 --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.map_vars.contains(r) => {
+                let sym = match m {
+                    "set" => "axiom_map_set",
+                    "get" => "axiom_map_get",
+                    "has" => "axiom_map_has",
+                    "len" => "axiom_map_len",
+                    "remove" => "axiom_map_remove",
+                    _ => return Err(format!("unknown Map method `{}.{}` in x86_64 --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            _ => Err(format!(
+                "`x86_64` JIT does not support method `{}.{}` — use default `axiom build`",
+                receiver, method
+            )),
+        }
     }
 
     fn finalize(&mut self) -> Result<(), String> {
@@ -1299,6 +1506,7 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
     let opt_stats = optimize_module(&mut m);
 
     let mut emitter = X86Emitter::new(&m)?;
+    emitter.jit_mode = true;
     let main_fn = m
         .items
         .iter()
@@ -1327,6 +1535,7 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
 
     Ok(X86JitCompiled {
         bytes: emitter.code,
+        pinned_strings: emitter.pinned_strings,
         main_kind_tag,
         compile_us: t0.elapsed().as_micros(),
         opt_stats,

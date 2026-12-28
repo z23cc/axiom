@@ -38,6 +38,12 @@ pub fn format_item(item: &Item) -> String {
             )
         }
         Item::Test(t) => format!("test \"{}\" {}", t.name, format_block(&t.body, 0)),
+        Item::TypeAlias(td) => format!(
+            "type {} = {} where {};",
+            td.name,
+            td.base_ty.display(),
+            format_expr(&td.predicate)
+        ),
     }
 }
 
@@ -417,6 +423,9 @@ pub fn format_expr(e: &Expr) -> String {
                 effect,
                 a.join(", ")
             )
+        }
+        Expr::Closure { params, body, .. } => {
+            format!("|{}| {}", params.join(", "), format_expr(body))
         }
     }
 }

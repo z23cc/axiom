@@ -981,6 +981,8 @@ struct Arm64Emitter {
     needs_print_u64: bool,
     needs_print_i64: bool,
     needs_print_f64: bool,
+    jit_mode: bool,
+    pinned_strings: Vec<std::ffi::CString>,
 
     // Per-function state
     cur_fn_name: String,
@@ -994,6 +996,8 @@ struct Arm64Emitter {
     scopes: Vec<HashMap<String, (usize, ValKind)>>,
     struct_scopes: Vec<HashMap<String, StructSlotBinding>>,
     enum_scopes: Vec<HashMap<String, (String, usize, usize)>>,
+    vec_vars: BTreeSet<String>,
+    map_vars: BTreeSet<String>,
     next_slot: usize,
 }
 
@@ -1103,6 +1107,8 @@ impl Arm64Emitter {
             needs_print_u64: false,
             needs_print_i64: false,
             needs_print_f64: false,
+            jit_mode: false,
+            pinned_strings: Vec::new(),
             cur_fn_name: String::new(),
             cur_fn_body_start: 0,
             cur_fn_reg_cnt: 0,
@@ -1114,6 +1120,8 @@ impl Arm64Emitter {
             scopes: Vec::new(),
             struct_scopes: Vec::new(),
             enum_scopes: Vec::new(),
+            vec_vars: BTreeSet::new(),
+            map_vars: BTreeSet::new(),
             next_slot: 0,
         })
     }
@@ -1370,6 +1378,19 @@ impl Arm64Emitter {
                 } else {
                     ValKind::Unsigned
                 }
+            }
+            Expr::MethodCall {
+                receiver, method, ..
+            } if receiver == "Gpu" => {
+                let _ = method;
+                ValKind::Float
+            }
+            Expr::MethodCall {
+                receiver, method, ..
+            } if (receiver == "Str" && (method == "eq" || method == "contains"))
+                || (self.map_vars.contains(receiver) && method == "has") =>
+            {
+                ValKind::Bool
             }
             Expr::IfExpr { then_blk, .. } => then_blk
                 .tail
@@ -1736,6 +1757,13 @@ impl Arm64Emitter {
                 self.emit_imm64(0);
                 Ok(())
             }
+            Expr::StrLit(s, _) if self.jit_mode => {
+                let cs = std::ffi::CString::new(s.as_str()).unwrap_or_default();
+                let ptr = cs.as_ptr() as usize as u64;
+                self.pinned_strings.push(cs);
+                self.emit_imm64(ptr);
+                Ok(())
+            }
             Expr::Var(name, _) => {
                 if let Some((_, fslots)) = self.lookup_struct_var(name) {
                     for (idx, (_, slot, _)) in fslots.iter().enumerate() {
@@ -2085,6 +2113,12 @@ impl Arm64Emitter {
                 self.emit_imm64(0);
                 Ok(())
             }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if self.jit_mode => self.emit_jit_runtime_method(receiver, method, args),
             Expr::Call { callee, args, .. } => {
                 let Some(param_tys) = self.fn_param_types.get(callee).cloned() else {
                     return Err(format!(
@@ -2365,10 +2399,138 @@ impl Arm64Emitter {
         let kind = ty
             .map(ValKind::from_type)
             .unwrap_or_else(|| self.expr_kind(value));
+        let is_vec = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new");
+        let is_map = matches!(ty, Some(TypeExpr::Named(n)) if n == "Map")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Map" && method == "new");
         self.emit_expr(value)?;
         let slot = self.alloc_slot(Some(name), kind);
+        if is_vec {
+            self.vec_vars.insert(name.to_string());
+        } else if is_map {
+            self.map_vars.insert(name.to_string());
+        }
         self.emit_store_slot(slot, 0);
         Ok(())
+    }
+
+    fn emit_jit_c_call(&mut self, sym: &str, arg_exprs: &[&Expr]) -> Result<(), String> {
+        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
+            return Err(format!("unknown JIT runtime symbol `{}`", sym));
+        };
+        if arg_exprs.len() == 1 {
+            self.emit_expr(arg_exprs[0])?;
+        } else if arg_exprs.len() > 1 {
+            for e in arg_exprs {
+                self.emit_expr(e)?;
+                self.emit(0xf81f_0fe0); // STR X0, [SP, #-16]!
+            }
+            for ri in (0..arg_exprs.len()).rev() {
+                self.emit(0xf841_07e0 | (ri as u32)); // LDR X_ri, [SP], #16
+            }
+        }
+        self.emit_imm64_reg(16, addr);
+        self.emit(0xd63f_0200); // BLR X16
+        if ret_f64 {
+            self.emit(enc_fmov_x_from_d(0, 0)); // FMOV X0, D0
+        }
+        Ok(())
+    }
+
+    fn emit_jit_c_handle_method(
+        &mut self,
+        sym: &str,
+        recv_var: &str,
+        args: &[CallArg],
+    ) -> Result<(), String> {
+        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
+            return Err(format!("unknown JIT runtime symbol `{}`", sym));
+        };
+        let (slot, _) = self
+            .lookup_var(recv_var)
+            .ok_or_else(|| format!("undefined JIT handle `{}`", recv_var))?;
+        if args.is_empty() {
+            self.emit_load_slot(slot);
+        } else {
+            self.emit_load_slot(slot);
+            self.emit(0xf81f_0fe0); // STR X0 (handle), [SP, #-16]!
+            for a in args {
+                self.emit_expr(&a.expr)?;
+                self.emit(0xf81f_0fe0);
+            }
+            let total = 1 + args.len();
+            for ri in (0..total).rev() {
+                self.emit(0xf841_07e0 | (ri as u32));
+            }
+        }
+        self.emit_imm64_reg(16, addr);
+        self.emit(0xd63f_0200); // BLR X16
+        if ret_f64 {
+            self.emit(enc_fmov_x_from_d(0, 0));
+        }
+        Ok(())
+    }
+
+    fn emit_jit_runtime_method(
+        &mut self,
+        receiver: &str,
+        method: &str,
+        args: &[CallArg],
+    ) -> Result<(), String> {
+        let exprs: Vec<&Expr> = args.iter().map(|a| &a.expr).collect();
+        match (receiver, method) {
+            ("Vec", "new") => self.emit_jit_c_call("axiom_vec_new", &[]),
+            ("Map", "new") => self.emit_jit_c_call("axiom_map_new", &[]),
+            ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
+            ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
+            ("Gpu", "matmul_f16_relu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_relu", &exprs),
+            ("Gpu", "matmul_f16_gelu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_gelu", &exprs),
+            ("Gpu", "rmsnorm") => self.emit_jit_c_call("axiom_gpu_rmsnorm", &exprs),
+            ("Gpu", "mlp_f16") => self.emit_jit_c_call("axiom_gpu_mlp_f16", &exprs),
+            ("Gpu", "softmax") => self.emit_jit_c_call("axiom_gpu_softmax", &exprs),
+            ("Gpu", "flash_attention_f16") => {
+                self.emit_jit_c_call("axiom_gpu_flash_attention_f16", &exprs)
+            }
+            ("Gpu", "transformer_block_f16") => {
+                self.emit_jit_c_call("axiom_gpu_transformer_block_f16", &exprs)
+            }
+            ("Str", "len") => self.emit_jit_c_call("axiom_str_len", &exprs),
+            ("Str", "eq") => self.emit_jit_c_call("axiom_str_eq", &exprs),
+            ("Str", "contains") => self.emit_jit_c_call("axiom_str_contains", &exprs),
+            ("Str", "concat") => self.emit_jit_c_call("axiom_str_concat", &exprs),
+            ("Str", "to_u64") => self.emit_jit_c_call("axiom_str_to_u64", &exprs),
+            ("Fs", "read_text") => self.emit_jit_c_call("axiom_fs_read_text", &exprs),
+            ("Fs", "write_text") => self.emit_jit_c_call("axiom_fs_write_text", &exprs),
+            ("Json", "get_u64") => self.emit_jit_c_call("axiom_json_get_u64", &exprs),
+            ("Json", "get_str") => self.emit_jit_c_call("axiom_json_get_str", &exprs),
+            (r, m) if self.vec_vars.contains(r) => {
+                let sym = match m {
+                    "push" => "axiom_vec_push",
+                    "get" => "axiom_vec_get",
+                    "set" => "axiom_vec_set",
+                    "len" => "axiom_vec_len",
+                    "pop" => "axiom_vec_pop",
+                    "sum" => "axiom_vec_sum",
+                    _ => return Err(format!("unknown Vec method `{}.{}` in --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.map_vars.contains(r) => {
+                let sym = match m {
+                    "set" => "axiom_map_set",
+                    "get" => "axiom_map_get",
+                    "has" => "axiom_map_has",
+                    "len" => "axiom_map_len",
+                    "remove" => "axiom_map_remove",
+                    _ => return Err(format!("unknown Map method `{}.{}` in --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            _ => Err(format!(
+                "`--jit` ARM64 backend does not support method `{}.{}` — use default `axiom build`",
+                receiver, method
+            )),
+        }
     }
 
     fn emit_assign_slot(
@@ -2875,26 +3037,31 @@ impl Arm64Emitter {
         };
 
         // Check Function-Level CSG Machine-Code Cache (nanosecond reuse of PC-relative AArch64!)
+        // Pure functions still hit cache even in `--jit`; only functions calling ASLR-dependent
+        // in-process JIT runtime trampolines or pinned string pointers bypass cache.
+        let use_fn_cache = !self.jit_mode || !fn_uses_jit_trampoline(f);
         let cache_key = self.compute_fn_cache_key(f);
-        if let Ok(cache_r) = fn_mc_cache().read() {
-            if let Some(hit) = cache_r.get(&cache_key) {
-                self.words.extend_from_slice(&hit.words);
-                for (rel, callee) in &hit.call_patches {
-                    self.call_patches.push((f_off + *rel, callee.clone()));
-                }
-                if let Some(midx) = memo_idx {
-                    for &rel in &hit.adrp_patches {
-                        self.adrp_patches.push((f_off + rel, midx));
+        if use_fn_cache {
+            if let Ok(cache_r) = fn_mc_cache().read() {
+                if let Some(hit) = cache_r.get(&cache_key) {
+                    self.words.extend_from_slice(&hit.words);
+                    for (rel, callee) in &hit.call_patches {
+                        self.call_patches.push((f_off + *rel, callee.clone()));
                     }
+                    if let Some(midx) = memo_idx {
+                        for &rel in &hit.adrp_patches {
+                            self.adrp_patches.push((f_off + rel, midx));
+                        }
+                    }
+                    for (rel, bytes) in &hit.str_patches {
+                        self.str_patches.push((f_off + *rel, bytes.clone()));
+                    }
+                    self.needs_print_u64 |= hit.needs_print_u64;
+                    self.needs_print_i64 |= hit.needs_print_i64;
+                    self.needs_print_f64 |= hit.needs_print_f64;
+                    self.fn_cache_hits += 1;
+                    return Ok(());
                 }
-                for (rel, bytes) in &hit.str_patches {
-                    self.str_patches.push((f_off + *rel, bytes.clone()));
-                }
-                self.needs_print_u64 |= hit.needs_print_u64;
-                self.needs_print_i64 |= hit.needs_print_i64;
-                self.needs_print_f64 |= hit.needs_print_f64;
-                self.fn_cache_hits += 1;
-                return Ok(());
             }
         }
 
@@ -2939,6 +3106,15 @@ impl Arm64Emitter {
         self.scopes.clear();
         self.struct_scopes.clear();
         self.enum_scopes.clear();
+        self.vec_vars.clear();
+        self.map_vars.clear();
+        for p in &f.params {
+            if matches!(&p.ty, TypeExpr::Named(n) if n == "Vec") {
+                self.vec_vars.insert(p.name.clone());
+            } else if matches!(&p.ty, TypeExpr::Named(n) if n == "Map") {
+                self.map_vars.insert(p.name.clone());
+            }
+        }
         self.push_scope();
         self.next_slot = 0;
 
@@ -3071,10 +3247,12 @@ impl Arm64Emitter {
             needs_print_i64: fn_needs_i64,
             needs_print_f64: fn_needs_f64,
         };
-        if let Ok(mut cache_w) = fn_mc_cache().write() {
-            if cache_w.len() < 4096 && !cache_w.contains_key(&cache_key) {
-                append_fn_cache_to_disk(&cache_key, &cached);
-                cache_w.insert(cache_key, cached);
+        if use_fn_cache {
+            if let Ok(mut cache_w) = fn_mc_cache().write() {
+                if cache_w.len() < 4096 && !cache_w.contains_key(&cache_key) {
+                    append_fn_cache_to_disk(&cache_key, &cached);
+                    cache_w.insert(cache_key, cached);
+                }
             }
         }
 
@@ -3426,6 +3604,7 @@ pub fn compile_to_arm64_fast(
 pub struct Arm64JitCompiled {
     pub words: Vec<u32>,
     pub adrp_patches: Vec<(usize, usize)>,
+    pub pinned_strings: Vec<std::ffi::CString>,
     pub memo_fn_count: usize,
     pub main_kind_tag: u8, // 0=u64, 1=i64, 2=f64, 3=bool
     pub compile_us: u128,
@@ -3444,6 +3623,7 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
     let inlined_calls = inline_small_leaf_fns(&mut m);
 
     let mut emitter = Arm64Emitter::new(&m)?;
+    emitter.jit_mode = true;
     let main_fn = m
         .items
         .iter()
@@ -3473,6 +3653,7 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
     Ok(Arm64JitCompiled {
         words: emitter.words,
         adrp_patches: emitter.adrp_patches,
+        pinned_strings: emitter.pinned_strings,
         memo_fn_count: emitter.memo_fn_count,
         main_kind_tag,
         compile_us: t0.elapsed().as_micros(),
@@ -3621,4 +3802,100 @@ pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
         "in-process ARM64 MAP_JIT execution requires Apple Silicon macOS (aarch64-apple-darwin)"
             .into(),
     )
+}
+
+fn expr_uses_jit_trampoline(e: &Expr) -> bool {
+    match e {
+        Expr::StrLit(_, _) => true,
+        Expr::MethodCall { receiver, args, .. } => {
+            receiver != "Console" || args.iter().any(|a| expr_uses_jit_trampoline(&a.expr))
+        }
+        Expr::Call { args, .. } => args.iter().any(|a| expr_uses_jit_trampoline(&a.expr)),
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. } => expr_uses_jit_trampoline(expr),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_uses_jit_trampoline(lhs) || expr_uses_jit_trampoline(rhs)
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            expr_uses_jit_trampoline(cond)
+                || block_uses_jit_trampoline(then_blk)
+                || block_uses_jit_trampoline(else_blk)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_uses_jit_trampoline(scrutinee)
+                || arms.iter().any(|a| expr_uses_jit_trampoline(&a.body))
+        }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            fields.iter().any(|(_, v)| expr_uses_jit_trampoline(v))
+        }
+        _ => false,
+    }
+}
+
+fn block_uses_jit_trampoline(b: &Block) -> bool {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt { expr: value, .. } => {
+                if expr_uses_jit_trampoline(value) {
+                    return true;
+                }
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                if expr_uses_jit_trampoline(v) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                if expr_uses_jit_trampoline(cond)
+                    || block_uses_jit_trampoline(then_blk)
+                    || else_blk.as_ref().is_some_and(block_uses_jit_trampoline)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                if expr_uses_jit_trampoline(cond) || block_uses_jit_trampoline(body) {
+                    return true;
+                }
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            }
+            | Stmt::ParFor {
+                start, end, body, ..
+            } => {
+                if expr_uses_jit_trampoline(start)
+                    || expr_uses_jit_trampoline(end)
+                    || block_uses_jit_trampoline(body)
+                {
+                    return true;
+                }
+            }
+            Stmt::Parallel { body, .. } if block_uses_jit_trampoline(body) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    b.tail.as_deref().is_some_and(expr_uses_jit_trampoline)
+}
+
+fn fn_uses_jit_trampoline(f: &FnDef) -> bool {
+    block_uses_jit_trampoline(&f.body)
 }

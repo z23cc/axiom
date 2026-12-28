@@ -138,5 +138,6 @@ pub fn item_name(it: &Item) -> String {
         Item::Fn(f) => f.name.clone(),
         Item::ExternFn(ef) => ef.name.clone(),
         Item::Test(t) => format!("test::{}", t.name),
+        Item::TypeAlias(td) => td.name.clone(),
     }
 }
