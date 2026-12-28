@@ -1819,6 +1819,146 @@ fn main() -> u64 {
     let _ = std::fs::remove_file(&neg_bin);
 }
 
+#[test]
+fn v12_mach1000_multicore_z3_quadratic_nested_o1_auto_memo_and_auto_gpu_loops() {
+    // 1. Multi-core Z3 worker pool parallel verification across multiple contract-bearing functions!
+    let multi_src = r#"module parallel_z3_check
+fn f1(x: u64) -> u64 requires { x <= 1000 } ensures |r| { r == x + 1 } { x + 1 }
+fn f2(x: u64) -> u64 requires { x <= 1000 } ensures |r| { r == x + 2 } { x + 2 }
+fn f3(x: u64) -> u64 requires { x <= 1000 } ensures |r| { r == x + 3 } { x + 3 }
+fn f4(x: u64) -> u64 requires { x <= 1000 } ensures |r| { r == x + 4 } { x + 4 }
+"#;
+    let rep = acp::analyze_source(multi_src).expect("analyze parallel_z3_check");
+    assert!(!rep.tier0.has_errors());
+    assert_eq!(rep.tier1.len(), 4);
+    assert!(rep.tier1.iter().all(|v| v.status == VerifyStatus::Proven));
+    assert!(z3_pool::recommended_parallelism() >= 2);
+
+    // 2. Quadratic + Nested O(n^2) Triangular + ForRange O(1) synthesis + Auto Pure Recursion Memo!
+    let alg_src = include_str!("../examples/v12_mach1000.ax");
+    let m_alg = parse_module(alg_src).expect("parse v12_mach1000");
+    let mut m_opt = m_alg.clone();
+    let stats = optimize_module(&mut m_opt);
+    assert!(
+        stats.closed_form_loops_synthesized >= 3,
+        "expected >=3 Z3-proven O(1) loops (quadratic + inner + outer nested), got {:?}",
+        stats
+    );
+    assert!(
+        stats.auto_memoized_fns >= 1,
+        "expected unannotated pure `fib` to be auto-memoized, got {:?}",
+        stats
+    );
+
+    // 3. Auto-offload plain `for i in 0..Ledger.len()` loops into fused Metal 3 GPU `map_reduce_sum_gpu`!
+    let gpu_loop_src = r#"module auto_gpu_for_loop
+
+table Ledger {
+    cents: u64,
+}
+
+fn main() -> u64
+    uses { Ledger }
+{
+    Ledger.fill_seq(1000, 1);
+    for i in 0..Ledger.len() {
+        Ledger[i].cents = Ledger[i].cents * 2 + 5;
+    }
+    let mut total: u64 = 0;
+    for i in 0..Ledger.len() {
+        total += Ledger[i].cents;
+    }
+    total
+}
+"#;
+    let m_gpu = parse_module(gpu_loop_src).expect("parse auto_gpu_for_loop");
+    let bin = std::env::temp_dir().join("axiom_v12_auto_gpu_loop_bin");
+    let built =
+        compile_to_native(&m_gpu, &BTreeSet::new(), &bin, false).expect("build auto_gpu_for_loop");
+    assert!(
+        built.opt_stats.auto_gpu_loops_offloaded >= 2,
+        "expected >=2 plain `for` loops auto-offloaded to GPU, got {:?}",
+        built.opt_stats
+    );
+    assert!(
+        built.opt_stats.map_reduce_fusions >= 1,
+        "expected auto-offloaded loops to fuse into single map_reduce_sum_gpu, got {:?}",
+        built.opt_stats
+    );
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("run auto_gpu_for_loop");
+    assert!(run.status.success());
+    // sum_{i=1}^{1000} (2*i + 5) = 2 * 500500 + 5000 = 1006000
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("[Axiom Native] 1006000"),
+        "unexpected output: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v12_mach1000_fast_arm64_f64_syscall_print_inlining_csel_and_fn_cache() {
+    let src = include_str!("../examples/v12_mach1000.ax");
+    let rep = acp::analyze_source(src).expect("analyze v12_mach1000");
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+
+    // Run built-in `test` blocks in interpreter
+    let m = parse_module(src).expect("parse v12_mach1000");
+    let mut tcnt = 0usize;
+    for item in &m.items {
+        if let axiom::ast::Item::Test(t) = item {
+            let mut interp = Interpreter::new(&m, 42);
+            interp
+                .run_test(t)
+                .unwrap_or_else(|e| panic!("v12 test '{}' failed: {}", t.name, e.display()));
+            tcnt += 1;
+        }
+    }
+    assert_eq!(tcnt, 3);
+
+    let out_bin = std::env::temp_dir().join("axiom_v12_mach1000_fast");
+    let res1 = compile_to_arm64_fast(&m, &out_bin).expect("first v12 fast compile");
+    assert!(res1.opt_stats.closed_form_loops_synthesized >= 3);
+    assert!(res1.opt_stats.auto_memoized_fns >= 1);
+    assert!(res1.inlined_calls >= 2, "expected small leaf fns inlined");
+
+    // Second compile MUST hit Function-Level CSG Machine-Code Cache for all functions!
+    let res2 = compile_to_arm64_fast(&m, &out_bin).expect("second v12 fast compile");
+    assert!(
+        res2.fn_cache_hits >= 5,
+        "expected function-level machine-code cache hits >=5, got {}",
+        res2.fn_cache_hits
+    );
+
+    // Validate 64-bit Mach-O + SHA-256 signature on all platforms (Linux + macOS)
+    let bytes = std::fs::read(&out_bin).expect("read v12_mach1000_fast");
+    assert_eq!(&bytes[0..4], &[0xCF, 0xFA, 0xED, 0xFE]);
+    assert!(bytes.windows(4).any(|w| w == [0xFA, 0xDE, 0x0C, 0xC0]));
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let ex = Command::new(&out_bin)
+            .output()
+            .expect("exec v12_mach1000_fast");
+        assert!(ex.status.success());
+        let out = String::from_utf8_lossy(&ex.stdout);
+        assert!(
+            out.contains("auto_fib80: 23416728348467685")
+                && out.contains("sum_sq(1000): 332833500")
+                && out.contains("nested_tri(10000): 166616670000")
+                && out.contains("mix/max: 90 90 neg: -42")
+                && out.contains("f64: 12.50 -2.50")
+                && out.contains("[Axiom ARM64 Fast] 12.50"),
+            "unexpected v12_mach1000_fast output:\n{}",
+            out
+        );
+    }
+
+    let _ = std::fs::remove_file(&out_bin);
+}
+
 fn serde_esc_path(p: &Path) -> String {
     format!("\"{}\"", p.display().to_string().replace('\\', "\\\\"))
 }

@@ -1,0 +1,93 @@
+module v12_mach1000
+
+// Axiom v1.2 "Mach-1000" Showcase — compiles & runs directly via `axiom build --fast --run`
+// in sub-millisecond time with ZERO LLVM / clang / ld / codesign / libc printf!
+//   - Automatic pure exponential-recursion memoization (`fib(80)` WITHOUT `@memo`!)
+//   - Z3-proven O(n) quadratic (`sum_squares`) & O(n^2) nested triangular (`nested_tri`) -> O(1)
+//   - Small pure leaf function auto-inlining + immediate shift (`UBFM`) + branchless `CSEL`
+//   - Native hardware IEEE-754 `f64` math + raw macOS `SVC #0x80` inline `Console.print`
+
+fn fast_mix(a: u64, b: u64) -> u64 {
+    (a << 3) + (b >> 2)
+}
+
+fn max2(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+// Pure (`uses {}`) exponential recursion: auto-promoted to hardware L1 @memo cache!
+fn fib(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    fib(n - 1) + fib(n - 2)
+}
+
+// Quadratic loop -> Z3 inductively proves m*(m-1)*(2*m-1)/6 closed form!
+fn sum_squares(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += i * i;
+        i += 1;
+    }
+    acc
+}
+
+// Nested O(n^2) triangular loop -> Z3 inductively proves m*(m-1)*(m-2)/6 in O(1)!
+fn nested_tri(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        let mut j: u64 = 0;
+        while j < i {
+            acc += j;
+            j += 1;
+        }
+        i += 1;
+    }
+    acc
+}
+
+fn calc_f64(a: f64, b: f64) -> f64 {
+    let p = a * b - 0.5;
+    if p > 10.0 {
+        return p;
+    }
+    -p
+}
+
+test "inlined mix and branchless max2" {
+    assert_eq(fast_mix(10, 40), 90);
+    assert_eq(max2(90, 75), 90);
+    assert_eq(max2(12, 99), 99);
+}
+
+test "quadratic and nested triangular exact values" {
+    assert_eq(sum_squares(10), 285);
+    assert_eq(nested_tri(10), 120);
+}
+
+test "f64 hardware math" {
+    assert_eq(calc_f64(3.25, 4.0), 12.5);
+    assert_eq(calc_f64(1.5, 2.0), -2.5);
+}
+
+fn main() -> f64
+    uses { Console }
+{
+    let f80 = fib(80);
+    let sq = sum_squares(1000);
+    let tri = nested_tri(10000);
+    let mix = fast_mix(10, 40);
+    let mx = max2(mix, 75);
+    let neg: i64 = -42;
+    let fp = calc_f64(3.25, 4.0);
+    let fn2 = calc_f64(1.5, 2.0);
+    Console.print("auto_fib80:", f80);
+    Console.print("sum_sq(1000):", sq);
+    Console.print("nested_tri(10000):", tri);
+    Console.print("mix/max:", mix, mx, "neg:", neg);
+    Console.print("f64:", fp, fn2);
+    fp
+}

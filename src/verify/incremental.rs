@@ -170,61 +170,118 @@ impl IncrementalDb {
         let mut early_cutoffs = 0usize;
 
         if !tier0.has_errors() {
-            for item in &m.items {
-                if let Item::Fn(f) = item {
-                    let fh = full_hashes.get(&f.name).cloned().unwrap_or_default();
-                    let sh = spec_hashes.get(&f.name).cloned().unwrap_or_default();
-                    let key = (f.name.clone(), fh.clone());
+            let fn_items: Vec<&FnDef> = m
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    Item::Fn(f) => Some(f),
+                    _ => None,
+                })
+                .collect();
 
-                    if let Some(cached) = self.proof_cache.get(&key) {
-                        cache_hits += 1;
-                        // Did any dependency change its body while keeping spec unchanged? -> Early Cutoff!
-                        let had_body_only_dep = csg
-                            .nodes
-                            .get(&f.name)
-                            .map(|n| {
-                                n.deps
-                                    .iter()
-                                    .any(|d| *body_only_changed.get(d).unwrap_or(&false))
-                            })
-                            .unwrap_or(false);
-                        if had_body_only_dep {
-                            early_cutoffs += 1;
-                        }
-                        verifications.push(FnVerification {
-                            fn_name: f.name.clone(),
-                            status: cached.status.clone(),
-                            obligations_checked: cached.obligations_checked,
-                            obligations_proven: cached.obligations_proven,
-                            counterexample: None,
-                            note: Some(if had_body_only_dep {
-                                "EARLY CUTOFF: callee spec unchanged -> proof certificate reused in 0ms".into()
-                            } else {
-                                "CACHED: proof certificate reused in 0ms".into()
-                            }),
-                        });
-                    } else {
-                        if !f.requires.is_empty() || !f.ensures.is_empty() {
-                            z3_invocations += 1;
-                        }
-                        if let Some(v) = verify_single_fn(m, &f.name) {
-                            if v.status != VerifyStatus::ProofFailed {
-                                self.proof_cache.insert(
-                                    key,
-                                    CachedProof {
-                                        full_hash: fh,
-                                        spec_hash: sh,
-                                        status: v.status.clone(),
-                                        obligations_checked: v.obligations_checked,
-                                        obligations_proven: v.obligations_proven,
-                                    },
-                                );
-                            }
-                            verifications.push(v);
-                        }
+            let mut slots: Vec<Option<FnVerification>> = vec![None; fn_items.len()];
+            let mut misses: Vec<(usize, String, String, String)> = Vec::new();
+
+            for (idx, f) in fn_items.iter().enumerate() {
+                let fh = full_hashes.get(&f.name).cloned().unwrap_or_default();
+                let sh = spec_hashes.get(&f.name).cloned().unwrap_or_default();
+                let key = (f.name.clone(), fh.clone());
+
+                if let Some(cached) = self.proof_cache.get(&key) {
+                    cache_hits += 1;
+                    let had_body_only_dep = csg
+                        .nodes
+                        .get(&f.name)
+                        .map(|n| {
+                            n.deps
+                                .iter()
+                                .any(|d| *body_only_changed.get(d).unwrap_or(&false))
+                        })
+                        .unwrap_or(false);
+                    if had_body_only_dep {
+                        early_cutoffs += 1;
                     }
+                    slots[idx] = Some(FnVerification {
+                        fn_name: f.name.clone(),
+                        status: cached.status.clone(),
+                        obligations_checked: cached.obligations_checked,
+                        obligations_proven: cached.obligations_proven,
+                        counterexample: None,
+                        note: Some(if had_body_only_dep {
+                            "EARLY CUTOFF: callee spec unchanged -> proof certificate reused in 0ms"
+                                .into()
+                        } else {
+                            "CACHED: proof certificate reused in 0ms".into()
+                        }),
+                    });
+                } else {
+                    if !f.requires.is_empty() || !f.ensures.is_empty() {
+                        z3_invocations += 1;
+                    }
+                    misses.push((idx, f.name.clone(), fh, sh));
                 }
             }
+
+            // Verify cache-missing functions in parallel across our multi-core Z3 pool!
+            let verified_misses: Vec<(usize, String, String, String, Option<FnVerification>)> =
+                if misses.len() <= 1 {
+                    misses
+                        .into_iter()
+                        .map(|(idx, name, fh, sh)| {
+                            let v = verify_single_fn(m, &name);
+                            (idx, name, fh, sh, v)
+                        })
+                        .collect()
+                } else {
+                    let workers = crate::z3_pool::recommended_parallelism().min(misses.len());
+                    let chunk_size = misses.len().div_ceil(workers);
+                    let mut out = Vec::with_capacity(misses.len());
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::new();
+                        for chunk in misses.chunks(chunk_size) {
+                            handles.push(s.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .map(|(idx, name, fh, sh)| {
+                                        (
+                                            *idx,
+                                            name.clone(),
+                                            fh.clone(),
+                                            sh.clone(),
+                                            verify_single_fn(m, name),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            }));
+                        }
+                        for h in handles {
+                            if let Ok(part) = h.join() {
+                                out.extend(part);
+                            }
+                        }
+                    });
+                    out
+                };
+
+            for (idx, name, fh, sh, vopt) in verified_misses {
+                if let Some(v) = vopt {
+                    if v.status != VerifyStatus::ProofFailed {
+                        self.proof_cache.insert(
+                            (name, fh.clone()),
+                            CachedProof {
+                                full_hash: fh,
+                                spec_hash: sh,
+                                status: v.status.clone(),
+                                obligations_checked: v.obligations_checked,
+                                obligations_proven: v.obligations_proven,
+                            },
+                        );
+                    }
+                    slots[idx] = Some(v);
+                }
+            }
+
+            verifications = slots.into_iter().flatten().collect();
         }
 
         // Update snapshots

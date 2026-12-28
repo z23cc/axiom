@@ -96,6 +96,9 @@ uint64_t axiom_parallel_sum_u64(const uint64_t* col, uint64_t len) {
 
 static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;
+static id<MTLLibrary> g_builtin_lib = nil;
+static id<MTLBinaryArchive> g_bin_archive = nil;
+static NSURL* g_bin_archive_url = nil;
 static id<MTLComputePipelineState> g_map_pso = nil;
 static id<MTLComputePipelineState> g_map_reduce_pso = nil;
 static id<MTLComputePipelineState> g_matmul_pso = nil;
@@ -114,6 +117,34 @@ static id<MTLBuffer> g_mm16_buf_c = nil;
 static id<MTLBuffer> g_mm16_buf_part = nil;
 static uint64_t g_mm16_cached_n = 0;
 static int g_metal_init_attempted = 0;
+
+static id<MTLComputePipelineState> get_builtin_pso(NSString* fn_name, id<MTLComputePipelineState> __strong * slot) {
+    if (*slot != nil) return *slot;
+    if (g_dev == nil || g_builtin_lib == nil) return nil;
+    @autoreleasepool {
+        id<MTLFunction> fn = [g_builtin_lib newFunctionWithName:fn_name];
+        if (!fn) return nil;
+        NSError* err = nil;
+        MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = fn;
+        if (g_bin_archive != nil) {
+            desc.binaryArchives = @[g_bin_archive];
+        }
+        id<MTLComputePipelineState> pso = [g_dev newComputePipelineStateWithDescriptor:desc
+                                                                               options:MTLPipelineOptionNone
+                                                                            reflection:nil
+                                                                                 error:&err];
+        if (pso == nil) {
+            pso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
+        } else if (g_bin_archive != nil && g_bin_archive_url != nil) {
+            if ([g_bin_archive addComputePipelineFunctionsWithDescriptor:desc error:&err]) {
+                [g_bin_archive serializeToURL:g_bin_archive_url error:&err];
+            }
+        }
+        *slot = pso;
+        return pso;
+    }
+}
 
 static void init_metal_once(void) {
     if (g_metal_init_attempted) return;
@@ -252,48 +283,45 @@ static void init_metal_once(void) {
              "    device float* C [[buffer(2)]],\n"
              "    constant uint& N [[buffer(3)]],\n"
              "    uint2 tgid [[threadgroup_position_in_grid]],\n"
-             "    uint tid [[thread_index_in_threadgroup]],\n"
              "    uint sg_id [[simdgroup_index_in_threadgroup]])\n"
              "{\n"
-             "    threadgroup half As[64][40];\n"
-             "    threadgroup half Bs[32][72];\n"
-             "    uint row0 = tgid.y * 64;\n"
-             "    uint col0 = tgid.x * 64;\n"
-             "    uint sg_r = (sg_id >> 1) * 32;\n"
-             "    uint sg_c = (sg_id & 1) * 32;\n"
+             "    // L2-swizzled 64x64 zero-barrier direct simdgroup_half8x8 GEMM (k-unrolled 16)!\n"
+             "    uint tiles = N >> 6;\n"
+             "    uint linear = tgid.y * tiles + tgid.x;\n"
+             "    uint grp_cols = min(8u, tiles);\n"
+             "    uint grp_sz = grp_cols * tiles;\n"
+             "    uint grp = linear / grp_sz;\n"
+             "    uint rem = linear - grp * grp_sz;\n"
+             "    uint ty = rem / grp_cols;\n"
+             "    uint tx = grp * grp_cols + (rem - ty * grp_cols);\n"
+             "    uint row0 = ty * 64 + (sg_id >> 1) * 32;\n"
+             "    uint col0 = tx * 64 + (sg_id & 1) * 32;\n"
              "    simdgroup_float8x8 acc[4][4];\n"
              "    for (uint r = 0; r < 4; r++) {\n"
              "        for (uint c = 0; c < 4; c++) {\n"
              "            acc[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
              "        }\n"
              "    }\n"
-             "    for (uint k = 0; k < N; k += 32) {\n"
-             "        for (uint t = 0; t < 4; t++) {\n"
-             "            uint idx = tid + t * 128;\n"
-             "            uint ar = idx >> 3;\n"
-             "            uint ac = (idx & 7) << 2;\n"
-             "            *((threadgroup half4*)(&As[ar][ac])) = *((device const half4*)(A + (row0 + ar) * N + (k + ac)));\n"
-             "            uint br = idx >> 4;\n"
-             "            uint bc = (idx & 15) << 2;\n"
-             "            *((threadgroup half4*)(&Bs[br][bc])) = *((device const half4*)(B + (k + br) * N + (col0 + bc)));\n"
-             "        }\n"
-             "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-             "        for (uint kk = 0; kk < 32; kk += 8) {\n"
-             "            simdgroup_half8x8 ar[4];\n"
-             "            simdgroup_half8x8 br[4];\n"
-             "            for (uint r = 0; r < 4; r++) simdgroup_load(ar[r], &As[sg_r + r * 8][kk], 40);\n"
-             "            for (uint c = 0; c < 4; c++) simdgroup_load(br[c], &Bs[kk][sg_c + c * 8], 72);\n"
-             "            for (uint r = 0; r < 4; r++) {\n"
-             "                for (uint c = 0; c < 4; c++) {\n"
-             "                    simdgroup_multiply_accumulate(acc[r][c], ar[r], br[c], acc[r][c]);\n"
-             "                }\n"
+             "    for (uint k = 0; k < N; k += 16) {\n"
+             "        simdgroup_half8x8 a[4], b[4];\n"
+             "        for (uint r = 0; r < 4; r++) simdgroup_load(a[r], A + (row0 + r * 8) * N + k, N);\n"
+             "        for (uint c = 0; c < 4; c++) simdgroup_load(b[c], B + k * N + col0 + c * 8, N);\n"
+             "        for (uint r = 0; r < 4; r++) {\n"
+             "            for (uint c = 0; c < 4; c++) {\n"
+             "                simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);\n"
              "            }\n"
              "        }\n"
-             "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "        for (uint r = 0; r < 4; r++) simdgroup_load(a[r], A + (row0 + r * 8) * N + k + 8, N);\n"
+             "        for (uint c = 0; c < 4; c++) simdgroup_load(b[c], B + (k + 8) * N + col0 + c * 8, N);\n"
+             "        for (uint r = 0; r < 4; r++) {\n"
+             "            for (uint c = 0; c < 4; c++) {\n"
+             "                simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);\n"
+             "            }\n"
+             "        }\n"
              "    }\n"
              "    for (uint r = 0; r < 4; r++) {\n"
              "        for (uint c = 0; c < 4; c++) {\n"
-             "            simdgroup_store(acc[r][c], C + (row0 + sg_r + r * 8) * N + (col0 + sg_c + c * 8), N);\n"
+             "            simdgroup_store(acc[r][c], C + (row0 + r * 8) * N + col0 + c * 8, N);\n"
              "        }\n"
              "    }\n"
              "}\n"
@@ -323,20 +351,20 @@ static void init_metal_once(void) {
              "    }\n"
              "}\n";
         NSError* err = nil;
-        id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err];
-        if (!lib) return;
-        id<MTLFunction> fn1 = [lib newFunctionWithName:@"axiom_map_u64"];
-        if (fn1) g_map_pso = [g_dev newComputePipelineStateWithFunction:fn1 error:&err];
-        id<MTLFunction> fn2 = [lib newFunctionWithName:@"axiom_map_reduce_sum_u64"];
-        if (fn2) g_map_reduce_pso = [g_dev newComputePipelineStateWithFunction:fn2 error:&err];
-        id<MTLFunction> fn3 = [lib newFunctionWithName:@"axiom_matmul_simdgroup_f32"];
-        if (fn3) g_matmul_pso = [g_dev newComputePipelineStateWithFunction:fn3 error:&err];
-        id<MTLFunction> fn4 = [lib newFunctionWithName:@"axiom_matmul_f32_tiled64"];
-        if (fn4) g_matmul_tiled64_pso = [g_dev newComputePipelineStateWithFunction:fn4 error:&err];
-        id<MTLFunction> fn5 = [lib newFunctionWithName:@"axiom_matmul_f16_tiled64"];
-        if (fn5) g_matmul_f16_tiled64_pso = [g_dev newComputePipelineStateWithFunction:fn5 error:&err];
-        id<MTLFunction> fn6 = [lib newFunctionWithName:@"axiom_reduce_sum_f32"];
-        if (fn6) g_reduce_f32_pso = [g_dev newComputePipelineStateWithFunction:fn6 error:&err];
+        g_builtin_lib = [g_dev newLibraryWithSource:src options:nil error:&err];
+        if (!g_builtin_lib) return;
+
+        // Load or create persistent on-disk MTLBinaryArchive for compiled GPU ISA reuse!
+        g_bin_archive_url = [NSURL fileURLWithPath:@"/tmp/axiom_metal_v12_archive.bin"];
+        MTLBinaryArchiveDescriptor* bad = [MTLBinaryArchiveDescriptor new];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:[g_bin_archive_url path]]) {
+            bad.url = g_bin_archive_url;
+        }
+        g_bin_archive = [g_dev newBinaryArchiveWithDescriptor:bad error:&err];
+        if (g_bin_archive == nil) {
+            bad.url = nil;
+            g_bin_archive = [g_dev newBinaryArchiveWithDescriptor:bad error:&err];
+        }
     }
 }
 
@@ -344,7 +372,8 @@ void axiom_gpu_map_u64(uint64_t* col, uint64_t len, uint64_t mul, uint64_t add) 
     if (len == 0 || col == NULL) return;
     if (len >= 65536) {
         init_metal_once();
-        if (g_map_pso != nil) {
+        id<MTLComputePipelineState> pso = get_builtin_pso(@"axiom_map_u64", &g_map_pso);
+        if (pso != nil) {
             @autoreleasepool {
                 size_t aligned_bytes = align_page((size_t)(len * sizeof(uint64_t)));
                 id<MTLBuffer> buf = [g_dev newBufferWithBytesNoCopy:col
@@ -354,7 +383,7 @@ void axiom_gpu_map_u64(uint64_t* col, uint64_t len, uint64_t mul, uint64_t add) 
                 if (buf != nil) {
                     id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-                    [enc setComputePipelineState:g_map_pso];
+                    [enc setComputePipelineState:pso];
                     [enc setBuffer:buf offset:0 atIndex:0];
                     [enc setBytes:&mul length:sizeof(uint64_t) atIndex:1];
                     [enc setBytes:&add length:sizeof(uint64_t) atIndex:2];
@@ -376,7 +405,8 @@ uint64_t axiom_gpu_map_reduce_sum_u64(uint64_t* col, uint64_t len, uint64_t mul,
     if (len == 0 || col == NULL) return 0;
     if (len >= 65536) {
         init_metal_once();
-        if (g_map_reduce_pso != nil) {
+        id<MTLComputePipelineState> pso = get_builtin_pso(@"axiom_map_reduce_sum_u64", &g_map_reduce_pso);
+        if (pso != nil) {
             @autoreleasepool {
                 const NSUInteger tg_size = 256;
                 NSUInteger num_groups = (NSUInteger)((len + tg_size - 1) / tg_size);
@@ -390,7 +420,7 @@ uint64_t axiom_gpu_map_reduce_sum_u64(uint64_t* col, uint64_t len, uint64_t mul,
                 if (data_buf != nil && part_buf != nil) {
                     id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-                    [enc setComputePipelineState:g_map_reduce_pso];
+                    [enc setComputePipelineState:pso];
                     [enc setBuffer:data_buf offset:0 atIndex:0];
                     [enc setBuffer:part_buf offset:0 atIndex:1];
                     [enc setBytes:&mul length:sizeof(uint64_t) atIndex:2];
@@ -484,7 +514,10 @@ double axiom_gpu_matmul_f32(uint64_t n) {
     if (n == 0) return 0.0;
     if (n >= 16 && (n % 16) == 0) {
         init_metal_once();
-        if (g_matmul_pso != nil) {
+        id<MTLComputePipelineState> pso_tiled = (n % 32) == 0 ? get_builtin_pso(@"axiom_matmul_f32_tiled64", &g_matmul_tiled64_pso) : nil;
+        id<MTLComputePipelineState> pso_base = pso_tiled ? nil : get_builtin_pso(@"axiom_matmul_simdgroup_f32", &g_matmul_pso);
+        id<MTLComputePipelineState> pso_red = get_builtin_pso(@"axiom_reduce_sum_f32", &g_reduce_f32_pso);
+        if (pso_tiled != nil || pso_base != nil) {
             @autoreleasepool {
                 size_t elems = (size_t)n * (size_t)n;
                 size_t bytes = elems * sizeof(float);
@@ -497,19 +530,20 @@ double axiom_gpu_matmul_f32(uint64_t n) {
                     g_mm_cached_n = n;
                     float* ap = (float*)[g_mm_buf_a contents];
                     float* bp = (float*)[g_mm_buf_b contents];
-                    for (uint64_t i = 0; i < n; i++) {
+                    dispatch_apply((size_t)n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                        uint64_t row = (uint64_t)i;
                         for (uint64_t j = 0; j < n; j++) {
-                            ap[i * n + j] = (float)((i + j) % 7) * 0.25f;
-                            bp[i * n + j] = (float)((i + 2 * j) % 5) * 0.25f;
+                            ap[row * n + j] = (float)((row + j) % 7) * 0.25f;
+                            bp[row * n + j] = (float)((row + 2 * j) % 5) * 0.25f;
                         }
-                    }
+                    });
                 }
                 uint32_t nu = (uint32_t)n;
                 uint32_t tot_u = (uint32_t)elems;
                 id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-                if ((n % 32) == 0 && g_matmul_tiled64_pso != nil) {
-                    [enc setComputePipelineState:g_matmul_tiled64_pso];
+                if (pso_tiled != nil) {
+                    [enc setComputePipelineState:pso_tiled];
                     [enc setBuffer:g_mm_buf_a offset:0 atIndex:0];
                     [enc setBuffer:g_mm_buf_b offset:0 atIndex:1];
                     [enc setBuffer:g_mm_buf_c offset:0 atIndex:2];
@@ -517,7 +551,7 @@ double axiom_gpu_matmul_f32(uint64_t n) {
                     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n / 32), (NSUInteger)(n / 32), 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
-                    [enc setComputePipelineState:g_matmul_pso];
+                    [enc setComputePipelineState:pso_base];
                     [enc setBuffer:g_mm_buf_a offset:0 atIndex:0];
                     [enc setBuffer:g_mm_buf_b offset:0 atIndex:1];
                     [enc setBuffer:g_mm_buf_c offset:0 atIndex:2];
@@ -525,9 +559,9 @@ double axiom_gpu_matmul_f32(uint64_t n) {
                     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n / 16), (NSUInteger)(n / 16), 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 }
-                if (g_reduce_f32_pso != nil && g_mm_buf_part != nil) {
+                if (pso_red != nil && g_mm_buf_part != nil) {
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    [enc setComputePipelineState:g_reduce_f32_pso];
+                    [enc setComputePipelineState:pso_red];
                     [enc setBuffer:g_mm_buf_c offset:0 atIndex:0];
                     [enc setBuffer:g_mm_buf_part offset:0 atIndex:1];
                     [enc setBytes:&tot_u length:sizeof(uint32_t) atIndex:2];
@@ -568,7 +602,9 @@ double axiom_gpu_matmul_f16(uint64_t n) {
     if (n == 0) return 0.0;
     if (n >= 64 && (n % 64) == 0) {
         init_metal_once();
-        if (g_matmul_f16_tiled64_pso != nil && g_reduce_f32_pso != nil) {
+        id<MTLComputePipelineState> pso_f16 = get_builtin_pso(@"axiom_matmul_f16_tiled64", &g_matmul_f16_tiled64_pso);
+        id<MTLComputePipelineState> pso_red = get_builtin_pso(@"axiom_reduce_sum_f32", &g_reduce_f32_pso);
+        if (pso_f16 != nil && pso_red != nil) {
             @autoreleasepool {
                 size_t elems = (size_t)n * (size_t)n;
                 const NSUInteger red_tgs = 256;
@@ -580,18 +616,19 @@ double axiom_gpu_matmul_f16(uint64_t n) {
                     g_mm16_cached_n = n;
                     _Float16* ap = (_Float16*)[g_mm16_buf_a contents];
                     _Float16* bp = (_Float16*)[g_mm16_buf_b contents];
-                    for (uint64_t i = 0; i < n; i++) {
+                    dispatch_apply((size_t)n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                        uint64_t row = (uint64_t)i;
                         for (uint64_t j = 0; j < n; j++) {
-                            ap[i * n + j] = (_Float16)((float)((i + j) % 7) * 0.25f);
-                            bp[i * n + j] = (_Float16)((float)((i + 2 * j) % 5) * 0.25f);
+                            ap[row * n + j] = (_Float16)((float)((row + j) % 7) * 0.25f);
+                            bp[row * n + j] = (_Float16)((float)((row + 2 * j) % 5) * 0.25f);
                         }
-                    }
+                    });
                 }
                 uint32_t nu = (uint32_t)n;
                 uint32_t tot_u = (uint32_t)elems;
                 id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-                [enc setComputePipelineState:g_matmul_f16_tiled64_pso];
+                [enc setComputePipelineState:pso_f16];
                 [enc setBuffer:g_mm16_buf_a offset:0 atIndex:0];
                 [enc setBuffer:g_mm16_buf_b offset:0 atIndex:1];
                 [enc setBuffer:g_mm16_buf_c offset:0 atIndex:2];
@@ -599,7 +636,7 @@ double axiom_gpu_matmul_f16(uint64_t n) {
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n / 64), (NSUInteger)(n / 64), 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                [enc setComputePipelineState:g_reduce_f32_pso];
+                [enc setComputePipelineState:pso_red];
                 [enc setBuffer:g_mm16_buf_c offset:0 atIndex:0];
                 [enc setBuffer:g_mm16_buf_part offset:0 atIndex:1];
                 [enc setBytes:&tot_u length:sizeof(uint32_t) atIndex:2];
@@ -636,6 +673,19 @@ const char* axiom_io_arg(uint64_t idx) {
     return g_axiom_argv[idx];
 }
 
+// O(1) cached strlen for immutable Axiom source/snapshot strings (eliminates O(N^2) byte scanning!)
+static const char* g_str_cache_ptr = NULL;
+static size_t g_str_cache_len = 0;
+
+static inline size_t ax_strlen_fast(const char* s) {
+    if (!s) return 0;
+    if (s == g_str_cache_ptr) return g_str_cache_len;
+    size_t n = strlen(s);
+    g_str_cache_ptr = s;
+    g_str_cache_len = n;
+    return n;
+}
+
 const char* axiom_io_read_file(const char* path) {
     if (!path) return "";
     FILE* f = fopen(path, "rb");
@@ -649,31 +699,34 @@ const char* axiom_io_read_file(const char* path) {
     size_t n = fread(buf, 1, (size_t)sz, f);
     buf[n] = '\0';
     fclose(f);
+    g_str_cache_ptr = buf;
+    g_str_cache_len = n;
     return buf;
 }
 
 uint64_t axiom_str_len(const char* s) {
-    return s ? (uint64_t)strlen(s) : 0;
+    return (uint64_t)ax_strlen_fast(s);
 }
 
 uint64_t axiom_str_byte_at(const char* s, uint64_t idx) {
     if (!s) return 0;
-    size_t n = strlen(s);
+    size_t n = ax_strlen_fast(s);
     if (idx >= n) return 0;
     return (uint64_t)(unsigned char)s[idx];
 }
 
 int8_t axiom_str_eq_slice(const char* src, uint64_t start, uint64_t len, const char* lit) {
     if (!src || !lit) return 0;
-    size_t slen = strlen(src);
+    size_t slen = ax_strlen_fast(src);
+    if (start + len > slen) return 0;
     size_t llen = strlen(lit);
-    if (len != llen || start + len > slen) return 0;
+    if (len != llen) return 0;
     return memcmp(src + start, lit, (size_t)len) == 0 ? 1 : 0;
 }
 
 int8_t axiom_str_slice_eq(const char* src, uint64_t s1, uint64_t l1, uint64_t s2, uint64_t l2) {
     if (!src || l1 != l2) return 0;
-    size_t slen = strlen(src);
+    size_t slen = ax_strlen_fast(src);
     if (s1 + l1 > slen || s2 + l2 > slen) return 0;
     return memcmp(src + s1, src + s2, (size_t)l1) == 0 ? 1 : 0;
 }
@@ -705,19 +758,22 @@ void axiom_out_str(const char* s) {
 }
 
 void axiom_out_u64(uint64_t v) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)v);
-    if (n > 0) {
-        out_ensure((size_t)n);
-        memcpy(g_out_buf + g_out_len, tmp, (size_t)n);
-        g_out_len += (size_t)n;
-        g_out_buf[g_out_len] = '\0';
-    }
+    char tmp[24];
+    int pos = 24;
+    do {
+        tmp[--pos] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v != 0);
+    size_t n = (size_t)(24 - pos);
+    out_ensure(n);
+    memcpy(g_out_buf + g_out_len, tmp + pos, n);
+    g_out_len += n;
+    g_out_buf[g_out_len] = '\0';
 }
 
 void axiom_out_slice(const char* src, uint64_t start, uint64_t len) {
     if (!src || len == 0) return;
-    size_t slen = strlen(src);
+    size_t slen = ax_strlen_fast(src);
     if (start >= slen) return;
     if (start + len > slen) len = slen - start;
     out_ensure((size_t)len);
@@ -754,6 +810,8 @@ const char* axiom_out_snapshot(void) {
         memcpy(copy, g_out_buf, g_out_len);
     }
     copy[g_out_len] = '\0';
+    g_str_cache_ptr = copy;
+    g_str_cache_len = g_out_len;
     return copy;
 }
 
@@ -767,7 +825,7 @@ int8_t axiom_out_write_exec_file(const char* path) {
 
 const char* axiom_io_read_sibling(const char* base_path, const char* src, uint64_t start, uint64_t len) {
     if (!base_path || !src || len == 0) return "";
-    size_t slen = strlen(src);
+    size_t slen = ax_strlen_fast(src);
     if (start + len > slen) return "";
     const char* slash = strrchr(base_path, '/');
     size_t dir_len = slash ? (size_t)(slash - base_path + 1) : 0;

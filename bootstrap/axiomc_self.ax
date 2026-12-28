@@ -2070,6 +2070,8 @@ fn emit_llvm_module(src: str) -> u64
     let fn_count = Fns.len();
     let mut fi: u64 = 0;
     let mut has_main: u64 = 0;
+    let sn = SymTab.len();
+    let mut sym_cur: u64 = 1;
 
     while fi < fn_count {
         let name_tok = Fns[fi].name_tok;
@@ -2093,16 +2095,12 @@ fn emit_llvm_module(src: str) -> u64
 
         let mut max_slot: u64 = 0;
         let mut has_slots: u64 = 0;
-        let sn = SymTab.len();
-        let mut si: u64 = 1;
-        while si < sn {
-            if SymTab[si].fn_id == fi {
-                has_slots = 1;
-                if SymTab[si].slot_id >= max_slot {
-                    max_slot = SymTab[si].slot_id + 1;
-                }
+        while sym_cur < sn && SymTab[sym_cur].fn_id == fi {
+            has_slots = 1;
+            if SymTab[sym_cur].slot_id >= max_slot {
+                max_slot = SymTab[sym_cur].slot_id + 1;
             }
-            si += 1;
+            sym_cur += 1;
         }
         if has_slots == 1 {
             let mut sl: u64 = 0;
@@ -2182,48 +2180,49 @@ fn load_workspace_src(entry_path: str) -> str
 {
     LoadedMods.clear();
     let entry_src = Io.read_file(entry_path);
-    if Str.len(entry_src) == 0 {
+    let mut mlen = Str.len(entry_src);
+    if mlen == 0 {
         return entry_src;
     }
     let mut merged = entry_src;
     let mut pos: u64 = 0;
 
-    while pos < Str.len(merged) {
+    while pos < mlen {
         let b = Str.byte_at(merged, pos);
         if is_space(b) {
             pos += 1;
-        } else if b == 47 && pos + 1 < Str.len(merged) && Str.byte_at(merged, pos + 1) == 47 {
+        } else if b == 47 && pos + 1 < mlen && Str.byte_at(merged, pos + 1) == 47 {
             pos += 2;
-            while pos < Str.len(merged) && Str.byte_at(merged, pos) != 10 {
+            while pos < mlen && Str.byte_at(merged, pos) != 10 {
                 pos += 1;
             }
         } else if b == 34 {
             pos += 1;
-            while pos < Str.len(merged) && Str.byte_at(merged, pos) != 34 {
-                if Str.byte_at(merged, pos) == 92 && pos + 1 < Str.len(merged) {
+            while pos < mlen && Str.byte_at(merged, pos) != 34 {
+                if Str.byte_at(merged, pos) == 92 && pos + 1 < mlen {
                     pos += 2;
                 } else {
                     pos += 1;
                 }
             }
-            if pos < Str.len(merged) {
+            if pos < mlen {
                 pos += 1;
             }
         } else if is_ident_start(b) {
             let st = pos;
             pos += 1;
-            while pos < Str.len(merged) && is_ident_cont(Str.byte_at(merged, pos)) {
+            while pos < mlen && is_ident_cont(Str.byte_at(merged, pos)) {
                 pos += 1;
             }
             let ln = pos - st;
             if Str.eq_slice(merged, st, ln, "module") {
-                while pos < Str.len(merged) && is_space(Str.byte_at(merged, pos)) {
+                while pos < mlen && is_space(Str.byte_at(merged, pos)) {
                     pos += 1;
                 }
-                if pos < Str.len(merged) && is_ident_start(Str.byte_at(merged, pos)) {
+                if pos < mlen && is_ident_start(Str.byte_at(merged, pos)) {
                     let mst = pos;
                     pos += 1;
-                    while pos < Str.len(merged) && is_ident_cont(Str.byte_at(merged, pos)) {
+                    while pos < mlen && is_ident_cont(Str.byte_at(merged, pos)) {
                         pos += 1;
                     }
                     let mln = pos - mst;
@@ -2232,13 +2231,13 @@ fn load_workspace_src(entry_path: str) -> str
                     }
                 }
             } else if Str.eq_slice(merged, st, ln, "import") {
-                while pos < Str.len(merged) && is_space(Str.byte_at(merged, pos)) {
+                while pos < mlen && is_space(Str.byte_at(merged, pos)) {
                     pos += 1;
                 }
-                if pos < Str.len(merged) && is_ident_start(Str.byte_at(merged, pos)) {
+                if pos < mlen && is_ident_start(Str.byte_at(merged, pos)) {
                     let ist = pos;
                     pos += 1;
-                    while pos < Str.len(merged) && is_ident_cont(Str.byte_at(merged, pos)) {
+                    while pos < mlen && is_ident_cont(Str.byte_at(merged, pos)) {
                         pos += 1;
                     }
                     let iln = pos - ist;
@@ -2252,6 +2251,7 @@ fn load_workspace_src(entry_path: str) -> str
                             Out.str(child);
                             Out.str("\n");
                             merged = Out.snapshot();
+                            mlen = Str.len(merged);
                         }
                     }
                 }

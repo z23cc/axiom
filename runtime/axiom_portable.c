@@ -122,6 +122,19 @@ const char* axiom_io_arg(uint64_t idx) {
     return g_axiom_argv[idx];
 }
 
+// O(1) cached strlen for immutable Axiom source/snapshot strings (eliminates O(N^2) byte scanning!)
+static const char* g_str_cache_ptr = NULL;
+static size_t g_str_cache_len = 0;
+
+static inline size_t ax_strlen_fast(const char* s) {
+    if (!s) return 0;
+    if (s == g_str_cache_ptr) return g_str_cache_len;
+    size_t n = strlen(s);
+    g_str_cache_ptr = s;
+    g_str_cache_len = n;
+    return n;
+}
+
 const char* axiom_io_read_file(const char* path) {
     if (!path) return "";
     FILE* f = fopen(path, "rb");
@@ -135,31 +148,34 @@ const char* axiom_io_read_file(const char* path) {
     size_t n = fread(buf, 1, (size_t)sz, f);
     buf[n] = '\0';
     fclose(f);
+    g_str_cache_ptr = buf;
+    g_str_cache_len = n;
     return buf;
 }
 
 uint64_t axiom_str_len(const char* s) {
-    return s ? (uint64_t)strlen(s) : 0;
+    return (uint64_t)ax_strlen_fast(s);
 }
 
 uint64_t axiom_str_byte_at(const char* s, uint64_t idx) {
     if (!s) return 0;
-    size_t n = strlen(s);
+    size_t n = ax_strlen_fast(s);
     if (idx >= n) return 0;
     return (uint64_t)(unsigned char)s[idx];
 }
 
 int8_t axiom_str_eq_slice(const char* src, uint64_t start, uint64_t len, const char* lit) {
     if (!src || !lit) return 0;
-    size_t slen = strlen(src);
+    size_t slen = ax_strlen_fast(src);
+    if (start + len > slen) return 0;
     size_t llen = strlen(lit);
-    if (len != llen || start + len > slen) return 0;
+    if (len != llen) return 0;
     return memcmp(src + start, lit, (size_t)len) == 0 ? 1 : 0;
 }
 
 int8_t axiom_str_slice_eq(const char* src, uint64_t s1, uint64_t l1, uint64_t s2, uint64_t l2) {
     if (!src || l1 != l2) return 0;
-    size_t slen = strlen(src);
+    size_t slen = ax_strlen_fast(src);
     if (s1 + l1 > slen || s2 + l2 > slen) return 0;
     return memcmp(src + s1, src + s2, (size_t)l1) == 0 ? 1 : 0;
 }
@@ -191,19 +207,22 @@ void axiom_out_str(const char* s) {
 }
 
 void axiom_out_u64(uint64_t v) {
-    char tmp[32];
-    int n = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)v);
-    if (n > 0) {
-        out_ensure((size_t)n);
-        memcpy(g_out_buf + g_out_len, tmp, (size_t)n);
-        g_out_len += (size_t)n;
-        g_out_buf[g_out_len] = '\0';
-    }
+    char tmp[24];
+    int pos = 24;
+    do {
+        tmp[--pos] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v != 0);
+    size_t n = (size_t)(24 - pos);
+    out_ensure(n);
+    memcpy(g_out_buf + g_out_len, tmp + pos, n);
+    g_out_len += n;
+    g_out_buf[g_out_len] = '\0';
 }
 
 void axiom_out_slice(const char* src, uint64_t start, uint64_t len) {
     if (!src || len == 0) return;
-    size_t slen = strlen(src);
+    size_t slen = ax_strlen_fast(src);
     if (start >= slen) return;
     if (start + len > slen) len = slen - start;
     out_ensure((size_t)len);
@@ -240,6 +259,8 @@ const char* axiom_out_snapshot(void) {
         memcpy(copy, g_out_buf, g_out_len);
     }
     copy[g_out_len] = '\0';
+    g_str_cache_ptr = copy;
+    g_str_cache_len = g_out_len;
     return copy;
 }
 
@@ -253,7 +274,7 @@ int8_t axiom_out_write_exec_file(const char* path) {
 
 const char* axiom_io_read_sibling(const char* base_path, const char* src, uint64_t start, uint64_t len) {
     if (!base_path || !src || len == 0) return "";
-    size_t slen = strlen(src);
+    size_t slen = ax_strlen_fast(src);
     if (start + len > slen) return "";
     const char* slash = strrchr(base_path, '/');
     size_t dir_len = slash ? (size_t)(slash - base_path + 1) : 0;

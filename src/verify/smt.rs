@@ -1263,13 +1263,61 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
         }
     }
 
-    let mut results = Vec::new();
-    for item in &m.items {
-        if let Item::Fn(f) = item {
-            results.push(verify_fn(f, &structs, &tables, &typestates, &fns));
-        }
+    let fn_list: Vec<&FnDef> = m
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+
+    let contract_fns = fn_list
+        .iter()
+        .filter(|f| !f.requires.is_empty() || !f.ensures.is_empty())
+        .count();
+
+    if contract_fns <= 1 {
+        return fn_list
+            .iter()
+            .map(|f| verify_fn(f, &structs, &tables, &typestates, &fns))
+            .collect();
     }
-    results
+
+    // Parallel multi-core Z3 verification via `std::thread::scope` (zero external crates!)
+    let workers = z3_pool::recommended_parallelism().min(fn_list.len());
+    let chunk_size = fn_list.len().div_ceil(workers);
+    let mut results = vec![None; fn_list.len()];
+    let structs_ref = &structs;
+    let tables_ref = &tables;
+    let typestates_ref = &typestates;
+    let fns_ref = &fns;
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (chunk_idx, chunk) in fn_list.chunks(chunk_size).enumerate() {
+            let base = chunk_idx * chunk_size;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for (off, f) in chunk.iter().enumerate() {
+                    local.push((
+                        base + off,
+                        verify_fn(f, structs_ref, tables_ref, typestates_ref, fns_ref),
+                    ));
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(pairs) = h.join() {
+                for (idx, v) in pairs {
+                    results[idx] = Some(v);
+                }
+            }
+        }
+    });
+
+    results.into_iter().flatten().collect()
 }
 
 pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {

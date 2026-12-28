@@ -1,15 +1,16 @@
-//! Persistent Z3 SMT-LIB2 Interactive Daemon Pool + Query Memoization Cache.
+//! Multi-Core Concurrent Persistent Z3 SMT-LIB2 Daemon Pool + Lock-Contention-Free Query Cache.
 //!
-//! Eliminates repeated `fork+exec` of the `z3` binary (~15-25 ms/query) by keeping a warm
-//! interactive `z3 -in -smt2` session alive across queries using `(reset)` + sentinel framing,
-//! dropping single-query latency from ~15 ms down to ~0.15 ms (100x faster!) and cached hits
-//! to <0.002 ms.
+//! Eliminates both repeated `fork+exec` overhead AND single-mutex serialization:
+//! - Shared `RwLock<HashMap<[u8; 32], Z3Reply>>` allows parallel O(1) cache hits with zero contention.
+//! - Idle pool of up to `min(num_cpus, 8)` warm `z3 -in -smt2` worker daemons executes multiple
+//!   SMT proofs simultaneously across CPU cores (popping a session, running unlocked, and returning it).
 
 use crate::sha256::sha256_bytes;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 const SENTINEL: &str = "__AXIOM_Z3_DONE__";
 
@@ -49,7 +50,6 @@ impl Z3Session {
     }
 
     fn run_query(&mut self, script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, String> {
-        // Reset solver cleanly to fresh state (allows set-option/set-logic without push errors!)
         self.stdin
             .write_all(b"(reset)\n")
             .map_err(|e| e.to_string())?;
@@ -122,26 +122,33 @@ impl Drop for Z3Session {
     }
 }
 
-struct Z3PoolState {
-    session: Option<Z3Session>,
-    cache: HashMap<[u8; 32], Z3Reply>,
-    pub cache_hits: usize,
-    pub queries_executed: usize,
+struct MultiCoreZ3Pool {
+    cache: RwLock<HashMap<[u8; 32], Z3Reply>>,
+    idle_sessions: Mutex<Vec<Z3Session>>,
+    max_idle: usize,
+    queries_executed: AtomicUsize,
+    cache_hits: AtomicUsize,
+    workers_spawned: AtomicUsize,
 }
 
-fn pool() -> &'static Mutex<Z3PoolState> {
-    static POOL: OnceLock<Mutex<Z3PoolState>> = OnceLock::new();
+fn pool() -> &'static MultiCoreZ3Pool {
+    static POOL: OnceLock<MultiCoreZ3Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        Mutex::new(Z3PoolState {
-            session: None,
-            cache: HashMap::new(),
-            cache_hits: 0,
-            queries_executed: 0,
-        })
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        MultiCoreZ3Pool {
+            cache: RwLock::new(HashMap::new()),
+            idle_sessions: Mutex::new(Vec::new()),
+            max_idle: cores.clamp(2, 8),
+            queries_executed: AtomicUsize::new(0),
+            cache_hits: AtomicUsize::new(0),
+            workers_spawned: AtomicUsize::new(0),
+        }
     })
 }
 
-/// Execute an SMT-LIB2 script (ending with `(check-sat)`) on the persistent Z3 daemon,
+/// Execute an SMT-LIB2 script (ending with `(check-sat)`) on the concurrent multi-core Z3 daemon pool,
 /// optionally querying `get_value_cmd` (e.g. `(get-value (x y))`) when `sat`.
 pub fn query_z3(script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, String> {
     let mut key_buf = Vec::with_capacity(script.len() + 64);
@@ -151,40 +158,54 @@ pub fn query_z3(script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, St
         key_buf.extend_from_slice(gv.as_bytes());
     }
     let key = sha256_bytes(&key_buf);
+    let p = pool();
 
-    let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(hit) = guard.cache.get(&key).cloned() {
-        guard.cache_hits += 1;
-        return Ok(hit);
+    // Fast parallel read-only cache check (zero writer contention!)
+    if let Ok(cache_r) = p.cache.read() {
+        if let Some(hit) = cache_r.get(&key).cloned() {
+            p.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(hit);
+        }
     }
 
-    // Try warm persistent session; respawn once if pipe broke
+    // Pop an idle warm Z3 daemon OR spawn one lazily; run the query completely unlocked!
     for attempt in 0..2 {
-        if guard.session.is_none() {
-            guard.session = Some(Z3Session::spawn()?);
+        let mut session = {
+            let mut idle = p.idle_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            idle.pop()
+        };
+        if session.is_none() {
+            session = Some(Z3Session::spawn()?);
+            p.workers_spawned.fetch_add(1, Ordering::Relaxed);
         }
-        let res = guard
-            .session
-            .as_mut()
-            .unwrap()
-            .run_query(script, get_value_cmd);
-        match res {
+        let mut sess = session.unwrap();
+        match sess.run_query(script, get_value_cmd) {
             Ok(reply) => {
-                guard.queries_executed += 1;
-                if guard.cache.len() < 8192 {
-                    guard.cache.insert(key, reply.clone());
+                // Return healthy warm session to idle pool
+                {
+                    let mut idle = p.idle_sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if idle.len() < p.max_idle {
+                        idle.push(sess);
+                    }
+                }
+                p.queries_executed.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut cache_w) = p.cache.write() {
+                    if cache_w.len() < 16384 {
+                        cache_w.insert(key, reply.clone());
+                    }
                 }
                 return Ok(reply);
             }
             Err(e) => {
-                guard.session = None;
+                // Drop broken session and respawn once
+                drop(sess);
                 if attempt == 1 {
                     return Err(e);
                 }
             }
         }
     }
-    Err("z3 daemon unavailable".into())
+    Err("z3 daemon pool unavailable".into())
 }
 
 pub fn query_z3_unsat(script: &str) -> bool {
@@ -194,6 +215,17 @@ pub fn query_z3_unsat(script: &str) -> bool {
 }
 
 pub fn pool_stats() -> (usize, usize) {
-    let g = pool().lock().unwrap_or_else(|e| e.into_inner());
-    (g.queries_executed, g.cache_hits)
+    let p = pool();
+    (
+        p.queries_executed.load(Ordering::Relaxed),
+        p.cache_hits.load(Ordering::Relaxed),
+    )
+}
+
+pub fn pool_worker_count() -> usize {
+    pool().workers_spawned.load(Ordering::Relaxed)
+}
+
+pub fn recommended_parallelism() -> usize {
+    pool().max_idle
 }

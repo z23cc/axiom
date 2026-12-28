@@ -17,6 +17,8 @@ pub struct OptStats {
     pub gpu_kernels_fused: usize,
     pub map_reduce_fusions: usize,
     pub closed_form_loops_synthesized: usize,
+    pub auto_memoized_fns: usize,
+    pub auto_gpu_loops_offloaded: usize,
     pub translation_validations_proven: usize,
 }
 
@@ -687,54 +689,170 @@ fn run_z3_unsat(script: &str) -> bool {
 
 /// Optimize an entire Axiom module:
 ///   1. E-Graph equality saturation on arithmetic expressions
-///   2. SoA / Metal GPU kernel fusion (`add_all` + `map_gpu` chaining -> 1 single pass)
-///   3. Fused Map-Reduce (`map_gpu(col, m, a); sum(col)` -> `map_reduce_sum_gpu(col, m, a)`)
+///   2. Auto-offload plain table `for i in 0..T.len()` loops -> Metal 3 GPU (`map_gpu` / `sum`)
+///   3. SoA / Metal GPU kernel fusion (`add_all` + `map_gpu` + `sum` -> single-pass `map_reduce_sum_gpu`)
+///   4. Z3-Proven O(n) & O(n^2) -> O(1) Closed-Form Loop Synthesis (linear, quadratic, nested triangular/rectangular)
+///   5. Automatic pure exponential-recursion memoization (`uses {}` + >=2 self-calls -> hardware L1 `@memo`)
 pub fn optimize_module(m: &mut Module) -> OptStats {
     let mut stats = OptStats::default();
+    let table_names: BTreeSet<String> = m
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Table(t) => Some(t.name.clone()),
+            _ => None,
+        })
+        .collect();
+
     for item in &mut m.items {
         if let Item::Fn(f) = item {
-            optimize_block(&mut f.body, &mut stats);
+            // Auto-promote pure (`uses {}`, `fails {}`) single-scalar tree-recursive functions
+            // (e.g. unannotated `fib(n) = fib(n-1) + fib(n-2)`) to hardware L1 `@memo`!
+            if !f.memo
+                && f.type_params.is_empty()
+                && f.uses.is_empty()
+                && f.fails.is_empty()
+                && f.params.len() == 1
+                && f.params[0].mode == ParamMode::Read
+                && matches!(f.params[0].ty, TypeExpr::U64 | TypeExpr::I64)
+                && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64)
+                && count_self_calls_in_block(&f.body, &f.name) >= 2
+            {
+                f.memo = true;
+                stats.auto_memoized_fns += 1;
+            }
+            optimize_block(&mut f.body, &table_names, &mut stats);
         }
     }
     stats
 }
 
-fn optimize_block(blk: &mut Block, stats: &mut OptStats) {
-    // 1. Optimize expressions in each statement
-    for stmt in &mut blk.stmts {
-        match stmt {
+fn count_self_calls_in_expr(e: &Expr, fn_name: &str) -> usize {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            let self_hit = usize::from(callee == fn_name);
+            self_hit
+                + args
+                    .iter()
+                    .map(|a| count_self_calls_in_expr(&a.expr, fn_name))
+                    .sum::<usize>()
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            count_self_calls_in_expr(lhs, fn_name) + count_self_calls_in_expr(rhs, fn_name)
+        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. } => count_self_calls_in_expr(expr, fn_name),
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            count_self_calls_in_expr(cond, fn_name)
+                + count_self_calls_in_block(then_blk, fn_name)
+                + count_self_calls_in_block(else_blk, fn_name)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            count_self_calls_in_expr(scrutinee, fn_name)
+                + arms
+                    .iter()
+                    .map(|a| count_self_calls_in_expr(&a.body, fn_name))
+                    .sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+fn count_self_calls_in_block(blk: &Block, fn_name: &str) -> usize {
+    let mut n = 0usize;
+    for s in &blk.stmts {
+        match s {
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
-            | Stmt::ExprStmt { expr: value, .. } => opt_expr_recursive(value, stats),
-            Stmt::Return { value: Some(v), .. } => opt_expr_recursive(v, stats),
+            | Stmt::ExprStmt { expr: value, .. } => {
+                n += count_self_calls_in_expr(value, fn_name);
+            }
+            Stmt::Return { value: Some(v), .. } => n += count_self_calls_in_expr(v, fn_name),
             Stmt::If {
                 cond,
                 then_blk,
                 else_blk,
                 ..
             } => {
-                opt_expr_recursive(cond, stats);
-                optimize_block(then_blk, stats);
-                if let Some(eb) = else_blk {
-                    optimize_block(eb, stats);
-                }
+                n += count_self_calls_in_expr(cond, fn_name)
+                    + count_self_calls_in_block(then_blk, fn_name)
+                    + else_blk
+                        .as_ref()
+                        .map_or(0, |eb| count_self_calls_in_block(eb, fn_name));
             }
             Stmt::While { cond, body, .. } => {
-                opt_expr_recursive(cond, stats);
-                optimize_block(body, stats);
+                n += count_self_calls_in_expr(cond, fn_name)
+                    + count_self_calls_in_block(body, fn_name);
             }
             Stmt::ForRange {
                 start, end, body, ..
             } => {
-                opt_expr_recursive(start, stats);
-                opt_expr_recursive(end, stats);
-                optimize_block(body, stats);
+                n += count_self_calls_in_expr(start, fn_name)
+                    + count_self_calls_in_expr(end, fn_name)
+                    + count_self_calls_in_block(body, fn_name);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        n += count_self_calls_in_expr(t, fn_name);
+    }
+    n
+}
+
+fn optimize_block(blk: &mut Block, table_names: &BTreeSet<String>, stats: &mut OptStats) {
+    // 1. Optimize expressions in each statement
+    for stmt in &mut blk.stmts {
+        match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt { expr: value, .. } => opt_expr_recursive(value, table_names, stats),
+            Stmt::Return { value: Some(v), .. } => opt_expr_recursive(v, table_names, stats),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                opt_expr_recursive(cond, table_names, stats);
+                optimize_block(then_blk, table_names, stats);
+                if let Some(eb) = else_blk {
+                    optimize_block(eb, table_names, stats);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                opt_expr_recursive(cond, table_names, stats);
+                optimize_block(body, table_names, stats);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                opt_expr_recursive(start, table_names, stats);
+                opt_expr_recursive(end, table_names, stats);
+                optimize_block(body, table_names, stats);
             }
             _ => {}
         }
     }
     if let Some(ref mut tail) = blk.tail {
-        opt_expr_recursive(tail, stats);
+        opt_expr_recursive(tail, table_names, stats);
+    }
+
+    // 1b. Auto-offload plain table `for i in 0..T.len()` loops into GPU primitives before fusion!
+    for stmt in &mut blk.stmts {
+        if let Some(gpu_stmt) = try_auto_offload_table_for_loop(stmt, table_names) {
+            *stmt = gpu_stmt;
+            stats.auto_gpu_loops_offloaded += 1;
+        }
     }
 
     // 2. Algebraic SoA/GPU Kernel Fusion pass on consecutive statements!
@@ -787,10 +905,47 @@ fn optimize_block(blk: &mut Block, stats: &mut OptStats) {
                 continue;
             }
             fused_stmts.push(stmt);
+        } else if let Some((acc_var, tbl_s, col_s, aspan)) = extract_add_assign_table_sum(&stmt) {
+            // Also fuse `T.map_gpu(col, m, a); let mut acc = 0; acc += T.sum(col);`!
+            let len = fused_stmts.len();
+            let can_fuse_after_zero = len >= 2
+                && matches!(
+                    &fused_stmts[len - 1],
+                    Stmt::Let {
+                        name,
+                        value: Expr::IntLit(0, _),
+                        ..
+                    } if name == &acc_var
+                )
+                && extract_const_gpu_map(&fused_stmts[len - 2])
+                    .map(|(t, c, _, _, _)| t == tbl_s && c == col_s)
+                    .unwrap_or(false);
+            if can_fuse_after_zero {
+                let let_stmt = fused_stmts.pop().unwrap();
+                let prev = fused_stmts.pop().unwrap();
+                let (t, c, m, a, _) = extract_const_gpu_map(&prev).unwrap();
+                if let Stmt::Let {
+                    mutable,
+                    name,
+                    ty,
+                    span,
+                    ..
+                } = let_stmt
+                {
+                    fused_stmts.push(Stmt::Let {
+                        mutable,
+                        name,
+                        ty,
+                        value: make_map_reduce_expr(&t, &c, m, a, aspan),
+                        span,
+                    });
+                    stats.map_reduce_fusions += 1;
+                    continue;
+                }
+            }
+            fused_stmts.push(stmt);
         } else {
-            // Z3-Proven Closed-Form Loop Synthesis:
-            // Detects `let mut i = 0; let mut acc = 0; while i < n { acc += i*k + c; i += 1; }`
-            // proves inductive equivalence in Z3, and replaces O(N) loop with O(1) closed form!
+            // Z3-Proven Closed-Form Loop Synthesis (linear, quadratic, ForRange, AND nested O(n^2)->O(1)!):
             if let Some(synth_stmts) = try_synthesize_closed_form_loop(&stmt, &fused_stmts) {
                 fused_stmts.extend(synth_stmts);
                 stats.closed_form_loops_synthesized += 1;
@@ -821,7 +976,7 @@ fn optimize_block(blk: &mut Block, stats: &mut OptStats) {
     blk.stmts = fused_stmts;
 }
 
-fn opt_expr_recursive(expr: &mut Expr, stats: &mut OptStats) {
+fn opt_expr_recursive(expr: &mut Expr, table_names: &BTreeSet<String>, stats: &mut OptStats) {
     if let Some((better, before, after)) = optimize_expr_egraph(expr) {
         *expr = better;
         stats.exprs_optimized += 1;
@@ -832,16 +987,16 @@ fn opt_expr_recursive(expr: &mut Expr, stats: &mut OptStats) {
     }
     match expr {
         Expr::Binary { lhs, rhs, .. } => {
-            opt_expr_recursive(lhs, stats);
-            opt_expr_recursive(rhs, stats);
+            opt_expr_recursive(lhs, table_names, stats);
+            opt_expr_recursive(rhs, table_names, stats);
         }
         Expr::Unary { expr: x, .. }
         | Expr::FieldAccess { expr: x, .. }
         | Expr::Declassify { expr: x, .. }
-        | Expr::Sanitize { expr: x, .. } => opt_expr_recursive(x, stats),
+        | Expr::Sanitize { expr: x, .. } => opt_expr_recursive(x, table_names, stats),
         Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
             for a in args {
-                opt_expr_recursive(&mut a.expr, stats);
+                opt_expr_recursive(&mut a.expr, table_names, stats);
             }
         }
         Expr::IfExpr {
@@ -850,12 +1005,184 @@ fn opt_expr_recursive(expr: &mut Expr, stats: &mut OptStats) {
             else_blk,
             ..
         } => {
-            opt_expr_recursive(cond, stats);
-            optimize_block(then_blk, stats);
-            optimize_block(else_blk, stats);
+            opt_expr_recursive(cond, table_names, stats);
+            optimize_block(then_blk, table_names, stats);
+            optimize_block(else_blk, table_names, stats);
         }
         _ => {}
     }
+}
+
+/// Auto-offload plain table `for i in 0..T.len()` loops into declarative Metal 3 GPU / SIMD ops!
+/// - `for i in 0..T.len() { T[i].col += d; }` -> `T.add_all(col, d)`
+/// - `for i in 0..T.len() { T[i].col = T[i].col * m + a; }` -> `T.map_gpu(col, m, a)`
+/// - `for i in 0..T.len() { acc += T[i].col; }` -> `acc += T.sum(col)`
+fn try_auto_offload_table_for_loop(stmt: &Stmt, table_names: &BTreeSet<String>) -> Option<Stmt> {
+    let Stmt::ForRange {
+        var,
+        start: Expr::IntLit(0, _),
+        end:
+            Expr::MethodCall {
+                receiver: tbl,
+                method,
+                args,
+                ..
+            },
+        body,
+        span,
+    } = stmt
+    else {
+        return None;
+    };
+    if method != "len" || !args.is_empty() || !table_names.contains(tbl) {
+        return None;
+    }
+    if body.tail.is_some() || body.stmts.len() != 1 {
+        return None;
+    }
+    let s = *span;
+    match &body.stmts[0] {
+        Stmt::Assign {
+            target:
+                LValue::TableField {
+                    table,
+                    key,
+                    field: col,
+                    ..
+                },
+            op: AssignOp::AddAssign,
+            value: Expr::IntLit(delta, _),
+            ..
+        } if table == tbl && matches!(key.as_ref(), Expr::Var(v, _) if v == var) => {
+            Some(make_gpu_map_stmt(tbl, col, 1, *delta, s))
+        }
+        Stmt::Assign {
+            target:
+                LValue::TableField {
+                    table,
+                    key,
+                    field: col,
+                    ..
+                },
+            op: AssignOp::Assign,
+            value,
+            ..
+        } if table == tbl && matches!(key.as_ref(), Expr::Var(v, _) if v == var) => {
+            let (m, a) = match_table_affine_expr(value, tbl, var, col)?;
+            Some(make_gpu_map_stmt(tbl, col, m, a, s))
+        }
+        Stmt::Assign {
+            target: LValue::Var(acc_var, _),
+            op: AssignOp::AddAssign,
+            value,
+            ..
+        } => {
+            let (t_in, col_in) = match_table_field_read(value, var)?;
+            if t_in != tbl || acc_var == var {
+                return None;
+            }
+            Some(Stmt::Assign {
+                target: LValue::Var(acc_var.clone(), s),
+                op: AssignOp::AddAssign,
+                value: Expr::MethodCall {
+                    receiver: tbl.clone(),
+                    method: "sum".to_string(),
+                    args: vec![CallArg {
+                        mode: ParamMode::Read,
+                        expr: Expr::Var(col_in.to_string(), s),
+                        span: s,
+                    }],
+                    span: s,
+                },
+                span: s,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn match_table_field_read<'a>(e: &'a Expr, idx_var: &str) -> Option<(&'a str, &'a str)> {
+    let Expr::FieldAccess { expr, field, .. } = e else {
+        return None;
+    };
+    let Expr::TableIndex { table, key, .. } = expr.as_ref() else {
+        return None;
+    };
+    if matches!(key.as_ref(), Expr::Var(v, _) if v == idx_var) {
+        Some((table.as_str(), field.as_str()))
+    } else {
+        None
+    }
+}
+
+fn match_table_affine_expr(e: &Expr, tbl: &str, idx_var: &str, col: &str) -> Option<(i128, i128)> {
+    if let Some((t, c)) = match_table_field_read(e, idx_var) {
+        if t == tbl && c == col {
+            return Some((1, 0));
+        }
+    }
+    match e {
+        Expr::IntLit(c, _) => Some((0, *c)),
+        Expr::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+            ..
+        } => match (
+            match_table_field_read(lhs, idx_var),
+            lhs.as_ref(),
+            match_table_field_read(rhs, idx_var),
+            rhs.as_ref(),
+        ) {
+            (Some((t, c)), _, _, Expr::IntLit(k, _)) | (_, Expr::IntLit(k, _), Some((t, c)), _)
+                if t == tbl && c == col =>
+            {
+                Some((*k, 0))
+            }
+            _ => None,
+        },
+        Expr::Binary {
+            op: BinOp::Shl,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (t, c) = match_table_field_read(lhs, idx_var)?;
+            if t == tbl && c == col {
+                if let Expr::IntLit(sh, _) = rhs.as_ref() {
+                    if (0..=30).contains(sh) {
+                        return Some((1i128 << (*sh as u32), 0));
+                    }
+                }
+            }
+            None
+        }
+        Expr::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (m1, a1) = match_table_affine_expr(lhs, tbl, idx_var, col)?;
+            let (m2, a2) = match_table_affine_expr(rhs, tbl, idx_var, col)?;
+            Some((m1 + m2, a1 + a2))
+        }
+        _ => None,
+    }
+}
+
+fn extract_add_assign_table_sum(stmt: &Stmt) -> Option<(String, String, String, Span)> {
+    let Stmt::Assign {
+        target: LValue::Var(acc_var, _),
+        op: AssignOp::AddAssign,
+        value,
+        span,
+    } = stmt
+    else {
+        return None;
+    };
+    let (tbl, col, _) = extract_table_sum_expr(value)?;
+    Some((acc_var.clone(), tbl, col, *span))
 }
 
 fn extract_const_gpu_map(stmt: &Stmt) -> Option<(String, String, i128, i128, Span)> {
@@ -985,17 +1312,52 @@ fn make_map_reduce_expr(tbl: &str, col: &str, mul: i128, add: i128, span: Span) 
     }
 }
 
-/// Z3-Proven Closed-Form Loop Synthesis:
-/// Proves by induction in Z3 that `while i (<|<=) n { acc += k*i + c; i += 1; }` (starting at i=0)
-/// is mathematically equivalent to an O(1) closed-form polynomial, eliminating millions of iterations!
+/// Z3-Proven Closed-Form Loop Synthesis (O(n) & O(n^2) -> O(1)):
+/// Supports:
+///   1. Affine & Quadratic loops: `while i (<|<=) n { acc += a2*i*i + a1*i + a0; i += 1; }`
+///      and `for i in 0..n { acc += a2*i*i + a1*i + a0; }`
+///   2. Nested O(n^2) triangular & rectangular loops (after inner loop synthesis):
+///      `while i < n { let mut j = 0; <synthesized inner if j_lim > 0 { acc += ...; j = ... }>; i += 1; }`
+///
+/// Every closed-form polynomial is inductively verified by Z3 before replacing the loop!
 fn try_synthesize_closed_form_loop(stmt: &Stmt, prev_stmts: &[Stmt]) -> Option<Vec<Stmt>> {
+    // Handle `for i in 0..n { acc += poly(i); }` directly!
+    if let Stmt::ForRange {
+        var,
+        start: Expr::IntLit(0, _),
+        end,
+        body,
+        span,
+    } = stmt
+    {
+        if body.tail.is_some() || body.stmts.len() != 1 {
+            return None;
+        }
+        let Stmt::Assign {
+            target: LValue::Var(acc_var, _),
+            op: AssignOp::AddAssign,
+            value,
+            ..
+        } = &body.stmts[0]
+        else {
+            return None;
+        };
+        if acc_var == var || expr_mentions_var(end, var) || expr_mentions_var(end, acc_var) {
+            return None;
+        }
+        if let Some((a2, a1, a0)) = match_poly2_in_var(value, var) {
+            return build_poly2_closed_form(acc_var, None, end, false, a2, a1, a0, *span);
+        }
+        return None;
+    }
+
     let Stmt::While {
         cond, body, span, ..
     } = stmt
     else {
         return None;
     };
-    if body.tail.is_some() || body.stmts.len() != 2 {
+    if body.tail.is_some() {
         return None;
     }
 
@@ -1050,124 +1412,344 @@ fn try_synthesize_closed_form_loop(stmt: &Stmt, prev_stmts: &[Stmt]) -> Option<V
         return None;
     }
 
-    let (acc_var, coeff_k, const_c) = extract_linear_accum(&body.stmts[0], &body.stmts[1], &i_var)
-        .or_else(|| extract_linear_accum(&body.stmts[1], &body.stmts[0], &i_var))?;
-
-    if acc_var == i_var
-        || expr_mentions_var(&limit_expr, &i_var)
-        || expr_mentions_var(&limit_expr, &acc_var)
-    {
-        return None;
+    // Case A: Single-level linear/quadratic loop (`body.stmts.len() == 2`)
+    if body.stmts.len() == 2 {
+        let (acc_var, a2, a1, a0) = extract_poly2_accum(&body.stmts[0], &body.stmts[1], &i_var)
+            .or_else(|| extract_poly2_accum(&body.stmts[1], &body.stmts[0], &i_var))?;
+        if acc_var == i_var
+            || expr_mentions_var(&limit_expr, &i_var)
+            || expr_mentions_var(&limit_expr, &acc_var)
+        {
+            return None;
+        }
+        return build_poly2_closed_form(
+            &acc_var,
+            Some(&i_var),
+            &limit_expr,
+            inclusive,
+            a2,
+            a1,
+            a0,
+            *span,
+        );
     }
 
-    // Inductive Hoare Proof in Z3 via persistent daemon!
-    let z3_script = format!(
-        "(declare-const m Int)\n\
-         (assert (>= m 0))\n\
-         (define-fun F ((x Int)) Int (+ (* {k} (div (* x (- x 1)) 2)) (* {c} x)))\n\
-         (assert (not (and (= (F 0) 0) (= (+ (F m) (+ (* {k} m) {c})) (F (+ m 1))))))\n\
-         (check-sat)\n",
-        k = smt_int(coeff_k),
-        c = smt_int(const_c)
-    );
+    // Case B: Nested O(n^2) loop whose inner loop was just synthesized into:
+    //   `[Let j = 0, If(inner_lim > 0, { acc += delta(i); j = inner_lim }), i += 1]`
+    if body.stmts.len() == 3 {
+        let is_inc = matches!(
+            &body.stmts[2],
+            Stmt::Assign {
+                target: LValue::Var(v, _),
+                op: AssignOp::AddAssign,
+                value: Expr::IntLit(1, _),
+                ..
+            } if v == &i_var
+        );
+        let Stmt::Let {
+            name: j_var,
+            value: Expr::IntLit(0, _),
+            ..
+        } = &body.stmts[0]
+        else {
+            return None;
+        };
+        let Stmt::If {
+            cond:
+                Expr::Binary {
+                    op: BinOp::Gt,
+                    lhs: inner_lim,
+                    rhs: inner_zero,
+                    ..
+                },
+            then_blk,
+            else_blk: None,
+            ..
+        } = &body.stmts[1]
+        else {
+            return None;
+        };
+        if !is_inc
+            || !matches!(inner_zero.as_ref(), Expr::IntLit(0, _))
+            || then_blk.stmts.len() != 2
+        {
+            return None;
+        }
+        let Stmt::Assign {
+            target: LValue::Var(acc_var, _),
+            op: AssignOp::AddAssign,
+            value: delta_expr,
+            ..
+        } = &then_blk.stmts[0]
+        else {
+            return None;
+        };
+        if acc_var == &i_var
+            || acc_var == j_var
+            || expr_mentions_var(&limit_expr, &i_var)
+            || expr_mentions_var(&limit_expr, acc_var)
+        {
+            return None;
+        }
+
+        // B1: Triangular nested loop `j < i` with `delta = c * i` (i.e. inner `acc += c`) -> poly2!
+        if matches!(inner_lim.as_ref(), Expr::Var(v, _) if v == &i_var) {
+            if let Some((a2, a1, a0)) = match_poly2_in_var(delta_expr, &i_var) {
+                if a0 == 0 {
+                    // Since delta(0) == 0, `if i > 0 { acc += delta(i) }` holds for i=0 too!
+                    return build_poly2_closed_form(
+                        acc_var,
+                        Some(&i_var),
+                        &limit_expr,
+                        inclusive,
+                        a2,
+                        a1,
+                        0,
+                        *span,
+                    );
+                }
+            }
+            // B2: Triangular nested loop `j < i` with `delta = ((i * (i - 1)) >> 1)` (inner `acc += j`)!
+            // Sum_{i=0}^{m-1} i*(i-1)/2 = m*(m-1)*(m-2)/6!
+            if is_triangular_in_var(delta_expr, &i_var) {
+                let z3_script = "(declare-const m Int)\n\
+                    (assert (>= m 0))\n\
+                    (define-fun G ((x Int)) Int (div (* (* x (- x 1)) (- x 2)) 6))\n\
+                    (assert (not (and (= (G 0) 0) (= (+ (G m) (div (* m (- m 1)) 2)) (G (+ m 1))))))\n\
+                    (check-sat)\n";
+                if !run_z3_unsat(z3_script) {
+                    return None;
+                }
+                let s = *span;
+                let m_expr = make_m_expr(&limit_expr, inclusive, s);
+                let m1 = bin(BinOp::Sub, m_expr.clone(), Expr::IntLit(1, s), s);
+                let m2 = bin(BinOp::Sub, m_expr.clone(), Expr::IntLit(2, s), s);
+                let cubic = bin(
+                    BinOp::Div,
+                    bin(BinOp::Mul, bin(BinOp::Mul, m_expr.clone(), m1, s), m2, s),
+                    Expr::IntLit(6, s),
+                    s,
+                );
+                return Some(vec![
+                    Stmt::If {
+                        cond: bin(BinOp::Gt, m_expr.clone(), Expr::IntLit(2, s), s),
+                        then_blk: Block {
+                            stmts: vec![Stmt::Assign {
+                                target: LValue::Var(acc_var.clone(), s),
+                                op: AssignOp::AddAssign,
+                                value: cubic,
+                                span: s,
+                            }],
+                            tail: None,
+                            span: s,
+                        },
+                        else_blk: None,
+                        span: s,
+                    },
+                    Stmt::If {
+                        cond: bin(BinOp::Gt, m_expr.clone(), Expr::IntLit(0, s), s),
+                        then_blk: Block {
+                            stmts: vec![Stmt::Assign {
+                                target: LValue::Var(i_var, s),
+                                op: AssignOp::Assign,
+                                value: m_expr,
+                                span: s,
+                            }],
+                            tail: None,
+                            span: s,
+                        },
+                        else_blk: None,
+                        span: s,
+                    },
+                ]);
+            }
+        }
+
+        // B3: Rectangular nested loop where `inner_lim` & `delta_expr` are independent of `i` and `acc`:
+        // Sum_{i=0}^{m-1} delta = m * delta (guarded by `m > 0 && inner_lim > 0`)!
+        if !expr_mentions_var(inner_lim, &i_var)
+            && !expr_mentions_var(inner_lim, acc_var)
+            && !expr_mentions_var(delta_expr, &i_var)
+            && !expr_mentions_var(delta_expr, acc_var)
+            && !expr_mentions_var(delta_expr, j_var)
+        {
+            let z3_script = "(declare-const m Int)\n\
+                (declare-const d Int)\n\
+                (assert (>= m 0))\n\
+                (define-fun R ((x Int)) Int (* x d))\n\
+                (assert (not (and (= (R 0) 0) (= (+ (R m) d) (R (+ m 1))))))\n\
+                (check-sat)\n";
+            if !run_z3_unsat(z3_script) {
+                return None;
+            }
+            let s = *span;
+            let m_expr = make_m_expr(&limit_expr, inclusive, s);
+            let total_delta = bin(BinOp::Mul, m_expr.clone(), delta_expr.clone(), s);
+            return Some(vec![Stmt::If {
+                cond: bin(BinOp::Gt, m_expr.clone(), Expr::IntLit(0, s), s),
+                then_blk: Block {
+                    stmts: vec![
+                        Stmt::If {
+                            cond: bin(BinOp::Gt, (**inner_lim).clone(), Expr::IntLit(0, s), s),
+                            then_blk: Block {
+                                stmts: vec![Stmt::Assign {
+                                    target: LValue::Var(acc_var.clone(), s),
+                                    op: AssignOp::AddAssign,
+                                    value: total_delta,
+                                    span: s,
+                                }],
+                                tail: None,
+                                span: s,
+                            },
+                            else_blk: None,
+                            span: s,
+                        },
+                        Stmt::Assign {
+                            target: LValue::Var(i_var, s),
+                            op: AssignOp::Assign,
+                            value: m_expr,
+                            span: s,
+                        },
+                    ],
+                    tail: None,
+                    span: s,
+                },
+                else_blk: None,
+                span: s,
+            }]);
+        }
+    }
+
+    None
+}
+
+fn bin(op: BinOp, lhs: Expr, rhs: Expr, span: Span) -> Expr {
+    Expr::Binary {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        span,
+    }
+}
+
+fn make_m_expr(limit_expr: &Expr, inclusive: bool, s: Span) -> Expr {
+    if inclusive {
+        bin(BinOp::Add, limit_expr.clone(), Expr::IntLit(1, s), s)
+    } else {
+        limit_expr.clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_poly2_closed_form(
+    acc_var: &str,
+    i_var_opt: Option<&str>,
+    limit_expr: &Expr,
+    inclusive: bool,
+    a2: i128,
+    a1: i128,
+    a0: i128,
+    s: Span,
+) -> Option<Vec<Stmt>> {
+    // Inductive Hoare Proof in Z3 via multi-core persistent daemon pool!
+    let z3_script = if a2 == 0 {
+        format!(
+            "(declare-const m Int)\n\
+             (assert (>= m 0))\n\
+             (define-fun F ((x Int)) Int (+ (* {k} (div (* x (- x 1)) 2)) (* {c} x)))\n\
+             (assert (not (and (= (F 0) 0) (= (+ (F m) (+ (* {k} m) {c})) (F (+ m 1))))))\n\
+             (check-sat)\n",
+            k = smt_int(a1),
+            c = smt_int(a0)
+        )
+    } else {
+        format!(
+            "(declare-const m Int)\n\
+             (assert (>= m 0))\n\
+             (define-fun F ((x Int)) Int (+ (* {q} (div (* (* x (- x 1)) (- (* 2 x) 1)) 6)) (+ (* {k} (div (* x (- x 1)) 2)) (* {c} x))))\n\
+             (assert (not (and (= (F 0) 0) (= (+ (F m) (+ (* {q} (* m m)) (+ (* {k} m) {c}))) (F (+ m 1))))))\n\
+             (check-sat)\n",
+            q = smt_int(a2),
+            k = smt_int(a1),
+            c = smt_int(a0)
+        )
+    };
     if !run_z3_unsat(&z3_script) {
         return None;
     }
 
-    let s = *span;
-    let m_expr = if inclusive {
-        Expr::Binary {
-            op: BinOp::Add,
-            lhs: Box::new(limit_expr.clone()),
-            rhs: Box::new(Expr::IntLit(1, s)),
-            span: s,
-        }
-    } else {
-        limit_expr.clone()
-    };
+    let m_expr = make_m_expr(limit_expr, inclusive, s);
+    let mut terms: Vec<Expr> = Vec::new();
 
-    let tri_expr = if coeff_k != 0 {
-        let m_minus_1 = Expr::Binary {
-            op: BinOp::Sub,
-            lhs: Box::new(m_expr.clone()),
-            rhs: Box::new(Expr::IntLit(1, s)),
-            span: s,
-        };
-        let prod = Expr::Binary {
-            op: BinOp::Mul,
-            lhs: Box::new(m_expr.clone()),
-            rhs: Box::new(m_minus_1),
-            span: s,
-        };
-        let half = Expr::Binary {
-            op: BinOp::Shr,
-            lhs: Box::new(prod),
-            rhs: Box::new(Expr::IntLit(1, s)),
-            span: s,
-        };
-        if coeff_k == 1 {
-            Some(half)
+    if a2 != 0 {
+        let m1 = bin(BinOp::Sub, m_expr.clone(), Expr::IntLit(1, s), s);
+        let two_m_1 = bin(
+            BinOp::Sub,
+            bin(BinOp::Mul, Expr::IntLit(2, s), m_expr.clone(), s),
+            Expr::IntLit(1, s),
+            s,
+        );
+        let sum_sq = bin(
+            BinOp::Div,
+            bin(
+                BinOp::Mul,
+                bin(BinOp::Mul, m_expr.clone(), m1, s),
+                two_m_1,
+                s,
+            ),
+            Expr::IntLit(6, s),
+            s,
+        );
+        terms.push(if a2 == 1 {
+            sum_sq
         } else {
-            Some(Expr::Binary {
-                op: BinOp::Mul,
-                lhs: Box::new(Expr::IntLit(coeff_k, s)),
-                rhs: Box::new(half),
-                span: s,
-            })
-        }
-    } else {
-        None
-    };
+            bin(BinOp::Mul, Expr::IntLit(a2, s), sum_sq, s)
+        });
+    }
 
-    let lin_expr = if const_c != 0 {
-        if const_c == 1 {
-            Some(m_expr.clone())
+    if a1 != 0 {
+        let m1 = bin(BinOp::Sub, m_expr.clone(), Expr::IntLit(1, s), s);
+        let prod = bin(BinOp::Mul, m_expr.clone(), m1, s);
+        let half = bin(BinOp::Shr, prod, Expr::IntLit(1, s), s);
+        terms.push(if a1 == 1 {
+            half
         } else {
-            Some(Expr::Binary {
-                op: BinOp::Mul,
-                lhs: Box::new(Expr::IntLit(const_c, s)),
-                rhs: Box::new(m_expr.clone()),
-                span: s,
-            })
-        }
-    } else {
-        None
-    };
+            bin(BinOp::Mul, Expr::IntLit(a1, s), half, s)
+        });
+    }
 
-    let delta_expr = match (tri_expr, lin_expr) {
-        (Some(t), Some(l)) => Expr::Binary {
-            op: BinOp::Add,
-            lhs: Box::new(t),
-            rhs: Box::new(l),
+    if a0 != 0 {
+        terms.push(if a0 == 1 {
+            m_expr.clone()
+        } else {
+            bin(BinOp::Mul, Expr::IntLit(a0, s), m_expr.clone(), s)
+        });
+    }
+
+    let delta_expr = terms
+        .into_iter()
+        .reduce(|acc, t| bin(BinOp::Add, acc, t, s))
+        .unwrap_or(Expr::IntLit(0, s));
+
+    let mut body_stmts = vec![Stmt::Assign {
+        target: LValue::Var(acc_var.to_string(), s),
+        op: AssignOp::AddAssign,
+        value: delta_expr,
+        span: s,
+    }];
+    if let Some(iv) = i_var_opt {
+        body_stmts.push(Stmt::Assign {
+            target: LValue::Var(iv.to_string(), s),
+            op: AssignOp::Assign,
+            value: m_expr.clone(),
             span: s,
-        },
-        (Some(t), None) => t,
-        (None, Some(l)) => l,
-        (None, None) => Expr::IntLit(0, s),
-    };
+        });
+    }
 
     Some(vec![Stmt::If {
-        cond: Expr::Binary {
-            op: BinOp::Gt,
-            lhs: Box::new(m_expr.clone()),
-            rhs: Box::new(Expr::IntLit(0, s)),
-            span: s,
-        },
+        cond: bin(BinOp::Gt, m_expr, Expr::IntLit(0, s), s),
         then_blk: Block {
-            stmts: vec![
-                Stmt::Assign {
-                    target: LValue::Var(acc_var, s),
-                    op: AssignOp::AddAssign,
-                    value: delta_expr,
-                    span: s,
-                },
-                Stmt::Assign {
-                    target: LValue::Var(i_var, s),
-                    op: AssignOp::Assign,
-                    value: m_expr,
-                    span: s,
-                },
-            ],
+            stmts: body_stmts,
             tail: None,
             span: s,
         },
@@ -1176,11 +1758,46 @@ fn try_synthesize_closed_form_loop(stmt: &Stmt, prev_stmts: &[Stmt]) -> Option<V
     }])
 }
 
-fn extract_linear_accum(
+fn is_triangular_in_var(e: &Expr, var: &str) -> bool {
+    // Matches `((var * (var - 1)) >> 1)` emitted by inner closed-form synthesis!
+    let Expr::Binary {
+        op: BinOp::Shr,
+        lhs,
+        rhs,
+        ..
+    } = e
+    else {
+        return false;
+    };
+    if !matches!(rhs.as_ref(), Expr::IntLit(1, _)) {
+        return false;
+    }
+    let Expr::Binary {
+        op: BinOp::Mul,
+        lhs: ml,
+        rhs: mr,
+        ..
+    } = lhs.as_ref()
+    else {
+        return false;
+    };
+    matches!(ml.as_ref(), Expr::Var(v, _) if v == var)
+        && matches!(
+            mr.as_ref(),
+            Expr::Binary {
+                op: BinOp::Sub,
+                lhs: sl,
+                rhs: sr,
+                ..
+            } if matches!(sl.as_ref(), Expr::Var(v, _) if v == var) && matches!(sr.as_ref(), Expr::IntLit(1, _))
+        )
+}
+
+fn extract_poly2_accum(
     acc_stmt: &Stmt,
     inc_stmt: &Stmt,
     i_var: &str,
-) -> Option<(String, i128, i128)> {
+) -> Option<(String, i128, i128, i128)> {
     let is_inc = matches!(
         inc_stmt,
         Stmt::Assign {
@@ -1202,50 +1819,58 @@ fn extract_linear_accum(
     else {
         return None;
     };
-    let (k, c) = match_affine_in_var(value, i_var)?;
-    if k < 0 || c < 0 {
+    let (a2, a1, a0) = match_poly2_in_var(value, i_var)?;
+    if a2 < 0 || a1 < 0 || a0 < 0 {
         return None;
     }
-    Some((acc_var.clone(), k, c))
+    Some((acc_var.clone(), a2, a1, a0))
 }
 
-fn match_affine_in_var(e: &Expr, var: &str) -> Option<(i128, i128)> {
+fn match_poly2_in_var(e: &Expr, var: &str) -> Option<(i128, i128, i128)> {
     match e {
-        Expr::Var(v, _) if v == var => Some((1, 0)),
-        Expr::IntLit(c, _) => Some((0, *c)),
+        Expr::Var(v, _) if v == var => Some((0, 1, 0)),
+        Expr::IntLit(c, _) => Some((0, 0, *c)),
         Expr::Binary {
             op: BinOp::Mul,
             lhs,
             rhs,
             ..
-        } => match (lhs.as_ref(), rhs.as_ref()) {
-            (Expr::Var(v, _), Expr::IntLit(k, _)) | (Expr::IntLit(k, _), Expr::Var(v, _))
-                if v == var =>
-            {
-                Some((*k, 0))
+        } => {
+            let (p2, p1, p0) = match_poly2_in_var(lhs, var)?;
+            let (q2, q1, q0) = match_poly2_in_var(rhs, var)?;
+            // Reject degree > 2
+            if (p2 != 0 && (q2 != 0 || q1 != 0)) || (q2 != 0 && p1 != 0) {
+                return None;
             }
-            _ => None,
-        },
+            let c2 = p2 * q0 + p1 * q1 + p0 * q2;
+            let c1 = p1 * q0 + p0 * q1;
+            let c0 = p0 * q0;
+            Some((c2, c1, c0))
+        }
         Expr::Binary {
             op: BinOp::Shl,
             lhs,
             rhs,
             ..
-        } => match (lhs.as_ref(), rhs.as_ref()) {
-            (Expr::Var(v, _), Expr::IntLit(sh, _)) if v == var && (0..=30).contains(sh) => {
-                Some((1i128 << (*sh as u32), 0))
+        } => {
+            let (a2, a1, a0) = match_poly2_in_var(lhs, var)?;
+            if let Expr::IntLit(sh, _) = rhs.as_ref() {
+                if (0..=30).contains(sh) {
+                    let mul = 1i128 << (*sh as u32);
+                    return Some((a2 * mul, a1 * mul, a0 * mul));
+                }
             }
-            _ => None,
-        },
+            None
+        }
         Expr::Binary {
             op: BinOp::Add,
             lhs,
             rhs,
             ..
         } => {
-            let (k1, c1) = match_affine_in_var(lhs, var)?;
-            let (k2, c2) = match_affine_in_var(rhs, var)?;
-            Some((k1 + k2, c1 + c2))
+            let (a2, a1, a0) = match_poly2_in_var(lhs, var)?;
+            let (b2, b1, b0) = match_poly2_in_var(rhs, var)?;
+            Some((a2 + b2, a1 + b1, a0 + b0))
         }
         _ => None,
     }

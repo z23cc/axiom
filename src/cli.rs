@@ -32,7 +32,7 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v1.1 — AI-Native, Proof-Carrying, HyperSpeed Zero-Cost Effect + GPU Tensor + Self-Hosting Language
+        "Axiom v1.2 — AI-Native, Proof-Carrying, Mach-1000 HyperSpeed Zero-Cost Effect + GPU Tensor + Self-Hosting Language
 
 USAGE:
   axiom check     <file.ax|dir> [--json] [--incremental]
@@ -298,11 +298,13 @@ pub fn run() {
                             res.compile_us as f64 / 1000.0
                         );
                         println!(
-                            "  Instructions: {} | Mach-O: {} bytes | Z3 closed-form loops: {} | @memo caches: {}",
+                            "  Instructions: {} | Mach-O: {} bytes | Z3 O(1) loops: {} | auto-@memo: {} | inlined: {} | fn-cache hits: {}",
                             res.insn_count,
                             res.macho_bytes,
                             res.opt_stats.closed_form_loops_synthesized,
-                            res.memo_fn_count
+                            res.opt_stats.auto_memoized_fns,
+                            res.inlined_calls,
+                            res.fn_cache_hits
                         );
                         if run_after {
                             println!("--- Running direct ARM64 binary ---");
@@ -373,9 +375,11 @@ pub fn run() {
                         res.guarded_overflow_checks
                     );
                     println!(
-                        "  E-Graph Optimizer: {} exprs simplified | {} closed-form O(1) loops | {} GPU kernels fused | {} map-reduce fusions | {} Z3 validations | Metal shaders: [{}]",
+                        "  E-Graph Optimizer: {} exprs | {} O(1) loops | {} auto-@memo | {} auto-GPU loops | {} GPU fusions | {} map-reduce | {} Z3 proofs | Metal: [{}]",
                         res.opt_stats.exprs_optimized,
                         res.opt_stats.closed_form_loops_synthesized,
+                        res.opt_stats.auto_memoized_fns,
+                        res.opt_stats.auto_gpu_loops_offloaded,
                         res.opt_stats.gpu_kernels_fused,
                         res.opt_stats.map_reduce_fusions,
                         res.opt_stats.translation_validations_proven,
