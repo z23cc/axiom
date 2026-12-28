@@ -1,7 +1,9 @@
-//! Execution engines: deterministic virtual world interpreter, Tier 2 simulator, ACID SQLite store, and HTTP/RPC server.
+//! Execution engines: deterministic virtual world interpreter, Tier 2 simulator,
+//! distributed cluster chaos simulator, ACID SQLite store, and HTTP/RPC server.
+pub mod cluster_sim;
 pub mod durable_sqlite;
 pub mod interpreter;
 pub mod server;
 pub mod sim;
 
-pub use interpreter::{Interpreter, RuntimeFault, Value, VirtualWorld};
+pub use interpreter::{Interpreter, NetMessage, RuntimeFault, Value, VirtualWorld};

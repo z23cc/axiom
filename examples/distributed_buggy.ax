@@ -1,0 +1,39 @@
+module distributed_buggy
+
+// Naive NON-IDEMPOTENT replicated bank ledger!
+// Under packet duplication (which happens constantly on real networks),
+// node 1 credits the same transfer twice -> creates money out of thin air!
+// Run `axiom cluster-sim examples/distributed_buggy.ax` to catch & shrink to 2 steps.
+table LocalVault {
+    balance: u64,
+}
+
+fn expected_cluster_sum(num_nodes: u64) -> u64 {
+    num_nodes * 1000
+}
+
+fn on_init(node: u64, num_nodes: u64)
+    uses { LocalVault, Net }
+{
+    let k = LocalVault.insert(1000);
+    if node == 0 && num_nodes > 1 {
+        // Debit 100 locally and send transfer message (kind=1, amount=100) to node 1
+        LocalVault[k].balance -= 100;
+        Net.send(1, 1, 100, 1001);
+    }
+}
+
+fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64)
+    uses { LocalVault }
+{
+    // BUG: ignores `msg_id` deduplication! Duplicate packet double-credits!
+    if kind == 1 {
+        LocalVault[0].balance += payload;
+    }
+}
+
+fn node_metric(node: u64) -> u64
+    uses { LocalVault }
+{
+    LocalVault[0].balance
+}

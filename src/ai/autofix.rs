@@ -149,6 +149,28 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
             }
         }
 
+        // Pass D: Automatic Inductive Loop Invariant Synthesis (Postcondition Generalization + Z3 Proof!)
+        if !changed {
+            let fallback_fn = report
+                .tier1
+                .iter()
+                .find(|v| {
+                    v.status == VerifyStatus::FallbackSim
+                        && v.note
+                            .as_deref()
+                            .map(|n| n.contains("loop without"))
+                            .unwrap_or(false)
+                })
+                .map(|v| v.fn_name.clone());
+            if let Some(fname) = fallback_fn {
+                if let Some((new_src, desc)) = synthesize_loop_invariants(&m, &fname) {
+                    applied_fixes.push(desc);
+                    cur_src = new_src;
+                    changed = true;
+                }
+            }
+        }
+
         if !changed {
             break;
         }
@@ -404,4 +426,121 @@ fn synthesize_overflow_guard(m: &mut Module, fn_name: &str, fault: &str) -> Opti
     }
 
     None
+}
+
+/// Automatic Inductive Loop Invariant Inference via Dijkstra/Gries Postcondition Generalization!
+/// Inspects `while i < n` + function `ensures |res| { P(res, n) }` + tail accumulator `acc`,
+/// generates candidate inductive invariants `[i <= n, P(acc, i)]`, and verifies them with Z3!
+fn synthesize_loop_invariants(m: &Module, fn_name: &str) -> Option<(String, String)> {
+    let f = m.items.iter().find_map(|it| match it {
+        Item::Fn(f) if f.name == fn_name => Some(f),
+        _ => None,
+    })?;
+    if f.ensures.is_empty() {
+        return None;
+    }
+
+    // Identify the accumulator variable (from tail expr `acc` or return stmt)
+    let acc_var = match f.body.tail.as_deref() {
+        Some(Expr::Var(n, _)) => n.clone(),
+        _ => return None,
+    };
+
+    // Find first `while` loop without invariants
+    let (loop_idx, counter_var, bound_var) =
+        f.body.stmts.iter().enumerate().find_map(|(idx, s)| {
+            if let Stmt::While {
+                cond:
+                    Expr::Binary {
+                        op: BinOp::Lt,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                invariants,
+                ..
+            } = s
+            {
+                if invariants.is_empty() {
+                    if let (Expr::Var(c, _), Expr::Var(b, _)) = (lhs.as_ref(), rhs.as_ref()) {
+                        return Some((idx, c.clone(), b.clone()));
+                    }
+                }
+            }
+            None
+        })?;
+
+    // Build candidate invariant list:
+    //   1. `counter <= bound`
+    //   2. Every `ensures` clause with `ensures_bind -> acc_var` and `bound_var -> counter_var`
+    let mut candidate_invs = Vec::new();
+    let bound_inv = Expr::Binary {
+        op: BinOp::Le,
+        lhs: Box::new(Expr::Var(counter_var.clone(), Span::default())),
+        rhs: Box::new(Expr::Var(bound_var.clone(), Span::default())),
+        span: Span::default(),
+    };
+    candidate_invs.push(bound_inv);
+
+    for ens in &f.ensures {
+        let mut generalized = ens.clone();
+        if let Some(ref bind) = f.ensures_bind {
+            subst_var_in_expr(&mut generalized, bind, &acc_var);
+        }
+        subst_var_in_expr(&mut generalized, &bound_var, &counter_var);
+        candidate_invs.push(generalized);
+    }
+
+    let mut trial_mod = m.clone();
+    if let Some(tf) = find_fn_mut(&mut trial_mod, fn_name) {
+        if let Some(Stmt::While { invariants, .. }) = tf.body.stmts.get_mut(loop_idx) {
+            *invariants = candidate_invs.clone();
+        }
+    }
+
+    let trial_src = fmt::format_module(&trial_mod);
+    let check = acp::analyze_source(&trial_src).ok()?;
+    let proved = check
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == fn_name)
+        .map(|v| v.status == VerifyStatus::Proven)
+        .unwrap_or(false);
+
+    if proved {
+        let inv_str: Vec<String> = candidate_invs.iter().map(fmt::format_expr).collect();
+        let desc = format!(
+            "[Tier 1 Auto-Invariant] Inferred & Z3-proved inductive loop invariant {{ {} }} in `fn {}`",
+            inv_str.join(", "),
+            fn_name
+        );
+        Some((trial_src, desc))
+    } else {
+        None
+    }
+}
+
+fn subst_var_in_expr(e: &mut Expr, from: &str, to: &str) {
+    match e {
+        Expr::Var(n, _) => {
+            if n == from {
+                *n = to.to_string();
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::Old(expr, _)
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. } => subst_var_in_expr(expr, from, to),
+        Expr::Binary { lhs, rhs, .. } => {
+            subst_var_in_expr(lhs, from, to);
+            subst_var_in_expr(rhs, from, to);
+        }
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+            for a in args {
+                subst_var_in_expr(&mut a.expr, from, to);
+            }
+        }
+        _ => {}
+    }
 }

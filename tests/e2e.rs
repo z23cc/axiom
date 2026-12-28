@@ -1,12 +1,13 @@
 use axiom::acp;
 use axiom::autofix::auto_fix_source;
 use axiom::bench;
+use axiom::cluster_sim::{simulate_cluster, ChaosConfig};
 use axiom::codegen_llvm::{compile_to_native, emit_llvm_ir};
 use axiom::codegen_wasm::emit_wasm_module;
 use axiom::compare_bench;
 use axiom::csg::SemanticGraph;
 use axiom::durable_sqlite::SqliteStore;
-use axiom::egraph::{optimize_expr_egraph, optimize_module};
+use axiom::egraph::{optimize_expr_egraph, optimize_module, verify_gpu_fusion_z3};
 use axiom::fmt;
 use axiom::incremental::IncrementalDb;
 use axiom::parser::parse_module;
@@ -799,6 +800,95 @@ fn leak(x: i64) -> i64 uses { Ffi, AuditLog } {
         "expected INFO_FLOW_TAINTED_SINK, got: {:?}",
         bad_rep.tier0.diagnostics
     );
+}
+
+#[test]
+fn egraph_z3_translation_validation_proves_valid_and_rejects_unsound_rewrites() {
+    // Valid fusion: (x * 2 + 10) * 3 + 5 == x * 6 + 35 -> Z3 proves unsat (valid!)
+    assert!(verify_gpu_fusion_z3(2, 10, 3, 5, 6, 35));
+    // Unsound buggy fusion: x * 6 + 36 -> Z3 catches mismatch and rejects!
+    assert!(!verify_gpu_fusion_z3(2, 10, 3, 5, 6, 36));
+
+    // Also verify `optimize_module` records Z3 translation validation counts
+    let src = r#"module tv_test
+table T { v: u64 }
+fn f(k: u64, a: u64, b: u64) -> u64 uses { T } {
+    T.add_all(v, 10);
+    T.map_gpu(v, 2, 5);
+    (k * a) + (k * b)
+}
+"#;
+    let mut m = parse_module(src).unwrap();
+    let stats = optimize_module(&mut m);
+    assert!(stats.translation_validations_proven >= 2);
+}
+
+#[test]
+fn autofix_infers_and_z3_proves_loop_invariant_automatically() {
+    // Input has ZERO `invariant { ... }` annotations!
+    let src = include_str!("../examples/auto_invariant_loop.ax");
+    let before = acp::analyze_source(src).unwrap();
+    assert_eq!(before.tier1[0].status, VerifyStatus::FallbackSim);
+
+    let rep = auto_fix_source(src).expect("auto_fix loop invariant");
+    assert!(
+        rep.fully_proven,
+        "auto_fix must infer & prove loop invariant in Z3: {:?}\n{}",
+        rep.applied_fixes, rep.fixed_source
+    );
+    assert!(
+        rep.final_check.tier1[0].status == VerifyStatus::Proven,
+        "expected Proven after auto-invariant inference, got: {:?}",
+        rep.final_check.tier1[0]
+    );
+    assert!(rep.fixed_source.contains("invariant {"));
+}
+
+#[test]
+fn cluster_chaos_simulator_catches_and_shrinks_duplicate_bug_and_verifies_idempotent_fix() {
+    // 1. Buggy non-idempotent protocol -> chaos simulator catches duplicate credit & shrinks trace!
+    let buggy_src = include_str!("../examples/distributed_buggy.ax");
+    let buggy_mod = parse_module(buggy_src).unwrap();
+    let buggy_rep = simulate_cluster(
+        &buggy_mod,
+        ChaosConfig {
+            num_nodes: 3,
+            seeds: 100,
+            drop_pct: 10,
+            dup_pct: 35,
+            fixed_seed: None,
+        },
+    )
+    .expect("buggy cluster sim");
+    assert_eq!(buggy_rep.status, "CLUSTER_BUG_FOUND");
+    let fail = buggy_rep.failure.expect("failure expected");
+    assert!(fail.replay_seed.starts_with("sim://cluster:0x"));
+    assert!(fail.fault.contains("GLOBAL CONSERVATION VIOLATED"));
+    // Minimal shrunk schedule must be <= 2 delivery events (1 normal + 1 duplicate)!
+    assert!(
+        fail.shrunk_trace.len() <= 2,
+        "expected <= 2 shrunk steps, got {}: {:?}",
+        fail.shrunk_trace.len(),
+        fail.shrunk_trace
+    );
+
+    // 2. Fixed idempotent protocol -> survives 150 chaotic seeds (drops + duplicates + reorders) with 0 bugs!
+    let fixed_src = include_str!("../examples/distributed_idempotent.ax");
+    let fixed_mod = parse_module(fixed_src).unwrap();
+    let fixed_rep = simulate_cluster(
+        &fixed_mod,
+        ChaosConfig {
+            num_nodes: 3,
+            seeds: 150,
+            drop_pct: 15,
+            dup_pct: 30,
+            fixed_seed: None,
+        },
+    )
+    .expect("idempotent cluster sim");
+    assert_eq!(fixed_rep.status, "CLUSTER_VERIFIED");
+    assert!(fixed_rep.total_duplicates > 20);
+    assert!(fixed_rep.total_drops > 10);
 }
 
 fn serde_esc_path(p: &Path) -> String {

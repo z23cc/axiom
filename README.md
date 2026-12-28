@@ -5,7 +5,7 @@
 
 > **Human writes the Axioms (Intent, Boundaries, Policies). AI writes the Implementation. The Compiler Proves, Repairs, Splits & Accelerates the Rest.**
 
-**Axiom** is an experimental **AI-native, proof-carrying, multi-target programming language** (v0.5) designed to eliminate the structural bottlenecks of text-based systems and full-stack programming. Zero external Rust crate dependencies — built on pure Rust stdlib + native Z3, LLVM/Clang, Apple Metal, WebAssembly 1.0, and `libsqlite3`.
+**Axiom** is an experimental **AI-native, proof-carrying, multi-target programming language** (v0.6) designed to eliminate the structural bottlenecks of text-based systems and full-stack programming. Zero external Rust crate dependencies — built on pure Rust stdlib + native Z3, LLVM/Clang, Apple Metal, WebAssembly 1.0, and `libsqlite3`.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
@@ -15,7 +15,9 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
 - **Zero-Lifetime Memory & Security Safety (Tier 0)**: Mutable Value Semantics (`x: T`, `mut x: T`, `take x: T`), compile-time aliasing rejection, affine/linear `typestate` state machines (preventing double-spend), explicit typed effects (`uses`/`fails`), static Information-Flow Security (`Secret<owner, T>`, `Tainted<T>`, `audit declassify`), and `@server`/`@client` tier boundary verification.
 - **Modular Interprocedural & Inductive Loop Z3 Proofs (Tier 1)**: Path-sensitive symbolic execution + SMT Array theory for `table` columns + **Hoare Inductive Loop Invariants** (`while cond invariant { ... }`). Automatically proves `u64` overflow/underflow safety, call-site preconditions, loops for all inputs, and `requires`/`ensures` postconditions (`old(...)`), returning structured minimal counterexamples on failure.
-- **E-Graph Equality Saturation + GPU Kernel Fusion (`src/opt/egraph.rs`)**: Globally optimal algebraic simplification (e.g. `(k*a)+(k*b) -> k*(a+b)`) and automatic multi-stage GPU pipeline fusion (`add_all` + `map_gpu` + `sum` → single-pass zero-copy `map_reduce_sum_gpu`).
+- **Self-Verifying E-Graph Optimizer + GPU Kernel Fusion (`src/opt/egraph.rs`)**: Globally optimal algebraic simplification and multi-stage GPU pipeline fusion (`add_all` + `map_gpu` + `sum` → single-pass zero-copy `map_reduce_sum_gpu`), where **every rewrite is mathematically verified via Z3 Translation Validation** to eliminate compiler miscompilations.
+- **1-Command Auto-Repair, SyGuS Hole Synthesis & Automatic Loop Invariant Inference (`axiom fix`)**: Infers missing `uses`/`fails`, inserts `mut`/`take`, synthesizes Z3 overflow guards, synthesizes `?hole` expressions, AND **automatically infers & Z3-proves inductive `while` loop invariants** via postcondition generalization.
+- **Deterministic Distributed Cluster Chaos Simulator (`axiom cluster-sim` / MCP `axiom_cluster_sim`)**: FoundationDB/Antithesis-grade multi-node simulation injecting packet reordering, drops, and duplicates under `sim://cluster:0x...` seeds, checking global cluster invariants after every message delivery and delta-shrinking failing schedules down to the minimal 2-step causal trace.
 - **Custom `@gpu fn` → Apple Metal Shading Language (MSL) Compiler (`src/backend/codegen_metal.rs`)**: Write ordinary memory-safe, Z3-proven `@gpu fn` functions and execute them zero-copy over 16KB page-aligned Unified Memory SoA tables directly on **Apple Silicon Metal GPU** via `Table.gpu_apply`.
 - **Zero-Trust Safe FFI (`extern fn`)**: Call native C/Rust symbols directly via LLVM with zero runtime overhead, while Tier 0 automatically requires `uses { Ffi }` and wraps every foreign return value in `Tainted<T>` until explicitly validated by `sanitize(...)`.
 - **1-Command Auto-Repair & SyGuS Hole Synthesis (`axiom fix`)**: Automatically infers missing `uses`/`fails`, inserts missing `mut`/`take`, synthesizes Z3 overflow guards, and synthesizes `?hole` expressions until `✓ Proven (SMT_T1)`.
@@ -84,8 +86,15 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 ### Commands
 
 ```bash
-# Run all 23 end-to-end tests
+# Run all 26 end-to-end tests
 cargo test -- --nocapture
+
+# Automatically infer & Z3-prove loop invariants from ZERO hand-written annotations
+cargo run --release -- fix examples/auto_invariant_loop.ax
+
+# Catch & shrink a distributed duplicate-packet bug to 2 steps, then verify the idempotent fix
+cargo run --release -- cluster-sim examples/distributed_buggy.ax
+cargo run --release -- cluster-sim examples/distributed_idempotent.ax
 
 # Compile & run Z3-proven custom `@gpu fn` -> Apple Metal Shader + E-Graph fused map-reduce
 cargo run --release -- build examples/gpu_custom_shader.ax -o /tmp/axiom_gpu_shader --run

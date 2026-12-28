@@ -6,7 +6,9 @@
 //! into single zero-copy Metal compute kernels (`map_gpu` fusion + `map_reduce_sum_gpu`).
 
 use crate::ast::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Default)]
 pub struct OptStats {
@@ -15,6 +17,7 @@ pub struct OptStats {
     pub cost_after: usize,
     pub gpu_kernels_fused: usize,
     pub map_reduce_fusions: usize,
+    pub translation_validations_proven: usize,
 }
 
 type EId = usize;
@@ -420,7 +423,8 @@ fn lower_to_egraph(e: &Expr, eg: &mut EGraph) -> Option<EId> {
     }
 }
 
-/// Optimize a pure arithmetic expression using E-Graph equality saturation.
+/// Optimize a pure arithmetic expression using E-Graph equality saturation,
+/// validated for mathematical equivalence via Z3 Translation Validation.
 pub fn optimize_expr_egraph(expr: &Expr) -> Option<(Expr, usize, usize)> {
     // Only run on compound arithmetic expressions
     if !matches!(expr, Expr::Binary { .. }) {
@@ -431,10 +435,143 @@ pub fn optimize_expr_egraph(expr: &Expr) -> Option<(Expr, usize, usize)> {
     let root = lower_to_egraph(expr, &mut eg)?;
     eg.saturate();
     let (best_expr, after) = eg.extract(root, expr.span());
-    if after < before {
+    if after < before && verify_expr_equiv_z3(expr, &best_expr) {
         Some((best_expr, before, after))
     } else {
         None
+    }
+}
+
+/// Self-Verifying Compiler: Z3 Translation Validation proving `orig == opt` for all inputs!
+pub fn verify_expr_equiv_z3(orig: &Expr, opt: &Expr) -> bool {
+    let mut vars = BTreeSet::new();
+    collect_expr_vars(orig, &mut vars);
+    collect_expr_vars(opt, &mut vars);
+    let Some(s1) = expr_to_smt(orig) else {
+        return false;
+    };
+    let Some(s2) = expr_to_smt(opt) else {
+        return false;
+    };
+    let mut script = String::from("(set-option :rlimit 1000000)\n");
+    for v in &vars {
+        script.push_str(&format!("(declare-const {} Int)\n", v));
+        script.push_str(&format!("(assert (>= {} 0))\n", v));
+    }
+    let mut divisors = Vec::new();
+    collect_divisors(orig, &mut divisors);
+    collect_divisors(opt, &mut divisors);
+    for d in divisors {
+        script.push_str(&format!("(assert (not (= {} 0)))\n", d));
+    }
+    script.push_str(&format!("(assert (not (= {} {})))\n(check-sat)\n", s1, s2));
+    run_z3_unsat(&script)
+}
+
+/// Z3 Translation Validation for GPU kernel fusion:
+/// proves ∀x: (x * m1 + a1) * m2 + a2 == x * new_m + new_a
+pub fn verify_gpu_fusion_z3(
+    m1: i128,
+    a1: i128,
+    m2: i128,
+    a2: i128,
+    new_m: i128,
+    new_a: i128,
+) -> bool {
+    let script = format!(
+        "(declare-const x Int)\n\
+         (assert (not (= (+ (* (+ (* x {}) {}) {}) {}) (+ (* x {}) {}))))\n\
+         (check-sat)\n",
+        smt_int(m1),
+        smt_int(a1),
+        smt_int(m2),
+        smt_int(a2),
+        smt_int(new_m),
+        smt_int(new_a)
+    );
+    run_z3_unsat(&script)
+}
+
+fn smt_int(v: i128) -> String {
+    if v < 0 {
+        format!("(- {})", v.unsigned_abs())
+    } else {
+        v.to_string()
+    }
+}
+
+fn collect_expr_vars(e: &Expr, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::Var(s, _) => {
+            out.insert(s.clone());
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_vars(lhs, out);
+            collect_expr_vars(rhs, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_divisors(e: &Expr, out: &mut Vec<String>) {
+    if let Expr::Binary { op, lhs, rhs, .. } = e {
+        collect_divisors(lhs, out);
+        collect_divisors(rhs, out);
+        if matches!(op, BinOp::Div | BinOp::Mod) {
+            if let Some(rs) = expr_to_smt(rhs) {
+                out.push(rs);
+            }
+        }
+    }
+}
+
+fn expr_to_smt(e: &Expr) -> Option<String> {
+    match e {
+        Expr::IntLit(v, _) => Some(smt_int(*v)),
+        Expr::Var(s, _) => Some(s.clone()),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let l = expr_to_smt(lhs)?;
+            let r = expr_to_smt(rhs)?;
+            let sym = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "div",
+                BinOp::Mod => "mod",
+                _ => return None,
+            };
+            Some(format!("({} {} {})", sym, l, r))
+        }
+        _ => None,
+    }
+}
+
+fn run_z3_unsat(script: &str) -> bool {
+    let z3_bin = if std::path::Path::new("/opt/homebrew/bin/z3").exists() {
+        "/opt/homebrew/bin/z3"
+    } else {
+        "z3"
+    };
+    let mut child = match Command::new(z3_bin)
+        .args(["-in", "-T:1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    match child.wait_with_output() {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .next()
+            .map(|l| l.trim() == "unsat")
+            .unwrap_or(false),
+        Err(_) => false,
     }
 }
 
@@ -503,9 +640,12 @@ fn optimize_block(blk: &mut Block, stats: &mut OptStats) {
                             (m1.checked_mul(m2), a1.checked_mul(m2))
                         {
                             if let Some(new_a) = prod_a.checked_add(a2) {
-                                *prev = make_gpu_map_stmt(&tbl1, &col1, new_m, new_a, span1);
-                                stats.gpu_kernels_fused += 1;
-                                continue;
+                                if verify_gpu_fusion_z3(m1, a1, m2, a2, new_m, new_a) {
+                                    *prev = make_gpu_map_stmt(&tbl1, &col1, new_m, new_a, span1);
+                                    stats.gpu_kernels_fused += 1;
+                                    stats.translation_validations_proven += 1;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -568,6 +708,7 @@ fn opt_expr_recursive(expr: &mut Expr, stats: &mut OptStats) {
         stats.exprs_optimized += 1;
         stats.cost_before += before;
         stats.cost_after += after;
+        stats.translation_validations_proven += 1;
         return;
     }
     match expr {

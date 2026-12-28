@@ -1,6 +1,9 @@
 use crate::acp;
 use crate::autofix::{auto_fix_source, render_autofix_json};
 use crate::bench;
+use crate::cluster_sim::{
+    render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
+};
 use crate::codegen_llvm::compile_to_native;
 use crate::codegen_wasm::emit_wasm_module;
 use crate::compare_bench;
@@ -36,8 +39,9 @@ USAGE:
   axiom studio  [--port 8080]                 (launch interactive zero-config Axiom Web Studio)
   axiom patch   <file.ax> --fn <name> (--hole <id> --expr <e> | --body <blk> | --guard <cond> --ret <e>) [--write] [--json]
   axiom run     <file.ax|dir> [--fn main] [--seed 0x1234] [--db ./durable.db]
-  axiom sim     <file.ax|dir> [--seeds 300] [--seed 0x1234] [--json]
-  axiom slice   <file.ax|dir> <symbol> [--budget 500] [--json]
+  axiom sim         <file.ax|dir> [--seeds 300] [--seed 0x1234] [--json]
+  axiom cluster-sim <file.ax|dir> [--nodes 3] [--seeds 150] [--drop-pct 15] [--dup-pct 20] [--seed 0x...] [--json]
+  axiom slice       <file.ax|dir> <symbol> [--budget 500] [--json]
   axiom holes   <file.ax|dir> [--json]
   axiom audit   <file.ax|dir> [--json]
   axiom fmt     <file.ax>
@@ -304,10 +308,11 @@ pub fn run() {
                         res.guarded_overflow_checks
                     );
                     println!(
-                        "  E-Graph Optimizer: {} exprs simplified | {} GPU kernels fused | {} map-reduce fusions | Metal shaders: [{}]",
+                        "  E-Graph Optimizer: {} exprs simplified | {} GPU kernels fused | {} map-reduce fusions | {} Z3 translation validations proven | Metal shaders: [{}]",
                         res.opt_stats.exprs_optimized,
                         res.opt_stats.gpu_kernels_fused,
                         res.opt_stats.map_reduce_fusions,
+                        res.opt_stats.translation_validations_proven,
                         res.metal_kernels.join(", ")
                     );
                     if emit_ll {
@@ -619,6 +624,54 @@ pub fn run() {
             }
             if reps.iter().any(|r| r.status == "SIM_FAILED") {
                 process::exit(2);
+            }
+        }
+        "cluster-sim" => {
+            let num_nodes = flag_val(&args, "--nodes")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(3);
+            let seeds = flag_val(&args, "--seeds")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(150);
+            let drop_pct = flag_val(&args, "--drop-pct")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(15);
+            let dup_pct = flag_val(&args, "--dup-pct")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(20);
+            let fixed_seed = flag_val(&args, "--seed").map(|s| {
+                let c = s
+                    .strip_prefix("sim://cluster:")
+                    .or_else(|| s.strip_prefix("sim://"))
+                    .unwrap_or(&s);
+                parse_seed(c)
+            });
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let cfg = ChaosConfig {
+                num_nodes,
+                seeds,
+                drop_pct,
+                dup_pct,
+                fixed_seed,
+            };
+            match simulate_cluster(&ws.merged, cfg) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", render_cluster_sim_json(&rep));
+                    } else {
+                        print!("{}", render_cluster_sim_human(&rep));
+                    }
+                    if rep.status == "CLUSTER_BUG_FOUND" {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("cluster-sim error: {}", e);
+                    process::exit(1);
+                }
             }
         }
         _ => {

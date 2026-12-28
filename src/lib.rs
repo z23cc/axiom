@@ -16,6 +16,6 @@ pub use backend::{codegen_llvm, codegen_metal, codegen_wasm, tier_split};
 pub use bench::compare as compare_bench;
 pub use frontend::{ast, fmt, lexer, parser, workspace};
 pub use opt::egraph;
-pub use runtime::{durable_sqlite, server, sim};
+pub use runtime::{cluster_sim, durable_sqlite, server, sim};
 pub use util::json;
 pub use verify::{check, csg, incremental, smt};

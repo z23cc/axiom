@@ -1234,6 +1234,32 @@ impl Checker {
                         }
                         TypeExpr::U64
                     }
+                    "Net" => {
+                        self.require_effect("Net", f, *span);
+                        for a in args {
+                            let aty =
+                                self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                            if aty.is_secret() {
+                                self.error(
+                                    "INFO_FLOW_SECRET_LEAK",
+                                    &f.name,
+                                    a.span,
+                                    format!(
+                                        "cannot transmit Secret value ({}) over network via Net.{}",
+                                        aty.display(),
+                                        method
+                                    ),
+                                    vec!["use `audit declassify(...)` at an explicit boundary"
+                                        .into()],
+                                );
+                            }
+                        }
+                        match method.as_str() {
+                            "send" => TypeExpr::Unit,
+                            "node_id" => TypeExpr::U64,
+                            _ => TypeExpr::U64,
+                        }
+                    }
                     "Console" | "AuditLog" => {
                         self.require_effect(receiver, f, *span);
                         for a in args {

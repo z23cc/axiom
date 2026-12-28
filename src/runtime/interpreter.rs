@@ -87,11 +87,23 @@ impl RuntimeFault {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetMessage {
+    pub src: u64,
+    pub dst: u64,
+    pub kind: u64,
+    pub payload: u64,
+    pub msg_id: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct VirtualWorld {
     pub seed: u64,
     rng: u64,
     pub clock: u64,
+    pub node_id: u64,
+    pub outbox: Vec<NetMessage>,
+    pub next_msg_id: u64,
     pub tables: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
     pub audit_log: Vec<String>,
     pub console_out: Vec<String>,
@@ -106,6 +118,9 @@ impl VirtualWorld {
             seed,
             rng: init_rng,
             clock: 1_700_000_000 + (seed % 100_000),
+            node_id: 0,
+            outbox: Vec::new(),
+            next_msg_id: 1,
             tables: BTreeMap::new(),
             audit_log: Vec::new(),
             console_out: Vec::new(),
@@ -680,6 +695,27 @@ impl<'a> Interpreter<'a> {
                 match (receiver.as_str(), method.as_str()) {
                     ("Clock", "now") => Ok(Value::U64(self.world.now())),
                     ("Clock", "elapsed_us") => Ok(Value::U64(self.world.now())),
+                    ("Net", "node_id") => Ok(Value::U64(self.world.node_id)),
+                    ("Net", "send") if eval_args.len() >= 3 => {
+                        let dst = eval_args[0].as_i128().unwrap_or(0) as u64;
+                        let kind = eval_args[1].as_i128().unwrap_or(0) as u64;
+                        let payload = eval_args[2].as_i128().unwrap_or(0) as u64;
+                        let msg_id = if let Some(a3) = eval_args.get(3) {
+                            a3.as_i128().unwrap_or(0) as u64
+                        } else {
+                            let id = self.world.next_msg_id;
+                            self.world.next_msg_id += 1;
+                            (self.world.node_id << 32) | id
+                        };
+                        self.world.outbox.push(NetMessage {
+                            src: self.world.node_id,
+                            dst,
+                            kind,
+                            payload,
+                            msg_id,
+                        });
+                        Ok(Value::Unit)
+                    }
                     ("Rand", "next_u64") => Ok(Value::U64(self.world.next_u64())),
                     ("Rand", "range") if eval_args.len() == 2 => {
                         let lo = eval_args[0].as_i128().unwrap_or(0) as u64;
