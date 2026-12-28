@@ -46,6 +46,7 @@ table ListItems {
 
 table Params {
     name_tok: u64,
+    ty_tok: u64,
     next: u64,
 }
 
@@ -54,6 +55,32 @@ table Fns {
     param_head: u64,
     param_count: u64,
     body_node: u64,
+    ret_ty_tok: u64,
+    req_head: u64,
+    ens_head: u64,
+    ens_ret_tok: u64,
+}
+
+table LoadedMods {
+    start: u64,
+    len: u64,
+}
+
+table WasmBuf {
+    b: u64,
+}
+
+table A64Words {
+    insn: u64,
+}
+
+table A64FnOff {
+    word_idx: u64,
+}
+
+table A64Calls {
+    patch_idx: u64,
+    target_fn: u64,
 }
 
 table Tables {
@@ -360,7 +387,7 @@ fn init_parser()
     let _s = ParserState.insert(0, 0);
     let _n0 = AstNodes.insert(0, 0, 0, 0, 0, 0);
     let _l0 = ListItems.insert(0, 0);
-    let _p0 = Params.insert(0, 0);
+    let _p0 = Params.insert(0, 0, 0);
     let _c0 = TableCols.insert(0, 0);
 }
 
@@ -485,11 +512,11 @@ fn parse_primary() -> u64
     }
     if k == 9 {
         let _t = bump();
-        return new_node(1, 1, 0, 0, 0, 0);
+        return new_node(1, 1, 1, 0, 0, 0);
     }
     if k == 10 {
         let _t = bump();
-        return new_node(1, 0, 0, 0, 0, 0);
+        return new_node(1, 0, 1, 0, 0, 0);
     }
     if k == 30 {
         let _lp = bump();
@@ -726,6 +753,28 @@ fn parse_table_def() -> u64
     tid
 }
 
+fn parse_contract_list() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems }
+{
+    let _lb = expect(32);
+    let mut head: u64 = 0;
+    let mut tail: u64 = 0;
+    while peek_k() != 33 && peek_k() != 99 {
+        let e = parse_expr();
+        let item = new_list_item(e);
+        if head == 0 {
+            head = item;
+            tail = item;
+        } else {
+            ListItems[tail].next = item;
+            tail = item;
+        }
+        let _c = eat(34);
+    }
+    let _rb = expect(33);
+    head
+}
+
 fn parse_fn_def() -> u64
     uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns }
 {
@@ -738,9 +787,9 @@ fn parse_fn_def() -> u64
     while peek_k() != 31 && peek_k() != 99 {
         let pn = expect(20);
         let _col = expect(35);
-        let _pt = expect(20);
+        let pt = expect(20);
         let pid = Params.len();
-        let _pk = Params.insert(pn, 0);
+        let _pk = Params.insert(pn, pt, 0);
         if p_head == 0 {
             p_head = pid;
             p_tail = pid;
@@ -752,30 +801,37 @@ fn parse_fn_def() -> u64
         let _c = eat(34);
     }
     let _rp = expect(31);
+    let mut ret_ty_tok: u64 = 0;
     if eat(37) {
-        let _rt = expect(20);
+        ret_ty_tok = expect(20);
     }
-    // Parse & skip optional `uses { ... }`, `requires { ... }`, `ensures |r| { ... }`
+    // Parse `uses { ... }` (skip), and parse `requires { ... }` + `ensures |r| { ... }` into AST!
+    let mut req_head: u64 = 0;
+    let mut ens_head: u64 = 0;
+    let mut ens_ret_tok: u64 = 0;
     let mut more_clauses: u64 = 1;
     while more_clauses == 1 {
         let ck = peek_k();
-        if ck == 13 || ck == 14 {
+        if ck == 13 {
             let _b = bump();
             skip_balanced_braces();
+        } else if ck == 14 {
+            let _b = bump();
+            req_head = parse_contract_list();
         } else if ck == 15 {
             let _b = bump();
             if eat(47) {
-                let _bind = expect(20);
+                ens_ret_tok = expect(20);
                 let _p2 = expect(47);
             }
-            skip_balanced_braces();
+            ens_head = parse_contract_list();
         } else {
             more_clauses = 0;
         }
     }
     let body = parse_block();
     let fid = Fns.len();
-    let _fk2 = Fns.insert(name_t, p_head, p_count, body);
+    let _fk2 = Fns.insert(name_t, p_head, p_count, body, ret_ty_tok, req_head, ens_head, ens_ret_tok);
     fid
 }
 
@@ -783,17 +839,17 @@ fn parse_all() -> u64
     uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols }
 {
     init_parser();
-    if eat(1) {
-        let _mn = expect(20);
-        let _sc = eat(36);
-    }
-    while eat(11) {
-        let _imp = expect(20);
-        let _sc = eat(36);
-    }
     while peek_k() != 99 {
         let k = peek_k();
-        if k == 2 {
+        if k == 1 {
+            let _m = bump();
+            let _mn = expect(20);
+            let _sc = eat(36);
+        } else if k == 11 {
+            let _im = bump();
+            let _imp = expect(20);
+            let _sc = eat(36);
+        } else if k == 2 {
             let _fid = parse_fn_def();
         } else if k == 12 {
             let _tid = parse_table_def();
@@ -1296,6 +1352,13 @@ fn emit_method_call(src: str, fn_id: u64, nid: u64) -> u64
             Out.str(" = call i64 @axiom_io_argc()\n");
             return out;
         }
+        if Str.eq_slice(src, ms, ml, "check_z3_buf") {
+            let out = next_tmp();
+            Out.str("  %t");
+            Out.u64(out);
+            Out.str(" = call i64 @axiom_io_check_z3_buf()\n");
+            return out;
+        }
         let a0 = CallTmps[head].tmp_id;
         if Str.eq_slice(src, ms, ml, "arg") {
             let p = next_tmp();
@@ -1304,6 +1367,34 @@ fn emit_method_call(src: str, fn_id: u64, nid: u64) -> u64
             Out.u64(p);
             Out.str(" = call ptr @axiom_io_arg(i64 %t");
             Out.u64(a0);
+            Out.str(")\n  %t");
+            Out.u64(out);
+            Out.str(" = ptrtoint ptr %t");
+            Out.u64(p);
+            Out.str(" to i64\n");
+            return out;
+        }
+        if Str.eq_slice(src, ms, ml, "read_sibling") {
+            let p0 = emit_ptr_from_i64(a0);
+            let n1 = CallTmps[head].next;
+            let a1 = CallTmps[n1].tmp_id;
+            let p1 = emit_ptr_from_i64(a1);
+            let n2 = CallTmps[n1].next;
+            let a2 = CallTmps[n2].tmp_id;
+            let n3 = CallTmps[n2].next;
+            let a3 = CallTmps[n3].tmp_id;
+            let p = next_tmp();
+            let out = next_tmp();
+            Out.str("  %t");
+            Out.u64(p);
+            Out.str(" = call ptr @axiom_io_read_sibling(ptr %t");
+            Out.u64(p0);
+            Out.str(", ptr %t");
+            Out.u64(p1);
+            Out.str(", i64 %t");
+            Out.u64(a2);
+            Out.str(", i64 %t");
+            Out.u64(a3);
             Out.str(")\n  %t");
             Out.u64(out);
             Out.str(" = ptrtoint ptr %t");
@@ -1343,6 +1434,18 @@ fn emit_method_call(src: str, fn_id: u64, nid: u64) -> u64
             Out.str(" = call i64 @axiom_out_len()\n");
             return out;
         }
+        if Str.eq_slice(src, ms, ml, "snapshot") {
+            let p = next_tmp();
+            let out = next_tmp();
+            Out.str("  %t");
+            Out.u64(p);
+            Out.str(" = call ptr @axiom_out_snapshot()\n  %t");
+            Out.u64(out);
+            Out.str(" = ptrtoint ptr %t");
+            Out.u64(p);
+            Out.str(" to i64\n");
+            return out;
+        }
         let a0 = CallTmps[head].tmp_id;
         if Str.eq_slice(src, ms, ml, "str") {
             let p0 = emit_ptr_from_i64(a0);
@@ -1357,6 +1460,18 @@ fn emit_method_call(src: str, fn_id: u64, nid: u64) -> u64
             Out.str(")\n");
             return a0;
         }
+        if Str.eq_slice(src, ms, ml, "byte") {
+            Out.str("  call void @axiom_out_byte(i64 %t");
+            Out.u64(a0);
+            Out.str(")\n");
+            return a0;
+        }
+        if Str.eq_slice(src, ms, ml, "sign_macho") {
+            Out.str("  call void @axiom_out_sign_macho(i64 %t");
+            Out.u64(a0);
+            Out.str(")\n");
+            return a0;
+        }
         if Str.eq_slice(src, ms, ml, "write_file") {
             let p0 = emit_ptr_from_i64(a0);
             let raw = next_tmp();
@@ -1364,6 +1479,21 @@ fn emit_method_call(src: str, fn_id: u64, nid: u64) -> u64
             Out.str("  %t");
             Out.u64(raw);
             Out.str(" = call i8 @axiom_out_write_file(ptr %t");
+            Out.u64(p0);
+            Out.str(")\n  %t");
+            Out.u64(out);
+            Out.str(" = zext i8 %t");
+            Out.u64(raw);
+            Out.str(" to i64\n");
+            return out;
+        }
+        if Str.eq_slice(src, ms, ml, "write_exec_file") {
+            let p0 = emit_ptr_from_i64(a0);
+            let raw = next_tmp();
+            let out = next_tmp();
+            Out.str("  %t");
+            Out.u64(raw);
+            Out.str(" = call i8 @axiom_out_write_exec_file(ptr %t");
             Out.u64(p0);
             Out.str(")\n  %t");
             Out.u64(out);
@@ -1907,6 +2037,8 @@ fn emit_llvm_module(src: str) -> u64
     Out.str("declare i64 @axiom_io_argc()\n");
     Out.str("declare ptr @axiom_io_arg(i64)\n");
     Out.str("declare ptr @axiom_io_read_file(ptr)\n");
+    Out.str("declare ptr @axiom_io_read_sibling(ptr, ptr, i64, i64)\n");
+    Out.str("declare i64 @axiom_io_check_z3_buf()\n");
     Out.str("declare i64 @axiom_str_len(ptr)\n");
     Out.str("declare i64 @axiom_str_byte_at(ptr, i64)\n");
     Out.str("declare i8 @axiom_str_eq_slice(ptr, i64, i64, ptr)\n");
@@ -1915,8 +2047,12 @@ fn emit_llvm_module(src: str) -> u64
     Out.str("declare void @axiom_out_str(ptr)\n");
     Out.str("declare void @axiom_out_u64(i64)\n");
     Out.str("declare void @axiom_out_slice(ptr, i64, i64)\n");
+    Out.str("declare void @axiom_out_byte(i64)\n");
+    Out.str("declare ptr @axiom_out_snapshot()\n");
+    Out.str("declare void @axiom_out_sign_macho(i64)\n");
     Out.str("declare i64 @axiom_out_len()\n");
     Out.str("declare i8 @axiom_out_write_file(ptr)\n");
+    Out.str("declare i8 @axiom_out_write_exec_file(ptr)\n");
     Out.str("@.s1_fmt = private unnamed_addr constant [29 x i8] c\"[Axiom Stage-1 Native] %llu\\0A\\00\"\n");
     Out.str("@.s1_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
     Out.str("@.s1_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
@@ -2018,13 +2154,1443 @@ fn emit_llvm_module(src: str) -> u64
 }
 
 // ============================================================================
-// SECTION 5: SELF-HOSTING CLI ENTRY POINT
+// SECTION 5: MULTI-FILE WORKSPACE LOADER (`import <mod>;`)
 // ============================================================================
 
-fn compile_file(in_path: str, out_path: str) -> u64
-    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, Io, Out, Console }
+fn mod_already_loaded(merged: str, st: u64, ln: u64) -> bool
+    uses { LoadedMods }
 {
-    let src = Io.read_file(in_path);
+    let n = LoadedMods.len();
+    let mut i: u64 = 0;
+    while i < n {
+        if Str.slice_eq(merged, st, ln, LoadedMods[i].start, LoadedMods[i].len) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn load_workspace_src(entry_path: str) -> str
+    uses { LoadedMods, Io, Out }
+{
+    LoadedMods.clear();
+    let entry_src = Io.read_file(entry_path);
+    if Str.len(entry_src) == 0 {
+        return entry_src;
+    }
+    let mut merged = entry_src;
+    let mut pos: u64 = 0;
+
+    while pos < Str.len(merged) {
+        let b = Str.byte_at(merged, pos);
+        if is_space(b) {
+            pos += 1;
+        } else if b == 47 && pos + 1 < Str.len(merged) && Str.byte_at(merged, pos + 1) == 47 {
+            pos += 2;
+            while pos < Str.len(merged) && Str.byte_at(merged, pos) != 10 {
+                pos += 1;
+            }
+        } else if b == 34 {
+            pos += 1;
+            while pos < Str.len(merged) && Str.byte_at(merged, pos) != 34 {
+                if Str.byte_at(merged, pos) == 92 && pos + 1 < Str.len(merged) {
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            if pos < Str.len(merged) {
+                pos += 1;
+            }
+        } else if is_ident_start(b) {
+            let st = pos;
+            pos += 1;
+            while pos < Str.len(merged) && is_ident_cont(Str.byte_at(merged, pos)) {
+                pos += 1;
+            }
+            let ln = pos - st;
+            if Str.eq_slice(merged, st, ln, "module") {
+                while pos < Str.len(merged) && is_space(Str.byte_at(merged, pos)) {
+                    pos += 1;
+                }
+                if pos < Str.len(merged) && is_ident_start(Str.byte_at(merged, pos)) {
+                    let mst = pos;
+                    pos += 1;
+                    while pos < Str.len(merged) && is_ident_cont(Str.byte_at(merged, pos)) {
+                        pos += 1;
+                    }
+                    let mln = pos - mst;
+                    if !mod_already_loaded(merged, mst, mln) {
+                        let _mk = LoadedMods.insert(mst, mln);
+                    }
+                }
+            } else if Str.eq_slice(merged, st, ln, "import") {
+                while pos < Str.len(merged) && is_space(Str.byte_at(merged, pos)) {
+                    pos += 1;
+                }
+                if pos < Str.len(merged) && is_ident_start(Str.byte_at(merged, pos)) {
+                    let ist = pos;
+                    pos += 1;
+                    while pos < Str.len(merged) && is_ident_cont(Str.byte_at(merged, pos)) {
+                        pos += 1;
+                    }
+                    let iln = pos - ist;
+                    if !mod_already_loaded(merged, ist, iln) {
+                        let _ik = LoadedMods.insert(ist, iln);
+                        let child = Io.read_sibling(entry_path, merged, ist, iln);
+                        if Str.len(child) > 0 {
+                            Out.reset();
+                            Out.str(merged);
+                            Out.str("\n");
+                            Out.str(child);
+                            Out.str("\n");
+                            merged = Out.snapshot();
+                        }
+                    }
+                }
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    merged
+}
+
+// ============================================================================
+// SECTION 6: BUILT-IN Z3 SMT-LIB2 FORMAL VERIFIER (100% WRITTEN IN AXIOM!)
+// ============================================================================
+
+fn is_smt_pure_expr(nid: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    if nid == 0 {
+        return 1;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 1 || k == 2 {
+        return 1;
+    }
+    if k == 3 {
+        if is_smt_pure_expr(AstNodes[nid].b) == 0 {
+            return 0;
+        }
+        return is_smt_pure_expr(AstNodes[nid].c);
+    }
+    if k == 6 {
+        return is_smt_pure_expr(AstNodes[nid].a);
+    }
+    if k == 4 {
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            if is_smt_pure_expr(ListItems[cur].node_id) == 0 {
+                return 0;
+            }
+            cur = ListItems[cur].next;
+        }
+        return 1;
+    }
+    0
+}
+
+fn is_smt_pure_block(blk_id: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    if blk_id == 0 {
+        return 1;
+    }
+    let mut cur = AstNodes[blk_id].a;
+    while cur != 0 {
+        let sid = ListItems[cur].node_id;
+        let sk = AstNodes[sid].kind;
+        if sk == 10 {
+            if is_smt_pure_expr(AstNodes[sid].c) == 0 {
+                return 0;
+            }
+        } else if sk == 12 {
+            if is_smt_pure_expr(AstNodes[sid].a) == 0 {
+                return 0;
+            }
+        } else if sk == 13 {
+            if is_smt_pure_expr(AstNodes[sid].a) == 0 {
+                return 0;
+            }
+            if is_smt_pure_block(AstNodes[sid].b) == 0 {
+                return 0;
+            }
+            if is_smt_pure_block(AstNodes[sid].c) == 0 {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+        cur = ListItems[cur].next;
+    }
+    is_smt_pure_expr(AstNodes[blk_id].b)
+}
+
+fn emit_smt_expr(src: str, nid: u64)
+    uses { Tokens, AstNodes, ListItems, Out }
+{
+    if nid == 0 {
+        Out.str("0");
+        return;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 1 {
+        if AstNodes[nid].b == 1 {
+            if AstNodes[nid].a != 0 {
+                Out.str("true");
+            } else {
+                Out.str("false");
+            }
+        } else {
+            Out.u64(AstNodes[nid].a);
+        }
+        return;
+    }
+    if k == 2 {
+        Out.str("v_");
+        emit_tok(src, AstNodes[nid].a);
+        return;
+    }
+    if k == 6 {
+        Out.str("(not ");
+        emit_smt_expr(src, AstNodes[nid].a);
+        Out.str(")");
+        return;
+    }
+    if k == 3 {
+        let op = AstNodes[nid].a;
+        Out.str("(");
+        if op == 40 {
+            Out.str("+");
+        } else if op == 41 {
+            Out.str("-");
+        } else if op == 42 {
+            Out.str("*");
+        } else if op == 43 {
+            Out.str("div");
+        } else if op == 44 {
+            Out.str("mod");
+        } else if op == 60 {
+            Out.str("=");
+        } else if op == 61 {
+            Out.str("distinct");
+        } else if op == 62 {
+            Out.str("<");
+        } else if op == 63 {
+            Out.str("<=");
+        } else if op == 64 {
+            Out.str(">");
+        } else if op == 65 {
+            Out.str(">=");
+        } else if op == 70 {
+            Out.str("and");
+        } else {
+            Out.str("or");
+        }
+        Out.str(" ");
+        emit_smt_expr(src, AstNodes[nid].b);
+        Out.str(" ");
+        emit_smt_expr(src, AstNodes[nid].c);
+        Out.str(")");
+        return;
+    }
+    if k == 4 {
+        Out.str("(ax_");
+        emit_tok(src, AstNodes[nid].a);
+        let mut cur = AstNodes[nid].b;
+        while cur != 0 {
+            Out.str(" ");
+            emit_smt_expr(src, ListItems[cur].node_id);
+            cur = ListItems[cur].next;
+        }
+        Out.str(")");
+        return;
+    }
+    Out.str("0");
+}
+
+fn emit_smt_stmts(src: str, cur: u64, tail_expr: u64)
+    uses { Tokens, AstNodes, ListItems, Out }
+{
+    if cur == 0 {
+        emit_smt_expr(src, tail_expr);
+        return;
+    }
+    let sid = ListItems[cur].node_id;
+    let sk = AstNodes[sid].kind;
+    let nxt = ListItems[cur].next;
+    if sk == 10 {
+        Out.str("(let ((v_");
+        emit_tok(src, AstNodes[sid].b);
+        Out.str(" ");
+        emit_smt_expr(src, AstNodes[sid].c);
+        Out.str(")) ");
+        emit_smt_stmts(src, nxt, tail_expr);
+        Out.str(")");
+        return;
+    }
+    if sk == 12 {
+        emit_smt_expr(src, AstNodes[sid].a);
+        return;
+    }
+    if sk == 13 {
+        Out.str("(ite ");
+        emit_smt_expr(src, AstNodes[sid].a);
+        Out.str(" ");
+        emit_smt_block(src, AstNodes[sid].b);
+        Out.str(" ");
+        if AstNodes[sid].c != 0 {
+            emit_smt_block(src, AstNodes[sid].c);
+        } else {
+            emit_smt_stmts(src, nxt, tail_expr);
+        }
+        Out.str(")");
+        return;
+    }
+    emit_smt_stmts(src, nxt, tail_expr);
+}
+
+fn emit_smt_block(src: str, blk_id: u64)
+    uses { Tokens, AstNodes, ListItems, Out }
+{
+    if blk_id == 0 {
+        Out.str("0");
+        return;
+    }
+    emit_smt_stmts(src, AstNodes[blk_id].a, AstNodes[blk_id].b);
+}
+
+fn tok_is_bool_ty(src: str, tok_idx: u64) -> bool
+    uses { Tokens }
+{
+    if tok_idx == 0 {
+        return false;
+    }
+    Str.eq_slice(src, Tokens[tok_idx].start, Tokens[tok_idx].len, "bool")
+}
+
+fn expr_has_calls(nid: u64) -> u64
+    uses { AstNodes }
+{
+    if nid == 0 {
+        return 0;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 4 {
+        return 1;
+    }
+    if k == 3 {
+        if expr_has_calls(AstNodes[nid].b) == 1 {
+            return 1;
+        }
+        return expr_has_calls(AstNodes[nid].c);
+    }
+    if k == 6 {
+        return expr_has_calls(AstNodes[nid].a);
+    }
+    0
+}
+
+fn block_has_calls(blk_id: u64) -> u64
+    uses { AstNodes, ListItems }
+{
+    if blk_id == 0 {
+        return 0;
+    }
+    let mut cur = AstNodes[blk_id].a;
+    while cur != 0 {
+        let sid = ListItems[cur].node_id;
+        let sk = AstNodes[sid].kind;
+        if sk == 10 && expr_has_calls(AstNodes[sid].c) == 1 {
+            return 1;
+        }
+        if sk == 12 && expr_has_calls(AstNodes[sid].a) == 1 {
+            return 1;
+        }
+        if sk == 13 {
+            if expr_has_calls(AstNodes[sid].a) == 1 || block_has_calls(AstNodes[sid].b) == 1 || block_has_calls(AstNodes[sid].c) == 1 {
+                return 1;
+            }
+        }
+        cur = ListItems[cur].next;
+    }
+    expr_has_calls(AstNodes[blk_id].b)
+}
+
+fn emit_smt_define_fun(src: str, gi: u64)
+    uses { Tokens, AstNodes, ListItems, Params, Fns, Out }
+{
+    Out.str("(define-fun ax_");
+    emit_tok(src, Fns[gi].name_tok);
+    Out.str(" (");
+    let mut gp = Fns[gi].param_head;
+    while gp != 0 {
+        Out.str("(v_");
+        emit_tok(src, Params[gp].name_tok);
+        if tok_is_bool_ty(src, Params[gp].ty_tok) {
+            Out.str(" Bool) ");
+        } else {
+            Out.str(" Int) ");
+        }
+        gp = Params[gp].next;
+    }
+    Out.str(") ");
+    if tok_is_bool_ty(src, Fns[gi].ret_ty_tok) {
+        Out.str("Bool ");
+    } else {
+        Out.str("Int ");
+    }
+    emit_smt_block(src, Fns[gi].body_node);
+    Out.str(")\n");
+}
+
+fn z3_verify_all(src: str) -> u64
+    uses { Tokens, AstNodes, ListItems, Params, Fns, Io, Out, Console }
+{
+    let fn_count = Fns.len();
+    let mut fi: u64 = 0;
+    let mut proven_cnt: u64 = 0;
+    let mut failed_cnt: u64 = 0;
+
+    while fi < fn_count {
+        if Fns[fi].ens_head != 0 && is_smt_pure_block(Fns[fi].body_node) == 1 {
+            Out.reset();
+            Out.str("(set-logic ALL)\n");
+
+            // Topological Pass 1: emit all leaf pure functions (order-independent across files!)
+            let mut gi: u64 = 0;
+            while gi < fn_count {
+                if gi != fi && Fns[gi].ens_head != 0 && is_smt_pure_block(Fns[gi].body_node) == 1 && block_has_calls(Fns[gi].body_node) == 0 {
+                    emit_smt_define_fun(src, gi);
+                }
+                gi += 1;
+            }
+
+            // Declare parameters of `fi`
+            let mut pcur = Fns[fi].param_head;
+            while pcur != 0 {
+                Out.str("(declare-const v_");
+                emit_tok(src, Params[pcur].name_tok);
+                if tok_is_bool_ty(src, Params[pcur].ty_tok) {
+                    Out.str(" Bool)\n");
+                } else {
+                    Out.str(" Int)\n(assert (>= v_");
+                    emit_tok(src, Params[pcur].name_tok);
+                    Out.str(" 0))\n");
+                }
+                pcur = Params[pcur].next;
+            }
+
+            // Assert every `requires` precondition
+            let mut rcur = Fns[fi].req_head;
+            while rcur != 0 {
+                Out.str("(assert ");
+                emit_smt_expr(src, ListItems[rcur].node_id);
+                Out.str(")\n");
+                rcur = ListItems[rcur].next;
+            }
+
+            // Declare return binder and assert equality with function body
+            Out.str("(declare-const ");
+            if Fns[fi].ens_ret_tok != 0 {
+                Out.str("v_");
+                emit_tok(src, Fns[fi].ens_ret_tok);
+            } else {
+                Out.str("v___ret");
+            }
+            if tok_is_bool_ty(src, Fns[fi].ret_ty_tok) {
+                Out.str(" Bool)\n");
+            } else {
+                Out.str(" Int)\n");
+            }
+            Out.str("(assert (= ");
+            if Fns[fi].ens_ret_tok != 0 {
+                Out.str("v_");
+                emit_tok(src, Fns[fi].ens_ret_tok);
+            } else {
+                Out.str("v___ret");
+            }
+            Out.str(" ");
+            emit_smt_block(src, Fns[fi].body_node);
+            Out.str("))\n");
+
+            // Assert negation of conjunction of all `ensures` postconditions -> UNSAT means PROVEN!
+            Out.str("(assert (not (and");
+            let mut ecur = Fns[fi].ens_head;
+            while ecur != 0 {
+                Out.str(" ");
+                emit_smt_expr(src, ListItems[ecur].node_id);
+                ecur = ListItems[ecur].next;
+            }
+            Out.str(" true)))\n(check-sat)\n");
+
+            let res = Io.check_z3_buf();
+            if res == 0 {
+                proven_cnt += 1;
+            } else if res == 1 {
+                failed_cnt += 1;
+                Console.print("Stage-2 Z3 Proof FAILED (counterexample found) for fn index:", fi);
+            }
+        }
+        fi += 1;
+    }
+    if proven_cnt > 0 {
+        Console.print("[axiomc-self] Z3 Formal Verification: PROVEN functions:", proven_cnt);
+    }
+    failed_cnt
+}
+
+// ============================================================================
+// SECTION 7: DIRECT WEBASSEMBLY 1.0 BINARY BACKEND (`--wasm`, ZERO LLVM/CLANG!)
+// ============================================================================
+
+fn wb_push(b: u64)
+    uses { WasmBuf }
+{
+    let _k = WasmBuf.insert(b % 256);
+}
+
+fn wb_uleb(val: u64)
+    uses { WasmBuf }
+{
+    let mut v = val;
+    let mut cont: u64 = 1;
+    while cont == 1 {
+        let low = v % 128;
+        v = v / 128;
+        if v == 0 {
+            wb_push(low);
+            cont = 0;
+        } else {
+            wb_push(low + 128);
+        }
+    }
+}
+
+fn wb_sleb_u64(val: u64)
+    uses { WasmBuf }
+{
+    let mut v = val;
+    let mut cont: u64 = 1;
+    while cont == 1 {
+        let low = v % 128;
+        v = v / 128;
+        if v == 0 && low < 64 {
+            wb_push(low);
+            cont = 0;
+        } else {
+            wb_push(low + 128);
+        }
+    }
+}
+
+fn out_uleb(val: u64)
+    uses { Out }
+{
+    let mut v = val;
+    let mut cont: u64 = 1;
+    while cont == 1 {
+        let low = v % 128;
+        v = v / 128;
+        if v == 0 {
+            Out.byte(low);
+            cont = 0;
+        } else {
+            Out.byte(low + 128);
+        }
+    }
+}
+
+fn flush_wasm_section(sec_id: u64, start_idx: u64)
+    uses { WasmBuf, Out }
+{
+    let end_idx = WasmBuf.len();
+    let payload_len = end_idx - start_idx;
+    Out.byte(sec_id);
+    out_uleb(payload_len);
+    let mut i = start_idx;
+    while i < end_idx {
+        Out.byte(WasmBuf[i].b);
+        i += 1;
+    }
+}
+
+fn emit_wasm_expr(src: str, nid: u64)
+    uses { Tokens, AstNodes, ListItems, Fns, WasmBuf }
+{
+    if nid == 0 {
+        wb_push(66);
+        wb_sleb_u64(0);
+        return;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 1 {
+        wb_push(66);
+        wb_sleb_u64(AstNodes[nid].a);
+        return;
+    }
+    if k == 2 {
+        wb_push(32);
+        wb_uleb(AstNodes[nid].e);
+        return;
+    }
+    if k == 6 {
+        emit_wasm_expr(src, AstNodes[nid].a);
+        wb_push(80);
+        wb_push(173);
+        return;
+    }
+    if k == 3 {
+        let op = AstNodes[nid].a;
+        if op == 70 {
+            // Short-circuit `&&` -> i64
+            emit_wasm_expr(src, AstNodes[nid].b);
+            wb_push(66);
+            wb_sleb_u64(0);
+            wb_push(82);
+            wb_push(4);
+            wb_push(126);
+            emit_wasm_expr(src, AstNodes[nid].c);
+            wb_push(66);
+            wb_sleb_u64(0);
+            wb_push(82);
+            wb_push(173);
+            wb_push(5);
+            wb_push(66);
+            wb_sleb_u64(0);
+            wb_push(11);
+            return;
+        }
+        if op == 71 {
+            // Short-circuit `||` -> i64
+            emit_wasm_expr(src, AstNodes[nid].b);
+            wb_push(66);
+            wb_sleb_u64(0);
+            wb_push(82);
+            wb_push(4);
+            wb_push(126);
+            wb_push(66);
+            wb_sleb_u64(1);
+            wb_push(5);
+            emit_wasm_expr(src, AstNodes[nid].c);
+            wb_push(66);
+            wb_sleb_u64(0);
+            wb_push(82);
+            wb_push(173);
+            wb_push(11);
+            return;
+        }
+        emit_wasm_expr(src, AstNodes[nid].b);
+        emit_wasm_expr(src, AstNodes[nid].c);
+        if op == 40 {
+            wb_push(124);
+        } else if op == 41 {
+            wb_push(125);
+        } else if op == 42 {
+            wb_push(126);
+        } else if op == 43 {
+            wb_push(128);
+        } else if op == 44 {
+            wb_push(130);
+        } else if op == 60 {
+            wb_push(81);
+            wb_push(173);
+        } else if op == 61 {
+            wb_push(82);
+            wb_push(173);
+        } else if op == 62 {
+            wb_push(84);
+            wb_push(173);
+        } else if op == 63 {
+            wb_push(88);
+            wb_push(173);
+        } else if op == 64 {
+            wb_push(86);
+            wb_push(173);
+        } else {
+            wb_push(90);
+            wb_push(173);
+        }
+        return;
+    }
+    if k == 4 {
+        let mut acur = AstNodes[nid].b;
+        while acur != 0 {
+            emit_wasm_expr(src, ListItems[acur].node_id);
+            acur = ListItems[acur].next;
+        }
+        let fp1 = fn_lookup(src, AstNodes[nid].a);
+        wb_push(16);
+        wb_uleb(fp1 - 1);
+        return;
+    }
+    wb_push(66);
+    wb_sleb_u64(0);
+}
+
+fn emit_wasm_block(src: str, blk_id: u64)
+    uses { Tokens, AstNodes, ListItems, Fns, WasmBuf }
+{
+    if blk_id == 0 {
+        return;
+    }
+    let mut cur = AstNodes[blk_id].a;
+    while cur != 0 {
+        let sid = ListItems[cur].node_id;
+        let sk = AstNodes[sid].kind;
+        if sk == 10 {
+            emit_wasm_expr(src, AstNodes[sid].c);
+            wb_push(33);
+            wb_uleb(AstNodes[sid].e);
+        } else if sk == 11 {
+            let op = AstNodes[sid].a;
+            let slot = AstNodes[sid].e;
+            if op == 50 {
+                emit_wasm_expr(src, AstNodes[sid].c);
+                wb_push(33);
+                wb_uleb(slot);
+            } else {
+                wb_push(32);
+                wb_uleb(slot);
+                emit_wasm_expr(src, AstNodes[sid].c);
+                if op == 51 {
+                    wb_push(124);
+                } else {
+                    wb_push(125);
+                }
+                wb_push(33);
+                wb_uleb(slot);
+            }
+        } else if sk == 12 {
+            emit_wasm_expr(src, AstNodes[sid].a);
+            wb_push(15);
+        } else if sk == 13 {
+            emit_wasm_expr(src, AstNodes[sid].a);
+            wb_push(66);
+            wb_sleb_u64(0);
+            wb_push(82);
+            wb_push(4);
+            wb_push(64);
+            emit_wasm_block(src, AstNodes[sid].b);
+            if AstNodes[sid].c != 0 {
+                wb_push(5);
+                emit_wasm_block(src, AstNodes[sid].c);
+            }
+            wb_push(11);
+        } else if sk == 14 {
+            wb_push(2);
+            wb_push(64);
+            wb_push(3);
+            wb_push(64);
+            emit_wasm_expr(src, AstNodes[sid].a);
+            wb_push(80);
+            wb_push(13);
+            wb_push(1);
+            emit_wasm_block(src, AstNodes[sid].b);
+            wb_push(12);
+            wb_push(0);
+            wb_push(11);
+            wb_push(11);
+        } else if sk == 15 {
+            emit_wasm_expr(src, AstNodes[sid].a);
+            wb_push(26);
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
+fn emit_wasm_binary(src: str) -> u64
+    uses { Tokens, AstNodes, ListItems, Fns, SymTab, CallTmps, WasmBuf, Out }
+{
+    Out.reset();
+    // Magic `\0asm` + Version 1
+    Out.byte(0);
+    Out.byte(97);
+    Out.byte(115);
+    Out.byte(109);
+    Out.byte(1);
+    Out.byte(0);
+    Out.byte(0);
+    Out.byte(0);
+
+    let fn_count = Fns.len();
+
+    // Section 1: Type section (one `(i64...) -> i64` signature per function)
+    WasmBuf.clear();
+    wb_uleb(fn_count);
+    let mut fi: u64 = 0;
+    while fi < fn_count {
+        wb_push(96);
+        let pc = Fns[fi].param_count;
+        wb_uleb(pc);
+        let mut pi: u64 = 0;
+        while pi < pc {
+            wb_push(126);
+            pi += 1;
+        }
+        wb_push(1);
+        wb_push(126);
+        fi += 1;
+    }
+    flush_wasm_section(1, 0);
+
+    // Section 3: Function section
+    WasmBuf.clear();
+    wb_uleb(fn_count);
+    fi = 0;
+    while fi < fn_count {
+        wb_uleb(fi);
+        fi += 1;
+    }
+    flush_wasm_section(3, 0);
+
+    // Section 7: Export section (export every function by name!)
+    WasmBuf.clear();
+    wb_uleb(fn_count);
+    fi = 0;
+    while fi < fn_count {
+        let nt = Fns[fi].name_tok;
+        let st = Tokens[nt].start;
+        let ln = Tokens[nt].len;
+        wb_uleb(ln);
+        let mut bi: u64 = 0;
+        while bi < ln {
+            wb_push(Str.byte_at(src, st + bi));
+            bi += 1;
+        }
+        wb_push(0);
+        wb_uleb(fi);
+        fi += 1;
+    }
+    flush_wasm_section(7, 0);
+
+    // Section 10: Code section (stage each body in WasmBuf, then copy into Out!)
+    // Use two-phase staging: emit body sizes + bodies into a second pass or prefix into Out!
+    // Wait: we compute the total Code Section size cleanly by staging bodies sequentially!
+    // Step 1: stage ALL bodies into WasmBuf (recording body start/len in A64FnOff & A64Calls? No, let's stage per-fn!)
+    // Even simpler: compute each body in WasmBuf[body_start..], prepend its LEB128 length by staging into A64Words temporarily?
+    // Even cleaner: we have `Out.len()`! Emit section 10 header into Out? No, need section 10 byte length first.
+    // Let's write a tiny 2-step pass: emit all bodies into WasmBuf, then count total bytes, then write Section 10 header + bodies into Out!
+    WasmBuf.clear();
+    let mut total_sec10: u64 = 0;
+    // Measure uleb(fn_count) length
+    let mut fc_tmp = fn_count;
+    let mut fc_bytes: u64 = 1;
+    while fc_tmp >= 128 {
+        fc_tmp = fc_tmp / 128;
+        fc_bytes += 1;
+    }
+    total_sec10 += fc_bytes;
+
+    // Emit each function body into WasmBuf, store (start, len) in CallTmps!
+    CallTmps.clear();
+    let _ct0 = CallTmps.insert(0, 0);
+    fi = 0;
+    while fi < fn_count {
+        let b_start = WasmBuf.len();
+        let pc = Fns[fi].param_count;
+        let mut max_slot = pc;
+        let sn = SymTab.len();
+        let mut si: u64 = 1;
+        while si < sn {
+            if SymTab[si].fn_id == fi && SymTab[si].slot_id >= max_slot {
+                max_slot = SymTab[si].slot_id + 1;
+            }
+            si += 1;
+        }
+        let extra = max_slot - pc;
+        if extra > 0 {
+            wb_push(1);
+            wb_uleb(extra);
+            wb_push(126);
+        } else {
+            wb_push(0);
+        }
+        let body_id = Fns[fi].body_node;
+        emit_wasm_block(src, body_id);
+        let tail_id = AstNodes[body_id].b;
+        if tail_id != 0 {
+            emit_wasm_expr(src, tail_id);
+        } else {
+            wb_push(66);
+            wb_sleb_u64(0);
+        }
+        wb_push(11);
+        let b_len = WasmBuf.len() - b_start;
+        let _ck = CallTmps.insert(b_start, b_len);
+        let mut ltmp = b_len;
+        let mut lbytes: u64 = 1;
+        while ltmp >= 128 {
+            ltmp = ltmp / 128;
+            lbytes += 1;
+        }
+        total_sec10 += lbytes + b_len;
+        fi += 1;
+    }
+
+    Out.byte(10);
+    out_uleb(total_sec10);
+    out_uleb(fn_count);
+    fi = 0;
+    while fi < fn_count {
+        let bs = CallTmps[fi + 1].tmp_id;
+        let bl = CallTmps[fi + 1].next;
+        out_uleb(bl);
+        let mut j: u64 = 0;
+        while j < bl {
+            Out.byte(WasmBuf[bs + j].b);
+            j += 1;
+        }
+        fi += 1;
+    }
+
+    Out.len()
+}
+
+// ============================================================================
+// SECTION 8: DIRECT NATIVE ARM64 (AArch64) MACH-O EXECUTABLE BACKEND (`--arm64`)
+//            ZERO `clang`, ZERO `ld`, ZERO `codesign`, ZERO LLVM!
+// ============================================================================
+
+fn a64_emit(w: u64) -> u64
+    uses { A64Words }
+{
+    let idx = A64Words.len();
+    let _k = A64Words.insert(w);
+    idx
+}
+
+fn a64_b(from_idx: u64, to_idx: u64) -> u64 {
+    if to_idx >= from_idx {
+        return 335544320 + (to_idx - from_idx);
+    }
+    335544320 + (67108864 - (from_idx - to_idx))
+}
+
+fn a64_bl(from_idx: u64, to_idx: u64) -> u64 {
+    if to_idx >= from_idx {
+        return 2483027968 + (to_idx - from_idx);
+    }
+    2483027968 + (67108864 - (from_idx - to_idx))
+}
+
+fn a64_cbz_x0(from_idx: u64, to_idx: u64) -> u64 {
+    if to_idx >= from_idx {
+        return 3019898880 + (to_idx - from_idx) * 32;
+    }
+    3019898880 + (524288 - (from_idx - to_idx)) * 32
+}
+
+fn a64_cbnz_x0(from_idx: u64, to_idx: u64) -> u64 {
+    if to_idx >= from_idx {
+        return 3036676096 + (to_idx - from_idx) * 32;
+    }
+    3036676096 + (524288 - (from_idx - to_idx)) * 32
+}
+
+fn a64_emit_imm64(val: u64)
+    uses { A64Words }
+{
+    let p0 = val % 65536;
+    let _i0 = a64_emit(3531603968 + p0 * 32);
+    let r1 = val / 65536;
+    if r1 > 0 {
+        let p1 = r1 % 65536;
+        let _i1 = a64_emit(4070572032 + p1 * 32);
+        let r2 = r1 / 65536;
+        if r2 > 0 {
+            let p2 = r2 % 65536;
+            let _i2 = a64_emit(4072669184 + p2 * 32);
+            let r3 = r2 / 65536;
+            if r3 > 0 {
+                let p3 = r3 % 65536;
+                let _i3 = a64_emit(4074766336 + p3 * 32);
+            }
+        }
+    }
+}
+
+fn a64_emit_load_slot(slot: u64)
+    uses { A64Words }
+{
+    let off = (slot + 1) * 8;
+    // SUB X9, X29, #off ; LDR X0, [X9]
+    let _s = a64_emit(3506439081 + off * 1024);
+    let _l = a64_emit(4181721376);
+}
+
+fn a64_emit_store_slot(slot: u64, reg: u64)
+    uses { A64Words }
+{
+    let off = (slot + 1) * 8;
+    // SUB X9, X29, #off ; STR X_reg, [X9]
+    let _s = a64_emit(3506439081 + off * 1024);
+    let _st = a64_emit(4177527072 + reg);
+}
+
+fn a64_emit_epilogue()
+    uses { A64Words }
+{
+    // MOV SP, X29 ; LDP X29, X30, [SP], #16 ; RET
+    let _m = a64_emit(2432697279);
+    let _l = a64_emit(2831252477);
+    let _r = a64_emit(3596551104);
+}
+
+fn emit_a64_expr(src: str, nid: u64)
+    uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls }
+{
+    if nid == 0 {
+        a64_emit_imm64(0);
+        return;
+    }
+    let k = AstNodes[nid].kind;
+    if k == 1 {
+        a64_emit_imm64(AstNodes[nid].a);
+        return;
+    }
+    if k == 2 {
+        a64_emit_load_slot(AstNodes[nid].e);
+        return;
+    }
+    if k == 6 {
+        emit_a64_expr(src, AstNodes[nid].a);
+        // CMP X0, #0 ; CSET X0, EQ
+        let _c = a64_emit(4043309087);
+        let _s = a64_emit(2594117600);
+        return;
+    }
+    if k == 3 {
+        let op = AstNodes[nid].a;
+        if op == 70 {
+            // Short-circuit `&&`
+            emit_a64_expr(src, AstNodes[nid].b);
+            let _c1 = a64_emit(4043309087);
+            let _s1 = a64_emit(2594113504);
+            let j_end = a64_emit(0);
+            emit_a64_expr(src, AstNodes[nid].c);
+            let _c2 = a64_emit(4043309087);
+            let _s2 = a64_emit(2594113504);
+            let end_p = A64Words.len();
+            A64Words[j_end].insn = a64_cbz_x0(j_end, end_p);
+            return;
+        }
+        if op == 71 {
+            // Short-circuit `||`
+            emit_a64_expr(src, AstNodes[nid].b);
+            let _c1 = a64_emit(4043309087);
+            let _s1 = a64_emit(2594113504);
+            let j_end = a64_emit(0);
+            emit_a64_expr(src, AstNodes[nid].c);
+            let _c2 = a64_emit(4043309087);
+            let _s2 = a64_emit(2594113504);
+            let end_p = A64Words.len();
+            A64Words[j_end].insn = a64_cbnz_x0(j_end, end_p);
+            return;
+        }
+        // General binary op: push LHS, eval RHS into X0, pop LHS into X1
+        emit_a64_expr(src, AstNodes[nid].b);
+        let _push = a64_emit(4162785248);
+        emit_a64_expr(src, AstNodes[nid].c);
+        let _pop = a64_emit(4165011425);
+        if op == 40 {
+            let _o = a64_emit(2332033056);
+        } else if op == 41 {
+            let _o = a64_emit(3405774880);
+        } else if op == 42 {
+            let _o = a64_emit(2600500256);
+        } else if op == 43 {
+            let _o = a64_emit(2596276256);
+        } else if op == 44 {
+            let _q = a64_emit(2596276258);
+            let _r = a64_emit(2600502336);
+        } else {
+            let _cmp = a64_emit(3942645823);
+            if op == 60 {
+                let _s = a64_emit(2594117600);
+            } else if op == 61 {
+                let _s = a64_emit(2594113504);
+            } else if op == 62 {
+                let _s = a64_emit(2594121696);
+            } else if op == 63 {
+                let _s = a64_emit(2594146272);
+            } else if op == 64 {
+                let _s = a64_emit(2594150368);
+            } else {
+                let _s = a64_emit(2594125792);
+            }
+        }
+        return;
+    }
+    if k == 4 {
+        let mut argc: u64 = 0;
+        let mut acur = AstNodes[nid].b;
+        while acur != 0 {
+            emit_a64_expr(src, ListItems[acur].node_id);
+            let _push = a64_emit(4162785248);
+            argc += 1;
+            acur = ListItems[acur].next;
+        }
+        let mut ri = argc;
+        while ri > 0 {
+            ri -= 1;
+            let _pop = a64_emit(4165011424 + ri);
+        }
+        let fp1 = fn_lookup(src, AstNodes[nid].a);
+        let call_site = a64_emit(0);
+        let _ck = A64Calls.insert(call_site, fp1 - 1);
+        return;
+    }
+    a64_emit_imm64(0);
+}
+
+fn emit_a64_block(src: str, blk_id: u64)
+    uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls }
+{
+    if blk_id == 0 {
+        return;
+    }
+    let mut cur = AstNodes[blk_id].a;
+    while cur != 0 {
+        let sid = ListItems[cur].node_id;
+        let sk = AstNodes[sid].kind;
+        if sk == 10 {
+            emit_a64_expr(src, AstNodes[sid].c);
+            a64_emit_store_slot(AstNodes[sid].e, 0);
+        } else if sk == 11 {
+            let op = AstNodes[sid].a;
+            let slot = AstNodes[sid].e;
+            if op == 50 {
+                emit_a64_expr(src, AstNodes[sid].c);
+                a64_emit_store_slot(slot, 0);
+            } else {
+                a64_emit_load_slot(slot);
+                let _push = a64_emit(4162785248);
+                emit_a64_expr(src, AstNodes[sid].c);
+                let _pop = a64_emit(4165011425);
+                if op == 51 {
+                    let _a = a64_emit(2332033056);
+                } else {
+                    let _s = a64_emit(3405774880);
+                }
+                a64_emit_store_slot(slot, 0);
+            }
+        } else if sk == 12 {
+            emit_a64_expr(src, AstNodes[sid].a);
+            a64_emit_epilogue();
+        } else if sk == 13 {
+            emit_a64_expr(src, AstNodes[sid].a);
+            let cbz_pos = a64_emit(0);
+            emit_a64_block(src, AstNodes[sid].b);
+            if AstNodes[sid].c != 0 {
+                let b_end = a64_emit(0);
+                let else_pos = A64Words.len();
+                A64Words[cbz_pos].insn = a64_cbz_x0(cbz_pos, else_pos);
+                emit_a64_block(src, AstNodes[sid].c);
+                let end_pos = A64Words.len();
+                A64Words[b_end].insn = a64_b(b_end, end_pos);
+            } else {
+                let end_pos = A64Words.len();
+                A64Words[cbz_pos].insn = a64_cbz_x0(cbz_pos, end_pos);
+            }
+        } else if sk == 14 {
+            let loop_top = A64Words.len();
+            emit_a64_expr(src, AstNodes[sid].a);
+            let cbz_pos = a64_emit(0);
+            emit_a64_block(src, AstNodes[sid].b);
+            let back_pos = A64Words.len();
+            let _jb = a64_emit(a64_b(back_pos, loop_top));
+            let end_pos = A64Words.len();
+            A64Words[cbz_pos].insn = a64_cbz_x0(cbz_pos, end_pos);
+        } else if sk == 15 {
+            emit_a64_expr(src, AstNodes[sid].a);
+        }
+        cur = ListItems[cur].next;
+    }
+}
+
+fn out_u32le(v: u64)
+    uses { Out }
+{
+    Out.byte(v % 256);
+    Out.byte((v / 256) % 256);
+    Out.byte((v / 65536) % 256);
+    Out.byte((v / 16777216) % 256);
+}
+
+fn out_u64le(v: u64)
+    uses { Out }
+{
+    out_u32le(v % 4294967296);
+    out_u32le(v / 4294967296);
+}
+
+fn out_padded_str(s: str, total_len: u64)
+    uses { Out }
+{
+    Out.str(s);
+    let mut i = Str.len(s);
+    while i < total_len {
+        Out.byte(0);
+        i += 1;
+    }
+}
+
+fn emit_arm64_macho(src: str) -> u64
+    uses { Tokens, AstNodes, ListItems, Fns, SymTab, A64Words, A64FnOff, A64Calls, Out }
+{
+    A64Words.clear();
+    A64FnOff.clear();
+    A64Calls.clear();
+
+    // Find `main` function index
+    let fn_count = Fns.len();
+    let mut main_fi: u64 = 0;
+    let mut fi: u64 = 0;
+    while fi < fn_count {
+        let nt = Fns[fi].name_tok;
+        if Str.eq_slice(src, Tokens[nt].start, Tokens[nt].len, "main") {
+            main_fi = fi;
+        }
+        fi += 1;
+    }
+
+    // Emit `_start` stub at word 0..32: calls `main`, prints `[Axiom ARM64 Direct] <u64>\n`, exits!
+    let start_call = a64_emit(0);
+    let _sc = A64Calls.insert(start_call, main_fi);
+    let _w1 = a64_emit(2852127731);  // MOV X19, X0
+    let _w2 = a64_emit(3506471935);  // SUB SP, SP, #32
+    let _w3 = a64_emit(3531604000);  // MOVZ X0, #1
+    let _w4 = a64_emit(268435457 + 23 * 32); // ADR X1, banner (word 27)
+    let _w5 = a64_emit(3531603970 + 21 * 32); // MOVZ X2, #21
+    let _w6 = a64_emit(3531604112);  // MOVZ X16, #4 (SYS_write)
+    let _w7 = a64_emit(3556773889);  // SVC #0x80
+    let _w8 = a64_emit(2432730103);  // ADD X23, SP, #32
+    let _w9 = a64_emit(2853635064);  // MOV X24, X23
+    let _w10 = a64_emit(3531604310); // MOVZ X22, #10 ('\n')
+    let _w11 = a64_emit(941620982);  // STRB W22, [X23, #-1]!
+    let _w12 = a64_emit(3531604308); // MOVZ X20, #10
+    let _w13 = a64_emit(2597587573); // UDIV X21, X19, X20
+    let _w14 = a64_emit(2601832118); // MSUB X22, X21, X20, X19
+    let _w15 = a64_emit(2432746198); // ADD X22, X22, #48
+    let _w16 = a64_emit(941620982);  // STRB W22, [X23, #-1]!
+    let _w17 = a64_emit(2853503987); // MOV X19, X21
+    let _w18 = a64_emit(3053453171); // CBNZ X19, -20
+    let _w19 = a64_emit(3531604000); // MOVZ X0, #1
+    let _w20 = a64_emit(2853635041); // MOV X1, X23
+    let _w21 = a64_emit(3407282946); // SUB X2, X24, X23
+    let _w22 = a64_emit(3531604112); // MOVZ X16, #4 (SYS_write)
+    let _w23 = a64_emit(3556773889); // SVC #0x80
+    let _w24 = a64_emit(3531603968); // MOVZ X0, #0
+    let _w25 = a64_emit(3531604016); // MOVZ X16, #1 (SYS_exit)
+    let _w26 = a64_emit(3556773889); // SVC #0x80
+    // Embedded ASCII banner at word 27..32: "[Axiom ARM64 Direct] \0\0\0"
+    let _b0 = a64_emit(1769488731);
+    let _b1 = a64_emit(1092644207);
+    let _b2 = a64_emit(875973970);
+    let _b3 = a64_emit(1919501344);
+    let _b4 = a64_emit(1567908709);
+    let _b5 = a64_emit(32);
+
+    // Emit every Axiom function as native AArch64 machine code!
+    fi = 0;
+    while fi < fn_count {
+        let f_off = A64Words.len();
+        let _fo = A64FnOff.insert(f_off);
+
+        // Prologue: STP X29, X30, [SP, #-16]! ; MOV X29, SP
+        let _p1 = a64_emit(2847898621);
+        let _p2 = a64_emit(2432697341);
+
+        let pc = Fns[fi].param_count;
+        let mut max_slot = pc;
+        let sn = SymTab.len();
+        let mut si: u64 = 1;
+        while si < sn {
+            if SymTab[si].fn_id == fi && SymTab[si].slot_id >= max_slot {
+                max_slot = SymTab[si].slot_id + 1;
+            }
+            si += 1;
+        }
+        let frame = ((max_slot * 8 + 15) / 16) * 16;
+        if frame > 0 {
+            let _sp = a64_emit(3506439167 + frame * 1024);
+        }
+        let mut pk: u64 = 0;
+        while pk < pc {
+            a64_emit_store_slot(pk, pk);
+            pk += 1;
+        }
+
+        let body_id = Fns[fi].body_node;
+        emit_a64_block(src, body_id);
+        let tail_id = AstNodes[body_id].b;
+        if tail_id != 0 {
+            emit_a64_expr(src, tail_id);
+        } else {
+            a64_emit_imm64(0);
+        }
+        a64_emit_epilogue();
+        fi += 1;
+    }
+
+    // Patch all BL call targets!
+    let cn = A64Calls.len();
+    let mut ci: u64 = 0;
+    while ci < cn {
+        let site = A64Calls[ci].patch_idx;
+        let tgt_fn = A64Calls[ci].target_fn;
+        let tgt_word = A64FnOff[tgt_fn].word_idx;
+        A64Words[site].insn = a64_bl(site, tgt_word);
+        ci += 1;
+    }
+
+    // Package into a standalone 64-bit Apple Silicon Mach-O executable with ad-hoc SHA-256 signature!
+    let code_bytes = A64Words.len() * 4;
+    let code_off: u64 = 1024;
+    let text_vmaddr: u64 = 4294967296;
+    let page_sz: u64 = 16384;
+    let code_limit = ((code_off + code_bytes + page_sz - 1) / page_sz) * page_sz;
+    let n_slots = code_limit / 4096;
+    let super_len = 118 + n_slots * 32;
+
+    Out.reset();
+    // 1. mach_header_64 (32 bytes): MH_MAGIC_64, CPU_TYPE_ARM64, MH_EXECUTE, 8 cmds, sizeofcmds=448
+    out_u32le(4277009103);
+    out_u32le(16777228);
+    out_u32le(0);
+    out_u32le(2);
+    out_u32le(8);
+    out_u32le(448);
+    out_u32le(2097285);
+    out_u32le(0);
+
+    // 2. LC_SEGMENT_64 __PAGEZERO (72 bytes)
+    out_u32le(25);
+    out_u32le(72);
+    out_padded_str("__PAGEZERO", 16);
+    out_u64le(0);
+    out_u64le(text_vmaddr);
+    out_u64le(0);
+    out_u64le(0);
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(0);
+
+    // 3. LC_SEGMENT_64 __TEXT + __text section (72 + 80 = 152 bytes)
+    out_u32le(25);
+    out_u32le(152);
+    out_padded_str("__TEXT", 16);
+    out_u64le(text_vmaddr);
+    out_u64le(code_limit);
+    out_u64le(0);
+    out_u64le(code_limit);
+    out_u32le(5);
+    out_u32le(5);
+    out_u32le(1);
+    out_u32le(0);
+    // section_64 __text
+    out_padded_str("__text", 16);
+    out_padded_str("__TEXT", 16);
+    out_u64le(text_vmaddr + code_off);
+    out_u64le(code_bytes);
+    out_u32le(code_off);
+    out_u32le(2);
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(2147484672);
+    out_u32le(0);
+    out_u32le(0);
+    out_u32le(0);
+
+    // 4. LC_SEGMENT_64 __LINKEDIT (72 bytes)
+    out_u32le(25);
+    out_u32le(72);
+    out_padded_str("__LINKEDIT", 16);
+    out_u64le(text_vmaddr + code_limit);
+    out_u64le(page_sz);
+    out_u64le(code_limit);
+    out_u64le(super_len);
+    out_u32le(1);
+    out_u32le(1);
+    out_u32le(0);
+    out_u32le(0);
+
+    // 5. LC_LOAD_DYLINKER (32 bytes)
+    out_u32le(14);
+    out_u32le(32);
+    out_u32le(12);
+    out_padded_str("/usr/lib/dyld", 20);
+
+    // 6. LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib (56 bytes)
+    out_u32le(12);
+    out_u32le(56);
+    out_u32le(24);
+    out_u32le(2);
+    out_u32le(86441984);
+    out_u32le(65536);
+    out_padded_str("/usr/lib/libSystem.B.dylib", 32);
+
+    // 7. LC_MAIN (24 bytes)
+    out_u32le(2147483688);
+    out_u32le(24);
+    out_u64le(code_off);
+    out_u64le(0);
+
+    // 8. LC_BUILD_VERSION (24 bytes: macOS 14.0)
+    out_u32le(50);
+    out_u32le(24);
+    out_u32le(1);
+    out_u32le(917504);
+    out_u32le(917504);
+    out_u32le(0);
+
+    // 9. LC_CODE_SIGNATURE (16 bytes)
+    out_u32le(29);
+    out_u32le(16);
+    out_u32le(code_limit);
+    out_u32le(super_len);
+
+    // Pad up to `code_off` (1024 bytes)
+    while Out.len() < code_off {
+        Out.byte(0);
+    }
+
+    // Emit raw AArch64 32-bit instructions!
+    let wn = A64Words.len();
+    let mut wi: u64 = 0;
+    while wi < wn {
+        out_u32le(A64Words[wi].insn);
+        wi += 1;
+    }
+
+    // Pad up to `code_limit` (16KB page boundary)
+    while Out.len() < code_limit {
+        Out.byte(0);
+    }
+
+    // Append cryptographic SHA-256 ad-hoc LC_CODE_SIGNATURE for Apple Silicon kernel!
+    Out.sign_macho(code_limit);
+    Out.len()
+}
+
+// ============================================================================
+// SECTION 9: SELF-HOSTING CLI ENTRY POINT
+//   Modes:
+//     0 = LLVM 23 IR (default: `axiomc_self <in.ax> <out.ll>` or `--llvm`)
+//     1 = Direct WebAssembly 1.0 binary (`--wasm <in.ax> <out.wasm>`)
+//     2 = Direct Native ARM64 Mach-O executable (`--arm64 <in.ax> <out_bin>`)
+//     3 = Verify-only (`--verify-only <in.ax>`)
+// ============================================================================
+
+fn compile_file(mode: u64, in_path: str, out_path: str) -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, Io, Out, Console }
+{
+    let src = load_workspace_src(in_path);
     if Str.len(src) == 0 {
         Console.print("[axiomc-self] error: cannot read input");
         return 1;
@@ -2039,6 +3605,58 @@ fn compile_file(in_path: str, out_path: str) -> u64
     if verify_errs > 0 {
         Console.print("[axiomc-self] verify errors:", verify_errs);
         return 3;
+    }
+    let z3_fails = z3_verify_all(src);
+    if z3_fails > 0 {
+        Console.print("[axiomc-self] Z3 proof failures:", z3_fails);
+        return 5;
+    }
+    if mode == 3 {
+        Console.print(
+            "[axiomc-self] VERIFY OK | modules:",
+            LoadedMods.len(),
+            "| tokens:",
+            tok_count,
+            "| fns:",
+            Fns.len()
+        );
+        return 0;
+    }
+    if mode == 1 {
+        let wbytes = emit_wasm_binary(src);
+        let ok = Out.write_file(out_path);
+        if !ok {
+            Console.print("[axiomc-self] failed writing wasm output");
+            return 4;
+        }
+        Console.print(
+            "[axiomc-self] WASM OK | modules:",
+            LoadedMods.len(),
+            "| fns:",
+            Fns.len(),
+            "| wasm_bytes:",
+            wbytes
+        );
+        return 0;
+    }
+    if mode == 2 {
+        let abytes = emit_arm64_macho(src);
+        let ok = Out.write_exec_file(out_path);
+        if !ok {
+            Console.print("[axiomc-self] failed writing arm64 executable");
+            return 4;
+        }
+        Console.print(
+            "[axiomc-self] ARM64 DIRECT OK | modules:",
+            LoadedMods.len(),
+            "| fns:",
+            Fns.len(),
+            "| insns:",
+            A64Words.len(),
+            "| macho_bytes:",
+            abytes
+        );
+        return 0;
     }
     let ir_bytes = emit_llvm_module(src);
     let ok = Out.write_file(out_path);
@@ -2062,13 +3680,35 @@ fn compile_file(in_path: str, out_path: str) -> u64
 }
 
 fn main() -> u64
-    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, Io, Out, Console }
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, Io, Out, Console }
 {
-    if Io.argc() < 3 {
-        Console.print("Usage: axiomc_self <input.ax> <output.ll>");
+    let ac = Io.argc();
+    if ac < 3 {
+        Console.print("Usage: axiomc_self [--llvm|--wasm|--arm64|--verify-only] <input.ax> [output]");
         return 1;
     }
-    let in_path = Io.arg(1);
-    let out_path = Io.arg(2);
-    compile_file(in_path, out_path)
+    let a1 = Io.arg(1);
+    let l1 = Str.len(a1);
+    if Str.eq_slice(a1, 0, l1, "--wasm") {
+        if ac < 4 {
+            return 1;
+        }
+        return compile_file(1, Io.arg(2), Io.arg(3));
+    }
+    if Str.eq_slice(a1, 0, l1, "--arm64") {
+        if ac < 4 {
+            return 1;
+        }
+        return compile_file(2, Io.arg(2), Io.arg(3));
+    }
+    if Str.eq_slice(a1, 0, l1, "--llvm") {
+        if ac < 4 {
+            return 1;
+        }
+        return compile_file(0, Io.arg(2), Io.arg(3));
+    }
+    if Str.eq_slice(a1, 0, l1, "--verify-only") {
+        return compile_file(3, Io.arg(2), "");
+    }
+    compile_file(0, a1, Io.arg(2))
 }

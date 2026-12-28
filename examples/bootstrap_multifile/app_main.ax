@@ -1,0 +1,9 @@
+module app_main
+
+import math_lib;
+import arith_lib;
+
+fn main() -> u64 {
+    let a = triple_plus(100, 23);
+    add_safe(a, 77)
+}

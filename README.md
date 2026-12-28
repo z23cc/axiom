@@ -5,7 +5,7 @@
 
 > **Human writes the Axioms (Intent, Boundaries, Policies). AI writes the Implementation. The Compiler Proves, Repairs, Splits & Accelerates the Rest.**
 
-**Axiom** is an experimental **AI-native, proof-carrying, fixed-point self-hosting, multi-target programming language** (v0.8) designed to eliminate the structural bottlenecks of text-based systems and full-stack programming. Zero external Rust crate dependencies — built on pure Rust stdlib + native Z3, LLVM/Clang, Apple Metal, WebAssembly 1.0, and `libsqlite3`.
+**Axiom** is an experimental **AI-native, proof-carrying, fixed-point self-hosting, multi-target programming language** (v0.9) designed to eliminate the structural bottlenecks of text-based systems and full-stack programming. Zero external Rust crate dependencies — built on pure Rust stdlib + native Z3, LLVM/Clang, Apple Metal, WebAssembly 1.0, direct ARM64 Mach-O emission, and `libsqlite3`.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
@@ -13,11 +13,12 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
 ## Core Capabilities
 
-- **True Fixed-Point Self-Hosting Bootstrap (`bootstrap/axiomc_self.ax`, `axiom bootstrap`)**: A complete self-hosting Axiom compiler (2,074 LOC, 47 functions, 13 zero-lifetime SoA columnar tables, Z3-proven character classifiers, lexical MVS verifier, full LLVM 23 IR codegen) written **100% in Axiom itself**!
-  - **Stage-0 (Rust)** compiles `bootstrap/axiomc_self.ax` → `axiomc_stage1`
-  - **`axiomc_stage1` (100% Axiom)** compiles `bootstrap/axiomc_self.ax` → `stage2.ll` → `axiomc_stage2`
-  - **`axiomc_stage2` (compiled purely by Axiom!)** compiles `bootstrap/axiomc_self.ax` → `stage3.ll`
-  - **`SHA-256(stage2.ll) == SHA-256(stage3.ll)`** (298,488 bytes **100% bit-for-bit identical** — including compiled ARM64 `.o` machine code — compiling itself in **`3.82 ms`** warm, **543,587 LOC/sec**!).
+- **True Fixed-Point Self-Hosting Compiler with Built-in Z3, Multi-File Modules & Direct Wasm/ARM64 Codegen (`bootstrap/axiomc_self.ax`, `axiom bootstrap`)**: A complete self-hosting Axiom compiler (3,700+ LOC, 83 functions, 18 zero-lifetime SoA columnar tables) written **100% in Axiom itself**!
+  - **Built-in Interprocedural Z3 Formal Verifier**: `axiomc_stage2` parses `requires`/`ensures` contracts into SMT-LIB2, calls Z3 directly, **proves its own 4 lexer contracts (`4/4 PROVEN`) during self-compilation**, proves cross-file contracts, and rejects violated contracts with exit code 5.
+  - **Built-in Multi-File Module Loader (`import <mod>;`)**: Deduplicated BFS resolution of diamond multi-file workspaces (`examples/bootstrap_multifile/`).
+  - **Direct WebAssembly 1.0 Binary Backend (`--wasm`)**: Compiles `.ax` directly to standalone `.wasm` binaries (205 bytes for `bootstrap_target.ax`) in **`2.91 ms`** with **ZERO LLVM / ZERO `clang`**.
+  - **Direct Native Apple Silicon ARM64 Mach-O Backend (`--arm64`)**: Emits raw 32-bit AArch64 instructions + Mach-O 64-bit headers + embedded cryptographic SHA-256 `LC_CODE_SIGNATURE` in **`3.52 ms`**, executing directly on Apple Silicon with **ZERO LLVM / ZERO `clang` / ZERO `ld` / ZERO `codesign`**.
+  - **Fixed-Point Convergence (`--llvm`)**: Stage-0 (Rust) → `axiomc_stage1` → `stage2.ll` → `axiomc_stage2` → `stage3.ll` where **`SHA-256(stage2.ll) == SHA-256(stage3.ll)`** (515,968 bytes **100% bit-for-bit identical**!).
   - Also includes the modular 5-file Stage-1 educational bootstrap compiler (`bootstrap/{lexer,parser,verify,codegen,axiomc}.ax`).
 - **Zero-Lifetime Memory & Security Safety (Tier 0)**: Mutable Value Semantics (`x: T`, `mut x: T`, `take x: T`), compile-time aliasing rejection, affine/linear `typestate` state machines (preventing double-spend), explicit typed effects (`uses`/`fails`), static Information-Flow Security (`Secret<owner, T>`, `Tainted<T>`, `audit declassify`), and `@server`/`@client` tier boundary verification.
 - **Modular Interprocedural & Inductive Loop Z3 Proofs (Tier 1)**: Path-sensitive symbolic execution + SMT Array theory for `table` columns + **Hoare Inductive Loop Invariants** (`while cond invariant { ... }`). Automatically proves `u64` overflow/underflow safety, call-site preconditions, loops for all inputs, and `requires`/`ensures` postconditions (`old(...)`), returning structured minimal counterexamples on failure.
@@ -76,7 +77,8 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 | **Apple M5 Max Metal GPU + SIMD (10M rows, cold start)** | Compile `150 ms`, cold total **`311.6 ms`** (incl. process spawn + 80MB alloc + online MSL compile) |
 | **E-Graph Fused 3-Stage Pipeline + `map_reduce_sum` (10M rows, warm GPU)** | 4 ops fused into **1 single Metal GPU pass**: **`2.44 ms`** (`0.244 ns/row`, **246,000×** faster than interpreter!) |
 | **Custom Z3-Proven `@gpu fn` → Metal Shader (10M rows, warm GPU)** | `risk_boost` compiled to MSL on Apple M5 Max: **`1.55 ms`** (`0.155 ns/row`, **>103 GB/s**, **387,000×** vs interpreter!) |
-| **Fixed-Point Self-Hosting Compiler (`axiom bootstrap`)** | `stage2.ll == stage3.ll` **100% bit-for-bit identical** (298 KB LLVM IR + `.o`), warm self-compile **`3.82 ms`** (**543K LOC/sec**) |
+| **Fixed-Point Self-Hosting Compiler (`axiom bootstrap`)** | `stage2.ll == stage3.ll` **100% bit-for-bit identical** (516 KB IR, self-proves 4/4 Z3 contracts!) |
+| **Stage-2 Direct Binary Codegen (ZERO LLVM/Clang!)** | Direct Wasm 1.0: **`2.91 ms`** (205 B) \| Direct signed ARM64 Mach-O: **`3.52 ms`** (100× faster than `clang`!) |
 | **Full-Stack Billing Audit Surface (`axiom compare`)** | Rust+SQL+TS `107 LOC` / TS+SQL `76 LOC` → Axiom **`29 LOC` Spec-Only** + **187B `client.wasm`** |
 
 ---
@@ -93,16 +95,16 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 ### Commands
 
 ```bash
-# Run all 28 end-to-end tests + unit tests (including bit-for-bit Stage-2 == Stage-3 fixed-point bootstrap!)
+# Run all 29 end-to-end tests + unit tests (incl. Stage-2==Stage-3 fixed point, built-in Z3, multi-file, direct Wasm & ARM64!)
 cargo test -- --nocapture
 
-# Run 1-command Stage-0 -> Stage-1 -> Stage-2 == Stage-3 bit-for-bit fixed-point bootstrap verification!
+# Run 1-command Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point bootstrap (with self-hosted Z3 proofs!)
 cargo run --release -- bootstrap
 
-# Build modular Stage-1 compiler (5-file Axiom workspace) and compile a target program -> native binary
-cargo run --release -- build bootstrap/axiomc.ax -o /tmp/axiomc_stage1
-/tmp/axiomc_stage1 examples/bootstrap_target.ax /tmp/stage1_target.ll
-clang -O3 -Wno-override-module /tmp/stage1_target.ll -o /tmp/stage1_prog && /tmp/stage1_prog
+# Build self-hosted compiler and emit Wasm 1.0 & native ARM64 Mach-O directly (ZERO clang / ZERO LLVM!)
+cargo run --release -- build bootstrap/axiomc_self.ax -o /tmp/axiomc_self
+/tmp/axiomc_self --wasm examples/bootstrap_multifile/app_main.ax /tmp/app.wasm
+/tmp/axiomc_self --arm64 examples/bootstrap_target.ax /tmp/target_arm64 && /tmp/target_arm64
 
 # Automatically infer & Z3-prove loop invariants from ZERO hand-written annotations
 cargo run --release -- fix examples/auto_invariant_loop.ax

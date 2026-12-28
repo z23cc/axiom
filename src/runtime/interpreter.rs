@@ -772,6 +772,26 @@ impl<'a> Interpreter<'a> {
                         };
                         Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
                     }
+                    ("Io", "read_sibling") => {
+                        if let (Some(Value::Str(bp)), Some(Value::Str(src)), Some(st), Some(ln)) = (
+                            eval_args.first(),
+                            eval_args.get(1),
+                            eval_args.get(2),
+                            eval_args.get(3),
+                        ) {
+                            let s = st.as_i128().unwrap_or(0) as usize;
+                            let l = ln.as_i128().unwrap_or(0) as usize;
+                            let name = src.get(s..s.saturating_add(l)).unwrap_or("");
+                            let dir = std::path::Path::new(bp)
+                                .parent()
+                                .unwrap_or_else(|| std::path::Path::new(""));
+                            let p = dir.join(format!("{}.ax", name));
+                            Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
+                        } else {
+                            Ok(Value::Str(String::new()))
+                        }
+                    }
+                    ("Io", "check_z3_buf") => Ok(Value::U64(2)),
                     ("Out", "reset") => {
                         self.world.out_buf.clear();
                         Ok(Value::Unit)
@@ -787,6 +807,13 @@ impl<'a> Interpreter<'a> {
                         self.world.out_buf.push_str(&v.to_string());
                         Ok(Value::Unit)
                     }
+                    ("Out", "byte") => {
+                        let b = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u8;
+                        self.world.out_buf.push(b as char);
+                        Ok(Value::Unit)
+                    }
+                    ("Out", "snapshot") => Ok(Value::Str(self.world.out_buf.clone())),
+                    ("Out", "sign_macho") => Ok(Value::Unit),
                     ("Out", "slice") => {
                         if let (Some(Value::Str(src)), Some(st), Some(ln)) =
                             (eval_args.first(), eval_args.get(1), eval_args.get(2))
@@ -800,7 +827,7 @@ impl<'a> Interpreter<'a> {
                         Ok(Value::Unit)
                     }
                     ("Out", "len") => Ok(Value::U64(self.world.out_buf.len() as u64)),
-                    ("Out", "write_file") => {
+                    ("Out", "write_file") | ("Out", "write_exec_file") => {
                         let ok = match eval_args.first() {
                             Some(Value::Str(p)) => std::fs::write(p, &self.world.out_buf).is_ok(),
                             _ => false,

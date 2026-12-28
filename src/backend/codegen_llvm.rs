@@ -189,6 +189,8 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare i64 @axiom_io_argc()\n");
     header.push_str("declare ptr @axiom_io_arg(i64)\n");
     header.push_str("declare ptr @axiom_io_read_file(ptr)\n");
+    header.push_str("declare ptr @axiom_io_read_sibling(ptr, ptr, i64, i64)\n");
+    header.push_str("declare i64 @axiom_io_check_z3_buf()\n");
     header.push_str("declare i64 @axiom_str_len(ptr)\n");
     header.push_str("declare i64 @axiom_str_byte_at(ptr, i64)\n");
     header.push_str("declare i8 @axiom_str_eq_slice(ptr, i64, i64, ptr)\n");
@@ -197,8 +199,12 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare void @axiom_out_str(ptr)\n");
     header.push_str("declare void @axiom_out_u64(i64)\n");
     header.push_str("declare void @axiom_out_slice(ptr, i64, i64)\n");
+    header.push_str("declare void @axiom_out_byte(i64)\n");
+    header.push_str("declare ptr @axiom_out_snapshot()\n");
+    header.push_str("declare void @axiom_out_sign_macho(i64)\n");
     header.push_str("declare i64 @axiom_out_len()\n");
     header.push_str("declare i8 @axiom_out_write_file(ptr)\n");
+    header.push_str("declare i8 @axiom_out_write_exec_file(ptr)\n");
     for ef in extern_fns.values() {
         let p_tys: Vec<String> = ef.params.iter().map(|p| cg.llvm_ty(&p.ty)).collect();
         header.push_str(&format!(
@@ -1404,6 +1410,29 @@ impl LlvmCodegen {
                         ty: TypeExpr::Str,
                     })
                 }
+                ("Io", "read_sibling") => {
+                    let bp = self.emit_expr(&args[0].expr, env, ir)?;
+                    let s = self.emit_expr(&args[1].expr, env, ir)?;
+                    let st = self.emit_expr(&args[2].expr, env, ir)?;
+                    let ln = self.emit_expr(&args[3].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_io_read_sibling(ptr {}, ptr {}, i64 {}, i64 {})\n",
+                        out, bp.reg, s.reg, st.reg, ln.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Str,
+                    })
+                }
+                ("Io", "check_z3_buf") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @axiom_io_check_z3_buf()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
                 ("Out", "reset") => {
                     ir.push_str("  call void @axiom_out_reset()\n");
                     Ok(LlvmVal {
@@ -1422,6 +1451,33 @@ impl LlvmCodegen {
                 ("Out", "u64") => {
                     let v = self.emit_expr(&args[0].expr, env, ir)?;
                     ir.push_str(&format!("  call void @axiom_out_u64(i64 {})\n", v.reg));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                ("Out", "byte") => {
+                    let v = self.emit_expr(&args[0].expr, env, ir)?;
+                    ir.push_str(&format!("  call void @axiom_out_byte(i64 {})\n", v.reg));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                ("Out", "snapshot") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @axiom_out_snapshot()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Str,
+                    })
+                }
+                ("Out", "sign_macho") => {
+                    let lim = self.emit_expr(&args[0].expr, env, ir)?;
+                    ir.push_str(&format!(
+                        "  call void @axiom_out_sign_macho(i64 {})\n",
+                        lim.reg
+                    ));
                     Ok(LlvmVal {
                         reg: "0".into(),
                         ty: TypeExpr::Unit,
@@ -1454,6 +1510,20 @@ impl LlvmCodegen {
                     let out = self.tmp();
                     ir.push_str(&format!(
                         "  {} = call i8 @axiom_out_write_file(ptr {})\n\
+                           {} = icmp ne i8 {}, 0\n",
+                        raw, p.reg, out, raw
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Bool,
+                    })
+                }
+                ("Out", "write_exec_file") => {
+                    let p = self.emit_expr(&args[0].expr, env, ir)?;
+                    let raw = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i8 @axiom_out_write_exec_file(ptr {})\n\
                            {} = icmp ne i8 {}, 0\n",
                         raw, p.reg, out, raw
                     ));

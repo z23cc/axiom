@@ -29,7 +29,7 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v0.8 — AI-Native, Proof-Carrying, Fixed-Point Self-Hosting Language
+        "Axiom v0.9 — AI-Native, Proof-Carrying, Self-Hosting (Z3 + Multi-File + LLVM/Wasm/ARM64)
 
 USAGE:
   axiom check     <file.ax|dir> [--json] [--incremental]
@@ -743,11 +743,11 @@ fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> {
         ));
     }
     let s1_ms = t1.elapsed().as_millis();
-    let s1_summary = String::from_utf8_lossy(&s1.stdout)
+    let s1_summary: String = String::from_utf8_lossy(&s1.stdout)
         .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
+        .filter(|l| l.starts_with("[axiomc-self]"))
+        .collect::<Vec<_>>()
+        .join(" | ");
     println!("  [Stage-1 -> Stage-2 IR] {} ({} ms)", s1_summary, s1_ms);
 
     let t_link = Instant::now();
@@ -769,11 +769,11 @@ fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> {
         ));
     }
     let s2_ms = t2.elapsed().as_millis();
-    let s2_summary = String::from_utf8_lossy(&s2.stdout)
+    let s2_summary: String = String::from_utf8_lossy(&s2.stdout)
         .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
+        .filter(|l| l.starts_with("[axiomc-self]"))
+        .collect::<Vec<_>>()
+        .join(" | ");
     println!("  [Stage-2 -> Stage-3 IR] {} ({} ms)", s2_summary, s2_ms);
 
     let bytes2 = fs::read(&stage2_ll).map_err(|e| format!("read stage2.ll: {}", e))?;

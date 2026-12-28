@@ -1,0 +1,16 @@
+module math_lib
+
+import arith_lib;
+
+fn triple_plus(x: u64, y: u64) -> u64
+    requires {
+        x <= 200,
+        y <= 200,
+    }
+    ensures |r| {
+        r == x * 3 + y,
+    }
+{
+    let t = x * 3;
+    add_safe(t, y)
+}

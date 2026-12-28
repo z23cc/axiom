@@ -1276,8 +1276,8 @@ impl Checker {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
                         match method.as_str() {
-                            "argc" => TypeExpr::U64,
-                            "arg" | "read_file" => TypeExpr::Str,
+                            "argc" | "check_z3_buf" => TypeExpr::U64,
+                            "arg" | "read_file" | "read_sibling" => TypeExpr::Str,
                             _ => TypeExpr::Unit,
                         }
                     }
@@ -1298,7 +1298,8 @@ impl Checker {
                         }
                         match method.as_str() {
                             "len" => TypeExpr::U64,
-                            "write_file" => TypeExpr::Bool,
+                            "snapshot" => TypeExpr::Str,
+                            "write_file" | "write_exec_file" => TypeExpr::Bool,
                             _ => TypeExpr::Unit,
                         }
                     }

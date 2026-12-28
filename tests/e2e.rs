@@ -1149,6 +1149,179 @@ fn stage2_fixed_point_self_hosting_bootstrap_converges_bit_for_bit() {
     }
 }
 
+#[test]
+fn stage2_self_hosted_z3_multifile_wasm_and_arm64_direct_backends() {
+    // 1. Build Stage-1 from Stage-0, then build Stage-2 purely using Stage-1 (100% Axiom!)
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+
+    let tmp = std::env::temp_dir();
+    let s1_bin = tmp.join("axiom_v09_s1");
+    let s2_ll = tmp.join("axiom_v09_s2.ll");
+    let s2_bin = tmp.join("axiom_v09_s2");
+    let target_wasm = tmp.join("axiom_v09_target.wasm");
+    let target_a64 = tmp.join("axiom_v09_target_arm64");
+    let mf_wasm = tmp.join("axiom_v09_mf.wasm");
+    let mf_a64 = tmp.join("axiom_v09_mf_arm64");
+    let bad_z3_ax = tmp.join("axiom_v09_bad_z3.ax");
+
+    compile_to_native(&ws.merged, &proven, &s1_bin, false).expect("build stage1");
+    let s1_out = Command::new(&s1_bin)
+        .args([self_path.to_str().unwrap(), s2_ll.to_str().unwrap()])
+        .output()
+        .expect("run stage1");
+    assert!(s1_out.status.success());
+    let s1_txt = String::from_utf8_lossy(&s1_out.stdout);
+    // Stage-1 proves its OWN 4 lexer contracts via built-in Z3 during self-compilation!
+    assert!(
+        s1_txt.contains("Z3 Formal Verification: PROVEN functions: 4"),
+        "expected self-hosted Z3 to prove 4 lexer contracts, got:\n{}",
+        s1_txt
+    );
+    link_llvm_ir_with_runtime(&s2_ll, &s2_bin).expect("link stage2");
+
+    // 2. Stage-2 built-in Z3 catches & rejects a broken `ensures` contract (exit code 5)!
+    std::fs::write(
+        &bad_z3_ax,
+        "module bad_z3\nfn broken(a: u64, b: u64) -> u64\n  requires { a <= 100, b <= 100 }\n  ensures |r| { r == a + b }\n{\n  a + b + 1\n}\nfn main() -> u64 { broken(1, 2) }\n",
+    )
+    .unwrap();
+    let bad_run = Command::new(&s2_bin)
+        .args(["--verify-only", bad_z3_ax.to_str().unwrap()])
+        .output()
+        .expect("run stage2 --verify-only on broken contract");
+    let bad_txt = String::from_utf8_lossy(&bad_run.stdout);
+    assert!(
+        bad_txt.contains("Stage-2 Z3 Proof FAILED") && bad_txt.contains("[Axiom Stage-1 Native] 5"),
+        "expected Stage-2 Z3 rejection, got:\n{}",
+        bad_txt
+    );
+
+    // 3. Stage-2 Direct WebAssembly 1.0 Binary (`--wasm`, ZERO clang / ZERO LLVM!)
+    let w_run = Command::new(&s2_bin)
+        .args([
+            "--wasm",
+            "examples/bootstrap_target.ax",
+            target_wasm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("stage2 --wasm target");
+    assert!(w_run.status.success());
+    let w_txt = String::from_utf8_lossy(&w_run.stdout);
+    assert!(w_txt.contains("[axiomc-self] WASM OK"), "got: {}", w_txt);
+
+    let js = format!(
+        "const fs = require('fs');\n\
+         WebAssembly.instantiate(fs.readFileSync({})).then(({{instance}}) => {{\n\
+           process.stdout.write(instance.exports.main().toString());\n\
+         }});",
+        serde_esc_path(&target_wasm)
+    );
+    let node_out = Command::new("node")
+        .args(["-e", &js])
+        .output()
+        .expect("node wasm");
+    assert!(
+        node_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&node_out.stdout).trim(), "3635586");
+
+    // 4. Stage-2 Multi-File Diamond Import + Cross-File Interprocedural Z3 + Direct Wasm!
+    let mf_w = Command::new(&s2_bin)
+        .args([
+            "--wasm",
+            "examples/bootstrap_multifile/app_main.ax",
+            mf_wasm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("stage2 --wasm multifile");
+    assert!(mf_w.status.success());
+    let mf_w_txt = String::from_utf8_lossy(&mf_w.stdout);
+    assert!(
+        mf_w_txt.contains("Z3 Formal Verification: PROVEN functions: 2")
+            && mf_w_txt.contains("modules: 3"),
+        "expected 3 modules + 2 cross-file Z3 proofs, got:\n{}",
+        mf_w_txt
+    );
+    let js_mf = format!(
+        "const fs = require('fs');\n\
+         WebAssembly.instantiate(fs.readFileSync({})).then(({{instance}}) => {{\n\
+           process.stdout.write(instance.exports.main().toString());\n\
+         }});",
+        serde_esc_path(&mf_wasm)
+    );
+    let node_mf = Command::new("node")
+        .args(["-e", &js_mf])
+        .output()
+        .expect("node mf wasm");
+    assert!(node_mf.status.success());
+    assert_eq!(String::from_utf8_lossy(&node_mf.stdout).trim(), "400");
+
+    // 5. Stage-2 Direct Native ARM64 Mach-O Machine Code (`--arm64`, ZERO clang/ld/codesign/LLVM!)
+    for (ax_in, bin_out, expected_num) in [
+        ("examples/bootstrap_target.ax", &target_a64, "3635586"),
+        ("examples/bootstrap_multifile/app_main.ax", &mf_a64, "400"),
+    ] {
+        let a_run = Command::new(&s2_bin)
+            .args(["--arm64", ax_in, bin_out.to_str().unwrap()])
+            .output()
+            .expect("stage2 --arm64");
+        assert!(a_run.status.success());
+        let a_txt = String::from_utf8_lossy(&a_run.stdout);
+        assert!(a_txt.contains("ARM64 DIRECT OK"), "got: {}", a_txt);
+
+        // Verify valid 64-bit ARM64 Mach-O header + embedded SHA-256 SuperBlob on ALL platforms!
+        let bytes = std::fs::read(bin_out).expect("read arm64 macho");
+        assert!(bytes.len() > 16384);
+        assert_eq!(&bytes[0..4], &[0xCF, 0xFA, 0xED, 0xFE]); // MH_MAGIC_64
+        assert_eq!(&bytes[4..8], &[0x0C, 0x00, 0x00, 0x01]); // CPU_TYPE_ARM64
+        assert_eq!(&bytes[16384..16388], &[0xFA, 0xDE, 0x0C, 0xC0]); // CSMAGIC_EMBEDDED_SIGNATURE
+
+        // On Apple Silicon macOS, execute the raw self-emitted ARM64 binary directly on hardware!
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let exec_out = Command::new(bin_out).output().expect("exec direct arm64");
+            assert!(
+                exec_out.status.success(),
+                "direct ARM64 Mach-O execution failed: {:?}",
+                exec_out
+            );
+            let expected = format!("[Axiom ARM64 Direct] {}", expected_num);
+            assert!(
+                String::from_utf8_lossy(&exec_out.stdout).contains(&expected),
+                "expected '{}', got: {}",
+                expected,
+                String::from_utf8_lossy(&exec_out.stdout)
+            );
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = expected_num;
+    }
+
+    for p in [
+        &s1_bin,
+        &s2_ll,
+        &s2_bin,
+        &target_wasm,
+        &target_a64,
+        &mf_wasm,
+        &mf_a64,
+        &bad_z3_ax,
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 fn serde_esc_path(p: &Path) -> String {
     format!("\"{}\"", p.display().to_string().replace('\\', "\\\\"))
 }
