@@ -5558,3 +5558,547 @@ fn main() -> u64 {
     assert_eq!(jit_show.value, axiom::codegen_arm64::JitValue::U64(1942));
     let _ = std::fs::remove_file("/tmp/axiom_v20_showcase.gguf");
 }
+
+#[test]
+fn v21_trait_bounded_generics_and_compile_time_bound_rejection() {
+    // 1. Unsatisfied trait bound MUST be rejected with `TRAIT_BOUND_NOT_SATISFIED`!
+    let bad_bound = r#"module v21_bad_bound
+trait Area { fn area(self) -> u64; }
+struct Point { x: u64, y: u64 }
+fn double_area<T: Area>(x: T) -> u64 {
+    x.area() * 2
+}
+fn main() -> u64 {
+    let p = Point { x: 3, y: 4 };
+    double_area(p)
+}
+"#;
+    let bad_rep = acp::analyze_source(bad_bound).expect("analyze bad_bound");
+    assert!(
+        bad_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TRAIT_BOUND_NOT_SATISFIED"),
+        "expected TRAIT_BOUND_NOT_SATISFIED: {:?}",
+        bad_rep.tier0.diagnostics
+    );
+
+    // 2. Calling a method not in any bound on `T` MUST be rejected with `TRAIT_BOUND_MISSING_METHOD`!
+    let bad_meth = r#"module v21_bad_meth
+trait Area { fn area(self) -> u64; }
+fn bad<T: Area>(x: T) -> u64 {
+    x.perimeter()
+}
+"#;
+    let bad_m_rep = acp::analyze_source(bad_meth).expect("analyze bad_meth");
+    assert!(
+        bad_m_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TRAIT_BOUND_MISSING_METHOD"),
+        "expected TRAIT_BOUND_MISSING_METHOD: {:?}",
+        bad_m_rep.tier0.diagnostics
+    );
+
+    // 3. Valid multi-bound generic function (`T: Area + Scale`) compiles to 0-cost static calls!
+    let src = r#"module v21_trait_bounds
+trait Area { fn area(self) -> u64; }
+trait Scale { fn scaled(self, k: u64) -> u64; }
+
+struct Rect { w: u64, h: u64 }
+impl Area for Rect { fn area(self) -> u64 { self.w * self.h } }
+impl Scale for Rect { fn scaled(self, k: u64) -> u64 { (self.w + self.h) * k } }
+
+struct Square { s: u64 }
+impl Area for Square { fn area(self) -> u64 { self.s * self.s } }
+impl Scale for Square { fn scaled(self, k: u64) -> u64 { self.s * k } }
+
+fn score<T: Area + Scale>(x: T, k: u64) -> u64 {
+    x.area() + x.scaled(k)
+}
+
+fn main() -> u64 {
+    let r = Rect { w: 10, h: 5 };   // 50 + 15*4 = 110
+    let sq = Square { s: 7 };       // 49 + 7*4 = 77
+    score(r, 4) + score(sq, 4)      // 187
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v21_trait_bounds");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v21_trait_bounds Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v21_trait_bounds");
+
+    // Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(187)
+    );
+
+    // LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v21_trait_bounds_bin");
+    let built =
+        compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21_trait_bounds");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v21_trait_bounds");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("[Axiom Native] 187"));
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // Zero-LLVM JIT (ARM64 + x86_64)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v21_trait_bounds");
+    assert!(x64_jit.bytes.len() > 64);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v21_trait_bounds");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(187));
+}
+
+#[test]
+fn v21_generic_impl_methods_on_option_result_pair_and_generic_fn_over_adts() {
+    // 1. Generic struct NOT implementing Area MUST fail `TRAIT_BOUND_NOT_SATISFIED`!
+    let bad_gen_bound = r#"module v21_bad_gen_bound
+trait Area { fn area(self) -> u64; }
+struct Pair<A, B> { first: A, second: B }
+fn double_area<T: Area>(x: T) -> u64 { x.area() * 2 }
+fn main() -> u64 {
+    let p: Pair<u64, u64> = Pair<u64, u64> { first: 1, second: 2 };
+    double_area(p)
+}
+"#;
+    let bad_rep = acp::analyze_source(bad_gen_bound).expect("analyze bad_gen_bound");
+    assert!(
+        bad_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TRAIT_BOUND_NOT_SATISFIED"),
+        "expected TRAIT_BOUND_NOT_SATISFIED on Pair<u64, u64>: {:?}",
+        bad_rep.tier0.diagnostics
+    );
+
+    // 2. Generic `impl<T> Option<T>`, `impl<T, E> Result<T, E>`, `impl<T> Area for Box<T>`,
+    //    AND generic function `fn unwrap_or_fn<T>(o: Option<T>, def: T) -> T`!
+    let src = r#"module v21_generic_impls
+trait Area { fn area(self) -> u64; }
+
+struct Box<T> { val: T }
+impl<T> Area for Box<T> {
+    fn area(self) -> u64 { 100 }
+}
+
+enum Option<T> {
+    Some { val: T },
+    None,
+}
+
+impl<T> Option<T> {
+    fn unwrap_or(self, def: T) -> T {
+        match self {
+            Option<T>.Some(s) => s.val,
+            Option<T>.None => def,
+        }
+    }
+
+    fn is_some(self) -> bool {
+        match self {
+            Option<T>.Some(_s) => true,
+            Option<T>.None => false,
+        }
+    }
+}
+
+enum Result<T, E> {
+    Ok { val: T },
+    Err { err: E },
+}
+
+impl<T, E> Result<T, E> {
+    fn unwrap_or(self, def: T) -> T {
+        match self {
+            Result<T, E>.Ok(ok) => ok.val,
+            Result<T, E>.Err(_e) => def,
+        }
+    }
+}
+
+fn unwrap_generic<T>(o: Option<T>, fallback: T) -> T {
+    o.unwrap_or(fallback)
+}
+
+fn double_area<T: Area>(x: T) -> u64 {
+    x.area() * 2
+}
+
+fn main() -> u64 {
+    let b: Box<u64> = Box<u64> { val: 7 };
+    let ba: u64 = double_area(b); // 200
+    let o1: Option<u64> = Option<u64>.Some { val: 42 };
+    let o2: Option<u64> = Option<u64>.None;
+    let r1: Result<u64, u64> = Result<u64, u64>.Ok { val: 58 };
+    let r2: Result<u64, u64> = Result<u64, u64>.Err { err: 99 };
+    let flag: u64 = if o1.is_some() && !o2.is_some() { 10 } else { 0 };
+    // 200 + 42 + 13 + 58 + 7 + 10 = 330
+    ba + unwrap_generic(o1, 0) + unwrap_generic(o2, 13) + r1.unwrap_or(0) + r2.unwrap_or(7) + flag
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v21_generic_impls");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v21_generic_impls Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v21_generic_impls");
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(330)
+    );
+
+    // 2. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v21_generic_impls_bin");
+    let built =
+        compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21_generic_impls");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v21_generic_impls");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("[Axiom Native] 330"));
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM JIT (ARM64 + x86_64)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v21_generic_impls");
+    assert!(x64_jit.bytes.len() > 64);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v21_generic_impls");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(330));
+}
+
+#[test]
+fn v21_cross_fn_mvs_take_move_use_after_move_rejection_and_zero_leak_pipeline() {
+    // 1. Use-after-move on `Vec` method call MUST be rejected (`AFFINE_USE_AFTER_MOVE`)!
+    let uaf_meth = r#"module v21_uaf_meth
+fn consume(take v: Vec) -> u64 { v.len() }
+fn main() -> u64 {
+    let mut v = Vec.new();
+    v.push(1);
+    let n: u64 = consume(take v);
+    n + v.len()
+}
+"#;
+    let r1 = acp::analyze_source(uaf_meth).expect("analyze uaf_meth");
+    assert!(
+        r1.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "AFFINE_USE_AFTER_MOVE"),
+        "expected AFFINE_USE_AFTER_MOVE on method call after take: {:?}",
+        r1.tier0.diagnostics
+    );
+
+    // 2. Use-after-move on `Vec` indexing MUST be rejected (`AFFINE_USE_AFTER_MOVE`)!
+    let uaf_idx = r#"module v21_uaf_idx
+fn consume(take v: Vec) -> u64 { v.len() }
+fn main() -> u64 {
+    let mut v = Vec.new();
+    v.push(42);
+    let _n: u64 = consume(take v);
+    v[0]
+}
+"#;
+    let r2 = acp::analyze_source(uaf_idx).expect("analyze uaf_idx");
+    assert!(
+        r2.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "AFFINE_USE_AFTER_MOVE"),
+        "expected AFFINE_USE_AFTER_MOVE on indexing after take: {:?}",
+        r2.tier0.diagnostics
+    );
+
+    // 3. Moving from a read borrow MUST be rejected (`MVS_MOVE_FROM_BORROW`)!
+    let bad_steal = r#"module v21_bad_steal
+fn consume(take v: Vec) -> u64 { v.len() }
+fn steal(v: Vec) -> u64 { consume(take v) }
+"#;
+    let r3 = acp::analyze_source(bad_steal).expect("analyze bad_steal");
+    assert!(
+        r3.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MVS_MOVE_FROM_BORROW"),
+        "expected MVS_MOVE_FROM_BORROW: {:?}",
+        r3.tier0.diagnostics
+    );
+
+    // 4. Returning a borrowed handle without `take` MUST be rejected (`MVS_BORROW_ESCAPE_RETURN`)!
+    let bad_ret = r#"module v21_bad_ret
+fn escape_borrow(v: Vec) -> Vec { v }
+"#;
+    let r4 = acp::analyze_source(bad_ret).expect("analyze bad_ret");
+    assert!(
+        r4.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MVS_BORROW_ESCAPE_RETURN"),
+        "expected MVS_BORROW_ESCAPE_RETURN: {:?}",
+        r4.tier0.diagnostics
+    );
+
+    // 5. Real 5,000-iteration cross-function ownership transfer pipeline (`Vec` + `Tensor`):
+    //    make -> read-borrow -> mut-borrow -> take-transform -> take-consume:
+    //    ZERO LEAKS, ZERO DOUBLE-FREE, ZERO COPIES!
+    let src = r#"module v21_take_pipeline
+fn make_vec(n: u64) -> Vec {
+    let mut v = Vec.new();
+    for i in 0..n {
+        v.push(i + 1);
+    }
+    v
+}
+
+fn read_borrow_sum(v: Vec) -> u64 {
+    v.sum()
+}
+
+fn mut_borrow_push(mut v: Vec, x: u64) {
+    v.push(x);
+}
+
+fn transform_owned(take v: Vec, x: u64) -> Vec {
+    v.push(x);
+    v
+}
+
+fn consume_owned(take v: Vec) -> u64 {
+    v.sum()
+}
+
+fn make_tensor() -> Tensor {
+    Tensor.fill(2, 2, 1.5)
+}
+
+fn consume_tensor(take t: Tensor) -> f64 {
+    t.sum()
+}
+
+fn main() -> u64 {
+    let live0: u64 = Mem.live_allocs();
+    let freed0: u64 = Mem.freed_allocs();
+    let mut acc: u64 = 0;
+    for _k in 0..5000 {
+        let mut v = make_vec(3);             // 1+2+3 = 6
+        let b: u64 = read_borrow_sum(v);     // 6 (borrow only, caller keeps ownership!)
+        mut_borrow_push(mut v, 4);           // 1+2+3+4 = 10
+        let v2 = transform_owned(take v, 5); // 1+2+3+4+5 = 15 (ZERO-COPY MOVE!)
+        let c: u64 = consume_owned(take v2); // 15, auto-dropped in consume_owned!
+        let t = make_tensor();
+        let ts: f64 = consume_tensor(take t); // 6.0, auto-dropped in consume_tensor!
+        if ts > 5.9 && ts < 6.1 {
+            acc = acc + b + c;
+        }
+    }
+    let live1: u64 = Mem.live_allocs();
+    let freed1: u64 = Mem.freed_allocs();
+    let zero_leak: u64 = if live1 == live0 { 1000 } else { 0 };
+    let freed_ok: u64 = if freed1 >= freed0 + 10000 { 200 } else { 0 };
+    let sum_ok: u64 = if acc == 105000 { 34 } else { 0 };
+    zero_leak + freed_ok + sum_ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v21_take_pipeline");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v21_take_pipeline Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v21_take_pipeline");
+    let mut m_spec = m.clone();
+    let mstats = specialize_module(&mut m_spec);
+    assert!(
+        mstats.ownership_moves_tracked >= 3 && mstats.auto_drops_inserted >= 2,
+        "expected interprocedural ownership moves & auto-drops: {:?}",
+        mstats
+    );
+
+    // 1. LLVM Native: 10,000 cross-fn moved heap objects, ZERO leaks, ZERO double-frees!
+    let bin = std::env::temp_dir().join("axiom_v21_take_pipeline_bin");
+    let built =
+        compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21_take_pipeline");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v21_take_pipeline");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 1234"),
+        "expected ZERO-LEAK cross-fn ownership [Axiom Native] 1234:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 2. Zero-LLVM JIT (ARM64 + x86_64)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v21_take_pipeline");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v21_take_pipeline");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(1234));
+}
+
+#[test]
+fn v21_nested_struct_soa_vec_cross_fn_borrow_mut_take_return_zero_leak() {
+    let src = r#"module v21_nested_soa_vec
+struct Vec2 {
+    x: f64,
+    y: f64,
+}
+
+struct Particle {
+    id: u64,
+    pos: Vec2,
+    mass: f64,
+}
+
+fn make_particles(n: u64) -> Vec<Particle> {
+    let mut ps: Vec<Particle> = Vec<Particle>.new();
+    for i in 0..n {
+        ps.push(Particle {
+            id: i + 1,
+            pos: Vec2 { x: 1.5, y: 2.5 },
+            mass: 3.0,
+        });
+    }
+    ps
+}
+
+fn append_particle(mut ps: Vec<Particle>, pid: u64) {
+    ps.push(Particle {
+        id: pid,
+        pos: Vec2 { x: 2.0, y: 4.0 },
+        mass: 5.0,
+    });
+}
+
+fn sum_mass_and_x(ps: Vec<Particle>) -> f64 {
+    let mut acc: f64 = 0.0;
+    for p in ps {
+        acc = acc + p.mass + p.pos.x;
+    }
+    acc
+}
+
+fn consume_particles(take ps: Vec<Particle>) -> u64 {
+    let mut id_sum: u64 = 0;
+    for p in ps {
+        id_sum = id_sum + p.id;
+    }
+    // Nested column projection on SoA Vec<Particle>!
+    let y0: f64 = ps[0].pos.y;
+    let y3: f64 = ps[3].pos.y;
+    if y0 > 2.4 && y0 < 2.6 && y3 > 3.9 && y3 < 4.1 {
+        id_sum
+    } else {
+        0
+    }
+}
+
+fn run_once() -> u64 {
+    let mut ps: Vec<Particle> = make_particles(3);
+    append_particle(mut ps, 4);
+    let en: f64 = sum_mass_and_x(ps);
+    let ids: u64 = consume_particles(take ps);
+    if en > 20.4 && en < 20.6 && ids == 10 { 1 } else { 0 }
+}
+
+fn main() -> u64 {
+    let live0: u64 = Mem.live_allocs();
+    let freed0: u64 = Mem.freed_allocs();
+    let mut ok_cnt: u64 = 0;
+    for _k in 0..1000 {
+        ok_cnt = ok_cnt + run_once();
+    }
+    let live1: u64 = Mem.live_allocs();
+    let freed1: u64 = Mem.freed_allocs();
+    let zero_leak: u64 = if live1 == live0 { 1000 } else { 0 };
+    // 4 SoA column Vecs per Particle Vec * 1000 iters = 4000 frees!
+    let freed_ok: u64 = if freed1 >= freed0 + 4000 { 200 } else { 0 };
+    let val_ok: u64 = if ok_cnt == 1000 { 34 } else { 0 };
+    zero_leak + freed_ok + val_ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v21_nested_soa_vec");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v21_nested_soa_vec Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v21_nested_soa_vec");
+
+    // 1. Interpreter (checks nested struct Vec<Particle> semantics!)
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp
+            .call_fn("run_once", &mut [])
+            .expect("interp")
+            .as_i128(),
+        Some(1)
+    );
+
+    // 2. LLVM Native: 4,000 SoA column Vecs created, returned, mutated, borrowed, moved & auto-dropped (ZERO LEAKS!)
+    let bin = std::env::temp_dir().join("axiom_v21_nested_soa_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21_nested_soa");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v21_nested_soa");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 1234"),
+        "expected ZERO-LEAK nested SoA Vec<Particle> [Axiom Native] 1234:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM JIT (ARM64 + x86_64) — ZERO materialization, ZERO leaks!
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v21_nested_soa");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v21_nested_soa");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(1234));
+}
+
+#[test]
+fn v21_full_ownership_generics_showcase_end_to_end() {
+    let showcase = include_str!("../examples/v21_ownership_generics.ax");
+    let rep = acp::analyze_source(showcase).expect("analyze v21 showcase");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v21 showcase Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(showcase).expect("parse v21 showcase");
+
+    // 1. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v21_showcase_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21 showcase");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v21 showcase");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 3201"),
+        "expected [Axiom Native] 3201 from v21 showcase:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 2. Zero-LLVM JIT (x86_64 compile + native live run!)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v21 showcase");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v21 showcase");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(3201));
+}

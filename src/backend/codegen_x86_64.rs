@@ -309,19 +309,14 @@ impl X86Emitter {
                     ));
                 }
                 Item::Struct(sd) => {
-                    if sd.fields.len() > 4 {
-                        return Err(format!(
-                            "`x86_64-fast` supports structs up to 4 fields (`{}` has {}) — use `axiom build`",
-                            sd.name,
-                            sd.fields.len()
-                        ));
+                    if sd.fields.len() <= 4 {
+                        let fields = sd
+                            .fields
+                            .iter()
+                            .map(|f| (f.name.clone(), ValKind::from_type(&f.ty)))
+                            .collect();
+                        struct_defs.insert(sd.name.clone(), fields);
                     }
-                    let fields = sd
-                        .fields
-                        .iter()
-                        .map(|f| (f.name.clone(), ValKind::from_type(&f.ty)))
-                        .collect();
-                    struct_defs.insert(sd.name.clone(), fields);
                 }
                 Item::Typestate(ts) => {
                     let mut has_payload = false;
@@ -1770,36 +1765,42 @@ impl X86Emitter {
             return Ok(());
         }
 
-        let kind = ty
+        let call_ret_ty = if let Expr::Call { callee, .. } = value {
+            self.fn_ret_type.get(callee)
+        } else {
+            None
+        };
+        let eff_ty = ty.or(call_ret_ty);
+        let kind = eff_ty
             .map(ValKind::from_type)
             .unwrap_or_else(|| self.expr_kind(value));
-        let is_vec = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec")
+        let is_vec = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Vec")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tok_vars.contains(receiver) && method == "encode");
-        let is_vec_f64 = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec<f64>")
+        let is_vec_f64 = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Vec<f64>")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_f64");
-        let is_vec_str = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec<str>")
+        let is_vec_str = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Vec<str>")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_str");
-        let is_map = matches!(ty, Some(TypeExpr::Named(n)) if n == "Map")
+        let is_map = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Map")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Map" && method == "new");
-        let is_smap = matches!(ty, Some(TypeExpr::Named(n)) if n == "Map<str,u64>")
+        let is_smap = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Map<str,u64>" || n == "StrMap")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if (receiver == "Map" && method == "new_str") || (receiver == "StrMap" && method == "new"));
-        let is_chan = matches!(ty, Some(TypeExpr::Named(n)) if n == "Channel")
+        let is_chan = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Channel")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Channel" && method == "new");
-        let is_tensor = matches!(ty, Some(TypeExpr::Named(n)) if n == "Tensor")
+        let is_tensor = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Tensor")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tensor")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w" | "quantize_q4" | "matmul_q4" | "transpose" | "silu" | "rope"))
             || matches!(value, Expr::MethodCall { receiver, method, .. } if self.kv_vars.contains(receiver) && method == "attend")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if self.gguf_vars.contains(receiver) && method == "get_tensor");
-        let is_kv = matches!(ty, Some(TypeExpr::Named(n)) if n == "KvCache")
+        let is_kv = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "KvCache")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "KvCache");
-        let is_router = matches!(ty, Some(TypeExpr::Named(n)) if n == "HttpRouter")
+        let is_router = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "HttpRouter")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "HttpRouter");
-        let is_gguf = matches!(ty, Some(TypeExpr::Named(n)) if n == "Gguf")
+        let is_gguf = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Gguf")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Gguf");
-        let is_tok = matches!(ty, Some(TypeExpr::Named(n)) if n == "Tokenizer")
+        let is_tok = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Tokenizer")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tokenizer");
-        let is_str = matches!(ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
+        let is_str = matches!(eff_ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
         self.emit_expr(value)?;
         let slot = if let Some(&planned_slot) = self.cur_fn_regalloc.get(name) {
             if let Some(top) = self.scopes.last_mut() {
@@ -2613,7 +2614,7 @@ impl X86Emitter {
                     "Map" => {
                         self.map_vars.insert(p.name.clone());
                     }
-                    "Map<str,u64>" => {
+                    "Map<str,u64>" | "StrMap" => {
                         self.smap_vars.insert(p.name.clone());
                     }
                     "Channel" => {

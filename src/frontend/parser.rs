@@ -413,12 +413,14 @@ impl Parser {
 
     fn parse_impl(&mut self) -> Result<ImplDef, ParseError> {
         let span = self.bump().span; // contextual `impl`
-        let (first_name, fspan) = self.expect_ident("trait or type name")?;
+        let type_params = self.parse_type_params_opt()?;
+        let fspan = self.peek().span;
+        let first_ty = self.parse_single_type()?.display();
         let (trait_name, target_ty) = if self.eat(&TokenKind::For) {
-            let (tgt, _) = self.expect_ident("target type name")?;
-            (first_name, tgt)
+            let tgt = self.parse_single_type()?.display();
+            (first_ty, tgt)
         } else if self.check(&TokenKind::LBrace) {
-            (String::new(), first_name)
+            (String::new(), first_ty)
         } else {
             return Err(ParseError {
                 message: format!(
@@ -474,6 +476,7 @@ impl Parser {
                 memo: false,
                 name: mname,
                 type_params: Vec::new(),
+                type_bounds: Vec::new(),
                 params,
                 ret_ty,
                 uses: Vec::new(),
@@ -488,6 +491,7 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(ImplDef {
+            type_params,
             trait_name,
             target_ty,
             methods,
@@ -799,15 +803,28 @@ impl Parser {
         let span = self.expect(&TokenKind::Fn, "'fn'")?.span;
         let (name, _) = self.expect_ident("function name")?;
         let mut type_params = Vec::new();
+        let mut type_bounds = Vec::new();
         if self.eat(&TokenKind::Lt) {
-            while !self.check(&TokenKind::Gt) && !self.check(&TokenKind::Eof) {
+            while !self.check(&TokenKind::Gt)
+                && !self.check(&TokenKind::Shr)
+                && !self.check(&TokenKind::Eof)
+            {
                 let (tp, _) = self.expect_ident("type parameter")?;
+                if self.eat(&TokenKind::Colon) {
+                    loop {
+                        let (tr_name, _) = self.expect_ident("trait bound name")?;
+                        type_bounds.push((tp.clone(), tr_name));
+                        if !self.eat(&TokenKind::Plus) {
+                            break;
+                        }
+                    }
+                }
                 type_params.push(tp);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
             }
-            self.expect(&TokenKind::Gt, "'>'")?;
+            self.expect_gt()?;
         }
         self.expect(&TokenKind::LParen, "'('")?;
         let mut params = Vec::new();
@@ -884,6 +901,7 @@ impl Parser {
             memo,
             name,
             type_params,
+            type_bounds,
             params,
             ret_ty,
             uses,

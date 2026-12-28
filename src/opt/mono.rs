@@ -19,14 +19,17 @@ pub struct MonoStats {
     pub trait_methods_monomorphized: usize,
     pub bounds_checks_elided: usize,
     pub auto_drops_inserted: usize,
+    pub ownership_moves_tracked: usize,
 }
 
 pub fn specialize_module(m: &mut Module) -> MonoStats {
-    let mut stats = MonoStats {
-        generic_types_monomorphized: crate::opt::generic_types::monomorphize_generic_types(m),
-        soa_vecs_lowered: crate::opt::generic_types::lower_soa_struct_vecs(m),
-        ..Default::default()
-    };
+    let mut stats = MonoStats::default();
+    // 1. Monomorphize generic functions FIRST (handles `fn unwrap_or<T>(o: Option<T>)` & `fn f<T: Trait>(x: T)`)
+    monomorphize_generics(m, &mut stats);
+    // 2. Monomorphize generic ADTs (`Pair<A,B>`, `Option<T>`, `Result<T,E>`) & generic `impl<T>` blocks!
+    stats.generic_types_monomorphized = crate::opt::generic_types::monomorphize_generic_types(m);
+    // 3. Lower SoA `Vec<MyStruct>` (including nested structs, cross-fn params/returns, and concrete generic structs!)
+    stats.soa_vecs_lowered = crate::opt::soa_vec::lower_soa_struct_vecs(m);
     lower_refinement_types(m, &mut stats);
     lower_ergonomics_and_bounds(m, &mut stats);
     monomorphize_traits_and_impls(m, &mut stats);
@@ -34,8 +37,27 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
     monomorphize_generics(m, &mut stats);
     defunctionalize_vec_closures(m, &mut stats);
     eval_comptime_exprs(m, &mut stats);
-    stats.auto_drops_inserted = crate::opt::drop_pass::insert_deterministic_drops(m);
+    let (drops, moves) = crate::opt::drop_pass::insert_deterministic_drops(m);
+    stats.auto_drops_inserted = drops;
+    stats.ownership_moves_tracked = moves;
     stats
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundCheckObligation {
+    pub caller_fn: String,
+    pub callee_fn: String,
+    pub type_param: String,
+    pub concrete_ty: TypeExpr,
+    pub required_trait: String,
+    pub span: Span,
+}
+
+/// Public helper for `check.rs` and `smt.rs`: monomorphizes generic functions (returning any
+/// trait-bound obligations so `check.rs` can verify them AFTER generic `impl<T>` instantiation!).
+pub fn monomorphize_generic_fns_with_bounds(m: &mut Module) -> Vec<BoundCheckObligation> {
+    let mut stats = MonoStats::default();
+    monomorphize_generics_inner(m, &mut stats)
 }
 
 // ============================================================================
@@ -854,8 +876,11 @@ fn monomorphize_traits_and_impls(m: &mut Module, stats: &mut MonoStats) {
             Item::Fn(f) => {
                 let mut var_tys = BTreeMap::new();
                 for p in &f.params {
-                    if let TypeExpr::Named(n) = &p.ty {
-                        var_tys.insert(p.name.clone(), n.clone());
+                    match &p.ty {
+                        TypeExpr::Named(n) | TypeExpr::Typestate(n, _) => {
+                            var_tys.insert(p.name.clone(), n.clone());
+                        }
+                        _ => {}
                     }
                 }
                 rewrite_trait_calls_block(&mut f.body, &mut var_tys, &impl_methods, &fn_ret_types);
@@ -870,8 +895,11 @@ fn monomorphize_traits_and_impls(m: &mut Module, stats: &mut MonoStats) {
     for mut gf in generated_fns {
         let mut var_tys = BTreeMap::new();
         for p in &gf.params {
-            if let TypeExpr::Named(n) = &p.ty {
-                var_tys.insert(p.name.clone(), n.clone());
+            match &p.ty {
+                TypeExpr::Named(n) | TypeExpr::Typestate(n, _) => {
+                    var_tys.insert(p.name.clone(), n.clone());
+                }
+                _ => {}
             }
         }
         rewrite_trait_calls_block(&mut gf.body, &mut var_tys, &impl_methods, &fn_ret_types);
@@ -903,10 +931,15 @@ fn rewrite_trait_calls_block(
                 name, ty, value, ..
             } => {
                 rewrite_trait_calls_expr(value, var_tys, impl_methods);
-                if let Some(TypeExpr::Named(n)) = ty {
-                    var_tys.insert(name.clone(), n.clone());
-                } else if let Some(n) = infer_named_ty(value, fn_ret_types) {
-                    var_tys.insert(name.clone(), n);
+                match ty {
+                    Some(TypeExpr::Named(n)) | Some(TypeExpr::Typestate(n, _)) => {
+                        var_tys.insert(name.clone(), n.clone());
+                    }
+                    _ => {
+                        if let Some(n) = infer_named_ty(value, fn_ret_types) {
+                            var_tys.insert(name.clone(), n);
+                        }
+                    }
                 }
             }
             Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
@@ -1227,6 +1260,7 @@ fn fold_comptime_expr(expr: &mut Expr, snapshot: &Module, mod_sig: &str, stats: 
             memo: false,
             name: "__ax_comptime_eval".into(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             params: Vec::new(),
             ret_ty: TypeExpr::U64,
             uses: Vec::new(),
@@ -1514,6 +1548,7 @@ impl EffectSpecializer {
                             memo: false,
                             name: helper_name.clone(),
                             type_params: Vec::new(),
+                            type_bounds: Vec::new(),
                             params,
                             ret_ty: op_def.ret_ty.clone(),
                             uses: Vec::new(),
@@ -1637,32 +1672,45 @@ impl EffectSpecializer {
 
 struct GenericMonomorphizer {
     templates: BTreeMap<String, FnDef>,
+    fn_ret_types: BTreeMap<String, TypeExpr>,
     instantiated: BTreeSet<String>,
     generated: Vec<FnDef>,
+    bound_obligations: Vec<BoundCheckObligation>,
+    cur_caller: String,
 }
 
 fn monomorphize_generics(m: &mut Module, stats: &mut MonoStats) {
+    let _ = monomorphize_generics_inner(m, stats);
+}
+
+fn monomorphize_generics_inner(m: &mut Module, stats: &mut MonoStats) -> Vec<BoundCheckObligation> {
     let mut templates = BTreeMap::new();
+    let mut fn_ret_types = BTreeMap::new();
     for item in &m.items {
         if let Item::Fn(f) = item {
+            fn_ret_types.insert(f.name.clone(), f.ret_ty.clone());
             if !f.type_params.is_empty() {
                 templates.insert(f.name.clone(), f.clone());
             }
         }
     }
     if templates.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let mut mono = GenericMonomorphizer {
         templates,
+        fn_ret_types,
         instantiated: BTreeSet::new(),
         generated: Vec::new(),
+        bound_obligations: Vec::new(),
+        cur_caller: String::new(),
     };
 
     for item in &mut m.items {
         match item {
             Item::Fn(f) if f.type_params.is_empty() => {
+                mono.cur_caller = f.name.clone();
                 let mut env: BTreeMap<String, TypeExpr> = f
                     .params
                     .iter()
@@ -1670,7 +1718,19 @@ fn monomorphize_generics(m: &mut Module, stats: &mut MonoStats) {
                     .collect();
                 mono.rewrite_block(&mut f.body, &mut env);
             }
+            Item::Impl(im) if im.type_params.is_empty() => {
+                for mf in &mut im.methods {
+                    mono.cur_caller = format!("{}::{}", im.target_ty, mf.name);
+                    let mut env: BTreeMap<String, TypeExpr> = mf
+                        .params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.ty.clone()))
+                        .collect();
+                    mono.rewrite_block(&mut mf.body, &mut env);
+                }
+            }
             Item::Test(t) => {
+                mono.cur_caller = format!("test::{}", t.name);
                 let mut env = BTreeMap::new();
                 mono.rewrite_block(&mut t.body, &mut env);
             }
@@ -1681,10 +1741,11 @@ fn monomorphize_generics(m: &mut Module, stats: &mut MonoStats) {
     // Remove generic templates & append concrete specialized instances
     m.items
         .retain(|it| !matches!(it, Item::Fn(f) if !f.type_params.is_empty()));
-    stats.generic_instances_created = mono.generated.len();
+    stats.generic_instances_created += mono.generated.len();
     for gf in mono.generated {
         m.items.push(Item::Fn(gf));
     }
+    mono.bound_obligations
 }
 
 impl GenericMonomorphizer {
@@ -1740,7 +1801,18 @@ impl GenericMonomorphizer {
             Expr::StructLit { name, .. } => TypeExpr::Named(name.clone()),
             Expr::VariantLit {
                 typestate, variant, ..
-            } => TypeExpr::Typestate(typestate.clone(), variant.clone()),
+            } => {
+                if typestate.contains('<') {
+                    TypeExpr::Named(typestate.clone())
+                } else {
+                    TypeExpr::Typestate(typestate.clone(), variant.clone())
+                }
+            }
+            Expr::Call { callee, .. } => self
+                .fn_ret_types
+                .get(callee)
+                .cloned()
+                .unwrap_or(TypeExpr::U64),
             _ => TypeExpr::U64,
         }
     }
@@ -1804,17 +1876,32 @@ impl GenericMonomorphizer {
     }
 
     fn rewrite_expr(&mut self, expr: &mut Expr, env: &BTreeMap<String, TypeExpr>) {
-        if let Expr::Call { callee, args, .. } = expr {
+        if let Expr::Call { callee, args, span } = expr {
+            let call_span = *span;
             for a in args.iter_mut() {
                 self.rewrite_expr(&mut a.expr, env);
             }
             if let Some(tmpl) = self.templates.get(callee).cloned() {
                 let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
                 for (arg, param) in args.iter().zip(tmpl.params.iter()) {
-                    if let TypeExpr::Named(tp) = &param.ty {
-                        if tmpl.type_params.contains(tp) && !subst.contains_key(tp) {
-                            subst.insert(tp.clone(), self.infer_expr_ty(&arg.expr, env));
-                        }
+                    let arg_ty = self.infer_expr_ty(&arg.expr, env);
+                    crate::opt::generic_types::unify_type_params(
+                        &param.ty,
+                        &arg_ty,
+                        &tmpl.type_params,
+                        &mut subst,
+                    );
+                }
+                for (tp, req_trait) in &tmpl.type_bounds {
+                    if let Some(cty) = subst.get(tp) {
+                        self.bound_obligations.push(BoundCheckObligation {
+                            caller_fn: self.cur_caller.clone(),
+                            callee_fn: tmpl.name.clone(),
+                            type_param: tp.clone(),
+                            concrete_ty: cty.clone(),
+                            required_trait: req_trait.clone(),
+                            span: call_span,
+                        });
                     }
                 }
                 let suffix: Vec<String> = tmpl
@@ -1827,17 +1914,18 @@ impl GenericMonomorphizer {
                     let mut spec = tmpl.clone();
                     spec.name = mangled.clone();
                     spec.type_params.clear();
-                    for p in &mut spec.params {
-                        p.ty = subst_ty(&p.ty, &subst);
-                    }
-                    spec.ret_ty = subst_ty(&spec.ret_ty, &subst);
-                    subst_block_types(&mut spec.body, &subst);
+                    spec.type_bounds.clear();
+                    crate::opt::generic_types::subst_fn_types(&mut spec, &subst);
+                    self.fn_ret_types
+                        .insert(mangled.clone(), spec.ret_ty.clone());
+                    let prev_caller = std::mem::replace(&mut self.cur_caller, mangled.clone());
                     let mut spec_env: BTreeMap<String, TypeExpr> = spec
                         .params
                         .iter()
                         .map(|p| (p.name.clone(), p.ty.clone()))
                         .collect();
                     self.rewrite_block(&mut spec.body, &mut spec_env);
+                    self.cur_caller = prev_caller;
                     self.generated.push(spec);
                 }
                 *callee = mangled;
@@ -1896,7 +1984,17 @@ fn mangle_ty(ty: &TypeExpr) -> String {
         TypeExpr::Bool => "bool".into(),
         TypeExpr::Str => "str".into(),
         TypeExpr::Unit => "unit".into(),
-        TypeExpr::Named(n) => n.clone(),
+        TypeExpr::Named(n) => {
+            let mut s = String::with_capacity(n.len());
+            for ch in n.chars() {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    s.push(ch);
+                } else if !s.ends_with('_') {
+                    s.push('_');
+                }
+            }
+            s.trim_end_matches('_').to_string()
+        }
         TypeExpr::Key(t) => format!("Key_{}", t),
         TypeExpr::Typestate(ts, v) => format!("{}_{}", ts, v),
         _ => "any".into(),
@@ -2123,6 +2221,7 @@ impl ClosureDefunc {
                                 memo: false,
                                 name: fn_name.clone(),
                                 type_params: Vec::new(),
+                                type_bounds: Vec::new(),
                                 params: fn_params,
                                 ret_ty: TypeExpr::Named("Vec".into()),
                                 uses: Vec::new(),
@@ -2259,6 +2358,7 @@ impl ClosureDefunc {
                                 memo: false,
                                 name: fn_name.clone(),
                                 type_params: Vec::new(),
+                                type_bounds: Vec::new(),
                                 params: fn_params,
                                 ret_ty: TypeExpr::Named("Vec".into()),
                                 uses: Vec::new(),
@@ -2417,6 +2517,7 @@ impl ClosureDefunc {
                                 memo: false,
                                 name: fn_name.clone(),
                                 type_params: Vec::new(),
+                                type_bounds: Vec::new(),
                                 params: fn_params,
                                 ret_ty: TypeExpr::U64,
                                 uses: Vec::new(),

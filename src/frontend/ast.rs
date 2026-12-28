@@ -45,6 +45,7 @@ pub struct TraitDef {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplDef {
+    pub type_params: Vec<String>,
     pub trait_name: String,
     pub target_ty: String,
     pub methods: Vec<FnDef>,
@@ -253,6 +254,7 @@ pub struct FnDef {
     pub memo: bool,
     pub name: String,
     pub type_params: Vec<String>,
+    pub type_bounds: Vec<(String, String)>, // (type_param, trait_name)
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
     pub uses: Vec<String>,

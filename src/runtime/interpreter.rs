@@ -264,6 +264,11 @@ impl<'a> Interpreter<'a> {
                 Item::Impl(im) => {
                     for mf in &im.methods {
                         fns.insert(format!("{}__{}", im.target_ty, mf.name), mf);
+                        if let Some(base) = im.target_ty.split('<').next() {
+                            if base != im.target_ty {
+                                fns.insert(format!("{}__{}", base, mf.name), mf);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -1118,7 +1123,9 @@ impl<'a> Interpreter<'a> {
                         bind,
                     },
                     Value::Variant(st, svar, _),
-                ) if typestate == st && variant == svar => {
+                ) if (typestate == st || typestate.split('<').next() == st.split('<').next())
+                    && variant == svar =>
+                {
                     if let Some(b) = bind {
                         arm_env.insert(b.clone(), sv.clone());
                     }
@@ -3023,11 +3030,21 @@ impl<'a> Interpreter<'a> {
                     };
                     if let Some(tn) = tname {
                         let mangled = format!("{}__{}", tn, method);
-                        if self.fns.contains_key(&mangled) {
+                        let fallback_mangled = tn
+                            .split('<')
+                            .next()
+                            .filter(|b| *b != tn.as_str())
+                            .map(|b| format!("{}__{}", b, method));
+                        let target_fn_name = if self.fns.contains_key(&mangled) {
+                            Some(mangled)
+                        } else {
+                            fallback_mangled.filter(|k| self.fns.contains_key(k))
+                        };
+                        if let Some(fn_key) = target_fn_name {
                             let mut cargs = Vec::with_capacity(1 + eval_args.len());
                             cargs.push(recv_val);
                             cargs.extend(eval_args);
-                            return self.call_fn(&mangled, &mut cargs);
+                            return self.call_fn(&fn_key, &mut cargs);
                         }
                     }
                 }

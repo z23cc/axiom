@@ -347,6 +347,7 @@ fn extract_rpcs_from_expr(
                 memo: false,
                 name: rpc_name.clone(),
                 type_params: Vec::new(),
+                type_bounds: Vec::new(),
                 params: captured_params.clone(),
                 ret_ty: TypeExpr::U64,
                 uses: client_fn.uses.clone(),

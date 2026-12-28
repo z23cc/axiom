@@ -25,6 +25,7 @@ pub fn has_generic_adts(m: &Module) -> bool {
     m.items.iter().any(|it| match it {
         Item::Struct(s) => !s.type_params.is_empty(),
         Item::Typestate(ts) => !ts.type_params.is_empty(),
+        Item::Impl(im) => !im.type_params.is_empty(),
         _ => false,
     })
 }
@@ -36,6 +37,7 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
 
     let mut gen_structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut gen_enums: BTreeMap<String, TypestateDef> = BTreeMap::new();
+    let mut gen_impls: Vec<ImplDef> = Vec::new();
     for it in &m.items {
         match it {
             Item::Struct(s) if !s.type_params.is_empty() => {
@@ -44,6 +46,9 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
             Item::Typestate(ts) if !ts.type_params.is_empty() => {
                 gen_enums.insert(ts.name.clone(), ts.clone());
             }
+            Item::Impl(im) if !im.type_params.is_empty() => {
+                gen_impls.push(im.clone());
+            }
             _ => {}
         }
     }
@@ -51,7 +56,9 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
     let mut ctx = GenericMonoCtx {
         gen_structs,
         gen_enums,
+        gen_impls,
         instantiated_names: BTreeSet::new(),
+        instantiated_impls: BTreeSet::new(),
         new_items: Vec::new(),
     };
 
@@ -61,26 +68,33 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
         match &it {
             Item::Struct(s) if !s.type_params.is_empty() => continue,
             Item::Typestate(ts) if !ts.type_params.is_empty() => continue,
+            Item::Impl(im) if !im.type_params.is_empty() => continue,
             _ => {}
         }
         ctx.rewrite_item(&mut it);
         kept_items.push(it);
     }
 
-    // Drain newly instantiated items to a fixed point (handles nested generics like Box<Option<u64>>)
-    let mut finalized_new = Vec::new();
+    // Drain newly instantiated items to a fixed point (handles nested generics & generic impl methods!)
+    let mut finalized_types = Vec::new();
+    let mut finalized_impls = Vec::new();
     let mut idx = 0usize;
     while idx < ctx.new_items.len() {
         let mut item = ctx.new_items[idx].clone();
         idx += 1;
         ctx.rewrite_item(&mut item);
-        finalized_new.push(item);
+        if matches!(item, Item::Impl(_)) {
+            finalized_impls.push(item);
+        } else {
+            finalized_types.push(item);
+        }
     }
 
-    let created = finalized_new.len();
-    // Place concrete type definitions before functions so all backends see them immediately
-    let mut final_items = finalized_new;
+    let created = finalized_types.len() + finalized_impls.len();
+    // Place concrete type definitions first, then kept items, then concrete impls
+    let mut final_items = finalized_types;
     final_items.extend(kept_items);
+    final_items.extend(finalized_impls);
     m.items = final_items;
     created
 }
@@ -88,13 +102,50 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
 struct GenericMonoCtx {
     gen_structs: BTreeMap<String, StructDef>,
     gen_enums: BTreeMap<String, TypestateDef>,
+    gen_impls: Vec<ImplDef>,
     instantiated_names: BTreeSet<String>,
+    instantiated_impls: BTreeSet<(String, String)>, // (trait_name, mangled_target_ty)
     new_items: Vec<Item>,
 }
 
 impl GenericMonoCtx {
     fn is_generic_adt(&self, base: &str) -> bool {
         self.gen_structs.contains_key(base) || self.gen_enums.contains_key(base)
+    }
+
+    fn instantiate_matching_impls(&mut self, base: &str, norm_args: &[TypeExpr], mangled: &str) {
+        let impls = self.gen_impls.clone();
+        for im in impls {
+            let Some((im_base, im_args)) = parse_generic_inst_str(&im.target_ty) else {
+                continue;
+            };
+            if im_base != base || im_args.len() != norm_args.len() {
+                continue;
+            }
+            let key = (im.trait_name.clone(), mangled.to_string());
+            if !self.instantiated_impls.insert(key) {
+                continue;
+            }
+            let mut subst = BTreeMap::new();
+            for (ia, na) in im_args.iter().zip(norm_args.iter()) {
+                if let TypeExpr::Named(tp) = ia {
+                    subst.insert(tp.clone(), na.clone());
+                }
+            }
+            let mut concrete_methods = Vec::with_capacity(im.methods.len());
+            for mf in &im.methods {
+                let mut cmf = mf.clone();
+                subst_fn_types(&mut cmf, &subst);
+                concrete_methods.push(cmf);
+            }
+            self.new_items.push(Item::Impl(ImplDef {
+                type_params: Vec::new(),
+                trait_name: im.trait_name.clone(),
+                target_ty: mangled.to_string(),
+                methods: concrete_methods,
+                span: im.span,
+            }));
+        }
     }
 
     fn ensure_instance(&mut self, base: &str, args: &[TypeExpr]) -> Option<String> {
@@ -133,6 +184,7 @@ impl GenericMonoCtx {
                     fields,
                     span: sdef.span,
                 }));
+                self.instantiate_matching_impls(base, &norm_args, &mangled);
             }
             return Some(mangled);
         }
@@ -178,6 +230,7 @@ impl GenericMonoCtx {
                     variants,
                     span: tdef.span,
                 }));
+                self.instantiate_matching_impls(base, &norm_args, &mangled);
             }
             return Some(mangled);
         }
@@ -296,6 +349,9 @@ impl GenericMonoCtx {
     }
 
     fn rewrite_fn(&mut self, f: &mut FnDef) {
+        if !f.type_params.is_empty() {
+            return;
+        }
         for p in &mut f.params {
             self.rewrite_type(&mut p.ty);
         }
@@ -538,7 +594,7 @@ fn parse_type_from_str(raw: &str) -> TypeExpr {
     }
 }
 
-fn parse_generic_inst_str(raw: &str) -> Option<(String, Vec<TypeExpr>)> {
+pub fn parse_generic_inst_str(raw: &str) -> Option<(String, Vec<TypeExpr>)> {
     let lt = raw.find('<')?;
     if !raw.ends_with('>') {
         return None;
@@ -557,7 +613,21 @@ fn parse_generic_inst_str(raw: &str) -> Option<(String, Vec<TypeExpr>)> {
     }
 }
 
-fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
+pub fn subst_name_str(raw: &str, subst: &BTreeMap<String, TypeExpr>) -> String {
+    if let Some(rep) = subst.get(raw) {
+        return rep.display();
+    }
+    if let Some((base, args)) = parse_generic_inst_str(raw) {
+        let new_args: Vec<String> = args
+            .iter()
+            .map(|a| subst_type_expr(a, subst).display())
+            .collect();
+        return format!("{}<{}>", base, new_args.join(","));
+    }
+    raw.to_string()
+}
+
+pub fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
     match ty {
         TypeExpr::Named(n) => {
             if let Some(rep) = subst.get(n) {
@@ -589,629 +659,62 @@ fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExp
     }
 }
 
-// ============================================================================
-// PART 2: DATA-ORIENTED SoA `Vec<MyStruct>` LOWERING
-// ============================================================================
-
-/// Lowers `Vec<MyStruct>` local containers into parallel SoA column `Vec`s (`__soa_<v>_<field>`)
-/// and normalizes `Vec<u64>.new()` / `Vec<f64>.new()` / `Vec<str>.new()`.
-pub fn lower_soa_struct_vecs(m: &mut Module) -> usize {
-    let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
-    for it in &m.items {
-        if let Item::Struct(s) = it {
-            if s.type_params.is_empty() && !s.fields.is_empty() && struct_is_soa_eligible(s) {
-                structs.insert(s.name.clone(), s.clone());
-            }
-        }
+pub fn subst_fn_types(f: &mut FnDef, subst: &BTreeMap<String, TypeExpr>) {
+    for p in &mut f.params {
+        p.ty = subst_type_expr(&p.ty, subst);
     }
+    f.ret_ty = subst_type_expr(&f.ret_ty, subst);
+    for req in &mut f.requires {
+        subst_expr_types(req, subst);
+    }
+    for ens in &mut f.ensures {
+        subst_expr_types(ens, subst);
+    }
+    if let Some(ref mut d) = f.decreases {
+        subst_expr_types(d, subst);
+    }
+    subst_block_types(&mut f.body, subst);
+}
 
-    let mut lowered_count = 0usize;
-    let mut counter = 0usize;
-
-    for it in &mut m.items {
-        match it {
-            Item::Fn(f) => {
-                let mut soa_vars: BTreeMap<String, StructDef> = BTreeMap::new();
-                lower_soa_block(
-                    &mut f.body,
-                    &structs,
-                    &mut soa_vars,
-                    &mut counter,
-                    &mut lowered_count,
-                );
-            }
-            Item::Test(t) => {
-                let mut soa_vars: BTreeMap<String, StructDef> = BTreeMap::new();
-                lower_soa_block(
-                    &mut t.body,
-                    &structs,
-                    &mut soa_vars,
-                    &mut counter,
-                    &mut lowered_count,
-                );
-            }
-            Item::Impl(im) => {
-                for mf in &mut im.methods {
-                    let mut soa_vars: BTreeMap<String, StructDef> = BTreeMap::new();
-                    lower_soa_block(
-                        &mut mf.body,
-                        &structs,
-                        &mut soa_vars,
-                        &mut counter,
-                        &mut lowered_count,
-                    );
+pub fn subst_block_types(blk: &mut Block, subst: &BTreeMap<String, TypeExpr>) {
+    for s in &mut blk.stmts {
+        match s {
+            Stmt::Let { ty, value, .. } => {
+                if let Some(t) = ty {
+                    *t = subst_type_expr(t, subst);
                 }
+                subst_expr_types(value, subst);
             }
-            _ => {}
-        }
-    }
-
-    lowered_count
-}
-
-fn struct_is_soa_eligible(s: &StructDef) -> bool {
-    s.fields.iter().all(|f| {
-        matches!(
-            f.ty,
-            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Str
-        )
-    })
-}
-
-fn col_var_name(vec_var: &str, field_name: &str) -> String {
-    format!("__soa_{}_{}", vec_var, field_name)
-}
-
-fn col_vec_ctor_and_ty(field_ty: &TypeExpr) -> (&'static str, &'static str) {
-    match field_ty {
-        TypeExpr::F64 => ("new_f64", "Vec<f64>"),
-        TypeExpr::Str => ("new_str", "Vec<str>"),
-        _ => ("new", "Vec"),
-    }
-}
-
-fn encode_field_for_col(field_ty: &TypeExpr, val: Expr, span: Span) -> Expr {
-    if *field_ty == TypeExpr::Bool {
-        Expr::IfExpr {
-            cond: Box::new(val),
-            then_blk: Block {
-                stmts: Vec::new(),
-                tail: Some(Box::new(Expr::IntLit(1, span))),
-                span,
-            },
-            else_blk: Block {
-                stmts: Vec::new(),
-                tail: Some(Box::new(Expr::IntLit(0, span))),
-                span,
-            },
-            span,
-        }
-    } else {
-        val
-    }
-}
-
-fn decode_field_from_col(field_ty: &TypeExpr, get_expr: Expr, span: Span) -> Expr {
-    if *field_ty == TypeExpr::Bool {
-        Expr::Binary {
-            op: BinOp::Ne,
-            lhs: Box::new(get_expr),
-            rhs: Box::new(Expr::IntLit(0, span)),
-            span,
-        }
-    } else {
-        get_expr
-    }
-}
-
-fn extract_vec_struct_name(
-    ty: Option<&TypeExpr>,
-    value: &Expr,
-    structs: &BTreeMap<String, StructDef>,
-) -> Option<String> {
-    if let Some(TypeExpr::Named(n)) = ty {
-        if let Some(inner) = n.strip_prefix("Vec<").and_then(|r| r.strip_suffix('>')) {
-            if structs.contains_key(inner) {
-                return Some(inner.to_string());
-            }
-        }
-    }
-    match value {
-        Expr::MethodCall {
-            receiver, method, ..
-        } if method == "new" => {
-            if let Some(inner) = receiver
-                .strip_prefix("Vec<")
-                .and_then(|r| r.strip_suffix('>'))
-            {
-                if structs.contains_key(inner) {
-                    return Some(inner.to_string());
-                }
-            }
-            None
-        }
-        Expr::VecLit { elems, .. } => {
-            if let Some(Expr::StructLit { name, .. }) = elems.first() {
-                if structs.contains_key(name) {
-                    return Some(name.clone());
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn emit_soa_push_stmts(
-    vname: &str,
-    sdef: &StructDef,
-    elem_expr: Expr,
-    span: Span,
-    counter: &mut usize,
-    out: &mut Vec<Stmt>,
-) {
-    if let Expr::StructLit { fields, .. } = elem_expr {
-        for fd in &sdef.fields {
-            if let Some((_, fexpr)) = fields.iter().find(|(fnm, _)| fnm == &fd.name) {
-                let encoded = encode_field_for_col(&fd.ty, fexpr.clone(), span);
-                out.push(Stmt::ExprStmt {
-                    expr: Expr::MethodCall {
-                        receiver: col_var_name(vname, &fd.name),
-                        method: "push".into(),
-                        args: vec![CallArg {
-                            mode: ParamMode::Read,
-                            expr: encoded,
-                            span,
-                        }],
-                        span,
-                    },
-                    span,
-                });
-            }
-        }
-    } else {
-        *counter += 1;
-        let tmp = format!("__soa_elem_{}", *counter);
-        out.push(Stmt::Let {
-            mutable: false,
-            name: tmp.clone(),
-            ty: Some(TypeExpr::Named(sdef.name.clone())),
-            value: elem_expr,
-            span,
-        });
-        for fd in &sdef.fields {
-            let fval = Expr::FieldAccess {
-                expr: Box::new(Expr::Var(tmp.clone(), span)),
-                field: fd.name.clone(),
-                span,
-            };
-            let encoded = encode_field_for_col(&fd.ty, fval, span);
-            out.push(Stmt::ExprStmt {
-                expr: Expr::MethodCall {
-                    receiver: col_var_name(vname, &fd.name),
-                    method: "push".into(),
-                    args: vec![CallArg {
-                        mode: ParamMode::Read,
-                        expr: encoded,
-                        span,
-                    }],
-                    span,
-                },
-                span,
-            });
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_soa_set_stmts(
-    vname: &str,
-    sdef: &StructDef,
-    idx_expr: Expr,
-    val_expr: Expr,
-    unchecked: bool,
-    span: Span,
-    counter: &mut usize,
-    out: &mut Vec<Stmt>,
-) {
-    let idx_ref = match &idx_expr {
-        Expr::Var(_, _) | Expr::IntLit(_, _) => idx_expr,
-        _ => {
-            *counter += 1;
-            let idx_tmp = format!("__soa_idx_{}", *counter);
-            out.push(Stmt::Let {
-                mutable: false,
-                name: idx_tmp.clone(),
-                ty: Some(TypeExpr::U64),
-                value: idx_expr,
-                span,
-            });
-            Expr::Var(idx_tmp, span)
-        }
-    };
-    let set_method = if unchecked { "set_unchecked" } else { "set" };
-    if let Expr::StructLit { fields, .. } = val_expr {
-        for fd in &sdef.fields {
-            if let Some((_, fexpr)) = fields.iter().find(|(fnm, _)| fnm == &fd.name) {
-                let encoded = encode_field_for_col(&fd.ty, fexpr.clone(), span);
-                out.push(Stmt::ExprStmt {
-                    expr: Expr::MethodCall {
-                        receiver: col_var_name(vname, &fd.name),
-                        method: set_method.into(),
-                        args: vec![
-                            CallArg {
-                                mode: ParamMode::Read,
-                                expr: idx_ref.clone(),
-                                span,
-                            },
-                            CallArg {
-                                mode: ParamMode::Read,
-                                expr: encoded,
-                                span,
-                            },
-                        ],
-                        span,
-                    },
-                    span,
-                });
-            }
-        }
-    } else {
-        *counter += 1;
-        let tmp = format!("__soa_val_{}", *counter);
-        out.push(Stmt::Let {
-            mutable: false,
-            name: tmp.clone(),
-            ty: Some(TypeExpr::Named(sdef.name.clone())),
-            value: val_expr,
-            span,
-        });
-        for fd in &sdef.fields {
-            let fval = Expr::FieldAccess {
-                expr: Box::new(Expr::Var(tmp.clone(), span)),
-                field: fd.name.clone(),
-                span,
-            };
-            let encoded = encode_field_for_col(&fd.ty, fval, span);
-            out.push(Stmt::ExprStmt {
-                expr: Expr::MethodCall {
-                    receiver: col_var_name(vname, &fd.name),
-                    method: set_method.into(),
-                    args: vec![
-                        CallArg {
-                            mode: ParamMode::Read,
-                            expr: idx_ref.clone(),
-                            span,
-                        },
-                        CallArg {
-                            mode: ParamMode::Read,
-                            expr: encoded,
-                            span,
-                        },
-                    ],
-                    span,
-                },
-                span,
-            });
-        }
-    }
-}
-
-fn build_soa_struct_read(
-    vname: &str,
-    sdef: &StructDef,
-    idx_expr: Expr,
-    unchecked: bool,
-    span: Span,
-    counter: &mut usize,
-    hoist: &mut Vec<Stmt>,
-) -> Expr {
-    let idx_ref = match &idx_expr {
-        Expr::Var(_, _) | Expr::IntLit(_, _) => idx_expr,
-        _ => {
-            *counter += 1;
-            let idx_tmp = format!("__soa_idx_{}", *counter);
-            hoist.push(Stmt::Let {
-                mutable: false,
-                name: idx_tmp.clone(),
-                ty: Some(TypeExpr::U64),
-                value: idx_expr,
-                span,
-            });
-            Expr::Var(idx_tmp, span)
-        }
-    };
-    let get_method = if unchecked { "get_unchecked" } else { "get" };
-    let fields = sdef
-        .fields
-        .iter()
-        .map(|fd| {
-            let get_call = Expr::MethodCall {
-                receiver: col_var_name(vname, &fd.name),
-                method: get_method.into(),
-                args: vec![CallArg {
-                    mode: ParamMode::Read,
-                    expr: idx_ref.clone(),
-                    span,
-                }],
-                span,
-            };
-            (
-                fd.name.clone(),
-                decode_field_from_col(&fd.ty, get_call, span),
-            )
-        })
-        .collect();
-    Expr::StructLit {
-        name: sdef.name.clone(),
-        fields,
-        span,
-    }
-}
-
-fn lower_soa_block(
-    blk: &mut Block,
-    structs: &BTreeMap<String, StructDef>,
-    soa_vars: &mut BTreeMap<String, StructDef>,
-    counter: &mut usize,
-    lowered_count: &mut usize,
-) {
-    let orig = std::mem::take(&mut blk.stmts);
-    let mut out = Vec::with_capacity(orig.len());
-    for mut stmt in orig {
-        let mut hoist = Vec::new();
-        match &mut stmt {
-            Stmt::Let {
-                name,
-                ty,
-                value,
-                span,
-                ..
-            } => {
-                if let Some(sname) = extract_vec_struct_name(ty.as_ref(), value, structs) {
-                    let sdef = structs[&sname].clone();
-                    let s = *span;
-                    let vname = name.clone();
-                    let init_elems: Vec<Expr> = match value {
-                        Expr::VecLit { elems, .. } => {
-                            let mut es = std::mem::take(elems);
-                            for el in &mut es {
-                                lower_soa_expr(
-                                    el,
-                                    structs,
-                                    soa_vars,
-                                    &mut hoist,
-                                    counter,
-                                    lowered_count,
-                                );
-                            }
-                            es
-                        }
-                        _ => Vec::new(),
-                    };
-                    out.extend(hoist);
-                    for fd in &sdef.fields {
-                        let (ctor, vty) = col_vec_ctor_and_ty(&fd.ty);
-                        out.push(Stmt::Let {
-                            mutable: true,
-                            name: col_var_name(&vname, &fd.name),
-                            ty: Some(TypeExpr::Named(vty.to_string())),
-                            value: Expr::MethodCall {
-                                receiver: "Vec".into(),
-                                method: ctor.into(),
-                                args: Vec::new(),
-                                span: s,
-                            },
-                            span: s,
-                        });
-                    }
-                    for el in init_elems {
-                        emit_soa_push_stmts(&vname, &sdef, el, s, counter, &mut out);
-                    }
-                    soa_vars.insert(vname, sdef);
-                    *lowered_count += 1;
-                    continue;
-                }
-                lower_soa_expr(value, structs, soa_vars, &mut hoist, counter, lowered_count);
-                out.extend(hoist);
-                out.push(stmt);
-            }
-            Stmt::ExprStmt { expr, span } => {
-                if let Expr::MethodCall {
-                    receiver,
-                    method,
-                    args,
-                    ..
-                } = expr
-                {
-                    if let Some(sdef) = soa_vars.get(receiver.as_str()).cloned() {
-                        let vname = receiver.clone();
-                        let s = *span;
-                        for a in args.iter_mut() {
-                            lower_soa_expr(
-                                &mut a.expr,
-                                structs,
-                                soa_vars,
-                                &mut hoist,
-                                counter,
-                                lowered_count,
-                            );
-                        }
-                        match method.as_str() {
-                            "push" if !args.is_empty() => {
-                                let arg = args.remove(0).expr;
-                                out.extend(hoist);
-                                emit_soa_push_stmts(&vname, &sdef, arg, s, counter, &mut out);
-                                continue;
-                            }
-                            "set" | "set_unchecked" if args.len() >= 2 => {
-                                let unchecked = method == "set_unchecked";
-                                let idx = args[0].expr.clone();
-                                let val = args[1].expr.clone();
-                                out.extend(hoist);
-                                emit_soa_set_stmts(
-                                    &vname, &sdef, idx, val, unchecked, s, counter, &mut out,
-                                );
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                lower_soa_expr(expr, structs, soa_vars, &mut hoist, counter, lowered_count);
-                out.extend(hoist);
-                out.push(stmt);
-            }
-            Stmt::Assign {
-                target,
-                value,
-                span,
-                ..
-            } => {
-                lower_soa_expr(value, structs, soa_vars, &mut hoist, counter, lowered_count);
-                if let LValue::Index { base, index, .. } = target {
-                    if let Some(sdef) = soa_vars.get(base.as_str()).cloned() {
-                        let vname = base.clone();
-                        let s = *span;
-                        lower_soa_expr(
-                            index,
-                            structs,
-                            soa_vars,
-                            &mut hoist,
-                            counter,
-                            lowered_count,
-                        );
-                        let idx_e = (**index).clone();
-                        let val_e = value.clone();
-                        out.extend(hoist);
-                        emit_soa_set_stmts(
-                            &vname, &sdef, idx_e, val_e, false, s, counter, &mut out,
-                        );
-                        continue;
-                    }
-                }
+            Stmt::Assign { target, value, .. } => {
                 match target {
-                    LValue::TableField { key, .. } => {
-                        lower_soa_expr(key, structs, soa_vars, &mut hoist, counter, lowered_count);
-                    }
-                    LValue::Index { index, .. } => {
-                        lower_soa_expr(
-                            index,
-                            structs,
-                            soa_vars,
-                            &mut hoist,
-                            counter,
-                            lowered_count,
-                        );
-                    }
+                    LValue::TableField { key, .. } => subst_expr_types(key, subst),
+                    LValue::Index { index, .. } => subst_expr_types(index, subst),
                     _ => {}
                 }
-                out.extend(hoist);
-                out.push(stmt);
+                subst_expr_types(value, subst);
             }
-            Stmt::ForIn {
-                var,
-                iter,
-                body,
-                span,
+            Stmt::Return { value: Some(v), .. }
+            | Stmt::Fail {
+                message: Some(v), ..
             } => {
-                if let Expr::Var(vname, _) = iter {
-                    if let Some(sdef) = soa_vars.get(vname.as_str()).cloned() {
-                        let s = *span;
-                        let vname = vname.clone();
-                        let mut child_soa = soa_vars.clone();
-                        lower_soa_block(body, structs, &mut child_soa, counter, lowered_count);
-                        *counter += 1;
-                        let idx_name = format!("__soa_i_{}", *counter);
-                        let len_name = format!("__soa_n_{}", *counter);
-                        let first_col = col_var_name(&vname, &sdef.fields[0].name);
-                        let mut dummy_hoist = Vec::new();
-                        let elem_lit = build_soa_struct_read(
-                            &vname,
-                            &sdef,
-                            Expr::Var(idx_name.clone(), s),
-                            true,
-                            s,
-                            counter,
-                            &mut dummy_hoist,
-                        );
-                        let mut loop_stmts = Vec::with_capacity(1 + body.stmts.len());
-                        loop_stmts.push(Stmt::Let {
-                            mutable: false,
-                            name: var.clone(),
-                            ty: Some(TypeExpr::Named(sdef.name.clone())),
-                            value: elem_lit,
-                            span: s,
-                        });
-                        loop_stmts.extend(std::mem::take(&mut body.stmts));
-                        out.push(Stmt::Let {
-                            mutable: false,
-                            name: len_name.clone(),
-                            ty: Some(TypeExpr::U64),
-                            value: Expr::MethodCall {
-                                receiver: first_col,
-                                method: "len".into(),
-                                args: Vec::new(),
-                                span: s,
-                            },
-                            span: s,
-                        });
-                        out.push(Stmt::ForRange {
-                            var: idx_name,
-                            start: Expr::IntLit(0, s),
-                            end: Expr::Var(len_name, s),
-                            body: Block {
-                                stmts: loop_stmts,
-                                tail: body.tail.take(),
-                                span: body.span,
-                            },
-                            span: s,
-                        });
-                        continue;
-                    }
-                }
-                lower_soa_expr(iter, structs, soa_vars, &mut hoist, counter, lowered_count);
-                let mut child_soa = soa_vars.clone();
-                lower_soa_block(body, structs, &mut child_soa, counter, lowered_count);
-                out.extend(hoist);
-                out.push(stmt);
+                subst_expr_types(v, subst);
             }
-            Stmt::Return { value, .. } => {
-                if let Some(v) = value {
-                    lower_soa_expr(v, structs, soa_vars, &mut hoist, counter, lowered_count);
-                }
-                out.extend(hoist);
-                out.push(stmt);
-            }
-            Stmt::Fail { message, .. } => {
-                if let Some(m) = message {
-                    lower_soa_expr(m, structs, soa_vars, &mut hoist, counter, lowered_count);
-                }
-                out.extend(hoist);
-                out.push(stmt);
-            }
+            Stmt::ExprStmt { expr, .. } => subst_expr_types(expr, subst),
             Stmt::If {
                 cond,
                 then_blk,
                 else_blk,
                 ..
             } => {
-                lower_soa_expr(cond, structs, soa_vars, &mut hoist, counter, lowered_count);
-                let mut c1 = soa_vars.clone();
-                lower_soa_block(then_blk, structs, &mut c1, counter, lowered_count);
+                subst_expr_types(cond, subst);
+                subst_block_types(then_blk, subst);
                 if let Some(eb) = else_blk {
-                    let mut c2 = soa_vars.clone();
-                    lower_soa_block(eb, structs, &mut c2, counter, lowered_count);
+                    subst_block_types(eb, subst);
                 }
-                out.extend(hoist);
-                out.push(stmt);
             }
             Stmt::While { cond, body, .. } => {
-                lower_soa_expr(cond, structs, soa_vars, &mut hoist, counter, lowered_count);
-                let mut c = soa_vars.clone();
-                lower_soa_block(body, structs, &mut c, counter, lowered_count);
-                out.extend(hoist);
-                out.push(stmt);
+                subst_expr_types(cond, subst);
+                subst_block_types(body, subst);
             }
             Stmt::ForRange {
                 start, end, body, ..
@@ -1219,169 +722,78 @@ fn lower_soa_block(
             | Stmt::ParFor {
                 start, end, body, ..
             } => {
-                lower_soa_expr(start, structs, soa_vars, &mut hoist, counter, lowered_count);
-                lower_soa_expr(end, structs, soa_vars, &mut hoist, counter, lowered_count);
-                let mut c = soa_vars.clone();
-                lower_soa_block(body, structs, &mut c, counter, lowered_count);
-                out.extend(hoist);
-                out.push(stmt);
+                subst_expr_types(start, subst);
+                subst_expr_types(end, subst);
+                subst_block_types(body, subst);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                subst_expr_types(iter, subst);
+                subst_block_types(body, subst);
             }
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-                let mut c = soa_vars.clone();
-                lower_soa_block(body, structs, &mut c, counter, lowered_count);
-                out.push(stmt);
+                subst_block_types(body, subst);
             }
+            _ => {}
         }
     }
-    if let Some(ref mut tail) = blk.tail {
-        let mut hoist = Vec::new();
-        lower_soa_expr(tail, structs, soa_vars, &mut hoist, counter, lowered_count);
-        out.extend(hoist);
+    if let Some(ref mut t) = blk.tail {
+        subst_expr_types(t, subst);
     }
-    blk.stmts = out;
 }
 
-fn lower_soa_expr(
-    e: &mut Expr,
-    structs: &BTreeMap<String, StructDef>,
-    soa_vars: &BTreeMap<String, StructDef>,
-    hoist: &mut Vec<Stmt>,
-    counter: &mut usize,
-    lowered_count: &mut usize,
-) {
-    // Normalize `Vec<u64>.new()` / `Vec<f64>.new()` / `Vec<str>.new()`
-    if let Expr::MethodCall {
-        receiver, method, ..
-    } = e
-    {
-        if method == "new" {
-            match receiver.as_str() {
-                "Vec<u64>" => {
-                    *receiver = "Vec".into();
-                    return;
-                }
-                "Vec<f64>" => {
-                    *receiver = "Vec".into();
-                    *method = "new_f64".into();
-                    return;
-                }
-                "Vec<str>" => {
-                    *receiver = "Vec".into();
-                    *method = "new_str".into();
-                    return;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Data-Oriented SoA Column Projection: `pts[i].field` reads ONLY the `field` column!
-    if let Expr::FieldAccess { expr, field, span } = e {
-        if let Expr::TableIndex { table, key, .. } = expr.as_mut() {
-            if let Some(sdef) = soa_vars.get(table.as_str()) {
-                if let Some(fd) = sdef.fields.iter().find(|f| f.name == *field) {
-                    let s = *span;
-                    lower_soa_expr(key, structs, soa_vars, hoist, counter, lowered_count);
-                    let get_call = Expr::MethodCall {
-                        receiver: col_var_name(table, &fd.name),
-                        method: "get".into(),
-                        args: vec![CallArg {
-                            mode: ParamMode::Read,
-                            expr: (**key).clone(),
-                            span: s,
-                        }],
-                        span: s,
-                    };
-                    *e = decode_field_from_col(&fd.ty, get_call, s);
-                    return;
-                }
-            }
-        }
-    }
-
+pub fn subst_expr_types(e: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
     match e {
-        Expr::TableIndex { table, key, span } => {
-            lower_soa_expr(key, structs, soa_vars, hoist, counter, lowered_count);
-            if let Some(sdef) = soa_vars.get(table.as_str()) {
-                let vname = table.clone();
-                let idx_e = (**key).clone();
-                let s = *span;
-                *e = build_soa_struct_read(&vname, sdef, idx_e, false, s, counter, hoist);
-            }
-        }
-        Expr::MethodCall {
-            receiver,
-            method,
-            args,
-            span,
-        } => {
-            for a in args.iter_mut() {
-                lower_soa_expr(
-                    &mut a.expr,
-                    structs,
-                    soa_vars,
-                    hoist,
-                    counter,
-                    lowered_count,
-                );
-            }
-            if let Some(sdef) = soa_vars.get(receiver.as_str()) {
-                let vname = receiver.clone();
-                let s = *span;
-                match method.as_str() {
-                    "len" => {
-                        *receiver = col_var_name(&vname, &sdef.fields[0].name);
-                    }
-                    "get" | "get_unchecked" if !args.is_empty() => {
-                        let unchecked = method == "get_unchecked";
-                        let idx_e = args[0].expr.clone();
-                        *e = build_soa_struct_read(
-                            &vname, sdef, idx_e, unchecked, s, counter, hoist,
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
         Expr::Binary { lhs, rhs, .. } => {
-            lower_soa_expr(lhs, structs, soa_vars, hoist, counter, lowered_count);
-            lower_soa_expr(rhs, structs, soa_vars, hoist, counter, lowered_count);
+            subst_expr_types(lhs, subst);
+            subst_expr_types(rhs, subst);
         }
         Expr::Unary { expr, .. }
         | Expr::FieldAccess { expr, .. }
+        | Expr::Old(expr, _)
         | Expr::Declassify { expr, .. }
         | Expr::Sanitize { expr, .. }
         | Expr::Comptime { expr, .. }
-        | Expr::Try { expr, .. } => {
-            lower_soa_expr(expr, structs, soa_vars, hoist, counter, lowered_count);
+        | Expr::Try { expr, .. } => subst_expr_types(expr, subst),
+        Expr::TableIndex { key, .. } => subst_expr_types(key, subst),
+        Expr::StructLit { name, fields, .. } => {
+            *name = subst_name_str(name, subst);
+            for (_, v) in fields {
+                subst_expr_types(v, subst);
+            }
+        }
+        Expr::VariantLit {
+            typestate, fields, ..
+        } => {
+            *typestate = subst_name_str(typestate, subst);
+            for (_, v) in fields {
+                subst_expr_types(v, subst);
+            }
         }
         Expr::Call { args, .. } => {
             for a in args {
-                lower_soa_expr(
-                    &mut a.expr,
-                    structs,
-                    soa_vars,
-                    hoist,
-                    counter,
-                    lowered_count,
-                );
+                subst_expr_types(&mut a.expr, subst);
             }
         }
-        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
-            for (_, v) in fields {
-                lower_soa_expr(v, structs, soa_vars, hoist, counter, lowered_count);
+        Expr::MethodCall { receiver, args, .. } => {
+            if receiver.contains('<') {
+                *receiver = subst_name_str(receiver, subst);
+            }
+            for a in args {
+                subst_expr_types(&mut a.expr, subst);
             }
         }
-        Expr::FormatStr { parts, .. } => {
-            for p in parts {
-                if let FormatPart::Expr(ex) = p {
-                    lower_soa_expr(ex, structs, soa_vars, hoist, counter, lowered_count);
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            subst_expr_types(scrutinee, subst);
+            for arm in arms {
+                if let Pattern::Variant { typestate, .. } = &mut arm.pattern {
+                    *typestate = subst_name_str(typestate, subst);
                 }
-            }
-        }
-        Expr::VecLit { elems, .. } => {
-            for el in elems {
-                lower_soa_expr(el, structs, soa_vars, hoist, counter, lowered_count);
+                if let Some(g) = &mut arm.guard {
+                    subst_expr_types(g, subst);
+                }
+                subst_expr_types(&mut arm.body, subst);
             }
         }
         Expr::IfExpr {
@@ -1390,28 +802,81 @@ fn lower_soa_expr(
             else_blk,
             ..
         } => {
-            lower_soa_expr(cond, structs, soa_vars, hoist, counter, lowered_count);
-            let mut c1 = soa_vars.clone();
-            lower_soa_block(then_blk, structs, &mut c1, counter, lowered_count);
-            let mut c2 = soa_vars.clone();
-            lower_soa_block(else_blk, structs, &mut c2, counter, lowered_count);
+            subst_expr_types(cond, subst);
+            subst_block_types(then_blk, subst);
+            subst_block_types(else_blk, subst);
         }
-        Expr::Match {
-            scrutinee, arms, ..
-        } => {
-            lower_soa_expr(scrutinee, structs, soa_vars, hoist, counter, lowered_count);
-            for a in arms {
-                if let Some(g) = &mut a.guard {
-                    lower_soa_expr(g, structs, soa_vars, hoist, counter, lowered_count);
+        Expr::TierRpc { body, .. } => subst_block_types(body, subst),
+        Expr::Handle { body, arms, .. } => {
+            subst_expr_types(body, subst);
+            for arm in arms {
+                subst_expr_types(&mut arm.body, subst);
+            }
+        }
+        Expr::Closure { body, .. } => subst_expr_types(body, subst),
+        Expr::FormatStr { parts, .. } => {
+            for p in parts {
+                if let FormatPart::Expr(ex) = p {
+                    subst_expr_types(ex, subst);
                 }
-                lower_soa_expr(
-                    &mut a.body,
-                    structs,
-                    soa_vars,
-                    hoist,
-                    counter,
-                    lowered_count,
-                );
+            }
+        }
+        Expr::VecLit { elems, .. } => {
+            for el in elems {
+                subst_expr_types(el, subst);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn unify_type_params(
+    param_ty: &TypeExpr,
+    arg_ty: &TypeExpr,
+    type_params: &[String],
+    subst: &mut BTreeMap<String, TypeExpr>,
+) {
+    match param_ty {
+        TypeExpr::Named(tp) if type_params.contains(tp) => {
+            subst.entry(tp.clone()).or_insert_with(|| arg_ty.clone());
+        }
+        TypeExpr::Typestate(pb, pa) if type_params.contains(pa) => match arg_ty {
+            TypeExpr::Named(an) => {
+                if let Some((ab, aargs)) = parse_generic_inst_str(an) {
+                    if ab == *pb && aargs.len() == 1 {
+                        subst.entry(pa.clone()).or_insert_with(|| aargs[0].clone());
+                    }
+                }
+            }
+            TypeExpr::Typestate(ab, aa) if ab == pb => {
+                subst
+                    .entry(pa.clone())
+                    .or_insert_with(|| TypeExpr::Named(aa.clone()));
+            }
+            _ => {}
+        },
+        TypeExpr::Named(pn) => {
+            if let Some((pb, pargs)) = parse_generic_inst_str(pn) {
+                match arg_ty {
+                    TypeExpr::Named(an) => {
+                        if let Some((ab, aargs)) = parse_generic_inst_str(an) {
+                            if ab == pb && aargs.len() == pargs.len() {
+                                for (p, a) in pargs.iter().zip(aargs.iter()) {
+                                    unify_type_params(p, a, type_params, subst);
+                                }
+                            }
+                        }
+                    }
+                    TypeExpr::Typestate(ab, aa) if *ab == pb && pargs.len() == 1 => {
+                        unify_type_params(
+                            &pargs[0],
+                            &TypeExpr::Named(aa.clone()),
+                            type_params,
+                            subst,
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
         _ => {}

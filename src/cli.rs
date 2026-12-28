@@ -42,7 +42,7 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v2.0 — Foundation Singularity: Zero-Leak Deterministic MVS Auto-Drop + TLS Allocator Telemetry, Generic ADTs (`Pair<A,B>`, `Option<T>`, `Result<T,E>`), Data-Oriented SoA `Vec<Struct>`, Collision-Free `mod::sym` Namespaces, Dynamic `HttpRouter.route_fn`, Native Q4_0 GGUF KV + BPE Tokenizer, Shared Linear-Scan Regalloc (ARM64 + x86_64) & 100% Self-Hosted Fixed-Point Bootstrap
+        "Axiom v2.1 — Ownership & Generics Singularity: Trait-Bounded `fn<T: Trait>`, Generic `impl<T> Option<T>`/`Result<T,E>` Methods, Cross-Fn Zero-Copy MVS `take` Ownership Moves + Static Use-After-Move/Borrow-Escape Enforcement, Nested-Struct Cross-Fn SoA `Vec<Struct>` (Zero Materialization, Zero Leaks) & 100% Self-Hosted Fixed-Point Bootstrap
 
 USAGE:
   axiom ship         <spec.ax> [-o out] [--iters 50000] [--fast] [--write] [--json] (Spec -> Synth -> Z3 -> Fuzz-Heal -> Certified Binary)

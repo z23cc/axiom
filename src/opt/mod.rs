@@ -3,3 +3,4 @@ pub mod drop_pass;
 pub mod egraph;
 pub mod generic_types;
 pub mod mono;
+pub mod soa_vec;

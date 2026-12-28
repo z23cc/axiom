@@ -1423,6 +1423,7 @@ impl<'a> SmtBuilder<'a> {
 pub fn verify_module(m: &Module) -> Vec<FnVerification> {
     if crate::opt::generic_types::has_generic_adts(m) {
         let mut mono_mod = m.clone();
+        let _ = crate::opt::mono::monomorphize_generic_fns_with_bounds(&mut mono_mod);
         crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
         return verify_module(&mono_mod);
     }

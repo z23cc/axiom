@@ -42,6 +42,7 @@ struct VarInfo {
     ty: TypeExpr,
     mutable: bool,
     linear: bool,
+    owned: bool,
     moved: bool,
     moved_line: Option<usize>,
 }
@@ -49,8 +50,66 @@ struct VarInfo {
 pub fn check_module(m: &Module) -> CheckResult {
     if crate::opt::generic_types::has_generic_adts(m) {
         let mut mono_mod = m.clone();
+        let bound_obligations =
+            crate::opt::mono::monomorphize_generic_fns_with_bounds(&mut mono_mod);
         crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
-        return check_module(&mono_mod);
+        let mut res = check_module(&mono_mod);
+        // Verify all trait-bound obligations recorded before monomorphization against concrete impls!
+        let mut concrete_impls: BTreeSet<(String, String)> = BTreeSet::new();
+        for it in &mono_mod.items {
+            if let Item::Impl(im) = it {
+                if !im.trait_name.is_empty() {
+                    concrete_impls.insert((im.target_ty.clone(), im.trait_name.clone()));
+                }
+            }
+        }
+        for ob in bound_obligations {
+            let mut ty_copy = ob.concrete_ty.clone();
+            let raw_name = ty_copy.display();
+            let mangled_name = if let Some((b, args)) =
+                crate::opt::generic_types::parse_generic_inst_str(&raw_name)
+            {
+                let parts: Vec<String> = args
+                    .iter()
+                    .map(|a| {
+                        a.display()
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect::<String>()
+                    })
+                    .collect();
+                format!("{}__{}", b, parts.join("__"))
+            } else {
+                let _ = &mut ty_copy;
+                raw_name.clone()
+            };
+            if !concrete_impls.contains(&(raw_name.clone(), ob.required_trait.clone()))
+                && !concrete_impls.contains(&(mangled_name, ob.required_trait.clone()))
+            {
+                res.diagnostics.push(Diagnostic {
+                    code: "TRAIT_BOUND_NOT_SATISFIED".into(),
+                    severity: "ERROR".into(),
+                    symbol: ob.caller_fn,
+                    line: ob.span.line,
+                    col: ob.span.col,
+                    message: format!(
+                        "type '{}' does not satisfy trait bound `{}: {}` required by '{}'",
+                        raw_name, ob.type_param, ob.required_trait, ob.callee_fn
+                    ),
+                    suggestions: vec![format!(
+                        "add `impl {} for {} {{ ... }}`",
+                        ob.required_trait, raw_name
+                    )],
+                });
+            }
+        }
+        return res;
     }
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut tables: BTreeMap<String, TableDef> = BTreeMap::new();
@@ -61,6 +120,7 @@ pub fn check_module(m: &Module) -> CheckResult {
     let mut type_aliases: BTreeMap<String, RefinementTypeDef> = BTreeMap::new();
     let mut traits: BTreeMap<String, TraitDef> = BTreeMap::new();
     let mut impl_methods: BTreeMap<(String, String), FnDef> = BTreeMap::new();
+    let mut impl_traits: BTreeSet<(String, String)> = BTreeSet::new();
 
     for item in &m.items {
         match item {
@@ -89,6 +149,9 @@ pub fn check_module(m: &Module) -> CheckResult {
                 traits.insert(tr.name.clone(), tr.clone());
             }
             Item::Impl(im) => {
+                if !im.trait_name.is_empty() {
+                    impl_traits.insert((im.target_ty.clone(), im.trait_name.clone()));
+                }
                 for mf in &im.methods {
                     impl_methods.insert((im.target_ty.clone(), mf.name.clone()), mf.clone());
                 }
@@ -107,8 +170,10 @@ pub fn check_module(m: &Module) -> CheckResult {
         type_aliases,
         traits,
         impl_methods,
+        impl_traits,
         handled_effects: Vec::new(),
         active_type_params: BTreeSet::new(),
+        active_type_bounds: BTreeMap::new(),
         arena_depth: 0,
         arena_vars: BTreeMap::new(),
         diagnostics: Vec::new(),
@@ -161,6 +226,7 @@ pub fn check_module(m: &Module) -> CheckResult {
                     memo: false,
                     name: format!("test::{}", t.name),
                     type_params: Vec::new(),
+                    type_bounds: Vec::new(),
                     params: Vec::new(),
                     ret_ty: TypeExpr::Unit,
                     uses: {
@@ -208,8 +274,10 @@ struct Checker {
     type_aliases: BTreeMap<String, RefinementTypeDef>,
     traits: BTreeMap<String, TraitDef>,
     impl_methods: BTreeMap<(String, String), FnDef>,
+    impl_traits: BTreeSet<(String, String)>,
     handled_effects: Vec<String>,
     active_type_params: BTreeSet<String>,
+    active_type_bounds: BTreeMap<String, Vec<String>>,
     arena_depth: usize,
     arena_vars: BTreeMap<String, usize>,
     diagnostics: Vec<Diagnostic>,
@@ -257,15 +325,24 @@ impl Checker {
             );
         }
         self.active_type_params = f.type_params.iter().cloned().collect();
+        self.active_type_bounds.clear();
+        for (tp, tr) in &f.type_bounds {
+            self.active_type_bounds
+                .entry(tp.clone())
+                .or_default()
+                .push(tr.clone());
+        }
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
         for p in &f.params {
             let linear = p.mode == ParamMode::Take || self.is_linear_type(&p.ty);
+            let owned = p.mode == ParamMode::Take || !is_owned_heap_handle_ty(&p.ty);
             env.insert(
                 p.name.clone(),
                 VarInfo {
                     ty: p.ty.clone(),
                     mutable: p.mode == ParamMode::Mut || p.mode == ParamMode::Take,
                     linear,
+                    owned,
                     moved: false,
                     moved_line: None,
                 },
@@ -305,6 +382,7 @@ impl Checker {
                     ty: f.ret_ty.clone(),
                     mutable: false,
                     linear: false,
+                    owned: true,
                     moved: false,
                     moved_line: None,
                 },
@@ -335,6 +413,30 @@ impl Checker {
 
         // Check body
         let body_ty = self.check_block(&f.body, f, f.tier, &mut env, Some(&f.ret_ty));
+        if let Some(ref tail) = f.body.tail {
+            if let Expr::Var(vn, vspan) = tail.as_ref() {
+                if let Some(vinfo) = env.get(vn) {
+                    if !vinfo.owned && is_owned_heap_handle_ty(&vinfo.ty) {
+                        self.error(
+                            "MVS_BORROW_ESCAPE_RETURN",
+                            &f.name,
+                            *vspan,
+                            format!(
+                                "cannot return borrowed handle '{}' ({}) from '{}'; ownership must be transferred via `take`",
+                                vn,
+                                vinfo.ty.display(),
+                                f.name
+                            ),
+                            vec![format!(
+                                "change parameter signature to `take {}: {}`",
+                                vn,
+                                vinfo.ty.display()
+                            )],
+                        );
+                    }
+                }
+            }
+        }
         if f.body.tail.is_some() && !self.type_assignable(&body_ty, &f.ret_ty) {
             self.error(
                 "RETURN_TYPE_MISMATCH",
@@ -443,6 +545,7 @@ impl Checker {
                         ty: final_ty,
                         mutable: *mutable,
                         linear,
+                        owned: true,
                         moved: false,
                         moved_line: None,
                     },
@@ -566,6 +669,19 @@ impl Checker {
                     } => {
                         let _ = self.check_expr(index, f, active_tier, env, None, false);
                         if let Some(vinfo) = env.get(base).cloned() {
+                            if vinfo.moved {
+                                self.error(
+                                    "AFFINE_USE_AFTER_MOVE",
+                                    &f.name,
+                                    *ispan,
+                                    format!(
+                                        "use of moved handle '{}' in index assignment (moved at line {})",
+                                        base,
+                                        vinfo.moved_line.unwrap_or(0)
+                                    ),
+                                    vec![format!("'{}' was moved via `take {}` and cannot be mutated afterward", base, base)],
+                                );
+                            }
                             if !vinfo.mutable {
                                 self.error(
                                     "IMMUTABLE_MUTATION",
@@ -651,6 +767,28 @@ impl Checker {
                     Some(v) => self.check_expr(v, f, active_tier, env, Some(&f.ret_ty), false),
                     None => TypeExpr::Unit,
                 };
+                if let Some(Expr::Var(vn, vspan)) = value {
+                    if let Some(vinfo) = env.get(vn) {
+                        if !vinfo.owned && is_owned_heap_handle_ty(&vinfo.ty) {
+                            self.error(
+                                "MVS_BORROW_ESCAPE_RETURN",
+                                &f.name,
+                                *vspan,
+                                format!(
+                                    "cannot return borrowed handle '{}' ({}) from '{}'; ownership must be transferred via `take`",
+                                    vn,
+                                    vinfo.ty.display(),
+                                    f.name
+                                ),
+                                vec![format!(
+                                    "change parameter signature to `take {}: {}`",
+                                    vn,
+                                    vinfo.ty.display()
+                                )],
+                            );
+                        }
+                    }
+                }
                 if self.arena_depth > 0 && is_heap_handle_ty(&rty) {
                     if let Some(v) = value {
                         if self.expr_arena_depth(v) > 0 {
@@ -829,6 +967,7 @@ impl Checker {
                         ty: elem_ty,
                         mutable: false,
                         linear: false,
+                        owned: true,
                         moved: false,
                         moved_line: None,
                     },
@@ -860,6 +999,7 @@ impl Checker {
                         ty: TypeExpr::U64,
                         mutable: false,
                         linear: false,
+                        owned: true,
                         moved: false,
                         moved_line: None,
                     },
@@ -896,6 +1036,7 @@ impl Checker {
                         ty: TypeExpr::U64,
                         mutable: false,
                         linear: false,
+                        owned: true,
                         moved: false,
                         moved_line: None,
                     },
@@ -1222,6 +1363,22 @@ impl Checker {
                     );
                     TypeExpr::Named(table.clone())
                 } else if let Some(vinfo) = env.get(table).cloned() {
+                    if vinfo.moved && !in_contract {
+                        self.error(
+                            "AFFINE_USE_AFTER_MOVE",
+                            &f.name,
+                            *span,
+                            format!(
+                                "use of moved handle '{}' in index expression (moved at line {})",
+                                table,
+                                vinfo.moved_line.unwrap_or(0)
+                            ),
+                            vec![format!(
+                                "'{}' was moved via `take {}` and can no longer be indexed",
+                                table, table
+                            )],
+                        );
+                    }
                     let _kty = self.check_expr(key, f, active_tier, env, None, in_contract);
                     match vinfo.ty {
                         TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
@@ -1632,13 +1789,60 @@ impl Checker {
                                 }
                             }
                         }
-                        // Record ownership move if `take`
+                        // Record ownership move if `take` (and reject moving from a non-owned borrow!)
                         if param.mode == ParamMode::Take || arg.mode == ParamMode::Take {
                             if let Expr::Var(vname, vspan) = &arg.expr {
+                                let borrow_err = env.get(vname).and_then(|info| {
+                                    if !info.owned && is_owned_heap_handle_ty(&info.ty) {
+                                        Some(info.ty.display())
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some(ty_disp) = borrow_err {
+                                    self.error(
+                                        "MVS_MOVE_FROM_BORROW",
+                                        &f.name,
+                                        *vspan,
+                                        format!(
+                                            "cannot move borrowed handle '{}' ({}) via `take`",
+                                            vname, ty_disp
+                                        ),
+                                        vec![format!(
+                                            "change parameter '{}' on '{}' to `take {}: {}`",
+                                            vname, f.name, vname, ty_disp
+                                        )],
+                                    );
+                                }
                                 if let Some(info) = env.get_mut(vname) {
                                     info.moved = true;
                                     info.moved_line = Some(vspan.line);
                                 }
+                            }
+                        }
+                    }
+                    // Verify trait bounds on generic function calls!
+                    for (tp, req_trait) in &target_fn.type_bounds {
+                        if let Some(cty) = generic_subst.get(tp) {
+                            let cty_name = cty.display();
+                            let satisfied = self
+                                .impl_traits
+                                .contains(&(cty_name.clone(), req_trait.clone()))
+                                || self
+                                    .active_type_bounds
+                                    .get(&cty_name)
+                                    .is_some_and(|bs| bs.contains(req_trait));
+                            if !satisfied {
+                                self.error(
+                                    "TRAIT_BOUND_NOT_SATISFIED",
+                                    &f.name,
+                                    *span,
+                                    format!(
+                                        "type '{}' does not satisfy trait bound `{}: {}` required by '{}'",
+                                        cty_name, tp, req_trait, callee
+                                    ),
+                                    vec![format!("add `impl {} for {} {{ ... }}`", req_trait, cty_name)],
+                                );
                             }
                         }
                     }
@@ -1980,6 +2184,24 @@ impl Checker {
                         if let Some(vinfo) = env.get(other).cloned() {
                             if method == "__drop" {
                                 return TypeExpr::Unit;
+                            }
+                            if vinfo.moved && !in_contract {
+                                self.error(
+                                    "AFFINE_USE_AFTER_MOVE",
+                                    &f.name,
+                                    *span,
+                                    format!(
+                                        "use of moved value '{}' in '{}.{}' (previously moved at line {})",
+                                        other,
+                                        other,
+                                        method,
+                                        vinfo.moved_line.unwrap_or(0)
+                                    ),
+                                    vec![format!(
+                                        "'{}' transferred ownership via `take {}` and cannot be used afterward",
+                                        other, other
+                                    )],
+                                );
                             }
                             if vinfo.ty == TypeExpr::Named("Vec".into()) {
                                 for a in args {
@@ -2486,7 +2708,105 @@ impl Checker {
                                     }
                                 };
                             }
-                            if let TypeExpr::Named(ref tname) = vinfo.ty {
+                            // Trait-bounded generic type parameter method call (`fn f<T: Area>(x: T) { x.area() }`)
+                            if let TypeExpr::Named(ref tp) = vinfo.ty {
+                                if self.active_type_params.contains(tp) {
+                                    let bounds = self
+                                        .active_type_bounds
+                                        .get(tp)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let mut found_sig = None;
+                                    for tr_name in &bounds {
+                                        if let Some(tr_def) = self.traits.get(tr_name) {
+                                            if let Some(msig) =
+                                                tr_def.methods.iter().find(|m| m.name == *method)
+                                            {
+                                                found_sig = Some(msig.clone());
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some(msig) = found_sig {
+                                        let mut self_subst = BTreeMap::new();
+                                        self_subst.insert(
+                                            "Self".to_string(),
+                                            TypeExpr::Named(tp.clone()),
+                                        );
+                                        let expected_params = if msig
+                                            .params
+                                            .first()
+                                            .is_some_and(|p| p.name == "self")
+                                        {
+                                            &msig.params[1..]
+                                        } else {
+                                            &msig.params[..]
+                                        };
+                                        if args.len() != expected_params.len() {
+                                            self.error(
+                                                "ARG_COUNT_MISMATCH",
+                                                &f.name,
+                                                *span,
+                                                format!(
+                                                    "trait method '{}.{}' expects {} arguments, got {}",
+                                                    tp,
+                                                    method,
+                                                    expected_params.len(),
+                                                    args.len()
+                                                ),
+                                                vec![],
+                                            );
+                                        }
+                                        for (arg, param) in args.iter().zip(expected_params.iter())
+                                        {
+                                            let pty = subst_type_expr(&param.ty, &self_subst);
+                                            let aty = self.check_expr(
+                                                &arg.expr,
+                                                f,
+                                                active_tier,
+                                                env,
+                                                Some(&pty),
+                                                in_contract,
+                                            );
+                                            if !self.type_assignable(&aty, &pty) {
+                                                self.error(
+                                                    "TYPE_MISMATCH",
+                                                    &f.name,
+                                                    arg.span,
+                                                    format!(
+                                                        "argument '{}' expects {}, found {}",
+                                                        param.name,
+                                                        pty.display(),
+                                                        aty.display()
+                                                    ),
+                                                    vec![],
+                                                );
+                                            }
+                                        }
+                                        return subst_type_expr(&msig.ret_ty, &self_subst);
+                                    } else {
+                                        self.error(
+                                            "TRAIT_BOUND_MISSING_METHOD",
+                                            &f.name,
+                                            *span,
+                                            format!(
+                                                "type parameter '{}' has no trait bound providing method '{}'",
+                                                tp, method
+                                            ),
+                                            vec![format!(
+                                                "add a trait bound `fn {}<{}: SomeTrait>(...)` defining `{}`",
+                                                f.name, tp, method
+                                            )],
+                                        );
+                                        return TypeExpr::Unit;
+                                    }
+                                }
+                            }
+                            let receiver_named = match &vinfo.ty {
+                                TypeExpr::Named(n) | TypeExpr::Typestate(n, _) => Some(n.clone()),
+                                _ => None,
+                            };
+                            if let Some(ref tname) = receiver_named {
                                 if let Some(mf) = self
                                     .impl_methods
                                     .get(&(tname.clone(), method.clone()))
@@ -2791,6 +3111,7 @@ impl Checker {
                                     ty: sty.clone(),
                                     mutable: false,
                                     linear: false,
+                                    owned: true,
                                     moved: false,
                                     moved_line: None,
                                 },
@@ -2811,6 +3132,7 @@ impl Checker {
                                         ty: TypeExpr::Typestate(typestate.clone(), variant.clone()),
                                         mutable: false,
                                         linear: false,
+                                        owned: true,
                                         moved: false,
                                         moved_line: None,
                                     },
@@ -2950,6 +3272,7 @@ impl Checker {
                                         ty: op_param.ty.clone(),
                                         mutable: false,
                                         linear: false,
+                                        owned: true,
                                         moved: false,
                                         moved_line: None,
                                     },
@@ -3014,6 +3337,7 @@ impl Checker {
                             ty: TypeExpr::U64,
                             mutable: false,
                             linear: false,
+                            owned: true,
                             moved: false,
                             moved_line: None,
                         },
@@ -3028,6 +3352,7 @@ impl Checker {
                     memo: false,
                     name: f.name.clone(),
                     type_params: f.type_params.clone(),
+                    type_bounds: f.type_bounds.clone(),
                     params: Vec::new(),
                     ret_ty: f.ret_ty.clone(),
                     uses: Vec::new(),
@@ -3847,6 +4172,31 @@ impl Checker {
             | Expr::Sanitize { expr, .. } => self.collect_expr_rw(expr, writes, reads),
             _ => {}
         }
+    }
+}
+
+fn is_owned_heap_handle_ty(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_owned_heap_handle_ty(inner),
+        TypeExpr::Named(n) => {
+            n.starts_with("Vec<")
+                || matches!(
+                    n.as_str(),
+                    "Vec"
+                        | "Vec<f64>"
+                        | "Vec<str>"
+                        | "Map"
+                        | "Map<str,u64>"
+                        | "StrMap"
+                        | "Channel"
+                        | "Tensor"
+                        | "KvCache"
+                        | "HttpRouter"
+                        | "Gguf"
+                        | "Tokenizer"
+                )
+        }
+        _ => false,
     }
 }
 

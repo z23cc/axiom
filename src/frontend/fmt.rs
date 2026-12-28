@@ -63,7 +63,19 @@ pub fn format_item(item: &Item) -> String {
             out
         }
         Item::Impl(im) => {
-            let mut out = format!("impl {} for {} {{\n", im.trait_name, im.target_ty);
+            let tparams = if im.type_params.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", im.type_params.join(", "))
+            };
+            let mut out = if im.trait_name.is_empty() {
+                format!("impl{} {} {{\n", tparams, im.target_ty)
+            } else {
+                format!(
+                    "impl{} {} for {} {{\n",
+                    tparams, im.trait_name, im.target_ty
+                )
+            };
             for m in &im.methods {
                 out.push_str(&format!("    {}\n", format_fn(m, true)));
             }
@@ -171,7 +183,24 @@ fn format_fn(f: &FnDef, include_body: bool) -> String {
     let tparams = if f.type_params.is_empty() {
         String::new()
     } else {
-        format!("<{}>", f.type_params.join(", "))
+        let formatted: Vec<String> = f
+            .type_params
+            .iter()
+            .map(|tp| {
+                let bs: Vec<&str> = f
+                    .type_bounds
+                    .iter()
+                    .filter(|(p, _)| p == tp)
+                    .map(|(_, tr)| tr.as_str())
+                    .collect();
+                if bs.is_empty() {
+                    tp.clone()
+                } else {
+                    format!("{}: {}", tp, bs.join(" + "))
+                }
+            })
+            .collect();
+        format!("<{}>", formatted.join(", "))
     };
     out.push_str(&format!("fn {}{}({})", f.name, tparams, params.join(", ")));
     if f.ret_ty != TypeExpr::Unit {
