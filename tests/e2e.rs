@@ -2,9 +2,7 @@ use axiom::acp;
 use axiom::autofix::auto_fix_source;
 use axiom::bench;
 use axiom::cluster_sim::{simulate_cluster, ChaosConfig};
-use axiom::codegen_arm64::{
-    compile_to_arm64_fast, compile_to_arm64_jit_words, jit_run_arm64, JitValue,
-};
+use axiom::codegen_arm64::{compile_to_arm64_fast, compile_to_arm64_jit_words, jit_run_arm64};
 use axiom::codegen_llvm::{compile_to_native, emit_llvm_ir, link_llvm_ir_with_runtime};
 use axiom::codegen_wasm::emit_wasm_module;
 use axiom::compare_bench;
@@ -2297,6 +2295,7 @@ fn v14_arm64_map_jit_zero_disk_and_struct_payload_enum_match() {
     // Live zero-disk in-process Apple Silicon MAP_JIT execution!
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
+        use axiom::codegen_arm64::JitValue;
         let r1 = jit_run_arm64(&m).expect("first MAP_JIT run");
         assert_eq!(r1.value, JitValue::U64(251086418955));
         let r2 = jit_run_arm64(&m).expect("second MAP_JIT run");
