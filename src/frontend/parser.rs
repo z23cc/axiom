@@ -403,6 +403,7 @@ impl Parser {
                 requires: Vec::new(),
                 ensures_bind: None,
                 ensures: Vec::new(),
+                decreases: None,
                 body,
                 span: mspan,
             });
@@ -738,6 +739,8 @@ impl Parser {
         let mut ensures_bind = None;
         let mut ensures = Vec::new();
 
+        let mut decreases = None;
+
         loop {
             if self.eat(&TokenKind::Uses) {
                 uses.extend(self.parse_ident_brace_list()?);
@@ -752,6 +755,15 @@ impl Parser {
                     ensures_bind = Some(b);
                 }
                 ensures.extend(self.parse_clause_list()?);
+            } else if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "decreases") {
+                self.bump();
+                if self.eat(&TokenKind::LBrace) {
+                    decreases = Some(self.parse_expr()?);
+                    let _ = self.eat(&TokenKind::Comma);
+                    self.expect(&TokenKind::RBrace, "'}'")?;
+                } else {
+                    decreases = Some(self.parse_expr()?);
+                }
             } else {
                 break;
             }
@@ -771,6 +783,7 @@ impl Parser {
             requires,
             ensures_bind,
             ensures,
+            decreases,
             body,
             span,
         })
@@ -920,6 +933,11 @@ impl Parser {
                     span: other.span(),
                 }),
             },
+            Expr::TableIndex { table, key, span } => Ok(LValue::Index {
+                base: table,
+                index: key,
+                span,
+            }),
             other => Err(ParseError {
                 message: "invalid assignment target".into(),
                 span: other.span(),
@@ -1007,15 +1025,29 @@ impl Parser {
     fn parse_while(&mut self) -> Result<Stmt, ParseError> {
         let span = self.expect(&TokenKind::While, "'while'")?.span;
         let cond = self.parse_expr()?;
-        let invariants = if self.eat(&TokenKind::Invariant) {
-            self.parse_clause_list()?
-        } else {
-            Vec::new()
-        };
+        let mut invariants = Vec::new();
+        let mut decreases = None;
+        loop {
+            if self.eat(&TokenKind::Invariant) {
+                invariants.extend(self.parse_clause_list()?);
+            } else if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "decreases") {
+                self.bump();
+                if self.eat(&TokenKind::LBrace) {
+                    decreases = Some(self.parse_expr()?);
+                    let _ = self.eat(&TokenKind::Comma);
+                    self.expect(&TokenKind::RBrace, "'}'")?;
+                } else {
+                    decreases = Some(self.parse_expr()?);
+                }
+            } else {
+                break;
+            }
+        }
         let body = self.parse_block()?;
         Ok(Stmt::While {
             cond,
             invariants,
+            decreases,
             body,
             span,
         })
@@ -1026,16 +1058,25 @@ impl Parser {
         let (var, _) = self.expect_ident("loop variable")?;
         self.expect(&TokenKind::In, "'in'")?;
         let start = self.parse_expr()?;
-        self.expect(&TokenKind::DotDot, "'..'")?;
-        let end = self.parse_expr()?;
-        let body = self.parse_block()?;
-        Ok(Stmt::ForRange {
-            var,
-            start,
-            end,
-            body,
-            span,
-        })
+        if self.eat(&TokenKind::DotDot) {
+            let end = self.parse_expr()?;
+            let body = self.parse_block()?;
+            Ok(Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                span,
+            })
+        } else {
+            let body = self.parse_block()?;
+            Ok(Stmt::ForIn {
+                var,
+                iter: start,
+                body,
+                span,
+            })
+        }
     }
 
     fn parse_par_for(&mut self) -> Result<Stmt, ParseError> {
@@ -1519,6 +1560,21 @@ impl Parser {
                 let inner = self.parse_expr()?;
                 self.expect(&TokenKind::RParen, "')'")?;
                 Ok(inner)
+            }
+            TokenKind::LBracket => {
+                self.bump();
+                let mut elems = Vec::new();
+                while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
+                    elems.push(self.parse_expr()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBracket, "']'")?;
+                Ok(Expr::VecLit {
+                    elems,
+                    span: tok.span,
+                })
             }
             TokenKind::Ident(name) => {
                 self.bump();

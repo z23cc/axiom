@@ -37,6 +37,7 @@ pub struct PerfExplainReport {
     pub opt_stats: OptStats,
     pub mono_effects_inlined: usize,
     pub mono_generics_specialized: usize,
+    pub mono_bounds_checks_elided: usize,
     pub fast_arm64_module_eligible: bool,
     pub functions: Vec<FnPerfInsight>,
 }
@@ -166,6 +167,7 @@ pub fn explain_module_perf(m_in: &Module) -> PerfExplainReport {
         opt_stats,
         mono_effects_inlined: mono_stats.effect_handlers_inlined,
         mono_generics_specialized: mono_stats.generic_instances_created,
+        mono_bounds_checks_elided: mono_stats.bounds_checks_elided,
         fast_arm64_module_eligible,
         functions,
     }
@@ -187,7 +189,7 @@ pub fn render_perf_explain_json(rep: &PerfExplainReport) -> String {
         })
         .collect();
     format!(
-        "{{\n  \"module\": {},\n  \"fast_arm64_module_eligible\": {},\n  \"summary\": {{\n    \"exprs_optimized\": {},\n    \"closed_form_loops_synthesized\": {},\n    \"matrix_fast_pow_synthesized\": {},\n    \"auto_memoized_fns\": {},\n    \"auto_gpu_loops_offloaded\": {},\n    \"gpu_kernels_fused\": {},\n    \"map_reduce_fusions\": {},\n    \"z3_validations_proven\": {},\n    \"effects_inlined\": {},\n    \"generics_specialized\": {}\n  }},\n  \"functions\": {}\n}}",
+        "{{\n  \"module\": {},\n  \"fast_arm64_module_eligible\": {},\n  \"summary\": {{\n    \"exprs_optimized\": {},\n    \"closed_form_loops_synthesized\": {},\n    \"matrix_fast_pow_synthesized\": {},\n    \"auto_memoized_fns\": {},\n    \"auto_gpu_loops_offloaded\": {},\n    \"gpu_kernels_fused\": {},\n    \"map_reduce_fusions\": {},\n    \"z3_validations_proven\": {},\n    \"effects_inlined\": {},\n    \"generics_specialized\": {},\n    \"bounds_checks_elided\": {}\n  }},\n  \"functions\": {}\n}}",
         json::esc(&rep.module_name),
         rep.fast_arm64_module_eligible,
         rep.opt_stats.exprs_optimized,
@@ -200,6 +202,7 @@ pub fn render_perf_explain_json(rep: &PerfExplainReport) -> String {
         rep.opt_stats.translation_validations_proven,
         rep.mono_effects_inlined,
         rep.mono_generics_specialized,
+        rep.mono_bounds_checks_elided,
         json::raw_array(&fns_json)
     )
 }

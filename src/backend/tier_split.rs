@@ -354,6 +354,7 @@ fn extract_rpcs_from_expr(
                 requires: Vec::new(),
                 ensures_bind: None,
                 ensures: Vec::new(),
+                decreases: None,
                 body: body.clone(),
                 span: *span,
             };

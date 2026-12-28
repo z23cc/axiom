@@ -226,6 +226,9 @@ fn emit_msl_block(
                 emit_msl_block(body, out, indent + 1, false)?;
                 out.push_str(&format!("{}}}\n", pad));
             }
+            Stmt::ForIn { .. } => {
+                return Err("@gpu fn does not support `for-in`".into());
+            }
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 emit_msl_block(body, out, indent, false)?;
             }

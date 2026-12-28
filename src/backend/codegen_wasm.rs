@@ -400,6 +400,7 @@ impl<'a> FnWasmCompiler<'a> {
                 out.push(0x0B);
                 Ok(false)
             }
+            Stmt::ForIn { .. } => Err("unlowered `for-in` in Wasm backend".into()),
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 let _ = self.emit_block(body, out)?;
                 Ok(false)

@@ -189,6 +189,9 @@ fn format_fn(f: &FnDef, include_body: bool) -> String {
             out.push_str(&format!("\n    ensures {{ {} }}", ens.join(", ")));
         }
     }
+    if let Some(ref dec) = f.decreases {
+        out.push_str(&format!("\n    decreases {}", format_expr(dec)));
+    }
     if include_body {
         out.push('\n');
         out.push_str(&format_block(&f.body, 0));
@@ -224,6 +227,7 @@ fn format_lvalue(lv: &LValue) -> String {
         LValue::TableField {
             table, key, field, ..
         } => format!("{}[{}].{}", table, format_expr(key), field),
+        LValue::Index { base, index, .. } => format!("{}[{}]", base, format_expr(index)),
     }
 }
 
@@ -277,6 +281,7 @@ fn format_stmt(s: &Stmt, level: usize) -> String {
         Stmt::While {
             cond,
             invariants,
+            decreases,
             body,
             ..
         } => {
@@ -286,10 +291,15 @@ fn format_stmt(s: &Stmt, level: usize) -> String {
                 let items: Vec<String> = invariants.iter().map(format_expr).collect();
                 format!(" invariant {{ {} }}", items.join(", "))
             };
+            let dec = decreases
+                .as_ref()
+                .map(|d| format!(" decreases {}", format_expr(d)))
+                .unwrap_or_default();
             format!(
-                "while {}{} {}",
+                "while {}{}{} {}",
                 format_expr(cond),
                 inv,
+                dec,
                 format_block(body, level)
             )
         }
@@ -304,6 +314,14 @@ fn format_stmt(s: &Stmt, level: usize) -> String {
             var,
             format_expr(start),
             format_expr(end),
+            format_block(body, level)
+        ),
+        Stmt::ForIn {
+            var, iter, body, ..
+        } => format!(
+            "for {} in {} {}",
+            var,
+            format_expr(iter),
             format_block(body, level)
         ),
         Stmt::ParFor {
@@ -477,6 +495,10 @@ pub fn format_expr(e: &Expr) -> String {
             }
             s.push('"');
             s
+        }
+        Expr::VecLit { elems, .. } => {
+            let items: Vec<String> = elems.iter().map(format_expr).collect();
+            format!("[{}]", items.join(", "))
         }
     }
 }

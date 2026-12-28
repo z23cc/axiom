@@ -8,5 +8,6 @@ pub mod lsp;
 pub mod migrate;
 pub mod oracle;
 pub mod patch;
+pub mod ship;
 pub mod studio;
 pub mod synth;

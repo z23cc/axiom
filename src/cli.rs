@@ -42,9 +42,11 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v1.8 — Transcendence: Zero-Copy Metal 3 Tensor GPU & 315 GB/s Q4_0, GGUF + KvCache, Escape-Proven Arena, HttpRouter, Proof-Carrying Binaries & AI Verify-Loop
+        "Axiom v1.9 — Apex Singularity: Pure-Axiom Q4_0 LLM Stack (355+ GB/s Metal 3), Multi-Tensor GGUF, Concurrent HttpRouter, Z3 Bounds Elision & Termination Proofs, Zero-LLVM NEON/SSE2 SIMD, `axiom ship` & Self-Certified Bootstrap
 
 USAGE:
+  axiom ship         <spec.ax> [-o out] [--iters 50000] [--fast] [--write] [--json] (Spec -> Synth -> Z3 -> Fuzz-Heal -> Certified Binary)
+  axiom impact       <file.ax|dir> <symbol> [--json] (whole-repo semantic blast-radius, affected Z3 theorems, tests & token savings)
   axiom check        <file.ax|dir> [--json] [--incremental]
   axiom verify-loop  <file.ax> [--iters 50000] [--write] [--json] (single-call Autonomous AI Verification Loop)
   axiom verify-bin   <binary> [--json]             (verify embedded SHA-256 Proof Certificate offline in <1ms)
@@ -296,6 +298,66 @@ pub fn run() {
                 }
             }
         }
+        "ship" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let out_bin = flag_val(&args, "-o").map(PathBuf::from).unwrap_or_else(|| {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("axiom_app");
+                PathBuf::from(format!("./{}", stem))
+            });
+            let iters = flag_val(&args, "--iters")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(50_000);
+            let fast = args.iter().any(|a| a == "--fast");
+            let write_disk = args.iter().any(|a| a == "--write");
+            match crate::ai::ship::ship_project(&src, &out_bin, iters, fast) {
+                Ok(rep) => {
+                    if write_disk && rep.final_source != src {
+                        let _ = fs::write(path, &rep.final_source);
+                    }
+                    if json_flag {
+                        println!("{}", crate::ai::ship::render_ship_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::ship::render_ship_human(&rep));
+                    }
+                    if !rep.shipped {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ship error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "impact" => {
+            if args.len() < 4 {
+                eprintln!("usage: axiom impact <file.ax|dir> <symbol> [--json]");
+                process::exit(1);
+            }
+            let sym = &args[3];
+            match crate::ai::ship::analyze_workspace_impact(path, sym) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::ai::ship::render_impact_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::ship::render_impact_human(&rep));
+                    }
+                    if !rep.found {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("impact error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
         "synth" => {
             let src = fs::read_to_string(path).unwrap_or_else(|e| {
                 eprintln!("error reading '{}': {}", path.display(), e);
@@ -485,11 +547,12 @@ pub fn run() {
                             res.compile_us as f64 / 1000.0
                         );
                         println!(
-                            "  Code: {} bytes | ELF64: {} bytes | Z3 O(1) loops: {} | O(log n) fast-pow: {}",
+                            "  Code: {} bytes | ELF64: {} bytes | Z3 O(1) loops: {} | O(log n) fast-pow: {} | SSE2 SIMD loops: {}",
                             res.code_bytes,
                             res.elf_bytes,
                             res.opt_stats.closed_form_loops_synthesized,
-                            res.opt_stats.matrix_fast_pow_synthesized
+                            res.opt_stats.matrix_fast_pow_synthesized,
+                            res.simd_loops_vectorized
                         );
                         if cert_flag {
                             if let Ok(c) = crate::ai::cert::embed_proof_certificate(
@@ -535,13 +598,14 @@ pub fn run() {
                             res.compile_us as f64 / 1000.0
                         );
                         println!(
-                            "  Instructions: {} | Mach-O: {} bytes | Z3 O(1) loops: {} | O(log n) fast-pow: {} | auto-@memo: {} | inlined: {} | fn-cache hits: {}",
+                            "  Instructions: {} | Mach-O: {} bytes | Z3 O(1) loops: {} | O(log n) fast-pow: {} | auto-@memo: {} | inlined: {} | NEON SIMD loops: {} | fn-cache hits: {}",
                             res.insn_count,
                             res.macho_bytes,
                             res.opt_stats.closed_form_loops_synthesized,
                             res.opt_stats.matrix_fast_pow_synthesized,
                             res.opt_stats.auto_memoized_fns,
                             res.inlined_calls,
+                            res.simd_loops_vectorized,
                             res.fn_cache_hits
                         );
                         if cert_flag {
@@ -912,11 +976,12 @@ pub fn run() {
                 match jit_run_native(&ws.merged) {
                     Ok(res) => {
                         println!(
-                            "⚡ [Axiom Native Zero-Disk JIT | compile={:.3} ms | exec={:.3} µs | total={:.3} ms | insns={} | fn-cache hits={}] => {}",
+                            "⚡ [Axiom Native Zero-Disk JIT | compile={:.3} ms | exec={:.3} µs | total={:.3} ms | insns={} | simd-loops={} | fn-cache hits={}] => {}",
                             res.compile_us as f64 / 1000.0,
                             res.exec_ns as f64 / 1000.0,
                             res.total_us as f64 / 1000.0,
                             res.insn_count,
+                            res.simd_loops_vectorized,
                             res.fn_cache_hits,
                             res.value.display()
                         );

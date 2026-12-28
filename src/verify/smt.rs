@@ -119,6 +119,9 @@ struct SmtBuilder<'a> {
     inline_depth: usize,
     obligations: Vec<Obligation>,
     unsupported_reason: Option<String>,
+    cur_fn_name: String,
+    cur_fn_decreases: Option<Expr>,
+    entry_decreases_smt: Option<String>,
 }
 
 impl<'a> SmtBuilder<'a> {
@@ -322,6 +325,51 @@ impl<'a> SmtBuilder<'a> {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Verify termination measure (`decreases`) on recursive self-calls!
+        if check_safety && callee == self.cur_fn_name {
+            if let (Some(dec_expr), Some(entry_dec)) = (
+                self.cur_fn_decreases.clone(),
+                self.entry_decreases_smt.clone(),
+            ) {
+                let mut rec_state = state.clone();
+                for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
+                    rec_state.vars.insert(p.name.clone(), v.clone());
+                }
+                let rec_snap = rec_state.clone();
+                if let Some(dv) = self.eval_expr(&dec_expr, &mut rec_state, &rec_snap, false) {
+                    if let Some(dsmt) = dv.smt_expr() {
+                        self.obligations.push(Obligation {
+                            clause_label: format!(
+                                "termination `decreases {}` at recursive call `{}`",
+                                fmt::format_expr(&dec_expr),
+                                callee
+                            ),
+                            fault_kind: format!("termination_not_decreasing({})", callee),
+                            path_conds: state.path_conds.clone(),
+                            assertion: format!(
+                                "(and (>= {} 0) (< {} {}))",
+                                dsmt, dsmt, entry_dec
+                            ),
+                            extra_assumptions: state.assumptions.clone(),
+                            suggestions: vec![format!(
+                                "ensure recursive call to `{}` strictly decreases `{}` while keeping it >= 0",
+                                callee,
+                                fmt::format_expr(&dec_expr)
+                            )],
+                            inspect_exprs: state.inspect_exprs.clone(),
+                        });
+                    }
+                }
+                if callee_fn.requires.is_empty() && callee_fn.ensures.is_empty() {
+                    return Some(self.fresh_val_for_type(
+                        &format!("rec_{}", callee),
+                        &callee_fn.ret_ty,
+                        &mut state.assumptions,
+                    ));
                 }
             }
         }
@@ -1060,6 +1108,9 @@ impl<'a> SmtBuilder<'a> {
                             cur.tables.insert((table.clone(), field.clone()), updated);
                         }
                     }
+                    LValue::Index { index, .. } => {
+                        let _ = self.eval_expr(index, &mut cur, initial, true);
+                    }
                 }
                 self.exec_stmts(rest, tail, cur, initial, out_paths);
             }
@@ -1125,20 +1176,18 @@ impl<'a> SmtBuilder<'a> {
             Stmt::While {
                 cond,
                 invariants,
+                decreases,
                 body,
                 ..
             } => {
-                if invariants.is_empty() {
+                if invariants.is_empty() && decreases.is_none() {
                     self.unsupported_reason = Some(
-                        "loop without `invariant { ... }` deferred to Tier 2 Deterministic Simulation"
+                        "loop without `invariant { ... }` or `decreases` deferred to Tier 2 Deterministic Simulation"
                             .into(),
                     );
                     return;
                 }
-                // Inductive Hoare Logic Loop Verification in Z3:
-                //   1. Base Case (Entry): pre-loop state |= invariants
-                //   2. Inductive Step (Preservation): havoc(modified) & invariants & cond -> body -> invariants'
-                //   3. Post-Loop Exit: havoc(modified) & invariants & !cond -> continue remaining statements
+                // Inductive Hoare Logic Loop Verification + Z3 Termination Proof (`decreases`)!
                 for (iidx, inv) in invariants.iter().enumerate() {
                     if let Some(iv) = self.eval_expr(inv, &mut cur, initial, false) {
                         if let Some(ismt) = iv.smt_expr() {
@@ -1188,12 +1237,46 @@ impl<'a> SmtBuilder<'a> {
                     }
                 }
 
+                // Evaluate loop termination measure BEFORE body execution!
+                let dec_before_smt = decreases.as_ref().and_then(|dec| {
+                    let mut ds = ind_state.clone();
+                    let snap = ds.clone();
+                    self.eval_expr(dec, &mut ds, &snap, false)
+                        .and_then(|v| v.smt_expr())
+                });
+
                 let mut step_paths = Vec::new();
                 self.exec_stmts(&body.stmts, None, ind_state, initial, &mut step_paths);
                 for mut sp in step_paths {
                     if sp.returned || sp.failed {
                         out_paths.push(sp);
                         continue;
+                    }
+                    if let (Some(dec), Some(ref before_smt)) = (decreases.as_ref(), &dec_before_smt)
+                    {
+                        if let Some(after_smt) = self
+                            .eval_expr(dec, &mut sp, initial, false)
+                            .and_then(|v| v.smt_expr())
+                        {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "loop termination `decreases {}`",
+                                    fmt::format_expr(dec)
+                                ),
+                                fault_kind: "loop_termination_not_decreasing".into(),
+                                path_conds: sp.path_conds.clone(),
+                                assertion: format!(
+                                    "(and (>= {} 0) (>= {} 0) (< {} {}))",
+                                    before_smt, after_smt, after_smt, before_smt
+                                ),
+                                extra_assumptions: sp.assumptions.clone(),
+                                suggestions: vec![format!(
+                                    "ensure every loop iteration strictly decreases `{}`",
+                                    fmt::format_expr(dec)
+                                )],
+                                inspect_exprs: sp.inspect_exprs.clone(),
+                            });
+                        }
                     }
                     for (iidx, inv) in invariants.iter().enumerate() {
                         if let Some(iv) = self.eval_expr(inv, &mut sp, initial, false) {
@@ -1244,6 +1327,7 @@ impl<'a> SmtBuilder<'a> {
                 self.exec_stmts(rest, tail, post_loop, initial, out_paths);
             }
             Stmt::ForRange { .. }
+            | Stmt::ForIn { .. }
             | Stmt::ParFor { .. }
             | Stmt::Parallel { .. }
             | Stmt::Spawn { .. }
@@ -1426,12 +1510,46 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
     results.into_iter().flatten().collect()
 }
 
+fn block_has_decreases(blk: &Block) -> bool {
+    for s in &blk.stmts {
+        match s {
+            Stmt::While {
+                decreases: Some(_), ..
+            } => return true,
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::ParFor { body, .. }
+            | Stmt::Parallel { body, .. }
+            | Stmt::Spawn { body, .. }
+            | Stmt::Arena { body, .. }
+                if block_has_decreases(body) =>
+            {
+                return true;
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } if block_has_decreases(then_blk)
+                || else_blk.as_ref().is_some_and(block_has_decreases) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn fn_has_smt_obligations(
     f: &FnDef,
     refinements: &BTreeMap<String, RefinementTypeDef>,
     fns: &BTreeMap<String, FnDef>,
 ) -> bool {
-    if !f.requires.is_empty() || !f.ensures.is_empty() {
+    if !f.requires.is_empty()
+        || !f.ensures.is_empty()
+        || f.decreases.is_some()
+        || block_has_decreases(&f.body)
+    {
         return true;
     }
     if refinements.is_empty() {
@@ -1588,6 +1706,9 @@ fn verify_fn(
         inline_depth: 0,
         obligations: Vec::new(),
         unsupported_reason: None,
+        cur_fn_name: f.name.clone(),
+        cur_fn_decreases: f.decreases.clone(),
+        entry_decreases_smt: None,
     };
 
     let mut init_state = SymState {
@@ -1630,6 +1751,31 @@ fn verify_fn(
         if let Some(rv) = builder.eval_expr(req, &mut init_state, &req_snap, false) {
             if let Some(s) = rv.smt_expr() {
                 init_state.assumptions.push(s);
+            }
+        }
+    }
+
+    // Encode `decreases` entry measure & non-negativity proof obligation!
+    if let Some(ref dec) = f.decreases {
+        let dec_snap = init_state.clone();
+        if let Some(dv) = builder.eval_expr(dec, &mut init_state, &dec_snap, false) {
+            if let Some(dsmt) = dv.smt_expr() {
+                builder.obligations.push(Obligation {
+                    clause_label: format!(
+                        "termination entry `decreases {} >= 0`",
+                        fmt::format_expr(dec)
+                    ),
+                    fault_kind: "termination_measure_negative".into(),
+                    path_conds: Vec::new(),
+                    assertion: format!("(>= {} 0)", dsmt),
+                    extra_assumptions: init_state.assumptions.clone(),
+                    suggestions: vec![format!(
+                        "ensure `{}` is non-negative on entry",
+                        fmt::format_expr(dec)
+                    )],
+                    inspect_exprs: init_state.inspect_exprs.clone(),
+                });
+                builder.entry_decreases_smt = Some(dsmt);
             }
         }
     }

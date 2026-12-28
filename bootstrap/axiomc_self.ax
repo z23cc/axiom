@@ -259,6 +259,9 @@ fn classify_kw(src: str, st: u64, ln: u64) -> u64 {
     if Str.eq_slice(src, st, ln, "comptime") {
         return 19;
     }
+    if Str.eq_slice(src, st, ln, "arena") {
+        return 25;
+    }
     20
 }
 
@@ -657,6 +660,27 @@ fn parse_primary() -> u64
         let _rp = expect(31);
         return inner;
     }
+    if k == 39 {
+        let _lb = bump();
+        let mut head: u64 = 0;
+        let mut tail: u64 = 0;
+        let mut count: u64 = 0;
+        while peek_k() != 45 && peek_k() != 99 {
+            let elem = parse_expr();
+            let item = new_list_item(elem);
+            if head == 0 {
+                head = item;
+                tail = item;
+            } else {
+                ListItems[tail].next = item;
+                tail = item;
+            }
+            count += 1;
+            let _c = eat(34);
+        }
+        let _rb = expect(45);
+        return new_node(21, head, count, 0, 0, 0);
+    }
     if k == 20 {
         let name_t = bump();
         // Method call: `Recv.method(args...)`
@@ -665,13 +689,15 @@ fn parse_primary() -> u64
             let pack = parse_arg_list();
             return new_node(7, name_t, meth_t, AstNodes[pack].a, AstNodes[pack].b, 0);
         }
-        // Table column read: `Table[key].col`
+        // Table column read `Table[key].col` or Vec index read `v[idx]`
         if eat(39) {
             let key_e = parse_expr();
             let _rb = expect(45);
-            let _dot = expect(38);
-            let col_t = expect(20);
-            return new_node(8, name_t, key_e, col_t, 0, 0);
+            if eat(38) {
+                let col_t = expect(20);
+                return new_node(8, name_t, key_e, col_t, 0, 0);
+            }
+            return new_node(22, name_t, key_e, 0, 0, 0);
         }
         // Function call: `callee(args...)`
         if peek_k() == 30 {
@@ -819,6 +845,10 @@ fn parse_block() -> u64
             let cond = parse_expr();
             let body = parse_block();
             stmt_node = new_node(14, cond, body, 0, 0, 0);
+        } else if k == 25 {
+            let _ak = bump();
+            let body = parse_block();
+            stmt_node = new_node(17, body, 0, 0, 0, 0);
         } else {
             let e = parse_expr();
             let nk = peek_k();
@@ -1142,6 +1172,9 @@ fn infer_val_kind(src: str, val_nid: u64) -> u64
     if val_nid == 0 {
         return 0;
     }
+    if AstNodes[val_nid].kind == 21 {
+        return 1;
+    }
     if AstNodes[val_nid].kind == 7 {
         let rt = AstNodes[val_nid].a;
         let mt = AstNodes[val_nid].b;
@@ -1303,6 +1336,21 @@ fn verify_expr(src: str, fn_id: u64, nid: u64)
         }
     } else if k == 8 {
         verify_expr(src, fn_id, AstNodes[nid].b);
+    } else if k == 21 {
+        let mut cur = AstNodes[nid].a;
+        while cur != 0 {
+            verify_expr(src, fn_id, ListItems[cur].node_id);
+            cur = ListItems[cur].next;
+        }
+    } else if k == 22 {
+        let sy = sym_lookup(src, AstNodes[nid].a);
+        if sy == 0 {
+            VerifyState[0].errors += 1;
+            Console.print("Stage-1 Verify Error: index undefined var at byte", Tokens[AstNodes[nid].a].start);
+        } else {
+            AstNodes[nid].e = SymTab[sy].slot_id;
+        }
+        verify_expr(src, fn_id, AstNodes[nid].b);
     }
 }
 
@@ -1357,6 +1405,8 @@ fn verify_block(src: str, fn_id: u64, blk_id: u64)
         } else if sk == 16 {
             verify_expr(src, fn_id, AstNodes[sid].c);
             verify_expr(src, fn_id, AstNodes[sid].e);
+        } else if sk == 17 {
+            verify_block(src, fn_id, AstNodes[sid].a);
         }
         cur = ListItems[cur].next;
     }
@@ -1823,6 +1873,17 @@ fn emit_method_call(src: str, fn_id: u64, nid: u64) -> u64
             Out.str(")\n");
             return a0;
         }
+        if Str.eq_slice(src, ms, ml, "append_cert") {
+            let p0 = emit_ptr_from_i64(a0);
+            let n1 = CallTmps[head].next;
+            let a1 = CallTmps[n1].tmp_id;
+            Out.str("  call void @axiom_out_append_cert(ptr %t");
+            Out.u64(p0);
+            Out.str(", i64 %t");
+            Out.u64(a1);
+            Out.str(")\n");
+            return a0;
+        }
         if Str.eq_slice(src, ms, ml, "write_file") {
             let p0 = emit_ptr_from_i64(a0);
             let raw = next_tmp();
@@ -2199,6 +2260,49 @@ fn emit_expr(src: str, fn_id: u64, nid: u64) -> u64
     }
     if k == 7 {
         return emit_method_call(src, fn_id, nid);
+    }
+    if k == 21 {
+        let vp = next_tmp();
+        Out.str("  %t");
+        Out.u64(vp);
+        Out.str(" = call ptr @axiom_vec_new()\n");
+        let mut cur = AstNodes[nid].a;
+        while cur != 0 {
+            let et = emit_expr(src, fn_id, ListItems[cur].node_id);
+            Out.str("  call void @axiom_vec_push(ptr %t");
+            Out.u64(vp);
+            Out.str(", i64 %t");
+            Out.u64(et);
+            Out.str(")\n");
+            cur = ListItems[cur].next;
+        }
+        let out = next_tmp();
+        Out.str("  %t");
+        Out.u64(out);
+        Out.str(" = ptrtoint ptr %t");
+        Out.u64(vp);
+        Out.str(" to i64\n");
+        return out;
+    }
+    if k == 22 {
+        let slot = AstNodes[nid].e;
+        let raw = next_tmp();
+        Out.str("  %t");
+        Out.u64(raw);
+        Out.str(" = load i64, ptr %slot_");
+        Out.u64(slot);
+        Out.str("\n");
+        let vp = emit_ptr_from_i64(raw);
+        let idx = emit_expr(src, fn_id, AstNodes[nid].b);
+        let out = next_tmp();
+        Out.str("  %t");
+        Out.u64(out);
+        Out.str(" = call i64 @axiom_vec_get(ptr %t");
+        Out.u64(vp);
+        Out.str(", i64 %t");
+        Out.u64(idx);
+        Out.str(")\n");
+        return out;
     }
     if k == 3 {
         let op = AstNodes[nid].a;
@@ -2612,6 +2716,14 @@ fn emit_block(src: str, fn_id: u64, blk_id: u64) -> u64
             Out.str(":\n");
         } else if sk == 15 {
             let _et = emit_expr(src, fn_id, AstNodes[sid].a);
+        } else if sk == 17 {
+            Out.str("  call void @axiom_arena_enter()\n");
+            let a_term = emit_block(src, fn_id, AstNodes[sid].a);
+            if a_term == 0 {
+                Out.str("  call void @axiom_arena_exit()\n");
+            } else {
+                return 1;
+            }
         }
         cur = ListItems[cur].next;
     }
@@ -2661,6 +2773,9 @@ fn emit_llvm_module(src: str) -> u64
     Out.str("declare void @axiom_out_byte(i64)\n");
     Out.str("declare ptr @axiom_out_snapshot()\n");
     Out.str("declare void @axiom_out_sign_macho(i64)\n");
+    Out.str("declare void @axiom_out_append_cert(ptr, i64)\n");
+    Out.str("declare void @axiom_arena_enter()\n");
+    Out.str("declare void @axiom_arena_exit()\n");
     Out.str("declare i64 @axiom_out_len()\n");
     Out.str("declare i8 @axiom_out_write_file(ptr)\n");
     Out.str("declare i8 @axiom_out_write_exec_file(ptr)\n");
@@ -5295,8 +5410,11 @@ fn compile_file(mode: u64, in_path: str, out_path: str) -> u64
         );
         return 0;
     }
-    if mode == 2 {
+    if mode == 2 || mode == 5 {
         let abytes = emit_arm64_macho(src);
+        if mode == 5 {
+            Out.append_cert("self-hosted-arm64", Fns.len());
+        }
         let ok = Out.write_exec_file(out_path);
         if !ok {
             Console.print("[axiomc-self] failed writing arm64 executable");
@@ -5314,8 +5432,11 @@ fn compile_file(mode: u64, in_path: str, out_path: str) -> u64
         );
         return 0;
     }
-    if mode == 4 {
+    if mode == 4 || mode == 6 {
         let xbytes = emit_x86_64_elf(src);
+        if mode == 6 {
+            Out.append_cert("self-hosted-x86_64", Fns.len());
+        }
         let ok = Out.write_exec_file(out_path);
         if !ok {
             Console.print("[axiomc-self] failed writing x86_64 elf executable");
@@ -5376,11 +5497,23 @@ fn main() -> u64
         }
         return compile_file(2, Io.arg(2), Io.arg(3));
     }
+    if Str.eq_slice(a1, 0, l1, "--arm64-cert") {
+        if ac < 4 {
+            return 1;
+        }
+        return compile_file(5, Io.arg(2), Io.arg(3));
+    }
     if Str.eq_slice(a1, 0, l1, "--x86_64") {
         if ac < 4 {
             return 1;
         }
         return compile_file(4, Io.arg(2), Io.arg(3));
+    }
+    if Str.eq_slice(a1, 0, l1, "--x86_64-cert") {
+        if ac < 4 {
+            return 1;
+        }
+        return compile_file(6, Io.arg(2), Io.arg(3));
     }
     if Str.eq_slice(a1, 0, l1, "--llvm") {
         if ac < 4 {

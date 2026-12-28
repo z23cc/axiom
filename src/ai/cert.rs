@@ -124,7 +124,7 @@ pub fn build_proof_certificate(
     let tier0_clean = !report.tier0.has_errors();
 
     let mut cert = ProofCertificate {
-        version: "1.8.0".into(),
+        version: "1.9.0".into(),
         module: module.name.clone(),
         target: target.into(),
         binary_sha256: sha256_hex(raw_bin),

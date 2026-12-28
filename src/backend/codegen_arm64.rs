@@ -38,6 +38,7 @@ pub struct Arm64FastBuildResult {
     pub memo_fn_count: usize,
     pub inlined_calls: usize,
     pub fn_cache_hits: usize,
+    pub simd_loops_vectorized: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +71,7 @@ pub struct Arm64JitResult {
     pub memo_fn_count: usize,
     pub inlined_calls: usize,
     pub fn_cache_hits: usize,
+    pub simd_loops_vectorized: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -112,10 +114,11 @@ struct CachedFnCode {
     needs_print_u64: bool,
     needs_print_i64: bool,
     needs_print_f64: bool,
+    simd_loops: u32,
 }
 
 fn fn_cache_disk_path() -> PathBuf {
-    std::env::temp_dir().join("axiom_v14_a64_fn_cache.bin")
+    std::env::temp_dir().join("axiom_v19_a64_fn_cache.bin")
 }
 
 fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
@@ -123,7 +126,7 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
     let Ok(bytes) = fs::read(fn_cache_disk_path()) else {
         return map;
     };
-    if bytes.len() < 8 || &bytes[0..8] != b"AXMC14\0\0" {
+    if bytes.len() < 8 || &bytes[0..8] != b"AXMC19\0\0" {
         return map;
     }
     let mut pos = 8usize;
@@ -210,6 +213,9 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
         if !ok {
             break;
         }
+        let Some(simd_loops) = read_u32(&bytes, &mut pos) else {
+            break;
+        };
         map.insert(
             key,
             CachedFnCode {
@@ -220,6 +226,7 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
                 needs_print_u64: (flags & 1) != 0,
                 needs_print_i64: (flags & 2) != 0,
                 needs_print_f64: (flags & 4) != 0,
+                simd_loops,
             },
         );
     }
@@ -232,7 +239,7 @@ fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
     let needs_header = fs::metadata(&path).map(|m| m.len() < 8).unwrap_or(true);
     let mut rec = Vec::with_capacity(64 + entry.words.len() * 4);
     if needs_header {
-        rec.extend_from_slice(b"AXMC14\0\0");
+        rec.extend_from_slice(b"AXMC19\0\0");
     }
     rec.extend_from_slice(key);
     let flags = u8::from(entry.needs_print_u64)
@@ -259,6 +266,7 @@ fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
         put_u32le(&mut rec, raw.len() as u32);
         rec.extend_from_slice(raw);
     }
+    put_u32le(&mut rec, entry.simd_loops);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(&rec);
     }
@@ -948,7 +956,7 @@ fn count_slots_in_block_with_ret(
             | Stmt::ParFor {
                 start, end, body, ..
             } => {
-                n += 2
+                n += 3
                     + count_slots_in_expr(start, struct_defs, payload_enums)
                     + count_slots_in_expr(end, struct_defs, payload_enums)
                     + count_slots_in_block_with_ret(body, struct_defs, payload_enums, fn_ret_type);
@@ -989,6 +997,7 @@ struct Arm64Emitter {
     str_patches: Vec<(usize, Vec<u8>)>, // (word_idx, raw bytes for ADR X1)
     memo_fn_count: usize,
     fn_cache_hits: usize,
+    simd_loops_vectorized: usize,
 
     needs_print_u64: bool,
     needs_print_i64: bool,
@@ -1017,6 +1026,7 @@ struct Arm64Emitter {
     tensor_vars: BTreeSet<String>,
     kv_vars: BTreeSet<String>,
     router_vars: BTreeSet<String>,
+    gguf_vars: BTreeSet<String>,
     str_vars: BTreeSet<String>,
     arena_depth: usize,
     next_slot: usize,
@@ -1125,6 +1135,7 @@ impl Arm64Emitter {
             str_patches: Vec::new(),
             memo_fn_count: 0,
             fn_cache_hits: 0,
+            simd_loops_vectorized: 0,
             needs_print_u64: false,
             needs_print_i64: false,
             needs_print_f64: false,
@@ -1150,6 +1161,7 @@ impl Arm64Emitter {
             tensor_vars: BTreeSet::new(),
             kv_vars: BTreeSet::new(),
             router_vars: BTreeSet::new(),
+            gguf_vars: BTreeSet::new(),
             str_vars: BTreeSet::new(),
             arena_depth: 0,
             next_slot: 0,
@@ -1413,7 +1425,7 @@ impl Arm64Emitter {
                 receiver, method, ..
             } if receiver == "Gpu"
                 || (self.vec_f64_vars.contains(receiver)
-                    && (method == "get" || method == "sum"))
+                    && matches!(method.as_str(), "get" | "get_unchecked" | "sum"))
                 || (self.tensor_vars.contains(receiver)
                     && matches!(method.as_str(), "get" | "sum" | "mse_loss")) =>
             {
@@ -1422,7 +1434,9 @@ impl Arm64Emitter {
             Expr::MethodCall {
                 receiver, method, ..
             } if (receiver == "Str" && (method == "eq" || method == "contains"))
+                || (receiver == "Fs" && method == "write_text")
                 || (self.tensor_vars.contains(receiver) && method == "save_gguf")
+                || (self.gguf_vars.contains(receiver) && method == "save")
                 || ((self.map_vars.contains(receiver) || self.smap_vars.contains(receiver))
                     && method == "has") =>
             {
@@ -2563,12 +2577,15 @@ impl Arm64Emitter {
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Channel" && method == "new");
         let is_tensor = matches!(ty, Some(TypeExpr::Named(n)) if n == "Tensor")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tensor")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w"))
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.kv_vars.contains(receiver) && method == "attend");
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w" | "quantize_q4" | "matmul_q4" | "transpose" | "silu" | "rope"))
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.kv_vars.contains(receiver) && method == "attend")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.gguf_vars.contains(receiver) && method == "get_tensor");
         let is_kv = matches!(ty, Some(TypeExpr::Named(n)) if n == "KvCache")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "KvCache");
         let is_router = matches!(ty, Some(TypeExpr::Named(n)) if n == "HttpRouter")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "HttpRouter");
+        let is_gguf = matches!(ty, Some(TypeExpr::Named(n)) if n == "Gguf")
+            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Gguf");
         let is_str = matches!(ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
         self.emit_expr(value)?;
         let slot = self.alloc_slot(Some(name), kind);
@@ -2590,6 +2607,8 @@ impl Arm64Emitter {
             self.kv_vars.insert(name.to_string());
         } else if is_router {
             self.router_vars.insert(name.to_string());
+        } else if is_gguf {
+            self.gguf_vars.insert(name.to_string());
         }
         if is_str {
             self.str_vars.insert(name.to_string());
@@ -2612,8 +2631,9 @@ impl Arm64Emitter {
                 (receiver == "Str" && method == "concat")
                     || (receiver == "Fs" && method == "read_text")
                     || (receiver == "Json" && method == "get_str")
-                    || (receiver == "Net" && method == "http_get")
-                    || (self.vec_str_vars.contains(receiver) && method == "get")
+                    || (receiver == "Net" && (method == "http_get" || method == "http_post"))
+                    || (self.vec_str_vars.contains(receiver)
+                        && (method == "get" || method == "get_unchecked"))
             }
             _ => false,
         }
@@ -2751,6 +2771,7 @@ impl Arm64Emitter {
             ("Channel", "new") => self.emit_jit_c_call("axiom_chan_new", &[]),
             ("Net", "http_serve") => self.emit_jit_c_call("axiom_net_http_serve_bg", &exprs),
             ("Net", "http_get") => self.emit_jit_c_call("axiom_net_http_get", &exprs),
+            ("Net", "http_post") => self.emit_jit_c_call("axiom_net_http_post", &exprs),
             ("Tensor", "zeros") => self.emit_jit_c_call("axiom_tensor_zeros", &exprs),
             ("Tensor", "fill") if exprs.len() == 3 => {
                 self.emit_jit_c_call_f64_last("axiom_tensor_fill", &exprs[0..2], exprs[2])
@@ -2759,6 +2780,8 @@ impl Arm64Emitter {
             ("Tensor", "load_gguf") => self.emit_jit_c_call("axiom_tensor_load_gguf", &exprs),
             ("KvCache", "new") => self.emit_jit_c_call("axiom_kv_new", &exprs),
             ("HttpRouter", "new") => self.emit_jit_c_call("axiom_http_router_new", &[]),
+            ("Gguf", "new") => self.emit_jit_c_call("axiom_gguf_new", &[]),
+            ("Gguf", "open") => self.emit_jit_c_call("axiom_gguf_open", &exprs),
             ("Arena", "freed_bytes") => self.emit_jit_c_call("axiom_arena_freed_bytes", &[]),
             ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
             ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
@@ -2787,7 +2810,9 @@ impl Arm64Emitter {
                 let sym = match m {
                     "push" => "axiom_vec_push",
                     "get" => "axiom_vec_get",
+                    "get_unchecked" => "axiom_vec_get_unchecked",
                     "set" => "axiom_vec_set",
+                    "set_unchecked" => "axiom_vec_set_unchecked",
                     "len" => "axiom_vec_len",
                     "pop" => "axiom_vec_pop",
                     "sum" => "axiom_vec_sum",
@@ -2799,7 +2824,9 @@ impl Arm64Emitter {
                 let sym = match m {
                     "push" => "axiom_vec_push",
                     "get" => "axiom_vec_get",
+                    "get_unchecked" => "axiom_vec_get_unchecked",
                     "set" => "axiom_vec_set",
+                    "set_unchecked" => "axiom_vec_set_unchecked",
                     "len" => "axiom_vec_len",
                     "sum" => "axiom_vec_sum_f64",
                     _ => return Err(format!("unknown Vec<f64> method `{}.{}` in --jit", r, m)),
@@ -2869,6 +2896,12 @@ impl Arm64Emitter {
                         "backward_mse" => "axiom_tensor_backward_mse",
                         "linear_backward_w" => "axiom_tensor_linear_backward_w",
                         "save_gguf" => "axiom_tensor_save_gguf",
+                        "quantize_q4" => "axiom_tensor_quantize_q4",
+                        "matmul_q4" => "axiom_tensor_matmul_q4",
+                        "transpose" => "axiom_tensor_transpose",
+                        "silu" => "axiom_tensor_silu",
+                        "rope" => "axiom_tensor_rope",
+                        "argmax" => "axiom_tensor_argmax",
                         _ => return Err(format!("unknown Tensor method `{}.{}` in --jit", r, m)),
                     };
                     self.emit_jit_c_handle_method(sym, r, args)
@@ -2886,8 +2919,19 @@ impl Arm64Emitter {
             (r, m) if self.router_vars.contains(r) => {
                 let sym = match m {
                     "route" => "axiom_http_router_route",
+                    "route_method" => "axiom_http_router_route_method",
                     "serve" => "axiom_http_router_serve",
                     _ => return Err(format!("unknown HttpRouter method `{}.{}` in --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.gguf_vars.contains(r) => {
+                let sym = match m {
+                    "add_tensor" => "axiom_gguf_add_tensor",
+                    "save" => "axiom_gguf_save",
+                    "count" => "axiom_gguf_count",
+                    "get_tensor" => "axiom_gguf_get_tensor",
+                    _ => return Err(format!("unknown Gguf method `{}.{}` in --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
@@ -2961,6 +3005,378 @@ impl Arm64Emitter {
         Ok(())
     }
 
+    fn emit_neon_combine_x0_into_slot(&mut self, acc_slot: usize, rop: u8) {
+        // rop: 0=Add, 1=Sub, 2=Xor, 3=FAdd, 4=FSub. X0 holds the delta; preserves X9/X11!
+        if acc_slot < 8 {
+            let rd = 19 + acc_slot as u32;
+            match rop {
+                0 => {
+                    self.emit(enc_add_reg(rd, rd, 0));
+                }
+                1 => {
+                    self.emit(enc_sub_reg(rd, rd, 0));
+                }
+                2 => {
+                    self.emit(enc_eor_reg(rd, rd, 0));
+                }
+                3 => {
+                    self.emit(enc_fmov_d_from_x(1, rd));
+                    self.emit(enc_fmov_d_from_x(0, 0));
+                    self.emit(0x1e60_2820); // FADD D0, D1, D0
+                    self.emit(enc_fmov_x_from_d(rd, 0));
+                }
+                _ => {
+                    self.emit(enc_fmov_d_from_x(1, rd));
+                    self.emit(enc_fmov_d_from_x(0, 0));
+                    self.emit(0x1e60_3820); // FSUB D0, D1, D0
+                    self.emit(enc_fmov_x_from_d(rd, 0));
+                }
+            }
+        } else {
+            self.emit(enc_mov_reg(1, 0)); // X1 = delta
+            self.emit_load_slot(acc_slot); // X0 = old acc
+            match rop {
+                0 => {
+                    self.emit(enc_add_reg(0, 0, 1));
+                }
+                1 => {
+                    self.emit(enc_sub_reg(0, 0, 1));
+                }
+                2 => {
+                    self.emit(enc_eor_reg(0, 0, 1));
+                }
+                3 => {
+                    self.emit(enc_fmov_d_from_x(0, 0));
+                    self.emit(enc_fmov_d_from_x(1, 1));
+                    self.emit(0x1e61_2800); // FADD D0, D0, D1
+                    self.emit(enc_fmov_x_from_d(0, 0));
+                }
+                _ => {
+                    self.emit(enc_fmov_d_from_x(0, 0));
+                    self.emit(enc_fmov_d_from_x(1, 1));
+                    self.emit(0x1e61_3800); // FSUB D0, D0, D1
+                    self.emit(enc_fmov_x_from_d(0, 0));
+                }
+            }
+            self.emit_store_slot(acc_slot, 0);
+        }
+    }
+
+    fn emit_neon_vec_accum_v4_v5(&mut self, rop: u8) {
+        match rop {
+            0 | 1 => {
+                self.emit(0x4ee2_8484); // ADD V4.2D, V4.2D, V2.2D
+                self.emit(0x4ee3_84a5); // ADD V5.2D, V5.2D, V3.2D
+            }
+            2 => {
+                self.emit(0x6e22_1c84); // EOR V4.16B, V4.16B, V2.16B
+                self.emit(0x6e23_1ca5); // EOR V5.16B, V5.16B, V3.16B
+            }
+            _ => {
+                self.emit(0x4e62_d484); // FADD V4.2D, V4.2D, V2.2D
+                self.emit(0x4e63_d4a5); // FADD V5.2D, V5.2D, V3.2D
+            }
+        }
+    }
+
+    fn emit_neon_hreduce_v4_v5_to_x0(&mut self, rop: u8) {
+        match rop {
+            0 | 1 => {
+                self.emit(0x4ee5_8484); // ADD V4.2D, V4.2D, V5.2D
+                self.emit(0x5ef1_b884); // ADDP D4, V4.2D
+                self.emit(enc_fmov_x_from_d(0, 4)); // FMOV X0, D4
+            }
+            2 => {
+                self.emit(0x6e25_1c84); // EOR V4.16B, V4.16B, V5.16B
+                self.emit(0x4e08_3c80); // UMOV X0, V4.D[0]
+                self.emit(0x4e18_3c81); // UMOV X1, V4.D[1]
+                self.emit(enc_eor_reg(0, 0, 1));
+            }
+            _ => {
+                self.emit(0x4e65_d484); // FADD V4.2D, V4.2D, V5.2D
+                self.emit(0x7e70_d884); // FADDP D4, V4.2D
+                self.emit(enc_fmov_x_from_d(0, 4)); // FMOV X0, D4
+            }
+        }
+    }
+
+    fn emit_inc_slot_by_1(&mut self, slot: usize) {
+        if slot < 8 {
+            let rd = 19 + slot as u32;
+            self.emit(enc_add_imm(rd, rd, 1));
+        } else {
+            self.emit_load_slot(slot);
+            self.emit(enc_add_imm(0, 0, 1));
+            self.emit_store_slot(slot, 0);
+        }
+    }
+
+    /// Zero-LLVM ARM64 NEON 128-bit (`V4.2D`/`V5.2D`) Auto-Vectorization + 4x Loop Unrolling:
+    ///   - Case B (`--jit`): Direct 32-byte/iter `LDP Q2, Q3, [X9], #32` streaming over `Vec`/`Vec<f64>`
+    ///     when bounds check was elided (`v.get_unchecked(i)`), eliminating 100% of per-element FFI calls!
+    ///   - Case A (`--fast` & `--jit`): 4x unrolled parallel NEON lane accumulation for pure scalar
+    ///     reductions (`acc += expr(i)`, `acc -= expr(i)`, `acc = acc ^ expr(i)`).
+    fn try_emit_simd_for_range(
+        &mut self,
+        var: &str,
+        start: &Expr,
+        end: &Expr,
+        body: &Block,
+    ) -> Result<bool, String> {
+        if body.tail.is_some() || body.stmts.len() != 1 {
+            return Ok(false);
+        }
+        let Stmt::Assign {
+            target: LValue::Var(acc_name, _),
+            op,
+            value,
+            ..
+        } = &body.stmts[0]
+        else {
+            return Ok(false);
+        };
+        if acc_name == var
+            || self.lookup_struct_var(acc_name).is_some()
+            || self.lookup_enum_var(acc_name).is_some()
+        {
+            return Ok(false);
+        }
+        let Some((acc_slot, acc_kind)) = self.lookup_var(acc_name) else {
+            return Ok(false);
+        };
+        if acc_kind == ValKind::Bool {
+            return Ok(false);
+        }
+
+        // rop: 0=Add, 1=Sub, 2=Xor, 3=FAdd, 4=FSub
+        let (rop, rhs): (u8, &Expr) = match op {
+            AssignOp::AddAssign => (if acc_kind.is_float() { 3 } else { 0 }, value),
+            AssignOp::SubAssign => (if acc_kind.is_float() { 4 } else { 1 }, value),
+            AssignOp::Assign => match value {
+                Expr::Binary {
+                    op: BinOp::Add,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let r = if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+                        rhs.as_ref()
+                    } else if matches!(rhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+                        lhs.as_ref()
+                    } else {
+                        return Ok(false);
+                    };
+                    (if acc_kind.is_float() { 3 } else { 0 }, r)
+                }
+                Expr::Binary {
+                    op: BinOp::BitXor,
+                    lhs,
+                    rhs,
+                    ..
+                } if !acc_kind.is_float() => {
+                    let r = if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+                        rhs.as_ref()
+                    } else if matches!(rhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+                        lhs.as_ref()
+                    } else {
+                        return Ok(false);
+                    };
+                    (2, r)
+                }
+                _ => return Ok(false),
+            },
+        };
+
+        let signed = self.expr_kind(start).is_signed() || self.expr_kind(end).is_signed();
+        let idx_kind = if signed {
+            ValKind::Signed
+        } else {
+            ValKind::Unsigned
+        };
+        let false_cond = if signed { COND_GE } else { COND_HS };
+
+        // Case B: Direct contiguous `Vec` / `Vec<f64>` NEON memory streaming (`LDP Q2, Q3, [X9], #32`)!
+        if self.jit_mode {
+            if let Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } = rhs
+            {
+                let vec_ok = if acc_kind.is_float() {
+                    self.vec_f64_vars.contains(receiver)
+                } else {
+                    self.vec_vars.contains(receiver)
+                };
+                if vec_ok
+                    && method == "get_unchecked"
+                    && receiver != acc_name
+                    && args.len() == 1
+                    && matches!(&args[0].expr, Expr::Var(iv, _) if iv == var)
+                {
+                    if let Some((v_slot, _)) = self.lookup_var(receiver) {
+                        self.push_scope();
+                        let var_slot = self.alloc_slot(Some(var), idx_kind);
+                        let end_slot = self.alloc_slot(None, idx_kind);
+                        self.emit_expr(start)?;
+                        self.emit_store_slot(var_slot, 0);
+                        self.emit_expr(end)?;
+                        self.emit_store_slot(end_slot, 0);
+
+                        // X10 = start, X11 = end
+                        self.emit_load_slot(var_slot);
+                        self.emit(enc_mov_reg(10, 0));
+                        self.emit_load_slot(end_slot);
+                        self.emit(enc_mov_reg(11, 0));
+                        self.emit(enc_cmp_reg(10, 11));
+                        let j_done = self.emit(0);
+
+                        // X12 = ((AxVec*)v)->data + start * 8 (X12 survives emit_load/store_slot which use X9!)
+                        self.emit_load_slot(v_slot);
+                        self.emit(enc_mov_reg(12, 0));
+                        self.emit(0xf940_018c); // LDR X12, [X12]  (AxVec.data)
+                        self.emit(0x8b0a_0d8c); // ADD X12, X12, X10, LSL #3
+
+                        // X11 = count = end - start; X10 = count >> 2; X11 = count & 3
+                        self.emit(enc_sub_reg(11, 11, 10));
+                        self.emit(0xd342_fd6a); // LSR X10, X11, #2
+                        self.emit(0x9240_056b); // AND X11, X11, #3
+
+                        self.emit(0x6f00_e404); // MOVI V4.2D, #0
+                        self.emit(0x6f00_e405); // MOVI V5.2D, #0
+                        let j_skip_vec = self.emit(0); // CBZ X10, skip_vec
+
+                        let vec_top = self.words.len();
+                        self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32 (4 x 64-bit!)
+                        self.emit_neon_vec_accum_v4_v5(rop);
+                        self.emit(0xf100_054a); // SUBS X10, X10, #1
+                        let back = self.words.len();
+                        self.emit(enc_b_cond(back, vec_top, COND_NE));
+
+                        let skip_vec = self.words.len();
+                        self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
+
+                        self.emit_neon_hreduce_v4_v5_to_x0(rop);
+                        self.emit_neon_combine_x0_into_slot(acc_slot, rop);
+
+                        // Scalar remainder tail (0..3 elements, direct LDR X0, [X12], #8!)
+                        let j_skip_rem = self.emit(0); // CBZ X11, done
+                        let rem_top = self.words.len();
+                        self.emit(0xf840_8580); // LDR X0, [X12], #8
+                        self.emit_neon_combine_x0_into_slot(acc_slot, rop);
+                        self.emit(0xf100_056b); // SUBS X11, X11, #1
+                        let rback = self.words.len();
+                        self.emit(enc_b_cond(rback, rem_top, COND_NE));
+
+                        let done = self.words.len();
+                        self.words[j_done] = enc_b_cond(j_done, done, false_cond);
+                        self.words[j_skip_rem] = enc_cbz(11, j_skip_rem, done);
+                        self.pop_scope();
+                        self.simd_loops_vectorized += 1;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        // Case A: Pure 4x-unrolled NEON compute reduction loop!
+        if !expr_is_pure_simd_lane(rhs, acc_name)
+            || !expr_has_non_trivial_op(rhs)
+            || self.expr_kind(rhs).is_float() != acc_kind.is_float()
+        {
+            return Ok(false);
+        }
+
+        self.push_scope();
+        let var_slot = self.alloc_slot(Some(var), idx_kind);
+        let end_slot = self.alloc_slot(None, idx_kind);
+        let vec_end_slot = self.alloc_slot(None, idx_kind);
+        self.emit_expr(start)?;
+        self.emit_store_slot(var_slot, 0);
+        self.emit_expr(end)?;
+        self.emit_store_slot(end_slot, 0);
+
+        // Guard: if start >= end -> done
+        self.emit_load_slot(var_slot);
+        self.emit(enc_mov_reg(10, 0));
+        self.emit_load_slot(end_slot);
+        self.emit(enc_mov_reg(11, 0));
+        self.emit(enc_cmp_reg(10, 11));
+        let j_done = self.emit(0);
+
+        // vec_end = end - ((end - start) & 3)
+        self.emit(enc_sub_reg(12, 11, 10));
+        self.emit(0x9240_058c); // AND X12, X12, #3
+        self.emit(enc_sub_reg(0, 11, 12));
+        self.emit_store_slot(vec_end_slot, 0);
+
+        self.emit(0x6f00_e404); // MOVI V4.2D, #0
+        self.emit(0x6f00_e405); // MOVI V5.2D, #0
+
+        let vec_top = self.words.len();
+        if var_slot < 8 && vec_end_slot < 8 {
+            self.emit(enc_cmp_reg(19 + var_slot as u32, 19 + vec_end_slot as u32));
+        } else {
+            self.emit_load_slot(var_slot);
+            self.emit(enc_mov_reg(1, 0));
+            self.emit_load_slot(vec_end_slot);
+            self.emit(enc_cmp_reg(1, 0));
+        }
+        let j_vec_exit = self.emit(0);
+
+        // 4x unrolled lanes -> V2.2D & V3.2D
+        self.emit_expr(rhs)?;
+        self.emit(0x4e08_1c02); // INS V2.D[0], X0
+        self.emit_inc_slot_by_1(var_slot);
+
+        self.emit_expr(rhs)?;
+        self.emit(0x4e18_1c02); // INS V2.D[1], X0
+        self.emit_inc_slot_by_1(var_slot);
+
+        self.emit_expr(rhs)?;
+        self.emit(0x4e08_1c03); // INS V3.D[0], X0
+        self.emit_inc_slot_by_1(var_slot);
+
+        self.emit_expr(rhs)?;
+        self.emit(0x4e18_1c03); // INS V3.D[1], X0
+        self.emit_inc_slot_by_1(var_slot);
+
+        self.emit_neon_vec_accum_v4_v5(rop);
+        let vback = self.words.len();
+        self.emit(enc_b(vback, vec_top));
+
+        let vec_done = self.words.len();
+        self.words[j_vec_exit] = enc_b_cond(j_vec_exit, vec_done, false_cond);
+
+        self.emit_neon_hreduce_v4_v5_to_x0(rop);
+        self.emit_neon_combine_x0_into_slot(acc_slot, rop);
+
+        // Scalar remainder loop (0..3 iterations)
+        let rem_top = self.words.len();
+        if var_slot < 8 && end_slot < 8 {
+            self.emit(enc_cmp_reg(19 + var_slot as u32, 19 + end_slot as u32));
+        } else {
+            self.emit_load_slot(var_slot);
+            self.emit(enc_mov_reg(1, 0));
+            self.emit_load_slot(end_slot);
+            self.emit(enc_cmp_reg(1, 0));
+        }
+        let j_rem_exit = self.emit(0);
+        self.emit_expr(rhs)?;
+        self.emit_neon_combine_x0_into_slot(acc_slot, rop);
+        self.emit_inc_slot_by_1(var_slot);
+        let rback = self.words.len();
+        self.emit(enc_b(rback, rem_top));
+
+        let done = self.words.len();
+        self.words[j_done] = enc_b_cond(j_done, done, false_cond);
+        self.words[j_rem_exit] = enc_b_cond(j_rem_exit, done, false_cond);
+        self.pop_scope();
+        self.simd_loops_vectorized += 1;
+        Ok(true)
+    }
+
     fn emit_block_stmts(&mut self, blk: &Block) -> Result<(), String> {
         self.push_scope();
         for stmt in &blk.stmts {
@@ -3010,6 +3426,9 @@ impl Arm64Emitter {
                     }
                     LValue::TableField { .. } => {
                         return Err("`--fast` backend does not support table field assignment — use default `axiom build`".into());
+                    }
+                    LValue::Index { .. } => {
+                        return Err("unlowered index assignment in ARM64 backend".into());
                     }
                 },
                 Stmt::Return { value, .. } => {
@@ -3082,6 +3501,9 @@ impl Arm64Emitter {
                     body,
                     ..
                 } => {
+                    if self.try_emit_simd_for_range(var, start, end, body)? {
+                        continue;
+                    }
                     let signed =
                         self.expr_kind(start).is_signed() || self.expr_kind(end).is_signed();
                     let kind = if signed {
@@ -3128,6 +3550,9 @@ impl Arm64Emitter {
                 }
                 Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
                     self.emit_block_stmts(body)?;
+                }
+                Stmt::ForIn { .. } => {
+                    return Err("unlowered `for-in` in ARM64 backend".into());
                 }
                 Stmt::Arena { body, .. } => {
                     if self.jit_mode {
@@ -3442,6 +3867,7 @@ impl Arm64Emitter {
                     self.needs_print_u64 |= hit.needs_print_u64;
                     self.needs_print_i64 |= hit.needs_print_i64;
                     self.needs_print_f64 |= hit.needs_print_f64;
+                    self.simd_loops_vectorized += hit.simd_loops as usize;
                     self.fn_cache_hits += 1;
                     return Ok(());
                 }
@@ -3451,6 +3877,7 @@ impl Arm64Emitter {
         let call_start = self.call_patches.len();
         let adrp_start = self.adrp_patches.len();
         let str_start = self.str_patches.len();
+        let simd_start = self.simd_loops_vectorized;
         let prev_u64 = self.needs_print_u64;
         let prev_i64 = self.needs_print_i64;
         let prev_f64 = self.needs_print_f64;
@@ -3498,6 +3925,7 @@ impl Arm64Emitter {
         self.tensor_vars.clear();
         self.kv_vars.clear();
         self.router_vars.clear();
+        self.gguf_vars.clear();
         self.str_vars.clear();
         self.arena_depth = 0;
         for p in &f.params {
@@ -3532,6 +3960,9 @@ impl Arm64Emitter {
                     }
                     "HttpRouter" => {
                         self.router_vars.insert(p.name.clone());
+                    }
+                    "Gguf" => {
+                        self.gguf_vars.insert(p.name.clone());
                     }
                     _ => {}
                 }
@@ -3668,6 +4099,7 @@ impl Arm64Emitter {
             needs_print_u64: fn_needs_u64,
             needs_print_i64: fn_needs_i64,
             needs_print_f64: fn_needs_f64,
+            simd_loops: (self.simd_loops_vectorized - simd_start) as u32,
         };
         if use_fn_cache {
             if let Ok(mut cache_w) = fn_mc_cache().write() {
@@ -4018,6 +4450,7 @@ pub fn compile_to_arm64_fast(
         memo_fn_count: emitter.memo_fn_count,
         inlined_calls,
         fn_cache_hits: emitter.fn_cache_hits,
+        simd_loops_vectorized: emitter.simd_loops_vectorized,
     })
 }
 
@@ -4033,6 +4466,7 @@ pub struct Arm64JitCompiled {
     pub opt_stats: OptStats,
     pub inlined_calls: usize,
     pub fn_cache_hits: usize,
+    pub simd_loops_vectorized: usize,
 }
 
 /// Compile an Axiom module into raw in-memory AArch64 machine code with C-ABI entry stub
@@ -4082,6 +4516,7 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
         opt_stats,
         inlined_calls,
         fn_cache_hits: emitter.fn_cache_hits,
+        simd_loops_vectorized: emitter.simd_loops_vectorized,
     })
 }
 
@@ -4213,6 +4648,7 @@ pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
         memo_fn_count: compiled.memo_fn_count,
         inlined_calls: compiled.inlined_calls,
         fn_cache_hits: compiled.fn_cache_hits,
+        simd_loops_vectorized: compiled.simd_loops_vectorized,
     })
 }
 
@@ -4320,4 +4756,22 @@ fn block_uses_jit_trampoline(b: &Block) -> bool {
 
 fn fn_uses_jit_trampoline(f: &FnDef) -> bool {
     block_uses_jit_trampoline(&f.body)
+}
+
+fn expr_is_pure_simd_lane(e: &Expr, acc_name: &str) -> bool {
+    match e {
+        Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) => true,
+        Expr::Var(v, _) => v != acc_name,
+        Expr::Unary { expr, .. } | Expr::Declassify { expr, .. } | Expr::Sanitize { expr, .. } => {
+            expr_is_pure_simd_lane(expr, acc_name)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_is_pure_simd_lane(lhs, acc_name) && expr_is_pure_simd_lane(rhs, acc_name)
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_non_trivial_op(e: &Expr) -> bool {
+    matches!(e, Expr::Binary { .. } | Expr::Unary { .. })
 }

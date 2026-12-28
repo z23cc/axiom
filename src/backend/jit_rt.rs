@@ -13,6 +13,8 @@ extern "C" {
     pub fn axiom_vec_push(v: *mut c_void, val: u64);
     pub fn axiom_vec_get(v: *mut c_void, idx: u64) -> u64;
     pub fn axiom_vec_set(v: *mut c_void, idx: u64, val: u64);
+    pub fn axiom_vec_get_unchecked(v: *mut c_void, idx: u64) -> u64;
+    pub fn axiom_vec_set_unchecked(v: *mut c_void, idx: u64, val: u64);
     pub fn axiom_vec_len(v: *mut c_void) -> u64;
     pub fn axiom_vec_pop(v: *mut c_void) -> u64;
     pub fn axiom_vec_sum(v: *mut c_void) -> u64;
@@ -52,6 +54,12 @@ extern "C" {
     pub fn axiom_chan_len(c: *mut c_void) -> u64;
     pub fn axiom_net_http_serve_bg(port: u64, body: *const i8) -> u64;
     pub fn axiom_net_http_get(host: *const i8, port: u64, path: *const i8) -> *const i8;
+    pub fn axiom_net_http_post(
+        host: *const i8,
+        port: u64,
+        path: *const i8,
+        body: *const i8,
+    ) -> *const i8;
 
     // Programmable Unified-Memory Tensor + Reverse-Mode Autograd
     pub fn axiom_tensor_zeros(rows: u64, cols: u64) -> *mut c_void;
@@ -73,6 +81,20 @@ extern "C" {
     pub fn axiom_tensor_sgd_step(param: *mut c_void, grad: *mut c_void, lr: f64);
     pub fn axiom_tensor_save_gguf(t: *mut c_void, path: *const i8) -> u64;
     pub fn axiom_tensor_load_gguf(path: *const i8) -> *mut c_void;
+    pub fn axiom_tensor_quantize_q4(t: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_matmul_q4(w: *mut c_void, x: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_transpose(t: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_silu(t: *mut c_void) -> *mut c_void;
+    pub fn axiom_tensor_rope(t: *mut c_void, pos: u64) -> *mut c_void;
+    pub fn axiom_tensor_argmax(t: *mut c_void) -> u64;
+
+    // Multi-Tensor GGUF v3 Model Archive
+    pub fn axiom_gguf_new() -> *mut c_void;
+    pub fn axiom_gguf_add_tensor(g: *mut c_void, name: *const i8, t: *mut c_void);
+    pub fn axiom_gguf_save(g: *mut c_void, path: *const i8) -> u64;
+    pub fn axiom_gguf_open(path: *const i8) -> *mut c_void;
+    pub fn axiom_gguf_count(g: *mut c_void) -> u64;
+    pub fn axiom_gguf_get_tensor(g: *mut c_void, name: *const i8) -> *mut c_void;
 
     // Autoregressive KvCache
     pub fn axiom_kv_new(max_seq: u64, head_dim: u64) -> *mut c_void;
@@ -88,6 +110,12 @@ extern "C" {
     // Multi-Route POSIX Socket HttpRouter & String Interpolation Helpers
     pub fn axiom_http_router_new() -> *mut c_void;
     pub fn axiom_http_router_route(r: *mut c_void, path: *const i8, body: *const i8);
+    pub fn axiom_http_router_route_method(
+        r: *mut c_void,
+        method: *const i8,
+        path: *const i8,
+        body: *const i8,
+    );
     pub fn axiom_http_router_serve(r: *mut c_void, port: u64) -> u64;
     pub fn axiom_u64_to_str(v: u64) -> *const i8;
     pub fn axiom_i64_to_str(v: i64) -> *const i8;
@@ -114,6 +142,8 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_push" => (axiom_vec_push as *const () as usize as u64, false),
         "axiom_vec_get" => (axiom_vec_get as *const () as usize as u64, false),
         "axiom_vec_set" => (axiom_vec_set as *const () as usize as u64, false),
+        "axiom_vec_get_unchecked" => (axiom_vec_get_unchecked as *const () as usize as u64, false),
+        "axiom_vec_set_unchecked" => (axiom_vec_set_unchecked as *const () as usize as u64, false),
         "axiom_vec_len" => (axiom_vec_len as *const () as usize as u64, false),
         "axiom_vec_pop" => (axiom_vec_pop as *const () as usize as u64, false),
         "axiom_vec_sum" => (axiom_vec_sum as *const () as usize as u64, false),
@@ -155,6 +185,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_chan_len" => (axiom_chan_len as *const () as usize as u64, false),
         "axiom_net_http_serve_bg" => (axiom_net_http_serve_bg as *const () as usize as u64, false),
         "axiom_net_http_get" => (axiom_net_http_get as *const () as usize as u64, false),
+        "axiom_net_http_post" => (axiom_net_http_post as *const () as usize as u64, false),
         "axiom_tensor_zeros" => (axiom_tensor_zeros as *const () as usize as u64, false),
         "axiom_tensor_fill" => (axiom_tensor_fill as *const () as usize as u64, false),
         "axiom_tensor_arange" => (axiom_tensor_arange as *const () as usize as u64, false),
@@ -180,6 +211,20 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_tensor_sgd_step" => (axiom_tensor_sgd_step as *const () as usize as u64, false),
         "axiom_tensor_save_gguf" => (axiom_tensor_save_gguf as *const () as usize as u64, false),
         "axiom_tensor_load_gguf" => (axiom_tensor_load_gguf as *const () as usize as u64, false),
+        "axiom_tensor_quantize_q4" => {
+            (axiom_tensor_quantize_q4 as *const () as usize as u64, false)
+        }
+        "axiom_tensor_matmul_q4" => (axiom_tensor_matmul_q4 as *const () as usize as u64, false),
+        "axiom_tensor_transpose" => (axiom_tensor_transpose as *const () as usize as u64, false),
+        "axiom_tensor_silu" => (axiom_tensor_silu as *const () as usize as u64, false),
+        "axiom_tensor_rope" => (axiom_tensor_rope as *const () as usize as u64, false),
+        "axiom_tensor_argmax" => (axiom_tensor_argmax as *const () as usize as u64, false),
+        "axiom_gguf_new" => (axiom_gguf_new as *const () as usize as u64, false),
+        "axiom_gguf_add_tensor" => (axiom_gguf_add_tensor as *const () as usize as u64, false),
+        "axiom_gguf_save" => (axiom_gguf_save as *const () as usize as u64, false),
+        "axiom_gguf_open" => (axiom_gguf_open as *const () as usize as u64, false),
+        "axiom_gguf_count" => (axiom_gguf_count as *const () as usize as u64, false),
+        "axiom_gguf_get_tensor" => (axiom_gguf_get_tensor as *const () as usize as u64, false),
         "axiom_kv_new" => (axiom_kv_new as *const () as usize as u64, false),
         "axiom_kv_append" => (axiom_kv_append as *const () as usize as u64, false),
         "axiom_kv_len" => (axiom_kv_len as *const () as usize as u64, false),
@@ -189,6 +234,10 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_arena_freed_bytes" => (axiom_arena_freed_bytes as *const () as usize as u64, false),
         "axiom_http_router_new" => (axiom_http_router_new as *const () as usize as u64, false),
         "axiom_http_router_route" => (axiom_http_router_route as *const () as usize as u64, false),
+        "axiom_http_router_route_method" => (
+            axiom_http_router_route_method as *const () as usize as u64,
+            false,
+        ),
         "axiom_http_router_serve" => (axiom_http_router_serve as *const () as usize as u64, false),
         "axiom_u64_to_str" => (axiom_u64_to_str as *const () as usize as u64, false),
         "axiom_i64_to_str" => (axiom_i64_to_str as *const () as usize as u64, false),

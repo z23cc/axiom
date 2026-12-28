@@ -2218,6 +2218,7 @@ fn try_synthesize_fib_matrix_fast_pow(f: &mut FnDef) -> bool {
     stmts.push(Stmt::While {
         cond: bin(BinOp::Gt, fk.clone(), Expr::IntLit(0, s), s),
         invariants: Vec::new(),
+        decreases: None,
         body: Block {
             stmts: vec![
                 Stmt::If {
@@ -2839,6 +2840,7 @@ fn synthesize_companion_matrix_body(
     stmts.push(Stmt::While {
         cond: bin(BinOp::Gt, fk, Expr::IntLit(0, s), s),
         invariants: Vec::new(),
+        decreases: None,
         body: Block {
             stmts: loop_stmts,
             tail: None,

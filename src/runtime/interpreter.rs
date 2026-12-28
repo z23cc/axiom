@@ -21,6 +21,7 @@ pub enum Value {
     TensorPtr(usize),
     KvCachePtr(usize),
     HttpRouterPtr(usize),
+    GgufPtr(usize),
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
 }
@@ -44,6 +45,7 @@ impl Value {
             Value::TensorPtr(p) => format!("Tensor@0x{:x}", p),
             Value::KvCachePtr(p) => format!("KvCache@0x{:x}", p),
             Value::HttpRouterPtr(p) => format!("HttpRouter@0x{:x}", p),
+            Value::GgufPtr(p) => format!("Gguf@0x{:x}", p),
             Value::Struct(n, fs) => {
                 let parts: Vec<String> = fs
                     .iter()
@@ -426,100 +428,7 @@ impl<'a> Interpreter<'a> {
                     value,
                     span,
                 } => {
-                    let rhs = self.eval_expr(value, env, None, None)?;
-                    match target {
-                        LValue::Var(vname, _) => {
-                            let new_v = if *op == AssignOp::Assign {
-                                rhs
-                            } else {
-                                let old = env.get(vname).cloned().ok_or_else(|| {
-                                    RuntimeFault::RuntimeError(format!("unknown var '{}'", vname))
-                                })?;
-                                apply_assign_op(&old, *op, &rhs, vname)?
-                            };
-                            let v_disp = if self.world.trace_enabled {
-                                new_v.display()
-                            } else {
-                                String::new()
-                            };
-                            env.insert(vname.clone(), new_v);
-                            if self.world.trace_enabled {
-                                self.world.record_trace(
-                                    span.line,
-                                    "assign",
-                                    format!("{} {} => {}", vname, op.as_str(), v_disp),
-                                    env,
-                                );
-                            }
-                        }
-                        LValue::Field { base, field, .. } => {
-                            let label = format!("{}.{}", base, field);
-                            let old_val = match env.get(base) {
-                                Some(Value::Struct(_, fs)) | Some(Value::Variant(_, _, fs)) => {
-                                    fs.get(field).cloned()
-                                }
-                                _ => None,
-                            }
-                            .ok_or_else(|| {
-                                RuntimeFault::RuntimeError(format!("missing field '{}'", label))
-                            })?;
-                            let new_v = if *op == AssignOp::Assign {
-                                rhs
-                            } else {
-                                apply_assign_op(&old_val, *op, &rhs, &label)?
-                            };
-                            if let Some(Value::Struct(_, fs)) | Some(Value::Variant(_, _, fs)) =
-                                env.get_mut(base)
-                            {
-                                fs.insert(field.clone(), new_v);
-                            }
-                        }
-                        LValue::TableField {
-                            table, key, field, ..
-                        } => {
-                            let kval = self.eval_expr(key, env, None, None)?;
-                            let idx = match kval {
-                                Value::Key(_, id) | Value::U64(id) => id as usize,
-                                _ => {
-                                    return Err(RuntimeFault::RuntimeError(
-                                        "invalid table key".into(),
-                                    ))
-                                }
-                            };
-                            let label = format!("{}[{}].{}", table, idx, field);
-                            let rows = self.world.tables.get_mut(table).ok_or_else(|| {
-                                RuntimeFault::RuntimeError(format!("table '{}' empty", table))
-                            })?;
-                            let row = rows.get_mut(idx).ok_or_else(|| {
-                                RuntimeFault::RuntimeError(format!(
-                                    "table '{}' index {} out of bounds",
-                                    table, idx
-                                ))
-                            })?;
-                            let old_val = row.get(field).cloned().ok_or_else(|| {
-                                RuntimeFault::RuntimeError(format!("missing column '{}'", label))
-                            })?;
-                            let new_v = if *op == AssignOp::Assign {
-                                rhs
-                            } else {
-                                apply_assign_op(&old_val, *op, &rhs, &label)?
-                            };
-                            let v_disp = if self.world.trace_enabled {
-                                new_v.display()
-                            } else {
-                                String::new()
-                            };
-                            row.insert(field.clone(), new_v);
-                            if self.world.trace_enabled {
-                                self.world.record_trace(
-                                    span.line,
-                                    "assign",
-                                    format!("{} {} => {}", label, op.as_str(), v_disp),
-                                    env,
-                                );
-                            }
-                        }
-                    }
+                    self.exec_assign(target, *op, value, *span, env)?;
                 }
                 Stmt::Return { value, .. } => {
                     let v = match value {
@@ -608,6 +517,13 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
+                Stmt::ForIn {
+                    var, iter, body, ..
+                } => {
+                    if let ControlFlow::Return(v) = self.exec_for_in(var, iter, body, env)? {
+                        return Ok(ControlFlow::Return(v));
+                    }
+                }
                 Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
                     // Deterministic sequential execution preserves Tier 2 replay & exact semantics!
                     if let ControlFlow::Return(v) = self.exec_block(body, env)? {
@@ -633,6 +549,246 @@ impl<'a> Interpreter<'a> {
         } else {
             Ok(ControlFlow::Normal(Value::Unit))
         }
+    }
+
+    #[inline(never)]
+    fn exec_for_in(
+        &mut self,
+        var: &str,
+        iter: &Expr,
+        body: &Block,
+        env: &mut BTreeMap<String, Value>,
+    ) -> Result<ControlFlow, RuntimeFault> {
+        let iv = self.eval_expr(iter, env, None, None)?;
+        let items: Vec<Value> = match iv {
+            Value::VecHandle(vid) => self
+                .world
+                .vecs
+                .get(vid)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(Value::U64)
+                .collect(),
+            Value::VecF64Handle(vid) => self
+                .world
+                .vec_f64s
+                .get(vid)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(Value::F64)
+                .collect(),
+            Value::VecStrHandle(vid) => self
+                .world
+                .vec_strs
+                .get(vid)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(Value::Str)
+                .collect(),
+            other => {
+                return Err(RuntimeFault::RuntimeError(format!(
+                    "cannot iterate over {}",
+                    other.display()
+                )));
+            }
+        };
+        for item in items {
+            self.tick()?;
+            env.insert(var.to_string(), item);
+            if let ControlFlow::Return(v) = self.exec_block(body, env)? {
+                return Ok(ControlFlow::Return(v));
+            }
+        }
+        Ok(ControlFlow::Normal(Value::Unit))
+    }
+
+    #[inline(never)]
+    fn exec_assign(
+        &mut self,
+        target: &LValue,
+        op: AssignOp,
+        value: &Expr,
+        span: Span,
+        env: &mut BTreeMap<String, Value>,
+    ) -> Result<(), RuntimeFault> {
+        let rhs = self.eval_expr(value, env, None, None)?;
+        match target {
+            LValue::Var(vname, _) => {
+                let new_v = if op == AssignOp::Assign {
+                    rhs
+                } else {
+                    let old = env.get(vname).cloned().ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!("unknown var '{}'", vname))
+                    })?;
+                    apply_assign_op(&old, op, &rhs, vname)?
+                };
+                let v_disp = if self.world.trace_enabled {
+                    new_v.display()
+                } else {
+                    String::new()
+                };
+                env.insert(vname.clone(), new_v);
+                if self.world.trace_enabled {
+                    self.world.record_trace(
+                        span.line,
+                        "assign",
+                        format!("{} {} => {}", vname, op.as_str(), v_disp),
+                        env,
+                    );
+                }
+            }
+            LValue::Field { base, field, .. } => {
+                let label = format!("{}.{}", base, field);
+                let old_val = match env.get(base) {
+                    Some(Value::Struct(_, fs)) | Some(Value::Variant(_, _, fs)) => {
+                        fs.get(field).cloned()
+                    }
+                    _ => None,
+                }
+                .ok_or_else(|| RuntimeFault::RuntimeError(format!("missing field '{}'", label)))?;
+                let new_v = if op == AssignOp::Assign {
+                    rhs
+                } else {
+                    apply_assign_op(&old_val, op, &rhs, &label)?
+                };
+                if let Some(Value::Struct(_, fs)) | Some(Value::Variant(_, _, fs)) =
+                    env.get_mut(base)
+                {
+                    fs.insert(field.clone(), new_v);
+                }
+            }
+            LValue::TableField {
+                table, key, field, ..
+            } => {
+                let kval = self.eval_expr(key, env, None, None)?;
+                let idx = match kval {
+                    Value::Key(_, id) | Value::U64(id) => id as usize,
+                    _ => return Err(RuntimeFault::RuntimeError("invalid table key".into())),
+                };
+                let label = format!("{}[{}].{}", table, idx, field);
+                let rows = self.world.tables.get_mut(table).ok_or_else(|| {
+                    RuntimeFault::RuntimeError(format!("table '{}' empty", table))
+                })?;
+                let row = rows.get_mut(idx).ok_or_else(|| {
+                    RuntimeFault::RuntimeError(format!(
+                        "table '{}' index {} out of bounds",
+                        table, idx
+                    ))
+                })?;
+                let old_val = row.get(field).cloned().ok_or_else(|| {
+                    RuntimeFault::RuntimeError(format!("missing column '{}'", label))
+                })?;
+                let new_v = if op == AssignOp::Assign {
+                    rhs
+                } else {
+                    apply_assign_op(&old_val, op, &rhs, &label)?
+                };
+                let v_disp = if self.world.trace_enabled {
+                    new_v.display()
+                } else {
+                    String::new()
+                };
+                row.insert(field.clone(), new_v);
+                if self.world.trace_enabled {
+                    self.world.record_trace(
+                        span.line,
+                        "assign",
+                        format!("{} {} => {}", label, op.as_str(), v_disp),
+                        env,
+                    );
+                }
+            }
+            LValue::Index { base, index, .. } => {
+                let iv = self.eval_expr(index, env, None, None)?;
+                let bval = env.get(base).cloned().ok_or_else(|| {
+                    RuntimeFault::RuntimeError(format!("undefined collection '{}'", base))
+                })?;
+                match bval {
+                    Value::VecHandle(vid) => {
+                        let idx = iv.as_i128().unwrap_or(0) as usize;
+                        let v = self.world.vecs.get_mut(vid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Vec handle".into())
+                        })?;
+                        if idx >= v.len() {
+                            return Err(RuntimeFault::RuntimeError(format!(
+                                "Vec index {} out of bounds (len={})",
+                                idx,
+                                v.len()
+                            )));
+                        }
+                        let old = Value::U64(v[idx]);
+                        let nv = apply_assign_op(&old, op, &rhs, base)?;
+                        v[idx] = nv.as_i128().unwrap_or(0) as u64;
+                    }
+                    Value::VecF64Handle(vid) => {
+                        let idx = iv.as_i128().unwrap_or(0) as usize;
+                        let v = self.world.vec_f64s.get_mut(vid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Vec<f64> handle".into())
+                        })?;
+                        if idx >= v.len() {
+                            return Err(RuntimeFault::RuntimeError(format!(
+                                "Vec<f64> index {} out of bounds (len={})",
+                                idx,
+                                v.len()
+                            )));
+                        }
+                        let nv = match op {
+                            AssignOp::Assign => rhs.as_f64().unwrap_or(0.0),
+                            AssignOp::AddAssign => v[idx] + rhs.as_f64().unwrap_or(0.0),
+                            AssignOp::SubAssign => v[idx] - rhs.as_f64().unwrap_or(0.0),
+                        };
+                        v[idx] = nv;
+                    }
+                    Value::VecStrHandle(vid) => {
+                        let idx = iv.as_i128().unwrap_or(0) as usize;
+                        let v = self.world.vec_strs.get_mut(vid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Vec<str> handle".into())
+                        })?;
+                        if idx >= v.len() {
+                            return Err(RuntimeFault::RuntimeError(format!(
+                                "Vec<str> index {} out of bounds (len={})",
+                                idx,
+                                v.len()
+                            )));
+                        }
+                        if let Value::Str(s) = rhs {
+                            v[idx] = s;
+                        }
+                    }
+                    Value::MapHandle(mid) => {
+                        let k = iv.as_i128().unwrap_or(0) as u64;
+                        let m = self.world.maps.get_mut(mid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Map handle".into())
+                        })?;
+                        let old = Value::U64(m.get(&k).copied().unwrap_or(0));
+                        let nv = apply_assign_op(&old, op, &rhs, base)?;
+                        m.insert(k, nv.as_i128().unwrap_or(0) as u64);
+                    }
+                    Value::StrMapHandle(mid) => {
+                        let k = match iv {
+                            Value::Str(s) => s,
+                            o => o.display(),
+                        };
+                        let m = self.world.smaps.get_mut(mid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Map<str,u64> handle".into())
+                        })?;
+                        let old = Value::U64(m.get(&k).copied().unwrap_or(0));
+                        let nv = apply_assign_op(&old, op, &rhs, base)?;
+                        m.insert(k, nv.as_i128().unwrap_or(0) as u64);
+                    }
+                    _ => {
+                        return Err(RuntimeFault::RuntimeError(format!(
+                            "cannot index-assign into '{}'",
+                            base
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn eval_expr(
@@ -709,21 +865,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
             Expr::TableIndex { table, key, .. } => {
-                let kv = self.eval_expr(key, env, old_env, old_tables)?;
-                let idx = match kv {
-                    Value::Key(_, id) | Value::U64(id) => id as usize,
-                    _ => return Err(RuntimeFault::RuntimeError("invalid table key".into())),
-                };
-                let row = self
-                    .world
-                    .tables
-                    .get(table)
-                    .and_then(|rows| rows.get(idx))
-                    .cloned()
-                    .ok_or_else(|| {
-                        RuntimeFault::RuntimeError(format!("table '{}' missing key {}", table, idx))
-                    })?;
-                Ok(Value::Struct(table.clone(), row))
+                self.eval_table_index(table, key, env, old_env, old_tables)
             }
             Expr::StructLit { name, fields, .. } => {
                 let mut map = BTreeMap::new();
@@ -761,45 +903,7 @@ impl<'a> Interpreter<'a> {
             },
             Expr::Match {
                 scrutinee, arms, ..
-            } => {
-                let sv = self.eval_expr(scrutinee, env, old_env, old_tables)?;
-                for arm in arms {
-                    let mut arm_env = env.clone();
-                    let matched = match (&arm.pattern, &sv) {
-                        (Pattern::Wildcard, _) => true,
-                        (Pattern::Bind(b), _) => {
-                            arm_env.insert(b.clone(), sv.clone());
-                            true
-                        }
-                        (Pattern::Bool(b), Value::Bool(vb)) => b == vb,
-                        (Pattern::Int(n), _) => sv.as_i128() == Some(*n),
-                        (
-                            Pattern::Variant {
-                                typestate,
-                                variant,
-                                bind,
-                            },
-                            Value::Variant(st, svar, _),
-                        ) if typestate == st && variant == svar => {
-                            if let Some(b) = bind {
-                                arm_env.insert(b.clone(), sv.clone());
-                            }
-                            true
-                        }
-                        _ => false,
-                    };
-                    if matched {
-                        if let Some(ref g) = arm.guard {
-                            let gv = self.eval_expr(g, &mut arm_env, old_env, old_tables)?;
-                            if gv.as_bool() != Some(true) {
-                                continue;
-                            }
-                        }
-                        return self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
-                    }
-                }
-                Err(RuntimeFault::RuntimeError("non-exhaustive match".into()))
-            }
+            } => self.eval_match(scrutinee, arms, env, old_env, old_tables),
             Expr::IfExpr {
                 cond,
                 then_blk,
@@ -828,22 +932,221 @@ impl<'a> Interpreter<'a> {
             Expr::Comptime { expr: inner, .. } | Expr::Try { expr: inner, .. } => {
                 self.eval_expr(inner, env, old_env, old_tables)
             }
-            Expr::FormatStr { parts, .. } => {
-                let mut out = String::new();
-                for p in parts {
-                    match p {
-                        FormatPart::Lit(s) => out.push_str(s),
-                        FormatPart::Expr(pe) => {
-                            let v = self.eval_expr(pe, env, old_env, old_tables)?;
-                            match v {
-                                Value::Str(s) => out.push_str(&s),
-                                Value::F64(f) => out.push_str(&format!("{}", f)),
-                                other => out.push_str(&other.display()),
-                            }
-                        }
+            Expr::FormatStr { parts, .. } => self.eval_format_str(parts, env, old_env, old_tables),
+            Expr::VecLit { elems, .. } => self.eval_vec_lit(elems, env, old_env, old_tables),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_table_index(
+        &mut self,
+        table: &str,
+        key: &Expr,
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        let kv = self.eval_expr(key, env, old_env, old_tables)?;
+        if let Some(bval) = env.get(table).cloned() {
+            return match bval {
+                Value::VecHandle(vid) => {
+                    let idx = kv.as_i128().unwrap_or(0) as usize;
+                    let v =
+                        self.world.vecs.get(vid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Vec handle".into())
+                        })?;
+                    let val = *v.get(idx).ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!(
+                            "Vec index {} out of bounds (len={})",
+                            idx,
+                            v.len()
+                        ))
+                    })?;
+                    Ok(Value::U64(val))
+                }
+                Value::VecF64Handle(vid) => {
+                    let idx = kv.as_i128().unwrap_or(0) as usize;
+                    let v = self.world.vec_f64s.get(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<f64> handle".into())
+                    })?;
+                    let val = *v.get(idx).ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!(
+                            "Vec<f64> index {} out of bounds (len={})",
+                            idx,
+                            v.len()
+                        ))
+                    })?;
+                    Ok(Value::F64(val))
+                }
+                Value::VecStrHandle(vid) => {
+                    let idx = kv.as_i128().unwrap_or(0) as usize;
+                    let v = self.world.vec_strs.get(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<str> handle".into())
+                    })?;
+                    let val = v.get(idx).cloned().ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!(
+                            "Vec<str> index {} out of bounds (len={})",
+                            idx,
+                            v.len()
+                        ))
+                    })?;
+                    Ok(Value::Str(val))
+                }
+                Value::MapHandle(mid) => {
+                    let k = kv.as_i128().unwrap_or(0) as u64;
+                    let m =
+                        self.world.maps.get(mid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Map handle".into())
+                        })?;
+                    Ok(Value::U64(m.get(&k).copied().unwrap_or(0)))
+                }
+                Value::StrMapHandle(mid) => {
+                    let k = match kv {
+                        Value::Str(s) => s,
+                        o => o.display(),
+                    };
+                    let m = self.world.smaps.get(mid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Map<str,u64> handle".into())
+                    })?;
+                    Ok(Value::U64(m.get(&k).copied().unwrap_or(0)))
+                }
+                other => Err(RuntimeFault::RuntimeError(format!(
+                    "cannot index {}",
+                    other.display()
+                ))),
+            };
+        }
+        let idx = match kv {
+            Value::Key(_, id) | Value::U64(id) => id as usize,
+            _ => return Err(RuntimeFault::RuntimeError("invalid table key".into())),
+        };
+        let row = self
+            .world
+            .tables
+            .get(table)
+            .and_then(|rows| rows.get(idx))
+            .cloned()
+            .ok_or_else(|| {
+                RuntimeFault::RuntimeError(format!("table '{}' missing key {}", table, idx))
+            })?;
+        Ok(Value::Struct(table.to_string(), row))
+    }
+
+    #[inline(never)]
+    fn eval_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        let sv = self.eval_expr(scrutinee, env, old_env, old_tables)?;
+        for arm in arms {
+            let mut arm_env = env.clone();
+            let matched = match (&arm.pattern, &sv) {
+                (Pattern::Wildcard, _) => true,
+                (Pattern::Bind(b), _) => {
+                    arm_env.insert(b.clone(), sv.clone());
+                    true
+                }
+                (Pattern::Bool(b), Value::Bool(vb)) => b == vb,
+                (Pattern::Int(n), _) => sv.as_i128() == Some(*n),
+                (
+                    Pattern::Variant {
+                        typestate,
+                        variant,
+                        bind,
+                    },
+                    Value::Variant(st, svar, _),
+                ) if typestate == st && variant == svar => {
+                    if let Some(b) = bind {
+                        arm_env.insert(b.clone(), sv.clone());
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if matched {
+                if let Some(ref g) = arm.guard {
+                    let gv = self.eval_expr(g, &mut arm_env, old_env, old_tables)?;
+                    if gv.as_bool() != Some(true) {
+                        continue;
                     }
                 }
-                Ok(Value::Str(out))
+                return self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
+            }
+        }
+        Err(RuntimeFault::RuntimeError("non-exhaustive match".into()))
+    }
+
+    #[inline(never)]
+    fn eval_format_str(
+        &mut self,
+        parts: &[FormatPart],
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        let mut out = String::new();
+        for p in parts {
+            match p {
+                FormatPart::Lit(s) => out.push_str(s),
+                FormatPart::Expr(pe) => {
+                    let v = self.eval_expr(pe, env, old_env, old_tables)?;
+                    match v {
+                        Value::Str(s) => out.push_str(&s),
+                        Value::F64(f) => out.push_str(&format!("{}", f)),
+                        other => out.push_str(&other.display()),
+                    }
+                }
+            }
+        }
+        Ok(Value::Str(out))
+    }
+
+    #[inline(never)]
+    fn eval_vec_lit(
+        &mut self,
+        elems: &[Expr],
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        let mut vals = Vec::with_capacity(elems.len());
+        for el in elems {
+            vals.push(self.eval_expr(el, env, old_env, old_tables)?);
+        }
+        match vals.first() {
+            Some(Value::F64(_)) => {
+                let id = self.world.vec_f64s.len();
+                self.world.vec_f64s.push(
+                    vals.into_iter()
+                        .map(|v| v.as_f64().unwrap_or(0.0))
+                        .collect(),
+                );
+                Ok(Value::VecF64Handle(id))
+            }
+            Some(Value::Str(_)) => {
+                let id = self.world.vec_strs.len();
+                self.world.vec_strs.push(
+                    vals.into_iter()
+                        .map(|v| match v {
+                            Value::Str(s) => s,
+                            o => o.display(),
+                        })
+                        .collect(),
+                );
+                Ok(Value::VecStrHandle(id))
+            }
+            _ => {
+                let id = self.world.vecs.len();
+                self.world.vecs.push(
+                    vals.into_iter()
+                        .map(|v| v.as_i128().unwrap_or(0) as u64)
+                        .collect(),
+                );
+                Ok(Value::VecHandle(id))
             }
         }
     }
@@ -1446,7 +1749,7 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Unit)
             }
             ("Out", "snapshot") => Ok(Value::Str(self.world.out_buf.clone())),
-            ("Out", "sign_macho") => Ok(Value::Unit),
+            ("Out", "sign_macho") | ("Out", "append_cert") => Ok(Value::Unit),
             ("Out", "slice") => {
                 if let (Some(Value::Str(src)), Some(st), Some(ln)) =
                     (eval_args.first(), eval_args.get(1), eval_args.get(2))
@@ -1502,6 +1805,38 @@ impl<'a> Interpreter<'a> {
                 let cp = CString::new(path).unwrap_or_default();
                 let ptr = unsafe {
                     crate::backend::jit_rt::axiom_net_http_get(ch.as_ptr(), port, cp.as_ptr())
+                };
+                let resp = if ptr.is_null() {
+                    String::new()
+                } else {
+                    unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+                };
+                Ok(Value::Str(resp))
+            }
+            ("Net", "http_post") => {
+                let host = match eval_args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "127.0.0.1",
+                };
+                let port = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(80) as u64;
+                let path = match eval_args.get(2) {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "/",
+                };
+                let body = match eval_args.get(3) {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let ch = CString::new(host).unwrap_or_default();
+                let cp = CString::new(path).unwrap_or_default();
+                let cb = CString::new(body).unwrap_or_default();
+                let ptr = unsafe {
+                    crate::backend::jit_rt::axiom_net_http_post(
+                        ch.as_ptr(),
+                        port,
+                        cp.as_ptr(),
+                        cb.as_ptr(),
+                    )
                 };
                 let resp = if ptr.is_null() {
                     String::new()
@@ -1858,6 +2193,19 @@ impl<'a> Interpreter<'a> {
                 let p = unsafe { crate::backend::jit_rt::axiom_http_router_new() };
                 Ok(Value::HttpRouterPtr(p as usize))
             }
+            ("Gguf", "new") => {
+                let p = unsafe { crate::backend::jit_rt::axiom_gguf_new() };
+                Ok(Value::GgufPtr(p as usize))
+            }
+            ("Gguf", "open") => {
+                let path = match eval_args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let cp = CString::new(path).unwrap_or_default();
+                let p = unsafe { crate::backend::jit_rt::axiom_gguf_open(cp.as_ptr()) };
+                Ok(Value::GgufPtr(p as usize))
+            }
             ("Arena", "freed_bytes") => Ok(Value::U64(unsafe {
                 crate::backend::jit_rt::axiom_arena_freed_bytes()
             })),
@@ -1873,7 +2221,7 @@ impl<'a> Interpreter<'a> {
                             vec.push(v);
                             Ok(Value::Unit)
                         }
-                        "get" => {
+                        "get" | "get_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
                             let val = *vec.get(idx).ok_or_else(|| {
@@ -1885,7 +2233,7 @@ impl<'a> Interpreter<'a> {
                             })?;
                             Ok(Value::U64(val))
                         }
-                        "set" => {
+                        "set" | "set_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
                             let val =
@@ -2163,6 +2511,34 @@ impl<'a> Interpreter<'a> {
                             };
                             Ok(Value::Bool(ok != 0))
                         }
+                        "quantize_q4" => Ok(Value::TensorPtr(unsafe {
+                            crate::backend::jit_rt::axiom_tensor_quantize_q4(p) as usize
+                        })),
+                        "matmul_q4" => {
+                            let xp = match eval_args.first() {
+                                Some(Value::TensorPtr(bp)) => *bp as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            Ok(Value::TensorPtr(unsafe {
+                                crate::backend::jit_rt::axiom_tensor_matmul_q4(p, xp) as usize
+                            }))
+                        }
+                        "transpose" => Ok(Value::TensorPtr(unsafe {
+                            crate::backend::jit_rt::axiom_tensor_transpose(p) as usize
+                        })),
+                        "silu" => Ok(Value::TensorPtr(unsafe {
+                            crate::backend::jit_rt::axiom_tensor_silu(p) as usize
+                        })),
+                        "rope" => {
+                            let pos =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            Ok(Value::TensorPtr(unsafe {
+                                crate::backend::jit_rt::axiom_tensor_rope(p, pos) as usize
+                            }))
+                        }
+                        "argmax" => Ok(Value::U64(unsafe {
+                            crate::backend::jit_rt::axiom_tensor_argmax(p)
+                        })),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Tensor method '{}'",
                             method
@@ -2225,6 +2601,32 @@ impl<'a> Interpreter<'a> {
                             };
                             Ok(Value::Unit)
                         }
+                        "route_method" => {
+                            let m = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "GET",
+                            };
+                            let path = match eval_args.get(1) {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "/",
+                            };
+                            let body = match eval_args.get(2) {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let cm = CString::new(m).unwrap_or_default();
+                            let cp = CString::new(path).unwrap_or_default();
+                            let cb = CString::new(body).unwrap_or_default();
+                            unsafe {
+                                crate::backend::jit_rt::axiom_http_router_route_method(
+                                    p,
+                                    cm.as_ptr(),
+                                    cp.as_ptr(),
+                                    cb.as_ptr(),
+                                )
+                            };
+                            Ok(Value::Unit)
+                        }
                         "serve" => {
                             let port =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
@@ -2234,6 +2636,54 @@ impl<'a> Interpreter<'a> {
                         }
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown HttpRouter method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::GgufPtr(gp)) = env.get(receiver).cloned() {
+                    let p = gp as *mut c_void;
+                    return match method {
+                        "add_tensor" => {
+                            let nm = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "w",
+                            };
+                            let tp = match eval_args.get(1) {
+                                Some(Value::TensorPtr(t)) => *t as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            let cnm = CString::new(nm).unwrap_or_default();
+                            unsafe {
+                                crate::backend::jit_rt::axiom_gguf_add_tensor(p, cnm.as_ptr(), tp)
+                            };
+                            Ok(Value::Unit)
+                        }
+                        "save" => {
+                            let path = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let cp = CString::new(path).unwrap_or_default();
+                            let ok =
+                                unsafe { crate::backend::jit_rt::axiom_gguf_save(p, cp.as_ptr()) };
+                            Ok(Value::Bool(ok != 0))
+                        }
+                        "count" => Ok(Value::U64(unsafe {
+                            crate::backend::jit_rt::axiom_gguf_count(p)
+                        })),
+                        "get_tensor" => {
+                            let nm = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let cnm = CString::new(nm).unwrap_or_default();
+                            Ok(Value::TensorPtr(unsafe {
+                                crate::backend::jit_rt::axiom_gguf_get_tensor(p, cnm.as_ptr())
+                                    as usize
+                            }))
+                        }
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Gguf method '{}'",
                             method
                         ))),
                     };
@@ -2289,6 +2739,7 @@ fn values_eq(a: &Value, b: &Value) -> bool {
 
 fn eval_arith_add(l: &Value, r: &Value, ctx: &str) -> Result<Value, RuntimeFault> {
     match (l, r) {
+        (Value::F64(a), Value::F64(b)) => Ok(Value::F64(a + b)),
         (Value::U64(a), Value::U64(b)) => a
             .checked_add(*b)
             .map(Value::U64)
@@ -2308,6 +2759,7 @@ fn eval_arith_add(l: &Value, r: &Value, ctx: &str) -> Result<Value, RuntimeFault
 
 fn eval_arith_sub(l: &Value, r: &Value, ctx: &str) -> Result<Value, RuntimeFault> {
     match (l, r) {
+        (Value::F64(a), Value::F64(b)) => Ok(Value::F64(a - b)),
         (Value::U64(a), Value::U64(b)) => a
             .checked_sub(*b)
             .map(Value::U64)

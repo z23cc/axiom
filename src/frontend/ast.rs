@@ -258,6 +258,7 @@ pub struct FnDef {
     pub requires: Vec<Expr>,
     pub ensures_bind: Option<String>,
     pub ensures: Vec<Expr>,
+    pub decreases: Option<Expr>,
     pub body: Block,
     pub span: Span,
 }
@@ -300,6 +301,11 @@ pub enum LValue {
         field: String,
         span: Span,
     },
+    Index {
+        base: String,
+        index: Box<Expr>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +341,7 @@ pub enum Stmt {
     While {
         cond: Expr,
         invariants: Vec<Expr>,
+        decreases: Option<Expr>,
         body: Block,
         span: Span,
     },
@@ -342,6 +349,12 @@ pub enum Stmt {
         var: String,
         start: Expr,
         end: Expr,
+        body: Block,
+        span: Span,
+    },
+    ForIn {
+        var: String,
+        iter: Expr,
         body: Block,
         span: Span,
     },
@@ -560,6 +573,10 @@ pub enum Expr {
         parts: Vec<FormatPart>,
         span: Span,
     },
+    VecLit {
+        elems: Vec<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -590,7 +607,8 @@ impl Expr {
             | Expr::Closure { span: s, .. }
             | Expr::Comptime { span: s, .. }
             | Expr::Try { span: s, .. }
-            | Expr::FormatStr { span: s, .. } => *s,
+            | Expr::FormatStr { span: s, .. }
+            | Expr::VecLit { span: s, .. } => *s,
         }
     }
 }

@@ -31,6 +31,7 @@ pub struct X86FastBuildResult {
     pub elf_bytes: usize,
     pub compile_us: u128,
     pub opt_stats: OptStats,
+    pub simd_loops_vectorized: usize,
 }
 
 #[derive(Debug)]
@@ -42,6 +43,7 @@ pub struct X86JitCompiled {
     pub main_kind_tag: u8, // 0=u64, 1=i64, 2=f64, 3=bool
     pub compile_us: u128,
     pub opt_stats: OptStats,
+    pub simd_loops_vectorized: usize,
 }
 
 type X86StructSlotBinding = (String, Vec<(String, usize, ValKind)>);
@@ -210,7 +212,7 @@ fn count_slots_block(
             | Stmt::ParFor {
                 start, end, body, ..
             } => {
-                n += 2
+                n += 3
                     + count_slots_expr(start, struct_defs, payload_enums)
                     + count_slots_expr(end, struct_defs, payload_enums)
                     + count_slots_block(body, struct_defs, payload_enums);
@@ -245,6 +247,7 @@ struct X86Emitter {
     pinned_strings: Vec<std::ffi::CString>,
     pinned_memo_tables: Vec<Box<[u64]>>,
     memo_fn_count: usize,
+    simd_loops_vectorized: usize,
 
     // Per-function state
     cur_fn_name: String,
@@ -266,6 +269,7 @@ struct X86Emitter {
     tensor_vars: BTreeSet<String>,
     kv_vars: BTreeSet<String>,
     router_vars: BTreeSet<String>,
+    gguf_vars: BTreeSet<String>,
     str_vars: BTreeSet<String>,
     arena_depth: usize,
     next_slot: usize,
@@ -366,6 +370,7 @@ impl X86Emitter {
             pinned_strings: Vec::new(),
             pinned_memo_tables: Vec::new(),
             memo_fn_count: 0,
+            simd_loops_vectorized: 0,
             cur_fn_name: String::new(),
             cur_fn_body_start: 0,
             cur_fn_default_kind: ValKind::Unsigned,
@@ -385,6 +390,7 @@ impl X86Emitter {
             tensor_vars: BTreeSet::new(),
             kv_vars: BTreeSet::new(),
             router_vars: BTreeSet::new(),
+            gguf_vars: BTreeSet::new(),
             str_vars: BTreeSet::new(),
             arena_depth: 0,
             next_slot: 0,
@@ -619,8 +625,9 @@ impl X86Emitter {
                 (receiver == "Str" && method == "concat")
                     || (receiver == "Fs" && method == "read_text")
                     || (receiver == "Json" && method == "get_str")
-                    || (receiver == "Net" && method == "http_get")
-                    || (self.vec_str_vars.contains(receiver) && method == "get")
+                    || (receiver == "Net" && (method == "http_get" || method == "http_post"))
+                    || (self.vec_str_vars.contains(receiver)
+                        && (method == "get" || method == "get_unchecked"))
             }
             _ => false,
         }
@@ -951,7 +958,7 @@ impl X86Emitter {
                 receiver, method, ..
             } if receiver == "Gpu"
                 || (self.vec_f64_vars.contains(receiver)
-                    && (method == "get" || method == "sum"))
+                    && matches!(method.as_str(), "get" | "get_unchecked" | "sum"))
                 || (self.tensor_vars.contains(receiver)
                     && matches!(method.as_str(), "get" | "sum" | "mse_loss")) =>
             {
@@ -962,6 +969,7 @@ impl X86Emitter {
             } if (receiver == "Str" && (method == "eq" || method == "contains"))
                 || (receiver == "Fs" && method == "write_text")
                 || (self.tensor_vars.contains(receiver) && method == "save_gguf")
+                || (self.gguf_vars.contains(receiver) && method == "save")
                 || ((self.map_vars.contains(receiver) || self.smap_vars.contains(receiver))
                     && method == "has") =>
             {
@@ -1764,12 +1772,15 @@ impl X86Emitter {
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Channel" && method == "new");
         let is_tensor = matches!(ty, Some(TypeExpr::Named(n)) if n == "Tensor")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tensor")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w"))
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.kv_vars.contains(receiver) && method == "attend");
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w" | "quantize_q4" | "matmul_q4" | "transpose" | "silu" | "rope"))
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.kv_vars.contains(receiver) && method == "attend")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.gguf_vars.contains(receiver) && method == "get_tensor");
         let is_kv = matches!(ty, Some(TypeExpr::Named(n)) if n == "KvCache")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "KvCache");
         let is_router = matches!(ty, Some(TypeExpr::Named(n)) if n == "HttpRouter")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "HttpRouter");
+        let is_gguf = matches!(ty, Some(TypeExpr::Named(n)) if n == "Gguf")
+            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Gguf");
         let is_str = matches!(ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
         self.emit_expr(value)?;
         let slot = self.alloc_slot(Some(name), kind);
@@ -1791,6 +1802,8 @@ impl X86Emitter {
             self.kv_vars.insert(name.to_string());
         } else if is_router {
             self.router_vars.insert(name.to_string());
+        } else if is_gguf {
+            self.gguf_vars.insert(name.to_string());
         }
         if is_str {
             self.str_vars.insert(name.to_string());
@@ -1835,6 +1848,359 @@ impl X86Emitter {
             }
         }
         Ok(())
+    }
+
+    fn emit_sse2_combine_rax_into_slot(&mut self, acc_slot: usize, rop: u8) {
+        // rop: 0=Add, 1=Sub, 2=Xor, 3=FAdd, 4=FSub. RAX holds delta; preserves R9/R11!
+        self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX (delta)
+        self.emit_load_slot(acc_slot); // RAX = old acc
+        match rop {
+            0 => self.emit(&[0x48, 0x01, 0xc8]), // ADD RAX, RCX
+            1 => self.emit(&[0x48, 0x29, 0xc8]), // SUB RAX, RCX
+            2 => self.emit(&[0x48, 0x31, 0xc8]), // XOR RAX, RCX
+            3 => {
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc9]); // MOVQ XMM1, RCX
+                self.emit(&[0xf2, 0x0f, 0x58, 0xc1]); // ADDSD XMM0, XMM1
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
+            }
+            _ => {
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc9]); // MOVQ XMM1, RCX
+                self.emit(&[0xf2, 0x0f, 0x5c, 0xc1]); // SUBSD XMM0, XMM1
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
+            }
+        }
+        self.emit_store_slot(acc_slot);
+    }
+
+    fn emit_sse2_vec_accum_xmm4_xmm5(&mut self, rop: u8) {
+        match rop {
+            0 | 1 => {
+                self.emit(&[0x66, 0x0f, 0xd4, 0xe2]); // PADDQ XMM4, XMM2
+                self.emit(&[0x66, 0x0f, 0xd4, 0xeb]); // PADDQ XMM5, XMM3
+            }
+            2 => {
+                self.emit(&[0x66, 0x0f, 0xef, 0xe2]); // PXOR XMM4, XMM2
+                self.emit(&[0x66, 0x0f, 0xef, 0xeb]); // PXOR XMM5, XMM3
+            }
+            _ => {
+                self.emit(&[0x66, 0x0f, 0x58, 0xe2]); // ADDPD XMM4, XMM2
+                self.emit(&[0x66, 0x0f, 0x58, 0xeb]); // ADDPD XMM5, XMM3
+            }
+        }
+    }
+
+    fn emit_sse2_hreduce_xmm4_xmm5_to_rax(&mut self, rop: u8) {
+        match rop {
+            0 | 1 => {
+                self.emit(&[0x66, 0x0f, 0xd4, 0xe5]); // PADDQ XMM4, XMM5
+                self.emit(&[0x66, 0x0f, 0x6f, 0xd4]); // MOVDQA XMM2, XMM4
+                self.emit(&[0x66, 0x0f, 0x73, 0xda, 0x08]); // PSRLDQ XMM2, 8
+                self.emit(&[0x66, 0x0f, 0xd4, 0xe2]); // PADDQ XMM4, XMM2
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xe0]); // MOVQ RAX, XMM4
+            }
+            2 => {
+                self.emit(&[0x66, 0x0f, 0xef, 0xe5]); // PXOR XMM4, XMM5
+                self.emit(&[0x66, 0x0f, 0x6f, 0xd4]); // MOVDQA XMM2, XMM4
+                self.emit(&[0x66, 0x0f, 0x73, 0xda, 0x08]); // PSRLDQ XMM2, 8
+                self.emit(&[0x66, 0x0f, 0xef, 0xe2]); // PXOR XMM4, XMM2
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xe0]); // MOVQ RAX, XMM4
+            }
+            _ => {
+                self.emit(&[0x66, 0x0f, 0x58, 0xe5]); // ADDPD XMM4, XMM5
+                self.emit(&[0x66, 0x0f, 0x6f, 0xd4]); // MOVDQA XMM2, XMM4
+                self.emit(&[0x66, 0x0f, 0x73, 0xda, 0x08]); // PSRLDQ XMM2, 8
+                self.emit(&[0xf2, 0x0f, 0x58, 0xe2]); // ADDSD XMM4, XMM2
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xe0]); // MOVQ RAX, XMM4
+            }
+        }
+    }
+
+    fn emit_inc_slot_by_1(&mut self, slot: usize) {
+        self.emit_load_slot(slot);
+        self.emit(&[0x48, 0xff, 0xc0]); // INC RAX
+        self.emit_store_slot(slot);
+    }
+
+    /// Zero-LLVM x86_64 Baseline SSE2 128-bit (`XMM4`/`XMM5`) Auto-Vectorization + 4x Unrolling:
+    ///   - Case B (`--jit`): Direct 32-byte/iter `MOVDQU XMM2, [R11]; MOVDQU XMM3, [R11+16]`
+    ///     streaming over `Vec`/`Vec<f64>` on bounds-elided `v.get_unchecked(i)`.
+    ///   - Case A (`x86_64-fast` & `--jit`): 4x unrolled parallel SSE2 reduction (`PADDQ`/`PXOR`/`ADDPD`).
+    fn try_emit_simd_for_range(
+        &mut self,
+        var: &str,
+        start: &Expr,
+        end: &Expr,
+        body: &Block,
+    ) -> Result<bool, String> {
+        if body.tail.is_some() || body.stmts.len() != 1 {
+            return Ok(false);
+        }
+        let Stmt::Assign {
+            target: LValue::Var(acc_name, _),
+            op,
+            value,
+            ..
+        } = &body.stmts[0]
+        else {
+            return Ok(false);
+        };
+        if acc_name == var
+            || self.lookup_struct_var(acc_name).is_some()
+            || self.lookup_enum_var(acc_name).is_some()
+        {
+            return Ok(false);
+        }
+        let Some((acc_slot, acc_kind)) = self.lookup_var(acc_name) else {
+            return Ok(false);
+        };
+        if acc_kind == ValKind::Bool {
+            return Ok(false);
+        }
+
+        let (rop, rhs): (u8, &Expr) = match op {
+            AssignOp::AddAssign => (if acc_kind.is_float() { 3 } else { 0 }, value),
+            AssignOp::SubAssign => (if acc_kind.is_float() { 4 } else { 1 }, value),
+            AssignOp::Assign => match value {
+                Expr::Binary {
+                    op: BinOp::Add,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let r = if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+                        rhs.as_ref()
+                    } else if matches!(rhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+                        lhs.as_ref()
+                    } else {
+                        return Ok(false);
+                    };
+                    (if acc_kind.is_float() { 3 } else { 0 }, r)
+                }
+                Expr::Binary {
+                    op: BinOp::BitXor,
+                    lhs,
+                    rhs,
+                    ..
+                } if !acc_kind.is_float() => {
+                    let r = if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+                        rhs.as_ref()
+                    } else if matches!(rhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+                        lhs.as_ref()
+                    } else {
+                        return Ok(false);
+                    };
+                    (2, r)
+                }
+                _ => return Ok(false),
+            },
+        };
+
+        let signed = self.expr_kind(start).is_signed() || self.expr_kind(end).is_signed();
+        let idx_kind = if signed {
+            ValKind::Signed
+        } else {
+            ValKind::Unsigned
+        };
+        let jcc_ge: u8 = if signed { 0x8d } else { 0x83 }; // JGE / JAE
+
+        // Case B: Direct `Vec` / `Vec<f64>` SSE2 streaming (`MOVDQU XMM2/XMM3`)!
+        if self.jit_mode {
+            if let Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } = rhs
+            {
+                let vec_ok = if acc_kind.is_float() {
+                    self.vec_f64_vars.contains(receiver)
+                } else {
+                    self.vec_vars.contains(receiver)
+                };
+                if vec_ok
+                    && method == "get_unchecked"
+                    && receiver != acc_name
+                    && args.len() == 1
+                    && matches!(&args[0].expr, Expr::Var(iv, _) if iv == var)
+                {
+                    if let Some((v_slot, _)) = self.lookup_var(receiver) {
+                        self.scopes.push(HashMap::new());
+                        let vslot = self.alloc_slot(Some(var), idx_kind);
+                        let eslot = self.alloc_slot(None, idx_kind);
+                        self.emit_expr(start)?;
+                        self.emit_store_slot(vslot);
+                        self.emit_expr(end)?;
+                        self.emit_store_slot(eslot);
+
+                        // RCX = start, RAX = end
+                        self.emit_load_slot(vslot);
+                        self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX
+                        self.emit_load_slot(eslot);
+                        self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
+                        self.emit(&[0x0f, jcc_ge]);
+                        let j_done = self.code.len();
+                        self.emit_i32(0);
+
+                        // R10 = (end - start) >> 2, R9 = (end - start) & 3
+                        self.emit(&[0x48, 0x29, 0xc8]); // SUB RAX, RCX
+                        self.emit(&[0x49, 0x89, 0xc2]); // MOV R10, RAX
+                        self.emit(&[0x49, 0xc1, 0xea, 0x02]); // SHR R10, 2
+                        self.emit(&[0x49, 0x89, 0xc1]); // MOV R9, RAX
+                        self.emit(&[0x49, 0x83, 0xe1, 0x03]); // AND R9, 3
+
+                        // R11 = ((AxVec*)v)->data + start * 8
+                        self.emit_load_slot(v_slot);
+                        self.emit(&[0x4c, 0x8b, 0x18]); // MOV R11, [RAX]
+                        self.emit(&[0x4d, 0x8d, 0x1c, 0xcb]); // LEA R11, [R11 + RCX*8]
+
+                        self.emit(&[0x66, 0x0f, 0xef, 0xe4]); // PXOR XMM4, XMM4
+                        self.emit(&[0x66, 0x0f, 0xef, 0xed]); // PXOR XMM5, XMM5
+                        self.emit(&[0x4d, 0x85, 0xd2]); // TEST R10, R10
+                        self.emit(&[0x0f, 0x84]); // JZ skip_vec
+                        let j_skip_vec = self.code.len();
+                        self.emit_i32(0);
+
+                        let vec_top = self.code.len();
+                        self.emit(&[0xf3, 0x41, 0x0f, 0x6f, 0x13]); // MOVDQU XMM2, [R11]
+                        self.emit(&[0xf3, 0x41, 0x0f, 0x6f, 0x5b, 0x10]); // MOVDQU XMM3, [R11+16]
+                        self.emit(&[0x49, 0x83, 0xc3, 0x20]); // ADD R11, 32
+                        self.emit_sse2_vec_accum_xmm4_xmm5(rop);
+                        self.emit(&[0x49, 0xff, 0xca]); // DEC R10
+                        self.emit(&[0x0f, 0x85]); // JNZ vec_top
+                        let j_back = self.code.len();
+                        self.emit_i32(0);
+                        self.patch_rel32(j_back, vec_top);
+
+                        let skip_vec = self.code.len();
+                        self.patch_rel32(j_skip_vec, skip_vec);
+
+                        self.emit_sse2_hreduce_xmm4_xmm5_to_rax(rop);
+                        self.emit_sse2_combine_rax_into_slot(acc_slot, rop);
+
+                        // Scalar remainder (0..3 elements)
+                        self.emit(&[0x4d, 0x85, 0xc9]); // TEST R9, R9
+                        self.emit(&[0x0f, 0x84]); // JZ done
+                        let j_skip_rem = self.code.len();
+                        self.emit_i32(0);
+
+                        let rem_top = self.code.len();
+                        self.emit(&[0x49, 0x8b, 0x03]); // MOV RAX, [R11]
+                        self.emit(&[0x49, 0x83, 0xc3, 0x08]); // ADD R11, 8
+                        self.emit_sse2_combine_rax_into_slot(acc_slot, rop);
+                        self.emit(&[0x49, 0xff, 0xc9]); // DEC R9
+                        self.emit(&[0x0f, 0x85]); // JNZ rem_top
+                        let j_rback = self.code.len();
+                        self.emit_i32(0);
+                        self.patch_rel32(j_rback, rem_top);
+
+                        let done = self.code.len();
+                        self.patch_rel32(j_done, done);
+                        self.patch_rel32(j_skip_rem, done);
+                        self.scopes.pop();
+                        self.simd_loops_vectorized += 1;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        // Case A: Pure 4x-unrolled baseline SSE2 compute reduction loop!
+        if !x86_expr_is_pure_simd_lane(rhs, acc_name)
+            || !x86_expr_has_non_trivial_op(rhs)
+            || self.expr_kind(rhs).is_float() != acc_kind.is_float()
+        {
+            return Ok(false);
+        }
+
+        self.scopes.push(HashMap::new());
+        let vslot = self.alloc_slot(Some(var), idx_kind);
+        let eslot = self.alloc_slot(None, idx_kind);
+        let veslot = self.alloc_slot(None, idx_kind);
+        self.emit_expr(start)?;
+        self.emit_store_slot(vslot);
+        self.emit_expr(end)?;
+        self.emit_store_slot(eslot);
+
+        // Guard: if start >= end -> done
+        self.emit_load_slot(vslot);
+        self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX (start)
+        self.emit_load_slot(eslot);
+        self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
+        self.emit(&[0x0f, jcc_ge]);
+        let j_done = self.code.len();
+        self.emit_i32(0);
+
+        // vec_end = end - ((end - start) & 3)
+        self.emit(&[0x48, 0x89, 0xc2]); // MOV RDX, RAX (end)
+        self.emit(&[0x48, 0x29, 0xca]); // SUB RDX, RCX
+        self.emit(&[0x48, 0x83, 0xe2, 0x03]); // AND RDX, 3
+        self.emit(&[0x48, 0x29, 0xd0]); // SUB RAX, RDX
+        self.emit_store_slot(veslot);
+
+        self.emit(&[0x66, 0x0f, 0xef, 0xe4]); // PXOR XMM4, XMM4
+        self.emit(&[0x66, 0x0f, 0xef, 0xed]); // PXOR XMM5, XMM5
+
+        let vec_top = self.code.len();
+        self.emit_load_slot(vslot);
+        self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX
+        self.emit_load_slot(veslot);
+        self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
+        self.emit(&[0x0f, jcc_ge]);
+        let j_vec_exit = self.code.len();
+        self.emit_i32(0);
+
+        // 4x unrolled lanes packed via baseline SSE2 MOVQ + PUNPCKLQDQ!
+        self.emit_expr(rhs)?;
+        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xd0]); // MOVQ XMM2, RAX
+        self.emit_inc_slot_by_1(vslot);
+
+        self.emit_expr(rhs)?;
+        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xf0]); // MOVQ XMM6, RAX
+        self.emit(&[0x66, 0x0f, 0x6c, 0xd6]); // PUNPCKLQDQ XMM2, XMM6
+        self.emit_inc_slot_by_1(vslot);
+
+        self.emit_expr(rhs)?;
+        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xd8]); // MOVQ XMM3, RAX
+        self.emit_inc_slot_by_1(vslot);
+
+        self.emit_expr(rhs)?;
+        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xf0]); // MOVQ XMM6, RAX
+        self.emit(&[0x66, 0x0f, 0x6c, 0xde]); // PUNPCKLQDQ XMM3, XMM6
+        self.emit_inc_slot_by_1(vslot);
+
+        self.emit_sse2_vec_accum_xmm4_xmm5(rop);
+        let j_vback = self.emit_jmp_placeholder();
+        self.patch_rel32(j_vback, vec_top);
+
+        let vec_done = self.code.len();
+        self.patch_rel32(j_vec_exit, vec_done);
+
+        self.emit_sse2_hreduce_xmm4_xmm5_to_rax(rop);
+        self.emit_sse2_combine_rax_into_slot(acc_slot, rop);
+
+        // Scalar remainder loop (0..3 iterations)
+        let rem_top = self.code.len();
+        self.emit_load_slot(vslot);
+        self.emit(&[0x48, 0x89, 0xc1]);
+        self.emit_load_slot(eslot);
+        self.emit(&[0x48, 0x39, 0xc1]);
+        self.emit(&[0x0f, jcc_ge]);
+        let j_rem_exit = self.code.len();
+        self.emit_i32(0);
+        self.emit_expr(rhs)?;
+        self.emit_sse2_combine_rax_into_slot(acc_slot, rop);
+        self.emit_inc_slot_by_1(vslot);
+        let j_rback = self.emit_jmp_placeholder();
+        self.patch_rel32(j_rback, rem_top);
+
+        let done = self.code.len();
+        self.patch_rel32(j_done, done);
+        self.patch_rel32(j_rem_exit, done);
+        self.scopes.pop();
+        self.simd_loops_vectorized += 1;
+        Ok(true)
     }
 
     fn emit_block_stmts(&mut self, blk: &Block) -> Result<(), String> {
@@ -1885,9 +2251,9 @@ impl X86Emitter {
                             ));
                         }
                     }
-                    LValue::TableField { .. } => {
+                    LValue::TableField { .. } | LValue::Index { .. } => {
                         return Err(
-                            "`x86_64-fast` does not support SoA table field assignment — use `axiom build`"
+                            "`x86_64-fast` does not support unlowered index/table assignment — use `axiom build`"
                                 .into(),
                         );
                     }
@@ -1963,6 +2329,9 @@ impl X86Emitter {
                     body,
                     ..
                 } => {
+                    if self.try_emit_simd_for_range(var, start, end, body)? {
+                        continue;
+                    }
                     let signed =
                         self.expr_kind(start).is_signed() || self.expr_kind(end).is_signed();
                     let kind = if signed {
@@ -1997,6 +2366,9 @@ impl X86Emitter {
                     let end_pos = self.code.len();
                     self.patch_rel32(j_exit, end_pos);
                     self.scopes.pop();
+                }
+                Stmt::ForIn { .. } => {
+                    return Err("unlowered `for-in` in x86_64 backend".into());
                 }
                 Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
                     self.emit_block_stmts(body)?;
@@ -2136,6 +2508,7 @@ impl X86Emitter {
         self.tensor_vars.clear();
         self.kv_vars.clear();
         self.router_vars.clear();
+        self.gguf_vars.clear();
         self.str_vars.clear();
         self.arena_depth = 0;
         self.next_slot = 0;
@@ -2209,6 +2582,9 @@ impl X86Emitter {
                     }
                     "HttpRouter" => {
                         self.router_vars.insert(p.name.clone());
+                    }
+                    "Gguf" => {
+                        self.gguf_vars.insert(p.name.clone());
                     }
                     _ => {}
                 }
@@ -2453,6 +2829,7 @@ impl X86Emitter {
             ("Channel", "new") => self.emit_jit_c_call("axiom_chan_new", &[]),
             ("Net", "http_serve") => self.emit_jit_c_call("axiom_net_http_serve_bg", &exprs),
             ("Net", "http_get") => self.emit_jit_c_call("axiom_net_http_get", &exprs),
+            ("Net", "http_post") => self.emit_jit_c_call("axiom_net_http_post", &exprs),
             ("Tensor", "zeros") => self.emit_jit_c_call("axiom_tensor_zeros", &exprs),
             ("Tensor", "fill") if exprs.len() == 3 => {
                 self.emit_jit_c_call_f64_last("axiom_tensor_fill", &exprs[0..2], exprs[2])
@@ -2461,6 +2838,8 @@ impl X86Emitter {
             ("Tensor", "load_gguf") => self.emit_jit_c_call("axiom_tensor_load_gguf", &exprs),
             ("KvCache", "new") => self.emit_jit_c_call("axiom_kv_new", &exprs),
             ("HttpRouter", "new") => self.emit_jit_c_call("axiom_http_router_new", &[]),
+            ("Gguf", "new") => self.emit_jit_c_call("axiom_gguf_new", &[]),
+            ("Gguf", "open") => self.emit_jit_c_call("axiom_gguf_open", &exprs),
             ("Arena", "freed_bytes") => self.emit_jit_c_call("axiom_arena_freed_bytes", &[]),
             ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
             ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
@@ -2489,7 +2868,9 @@ impl X86Emitter {
                 let sym = match m {
                     "push" => "axiom_vec_push",
                     "get" => "axiom_vec_get",
+                    "get_unchecked" => "axiom_vec_get_unchecked",
                     "set" => "axiom_vec_set",
+                    "set_unchecked" => "axiom_vec_set_unchecked",
                     "len" => "axiom_vec_len",
                     "pop" => "axiom_vec_pop",
                     "sum" => "axiom_vec_sum",
@@ -2501,7 +2882,9 @@ impl X86Emitter {
                 let sym = match m {
                     "push" => "axiom_vec_push",
                     "get" => "axiom_vec_get",
+                    "get_unchecked" => "axiom_vec_get_unchecked",
                     "set" => "axiom_vec_set",
+                    "set_unchecked" => "axiom_vec_set_unchecked",
                     "len" => "axiom_vec_len",
                     "sum" => "axiom_vec_sum_f64",
                     _ => {
@@ -2581,6 +2964,12 @@ impl X86Emitter {
                         "backward_mse" => "axiom_tensor_backward_mse",
                         "linear_backward_w" => "axiom_tensor_linear_backward_w",
                         "save_gguf" => "axiom_tensor_save_gguf",
+                        "quantize_q4" => "axiom_tensor_quantize_q4",
+                        "matmul_q4" => "axiom_tensor_matmul_q4",
+                        "transpose" => "axiom_tensor_transpose",
+                        "silu" => "axiom_tensor_silu",
+                        "rope" => "axiom_tensor_rope",
+                        "argmax" => "axiom_tensor_argmax",
                         _ => {
                             return Err(format!(
                                 "unknown Tensor method `{}.{}` in x86_64 --jit",
@@ -2608,6 +2997,7 @@ impl X86Emitter {
             (r, m) if self.router_vars.contains(r) => {
                 let sym = match m {
                     "route" => "axiom_http_router_route",
+                    "route_method" => "axiom_http_router_route_method",
                     "serve" => "axiom_http_router_serve",
                     _ => {
                         return Err(format!(
@@ -2615,6 +3005,16 @@ impl X86Emitter {
                             r, m
                         ))
                     }
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.gguf_vars.contains(r) => {
+                let sym = match m {
+                    "add_tensor" => "axiom_gguf_add_tensor",
+                    "save" => "axiom_gguf_save",
+                    "count" => "axiom_gguf_count",
+                    "get_tensor" => "axiom_gguf_get_tensor",
+                    _ => return Err(format!("unknown Gguf method `{}.{}` in x86_64 --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
@@ -2751,6 +3151,7 @@ pub fn compile_to_x86_64_fast(
         elf_bytes: elf.len(),
         compile_us: t0.elapsed().as_micros(),
         opt_stats,
+        simd_loops_vectorized: emitter.simd_loops_vectorized,
     })
 }
 
@@ -2797,6 +3198,7 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
         main_kind_tag,
         compile_us: t0.elapsed().as_micros(),
         opt_stats,
+        simd_loops_vectorized: emitter.simd_loops_vectorized,
     })
 }
 
@@ -2874,6 +3276,7 @@ pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
         memo_fn_count: compiled.memo_fn_count,
         inlined_calls: 0,
         fn_cache_hits: 0,
+        simd_loops_vectorized: compiled.simd_loops_vectorized,
     })
 }
 
@@ -2901,4 +3304,22 @@ pub fn jit_run_native(module: &Module) -> Result<Arm64JitResult, String> {
         let _ = module;
         Err("native zero-disk JIT supports Apple Silicon macOS (ARM64) and Linux x86_64".into())
     }
+}
+
+fn x86_expr_is_pure_simd_lane(e: &Expr, acc_name: &str) -> bool {
+    match e {
+        Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) => true,
+        Expr::Var(v, _) => v != acc_name,
+        Expr::Unary { expr, .. } | Expr::Declassify { expr, .. } | Expr::Sanitize { expr, .. } => {
+            x86_expr_is_pure_simd_lane(expr, acc_name)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            x86_expr_is_pure_simd_lane(lhs, acc_name) && x86_expr_is_pure_simd_lane(rhs, acc_name)
+        }
+        _ => false,
+    }
+}
+
+fn x86_expr_has_non_trivial_op(e: &Expr) -> bool {
+    matches!(e, Expr::Binary { .. } | Expr::Unary { .. })
 }

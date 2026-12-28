@@ -177,6 +177,7 @@ pub fn check_module(m: &Module) -> CheckResult {
                     requires: Vec::new(),
                     ensures_bind: None,
                     ensures: Vec::new(),
+                    decreases: None,
                     body: t.body.clone(),
                     span: t.span,
                 };
@@ -553,6 +554,41 @@ impl Checker {
                         }
                         self.lookup_table_field(table, field, &f.name, *tspan)
                     }
+                    LValue::Index {
+                        base,
+                        index,
+                        span: ispan,
+                    } => {
+                        let _ = self.check_expr(index, f, active_tier, env, None, false);
+                        if let Some(vinfo) = env.get(base).cloned() {
+                            if !vinfo.mutable {
+                                self.error(
+                                    "IMMUTABLE_MUTATION",
+                                    &f.name,
+                                    *ispan,
+                                    format!(
+                                        "cannot mutate element of immutable binding '{}'",
+                                        base
+                                    ),
+                                    vec![format!("declare `let mut {} = ...;`", base)],
+                                );
+                            }
+                            match vinfo.ty {
+                                TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
+                                TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
+                                _ => TypeExpr::U64,
+                            }
+                        } else {
+                            self.error(
+                                "UNDEFINED_VAR",
+                                &f.name,
+                                *ispan,
+                                format!("undefined collection '{}' in index assignment", base),
+                                vec![],
+                            );
+                            TypeExpr::U64
+                        }
+                    }
                 };
                 let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
                 if self.arena_depth > 0 && is_heap_handle_ty(&vty) {
@@ -701,6 +737,7 @@ impl Checker {
             Stmt::While {
                 cond,
                 invariants,
+                decreases,
                 body,
                 ..
             } => {
@@ -724,7 +761,65 @@ impl Checker {
                         true,
                     );
                 }
+                if let Some(dec) = decreases {
+                    let dty = self.check_expr(
+                        dec,
+                        f,
+                        active_tier,
+                        &mut env.clone(),
+                        Some(&TypeExpr::U64),
+                        true,
+                    );
+                    if !dty.is_numeric() {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            dec.span(),
+                            format!(
+                                "loop `decreases` measure must be numeric, found {}",
+                                dty.display()
+                            ),
+                            vec![],
+                        );
+                    }
+                }
                 let mut body_env = env.clone();
+                self.check_block(body, f, active_tier, &mut body_env, None);
+            }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                let ity = self.check_expr(iter, f, active_tier, env, None, false);
+                let elem_ty = match ity {
+                    TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
+                    TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
+                    TypeExpr::Named(ref n) if n == "Vec" => TypeExpr::U64,
+                    _ => {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            iter.span(),
+                            format!(
+                                "`for {} in ...` requires Vec/Vec<f64>/Vec<str>, found {}",
+                                var,
+                                ity.display()
+                            ),
+                            vec![],
+                        );
+                        TypeExpr::U64
+                    }
+                };
+                let mut body_env = env.clone();
+                body_env.insert(
+                    var.clone(),
+                    VarInfo {
+                        ty: elem_ty,
+                        mutable: false,
+                        linear: false,
+                        moved: false,
+                        moved_line: None,
+                    },
+                );
                 self.check_block(body, f, active_tier, &mut body_env, None);
             }
             Stmt::ForRange {
@@ -1100,18 +1195,54 @@ impl Checker {
                 self.lookup_field_type(&bty, field, &f.name, *span)
             }
             Expr::TableIndex { table, key, span } => {
-                if !in_contract {
-                    self.check_effect_and_tier_for_table(table, f, active_tier, *span);
+                if self.tables.contains_key(table) {
+                    if !in_contract {
+                        self.check_effect_and_tier_for_table(table, f, active_tier, *span);
+                    }
+                    let _kty = self.check_expr(
+                        key,
+                        f,
+                        active_tier,
+                        env,
+                        Some(&TypeExpr::Key(table.clone())),
+                        in_contract,
+                    );
+                    TypeExpr::Named(table.clone())
+                } else if let Some(vinfo) = env.get(table).cloned() {
+                    let _kty = self.check_expr(key, f, active_tier, env, None, in_contract);
+                    match vinfo.ty {
+                        TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
+                        TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
+                        TypeExpr::Named(ref n)
+                            if matches!(n.as_str(), "Vec" | "Map" | "Map<str,u64>") =>
+                        {
+                            TypeExpr::U64
+                        }
+                        other => {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!("cannot index value of type {}", other.display()),
+                                vec![],
+                            );
+                            TypeExpr::U64
+                        }
+                    }
+                } else {
+                    if !in_contract {
+                        self.check_effect_and_tier_for_table(table, f, active_tier, *span);
+                    }
+                    let _kty = self.check_expr(
+                        key,
+                        f,
+                        active_tier,
+                        env,
+                        Some(&TypeExpr::Key(table.clone())),
+                        in_contract,
+                    );
+                    TypeExpr::Named(table.clone())
                 }
-                let _kty = self.check_expr(
-                    key,
-                    f,
-                    active_tier,
-                    env,
-                    Some(&TypeExpr::Key(table.clone())),
-                    in_contract,
-                );
-                TypeExpr::Named(table.clone())
             }
             Expr::StructLit { name, fields, span } => {
                 if let Some(sdef) = self.structs.get(name).cloned() {
@@ -1599,7 +1730,7 @@ impl Checker {
                         match method.as_str() {
                             "send" => TypeExpr::Unit,
                             "node_id" | "http_serve" => TypeExpr::U64,
-                            "http_get" => TypeExpr::Tainted(Box::new(TypeExpr::Str)),
+                            "http_get" | "http_post" => TypeExpr::Tainted(Box::new(TypeExpr::Str)),
                             _ => TypeExpr::U64,
                         }
                     }
@@ -1808,6 +1939,15 @@ impl Checker {
                         }
                         TypeExpr::Named("HttpRouter".into())
                     }
+                    "Gguf" => {
+                        if method == "open" {
+                            self.require_effect("Fs", f, *span);
+                        }
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        TypeExpr::Named("Gguf".into())
+                    }
                     "Arena" => {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
@@ -1842,8 +1982,10 @@ impl Checker {
                                     );
                                 }
                                 return match method.as_str() {
-                                    "push" | "set" => TypeExpr::Unit,
-                                    "get" | "len" | "pop" | "sum" | "fold" => TypeExpr::U64,
+                                    "push" | "set" | "set_unchecked" => TypeExpr::Unit,
+                                    "get" | "get_unchecked" | "len" | "pop" | "sum" | "fold" => {
+                                        TypeExpr::U64
+                                    }
                                     "map" | "filter" => TypeExpr::Named("Vec".into()),
                                     _ => {
                                         self.error(
@@ -1920,8 +2062,8 @@ impl Checker {
                                     );
                                 }
                                 return match method.as_str() {
-                                    "push" | "set" => TypeExpr::Unit,
-                                    "get" | "sum" => TypeExpr::F64,
+                                    "push" | "set" | "set_unchecked" => TypeExpr::Unit,
+                                    "get" | "get_unchecked" | "sum" => TypeExpr::F64,
                                     "len" => TypeExpr::U64,
                                     _ => {
                                         self.error(
@@ -2054,12 +2196,13 @@ impl Checker {
                                     );
                                 }
                                 return match method.as_str() {
-                                    "rows" | "cols" => TypeExpr::U64,
+                                    "rows" | "cols" | "argmax" => TypeExpr::U64,
                                     "save_gguf" => TypeExpr::Bool,
                                     "get" | "sum" | "mse_loss" => TypeExpr::F64,
                                     "set" | "sgd_step" => TypeExpr::Unit,
                                     "add" | "matmul" | "gelu" | "softmax" | "rmsnorm"
-                                    | "backward_mse" | "linear_backward_w" => {
+                                    | "backward_mse" | "linear_backward_w" | "quantize_q4"
+                                    | "matmul_q4" | "transpose" | "silu" | "rope" => {
                                         TypeExpr::Named("Tensor".into())
                                     }
                                     _ => {
@@ -2101,6 +2244,37 @@ impl Checker {
                                     }
                                 };
                             }
+                            if vinfo.ty == TypeExpr::Named("Gguf".into()) {
+                                if method == "save" {
+                                    self.require_effect("Fs", f, *span);
+                                }
+                                for a in args {
+                                    self.check_expr(
+                                        &a.expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        None,
+                                        in_contract,
+                                    );
+                                }
+                                return match method.as_str() {
+                                    "add_tensor" => TypeExpr::Unit,
+                                    "save" => TypeExpr::Bool,
+                                    "count" => TypeExpr::U64,
+                                    "get_tensor" => TypeExpr::Named("Tensor".into()),
+                                    _ => {
+                                        self.error(
+                                            "UNKNOWN_METHOD",
+                                            &f.name,
+                                            *span,
+                                            format!("Gguf has no method '{}'", method),
+                                            vec![],
+                                        );
+                                        TypeExpr::Unit
+                                    }
+                                };
+                            }
                             if vinfo.ty == TypeExpr::Named("HttpRouter".into()) {
                                 if method == "serve" {
                                     self.require_effect("Net", f, *span);
@@ -2116,7 +2290,7 @@ impl Checker {
                                     );
                                 }
                                 return match method.as_str() {
-                                    "route" => TypeExpr::Unit,
+                                    "route" | "route_method" => TypeExpr::Unit,
                                     "serve" => TypeExpr::U64,
                                     _ => {
                                         self.error(
@@ -2666,6 +2840,7 @@ impl Checker {
                     requires: Vec::new(),
                     ensures_bind: None,
                     ensures: Vec::new(),
+                    decreases: None,
                     body: Block {
                         stmts: Vec::new(),
                         tail: None,
@@ -2726,19 +2901,40 @@ impl Checker {
                     TypeExpr::Str
                 }
             }
+            Expr::VecLit { elems, .. } => {
+                let mut elem_ty: Option<TypeExpr> = None;
+                for el in elems {
+                    let t = self.check_expr(el, f, active_tier, env, None, in_contract);
+                    if elem_ty.is_none() {
+                        elem_ty = Some(t);
+                    }
+                }
+                match elem_ty {
+                    Some(TypeExpr::F64) => TypeExpr::Named("Vec<f64>".into()),
+                    Some(TypeExpr::Str) => TypeExpr::Named("Vec<str>".into()),
+                    _ => {
+                        if let Some(TypeExpr::Named(n)) = expected {
+                            if n == "Vec<f64>" || n == "Vec<str>" {
+                                return TypeExpr::Named(n.clone());
+                            }
+                        }
+                        TypeExpr::Named("Vec".into())
+                    }
+                }
+            }
         }
     }
 
     fn expr_arena_depth(&self, e: &Expr) -> usize {
         match e {
             Expr::Var(n, _) => self.arena_vars.get(n).copied().unwrap_or(0),
-            Expr::FormatStr { .. } => self.arena_depth,
+            Expr::FormatStr { .. } | Expr::VecLit { .. } => self.arena_depth,
             Expr::MethodCall {
                 receiver, method, ..
             } => {
                 if matches!(
                     receiver.as_str(),
-                    "Vec" | "Map" | "StrMap" | "Tensor" | "KvCache" | "HttpRouter"
+                    "Vec" | "Map" | "StrMap" | "Tensor" | "KvCache" | "HttpRouter" | "Gguf"
                 ) || (receiver == "Str" && method == "concat")
                 {
                     self.arena_depth
@@ -2934,7 +3130,14 @@ impl Checker {
                 } => {
                     self.check_spawn_expr_races(value, outer_vars, inner_vars, env, fn_name);
                     match target {
-                        LValue::Var(v, _) | LValue::Field { base: v, .. } => {
+                        LValue::Var(v, _)
+                        | LValue::Field { base: v, .. }
+                        | LValue::Index { base: v, .. } => {
+                            if let LValue::Index { index, .. } = target {
+                                self.check_spawn_expr_races(
+                                    index, outer_vars, inner_vars, env, fn_name,
+                                );
+                            }
                             if outer_vars.contains(v) && !inner_vars.contains(v) {
                                 self.error(
                                     "DATA_RACE_SPAWN_SHARED_MUT",
@@ -3119,7 +3322,14 @@ impl Checker {
                 } => {
                     self.check_par_for_expr_races(value, outer_vars, inner_vars, fn_name);
                     match target {
-                        LValue::Var(v, _) | LValue::Field { base: v, .. } => {
+                        LValue::Var(v, _)
+                        | LValue::Field { base: v, .. }
+                        | LValue::Index { base: v, .. } => {
+                            if let LValue::Index { index, .. } = target {
+                                self.check_par_for_expr_races(
+                                    index, outer_vars, inner_vars, fn_name,
+                                );
+                            }
                             if outer_vars.contains(v) && !inner_vars.contains(v) {
                                 self.error(
                                     "DATA_RACE_SHARED_MUT",
@@ -3301,6 +3511,10 @@ impl Checker {
                     LValue::Var(v, _) | LValue::Field { base: v, .. } => {
                         writes.insert(v.clone());
                     }
+                    LValue::Index { base: v, index, .. } => {
+                        writes.insert(v.clone());
+                        self.collect_expr_rw(index, writes, reads);
+                    }
                     LValue::TableField { table, key, .. } => {
                         writes.insert(format!("table:{}", table));
                         self.collect_expr_rw(key, writes, reads);
@@ -3339,6 +3553,12 @@ impl Checker {
             } => {
                 self.collect_expr_rw(start, writes, reads);
                 self.collect_expr_rw(end, writes, reads);
+                for st in &body.stmts {
+                    self.collect_stmt_rw(st, writes, reads);
+                }
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                self.collect_expr_rw(iter, writes, reads);
                 for st in &body.stmts {
                     self.collect_stmt_rw(st, writes, reads);
                 }
@@ -3439,6 +3659,7 @@ fn is_heap_handle_ty(ty: &TypeExpr) -> bool {
                 | "Tensor"
                 | "KvCache"
                 | "HttpRouter"
+                | "Gguf"
         ),
         _ => false,
     }
