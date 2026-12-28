@@ -1421,7 +1421,17 @@ fn main() -> u64 uses { Console } {
 "#;
     let sb_path = dir.join("spawn_branch.ax");
     fs::write(&sb_path, spawn_branch_src).unwrap();
-    for mode in ["interp", "jit", "llvm"] {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    let modes: &[&str] = &["interp", "jit", "llvm"];
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    let modes: &[&str] = &["interp", "llvm"];
+    for &mode in modes {
         let out = if mode == "interp" {
             Command::new(env!("CARGO_BIN_EXE_axiom"))
                 .args(["run", sb_path.to_str().unwrap()])
@@ -1483,7 +1493,7 @@ fn main() -> u64 uses { Console } {
 "#;
     let si_path = dir.join("spawn_inner.ax");
     fs::write(&si_path, spawn_inner_src).unwrap();
-    for mode in ["interp", "jit", "llvm"] {
+    for &mode in modes {
         let out = if mode == "interp" {
             Command::new(env!("CARGO_BIN_EXE_axiom"))
                 .args(["run", si_path.to_str().unwrap()])
@@ -1536,16 +1546,22 @@ fn main() -> u64 {
 "#;
     let div_path = dir.join("div_match.ax");
     fs::write(&div_path, div_src).unwrap();
-    let j = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .args(["run", div_path.to_str().unwrap(), "--jit"])
-        .output()
-        .unwrap();
-    assert!(j.status.success(), "div_match jit failed: {:?}", j);
-    assert!(
-        String::from_utf8_lossy(&j.stdout).contains("=> 11219899"),
-        "div_match jit wrong output: {}",
-        String::from_utf8_lossy(&j.stdout)
-    );
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let j = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .args(["run", div_path.to_str().unwrap(), "--jit"])
+            .output()
+            .unwrap();
+        assert!(j.status.success(), "div_match jit failed: {:?}", j);
+        assert!(
+            String::from_utf8_lossy(&j.stdout).contains("=> 11219899"),
+            "div_match jit wrong output: {}",
+            String::from_utf8_lossy(&j.stdout)
+        );
+    }
     let div_bin = dir.join("div_match_bin");
     let b = Command::new(env!("CARGO_BIN_EXE_axiom"))
         .args([
@@ -1676,116 +1692,120 @@ fn r2_rejects_spawn_sanitize_uaf_match_bind_dup_and_stdlib_hijack() {
 
 #[test]
 fn r2_arm64_enum_cache_invalidation_and_x86_f64_vec_index() {
-    let base = std::env::temp_dir().join(format!("axiom-r2-cache-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let base = std::env::temp_dir().join(format!("axiom-r2-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
 
-    // Review C P0: enum variant reorder, insertion, and payload type change while keeping the
-    // enum-reading function text identical so only the enum layout fingerprint invalidates cache.
-    let pairs: &[(&str, &str, &str, &str, &str)] = &[
-        (
-            "reorder",
-            r#"module demo
+        // Review C P0: enum variant reorder, insertion, and payload type change while keeping the
+        // enum-reading function text identical so only the enum layout fingerprint invalidates cache.
+        let pairs: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "reorder",
+                r#"module demo
 enum Color { Red, Blue, }
 fn pick(c: Color, n: u64) -> u64 { if n > 0 { return pick(c, n - 1); } match c { Color.Red(r) => 111, Color.Blue(b) => 222, } }
 fn main() -> u64 { pick(Color.Red, 3) }"#,
-            r#"module demo
+                r#"module demo
 enum Color { Blue, Red, }
 fn pick(c: Color, n: u64) -> u64 { if n > 0 { return pick(c, n - 1); } match c { Color.Red(r) => 111, Color.Blue(b) => 222, } }
 fn main() -> u64 { pick(Color.Red, 4) }"#,
-            "=> 111",
-            "[Axiom ARM64 Fast] 111",
-        ),
-        (
-            "insert",
-            r#"module demo
+                "=> 111",
+                "[Axiom ARM64 Fast] 111",
+            ),
+            (
+                "insert",
+                r#"module demo
 enum Op { Add, Mul, }
 fn ev(o: Op, a: u64, b: u64, n: u64) -> u64 { if n > 0 { return ev(o, a, b, n - 1); } match o { Op.Add => a + b, Op.Mul => a * b, _ => 0, } }
 fn main() -> u64 { ev(Op.Add, 6, 7, 1) }"#,
-            r#"module demo
+                r#"module demo
 enum Op { Neg, Add, Mul, }
 fn ev(o: Op, a: u64, b: u64, n: u64) -> u64 { if n > 0 { return ev(o, a, b, n - 1); } match o { Op.Add => a + b, Op.Mul => a * b, _ => 0, } }
 fn main() -> u64 { ev(Op.Mul, 6, 7, 1) }"#,
-            "=> 42",
-            "[Axiom ARM64 Fast] 42",
-        ),
-        (
-            "payload",
-            r#"module demo
+                "=> 42",
+                "[Axiom ARM64 Fast] 42",
+            ),
+            (
+                "payload",
+                r#"module demo
 enum M { V { x: u64 }, None, }
 fn conv(m: M, n: u64) -> f64 { if n > 0 { return conv(m, n - 1); } match m { M.V(s) => s.x * 1.0, M.None => 0.0, } }
 fn main() -> f64 { conv(M.V { x: 7 }, 3) }"#,
-            r#"module demo
+                r#"module demo
 enum M { V { x: f64 }, None, }
 fn conv(m: M, n: u64) -> f64 { if n > 0 { return conv(m, n - 1); } match m { M.V(s) => s.x * 1.0, M.None => 0.0, } }
 fn main() -> f64 { conv(M.V { x: 7.5 }, 3) }"#,
-            "=> 7.500000",
-            "[Axiom ARM64 Fast] 7.50",
-        ),
-    ];
+                "=> 7.500000",
+                "[Axiom ARM64 Fast] 7.50",
+            ),
+        ];
 
-    for (tag, src1, src2, expected_jit, expected_fast) in pairs {
-        for mode in ["jit", "fast"] {
-            let td = base.join(format!("{tag}_{mode}"));
-            fs::create_dir_all(&td).unwrap();
-            let f1 = td.join("v1.ax");
-            let f2 = td.join("v2.ax");
-            fs::write(&f1, src1).unwrap();
-            fs::write(&f2, src2).unwrap();
-            if mode == "jit" {
-                let o1 = Command::new(env!("CARGO_BIN_EXE_axiom"))
-                    .env("TMPDIR", &td)
-                    .args(["run", f1.to_str().unwrap(), "--jit"])
-                    .output()
-                    .unwrap();
-                assert!(o1.status.success(), "{tag} v1 jit failed: {:?}", o1);
-                let o2 = Command::new(env!("CARGO_BIN_EXE_axiom"))
-                    .env("TMPDIR", &td)
-                    .args(["run", f2.to_str().unwrap(), "--jit"])
-                    .output()
-                    .unwrap();
-                assert!(o2.status.success(), "{tag} v2 jit failed: {:?}", o2);
-                let s2 = String::from_utf8_lossy(&o2.stdout);
-                assert!(
-                    s2.trim_end().ends_with(expected_jit),
-                    "{tag} v2 jit stale cache! expected suffix {expected_jit}, got:\n{s2}"
-                );
-            } else {
-                let b1 = td.join("b1");
-                let b2 = td.join("b2");
-                let c1 = Command::new(env!("CARGO_BIN_EXE_axiom"))
-                    .env("TMPDIR", &td)
-                    .args([
-                        "build",
-                        f1.to_str().unwrap(),
-                        "--fast",
-                        "-o",
-                        b1.to_str().unwrap(),
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(c1.status.success(), "{tag} v1 fast failed: {:?}", c1);
-                let c2 = Command::new(env!("CARGO_BIN_EXE_axiom"))
-                    .env("TMPDIR", &td)
-                    .args([
-                        "build",
-                        f2.to_str().unwrap(),
-                        "--fast",
-                        "-o",
-                        b2.to_str().unwrap(),
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(c2.status.success(), "{tag} v2 fast failed: {:?}", c2);
-                let r2 = Command::new(&b2).output().unwrap();
-                assert!(r2.status.success());
-                let s2 = String::from_utf8_lossy(&r2.stdout);
-                assert!(
-                    s2.trim_end().ends_with(expected_fast),
-                    "{tag} v2 fast stale cache! expected suffix {expected_fast}, got:\n{s2}"
-                );
+        for (tag, src1, src2, expected_jit, expected_fast) in pairs {
+            for mode in ["jit", "fast"] {
+                let td = base.join(format!("{tag}_{mode}"));
+                fs::create_dir_all(&td).unwrap();
+                let f1 = td.join("v1.ax");
+                let f2 = td.join("v2.ax");
+                fs::write(&f1, src1).unwrap();
+                fs::write(&f2, src2).unwrap();
+                if mode == "jit" {
+                    let o1 = Command::new(env!("CARGO_BIN_EXE_axiom"))
+                        .env("TMPDIR", &td)
+                        .args(["run", f1.to_str().unwrap(), "--jit"])
+                        .output()
+                        .unwrap();
+                    assert!(o1.status.success(), "{tag} v1 jit failed: {:?}", o1);
+                    let o2 = Command::new(env!("CARGO_BIN_EXE_axiom"))
+                        .env("TMPDIR", &td)
+                        .args(["run", f2.to_str().unwrap(), "--jit"])
+                        .output()
+                        .unwrap();
+                    assert!(o2.status.success(), "{tag} v2 jit failed: {:?}", o2);
+                    let s2 = String::from_utf8_lossy(&o2.stdout);
+                    assert!(
+                        s2.trim_end().ends_with(expected_jit),
+                        "{tag} v2 jit stale cache! expected suffix {expected_jit}, got:\n{s2}"
+                    );
+                } else {
+                    let b1 = td.join("b1");
+                    let b2 = td.join("b2");
+                    let c1 = Command::new(env!("CARGO_BIN_EXE_axiom"))
+                        .env("TMPDIR", &td)
+                        .args([
+                            "build",
+                            f1.to_str().unwrap(),
+                            "--fast",
+                            "-o",
+                            b1.to_str().unwrap(),
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(c1.status.success(), "{tag} v1 fast failed: {:?}", c1);
+                    let c2 = Command::new(env!("CARGO_BIN_EXE_axiom"))
+                        .env("TMPDIR", &td)
+                        .args([
+                            "build",
+                            f2.to_str().unwrap(),
+                            "--fast",
+                            "-o",
+                            b2.to_str().unwrap(),
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(c2.status.success(), "{tag} v2 fast failed: {:?}", c2);
+                    let r2 = Command::new(&b2).output().unwrap();
+                    assert!(r2.status.success());
+                    let s2 = String::from_utf8_lossy(&r2.stdout);
+                    assert!(
+                        s2.trim_end().ends_with(expected_fast),
+                        "{tag} v2 fast stale cache! expected suffix {expected_fast}, got:\n{s2}"
+                    );
+                }
             }
         }
+        let _ = fs::remove_dir_all(&base);
     }
 
     // Review C P1-a: x86_64 JIT build succeeds with f64 Vec.get / Vec.set index coercion
@@ -1803,8 +1823,6 @@ fn main() -> u64 {
     let compiled = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&x86_m)
         .expect("x86_64 JIT build must succeed with f64 Vec index coercion");
     assert!(!compiled.bytes.is_empty());
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -2018,14 +2036,25 @@ fn main() -> u64 uses { Console } {
     for (tag, src, jit_suffix, llvm_suffix) in div_cases {
         let p = dir.join(format!("{tag}.ax"));
         fs::write(&p, src).unwrap();
-        let j = Command::new(env!("CARGO_BIN_EXE_axiom"))
-            .env("TMPDIR", &dir)
-            .args(["run", p.to_str().unwrap(), "--jit"])
-            .output()
-            .unwrap();
-        assert!(j.status.success(), "{tag} jit failed: {:?}", j);
-        let js = String::from_utf8_lossy(&j.stdout);
-        assert!(js.trim_end().ends_with(jit_suffix), "{tag} jit:\n{js}");
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        {
+            let j = Command::new(env!("CARGO_BIN_EXE_axiom"))
+                .env("TMPDIR", &dir)
+                .args(["run", p.to_str().unwrap(), "--jit"])
+                .output()
+                .unwrap();
+            assert!(j.status.success(), "{tag} jit failed: {:?}", j);
+            let js = String::from_utf8_lossy(&j.stdout);
+            assert!(js.trim_end().ends_with(jit_suffix), "{tag} jit:\n{js}");
+        }
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        )))]
+        let _ = jit_suffix;
         let bin = dir.join(format!("{tag}_bin"));
         let b = Command::new(env!("CARGO_BIN_EXE_axiom"))
             .args([
@@ -2114,20 +2143,26 @@ fn main() -> u64 uses { Console } {
         "mk 1", "peek 1", "mid", "peek 1", "peek 1", "mk 10", "drop 10", "mk 30", "drop 30",
         "drop 1",
     ];
-    let sj = Command::new(env!("CARGO_BIN_EXE_axiom"))
-        .env("TMPDIR", &dir)
-        .args(["run", soa_path.to_str().unwrap(), "--jit"])
-        .output()
-        .unwrap();
-    assert!(sj.status.success(), "soa jit failed: {:?}", sj);
-    let sjs = String::from_utf8_lossy(&sj.stdout);
-    let sj_lines: Vec<&str> = sjs
-        .lines()
-        .filter(|l| !l.contains("[Axiom Native Zero-Disk JIT"))
-        .map(str::trim)
-        .collect();
-    assert_eq!(sj_lines, expected_soa, "soa jit:\n{sjs}");
-    assert!(sjs.trim_end().ends_with("=> 45"), "soa jit val:\n{sjs}");
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let sj = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .env("TMPDIR", &dir)
+            .args(["run", soa_path.to_str().unwrap(), "--jit"])
+            .output()
+            .unwrap();
+        assert!(sj.status.success(), "soa jit failed: {:?}", sj);
+        let sjs = String::from_utf8_lossy(&sj.stdout);
+        let sj_lines: Vec<&str> = sjs
+            .lines()
+            .filter(|l| !l.contains("[Axiom Native Zero-Disk JIT"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(sj_lines, expected_soa, "soa jit:\n{sjs}");
+        assert!(sjs.trim_end().ends_with("=> 45"), "soa jit val:\n{sjs}");
+    }
 
     let soa_bin = dir.join("soa_drop_bin");
     let sb = Command::new(env!("CARGO_BIN_EXE_axiom"))

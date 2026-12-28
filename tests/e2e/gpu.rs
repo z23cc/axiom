@@ -351,11 +351,11 @@ fn v13_ologn_matrix_fast_pow_step_s_madd_csel_disk_cache_and_metal_f16_relu() {
     // 2nd compile MUST hit persistent CSG machine-code cache + disk cache file exists!
     let r2 = compile_to_arm64_fast(&m, &out_bin).expect("second v13 fast compile");
     assert!(r2.fn_cache_hits >= 5, "got {}", r2.fn_cache_hits);
+    let cache_path = axiom::codegen_arm64::fn_cache_disk_path();
     assert!(
-        std::env::temp_dir()
-            .join("axiom_v30b_a64_fn_cache.bin")
-            .exists(),
-        "expected persistent disk fn machine-code cache"
+        cache_path.exists(),
+        "expected persistent disk fn machine-code cache at {}",
+        cache_path.display()
     );
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

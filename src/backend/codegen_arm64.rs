@@ -119,7 +119,7 @@ struct CachedFnCode {
     ssa_f64_ops: u32,
 }
 
-fn fn_cache_disk_path() -> PathBuf {
+pub fn fn_cache_disk_path() -> PathBuf {
     std::env::temp_dir().join("axiom_v38_ssa_a64_fn_cache.bin")
 }
 
