@@ -90,9 +90,10 @@ fn load_file_recursive(
             load_file_recursive(dep_entry, visited, files)?;
         } else if let Some(src) = crate::stdlib::module_source(imp) {
             if !files.contains_key(imp) {
-                let module = parse_module(src).map_err(|e| {
+                let mut module = parse_module(src).map_err(|e| {
                     format!("invalid standard library module {}: {}", imp, e.message)
                 })?;
+                crate::stdlib::stamp_stdlib_origin(&mut module, imp, imp != "std_ffi");
                 files.insert(
                     imp.clone(),
                     (

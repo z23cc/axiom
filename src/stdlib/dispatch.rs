@@ -1,4 +1,4 @@
-use super::{Handle, Resource};
+use super::ForeignPtr;
 use crate::{
     ast::Module,
     backend::jit_rt,
@@ -8,27 +8,6 @@ use std::{
     collections::BTreeMap,
     ffi::{c_void, CStr, CString},
 };
-
-// Json.get_* uses the same fast field scanner on all execution paths.
-// The compiler's protocol parser lives in util::json.
-pub(crate) fn json_field(method: &str, args: &[Value]) -> Value {
-    let arg = |i: usize| match args.get(i) {
-        Some(Value::Str(s)) => CString::new(s.as_str()).unwrap_or_default(),
-        _ => CString::default(),
-    };
-    let (doc, key) = (arg(0), arg(1));
-    if method == "get_u64" {
-        return Value::U64(unsafe { jit_rt::axiom_json_get_u64(doc.as_ptr(), key.as_ptr()) });
-    }
-    let text = unsafe { jit_rt::axiom_json_get_str(doc.as_ptr(), key.as_ptr()) };
-    Value::Str(if text.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(text) }
-            .to_string_lossy()
-            .into_owned()
-    })
-}
 
 #[derive(Default)]
 pub(crate) struct Resources {
@@ -49,324 +28,381 @@ impl Resources {
             .or_default()
             .push((method, path, handler));
     }
+
     pub(crate) fn remove_router(&mut self, router: usize) {
         self.router_static_routes.remove(&router);
         self.router_fn_routes.remove(&router);
     }
-    pub(crate) fn invoke(
-        &mut self,
-        handle: &Handle,
-        method: &str,
-        eval_args: &[Value],
-        module: &Module,
-        world: &mut VirtualWorld,
-    ) -> Result<Value, RuntimeFault> {
-        let rp = handle.addr();
-        let p = rp as *mut c_void;
-        match handle.kind() {
-            Resource::KvCache => match method {
-                "append" => {
-                    let kt = match eval_args.first() {
-                        Some(Value::TensorPtr(tp)) => *tp as *mut c_void,
-                        _ => std::ptr::null_mut(),
-                    };
-                    let vt = match eval_args.get(1) {
-                        Some(Value::TensorPtr(tp)) => *tp as *mut c_void,
-                        _ => std::ptr::null_mut(),
-                    };
-                    unsafe { jit_rt::axiom_kv_append(p, kt, vt) };
-                    Ok(Value::Unit)
-                }
-                "len" => Ok(Value::U64(unsafe { jit_rt::axiom_kv_len(p) })),
-                "attend" => {
-                    let qt = match eval_args.first() {
-                        Some(Value::TensorPtr(tp)) => *tp as *mut c_void,
-                        _ => std::ptr::null_mut(),
-                    };
-                    Ok(Value::TensorPtr(unsafe {
-                        jit_rt::axiom_kv_attend(p, qt) as usize
-                    }))
-                }
-                _ => Err(RuntimeFault::RuntimeError(format!(
-                    "unknown KvCache method '{}'",
-                    method
-                ))),
-            },
-            Resource::HttpRouter => match method {
-                "route" => {
-                    let path = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "/",
-                    };
-                    let body = match eval_args.get(1) {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    self.router_static_routes.entry(rp).or_default().push((
-                        "GET".to_string(),
-                        path.to_string(),
-                        body.to_string(),
-                    ));
-                    let cp = CString::new(path).unwrap_or_default();
-                    let cb = CString::new(body).unwrap_or_default();
-                    unsafe { jit_rt::axiom_http_router_route(p, cp.as_ptr(), cb.as_ptr()) };
-                    Ok(Value::Unit)
-                }
-                "route_method" => {
-                    let m = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "GET",
-                    };
-                    let path = match eval_args.get(1) {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "/",
-                    };
-                    let body = match eval_args.get(2) {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    self.router_static_routes.entry(rp).or_default().push((
-                        m.to_string(),
-                        path.to_string(),
-                        body.to_string(),
-                    ));
-                    let cm = CString::new(m).unwrap_or_default();
-                    let cp = CString::new(path).unwrap_or_default();
-                    let cb = CString::new(body).unwrap_or_default();
-                    unsafe {
-                        jit_rt::axiom_http_router_route_method(
-                            p,
-                            cm.as_ptr(),
-                            cp.as_ptr(),
-                            cb.as_ptr(),
-                        )
-                    };
-                    Ok(Value::Unit)
-                }
-                "serve" | "serve_async" => {
-                    let port = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                    if let Some(fn_routes) = self.router_fn_routes.get(&rp).cloned() {
-                        if !fn_routes.is_empty() {
-                            let static_routes = self
-                                .router_static_routes
-                                .get(&rp)
-                                .cloned()
-                                .unwrap_or_default();
-                            let mod_arc = std::sync::Arc::new(module.clone());
-                            let seed = world.seed;
-                            let bound = serve_interpreter_dynamic_router(
-                                port as u16,
-                                mod_arc,
-                                seed,
-                                fn_routes,
-                                static_routes,
-                            )?;
-                            return Ok(Value::U64(bound as u64));
-                        }
-                    }
-                    Ok(Value::U64(unsafe {
-                        if method == "serve_async" {
-                            jit_rt::axiom_http_router_serve_async(p, port)
-                        } else {
-                            jit_rt::axiom_http_router_serve(p, port)
-                        }
-                    }))
-                }
-                _ => Err(RuntimeFault::RuntimeError(format!(
-                    "unknown HttpRouter method '{}'",
-                    method
-                ))),
-            },
-            Resource::Gguf => match method {
-                "add_tensor" => {
-                    let nm = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "w",
-                    };
-                    let tp = match eval_args.get(1) {
-                        Some(Value::TensorPtr(t)) => *t as *mut c_void,
-                        _ => std::ptr::null_mut(),
-                    };
-                    let cnm = CString::new(nm).unwrap_or_default();
-                    unsafe { jit_rt::axiom_gguf_add_tensor(p, cnm.as_ptr(), tp) };
-                    Ok(Value::Unit)
-                }
-                "add_q4_tensor" => {
-                    let nm = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "w",
-                    };
-                    let tp = match eval_args.get(1) {
-                        Some(Value::TensorPtr(t)) => *t as *mut c_void,
-                        _ => std::ptr::null_mut(),
-                    };
-                    let cnm = CString::new(nm).unwrap_or_default();
-                    unsafe { jit_rt::axiom_gguf_add_q4_tensor(p, cnm.as_ptr(), tp) };
-                    Ok(Value::Unit)
-                }
-                "set_meta_u64" => {
-                    let k = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    let v = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                    let ck = CString::new(k).unwrap_or_default();
-                    unsafe { jit_rt::axiom_gguf_set_meta_u64(p, ck.as_ptr(), v) };
-                    Ok(Value::Unit)
-                }
-                "get_meta_u64" => {
-                    let k = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    let ck = CString::new(k).unwrap_or_default();
-                    Ok(Value::U64(unsafe {
-                        jit_rt::axiom_gguf_get_meta_u64(p, ck.as_ptr())
-                    }))
-                }
-                "save" => {
-                    let path = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    let cp = CString::new(path).unwrap_or_default();
-                    let ok = unsafe { jit_rt::axiom_gguf_save(p, cp.as_ptr()) };
-                    Ok(Value::Bool(ok != 0))
-                }
-                "count" => Ok(Value::U64(unsafe { jit_rt::axiom_gguf_count(p) })),
-                "get_tensor" => {
-                    let nm = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    let cnm = CString::new(nm).unwrap_or_default();
-                    Ok(Value::TensorPtr(unsafe {
-                        jit_rt::axiom_gguf_get_tensor(p, cnm.as_ptr()) as usize
-                    }))
-                }
-                _ => Err(RuntimeFault::RuntimeError(format!(
-                    "unknown Gguf method '{}'",
-                    method
-                ))),
-            },
-            Resource::JsonDoc => match method {
-                "is_valid" => Ok(Value::Bool(unsafe {
-                    jit_rt::axiom_json_doc_is_valid(p) != 0
-                })),
-                "len" => Ok(Value::U64(unsafe { jit_rt::axiom_json_doc_len(p) })),
-                "has" => {
-                    let key = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    let ck = CString::new(key).unwrap_or_default();
-                    Ok(Value::Bool(unsafe {
-                        jit_rt::axiom_json_doc_has(p, ck.as_ptr()) != 0
-                    }))
-                }
-                "get_u64" => {
-                    let key = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    let ck = CString::new(key).unwrap_or_default();
-                    Ok(Value::U64(unsafe {
-                        jit_rt::axiom_json_doc_get_u64(p, ck.as_ptr())
-                    }))
-                }
-                "get_str" => {
-                    let key = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    let ck = CString::new(key).unwrap_or_default();
-                    let out = unsafe {
-                        // Copy directly into Rust storage while the document is live.
-                        unsafe extern "C" {
-                            fn ax_json_doc_borrow_str(
-                                dp: *mut c_void,
-                                key: *const std::ffi::c_char,
-                            ) -> *const std::ffi::c_char;
-                        }
-                        let ptr = ax_json_doc_borrow_str(p, ck.as_ptr());
-                        if ptr.is_null() {
-                            String::new()
-                        } else {
-                            CStr::from_ptr(ptr).to_string_lossy().into_owned()
-                        }
-                    };
-                    Ok(Value::Str(out))
-                }
-                "get_bool" => {
-                    let key = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    let ck = CString::new(key).unwrap_or_default();
-                    Ok(Value::Bool(unsafe {
-                        jit_rt::axiom_json_doc_get_bool(p, ck.as_ptr()) != 0
-                    }))
-                }
-                _ => Err(RuntimeFault::RuntimeError(format!(
-                    "unknown JsonDoc method {}",
-                    method
-                ))),
-            },
-            Resource::Tokenizer => match method {
-                "add_token" => {
-                    let piece = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    let cp = CString::new(piece).unwrap_or_default();
-                    Ok(Value::U64(unsafe {
-                        jit_rt::axiom_tokenizer_add_token(p, cp.as_ptr())
-                    }))
-                }
-                "vocab_size" => Ok(Value::U64(unsafe { jit_rt::axiom_tokenizer_vocab_size(p) })),
-                "encode" => {
-                    let text = match eval_args.first() {
-                        Some(Value::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    let ct = CString::new(text).unwrap_or_default();
-                    let cv = unsafe { jit_rt::axiom_tokenizer_encode(p, ct.as_ptr()) };
-                    let n = unsafe { jit_rt::axiom_vec_len(cv) };
-                    let mut out_v = Vec::with_capacity(n as usize);
-                    for i in 0..n {
-                        out_v.push(unsafe { jit_rt::axiom_vec_get_unchecked(cv, i) });
-                    }
-                    unsafe { jit_rt::axiom_vec_drop(cv) };
-                    let vid = world.vecs.len();
-                    world.vecs.push(out_v);
-                    Ok(Value::VecHandle(vid))
-                }
-                "decode" => {
-                    let vid = match eval_args.first() {
-                        Some(Value::VecHandle(id)) => *id,
-                        _ => usize::MAX,
-                    };
-                    let items = world.vecs.get(vid).cloned().unwrap_or_default();
-                    let cv = unsafe { jit_rt::axiom_vec_new() };
-                    for x in items {
-                        unsafe { jit_rt::axiom_vec_push(cv, x) };
-                    }
-                    let ptr = unsafe { jit_rt::axiom_tokenizer_decode(p, cv) };
-                    unsafe { jit_rt::axiom_vec_drop(cv) };
-                    let s = if ptr.is_null() {
-                        String::new()
-                    } else {
-                        unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
-                    };
-                    Ok(Value::Str(s))
-                }
-                _ => Err(RuntimeFault::RuntimeError(format!(
-                    "unknown Tokenizer method '{}'",
-                    method
-                ))),
-            },
+}
+
+/// Generic interpreter FFI bridge for `extern fn` calls declared by user code (`malloc`/`free`)
+/// or standard library modules (`std_json`, `std_http`, `std_gguf`, `std_kv`, `std_tokenizer`).
+pub(crate) fn call_extern_runtime(
+    callee: &str,
+    args: &[Value],
+    module: &Module,
+    world: &mut VirtualWorld,
+    resources: &mut Resources,
+) -> Option<Result<Value, RuntimeFault>> {
+    let cstr_arg = |i: usize| match args.get(i) {
+        Some(Value::Str(s)) => CString::new(s.as_str()).unwrap_or_default(),
+        _ => CString::default(),
+    };
+    let str_arg = |i: usize| match args.get(i) {
+        Some(Value::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let u64_arg = |i: usize| args.get(i).and_then(Value::as_i128).unwrap_or(0) as u64;
+    let ptr_arg = |i: usize| match args.get(i) {
+        Some(Value::Ptr(p)) => p.raw(),
+        _ => std::ptr::null_mut(),
+    };
+    let tensor_arg = |i: usize| match args.get(i) {
+        Some(Value::TensorPtr(tp)) => *tp as *mut c_void,
+        _ => std::ptr::null_mut(),
+    };
+
+    let res = match callee {
+        "malloc" => match args {
+            [Value::U64(n)] => Ok(Value::Ptr(ForeignPtr::allocate(*n as usize))),
+            _ => Err(RuntimeFault::RuntimeError(
+                "invalid arguments to malloc".into(),
+            )),
+        },
+        "free" => match args {
+            [Value::Ptr(p)] => {
+                p.release();
+                Ok(Value::Unit)
+            }
+            _ => Err(RuntimeFault::RuntimeError(
+                "invalid arguments to free".into(),
+            )),
+        },
+
+        // ---- std_json ----
+        "axiom_json_parse" => {
+            let s = cstr_arg(0);
+            let p = unsafe { jit_rt::axiom_json_parse(s.as_ptr()) };
+            Ok(Value::Ptr(ForeignPtr::from_opaque(
+                p,
+                jit_rt::axiom_json_doc_drop,
+            )))
         }
-    }
+        "axiom_json_doc_drop" => {
+            if let Some(Value::Ptr(fp)) = args.first() {
+                let p = fp.take_raw();
+                if !p.is_null() {
+                    unsafe { jit_rt::axiom_json_doc_drop(p) };
+                }
+            }
+            Ok(Value::Unit)
+        }
+        "axiom_json_doc_is_valid" => Ok(Value::U64(unsafe {
+            jit_rt::axiom_json_doc_is_valid(ptr_arg(0))
+        })),
+        "axiom_json_doc_len" => Ok(Value::U64(unsafe {
+            jit_rt::axiom_json_doc_len(ptr_arg(0))
+        })),
+        "axiom_json_doc_has" => {
+            let k = cstr_arg(1);
+            Ok(Value::U64(unsafe {
+                jit_rt::axiom_json_doc_has(ptr_arg(0), k.as_ptr())
+            }))
+        }
+        "axiom_json_doc_get_u64" => {
+            let k = cstr_arg(1);
+            Ok(Value::U64(unsafe {
+                jit_rt::axiom_json_doc_get_u64(ptr_arg(0), k.as_ptr())
+            }))
+        }
+        "axiom_json_doc_get_str" => {
+            let k = cstr_arg(1);
+            let out = unsafe {
+                unsafe extern "C" {
+                    fn ax_json_doc_borrow_str(
+                        dp: *mut c_void,
+                        key: *const std::ffi::c_char,
+                    ) -> *const std::ffi::c_char;
+                }
+                let ptr = ax_json_doc_borrow_str(ptr_arg(0), k.as_ptr());
+                if ptr.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                }
+            };
+            Ok(Value::Str(out))
+        }
+        "axiom_json_doc_get_bool" => {
+            let k = cstr_arg(1);
+            Ok(Value::U64(unsafe {
+                jit_rt::axiom_json_doc_get_bool(ptr_arg(0), k.as_ptr())
+            }))
+        }
+        "axiom_json_get_u64" => {
+            let (doc, key) = (cstr_arg(0), cstr_arg(1));
+            Ok(Value::U64(unsafe {
+                jit_rt::axiom_json_get_u64(doc.as_ptr(), key.as_ptr())
+            }))
+        }
+        "axiom_json_get_str" => {
+            let (doc, key) = (cstr_arg(0), cstr_arg(1));
+            let text = unsafe { jit_rt::axiom_json_get_str(doc.as_ptr(), key.as_ptr()) };
+            Ok(Value::Str(if text.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(text) }
+                    .to_string_lossy()
+                    .into_owned()
+            }))
+        }
+
+        // ---- std_http ----
+        "axiom_http_router_new" => {
+            let p = unsafe { jit_rt::axiom_http_router_new() };
+            Ok(Value::Ptr(ForeignPtr::from_opaque(
+                p,
+                jit_rt::axiom_http_router_drop,
+            )))
+        }
+        "axiom_http_router_drop" => {
+            if let Some(Value::Ptr(fp)) = args.first() {
+                let p = fp.take_raw();
+                if !p.is_null() {
+                    resources.remove_router(p as usize);
+                    unsafe { jit_rt::axiom_http_router_drop(p) };
+                }
+            }
+            Ok(Value::Unit)
+        }
+        "axiom_http_router_route" => {
+            let p = ptr_arg(0);
+            let path = str_arg(1);
+            let body = str_arg(2);
+            resources
+                .router_static_routes
+                .entry(p as usize)
+                .or_default()
+                .push(("GET".to_string(), path.clone(), body.clone()));
+            let cp = CString::new(path).unwrap_or_default();
+            let cb = CString::new(body).unwrap_or_default();
+            unsafe { jit_rt::axiom_http_router_route(p, cp.as_ptr(), cb.as_ptr()) };
+            Ok(Value::Unit)
+        }
+        "axiom_http_router_route_method" => {
+            let p = ptr_arg(0);
+            let m = str_arg(1);
+            let path = str_arg(2);
+            let body = str_arg(3);
+            resources
+                .router_static_routes
+                .entry(p as usize)
+                .or_default()
+                .push((m.clone(), path.clone(), body.clone()));
+            let cm = CString::new(m).unwrap_or_default();
+            let cp = CString::new(path).unwrap_or_default();
+            let cb = CString::new(body).unwrap_or_default();
+            unsafe {
+                jit_rt::axiom_http_router_route_method(p, cm.as_ptr(), cp.as_ptr(), cb.as_ptr())
+            };
+            Ok(Value::Unit)
+        }
+        "axiom_http_router_route_fn" => {
+            let p = ptr_arg(0) as usize;
+            let m = str_arg(1);
+            let path = str_arg(2);
+            let handler = match args.get(3) {
+                Some(Value::FnRef(name)) => name.clone(),
+                _ => {
+                    return Some(Err(RuntimeFault::RuntimeError(
+                        "HttpRouter.route_fn expects a function name".into(),
+                    )))
+                }
+            };
+            resources.add_handler(p, m, path, handler);
+            Ok(Value::Unit)
+        }
+        "axiom_http_router_serve" | "axiom_http_router_serve_async" => {
+            let p = ptr_arg(0);
+            let rp = p as usize;
+            let port = u64_arg(1);
+            if let Some(fn_routes) = resources.router_fn_routes.get(&rp).cloned() {
+                if !fn_routes.is_empty() {
+                    let static_routes = resources
+                        .router_static_routes
+                        .get(&rp)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mod_arc = std::sync::Arc::new(module.clone());
+                    let seed = world.seed;
+                    return Some(
+                        serve_interpreter_dynamic_router(
+                            port as u16,
+                            mod_arc,
+                            seed,
+                            fn_routes,
+                            static_routes,
+                        )
+                        .map(|bound| Value::U64(bound as u64)),
+                    );
+                }
+            }
+            Ok(Value::U64(unsafe {
+                if callee == "axiom_http_router_serve_async" {
+                    jit_rt::axiom_http_router_serve_async(p, port)
+                } else {
+                    jit_rt::axiom_http_router_serve(p, port)
+                }
+            }))
+        }
+
+        // ---- std_gguf ----
+        "axiom_gguf_new" => {
+            let p = unsafe { jit_rt::axiom_gguf_new() };
+            Ok(Value::Ptr(ForeignPtr::from_opaque(
+                p,
+                jit_rt::axiom_gguf_drop,
+            )))
+        }
+        "axiom_gguf_open" => {
+            let path = cstr_arg(0);
+            let p = unsafe { jit_rt::axiom_gguf_open(path.as_ptr()) };
+            Ok(Value::Ptr(ForeignPtr::from_opaque(
+                p,
+                jit_rt::axiom_gguf_drop,
+            )))
+        }
+        "axiom_gguf_drop" => {
+            if let Some(Value::Ptr(fp)) = args.first() {
+                let p = fp.take_raw();
+                if !p.is_null() {
+                    unsafe { jit_rt::axiom_gguf_drop(p) };
+                }
+            }
+            Ok(Value::Unit)
+        }
+        "axiom_gguf_add_tensor" => {
+            let nm = cstr_arg(1);
+            unsafe { jit_rt::axiom_gguf_add_tensor(ptr_arg(0), nm.as_ptr(), tensor_arg(2)) };
+            Ok(Value::Unit)
+        }
+        "axiom_gguf_add_q4_tensor" => {
+            let nm = cstr_arg(1);
+            unsafe { jit_rt::axiom_gguf_add_q4_tensor(ptr_arg(0), nm.as_ptr(), tensor_arg(2)) };
+            Ok(Value::Unit)
+        }
+        "axiom_gguf_set_meta_u64" => {
+            let k = cstr_arg(1);
+            unsafe { jit_rt::axiom_gguf_set_meta_u64(ptr_arg(0), k.as_ptr(), u64_arg(2)) };
+            Ok(Value::Unit)
+        }
+        "axiom_gguf_get_meta_u64" => {
+            let k = cstr_arg(1);
+            Ok(Value::U64(unsafe {
+                jit_rt::axiom_gguf_get_meta_u64(ptr_arg(0), k.as_ptr())
+            }))
+        }
+        "axiom_gguf_save" => {
+            let path = cstr_arg(1);
+            Ok(Value::U64(unsafe {
+                jit_rt::axiom_gguf_save(ptr_arg(0), path.as_ptr())
+            }))
+        }
+        "axiom_gguf_count" => Ok(Value::U64(unsafe { jit_rt::axiom_gguf_count(ptr_arg(0)) })),
+        "axiom_gguf_get_tensor" => {
+            let nm = cstr_arg(1);
+            Ok(Value::TensorPtr(unsafe {
+                jit_rt::axiom_gguf_get_tensor(ptr_arg(0), nm.as_ptr()) as usize
+            }))
+        }
+
+        // ---- std_kv ----
+        "axiom_kv_new" => {
+            let p = unsafe { jit_rt::axiom_kv_new(u64_arg(0), u64_arg(1)) };
+            Ok(Value::Ptr(ForeignPtr::from_opaque(
+                p,
+                jit_rt::axiom_kv_drop,
+            )))
+        }
+        "axiom_kv_drop" => {
+            if let Some(Value::Ptr(fp)) = args.first() {
+                let p = fp.take_raw();
+                if !p.is_null() {
+                    unsafe { jit_rt::axiom_kv_drop(p) };
+                }
+            }
+            Ok(Value::Unit)
+        }
+        "axiom_kv_append" => {
+            unsafe { jit_rt::axiom_kv_append(ptr_arg(0), tensor_arg(1), tensor_arg(2)) };
+            Ok(Value::Unit)
+        }
+        "axiom_kv_len" => Ok(Value::U64(unsafe { jit_rt::axiom_kv_len(ptr_arg(0)) })),
+        "axiom_kv_attend" => Ok(Value::TensorPtr(unsafe {
+            jit_rt::axiom_kv_attend(ptr_arg(0), tensor_arg(1)) as usize
+        })),
+
+        // ---- std_tokenizer ----
+        "axiom_tokenizer_new" => {
+            let p = unsafe { jit_rt::axiom_tokenizer_new() };
+            Ok(Value::Ptr(ForeignPtr::from_opaque(
+                p,
+                jit_rt::axiom_tokenizer_drop,
+            )))
+        }
+        "axiom_tokenizer_drop" => {
+            if let Some(Value::Ptr(fp)) = args.first() {
+                let p = fp.take_raw();
+                if !p.is_null() {
+                    unsafe { jit_rt::axiom_tokenizer_drop(p) };
+                }
+            }
+            Ok(Value::Unit)
+        }
+        "axiom_tokenizer_add_token" => {
+            let piece = cstr_arg(1);
+            Ok(Value::U64(unsafe {
+                jit_rt::axiom_tokenizer_add_token(ptr_arg(0), piece.as_ptr())
+            }))
+        }
+        "axiom_tokenizer_vocab_size" => Ok(Value::U64(unsafe {
+            jit_rt::axiom_tokenizer_vocab_size(ptr_arg(0))
+        })),
+        "axiom_tokenizer_encode" => {
+            let text = cstr_arg(1);
+            let cv = unsafe { jit_rt::axiom_tokenizer_encode(ptr_arg(0), text.as_ptr()) };
+            let n = unsafe { jit_rt::axiom_vec_len(cv) };
+            let mut out_v = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                out_v.push(unsafe { jit_rt::axiom_vec_get_unchecked(cv, i) });
+            }
+            unsafe { jit_rt::axiom_vec_drop(cv) };
+            let vid = world.vecs.len();
+            world.vecs.push(out_v);
+            Ok(Value::VecHandle(vid))
+        }
+        "axiom_tokenizer_decode" => {
+            let vid = match args.get(1) {
+                Some(Value::VecHandle(id)) => *id,
+                _ => usize::MAX,
+            };
+            let items = world.vecs.get(vid).cloned().unwrap_or_default();
+            let cv = unsafe { jit_rt::axiom_vec_new() };
+            for x in items {
+                unsafe { jit_rt::axiom_vec_push(cv, x) };
+            }
+            let ptr = unsafe { jit_rt::axiom_tokenizer_decode(ptr_arg(0), cv) };
+            unsafe { jit_rt::axiom_vec_drop(cv) };
+            let s = if ptr.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+            };
+            Ok(Value::Str(s))
+        }
+        _ => return None,
+    };
+    Some(res)
 }
 
 fn match_http_route_pattern(pattern: &str, req_path: &str) -> Option<String> {

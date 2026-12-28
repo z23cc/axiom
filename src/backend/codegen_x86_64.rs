@@ -1,25 +1,19 @@
 //! Ultra-Fast Direct Linux x86_64 (AMD64) ELF64 & Zero-Disk `mmap` JIT Backend.
 //!
-//! Compiles Axiom modules directly into standalone 64-bit Linux x86_64 ELF64 executables
-//! (`axiom build --target x86_64-fast`) AND executes in-process via Linux `mmap(RWX)` (`--jit`)
-//! in **sub-millisecond time** with **ZERO LLVM, ZERO `gcc`, ZERO `ld`, ZERO `libc`**!
-//!
-//! Pipeline:
-//!   1. Zero-Cost Monomorphization (`mono::specialize_module`: generics `fn<T>` + algebraic `effect`/`handle`)
-//!   2. E-Graph + Z3 Closed-Form O(n)/O(n^2) -> O(1) + General k-th Order O(log n) Matrix Fast-Pow
-//!   3. Direct System V AMD64 Machine Code Emission:
-//!      - 16-byte stack-aligned frames (`[RBP - 8*(slot+1)]`)
-//!      - Full 64-bit integer arithmetic (`ADD`/`SUB`/`IMUL`/`DIV`/`IDIV`/shifts/bitwise)
-//!      - Native IEEE-754 `f64` SSE2 hardware FP (`MOVQ`/`ADDSD`/`SUBSD`/`MULSD`/`DIVSD`/`UCOMISD`)
-//!      - Direct `struct` & `enum`/`match` support + Tail-Call Elimination (TCO)
-//!      - PC-relative `LEA RSI, [RIP + rel32]` string pool + raw Linux `SYSCALL` (`SYS_write`/`SYS_exit`)
-//!   4. Standalone 64-bit ELF64 Executable Packaging (`\x7fELF`, `EM_X86_64`, single `PT_LOAD` RX segment)
+//! Compiles Axiom modules directly from unified Middle-End SSA IR (`SsaFn`) into standalone
+//! 64-bit Linux x86_64 ELF64 executables (`--target x86_64-fast`) AND in-process `mmap(RWX)` JIT
+//! machine code (`--jit`) with **ZERO LLVM, ZERO `gcc`, ZERO `ld`, ZERO `libc`, ZERO AST fallback**!
 
 use crate::ast::*;
+use crate::backend::layout::NativeTypeLayout;
 use crate::codegen_arm64::Arm64JitResult;
 use crate::egraph::{optimize_module, OptStats};
 use crate::mono::specialize_module;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::opt::ssa::{
+    detect_ssa_simd_loops, BasicBlock, BlockId, SsaFn, SsaInst, SsaLowering, SsaOp, SsaSimdKind,
+    SsaSimdLoop, SsaType, Terminator, ValueId,
+};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -58,8 +52,6 @@ pub struct X86JitCompiled {
     pub ssa_f64_ops: usize,
 }
 
-type X86StructSlotBinding = (String, Vec<(String, usize, ValKind)>);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValKind {
     Signed,
@@ -81,179 +73,36 @@ impl ValKind {
     fn is_signed(self) -> bool {
         matches!(self, ValKind::Signed)
     }
-
-    fn is_float(self) -> bool {
-        matches!(self, ValKind::Float)
-    }
 }
 
-fn count_slots_expr(
-    e: &Expr,
-    struct_defs: &BTreeMap<String, Vec<(String, ValKind)>>,
-    payload_enums: &BTreeSet<String>,
-) -> usize {
-    match e {
-        Expr::IfExpr {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            count_slots_expr(cond, struct_defs, payload_enums)
-                + count_slots_block(then_blk, struct_defs, payload_enums)
-                + count_slots_block(else_blk, struct_defs, payload_enums)
-        }
-        Expr::Match {
-            scrutinee, arms, ..
-        } => {
-            2 + count_slots_expr(scrutinee, struct_defs, payload_enums)
-                + arms
-                    .iter()
-                    .map(|a| {
-                        let b = match &a.pattern {
-                            Pattern::Variant { bind: Some(_), .. } => 1,
-                            Pattern::Bind(_) => 2,
-                            _ => 0,
-                        };
-                        let g = a
-                            .guard
-                            .as_ref()
-                            .map_or(0, |ge| count_slots_expr(ge, struct_defs, payload_enums));
-                        b + g + count_slots_expr(&a.body, struct_defs, payload_enums)
-                    })
-                    .sum::<usize>()
-        }
-        Expr::StructLit { fields, .. } => fields
-            .iter()
-            .map(|(_, v)| count_slots_expr(v, struct_defs, payload_enums))
-            .sum(),
-        Expr::VariantLit { fields, .. } => fields
-            .iter()
-            .map(|(_, v)| count_slots_expr(v, struct_defs, payload_enums))
-            .sum(),
-        Expr::FieldAccess { expr: base, .. } => count_slots_expr(base, struct_defs, payload_enums),
-        Expr::FormatStr { parts, .. } => parts
-            .iter()
-            .map(|p| match p {
-                FormatPart::Lit(_) => 0,
-                FormatPart::Expr(ex) => count_slots_expr(ex, struct_defs, payload_enums),
-            })
-            .sum(),
-        Expr::Binary { lhs, rhs, .. } => {
-            count_slots_expr(lhs, struct_defs, payload_enums)
-                + count_slots_expr(rhs, struct_defs, payload_enums)
-        }
-        Expr::Unary { expr, .. }
-        | Expr::Declassify { expr, .. }
-        | Expr::Sanitize { expr, .. }
-        | Expr::Comptime { expr, .. }
-        | Expr::Try { expr, .. } => count_slots_expr(expr, struct_defs, payload_enums),
-        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => args
-            .iter()
-            .map(|a| count_slots_expr(&a.expr, struct_defs, payload_enums))
-            .sum(),
-        _ => 0,
-    }
+struct X86FullSsaLayout {
+    val_types: HashMap<ValueId, SsaType>,
+    val_words: HashMap<ValueId, usize>,
+    /// Byte distance BELOW RBP where word 0 of `ValueId` lives: `[RBP - off + k*8]`.
+    val_offs: HashMap<ValueId, usize>,
+    /// Byte distance BELOW RBP where word 0 of `Alloca` storage lives.
+    alloca_offs: HashMap<ValueId, usize>,
+    const_strs: HashMap<ValueId, String>,
+    memo_key_off: Option<usize>,
+    simd_scratch_off: Option<usize>,
+    frame_bytes: usize,
 }
 
-fn slot_width_for_type(
-    ty: &TypeExpr,
-    struct_defs: &BTreeMap<String, Vec<(String, ValKind)>>,
-    payload_enums: &BTreeSet<String>,
-) -> usize {
-    if let TypeExpr::Named(n) = ty {
-        if let Some(fields) = struct_defs.get(n) {
-            return fields.len().max(1);
-        }
-        if payload_enums.contains(n) {
-            return 2;
-        }
-    }
-    1
-}
-
-fn count_slots_block(
-    blk: &Block,
-    struct_defs: &BTreeMap<String, Vec<(String, ValKind)>>,
-    payload_enums: &BTreeSet<String>,
-) -> usize {
-    let mut n = 0usize;
-    for s in &blk.stmts {
-        match s {
-            Stmt::Let { ty, value, .. } => {
-                let w = if let Some(t) = ty {
-                    slot_width_for_type(t, struct_defs, payload_enums)
-                } else {
-                    match value {
-                        Expr::StructLit { name, .. } => {
-                            struct_defs.get(name).map_or(1, |f| f.len().max(1))
-                        }
-                        Expr::VariantLit { typestate, .. } if payload_enums.contains(typestate) => {
-                            2
-                        }
-                        _ => 4, // conservative upper bound for struct-returning calls
-                    }
-                };
-                n += w + count_slots_expr(value, struct_defs, payload_enums);
-            }
-            Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
-                n += count_slots_expr(value, struct_defs, payload_enums);
-            }
-            Stmt::Return { value: Some(v), .. } => {
-                n += count_slots_expr(v, struct_defs, payload_enums);
-            }
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                n += count_slots_expr(cond, struct_defs, payload_enums)
-                    + count_slots_block(then_blk, struct_defs, payload_enums)
-                    + else_blk
-                        .as_ref()
-                        .map_or(0, |eb| count_slots_block(eb, struct_defs, payload_enums));
-            }
-            Stmt::While { cond, body, .. } => {
-                n += count_slots_expr(cond, struct_defs, payload_enums)
-                    + count_slots_block(body, struct_defs, payload_enums);
-            }
-            Stmt::ForRange {
-                start, end, body, ..
-            }
-            | Stmt::ParFor {
-                start, end, body, ..
-            } => {
-                n += 3
-                    + count_slots_expr(start, struct_defs, payload_enums)
-                    + count_slots_expr(end, struct_defs, payload_enums)
-                    + count_slots_block(body, struct_defs, payload_enums);
-            }
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-                n += count_slots_block(body, struct_defs, payload_enums);
-            }
-            _ => {}
-        }
-    }
-    if let Some(t) = &blk.tail {
-        n += count_slots_expr(t, struct_defs, payload_enums);
-    }
-    n
+fn ssa_is_self_recursive(ssa: &SsaFn) -> bool {
+    ssa.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(&i.op, SsaOp::Call { callee, .. } if callee == &ssa.name))
+    })
 }
 
 struct X86Emitter {
     code: Vec<u8>,
     fn_offsets: HashMap<String, usize>,
-    fn_ret_kind: BTreeMap<String, ValKind>,
-    fn_ret_type: BTreeMap<String, TypeExpr>,
-    fn_param_counts: HashMap<String, usize>,
-    struct_defs: BTreeMap<String, Vec<(String, ValKind)>>,
-    variant_tags: BTreeMap<(String, String), i64>,
-    variant_payload_field: BTreeMap<(String, String), Option<(String, ValKind)>>,
-    payload_enums: BTreeSet<String>,
-    call_patches: Vec<(usize, String)>, // offset of rel32 inside E8 rel32
-    fn_addr_patches: Vec<(usize, String)>, // offset of rel32 inside 48 8D 05 rel32 (LEA RAX)
-    str_patches: Vec<(usize, Vec<u8>)>, // offset of rel32 inside 48 8D 35 rel32 (LEA RSI)
+    layout: NativeTypeLayout,
+    call_patches: Vec<(usize, String)>,
+    fn_addr_patches: Vec<(usize, String)>,
+    str_patches: Vec<(usize, Vec<u8>)>,
     needs_print_u64: bool,
     needs_print_i64: bool,
     jit_mode: bool,
@@ -267,120 +116,25 @@ struct X86Emitter {
     ssa_loops_unrolled: usize,
     ssa_spills_used: usize,
     ssa_f64_ops: usize,
-    cur_fn_regalloc: HashMap<String, usize>,
-
-    // Per-function state
-    cur_fn_name: String,
-    cur_fn_body_start: usize,
-    cur_fn_default_kind: ValKind,
-    cur_fn_ret_struct: Option<String>,
-    cur_fn_ret_payload_enum: Option<String>,
-    cur_fn_has_aggregate_param: bool,
-    cur_fn_memo_ptr: Option<u64>,
-    scopes: Vec<HashMap<String, (usize, ValKind)>>,
-    struct_scopes: Vec<HashMap<String, X86StructSlotBinding>>,
-    enum_scopes: Vec<HashMap<String, (String, usize, usize)>>,
-    vec_vars: BTreeSet<String>,
-    vec_f64_vars: BTreeSet<String>,
-    vec_str_vars: BTreeSet<String>,
-    map_vars: BTreeSet<String>,
-    smap_vars: BTreeSet<String>,
-    chan_vars: BTreeSet<String>,
-    chan_elem_types: HashMap<String, TypeExpr>,
-    map_val_types: HashMap<String, TypeExpr>,
-    tensor_vars: BTreeSet<String>,
-    kv_vars: BTreeSet<String>,
-    router_vars: BTreeSet<String>,
-    gguf_vars: BTreeSet<String>,
-    tok_vars: BTreeSet<String>,
-    jdoc_vars: BTreeSet<String>,
-    str_vars: BTreeSet<String>,
-    arena_depth: usize,
-    next_slot: usize,
+    par_counter: usize,
 }
 
 impl X86Emitter {
     fn new(m: &Module) -> Result<Self, String> {
-        let mut fn_ret_kind = BTreeMap::new();
-        let mut fn_ret_type = BTreeMap::new();
-        let mut fn_param_counts = HashMap::new();
-        let mut struct_defs = BTreeMap::new();
-        let mut variant_tags = BTreeMap::new();
-        let mut variant_payload_field = BTreeMap::new();
-        let mut payload_enums = BTreeSet::new();
-
         for item in &m.items {
-            match item {
-                Item::Table(t) => {
-                    return Err(format!(
-                        "`x86_64-fast` backend does not support SoA table `{}` yet — use `axiom build`",
-                        t.name
-                    ));
-                }
-                Item::ExternFn(ef) => {
-                    return Err(format!(
-                        "`x86_64-fast` backend does not support extern fn `{}` — use `axiom build`",
-                        ef.name
-                    ));
-                }
-                Item::Struct(sd) => {
-                    if sd.fields.len() <= 4 {
-                        let fields = sd
-                            .fields
-                            .iter()
-                            .map(|f| (f.name.clone(), ValKind::from_type(&f.ty)))
-                            .collect();
-                        struct_defs.insert(sd.name.clone(), fields);
-                    }
-                }
-                Item::Typestate(ts) => {
-                    let mut has_payload = false;
-                    for (idx, v) in ts.variants.iter().enumerate() {
-                        if v.fields.len() > 1 {
-                            return Err(format!(
-                                "`x86_64-fast` supports up to 1 payload field per enum variant (`{}::{}` has {}) — use `axiom build`",
-                                ts.name,
-                                v.name,
-                                v.fields.len()
-                            ));
-                        }
-                        variant_tags.insert((ts.name.clone(), v.name.clone()), idx as i64);
-                        if let Some(f) = v.fields.first() {
-                            has_payload = true;
-                            variant_payload_field.insert(
-                                (ts.name.clone(), v.name.clone()),
-                                Some((f.name.clone(), ValKind::from_type(&f.ty))),
-                            );
-                        } else {
-                            variant_payload_field.insert((ts.name.clone(), v.name.clone()), None);
-                        }
-                    }
-                    if has_payload {
-                        payload_enums.insert(ts.name.clone());
-                    }
-                }
-                Item::Fn(f) => {
-                    if !f.type_params.is_empty() {
-                        continue;
-                    }
-                    fn_ret_kind.insert(f.name.clone(), ValKind::from_type(&f.ret_ty));
-                    fn_ret_type.insert(f.name.clone(), f.ret_ty.clone());
-                    fn_param_counts.insert(f.name.clone(), f.params.len());
-                }
-                _ => {}
+            if let Item::Table(t) = item {
+                return Err(format!(
+                    "`x86_64-fast` backend does not support SoA table `{}` yet — use `axiom build`",
+                    t.name
+                ));
             }
         }
+        let layout = NativeTypeLayout::from_module(m, "x86_64-fast")?;
 
         Ok(Self {
             code: Vec::with_capacity(2048),
             fn_offsets: HashMap::new(),
-            fn_ret_kind,
-            fn_ret_type,
-            fn_param_counts,
-            struct_defs,
-            variant_tags,
-            variant_payload_field,
-            payload_enums,
+            layout,
             call_patches: Vec::new(),
             fn_addr_patches: Vec::new(),
             str_patches: Vec::new(),
@@ -397,34 +151,7 @@ impl X86Emitter {
             ssa_loops_unrolled: 0,
             ssa_spills_used: 0,
             ssa_f64_ops: 0,
-            cur_fn_regalloc: HashMap::new(),
-            cur_fn_name: String::new(),
-            cur_fn_body_start: 0,
-            cur_fn_default_kind: ValKind::Unsigned,
-            cur_fn_ret_struct: None,
-            cur_fn_ret_payload_enum: None,
-            cur_fn_has_aggregate_param: false,
-            cur_fn_memo_ptr: None,
-            scopes: Vec::new(),
-            struct_scopes: Vec::new(),
-            enum_scopes: Vec::new(),
-            vec_vars: BTreeSet::new(),
-            vec_f64_vars: BTreeSet::new(),
-            vec_str_vars: BTreeSet::new(),
-            map_vars: BTreeSet::new(),
-            smap_vars: BTreeSet::new(),
-            chan_vars: BTreeSet::new(),
-            chan_elem_types: HashMap::new(),
-            map_val_types: HashMap::new(),
-            tensor_vars: BTreeSet::new(),
-            kv_vars: BTreeSet::new(),
-            router_vars: BTreeSet::new(),
-            gguf_vars: BTreeSet::new(),
-            tok_vars: BTreeSet::new(),
-            jdoc_vars: BTreeSet::new(),
-            str_vars: BTreeSet::new(),
-            arena_depth: 0,
-            next_slot: 0,
+            par_counter: 0,
         })
     }
 
@@ -458,7 +185,7 @@ impl X86Emitter {
         if val == 0 {
             self.emit(&[0x31, 0xc0]); // XOR EAX, EAX
         } else if val <= u32::MAX as u64 {
-            self.emit(&[0xb8]); // MOV EAX, imm32 (zero-extends to RAX)
+            self.emit(&[0xb8]); // MOV EAX, imm32
             self.emit_u32(val as u32);
         } else {
             self.emit(&[0x48, 0xb8]); // MOV RAX, imm64
@@ -466,99 +193,273 @@ impl X86Emitter {
         }
     }
 
-    fn slot_disp(slot: usize) -> i32 {
-        -((slot as i32 + 1) * 8)
+    fn emit_jmp_placeholder(&mut self) -> usize {
+        self.emit(&[0xe9]);
+        let pos = self.code.len();
+        self.emit_i32(0);
+        pos
     }
 
-    fn emit_load_slot(&mut self, slot: usize) {
-        // Hardware callee-saved register allocation for hot slots 0..4 (`RBX`, `R12`..`R15`)!
-        match slot {
-            0 => self.emit(&[0x48, 0x89, 0xd8]), // MOV RAX, RBX
-            1 => self.emit(&[0x4c, 0x89, 0xe0]), // MOV RAX, R12
-            2 => self.emit(&[0x4c, 0x89, 0xe8]), // MOV RAX, R13
-            3 => self.emit(&[0x4c, 0x89, 0xf0]), // MOV RAX, R14
-            4 => self.emit(&[0x4c, 0x89, 0xf8]), // MOV RAX, R15
-            _ => {
-                self.emit(&[0x48, 0x8b, 0x85]); // MOV RAX, [RBP + disp32]
-                self.emit_i32(Self::slot_disp(slot));
-            }
-        }
+    fn emit_je_zero_placeholder(&mut self) -> usize {
+        self.emit(&[0x48, 0x85, 0xc0]); // TEST RAX, RAX
+        self.emit(&[0x0f, 0x84]); // JE rel32
+        let pos = self.code.len();
+        self.emit_i32(0);
+        pos
     }
 
-    fn emit_store_slot(&mut self, slot: usize) {
-        match slot {
-            0 => self.emit(&[0x48, 0x89, 0xc3]), // MOV RBX, RAX
-            1 => self.emit(&[0x49, 0x89, 0xc4]), // MOV R12, RAX
-            2 => self.emit(&[0x49, 0x89, 0xc5]), // MOV R13, RAX
-            3 => self.emit(&[0x49, 0x89, 0xc6]), // MOV R14, RAX
-            4 => self.emit(&[0x49, 0x89, 0xc7]), // MOV R15, RAX
-            _ => {
-                self.emit(&[0x48, 0x89, 0x85]); // MOV [RBP + disp32], RAX
-                self.emit_i32(Self::slot_disp(slot));
-            }
-        }
+    fn ssa_type_word_width(&self, ty: &SsaType) -> usize {
+        self.layout.ssa_type_word_width(ty)
     }
 
-    /// Push RAX preserving 16-byte stack alignment (sub rsp, 8; push rax).
-    fn emit_push_aligned_rax(&mut self) {
-        self.emit(&[0x48, 0x83, 0xec, 0x08, 0x50]); // SUB RSP, 8; PUSH RAX
+    fn type_expr_word_width(&self, ty: &TypeExpr) -> usize {
+        self.layout.type_expr_word_width(ty)
     }
 
-    /// Pop into RCX restoring 16-byte stack alignment (pop rcx; add rsp, 8).
-    fn emit_pop_aligned_rcx(&mut self) {
-        self.emit(&[0x59, 0x48, 0x83, 0xc4, 0x08]); // POP RCX; ADD RSP, 8
+    /// Exact unsigned `u64` (in RAX) -> IEEE-754 `f64` (in XMM0); clobbers RAX, RDX.
+    fn emit_u64_rax_to_xmm0(&mut self) {
+        self.emit(&[
+            0x48, 0x85, 0xc0, // TEST RAX, RAX
+            0x78, 0x07, // JS high
+            0xf2, 0x48, 0x0f, 0x2a, 0xc0, // CVTSI2SD XMM0, RAX
+            0xeb, 0x15, // JMP done
+            0x48, 0x89, 0xc2, // MOV RDX, RAX
+            0x48, 0xd1, 0xe8, // SHR RAX, 1
+            0x83, 0xe2, 0x01, // AND EDX, 1
+            0x48, 0x09, 0xd0, // OR RAX, RDX
+            0xf2, 0x48, 0x0f, 0x2a, 0xc0, // CVTSI2SD XMM0, RAX
+            0xf2, 0x0f, 0x58, 0xc0, // ADDSD XMM0, XMM0
+        ]);
     }
 
-    fn emit_mov_rax_from_retreg(&mut self, reg: usize) {
-        match reg {
-            0 => {}
-            1 => self.emit(&[0x48, 0x89, 0xd0]), // MOV RAX, RDX
-            2 => self.emit(&[0x48, 0x89, 0xc8]), // MOV RAX, RCX
-            3 => self.emit(&[0x4c, 0x89, 0xc0]), // MOV RAX, R8
-            _ => unreachable!(),
-        }
+    /// Exact unsigned `u64` (in RCX) -> IEEE-754 `f64` (in XMM1); clobbers RCX, RDX.
+    fn emit_u64_rcx_to_xmm1(&mut self) {
+        self.emit(&[
+            0x48, 0x85, 0xc9, // TEST RCX, RCX
+            0x78, 0x07, // JS high
+            0xf2, 0x48, 0x0f, 0x2a, 0xc9, // CVTSI2SD XMM1, RCX
+            0xeb, 0x15, // JMP done
+            0x48, 0x89, 0xca, // MOV RDX, RCX
+            0x48, 0xd1, 0xe9, // SHR RCX, 1
+            0x83, 0xe2, 0x01, // AND EDX, 1
+            0x48, 0x09, 0xd1, // OR RCX, RDX
+            0xf2, 0x48, 0x0f, 0x2a, 0xc9, // CVTSI2SD XMM1, RCX
+            0xf2, 0x0f, 0x58, 0xc9, // ADDSD XMM1, XMM1
+        ]);
     }
 
-    fn emit_pop_aligned_retreg(&mut self, reg: usize) {
-        match reg {
-            0 => self.emit(&[0x58, 0x48, 0x83, 0xc4, 0x08]), // POP RAX; ADD RSP, 8
-            1 => self.emit(&[0x5a, 0x48, 0x83, 0xc4, 0x08]), // POP RDX; ADD RSP, 8
-            2 => self.emit(&[0x59, 0x48, 0x83, 0xc4, 0x08]), // POP RCX; ADD RSP, 8
-            3 => self.emit(&[0x41, 0x58, 0x48, 0x83, 0xc4, 0x08]), // POP R8; ADD RSP, 8
-            _ => unreachable!(),
-        }
+    /// Exact IEEE-754 `f64` (in XMM0) -> unsigned `u64` (in RAX); clobbers RDX, XMM0, XMM1.
+    fn emit_xmm0_to_u64_rax(&mut self) {
+        self.emit(&[
+            0x48, 0xba, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0,
+            0x43, // MOVABS RDX, 2^63 (f64)
+            0x66, 0x48, 0x0f, 0x6e, 0xca, // MOVQ XMM1, RDX
+            0x66, 0x0f, 0x2e, 0xc1, // UCOMISD XMM0, XMM1
+            0x73, 0x07, // JAE high
+            0xf2, 0x48, 0x0f, 0x2c, 0xc0, // CVTTSD2SI RAX, XMM0
+            0xeb, 0x16, // JMP done
+            0xf2, 0x0f, 0x5c, 0xc1, // SUBSD XMM0, XMM1
+            0xf2, 0x48, 0x0f, 0x2c, 0xc0, // CVTTSD2SI RAX, XMM0
+            0x48, 0xba, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, // MOVABS RDX, 1<<63
+            0x48, 0x31, 0xd0, // XOR RAX, RDX
+        ]);
     }
 
-    fn emit_return_epilogue(&mut self) -> Result<(), String> {
-        // Exit any active lexical arenas before returning (preserving RAX/RDX/RCX/R8!)
-        if self.jit_mode && self.arena_depth > 0 {
-            let ret_words = if let Some(ref sname) = self.cur_fn_ret_struct {
-                self.struct_defs.get(sname).map_or(1, |f| f.len().max(1))
-            } else if self.cur_fn_ret_payload_enum.is_some() {
-                2
-            } else {
+    fn build_full_ssa_layout(
+        &self,
+        ssa: &SsaFn,
+        has_memo: bool,
+        has_simd: bool,
+    ) -> X86FullSsaLayout {
+        let mut val_types: HashMap<ValueId, SsaType> = HashMap::new();
+        let mut val_words: HashMap<ValueId, usize> = HashMap::new();
+        let mut val_offs: HashMap<ValueId, usize> = HashMap::new();
+        let mut alloca_offs: HashMap<ValueId, usize> = HashMap::new();
+        let mut const_strs: HashMap<ValueId, String> = HashMap::new();
+        let mut frame_bytes = 0usize;
+
+        let memo_key_off = if has_memo {
+            frame_bytes += 8;
+            Some(frame_bytes)
+        } else {
+            None
+        };
+        let simd_scratch_off = if has_simd {
+            frame_bytes += 8;
+            Some(frame_bytes)
+        } else {
+            None
+        };
+
+        for (idx, (_, pty, pid)) in ssa.params.iter().enumerate() {
+            let is_mut = ssa.param_modes.get(idx) == Some(&ParamMode::Mut);
+            let w = if is_mut {
                 1
+            } else {
+                self.ssa_type_word_width(pty)
             };
-            for r in 0..ret_words {
-                match r {
-                    0 => self.emit_push_aligned_rax(),
-                    1 => self.emit(&[0x48, 0x83, 0xec, 0x08, 0x52]), // SUB RSP, 8; PUSH RDX
-                    2 => self.emit(&[0x48, 0x83, 0xec, 0x08, 0x51]), // SUB RSP, 8; PUSH RCX
-                    3 => self.emit(&[0x48, 0x83, 0xec, 0x08, 0x41, 0x50]), // SUB RSP, 8; PUSH R8
-                    _ => unreachable!(),
+            val_types.insert(*pid, pty.clone());
+            val_words.insert(*pid, w);
+            if w > 0 {
+                frame_bytes += w * 8;
+                val_offs.insert(*pid, frame_bytes);
+            }
+        }
+
+        for bb in &ssa.blocks {
+            for phi in &bb.phis {
+                if let std::collections::hash_map::Entry::Vacant(e) = val_types.entry(phi.id) {
+                    let w = self.ssa_type_word_width(&phi.ty).max(1);
+                    e.insert(phi.ty.clone());
+                    val_words.insert(phi.id, w);
+                    frame_bytes += w * 8;
+                    val_offs.insert(phi.id, frame_bytes);
                 }
             }
-            for _ in 0..self.arena_depth {
-                self.emit_jit_c_call("axiom_arena_exit", &[])?;
-            }
-            for r in (0..ret_words).rev() {
-                self.emit_pop_aligned_retreg(r);
+            for inst in &bb.insts {
+                if let SsaOp::ConstStr(ref s) = inst.op {
+                    const_strs.insert(inst.id, s.clone());
+                }
+                if let SsaOp::Alloca(ref aty) = inst.op {
+                    let aw = self.type_expr_word_width(aty).max(1);
+                    frame_bytes += aw * 8;
+                    alloca_offs.insert(inst.id, frame_bytes);
+                }
+                if let std::collections::hash_map::Entry::Vacant(e) = val_types.entry(inst.id) {
+                    let w = self.ssa_type_word_width(&inst.ty);
+                    e.insert(inst.ty.clone());
+                    val_words.insert(inst.id, w);
+                    if w > 0 {
+                        frame_bytes += w * 8;
+                        val_offs.insert(inst.id, frame_bytes);
+                    }
+                }
             }
         }
-        if let Some(table_ptr) = self.cur_fn_memo_ptr {
-            // Store [valid=1, key=RBX, val=RAX] into direct-mapped 2048-slot L1 cache!
-            self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX
-            self.emit(&[0x48, 0x89, 0xd8]); // MOV RAX, RBX
+
+        frame_bytes = frame_bytes.div_ceil(16) * 16;
+        X86FullSsaLayout {
+            val_types,
+            val_words,
+            val_offs,
+            alloca_offs,
+            const_strs,
+            memo_key_off,
+            simd_scratch_off,
+            frame_bytes,
+        }
+    }
+
+    // Frame load/store helpers: `[RBP - neg_off]`
+    fn emit_load_rbp_neg_rax(&mut self, neg_off: usize) {
+        self.emit(&[0x48, 0x8b, 0x85]);
+        self.emit_i32(-(neg_off as i32));
+    }
+
+    fn emit_load_rbp_neg_rcx(&mut self, neg_off: usize) {
+        self.emit(&[0x48, 0x8b, 0x8d]);
+        self.emit_i32(-(neg_off as i32));
+    }
+
+    fn emit_load_rbp_neg_r11(&mut self, neg_off: usize) {
+        self.emit(&[0x4c, 0x8b, 0x9d]);
+        self.emit_i32(-(neg_off as i32));
+    }
+
+    fn emit_store_rbp_neg_rax(&mut self, neg_off: usize) {
+        self.emit(&[0x48, 0x89, 0x85]);
+        self.emit_i32(-(neg_off as i32));
+    }
+
+    fn emit_load_rbp_neg_argreg(&mut self, neg_off: usize, idx: usize) {
+        // SysV AMD64 arg regs: 0=RDI, 1=RSI, 2=RDX, 3=RCX, 4=R8, 5=R9
+        match idx {
+            0 => self.emit(&[0x48, 0x8b, 0xbd]),
+            1 => self.emit(&[0x48, 0x8b, 0xb5]),
+            2 => self.emit(&[0x48, 0x8b, 0x95]),
+            3 => self.emit(&[0x48, 0x8b, 0x8d]),
+            4 => self.emit(&[0x4c, 0x8b, 0x85]),
+            5 => self.emit(&[0x4c, 0x8b, 0x8d]),
+            _ => unreachable!(),
+        }
+        self.emit_i32(-(neg_off as i32));
+    }
+
+    fn emit_store_rbp_neg_argreg(&mut self, neg_off: usize, idx: usize) {
+        match idx {
+            0 => self.emit(&[0x48, 0x89, 0xbd]),
+            1 => self.emit(&[0x48, 0x89, 0xb5]),
+            2 => self.emit(&[0x48, 0x89, 0x95]),
+            3 => self.emit(&[0x48, 0x89, 0x8d]),
+            4 => self.emit(&[0x4c, 0x89, 0x85]),
+            5 => self.emit(&[0x4c, 0x89, 0x8d]),
+            _ => unreachable!(),
+        }
+        self.emit_i32(-(neg_off as i32));
+    }
+
+    fn emit_load_rbp_neg_retreg(&mut self, neg_off: usize, idx: usize) {
+        // Axiom x86_64 multi-word return regs: 0=RAX, 1=RDX, 2=RCX, 3=R8
+        match idx {
+            0 => self.emit(&[0x48, 0x8b, 0x85]),
+            1 => self.emit(&[0x48, 0x8b, 0x95]),
+            2 => self.emit(&[0x48, 0x8b, 0x8d]),
+            3 => self.emit(&[0x4c, 0x8b, 0x85]),
+            _ => unreachable!(),
+        }
+        self.emit_i32(-(neg_off as i32));
+    }
+
+    fn emit_store_rbp_neg_retreg(&mut self, neg_off: usize, idx: usize) {
+        match idx {
+            0 => self.emit(&[0x48, 0x89, 0x85]),
+            1 => self.emit(&[0x48, 0x89, 0x95]),
+            2 => self.emit(&[0x48, 0x89, 0x8d]),
+            3 => self.emit(&[0x4c, 0x89, 0x85]),
+            _ => unreachable!(),
+        }
+        self.emit_i32(-(neg_off as i32));
+    }
+
+    fn emit_load_val_word_rax(&mut self, layout: &X86FullSsaLayout, vid: ValueId, word: usize) {
+        if let Some(&base) = layout.val_offs.get(&vid) {
+            self.emit_load_rbp_neg_rax(base - word * 8);
+        } else {
+            self.emit_imm64_rax(0);
+        }
+    }
+
+    fn emit_load_val_word_rcx(&mut self, layout: &X86FullSsaLayout, vid: ValueId, word: usize) {
+        if let Some(&base) = layout.val_offs.get(&vid) {
+            self.emit_load_rbp_neg_rcx(base - word * 8);
+        } else {
+            self.emit(&[0x31, 0xc9]); // XOR ECX, ECX
+        }
+    }
+
+    fn emit_load_val_word_r11(&mut self, layout: &X86FullSsaLayout, vid: ValueId, word: usize) {
+        if let Some(&base) = layout.val_offs.get(&vid) {
+            self.emit_load_rbp_neg_r11(base - word * 8);
+        } else {
+            self.emit(&[0x45, 0x31, 0xdb]); // XOR R11D, R11D
+        }
+    }
+
+    fn emit_store_val_word_rax(&mut self, layout: &X86FullSsaLayout, vid: ValueId, word: usize) {
+        if let Some(&base) = layout.val_offs.get(&vid) {
+            self.emit_store_rbp_neg_rax(base - word * 8);
+        }
+    }
+
+    fn emit_epilogue(&mut self) {
+        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]); // MOV RSP, RBP; POP RBP; RET
+    }
+
+    fn emit_full_ssa_return_epilogue(&mut self, layout: &X86FullSsaLayout, memo_ptr: Option<u64>) {
+        if let (Some(table_ptr), Some(key_off)) = (memo_ptr, layout.memo_key_off) {
+            self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX (save ret)
+            self.emit_load_rbp_neg_rax(key_off); // RAX = key
+            self.emit(&[0x48, 0x89, 0xc2]); // MOV RDX, RAX (save key)
             self.emit(&[0x48, 0x25, 0xff, 0x07, 0x00, 0x00]); // AND RAX, 0x7ff
             self.emit(&[0x48, 0x8d, 0x04, 0x40]); // LEA RAX, [RAX + RAX*2]
             self.emit(&[0x48, 0xc1, 0xe0, 0x03]); // SHL RAX, 3
@@ -566,486 +467,17 @@ impl X86Emitter {
             self.emit_u64(table_ptr);
             self.emit(&[0x49, 0x01, 0xc2]); // ADD R10, RAX
             self.emit(&[0x49, 0xc7, 0x02, 0x01, 0x00, 0x00, 0x00]); // MOV QWORD [R10], 1
-            self.emit(&[0x49, 0x89, 0x5a, 0x08]); // MOV [R10 + 8], RBX
+            self.emit(&[0x49, 0x89, 0x52, 0x08]); // MOV [R10 + 8], RDX
             self.emit(&[0x49, 0x89, 0x4a, 0x10]); // MOV [R10 + 16], RCX
             self.emit(&[0x48, 0x89, 0xc8]); // MOV RAX, RCX
         }
         self.emit_epilogue();
-        Ok(())
-    }
-
-    fn emit_epilogue(&mut self) {
-        // Restore callee-saved hardware registers RBX, R12..R15 saved at [RBP - 8..-40]
-        self.emit(&[0x48, 0x8b, 0x5d, 0xf8]); // MOV RBX, [RBP - 8]
-        self.emit(&[0x4c, 0x8b, 0x65, 0xf0]); // MOV R12, [RBP - 16]
-        self.emit(&[0x4c, 0x8b, 0x6d, 0xe8]); // MOV R13, [RBP - 24]
-        self.emit(&[0x4c, 0x8b, 0x75, 0xe0]); // MOV R14, [RBP - 32]
-        self.emit(&[0x4c, 0x8b, 0x7d, 0xd8]); // MOV R15, [RBP - 40]
-        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]); // MOV RSP, RBP; POP RBP; RET
-    }
-
-    fn lookup_struct_var(&self, name: &str) -> Option<X86StructSlotBinding> {
-        for sc in self.struct_scopes.iter().rev() {
-            if let Some(info) = sc.get(name) {
-                return Some(info.clone());
-            }
-        }
-        None
-    }
-
-    fn lookup_enum_var(&self, name: &str) -> Option<(String, usize, usize)> {
-        for sc in self.enum_scopes.iter().rev() {
-            if let Some(info) = sc.get(name) {
-                return Some(info.clone());
-            }
-        }
-        None
-    }
-
-    fn infer_expr_struct(&self, e: &Expr) -> Option<String> {
-        match e {
-            Expr::StructLit { name, .. } if self.struct_defs.contains_key(name) => {
-                Some(name.clone())
-            }
-            Expr::Var(n, _) => self.lookup_struct_var(n).map(|(s, _)| s),
-            Expr::Call { callee, .. } => match self.fn_ret_type.get(callee) {
-                Some(TypeExpr::Named(n)) if self.struct_defs.contains_key(n) => Some(n.clone()),
-                _ => None,
-            },
-            Expr::IfExpr { then_blk, .. } => then_blk
-                .tail
-                .as_deref()
-                .and_then(|t| self.infer_expr_struct(t)),
-            Expr::Match { arms, .. } => arms.first().and_then(|a| self.infer_expr_struct(&a.body)),
-            _ => None,
-        }
-    }
-
-    fn infer_expr_payload_enum(&self, e: &Expr) -> Option<String> {
-        match e {
-            Expr::VariantLit { typestate, .. } if self.payload_enums.contains(typestate) => {
-                Some(typestate.clone())
-            }
-            Expr::Var(n, _) => self.lookup_enum_var(n).map(|(en, _, _)| en),
-            Expr::Call { callee, .. } => match self.fn_ret_type.get(callee) {
-                Some(TypeExpr::Named(n)) if self.payload_enums.contains(n) => Some(n.clone()),
-                _ => None,
-            },
-            Expr::IfExpr { then_blk, .. } => then_blk
-                .tail
-                .as_deref()
-                .and_then(|t| self.infer_expr_payload_enum(t)),
-            Expr::Match { arms, .. } => arms
-                .first()
-                .and_then(|a| self.infer_expr_payload_enum(&a.body)),
-            _ => None,
-        }
-    }
-
-    fn is_str_expr(&self, e: &Expr) -> bool {
-        match e {
-            Expr::StrLit(_, _) | Expr::FormatStr { .. } => true,
-            Expr::Var(n, _) => self.str_vars.contains(n),
-            Expr::Sanitize { expr, .. }
-            | Expr::Declassify { expr, .. }
-            | Expr::Try { expr, .. }
-            | Expr::Comptime { expr, .. } => self.is_str_expr(expr),
-            Expr::MethodCall {
-                receiver, method, ..
-            } => {
-                (receiver == "Str" && method == "concat")
-                    || (receiver == "Fs" && method == "read_text")
-                    || (receiver == "Json" && method == "get_str")
-                    || (receiver == "Net" && (method == "http_get" || method == "http_post"))
-                    || (self.vec_str_vars.contains(receiver)
-                        && (method == "get" || method == "get_unchecked"))
-                    || (self.tok_vars.contains(receiver) && method == "decode")
-                    || (self.jdoc_vars.contains(receiver) && method == "get_str")
-                    || (method == "recv"
-                        && self.chan_elem_types.get(receiver) == Some(&TypeExpr::Str))
-                    || (method == "get" && self.map_val_types.get(receiver) == Some(&TypeExpr::Str))
-            }
-            _ => false,
-        }
-    }
-
-    fn emit_struct_expr_into_retregs(&mut self, e: &Expr) -> Result<String, String> {
-        match e {
-            Expr::StructLit { name, fields, .. } => {
-                let def = self
-                    .struct_defs
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| format!("unknown struct `{}` in x86_64 backend", name))?;
-                for (fname, _) in &def {
-                    let fexpr = fields
-                        .iter()
-                        .find(|(k, _)| k == fname)
-                        .map(|(_, v)| v)
-                        .ok_or_else(|| format!("missing field `{}.{}`", name, fname))?;
-                    self.emit_expr(fexpr)?;
-                    self.emit_push_aligned_rax();
-                }
-                for ri in (0..def.len()).rev() {
-                    self.emit_pop_aligned_retreg(ri);
-                }
-                Ok(name.clone())
-            }
-            Expr::Var(n, _) => {
-                let (sname, slots) = self
-                    .lookup_struct_var(n)
-                    .ok_or_else(|| format!("undefined struct var `{}`", n))?;
-                for (_, slot, _) in &slots {
-                    self.emit_load_slot(*slot);
-                    self.emit_push_aligned_rax();
-                }
-                for ri in (0..slots.len()).rev() {
-                    self.emit_pop_aligned_retreg(ri);
-                }
-                Ok(sname)
-            }
-            Expr::Call { callee, args, .. } => {
-                let sname = self
-                    .infer_expr_struct(e)
-                    .ok_or_else(|| format!("call `{}` does not return struct", callee))?;
-                self.emit_call_expr(callee, args)?;
-                Ok(sname)
-            }
-            Expr::IfExpr {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                let sname = self
-                    .infer_expr_struct(e)
-                    .ok_or_else(|| "if-expr does not return struct".to_string())?;
-                self.emit_expr(cond)?;
-                let j_else = self.emit_je_zero_placeholder();
-                self.emit_block_stmts_only(then_blk)?;
-                if let Some(t) = &then_blk.tail {
-                    self.emit_struct_expr_into_retregs(t)?;
-                }
-                let j_end = self.emit_jmp_placeholder();
-                let else_pos = self.code.len();
-                self.patch_rel32(j_else, else_pos);
-                self.emit_block_stmts_only(else_blk)?;
-                if let Some(t) = &else_blk.tail {
-                    self.emit_struct_expr_into_retregs(t)?;
-                }
-                let end_pos = self.code.len();
-                self.patch_rel32(j_end, end_pos);
-                Ok(sname)
-            }
-            _ => Err("unsupported struct expression in x86_64 backend".into()),
-        }
-    }
-
-    fn emit_enum_expr_into_retregs(&mut self, e: &Expr) -> Result<String, String> {
-        match e {
-            Expr::VariantLit {
-                typestate,
-                variant,
-                fields,
-                ..
-            } => {
-                let tag = self
-                    .variant_tags
-                    .get(&(typestate.clone(), variant.clone()))
-                    .copied()
-                    .ok_or_else(|| format!("unknown variant `{}::{}`", typestate, variant))?;
-                self.emit_imm64_rax(tag as u64);
-                self.emit_push_aligned_rax();
-                if let Some((_, val_expr)) = fields.first() {
-                    self.emit_expr(val_expr)?;
-                } else {
-                    self.emit_imm64_rax(0);
-                }
-                self.emit(&[0x48, 0x89, 0xc2]); // MOV RDX, RAX (payload -> RDX)
-                self.emit_pop_aligned_retreg(0); // POP RAX (tag -> RAX)
-                Ok(typestate.clone())
-            }
-            Expr::Var(n, _) => {
-                let (ename, tslot, pslot) = self
-                    .lookup_enum_var(n)
-                    .ok_or_else(|| format!("undefined payload enum var `{}`", n))?;
-                self.emit_load_slot(pslot);
-                self.emit(&[0x48, 0x89, 0xc2]); // MOV RDX, RAX
-                self.emit_load_slot(tslot); // RAX = tag
-                Ok(ename)
-            }
-            Expr::Call { callee, args, .. } => {
-                let ename = self
-                    .infer_expr_payload_enum(e)
-                    .ok_or_else(|| format!("call `{}` does not return payload enum", callee))?;
-                self.emit_call_expr(callee, args)?;
-                Ok(ename)
-            }
-            Expr::IfExpr {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                let ename = self
-                    .infer_expr_payload_enum(e)
-                    .ok_or_else(|| "if-expr does not return payload enum".to_string())?;
-                self.emit_expr(cond)?;
-                let j_else = self.emit_je_zero_placeholder();
-                self.emit_block_stmts_only(then_blk)?;
-                if let Some(t) = &then_blk.tail {
-                    self.emit_enum_expr_into_retregs(t)?;
-                }
-                let j_end = self.emit_jmp_placeholder();
-                let else_pos = self.code.len();
-                self.patch_rel32(j_else, else_pos);
-                self.emit_block_stmts_only(else_blk)?;
-                if let Some(t) = &else_blk.tail {
-                    self.emit_enum_expr_into_retregs(t)?;
-                }
-                let end_pos = self.code.len();
-                self.patch_rel32(j_end, end_pos);
-                Ok(ename)
-            }
-            _ => Err("unsupported payload enum expression in x86_64 backend".into()),
-        }
-    }
-
-    fn emit_block_stmts_only(&mut self, blk: &Block) -> Result<(), String> {
-        let copy = Block {
-            stmts: blk.stmts.clone(),
-            tail: None,
-            span: blk.span,
-        };
-        self.emit_block_stmts(&copy)
-    }
-
-    fn emit_call_expr(&mut self, callee: &str, args: &[CallArg]) -> Result<(), String> {
-        let Some(&arity) = self.fn_param_counts.get(callee) else {
-            return Err(format!(
-                "`x86_64-fast` backend cannot call unknown fn `{}`",
-                callee
-            ));
-        };
-        if arity != args.len() {
-            return Err(format!(
-                "`x86_64-fast` backend argument mismatch calling `{}`",
-                callee
-            ));
-        }
-        // Flatten struct & payload-enum args into consecutive System V ABI registers (up to 6).
-        let mut flat_count = 0usize;
-        for a in args {
-            if let Some(sname) = self.infer_expr_struct(&a.expr) {
-                let nfields = self.struct_defs.get(&sname).map_or(0, |f| f.len());
-                self.emit_struct_expr_into_retregs(&a.expr)?;
-                for fi in 0..nfields {
-                    self.emit_mov_rax_from_retreg(fi);
-                    self.emit_push_aligned_rax();
-                    flat_count += 1;
-                }
-            } else if self.infer_expr_payload_enum(&a.expr).is_some() {
-                self.emit_enum_expr_into_retregs(&a.expr)?;
-                self.emit_push_aligned_rax(); // tag
-                self.emit(&[0x48, 0x89, 0xd0]); // MOV RAX, RDX
-                self.emit_push_aligned_rax(); // payload
-                flat_count += 2;
-            } else {
-                self.emit_expr(&a.expr)?;
-                self.emit_push_aligned_rax();
-                flat_count += 1;
-            }
-        }
-        if flat_count > 6 {
-            return Err(format!(
-                "`x86_64-fast` backend supports up to 6 flattened register args (`{}` has {})",
-                callee, flat_count
-            ));
-        }
-        for ri in (0..flat_count).rev() {
-            match ri {
-                0 => self.emit(&[0x5f]),       // POP RDI
-                1 => self.emit(&[0x5e]),       // POP RSI
-                2 => self.emit(&[0x5a]),       // POP RDX
-                3 => self.emit(&[0x59]),       // POP RCX
-                4 => self.emit(&[0x41, 0x58]), // POP R8
-                5 => self.emit(&[0x41, 0x59]), // POP R9
-                _ => unreachable!(),
-            }
-            self.emit(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
-        }
-        self.emit(&[0xe8]); // CALL callee
-        let p = self.code.len();
-        self.emit_i32(0);
-        self.call_patches.push((p, callee.to_string()));
-        Ok(())
-    }
-
-    fn emit_jmp_placeholder(&mut self) -> usize {
-        self.emit(&[0xe9]);
-        let p = self.code.len();
-        self.emit_i32(0);
-        p
-    }
-
-    fn emit_je_zero_placeholder(&mut self) -> usize {
-        self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x84]); // TEST RAX, RAX; JE rel32
-        let p = self.code.len();
-        self.emit_i32(0);
-        p
-    }
-
-    fn emit_jne_zero_placeholder(&mut self) -> usize {
-        self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x85]); // TEST RAX, RAX; JNE rel32
-        let p = self.code.len();
-        self.emit_i32(0);
-        p
-    }
-
-    fn lookup_var(&self, name: &str) -> Option<(usize, ValKind)> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(&info) = scope.get(name) {
-                return Some(info);
-            }
-        }
-        None
-    }
-
-    fn alloc_slot(&mut self, name: Option<&str>, kind: ValKind) -> usize {
-        let slot = self.next_slot;
-        self.next_slot += 1;
-        if let Some(n) = name {
-            if let Some(top) = self.scopes.last_mut() {
-                top.insert(n.to_string(), (slot, kind));
-            }
-        }
-        slot
-    }
-
-    fn expr_kind(&self, e: &Expr) -> ValKind {
-        match e {
-            Expr::FloatLit(_, _) => ValKind::Float,
-            Expr::BoolLit(_, _) => ValKind::Bool,
-            Expr::IntLit(v, _) => {
-                if *v < 0 {
-                    ValKind::Signed
-                } else if self.cur_fn_default_kind == ValKind::Float {
-                    ValKind::Unsigned
-                } else {
-                    self.cur_fn_default_kind
-                }
-            }
-            Expr::Var(name, _) => self
-                .lookup_var(name)
-                .map(|(_, k)| k)
-                .unwrap_or(self.cur_fn_default_kind),
-            Expr::Call { callee, .. } => self
-                .fn_ret_kind
-                .get(callee)
-                .copied()
-                .unwrap_or(self.cur_fn_default_kind),
-            Expr::Unary { op, expr, .. } => match op {
-                UnaryOp::Not => ValKind::Bool,
-                UnaryOp::Neg => {
-                    if self.expr_kind(expr).is_float() {
-                        ValKind::Float
-                    } else {
-                        ValKind::Signed
-                    }
-                }
-            },
-            Expr::Binary { op, lhs, rhs, .. } => {
-                if matches!(
-                    op,
-                    BinOp::Eq
-                        | BinOp::Ne
-                        | BinOp::Lt
-                        | BinOp::Le
-                        | BinOp::Gt
-                        | BinOp::Ge
-                        | BinOp::And
-                        | BinOp::Or
-                ) {
-                    return ValKind::Bool;
-                }
-                let lk = self.expr_kind(lhs);
-                let rk = self.expr_kind(rhs);
-                if lk.is_float() || rk.is_float() {
-                    ValKind::Float
-                } else if lk.is_signed() || rk.is_signed() {
-                    ValKind::Signed
-                } else {
-                    ValKind::Unsigned
-                }
-            }
-            Expr::FieldAccess {
-                expr: base, field, ..
-            } => {
-                if let Expr::Var(vname, _) = base.as_ref() {
-                    if let Some((_, slots)) = self.lookup_struct_var(vname) {
-                        if let Some((_, _, k)) = slots.iter().find(|(fnm, _, _)| fnm == field) {
-                            return *k;
-                        }
-                    }
-                }
-                self.cur_fn_default_kind
-            }
-            Expr::MethodCall {
-                receiver, method, ..
-            } if receiver == "Gpu"
-                || (self.vec_f64_vars.contains(receiver)
-                    && matches!(method.as_str(), "get" | "get_unchecked" | "sum"))
-                || (self.tensor_vars.contains(receiver)
-                    && matches!(method.as_str(), "get" | "sum" | "mse_loss"))
-                || (receiver == "Ctx" && method == "get_f64")
-                || (method == "recv"
-                    && self.chan_elem_types.get(receiver) == Some(&TypeExpr::F64))
-                || (method == "get"
-                    && self.map_val_types.get(receiver) == Some(&TypeExpr::F64)) =>
-            {
-                ValKind::Float
-            }
-            Expr::MethodCall {
-                receiver, method, ..
-            } if receiver == "Ctx" && method == "get_i64" => ValKind::Signed,
-            Expr::MethodCall {
-                receiver, method, ..
-            } if (receiver == "Str"
-                && (method == "eq"
-                    || method == "contains"
-                    || method == "starts_with"
-                    || method == "ends_with"))
-                || (receiver == "Fs" && method == "write_text")
-                || (receiver == "Ctx" && method == "get_bool")
-                || (self.tensor_vars.contains(receiver) && method == "save_gguf")
-                || (self.gguf_vars.contains(receiver) && method == "save")
-                || ((self.map_vars.contains(receiver) || self.smap_vars.contains(receiver))
-                    && matches!(method.as_str(), "has" | "remove"))
-                || (method == "recv"
-                    && self.chan_elem_types.get(receiver) == Some(&TypeExpr::Bool))
-                || (method == "get"
-                    && self.map_val_types.get(receiver) == Some(&TypeExpr::Bool)) =>
-            {
-                ValKind::Bool
-            }
-            Expr::IfExpr { then_blk, .. } => then_blk
-                .tail
-                .as_deref()
-                .map(|t| self.expr_kind(t))
-                .unwrap_or(ValKind::Unsigned),
-            Expr::Match { arms, .. } => arms
-                .first()
-                .map(|a| self.expr_kind(&a.body))
-                .unwrap_or(ValKind::Unsigned),
-            _ => self.cur_fn_default_kind,
-        }
     }
 
     fn emit_write_literal(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        // Linux x86_64 SYS_write(fd=1, buf=RIP+rel32, len)
         self.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // MOV EAX, 1 (SYS_write)
         self.emit(&[0xbf, 0x01, 0x00, 0x00, 0x00]); // MOV EDI, 1 (stdout)
         self.emit(&[0x48, 0x8d, 0x35]); // LEA RSI, [RIP + rel32]
@@ -1060,60 +492,55 @@ impl X86Emitter {
     fn emit_print_int_helper(&mut self, name: &str, signed: bool) {
         let off = self.code.len();
         self.fn_offsets.insert(name.to_string(), off);
-        // Input: RDI = integer value. Prints decimal to stdout via raw Linux SYS_write.
-        // Uses 32-byte stack buffer; preserves RBX/R12..R15 by using only caller-saved RAX/RCX/RDX/RSI/RDI/R8/R9/R10/R11!
-        self.emit(&[0x55, 0x48, 0x89, 0xe5]); // PUSH RBP; MOV RBP, RSP
-        self.emit(&[0x48, 0x83, 0xec, 0x20]); // SUB RSP, 32
-        self.emit(&[0x4c, 0x8d, 0x44, 0x24, 0x20]); // LEA R8, [RSP + 32] (write cursor)
-        self.emit(&[0x4d, 0x89, 0xc1]); // MOV R9, R8 (buffer end)
-        self.emit(&[0x48, 0x89, 0xf8]); // MOV RAX, RDI
-        self.emit(&[0x45, 0x31, 0xdb]); // XOR R11D, R11D (neg flag = 0)
+        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
+        self.emit(&[0x48, 0x83, 0xec, 0x20]);
+        self.emit(&[0x4c, 0x8d, 0x44, 0x24, 0x20]);
+        self.emit(&[0x4d, 0x89, 0xc1]);
+        self.emit(&[0x48, 0x89, 0xf8]);
+        self.emit(&[0x45, 0x31, 0xdb]);
         if signed {
-            // TEST RAX, RAX; JNS +6; MOV R11D, 1; NEG RAX
             self.emit(&[0x48, 0x85, 0xc0]);
-            self.emit(&[0x79, 0x09]); // JNS +9 (skip 6-byte MOV R11D,1 + 3-byte NEG RAX)
-            self.emit(&[0x41, 0xbb, 0x01, 0x00, 0x00, 0x00]); // MOV R11D, 1 (6 bytes)
-            self.emit(&[0x48, 0xf7, 0xd8]); // NEG RAX (3 bytes)
+            self.emit(&[0x79, 0x09]);
+            self.emit(&[0x41, 0xbb, 0x01, 0x00, 0x00, 0x00]);
+            self.emit(&[0x48, 0xf7, 0xd8]);
         }
-        self.emit(&[0x41, 0xba, 0x0a, 0x00, 0x00, 0x00]); // MOV R10D, 10
+        self.emit(&[0x41, 0xba, 0x0a, 0x00, 0x00, 0x00]);
         let loop_top = self.code.len();
-        self.emit(&[0x31, 0xd2]); // XOR EDX, EDX
-        self.emit(&[0x49, 0xf7, 0xf2]); // DIV R10 (RAX = q, RDX = r)
-        self.emit(&[0x80, 0xc2, 0x30]); // ADD DL, '0'
-        self.emit(&[0x49, 0xff, 0xc8]); // DEC R8
-        self.emit(&[0x41, 0x88, 0x10]); // MOV [R8], DL
-        self.emit(&[0x48, 0x85, 0xc0]); // TEST RAX, RAX
-        self.emit(&[0x0f, 0x85]); // JNE loop_top
+        self.emit(&[0x31, 0xd2]);
+        self.emit(&[0x49, 0xf7, 0xf2]);
+        self.emit(&[0x80, 0xc2, 0x30]);
+        self.emit(&[0x49, 0xff, 0xc8]);
+        self.emit(&[0x41, 0x88, 0x10]);
+        self.emit(&[0x48, 0x85, 0xc0]);
+        self.emit(&[0x0f, 0x85]);
         let jp = self.code.len();
         self.emit_i32(0);
         self.patch_rel32(jp, loop_top);
 
         if signed {
-            self.emit(&[0x45, 0x85, 0xdb]); // TEST R11D, R11D
-            self.emit(&[0x74, 0x07]); // JE +7 (skip DEC R8 (3) + MOV BYTE [R8], '-' (4))
-            self.emit(&[0x49, 0xff, 0xc8]); // DEC R8 (3 bytes)
-            self.emit(&[0x41, 0xc6, 0x00, 0x2d]); // MOV BYTE [R8], '-' (4 bytes)
+            self.emit(&[0x45, 0x85, 0xdb]);
+            self.emit(&[0x74, 0x07]);
+            self.emit(&[0x49, 0xff, 0xc8]);
+            self.emit(&[0x41, 0xc6, 0x00, 0x2d]);
         }
-        // SYS_write(1, R8, R9 - R8)
-        self.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // MOV EAX, 1
-        self.emit(&[0xbf, 0x01, 0x00, 0x00, 0x00]); // MOV EDI, 1
-        self.emit(&[0x4c, 0x89, 0xc6]); // MOV RSI, R8
-        self.emit(&[0x4c, 0x89, 0xca]); // MOV RDX, R9
-        self.emit(&[0x4c, 0x29, 0xc2]); // SUB RDX, R8
-        self.emit(&[0x0f, 0x05]); // SYSCALL
-        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]); // MOV RSP, RBP; POP RBP; RET (helper preserves RBX/R12..R15)
+        self.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00]);
+        self.emit(&[0xbf, 0x01, 0x00, 0x00, 0x00]);
+        self.emit(&[0x4c, 0x89, 0xc6]);
+        self.emit(&[0x4c, 0x89, 0xca]);
+        self.emit(&[0x4c, 0x29, 0xc2]);
+        self.emit(&[0x0f, 0x05]);
+        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
     }
 
     fn emit_start_stub(&mut self, main_kind: ValKind) {
-        // ELF64 `_start`: align RSP, CALL main, print `[Axiom x86_64 Fast] <val>\n`, SYS_exit(0)
-        self.emit(&[0x48, 0x83, 0xe4, 0xf0]); // AND RSP, -16
-        self.emit(&[0xe8]); // CALL main
+        self.emit(&[0x48, 0x83, 0xe4, 0xf0]);
+        self.emit(&[0xe8]);
         let p = self.code.len();
         self.emit_i32(0);
         self.call_patches.push((p, "main".to_string()));
-        self.emit(&[0x48, 0x89, 0xc3]); // MOV RBX, RAX (preserve return value across SYS_write)
+        self.emit(&[0x48, 0x89, 0xc3]);
         self.emit_write_literal(b"[Axiom x86_64 Fast] ");
-        self.emit(&[0x48, 0x89, 0xdf]); // MOV RDI, RBX
+        self.emit(&[0x48, 0x89, 0xdf]);
         let helper = if main_kind.is_signed() {
             self.needs_print_i64 = true;
             "__axiom_x64_print_i64"
@@ -1126,849 +553,1169 @@ impl X86Emitter {
         self.emit_i32(0);
         self.call_patches.push((hp, helper.to_string()));
         self.emit_write_literal(b"\n");
-        self.emit(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // MOV EAX, 60 (SYS_exit)
-        self.emit(&[0x31, 0xff]); // XOR EDI, EDI
-        self.emit(&[0x0f, 0x05]); // SYSCALL
+        self.emit(&[0xb8, 0x3c, 0x00, 0x00, 0x00]);
+        self.emit(&[0x31, 0xff]);
+        self.emit(&[0x0f, 0x05]);
     }
 
     fn emit_jit_entry_stub(&mut self) {
-        self.emit(&[0x55, 0x48, 0x89, 0xe5]); // PUSH RBP; MOV RBP, RSP
-        self.emit(&[0xe8]); // CALL main
+        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
+        self.emit(&[0xe8]);
         let p = self.code.len();
         self.emit_i32(0);
         self.call_patches.push((p, "main".to_string()));
-        self.emit(&[0x5d, 0xc3]); // POP RBP; RET
+        self.emit(&[0x5d, 0xc3]);
     }
 
-    fn emit_float_binop(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<(), String> {
-        self.emit_expr(lhs)?;
-        self.emit_push_aligned_rax();
-        self.emit_expr(rhs)?;
-        self.emit_pop_aligned_rcx();
-        // RCX = lhs bits, RAX = rhs bits
-        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc1]); // MOVQ XMM0, RCX
-        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc8]); // MOVQ XMM1, RAX
-        match op {
-            BinOp::Add => {
-                self.emit(&[0xf2, 0x0f, 0x58, 0xc1]); // ADDSD XMM0, XMM1
-                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
+    // ========================================================================
+    // Unified SSA Function Emission (Fast-Path 3-Op SSA + General Full-SSA)
+    // ========================================================================
+
+    fn emit_function(&mut self, f: &FnDef, module: &Module) -> Result<(), String> {
+        let param_slots: usize = f
+            .params
+            .iter()
+            .map(|p| {
+                if p.mode == ParamMode::Mut {
+                    1
+                } else {
+                    self.type_expr_word_width(&p.ty)
+                }
+            })
+            .sum();
+        if param_slots > 6 {
+            return Err(format!(
+                "`x86_64-fast` supports up to 6 flattened parameter registers (`{}` needs {})",
+                f.name, param_slots
+            ));
+        }
+
+        let off = self.code.len();
+        self.fn_offsets.insert(f.name.clone(), off);
+
+        let lowering = SsaLowering::new(module);
+        let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut self.par_counter)?;
+        let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode).is_empty();
+
+        // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
+        if !f.memo && !ssa_is_self_recursive(&full_ssa) && !has_simd && extra_workers.is_empty() {
+            if let Some(ssa_fn) = crate::opt::ssa::build_verified_ssa_fn_for_codegen(f, module) {
+                if let Some(ssa_code) =
+                    crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
+                        &ssa_fn,
+                        self.jit_mode,
+                    )
+                {
+                    self.code.extend_from_slice(&ssa_code.bytes);
+                    for (rel, callee) in &ssa_code.call_patches {
+                        self.call_patches.push((off + *rel, callee.clone()));
+                    }
+                    self.ssa_direct_fns += 1;
+                    self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+                    self.ssa_spills_used += ssa_code.spills_used;
+                    self.ssa_f64_ops += ssa_code.f64_ops;
+                    self.regalloc_reused_regs += ssa_code.reused_regs;
+                    self.stack_spills_avoided += ssa_code.spills_avoided;
+                    return Ok(());
+                }
             }
-            BinOp::Sub => {
-                self.emit(&[0xf2, 0x0f, 0x5c, 0xc1]); // SUBSD XMM0, XMM1
-                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
-            }
-            BinOp::Mul => {
-                self.emit(&[0xf2, 0x0f, 0x59, 0xc1]); // MULSD XMM0, XMM1
-                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
-            }
-            BinOp::Div => {
-                self.emit(&[0xf2, 0x0f, 0x5e, 0xc1]); // DIVSD XMM0, XMM1
-                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
-            }
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                self.emit(&[0x66, 0x0f, 0x2e, 0xc1]); // UCOMISD XMM0, XMM1
-                let setcc = match op {
-                    BinOp::Eq => 0x94,
-                    BinOp::Ne => 0x95,
-                    BinOp::Lt => 0x92,
-                    BinOp::Le => 0x96,
-                    BinOp::Gt => 0x97,
-                    BinOp::Ge => 0x93,
-                    _ => unreachable!(),
-                };
-                self.emit(&[0x0f, setcc, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]); // SETcc AL; MOVZX RAX, AL
-            }
-            _ => return Err(format!("unsupported float op `{:?}` in x86_64 backend", op)),
+        }
+
+        // General Full-SSA x86_64 Emitter (handles 100% of remaining functions — ZERO AST fallback!)
+        let ret_words = self.type_expr_word_width(&f.ret_ty);
+        let memo_scalar = |t: &TypeExpr| {
+            matches!(
+                t,
+                TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool
+            )
+        };
+        let memo_ptr = if self.jit_mode
+            && f.memo
+            && f.params.len() == 1
+            && f.params[0].mode == ParamMode::Read
+            && memo_scalar(&f.params[0].ty)
+            && memo_scalar(&f.ret_ty)
+            && param_slots == 1
+            && ret_words == 1
+        {
+            let table = vec![0u64; 2048 * 3].into_boxed_slice();
+            let ptr = table.as_ptr() as usize as u64;
+            self.pinned_memo_tables.push(table);
+            self.memo_fn_count += 1;
+            Some(ptr)
+        } else {
+            None
+        };
+
+        self.emit_full_ssa_fn(&full_ssa, memo_ptr)?;
+
+        for w in &extra_workers {
+            self.fn_offsets.insert(w.name.clone(), self.code.len());
+            self.emit_full_ssa_fn(w, None)?;
         }
         Ok(())
     }
 
-    fn emit_expr(&mut self, expr: &Expr) -> Result<(), String> {
-        match expr {
-            Expr::IntLit(v, _) => {
-                self.emit_imm64_rax(*v as u64);
-                Ok(())
+    fn emit_full_ssa_fn(&mut self, ssa: &SsaFn, memo_ptr: Option<u64>) -> Result<(), String> {
+        let simd_loops = detect_ssa_simd_loops(ssa, self.jit_mode);
+        let skip_blocks: BTreeSet<BlockId> = simd_loops.values().map(|s| s.body_bb).collect();
+        let layout = self.build_full_ssa_layout(ssa, memo_ptr.is_some(), !simd_loops.is_empty());
+
+        // Prologue: PUSH RBP; MOV RBP, RSP; SUB RSP, frame_bytes (16-byte aligned)
+        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
+        if layout.frame_bytes > 0 {
+            self.emit(&[0x48, 0x81, 0xec]);
+            self.emit_u32(layout.frame_bytes as u32);
+        }
+
+        // Store flattened parameter registers (RDI, RSI, RDX, RCX, R8, R9) into parameter slots
+        let param_store_start = self.code.len();
+        let mut arg_idx = 0usize;
+        for (idx, (_, pty, pid)) in ssa.params.iter().enumerate() {
+            let is_mut = ssa.param_modes.get(idx) == Some(&ParamMode::Mut);
+            let w = if is_mut {
+                1
+            } else {
+                self.ssa_type_word_width(pty)
+            };
+            if arg_idx + w > 6 {
+                return Err(format!(
+                    "`x86_64-fast` supports up to 6 flattened parameter registers (`{}`)",
+                    ssa.name
+                ));
             }
-            Expr::FloatLit(bits, _) => {
-                self.emit_imm64_rax(*bits);
-                Ok(())
+            if w > 0 {
+                let base = layout.val_offs[pid];
+                for k in 0..w {
+                    self.emit_store_rbp_neg_argreg(base - k * 8, arg_idx);
+                    arg_idx += 1;
+                }
             }
-            Expr::BoolLit(b, _) => {
-                self.emit_imm64_rax(u64::from(*b));
-                Ok(())
+        }
+
+        // @memo L1 direct-mapped cache lookup
+        if let (Some(table_ptr), Some(key_off)) = (memo_ptr, layout.memo_key_off) {
+            self.emit_store_rbp_neg_argreg(key_off, 0); // save RDI (param 0)
+            self.emit(&[0x48, 0x89, 0xf8]); // MOV RAX, RDI
+            self.emit(&[0x48, 0x25, 0xff, 0x07, 0x00, 0x00]); // AND RAX, 0x7ff
+            self.emit(&[0x48, 0x8d, 0x04, 0x40]); // LEA RAX, [RAX + RAX*2]
+            self.emit(&[0x48, 0xc1, 0xe0, 0x03]); // SHL RAX, 3
+            self.emit(&[0x49, 0xba]); // MOV R10, imm64
+            self.emit_u64(table_ptr);
+            self.emit(&[0x49, 0x01, 0xc2]); // ADD R10, RAX
+            self.emit(&[0x49, 0x83, 0x3a, 0x00]); // CMP QWORD [R10], 0
+            self.emit(&[0x0f, 0x84]); // JE miss
+            let j_miss1 = self.code.len();
+            self.emit_i32(0);
+            self.emit(&[0x49, 0x39, 0x7a, 0x08]); // CMP [R10 + 8], RDI
+            self.emit(&[0x0f, 0x85]); // JNE miss
+            let j_miss2 = self.code.len();
+            self.emit_i32(0);
+            self.emit(&[0x49, 0x8b, 0x42, 0x10]); // MOV RAX, [R10 + 16]
+            self.emit_epilogue();
+            let miss_pos = self.code.len();
+            self.patch_rel32(j_miss1, miss_pos);
+            self.patch_rel32(j_miss2, miss_pos);
+        }
+
+        let mut block_starts: Vec<usize> = vec![0; ssa.blocks.len()];
+        let mut branch_patches: Vec<(usize, BlockId)> = Vec::new();
+
+        for bb in &ssa.blocks {
+            block_starts[bb.id] = self.code.len();
+            if skip_blocks.contains(&bb.id) {
+                continue;
             }
-            Expr::UnitLit(_) => {
-                self.emit_imm64_rax(0);
-                Ok(())
+
+            if let Some(sl) = simd_loops.get(&bb.id) {
+                self.emit_ssa_sse2_simd_loop(ssa, sl, &layout)?;
+                let j_end = self.emit_jmp_placeholder();
+                branch_patches.push((j_end, sl.end_bb));
+                self.simd_loops_vectorized += 1;
+                continue;
             }
-            Expr::StrLit(s, _) if self.jit_mode => {
-                let cs = std::ffi::CString::new(s.as_str()).unwrap_or_default();
-                let ptr = cs.as_ptr() as usize as u64;
-                self.pinned_strings.push(cs);
-                self.emit_imm64_rax(ptr);
-                Ok(())
-            }
-            Expr::FormatStr { parts, .. } if self.jit_mode => {
-                let empty = std::ffi::CString::new("").unwrap_or_default();
-                let empty_ptr = empty.as_ptr() as usize as u64;
-                self.pinned_strings.push(empty);
-                self.emit_imm64_rax(empty_ptr);
-                self.emit_push_aligned_rax(); // acc on stack
-                let concat_addr =
-                    crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_str_concat")
-                        .map(|(a, _)| a)
-                        .ok_or_else(|| "missing axiom_str_concat in x86_64 JIT".to_string())?;
-                for part in parts {
-                    match part {
-                        FormatPart::Lit(s) => {
-                            if s.is_empty() {
-                                continue;
-                            }
-                            let cs = std::ffi::CString::new(s.as_str()).unwrap_or_default();
-                            let ptr = cs.as_ptr() as usize as u64;
-                            self.pinned_strings.push(cs);
-                            self.emit_imm64_rax(ptr);
+
+            // Detect direct self-recursive tail call (TCO)
+            let tco_call_args: Option<Vec<(ParamMode, ValueId)>> = if memo_ptr.is_none() {
+                if let Terminator::Return(Some(rv)) = bb.term {
+                    bb.insts.last().and_then(|last| match &last.op {
+                        SsaOp::Call { callee, args, .. }
+                            if last.id == rv
+                                && callee == &ssa.name
+                                && args.iter().all(|(m, _)| *m != ParamMode::Mut) =>
+                        {
+                            Some(args.clone())
                         }
-                        FormatPart::Expr(ex) => {
-                            if self.is_str_expr(ex) {
-                                self.emit_expr(ex)?;
-                            } else {
-                                match self.expr_kind(ex) {
-                                    ValKind::Float => {
-                                        self.emit_jit_c_call_f64_last("axiom_f64_to_str", &[], ex)?;
-                                    }
-                                    ValKind::Signed => {
-                                        self.emit_jit_c_call("axiom_i64_to_str", &[ex])?;
-                                    }
-                                    ValKind::Bool => {
-                                        self.emit_jit_c_call("axiom_bool_to_str", &[ex])?;
-                                    }
-                                    ValKind::Unsigned => {
-                                        self.emit_jit_c_call("axiom_u64_to_str", &[ex])?;
-                                    }
-                                }
-                            }
+                        _ => None,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let inst_count = if tco_call_args.is_some() {
+                bb.insts.len() - 1
+            } else {
+                bb.insts.len()
+            };
+            for inst in &bb.insts[..inst_count] {
+                self.emit_full_ssa_inst(inst, &layout)?;
+            }
+
+            if let Some(args) = tco_call_args {
+                let mut reg_idx = 0usize;
+                for (_, av) in &args {
+                    let w = layout.val_words.get(av).copied().unwrap_or(0);
+                    if w > 0 {
+                        let base = layout.val_offs[av];
+                        for k in 0..w {
+                            self.emit_load_rbp_neg_argreg(base - k * 8, reg_idx);
+                            reg_idx += 1;
                         }
                     }
-                    // RDI = acc (popped), RSI = part (RAX), call axiom_str_concat
-                    self.emit(&[0x5f, 0x48, 0x83, 0xc4, 0x08]); // POP RDI; ADD RSP, 8
-                    self.emit(&[0x48, 0x89, 0xc6]); // MOV RSI, RAX
-                    self.emit(&[0x49, 0xbb]); // MOV R11, concat_addr
-                    self.emit_u64(concat_addr);
-                    self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
-                    self.emit_push_aligned_rax(); // push updated acc
                 }
-                self.emit(&[0x58, 0x48, 0x83, 0xc4, 0x08]); // POP RAX; ADD RSP, 8
-                Ok(())
+                let j_tco = self.emit_jmp_placeholder();
+                self.patch_rel32(j_tco, param_store_start);
+            } else {
+                self.emit_full_ssa_term(bb, ssa, &layout, memo_ptr, &mut branch_patches)?;
             }
-            Expr::FieldAccess {
-                expr: base, field, ..
+        }
+
+        for (rel_pos, tgt_bb) in branch_patches {
+            let tgt = block_starts[tgt_bb];
+            self.patch_rel32(rel_pos, tgt);
+        }
+
+        self.ssa_direct_fns += 1;
+        Ok(())
+    }
+
+    fn emit_phi_moves(
+        &mut self,
+        from_bb: BlockId,
+        to_bb: BlockId,
+        ssa: &SsaFn,
+        layout: &X86FullSsaLayout,
+    ) {
+        let target = &ssa.blocks[to_bb];
+        for phi in &target.phis {
+            if let Some(&(_, in_val)) = phi.incoming.iter().find(|(b, _)| *b == from_bb) {
+                let w = layout.val_words.get(&phi.id).copied().unwrap_or(1);
+                for k in 0..w {
+                    self.emit_load_val_word_rax(layout, in_val, k);
+                    self.emit_store_val_word_rax(layout, phi.id, k);
+                }
+            }
+        }
+    }
+
+    fn emit_full_ssa_term(
+        &mut self,
+        bb: &BasicBlock,
+        ssa: &SsaFn,
+        layout: &X86FullSsaLayout,
+        memo_ptr: Option<u64>,
+        branch_patches: &mut Vec<(usize, BlockId)>,
+    ) -> Result<(), String> {
+        match bb.term {
+            Terminator::Jump(tgt) => {
+                self.emit_phi_moves(bb.id, tgt, ssa, layout);
+                let p = self.emit_jmp_placeholder();
+                branch_patches.push((p, tgt));
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
             } => {
-                if let Expr::Var(vname, _) = base.as_ref() {
-                    if let Some((_, slots)) = self.lookup_struct_var(vname) {
-                        if let Some((_, slot, _)) = slots.iter().find(|(fnm, _, _)| fnm == field) {
-                            self.emit_load_slot(*slot);
-                            return Ok(());
+                let has_then_phi = !ssa.blocks[then_bb].phis.is_empty();
+                let has_else_phi = !ssa.blocks[else_bb].phis.is_empty();
+                self.emit_load_val_word_rax(layout, cond, 0);
+                if !has_then_phi && !has_else_phi {
+                    let j_else = self.emit_je_zero_placeholder();
+                    branch_patches.push((j_else, else_bb));
+                    let j_then = self.emit_jmp_placeholder();
+                    branch_patches.push((j_then, then_bb));
+                } else {
+                    let j_to_else = self.emit_je_zero_placeholder();
+                    self.emit_phi_moves(bb.id, then_bb, ssa, layout);
+                    let j_then = self.emit_jmp_placeholder();
+                    branch_patches.push((j_then, then_bb));
+                    let else_tramp = self.code.len();
+                    self.patch_rel32(j_to_else, else_tramp);
+                    self.emit_phi_moves(bb.id, else_bb, ssa, layout);
+                    let j_else = self.emit_jmp_placeholder();
+                    branch_patches.push((j_else, else_bb));
+                }
+            }
+            Terminator::Return(val) => {
+                if let Some(rv) = val {
+                    let w = self.ssa_type_word_width(&ssa.ret_ty);
+                    if w > 4 {
+                        return Err(format!(
+                            "`x86_64-fast` supports returning up to 4 flattened fields (`{}` needs {})",
+                            ssa.name, w
+                        ));
+                    }
+                    if w == 0 {
+                        self.emit_imm64_rax(0);
+                    } else if let Some(&base) = layout.val_offs.get(&rv) {
+                        for k in 0..w {
+                            self.emit_load_rbp_neg_retreg(base - k * 8, k);
                         }
+                    } else {
+                        self.emit_imm64_rax(0);
+                    }
+                } else {
+                    self.emit_imm64_rax(0);
+                }
+                self.emit_full_ssa_return_epilogue(layout, memo_ptr);
+            }
+            Terminator::Unreachable => {
+                self.emit(&[0x0f, 0x0b]); // UD2
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_full_ssa_inst(
+        &mut self,
+        inst: &SsaInst,
+        layout: &X86FullSsaLayout,
+    ) -> Result<(), String> {
+        match &inst.op {
+            SsaOp::Param(_, _) | SsaOp::ParamPtr(_, _) | SsaOp::ConstUnit => {}
+            SsaOp::ConstInt(v) => {
+                self.emit_imm64_rax(*v as u64);
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::ConstFloat(f) => {
+                self.emit_imm64_rax(f.to_bits());
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::ConstBool(b) => {
+                self.emit_imm64_rax(u64::from(*b));
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::ConstStr(s) => {
+                if self.jit_mode {
+                    let cs = std::ffi::CString::new(s.as_str())
+                        .map_err(|_| "string literal contains interior NUL byte".to_string())?;
+                    let ptr = cs.as_ptr() as usize as u64;
+                    self.pinned_strings.push(cs);
+                    self.emit_imm64_rax(ptr);
+                } else {
+                    let mut raw = s.as_bytes().to_vec();
+                    raw.push(0);
+                    self.emit(&[0x48, 0x8d, 0x05]); // LEA RAX, [RIP + rel32]
+                    let p = self.code.len();
+                    self.emit_i32(0);
+                    self.str_patches.push((p, raw));
+                }
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::FnAddr(name) => {
+                self.emit(&[0x48, 0x8d, 0x05]); // LEA RAX, [RIP + rel32]
+                let rel_pos = self.code.len();
+                self.emit_i32(0);
+                self.fn_addr_patches.push((rel_pos, name.clone()));
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::Alloca(_) => {
+                let aoff = layout.alloca_offs[&inst.id];
+                self.emit(&[0x48, 0x8d, 0x85]); // LEA RAX, [RBP - aoff]
+                self.emit_i32(-(aoff as i32));
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::Load { ptr, ty } => {
+                let w = self.type_expr_word_width(ty);
+                if let Some(&aoff) = layout.alloca_offs.get(ptr) {
+                    for k in 0..w {
+                        self.emit_load_rbp_neg_rax(aoff - k * 8);
+                        self.emit_store_val_word_rax(layout, inst.id, k);
+                    }
+                } else {
+                    self.emit_load_val_word_r11(layout, *ptr, 0);
+                    for k in 0..w {
+                        self.emit(&[0x49, 0x8b, 0x83]); // MOV RAX, [R11 + k*8]
+                        self.emit_i32((k * 8) as i32);
+                        self.emit_store_val_word_rax(layout, inst.id, k);
                     }
                 }
-                Err(format!(
-                    "`x86_64-fast` cannot resolve field access `.{}`",
-                    field
-                ))
             }
-            Expr::Var(name, _) => {
-                let (slot, _) = self
-                    .lookup_var(name)
-                    .ok_or_else(|| format!("undefined variable `{}` in x86_64 backend", name))?;
-                self.emit_load_slot(slot);
-                Ok(())
+            SsaOp::Store { ptr, val } => {
+                let w = layout.val_words.get(val).copied().unwrap_or(0);
+                if let Some(&aoff) = layout.alloca_offs.get(ptr) {
+                    for k in 0..w {
+                        self.emit_load_val_word_rax(layout, *val, k);
+                        self.emit_store_rbp_neg_rax(aoff - k * 8);
+                    }
+                } else {
+                    self.emit_load_val_word_r11(layout, *ptr, 0);
+                    for k in 0..w {
+                        self.emit_load_val_word_rax(layout, *val, k);
+                        self.emit(&[0x49, 0x89, 0x83]); // MOV [R11 + k*8], RAX
+                        self.emit_i32((k * 8) as i32);
+                    }
+                }
             }
-            Expr::VariantLit {
-                typestate,
-                variant,
-                fields,
+            SsaOp::FieldAddr {
+                ptr,
+                struct_name,
+                field_idx,
                 ..
             } => {
-                if self.payload_enums.contains(typestate) {
-                    self.emit_enum_expr_into_retregs(expr)?;
+                let off_words = self
+                    .layout
+                    .struct_field_layouts
+                    .get(struct_name)
+                    .and_then(|l| l.get(*field_idx))
+                    .map(|(_, _, off, _)| *off)
+                    .ok_or_else(|| {
+                        format!("`x86_64-fast` unknown struct field {struct_name}[{field_idx}]")
+                    })?;
+                self.emit_load_val_word_rax(layout, *ptr, 0);
+                let byte_off = (off_words * 8) as i32;
+                if byte_off > 0 {
+                    self.emit(&[0x48, 0x05]); // ADD RAX, imm32
+                    self.emit_i32(byte_off);
+                }
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::StructInit { name, fields } => {
+                let flayout = self
+                    .layout
+                    .struct_field_layouts
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("`x86_64-fast` unknown struct `{name}`"))?;
+                for (fi, &fv) in fields.iter().enumerate() {
+                    let (_, _, foff, fw) = flayout[fi];
+                    for k in 0..fw {
+                        self.emit_load_val_word_rax(layout, fv, k);
+                        self.emit_store_val_word_rax(layout, inst.id, foff + k);
+                    }
+                }
+            }
+            SsaOp::FieldGet {
+                base,
+                struct_name,
+                field_idx,
+            } => {
+                let (_, _, foff, fw) = self
+                    .layout
+                    .struct_field_layouts
+                    .get(struct_name)
+                    .and_then(|l| l.get(*field_idx))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!("`x86_64-fast` unknown struct field {struct_name}[{field_idx}]")
+                    })?;
+                for k in 0..fw {
+                    self.emit_load_val_word_rax(layout, *base, foff + k);
+                    self.emit_store_val_word_rax(layout, inst.id, k);
+                }
+            }
+            SsaOp::VariantInit {
+                typestate,
+                variant_idx,
+                fields,
+            } => {
+                let total_w = self.layout.enum_widths.get(typestate).copied().unwrap_or(1);
+                self.emit_imm64_rax(*variant_idx as u64);
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+                let mut written = 1usize;
+                if let Some(&pfv) = fields.first() {
+                    let pw = self
+                        .layout
+                        .variant_payload_widths
+                        .get(&(typestate.clone(), *variant_idx))
+                        .copied()
+                        .unwrap_or_else(|| layout.val_words.get(&pfv).copied().unwrap_or(1));
+                    for k in 0..pw {
+                        self.emit_load_val_word_rax(layout, pfv, k);
+                        self.emit_store_val_word_rax(layout, inst.id, 1 + k);
+                    }
+                    written = 1 + pw;
+                }
+                if written < total_w {
+                    self.emit_imm64_rax(0);
+                    for k in written..total_w {
+                        self.emit_store_val_word_rax(layout, inst.id, k);
+                    }
+                }
+            }
+            SsaOp::VariantTag { base, .. } => {
+                self.emit_load_val_word_rax(layout, *base, 0);
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::VariantField { base, field_ty, .. } => {
+                let fw = self.type_expr_word_width(field_ty);
+                for k in 0..fw {
+                    self.emit_load_val_word_rax(layout, *base, 1 + k);
+                    self.emit_store_val_word_rax(layout, inst.id, k);
+                }
+            }
+            SsaOp::Copy(v) => {
+                let w = layout.val_words.get(&inst.id).copied().unwrap_or(1);
+                for k in 0..w {
+                    self.emit_load_val_word_rax(layout, *v, k);
+                    self.emit_store_val_word_rax(layout, inst.id, k);
+                }
+            }
+            SsaOp::IntToBool(v) => {
+                self.emit_load_val_word_rax(layout, *v, 0);
+                self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x95, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::ByteToBool(v) => {
+                self.emit_load_val_word_rax(layout, *v, 0);
+                self.emit(&[0x84, 0xc0, 0x0f, 0x95, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::BoxI64(v) | SsaOp::UnboxI64 { val: v, .. } => {
+                self.emit_load_val_word_rax(layout, *v, 0);
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::Coerce { val, to_ty } => {
+                let src_ty = layout.val_types.get(val).cloned().unwrap_or(SsaType::U64);
+                let src_w = layout.val_words.get(val).copied().unwrap_or(1);
+                let dst_w = layout.val_words.get(&inst.id).copied().unwrap_or(0);
+                if dst_w == 0 {
                     return Ok(());
                 }
-                if !fields.is_empty() {
-                    return Err(format!(
-                        "`x86_64-fast` does not support multi-field variant `{}::{}`",
-                        typestate, variant
-                    ));
-                }
-                let tag = self
-                    .variant_tags
-                    .get(&(typestate.clone(), variant.clone()))
-                    .copied()
-                    .ok_or_else(|| format!("unknown variant `{}::{}`", typestate, variant))?;
-                self.emit_imm64_rax(tag as u64);
-                Ok(())
-            }
-            Expr::Unary { op, expr, .. } => {
-                let is_float = self.expr_kind(expr).is_float();
-                self.emit_expr(expr)?;
-                match op {
-                    UnaryOp::Neg => {
-                        if is_float {
-                            self.emit(&[0x48, 0xba]); // MOV RDX, 0x8000_0000_0000_0000
-                            self.emit_u64(0x8000_0000_0000_0000);
-                            self.emit(&[0x48, 0x31, 0xd0]); // XOR RAX, RDX
-                        } else {
-                            self.emit(&[0x48, 0xf7, 0xd8]); // NEG RAX
+                match (&src_ty, to_ty) {
+                    (SsaType::I64, TypeExpr::F64) => {
+                        self.emit_load_val_word_rax(layout, *val, 0);
+                        self.emit(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]); // CVTSI2SD XMM0, RAX
+                        self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
+                        self.emit_store_val_word_rax(layout, inst.id, 0);
+                    }
+                    (SsaType::U64 | SsaType::Bool, TypeExpr::F64) => {
+                        self.emit_load_val_word_rax(layout, *val, 0);
+                        self.emit_u64_rax_to_xmm0();
+                        self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
+                        self.emit_store_val_word_rax(layout, inst.id, 0);
+                    }
+                    (SsaType::F64, TypeExpr::I64) => {
+                        self.emit_load_val_word_rax(layout, *val, 0);
+                        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                        self.emit(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0]); // CVTTSD2SI RAX, XMM0
+                        self.emit_store_val_word_rax(layout, inst.id, 0);
+                    }
+                    (SsaType::F64, TypeExpr::U64) => {
+                        self.emit_load_val_word_rax(layout, *val, 0);
+                        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                        self.emit_xmm0_to_u64_rax();
+                        self.emit_store_val_word_rax(layout, inst.id, 0);
+                    }
+                    (_, TypeExpr::Bool) if src_ty != SsaType::Bool => {
+                        self.emit_load_val_word_rax(layout, *val, 0);
+                        self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x95, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
+                        self.emit_store_val_word_rax(layout, inst.id, 0);
+                    }
+                    _ => {
+                        let copy_w = src_w.min(dst_w);
+                        for k in 0..copy_w {
+                            self.emit_load_val_word_rax(layout, *val, k);
+                            self.emit_store_val_word_rax(layout, inst.id, k);
+                        }
+                        if dst_w > copy_w {
+                            self.emit_imm64_rax(0);
+                            for k in copy_w..dst_w {
+                                self.emit_store_val_word_rax(layout, inst.id, k);
+                            }
                         }
                     }
+                }
+            }
+            SsaOp::UnaryOp { op, val } => {
+                let vty = layout.val_types.get(val).cloned().unwrap_or(SsaType::U64);
+                self.emit_load_val_word_rax(layout, *val, 0);
+                match op {
                     UnaryOp::Not => {
                         self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x94, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
                     }
+                    UnaryOp::Neg if vty == SsaType::F64 => {
+                        self.emit(&[0x48, 0xb9]); // MOV RCX, 0x8000_0000_0000_0000
+                        self.emit_u64(0x8000_0000_0000_0000);
+                        self.emit(&[0x48, 0x31, 0xc8]); // XOR RAX, RCX
+                        self.ssa_f64_ops += 1;
+                    }
+                    UnaryOp::Neg => {
+                        self.emit(&[0x48, 0xf7, 0xd8]); // NEG RAX
+                    }
                 }
-                Ok(())
+                self.emit_store_val_word_rax(layout, inst.id, 0);
             }
-            Expr::Declassify { expr, .. } | Expr::Sanitize { expr, .. } => self.emit_expr(expr),
-            Expr::Binary { op, lhs, rhs, .. } => {
-                if *op == BinOp::And {
-                    self.emit_expr(lhs)?;
-                    self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x95, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
-                    let j_end = self.emit_je_zero_placeholder();
-                    self.emit_expr(rhs)?;
-                    self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x95, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
-                    let end = self.code.len();
-                    self.patch_rel32(j_end, end);
+            SsaOp::BinOp { op, lhs, rhs } => {
+                let lty = layout.val_types.get(lhs).cloned().unwrap_or(SsaType::U64);
+                let rty = layout.val_types.get(rhs).cloned().unwrap_or(SsaType::U64);
+                if (lty == SsaType::Str || rty == SsaType::Str)
+                    && matches!(op, BinOp::Eq | BinOp::Ne)
+                {
+                    self.emit_x86_c_runtime_call(
+                        "axiom_str_eq",
+                        &[*lhs, *rhs],
+                        layout,
+                        false,
+                        None,
+                    )?;
+                    let setcc = if *op == BinOp::Ne { 0x94 } else { 0x95 };
+                    self.emit(&[0x48, 0x85, 0xc0, 0x0f, setcc, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
+                    self.emit_store_val_word_rax(layout, inst.id, 0);
                     return Ok(());
-                }
-                if *op == BinOp::Or {
-                    self.emit_expr(lhs)?;
-                    self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x95, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
-                    let j_end = self.emit_jne_zero_placeholder();
-                    self.emit_expr(rhs)?;
-                    self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x95, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
-                    let end = self.code.len();
-                    self.patch_rel32(j_end, end);
-                    return Ok(());
-                }
-                if self.expr_kind(lhs).is_float() || self.expr_kind(rhs).is_float() {
-                    return self.emit_float_binop(*op, lhs, rhs);
                 }
 
-                let signed = self.expr_kind(lhs).is_signed() || self.expr_kind(rhs).is_signed();
-                self.emit_expr(lhs)?;
-                self.emit_push_aligned_rax();
-                self.emit_expr(rhs)?;
-                self.emit_pop_aligned_rcx();
-                // LHS in RCX, RHS in RAX!
-                match op {
-                    BinOp::Add | BinOp::WrapAdd => self.emit(&[0x48, 0x01, 0xc8]), // ADD RAX, RCX
-                    BinOp::Sub | BinOp::WrapSub => self.emit(&[0x48, 0x29, 0xc1, 0x48, 0x89, 0xc8]), // SUB RCX, RAX; MOV RAX, RCX
-                    BinOp::Mul | BinOp::WrapMul => self.emit(&[0x48, 0x0f, 0xaf, 0xc1]), // IMUL RAX, RCX
-                    BinOp::Div => {
-                        self.emit(&[0x49, 0x89, 0xc2, 0x48, 0x89, 0xc8]); // MOV R10, RAX; MOV RAX, RCX
-                        if signed {
-                            self.emit(&[0x48, 0x99, 0x49, 0xf7, 0xfa]); // CQO; IDIV R10
-                        } else {
-                            self.emit(&[0x31, 0xd2, 0x49, 0xf7, 0xf2]); // XOR EDX, EDX; DIV R10
+                let is_fp = lty == SsaType::F64 || rty == SsaType::F64 || inst.ty == SsaType::F64;
+                let signed = lty == SsaType::I64 || rty == SsaType::I64 || inst.ty == SsaType::I64;
+
+                self.emit_load_val_word_rax(layout, *lhs, 0);
+                self.emit_load_val_word_rcx(layout, *rhs, 0);
+
+                if is_fp {
+                    if lty == SsaType::F64 {
+                        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                    } else if lty == SsaType::I64 {
+                        self.emit(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]); // CVTSI2SD XMM0, RAX
+                    } else {
+                        self.emit_u64_rax_to_xmm0();
+                    }
+                    if rty == SsaType::F64 {
+                        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc9]); // MOVQ XMM1, RCX
+                    } else if rty == SsaType::I64 {
+                        self.emit(&[0xf2, 0x48, 0x0f, 0x2a, 0xc9]); // CVTSI2SD XMM1, RCX
+                    } else {
+                        self.emit_u64_rcx_to_xmm1();
+                    }
+                    self.ssa_f64_ops += 1;
+                    match op {
+                        BinOp::Add | BinOp::WrapAdd => {
+                            self.emit(&[0xf2, 0x0f, 0x58, 0xc1]); // ADDSD
+                            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
+                        }
+                        BinOp::Sub | BinOp::WrapSub => {
+                            self.emit(&[0xf2, 0x0f, 0x5c, 0xc1]); // SUBSD
+                            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+                        }
+                        BinOp::Mul | BinOp::WrapMul => {
+                            self.emit(&[0xf2, 0x0f, 0x59, 0xc1]); // MULSD
+                            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+                        }
+                        BinOp::Div => {
+                            self.emit(&[0xf2, 0x0f, 0x5e, 0xc1]); // DIVSD
+                            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+                        }
+                        BinOp::Eq => {
+                            self.emit(&[
+                                0x66, 0x0f, 0x2e, 0xc1, // UCOMISD XMM0, XMM1
+                                0x0f, 0x94, 0xc0, // SETE AL
+                                0x0f, 0x9b, 0xc2, // SETNP DL
+                                0x20, 0xd0, // AND AL, DL
+                                0x48, 0x0f, 0xb6, 0xc0, // MOVZX RAX, AL
+                            ]);
+                        }
+                        BinOp::Ne => {
+                            self.emit(&[
+                                0x66, 0x0f, 0x2e, 0xc1, // UCOMISD XMM0, XMM1
+                                0x0f, 0x95, 0xc0, // SETNE AL
+                                0x0f, 0x9a, 0xc2, // SETP DL
+                                0x08, 0xd0, // OR AL, DL
+                                0x48, 0x0f, 0xb6, 0xc0, // MOVZX RAX, AL
+                            ]);
+                        }
+                        BinOp::Lt | BinOp::Le => {
+                            let cc = if *op == BinOp::Lt { 0x92 } else { 0x96 };
+                            self.emit(&[
+                                0x66, 0x0f, 0x2e, 0xc1, // UCOMISD XMM0, XMM1
+                                0x0f, cc, 0xc0, // SETB / SETBE AL
+                                0x0f, 0x9b, 0xc2, // SETNP DL
+                                0x20, 0xd0, // AND AL, DL
+                                0x48, 0x0f, 0xb6, 0xc0, // MOVZX RAX, AL
+                            ]);
+                        }
+                        BinOp::Gt | BinOp::Ge => {
+                            let cc = if *op == BinOp::Gt { 0x97 } else { 0x93 };
+                            self.emit(&[
+                                0x66, 0x0f, 0x2e, 0xc1, 0x0f, cc, 0xc0, 0x48, 0x0f, 0xb6, 0xc0,
+                            ]);
+                        }
+                        _ => {
+                            return Err(format!(
+                                "`x86_64-fast` unsupported float binary op `{:?}`",
+                                op
+                            ));
                         }
                     }
-                    BinOp::Mod => {
-                        self.emit(&[0x49, 0x89, 0xc2, 0x48, 0x89, 0xc8]);
-                        if signed {
-                            self.emit(&[0x48, 0x99, 0x49, 0xf7, 0xfa]);
-                        } else {
-                            self.emit(&[0x31, 0xd2, 0x49, 0xf7, 0xf2]);
+                } else {
+                    match op {
+                        BinOp::Add | BinOp::WrapAdd => self.emit(&[0x48, 0x01, 0xc8]),
+                        BinOp::Sub | BinOp::WrapSub => self.emit(&[0x48, 0x29, 0xc8]),
+                        BinOp::Mul | BinOp::WrapMul => self.emit(&[0x48, 0x0f, 0xaf, 0xc1]),
+                        BinOp::Div => {
+                            if signed {
+                                self.emit(&[0x48, 0x99, 0x48, 0xf7, 0xf9]);
+                            } else {
+                                self.emit(&[0x31, 0xd2, 0x48, 0xf7, 0xf1]);
+                            }
                         }
-                        self.emit(&[0x48, 0x89, 0xd0]); // MOV RAX, RDX
-                    }
-                    BinOp::BitAnd => self.emit(&[0x48, 0x21, 0xc8]),
-                    BinOp::BitOr => self.emit(&[0x48, 0x09, 0xc8]),
-                    BinOp::BitXor => self.emit(&[0x48, 0x31, 0xc8]),
-                    BinOp::Shl => self.emit(&[0x48, 0x91, 0x48, 0xd3, 0xe0]), // XCHG RAX, RCX; SHL RAX, CL
-                    BinOp::Shr => {
-                        self.emit(&[0x48, 0x91]);
-                        if signed {
-                            self.emit(&[0x48, 0xd3, 0xf8]); // SAR RAX, CL
-                        } else {
-                            self.emit(&[0x48, 0xd3, 0xe8]); // SHR RAX, CL
+                        BinOp::Mod => {
+                            if signed {
+                                self.emit(&[0x48, 0x99, 0x48, 0xf7, 0xf9, 0x48, 0x89, 0xd0]);
+                            } else {
+                                self.emit(&[0x31, 0xd2, 0x48, 0xf7, 0xf1, 0x48, 0x89, 0xd0]);
+                            }
+                        }
+                        BinOp::BitAnd | BinOp::And => self.emit(&[0x48, 0x21, 0xc8]),
+                        BinOp::BitOr | BinOp::Or => self.emit(&[0x48, 0x09, 0xc8]),
+                        BinOp::BitXor => self.emit(&[0x48, 0x31, 0xc8]),
+                        BinOp::Shl => self.emit(&[0x48, 0xd3, 0xe0]),
+                        BinOp::Shr => {
+                            if signed {
+                                self.emit(&[0x48, 0xd3, 0xf8]); // SAR
+                            } else {
+                                self.emit(&[0x48, 0xd3, 0xe8]); // SHR
+                            }
+                        }
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            self.emit(&[0x48, 0x39, 0xc8]); // CMP RAX, RCX
+                            let cc = match (op, signed) {
+                                (BinOp::Eq, _) => 0x94,
+                                (BinOp::Ne, _) => 0x95,
+                                (BinOp::Lt, true) => 0x9c,
+                                (BinOp::Le, true) => 0x9e,
+                                (BinOp::Gt, true) => 0x9f,
+                                (BinOp::Ge, true) => 0x9d,
+                                (BinOp::Lt, false) => 0x92,
+                                (BinOp::Le, false) => 0x96,
+                                (BinOp::Gt, false) => 0x97,
+                                (BinOp::Ge, false) => 0x93,
+                                _ => unreachable!(),
+                            };
+                            self.emit(&[0x0f, cc, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
                         }
                     }
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
-                        let setcc = match (op, signed) {
-                            (BinOp::Eq, _) => 0x94,
-                            (BinOp::Ne, _) => 0x95,
-                            (BinOp::Lt, true) => 0x9c,
-                            (BinOp::Le, true) => 0x9e,
-                            (BinOp::Gt, true) => 0x9f,
-                            (BinOp::Ge, true) => 0x9d,
-                            (BinOp::Lt, false) => 0x92,
-                            (BinOp::Le, false) => 0x96,
-                            (BinOp::Gt, false) => 0x97,
-                            (BinOp::Ge, false) => 0x93,
-                            _ => unreachable!(),
-                        };
-                        self.emit(&[0x0f, setcc, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
-                    }
-                    BinOp::And | BinOp::Or => unreachable!(),
                 }
-                Ok(())
+                self.emit_store_val_word_rax(layout, inst.id, 0);
             }
-            Expr::MethodCall {
-                receiver,
+            SsaOp::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let w = layout.val_words.get(&inst.id).copied().unwrap_or(1);
+                self.emit_load_val_word_r11(layout, *cond, 0);
+                for k in 0..w {
+                    self.emit_load_val_word_rax(layout, *else_val, k);
+                    self.emit_load_val_word_rcx(layout, *then_val, k);
+                    self.emit(&[0x4d, 0x85, 0xdb]); // TEST R11, R11
+                    self.emit(&[0x48, 0x0f, 0x45, 0xc1]); // CMOVNE RAX, RCX
+                    self.emit_store_val_word_rax(layout, inst.id, k);
+                }
+            }
+            SsaOp::Crc32Byte { val } => {
+                // Software IEEE 802.3 8-step CRC32 fallback (works on all baseline x86_64 CPUs)
+                self.emit_load_val_word_rax(layout, *val, 0);
+                self.emit(&[0x89, 0xc0]); // MOV EAX, EAX (zero-extend 32-bit)
+                self.emit(&[0xb9, 0x08, 0x00, 0x00, 0x00]); // MOV ECX, 8
+                self.emit(&[0xba, 0x20, 0x83, 0xb8, 0xed]); // MOV EDX, 0xEDB88320
+                let top = self.code.len();
+                self.emit(&[0xd1, 0xe8]); // SHR EAX, 1
+                self.emit(&[0x73, 0x02]); // JNC +2
+                self.emit(&[0x31, 0xd0]); // XOR EAX, EDX
+                self.emit(&[0xff, 0xc9]); // DEC ECX
+                self.emit(&[0x0f, 0x85]); // JNZ top
+                let p = self.code.len();
+                self.emit_i32(0);
+                self.patch_rel32(p, top);
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::Call { callee, args, .. } => {
+                let ret_w = layout.val_words.get(&inst.id).copied().unwrap_or(0);
+                if ret_w > 4 {
+                    return Err(format!(
+                        "`x86_64-fast` supports returning up to 4 flattened fields (`{callee}` returns {ret_w})"
+                    ));
+                }
+                let mut reg_idx = 0usize;
+                for (mode, av) in args {
+                    let w = if *mode == ParamMode::Mut {
+                        1
+                    } else {
+                        layout.val_words.get(av).copied().unwrap_or(0)
+                    };
+                    if reg_idx + w > 6 {
+                        return Err(format!(
+                            "`x86_64-fast` call `{callee}` exceeds 6 flattened argument registers"
+                        ));
+                    }
+                    if w > 0 {
+                        let base = layout.val_offs[av];
+                        for k in 0..w {
+                            self.emit_load_rbp_neg_argreg(base - k * 8, reg_idx);
+                            reg_idx += 1;
+                        }
+                    }
+                }
+                self.emit(&[0xe8]);
+                let p = self.code.len();
+                self.emit_i32(0);
+                self.call_patches.push((p, callee.clone()));
+                if ret_w > 0 {
+                    let base = layout.val_offs[&inst.id];
+                    for k in 0..ret_w {
+                        self.emit_store_rbp_neg_retreg(base - k * 8, k);
+                    }
+                }
+            }
+            SsaOp::ExternCall {
+                callee,
+                args,
+                ret_ty,
+            } => {
+                let expect_f64 = *ret_ty == TypeExpr::F64;
+                let is_bool_ret = *ret_ty == TypeExpr::Bool;
+                self.emit_x86_c_runtime_call(callee, args, layout, is_bool_ret, Some(expect_f64))?;
+                if layout.val_words.get(&inst.id).copied().unwrap_or(0) > 0 {
+                    self.emit_store_val_word_rax(layout, inst.id, 0);
+                }
+            }
+            SsaOp::RuntimeCall { callee, args } => {
+                if !self.jit_mode
+                    && matches!(callee.as_str(), "axiom_arena_enter" | "axiom_arena_exit")
+                {
+                    return Ok(());
+                }
+                let arg_ids: Vec<ValueId> = args.iter().map(|(_, v)| *v).collect();
+                let is_i8_bool = inst.ty == SsaType::Bool;
+                self.emit_x86_c_runtime_call(callee, &arg_ids, layout, is_i8_bool, None)?;
+                if layout.val_words.get(&inst.id).copied().unwrap_or(0) > 0 {
+                    self.emit_store_val_word_rax(layout, inst.id, 0);
+                }
+            }
+            SsaOp::VecGet {
+                vec_val,
+                idx,
+                unchecked,
+                ..
+            } => {
+                if *unchecked {
+                    self.emit_load_val_word_r11(layout, *vec_val, 0);
+                    self.emit_load_val_word_rcx(layout, *idx, 0);
+                    self.emit(&[0x4d, 0x8b, 0x1b]); // MOV R11, [R11] (AxVec.data)
+                    self.emit(&[0x49, 0x8b, 0x04, 0xcb]); // MOV RAX, [R11 + RCX*8]
+                } else {
+                    self.emit_x86_c_runtime_call(
+                        "axiom_vec_get",
+                        &[*vec_val, *idx],
+                        layout,
+                        false,
+                        None,
+                    )?;
+                }
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::VecSet {
+                vec_val,
+                idx,
+                val,
+                unchecked,
+                ..
+            } => {
+                if *unchecked {
+                    self.emit_load_val_word_r11(layout, *vec_val, 0);
+                    self.emit_load_val_word_rcx(layout, *idx, 0);
+                    self.emit_load_val_word_rax(layout, *val, 0);
+                    self.emit(&[0x4d, 0x8b, 0x1b]); // MOV R11, [R11]
+                    self.emit(&[0x49, 0x89, 0x04, 0xcb]); // MOV [R11 + RCX*8], RAX
+                } else {
+                    self.emit_x86_c_runtime_call(
+                        "axiom_vec_set",
+                        &[*vec_val, *idx, *val],
+                        layout,
+                        false,
+                        None,
+                    )?;
+                }
+            }
+            SsaOp::VecLen { vec_val, .. } => {
+                self.emit_load_val_word_r11(layout, *vec_val, 0);
+                self.emit(&[0x49, 0x8b, 0x43, 0x08]); // MOV RAX, [R11 + 8] (AxVec.len)
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::MethodCall {
+                receiver_val: Some(rv),
                 method,
                 args,
                 ..
-            } if receiver == "Console" && method == "print" => {
+            } if method == "push" && args.len() == 1 => {
+                self.emit_x86_c_runtime_call(
+                    "axiom_vec_push",
+                    &[*rv, args[0].1],
+                    layout,
+                    false,
+                    None,
+                )?;
+            }
+            SsaOp::Print { args } => {
                 for (idx, a) in args.iter().enumerate() {
                     if idx > 0 {
                         self.emit_write_literal(b" ");
                     }
-                    if let Expr::StrLit(s, _) = &a.expr {
-                        self.emit_write_literal(s.as_bytes());
+                    if let Some(lit) = layout.const_strs.get(a) {
+                        self.emit_write_literal(lit.as_bytes());
                     } else {
-                        let k = self.expr_kind(&a.expr);
-                        self.emit_expr(&a.expr)?;
-                        self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
-                        let helper = if k.is_signed() {
-                            self.needs_print_i64 = true;
-                            "__axiom_x64_print_i64"
+                        let ty = layout.val_types.get(a).cloned().unwrap_or(SsaType::U64);
+                        if ty == SsaType::Str {
+                            // Inline NUL-terminated strlen + Linux SYS_write(1, RSI, RDX)
+                            self.emit_load_val_word_rax(layout, *a, 0);
+                            self.emit(&[0x48, 0x89, 0xc6]); // MOV RSI, RAX
+                            self.emit(&[0x31, 0xd2]); // XOR EDX, EDX
+                            self.emit(&[
+                                0x80, 0x3c, 0x16, 0x00, // CMP BYTE PTR [RSI+RDX], 0
+                                0x74, 0x05, // JE done (+5 = 3-byte INC + 2-byte JMP)
+                                0x48, 0xff, 0xc2, // INC RDX
+                                0xeb, 0xf5, // JMP -11 (back to CMP)
+                            ]);
+                            self.emit(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // MOV EAX, 1 (SYS_write)
+                            self.emit(&[0xbf, 0x01, 0x00, 0x00, 0x00]); // MOV EDI, 1 (stdout)
+                            self.emit(&[0x0f, 0x05]); // SYSCALL
                         } else {
-                            self.needs_print_u64 = true;
-                            "__axiom_x64_print_u64"
-                        };
-                        self.emit(&[0xe8]);
-                        let p = self.code.len();
-                        self.emit_i32(0);
-                        self.call_patches.push((p, helper.to_string()));
+                            self.emit_load_val_word_rax(layout, *a, 0);
+                            self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+                            let helper = if ty == SsaType::I64 {
+                                self.needs_print_i64 = true;
+                                "__axiom_x64_print_i64"
+                            } else {
+                                self.needs_print_u64 = true;
+                                "__axiom_x64_print_u64"
+                            };
+                            self.emit(&[0xe8]);
+                            let p = self.code.len();
+                            self.emit_i32(0);
+                            self.call_patches.push((p, helper.to_string()));
+                        }
                     }
                 }
                 self.emit_write_literal(b"\n");
-                self.emit_imm64_rax(0);
-                Ok(())
             }
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-                ..
-            } if self.jit_mode => self.emit_jit_runtime_method(receiver, method, args),
-            Expr::Call { callee, args, .. } => self.emit_call_expr(callee, args),
-            Expr::IfExpr {
-                cond,
-                then_blk,
-                else_blk,
-                ..
+            SsaOp::Assert { cond } => {
+                self.emit_load_val_word_rax(layout, *cond, 0);
+                self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x85]); // TEST RAX, RAX; JNZ ok
+                let j_ok = self.code.len();
+                self.emit_i32(0);
+                self.emit(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // MOV EAX, 60 (SYS_exit)
+                self.emit(&[0xbf, 0x66, 0x00, 0x00, 0x00]); // MOV EDI, 102
+                self.emit(&[0x0f, 0x05]); // SYSCALL
+                let ok_pos = self.code.len();
+                self.patch_rel32(j_ok, ok_pos);
+            }
+            SsaOp::Trap => {
+                self.emit(&[0xb8, 0x3c, 0x00, 0x00, 0x00]);
+                self.emit(&[0xbf, 0x66, 0x00, 0x00, 0x00]);
+                self.emit(&[0x0f, 0x05]);
+            }
+            SsaOp::CtxLoad { ctx_ptr, idx, .. } => {
+                self.emit_load_val_word_r11(layout, *ctx_ptr, 0);
+                self.emit(&[0x49, 0x8b, 0x83]); // MOV RAX, [R11 + idx*8]
+                self.emit_i32((*idx * 8) as i32);
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::ParForCall {
+                start,
+                end,
+                worker,
+                captures,
             } => {
-                self.emit_expr(cond)?;
-                let j_else = self.emit_je_zero_placeholder();
-                self.emit_block_value(then_blk)?;
-                let j_end = self.emit_jmp_placeholder();
-                let else_pos = self.code.len();
-                self.patch_rel32(j_else, else_pos);
-                self.emit_block_value(else_blk)?;
-                let end_pos = self.code.len();
-                self.patch_rel32(j_end, end_pos);
-                Ok(())
-            }
-            Expr::Match {
-                scrutinee, arms, ..
-            } => {
-                if let Some(ename) = self.infer_expr_payload_enum(scrutinee) {
-                    let tslot = self.alloc_slot(None, ValKind::Signed);
-                    let pslot = self.alloc_slot(None, ValKind::Unsigned);
-                    self.emit_enum_expr_into_retregs(scrutinee)?;
-                    self.emit_store_slot(tslot); // RAX = tag
-                    self.emit(&[0x48, 0x89, 0xd0]); // MOV RAX, RDX (payload)
-                    self.emit_store_slot(pslot);
-                    let mut end_jmps = Vec::new();
-                    for arm in arms {
-                        match &arm.pattern {
-                            Pattern::Wildcard => {
-                                if let Some(guard) = &arm.guard {
-                                    self.emit_expr(guard)?;
-                                    let j_next = self.emit_je_zero_placeholder();
-                                    self.emit_expr(&arm.body)?;
-                                    end_jmps.push(self.emit_jmp_placeholder());
-                                    let next_pos = self.code.len();
-                                    self.patch_rel32(j_next, next_pos);
-                                } else {
-                                    self.emit_expr(&arm.body)?;
-                                    end_jmps.push(self.emit_jmp_placeholder());
-                                    break;
-                                }
-                            }
-                            Pattern::Bind(bname) => {
-                                self.scopes.push(HashMap::new());
-                                self.enum_scopes.push(HashMap::new());
-                                if let Some(etop) = self.enum_scopes.last_mut() {
-                                    etop.insert(bname.clone(), (ename.clone(), tslot, pslot));
-                                }
-                                let j_guard = if let Some(guard) = &arm.guard {
-                                    self.emit_expr(guard)?;
-                                    Some(self.emit_je_zero_placeholder())
-                                } else {
-                                    None
-                                };
-                                self.emit_expr(&arm.body)?;
-                                self.enum_scopes.pop();
-                                self.scopes.pop();
-                                end_jmps.push(self.emit_jmp_placeholder());
-                                if let Some(jg) = j_guard {
-                                    let next_pos = self.code.len();
-                                    self.patch_rel32(jg, next_pos);
-                                } else {
-                                    break;
-                                }
-                            }
-                            Pattern::Variant {
-                                typestate,
-                                variant,
-                                bind,
-                            } => {
-                                let tag = self
-                                    .variant_tags
-                                    .get(&(typestate.clone(), variant.clone()))
-                                    .copied()
-                                    .ok_or_else(|| {
-                                        format!("unknown variant `{}::{}`", typestate, variant)
-                                    })?;
-                                let payload_field = self
-                                    .variant_payload_field
-                                    .get(&(typestate.clone(), variant.clone()))
-                                    .cloned()
-                                    .flatten();
-                                self.emit_load_slot(tslot);
-                                self.emit_push_aligned_rax();
-                                self.emit_imm64_rax(tag as u64);
-                                self.emit_pop_aligned_rcx();
-                                self.emit(&[0x48, 0x39, 0xc1, 0x0f, 0x85]); // CMP RCX, RAX; JNE next
-                                let j_next = self.code.len();
-                                self.emit_i32(0);
-                                self.scopes.push(HashMap::new());
-                                self.struct_scopes.push(HashMap::new());
-                                if let Some(bname) = bind {
-                                    if let Some((fname, payload_kind)) = payload_field {
-                                        let bslot = self.alloc_slot(Some(bname), payload_kind);
-                                        self.emit_load_slot(pslot);
-                                        self.emit_store_slot(bslot);
-                                        if let Some(stop) = self.struct_scopes.last_mut() {
-                                            stop.insert(
-                                                bname.clone(),
-                                                (
-                                                    format!("{}::{}", typestate, variant),
-                                                    vec![(fname, bslot, payload_kind)],
-                                                ),
-                                            );
-                                        }
-                                    } else {
-                                        let bslot = self.alloc_slot(Some(bname), ValKind::Unsigned);
-                                        self.emit_load_slot(pslot);
-                                        self.emit_store_slot(bslot);
-                                    }
-                                }
-                                let j_guard = if let Some(guard) = &arm.guard {
-                                    self.emit_expr(guard)?;
-                                    Some(self.emit_je_zero_placeholder())
-                                } else {
-                                    None
-                                };
-                                self.emit_expr(&arm.body)?;
-                                self.struct_scopes.pop();
-                                self.scopes.pop();
-                                end_jmps.push(self.emit_jmp_placeholder());
-                                let next_pos = self.code.len();
-                                self.patch_rel32(j_next, next_pos);
-                                if let Some(jg) = j_guard {
-                                    self.patch_rel32(jg, next_pos);
-                                }
-                            }
-                            _ => {}
-                        }
+                let cap_bytes = (captures.len() * 8).div_ceil(16) * 16;
+                if cap_bytes > 0 {
+                    self.emit(&[0x48, 0x81, 0xec]);
+                    self.emit_u32(cap_bytes as u32);
+                    for (ci, &cv) in captures.iter().enumerate() {
+                        self.emit_load_val_word_rax(layout, cv, 0);
+                        self.emit(&[0x48, 0x89, 0x84, 0x24]); // MOV [RSP + ci*8], RAX
+                        self.emit_i32((ci * 8) as i32);
                     }
-                    let end_pos = self.code.len();
-                    for j in end_jmps {
-                        self.patch_rel32(j, end_pos);
-                    }
-                    return Ok(());
-                }
-
-                let sk = self.expr_kind(scrutinee);
-                let sslot = self.alloc_slot(None, sk);
-                self.emit_expr(scrutinee)?;
-                self.emit_store_slot(sslot);
-                let mut end_jmps = Vec::new();
-                for arm in arms {
-                    match &arm.pattern {
-                        Pattern::Wildcard => {
-                            if let Some(guard) = &arm.guard {
-                                self.emit_expr(guard)?;
-                                let j_next = self.emit_je_zero_placeholder();
-                                self.emit_expr(&arm.body)?;
-                                end_jmps.push(self.emit_jmp_placeholder());
-                                let next_pos = self.code.len();
-                                self.patch_rel32(j_next, next_pos);
-                            } else {
-                                self.emit_expr(&arm.body)?;
-                                end_jmps.push(self.emit_jmp_placeholder());
-                                break;
-                            }
-                        }
-                        Pattern::Bind(bname) => {
-                            self.scopes.push(HashMap::new());
-                            let bslot = self.alloc_slot(Some(bname), sk);
-                            self.emit_load_slot(sslot);
-                            self.emit_store_slot(bslot);
-                            let j_guard = if let Some(guard) = &arm.guard {
-                                self.emit_expr(guard)?;
-                                Some(self.emit_je_zero_placeholder())
-                            } else {
-                                None
-                            };
-                            self.emit_expr(&arm.body)?;
-                            self.scopes.pop();
-                            end_jmps.push(self.emit_jmp_placeholder());
-                            if let Some(jg) = j_guard {
-                                let next_pos = self.code.len();
-                                self.patch_rel32(jg, next_pos);
-                            } else {
-                                break;
-                            }
-                        }
-                        Pattern::Int(v) => {
-                            self.emit_load_slot(sslot);
-                            self.emit_push_aligned_rax();
-                            self.emit_imm64_rax(*v as u64);
-                            self.emit_pop_aligned_rcx();
-                            self.emit(&[0x48, 0x39, 0xc1, 0x0f, 0x85]); // CMP RCX, RAX; JNE next
-                            let j_next = self.code.len();
-                            self.emit_i32(0);
-                            let j_guard = if let Some(guard) = &arm.guard {
-                                self.emit_expr(guard)?;
-                                Some(self.emit_je_zero_placeholder())
-                            } else {
-                                None
-                            };
-                            self.emit_expr(&arm.body)?;
-                            end_jmps.push(self.emit_jmp_placeholder());
-                            let next_pos = self.code.len();
-                            self.patch_rel32(j_next, next_pos);
-                            if let Some(jg) = j_guard {
-                                self.patch_rel32(jg, next_pos);
-                            }
-                        }
-                        Pattern::Bool(b) => {
-                            self.emit_load_slot(sslot);
-                            self.emit(&[0x48, 0x83, 0xf8, u8::from(*b), 0x0f, 0x85]);
-                            let j_next = self.code.len();
-                            self.emit_i32(0);
-                            let j_guard = if let Some(guard) = &arm.guard {
-                                self.emit_expr(guard)?;
-                                Some(self.emit_je_zero_placeholder())
-                            } else {
-                                None
-                            };
-                            self.emit_expr(&arm.body)?;
-                            end_jmps.push(self.emit_jmp_placeholder());
-                            let next_pos = self.code.len();
-                            self.patch_rel32(j_next, next_pos);
-                            if let Some(jg) = j_guard {
-                                self.patch_rel32(jg, next_pos);
-                            }
-                        }
-                        Pattern::Variant {
-                            typestate,
-                            variant,
-                            bind,
-                        } => {
-                            let tag = self
-                                .variant_tags
-                                .get(&(typestate.clone(), variant.clone()))
-                                .copied()
-                                .ok_or_else(|| {
-                                    format!("unknown variant `{}::{}`", typestate, variant)
-                                })?;
-                            self.emit_load_slot(sslot);
-                            self.emit_push_aligned_rax();
-                            self.emit_imm64_rax(tag as u64);
-                            self.emit_pop_aligned_rcx();
-                            self.emit(&[0x48, 0x39, 0xc1, 0x0f, 0x85]);
-                            let j_next = self.code.len();
-                            self.emit_i32(0);
-                            self.scopes.push(HashMap::new());
-                            if let Some(bname) = bind {
-                                let bslot = self.alloc_slot(Some(bname), sk);
-                                self.emit_load_slot(sslot);
-                                self.emit_store_slot(bslot);
-                            }
-                            let j_guard = if let Some(guard) = &arm.guard {
-                                self.emit_expr(guard)?;
-                                Some(self.emit_je_zero_placeholder())
-                            } else {
-                                None
-                            };
-                            self.emit_expr(&arm.body)?;
-                            self.scopes.pop();
-                            end_jmps.push(self.emit_jmp_placeholder());
-                            let next_pos = self.code.len();
-                            self.patch_rel32(j_next, next_pos);
-                            if let Some(jg) = j_guard {
-                                self.patch_rel32(jg, next_pos);
-                            }
-                        }
-                    }
-                }
-                let end_pos = self.code.len();
-                for j in end_jmps {
-                    self.patch_rel32(j, end_pos);
-                }
-                Ok(())
-            }
-            Expr::Comptime { expr: inner, .. } | Expr::Try { expr: inner, .. } => {
-                self.emit_expr(inner)
-            }
-            other => Err(format!(
-                "`x86_64-fast` backend does not support `{:?}` — use `axiom build`",
-                std::mem::discriminant(other)
-            )),
-        }
-    }
-
-    fn try_emit_tail_call(&mut self, expr: &Expr) -> Result<bool, String> {
-        if self.cur_fn_memo_ptr.is_some()
-            || self.cur_fn_has_aggregate_param
-            || self.cur_fn_ret_struct.is_some()
-            || self.cur_fn_ret_payload_enum.is_some()
-            || self.arena_depth > 0
-        {
-            return Ok(false);
-        }
-        if let Expr::Call { callee, args, .. } = expr {
-            if callee == &self.cur_fn_name && args.len() <= 6 {
-                for a in args {
-                    self.emit_expr(&a.expr)?;
-                    self.emit_push_aligned_rax();
-                }
-                for pi in (0..args.len()).rev() {
-                    self.emit(&[0x58, 0x48, 0x83, 0xc4, 0x08]); // POP RAX; ADD RSP, 8
-                    self.emit_store_slot(pi);
-                }
-                let j = self.emit_jmp_placeholder();
-                self.patch_rel32(j, self.cur_fn_body_start);
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn emit_let_stmt(
-        &mut self,
-        name: &str,
-        ty: Option<&TypeExpr>,
-        value: &Expr,
-    ) -> Result<(), String> {
-        // Struct binding flattened into hardware slots!
-        let struct_ty = match ty {
-            Some(TypeExpr::Named(n)) if self.struct_defs.contains_key(n) => Some(n.clone()),
-            _ => self.infer_expr_struct(value),
-        };
-        if let Some(sname) = struct_ty {
-            let def = self
-                .struct_defs
-                .get(&sname)
-                .cloned()
-                .ok_or_else(|| format!("unknown struct `{}`", sname))?;
-            self.emit_struct_expr_into_retregs(value)?;
-            let mut bindings = Vec::with_capacity(def.len());
-            for (fi, (fname, fk)) in def.iter().enumerate() {
-                let fslot = self.alloc_slot(None, *fk);
-                self.emit_mov_rax_from_retreg(fi);
-                self.emit_store_slot(fslot);
-                bindings.push((fname.clone(), fslot, *fk));
-            }
-            if let Some(stop) = self.struct_scopes.last_mut() {
-                stop.insert(name.to_string(), (sname, bindings));
-            }
-            return Ok(());
-        }
-        // Payload enum binding flattened into (tag_slot, payload_slot)!
-        let enum_ty = match ty {
-            Some(TypeExpr::Named(n)) if self.payload_enums.contains(n) => Some(n.clone()),
-            _ => self.infer_expr_payload_enum(value),
-        };
-        if let Some(ename) = enum_ty {
-            let tslot = self.alloc_slot(None, ValKind::Signed);
-            let pslot = self.alloc_slot(None, ValKind::Unsigned);
-            self.emit_enum_expr_into_retregs(value)?;
-            self.emit_store_slot(tslot); // RAX = tag
-            self.emit(&[0x48, 0x89, 0xd0]); // MOV RAX, RDX (payload)
-            self.emit_store_slot(pslot);
-            if let Some(etop) = self.enum_scopes.last_mut() {
-                etop.insert(name.to_string(), (ename, tslot, pslot));
-            }
-            return Ok(());
-        }
-
-        let inferred_ret_ty: Option<TypeExpr> = match value {
-            Expr::Call { callee, .. } => self.fn_ret_type.get(callee).cloned(),
-            Expr::MethodCall {
-                receiver, method, ..
-            } if method == "recv" => self.chan_elem_types.get(receiver).cloned(),
-            Expr::MethodCall {
-                receiver, method, ..
-            } if method == "get" => self.map_val_types.get(receiver).cloned(),
-            Expr::MethodCall {
-                receiver, method, ..
-            } if method == "new"
-                && (receiver.starts_with("Channel<") || receiver.starts_with("Map<")) =>
-            {
-                Some(TypeExpr::Named(receiver.clone()))
-            }
-            _ => None,
-        };
-        let eff_ty = ty.or(inferred_ret_ty.as_ref());
-        let kind = eff_ty
-            .map(ValKind::from_type)
-            .unwrap_or_else(|| self.expr_kind(value));
-        let is_vec = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Vec")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tok_vars.contains(receiver) && method == "encode");
-        let is_vec_f64 = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Vec<f64>")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_f64");
-        let is_vec_str = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Vec<str>")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_str");
-        let is_smap = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Map<str,u64>" || n == "StrMap" || n.starts_with("Map<str,"))
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if ((receiver == "Map" && method == "new_str") || (receiver == "StrMap" && method == "new") || (receiver.starts_with("Map<str,") && method == "new")));
-        let is_map = !is_smap
-            && (matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Map" || n.starts_with("Map<"))
-                || matches!(value, Expr::MethodCall { receiver, method, .. } if (receiver == "Map" || receiver.starts_with("Map<")) && method == "new"));
-        let is_chan = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Channel" || n.starts_with("Channel<"))
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if (receiver == "Channel" || receiver.starts_with("Channel<")) && method == "new");
-        if let Some(TypeExpr::Named(n)) = eff_ty {
-            if let Some(et) = crate::verify::check::parse_channel_elem_ty(n) {
-                self.chan_elem_types.insert(name.to_string(), et);
-            }
-            if let Some((_, vt)) = crate::verify::check::parse_map_kv_tys(n) {
-                self.map_val_types.insert(name.to_string(), vt);
-            }
-        }
-        let is_tensor = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Tensor")
-            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tensor")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w" | "quantize_q4" | "matmul_q4" | "transpose" | "silu" | "rope"))
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.kv_vars.contains(receiver) && method == "attend")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.gguf_vars.contains(receiver) && method == "get_tensor");
-        let is_kv = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "KvCache")
-            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "KvCache");
-        let is_router = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "HttpRouter")
-            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "HttpRouter");
-        let is_gguf = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Gguf")
-            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Gguf");
-        let is_tok = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Tokenizer")
-            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tokenizer");
-        let is_jdoc = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "JsonDoc")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Json" && method == "parse");
-        let is_str = matches!(eff_ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
-        self.emit_expr(value)?;
-        let slot = if let Some(&planned_slot) = self.cur_fn_regalloc.get(name) {
-            if let Some(top) = self.scopes.last_mut() {
-                top.insert(name.to_string(), (planned_slot, kind));
-            }
-            planned_slot
-        } else {
-            self.alloc_slot(Some(name), kind)
-        };
-        if is_vec_f64 {
-            self.vec_f64_vars.insert(name.to_string());
-        } else if is_vec_str {
-            self.vec_str_vars.insert(name.to_string());
-        } else if is_vec {
-            self.vec_vars.insert(name.to_string());
-        } else if is_smap {
-            self.smap_vars.insert(name.to_string());
-        } else if is_map {
-            self.map_vars.insert(name.to_string());
-        } else if is_chan {
-            self.chan_vars.insert(name.to_string());
-        } else if is_tensor {
-            self.tensor_vars.insert(name.to_string());
-        } else if is_kv {
-            self.kv_vars.insert(name.to_string());
-        } else if is_router {
-            self.router_vars.insert(name.to_string());
-        } else if is_gguf {
-            self.gguf_vars.insert(name.to_string());
-        } else if is_tok {
-            self.tok_vars.insert(name.to_string());
-        } else if is_jdoc {
-            self.jdoc_vars.insert(name.to_string());
-        }
-        if is_str {
-            self.str_vars.insert(name.to_string());
-        }
-        self.emit_store_slot(slot);
-        Ok(())
-    }
-
-    fn emit_assign_slot(
-        &mut self,
-        slot: usize,
-        kind: ValKind,
-        op: &AssignOp,
-        value: &Expr,
-    ) -> Result<(), String> {
-        match op {
-            AssignOp::Assign => {
-                self.emit_expr(value)?;
-                self.emit_store_slot(slot);
-            }
-            AssignOp::AddAssign | AssignOp::SubAssign => {
-                let is_add = *op == AssignOp::AddAssign;
-                self.emit_load_slot(slot);
-                self.emit_push_aligned_rax();
-                self.emit_expr(value)?;
-                self.emit_pop_aligned_rcx();
-                if kind.is_float() {
-                    self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc1]);
-                    self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc8]);
-                    self.emit(if is_add {
-                        &[0xf2, 0x0f, 0x58, 0xc1]
-                    } else {
-                        &[0xf2, 0x0f, 0x5c, 0xc1]
-                    });
-                    self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
-                } else if is_add {
-                    self.emit(&[0x48, 0x01, 0xc8]);
+                    self.emit(&[0x48, 0x89, 0xe2]); // MOV RDX, RSP
                 } else {
-                    self.emit(&[0x48, 0x29, 0xc1, 0x48, 0x89, 0xc8]);
+                    self.emit(&[0x31, 0xd2]); // XOR EDX, EDX
                 }
-                self.emit_store_slot(slot);
+                self.emit_load_rbp_neg_argreg(layout.val_offs[start], 0); // RDI = start
+                self.emit_load_rbp_neg_argreg(layout.val_offs[end], 1); // RSI = end
+                self.emit(&[0xe8]);
+                let p = self.code.len();
+                self.emit_i32(0);
+                self.call_patches.push((p, worker.clone()));
+                if cap_bytes > 0 {
+                    self.emit(&[0x48, 0x81, 0xc4]);
+                    self.emit_u32(cap_bytes as u32);
+                }
+            }
+            SsaOp::ParallelCall { workers, captures } => {
+                let cap_bytes = (captures.len() * 8).div_ceil(16) * 16;
+                if cap_bytes > 0 {
+                    self.emit(&[0x48, 0x81, 0xec]);
+                    self.emit_u32(cap_bytes as u32);
+                    for (ci, &cv) in captures.iter().enumerate() {
+                        self.emit_load_val_word_rax(layout, cv, 0);
+                        self.emit(&[0x48, 0x89, 0x84, 0x24]);
+                        self.emit_i32((ci * 8) as i32);
+                    }
+                }
+                for w in workers {
+                    if cap_bytes > 0 {
+                        self.emit(&[0x48, 0x89, 0xe7]); // MOV RDI, RSP
+                    } else {
+                        self.emit(&[0x31, 0xff]); // XOR EDI, EDI
+                    }
+                    self.emit(&[0xe8]);
+                    let p = self.code.len();
+                    self.emit_i32(0);
+                    self.call_patches.push((p, w.clone()));
+                }
+                if cap_bytes > 0 {
+                    self.emit(&[0x48, 0x81, 0xc4]);
+                    self.emit_u32(cap_bytes as u32);
+                }
+            }
+            SsaOp::SpawnCall { worker, captures } => {
+                if !self.jit_mode {
+                    return Err(
+                        "`x86_64-fast` standalone does not support `spawn` — use `--jit` or `axiom build`"
+                            .into(),
+                    );
+                }
+                let (spawn_addr, _) =
+                    crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_spawn_task")
+                        .ok_or_else(|| {
+                            "missing x86_64 JIT symbol `axiom_spawn_task`".to_string()
+                        })?;
+                if captures.is_empty() {
+                    self.emit(&[0x48, 0x8d, 0x05]); // LEA RAX, [RIP + rel32]
+                    let rel_pos = self.code.len();
+                    self.emit_i32(0);
+                    self.fn_addr_patches.push((rel_pos, worker.clone()));
+                    self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+                    self.emit(&[0x31, 0xf6]); // XOR ESI, ESI
+                    self.emit(&[0x49, 0xbb]);
+                    self.emit_u64(spawn_addr);
+                    self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+                } else {
+                    let (malloc_addr, _) =
+                        crate::backend::jit_rt::lookup_jit_runtime_symbol("malloc")
+                            .ok_or_else(|| "missing x86_64 JIT symbol `malloc`".to_string())?;
+                    self.emit_imm64_rax((captures.len() * 8) as u64);
+                    self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+                    self.emit(&[0x49, 0xbb]);
+                    self.emit_u64(malloc_addr);
+                    self.emit(&[0x41, 0xff, 0xd3]); // CALL R11 -> RAX = heap ctx
+                    self.emit(&[0x49, 0x89, 0xc3]); // MOV R11, RAX
+                    for (ci, &cv) in captures.iter().enumerate() {
+                        self.emit_load_val_word_rax(layout, cv, 0);
+                        self.emit(&[0x49, 0x89, 0x83]); // MOV [R11 + ci*8], RAX
+                        self.emit_i32((ci * 8) as i32);
+                    }
+                    self.emit(&[0x4c, 0x89, 0xde]); // MOV RSI, R11 (ctx)
+                    self.emit(&[0x48, 0x8d, 0x05]); // LEA RAX, [RIP + rel32]
+                    let rel_pos = self.code.len();
+                    self.emit_i32(0);
+                    self.fn_addr_patches.push((rel_pos, worker.clone()));
+                    self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX (worker)
+                    self.emit(&[0x49, 0xbb]);
+                    self.emit_u64(spawn_addr);
+                    self.emit(&[0x41, 0xff, 0xd3]);
+                }
+            }
+            SsaOp::TableOp(_)
+            | SsaOp::GlobalClockNow
+            | SsaOp::GlobalRandNext
+            | SsaOp::GlobalAuditRecord
+            | SsaOp::MethodCall { .. }
+            | SsaOp::LoadVar(_)
+            | SsaOp::StoreVar(_, _) => {
+                return Err(format!(
+                    "`x86_64-fast` backend does not support SSA op `{:?}` — use `axiom build`",
+                    inst.op
+                ));
             }
         }
         Ok(())
     }
 
-    fn emit_sse2_combine_rax_into_slot(&mut self, acc_slot: usize, rop: u8) {
-        // rop: 0=Add, 1=Sub, 2=Xor, 3=FAdd, 4=FSub. RAX holds delta; preserves R9/R11!
-        self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX (delta)
-        self.emit_load_slot(acc_slot); // RAX = old acc
-        match rop {
-            0 => self.emit(&[0x48, 0x01, 0xc8]), // ADD RAX, RCX
-            1 => self.emit(&[0x48, 0x29, 0xc8]), // SUB RAX, RCX
-            2 => self.emit(&[0x48, 0x31, 0xc8]), // XOR RAX, RCX
-            3 => {
-                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
-                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc9]); // MOVQ XMM1, RCX
-                self.emit(&[0xf2, 0x0f, 0x58, 0xc1]); // ADDSD XMM0, XMM1
-                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
-            }
-            _ => {
-                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
-                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc9]); // MOVQ XMM1, RCX
-                self.emit(&[0xf2, 0x0f, 0x5c, 0xc1]); // SUBSD XMM0, XMM1
-                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
+    fn emit_x86_c_runtime_call(
+        &mut self,
+        callee: &str,
+        args: &[ValueId],
+        layout: &X86FullSsaLayout,
+        i8_bool_ret: bool,
+        expected_ret_f64: Option<bool>,
+    ) -> Result<(), String> {
+        if !self.jit_mode {
+            return Err(format!(
+                "`x86_64-fast` standalone cannot call runtime `{callee}` — use `--jit` or `axiom build`"
+            ));
+        }
+        let (addr, ret_f64) = crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)
+            .ok_or_else(|| {
+                format!(
+                    "`x86_64` JIT does not support runtime symbol `{callee}` — use `axiom build`"
+                )
+            })?;
+        if let Some(exp) = expected_ret_f64 {
+            if exp != ret_f64 {
+                return Err(format!(
+                    "`x86_64` JIT extern fn `{callee}` return ABI mismatch with built-in runtime symbol"
+                ));
             }
         }
-        self.emit_store_slot(acc_slot);
+        let mut gi = 0usize;
+        let mut fi = 0u8;
+        for &av in args {
+            let is_fp = layout.val_types.get(&av) == Some(&SsaType::F64);
+            if is_fp {
+                if fi >= 8 {
+                    return Err(format!("`x86_64` JIT call `{callee}` exceeds 8 XMM args"));
+                }
+                self.emit_load_val_word_rax(layout, av, 0);
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0 | (fi << 3)]); // MOVQ XMM{fi}, RAX
+                fi += 1;
+            } else {
+                if gi >= 6 {
+                    return Err(format!("`x86_64` JIT call `{callee}` exceeds 6 int args"));
+                }
+                if let Some(&base) = layout.val_offs.get(&av) {
+                    self.emit_load_rbp_neg_argreg(base, gi);
+                } else {
+                    // Materialize dummy 0 for zero-width (Unit) argument
+                    match gi {
+                        0 => self.emit(&[0x31, 0xff]),
+                        1 => self.emit(&[0x31, 0xf6]),
+                        2 => self.emit(&[0x31, 0xd2]),
+                        3 => self.emit(&[0x31, 0xc9]),
+                        4 => self.emit(&[0x45, 0x31, 0xc0]),
+                        5 => self.emit(&[0x45, 0x31, 0xc9]),
+                        _ => unreachable!(),
+                    }
+                }
+                gi += 1;
+            }
+        }
+        self.emit(&[0x49, 0xbb]); // MOV R11, imm64
+        self.emit_u64(addr);
+        self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+        if ret_f64 {
+            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
+        } else if i8_bool_ret {
+            self.emit(&[0x84, 0xc0, 0x0f, 0x95, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
+        }
+        Ok(())
     }
+
+    // ========================================================================
+    // Pure-SSA x86_64 Baseline SSE2 128-bit SIMD Reduction Codegen
+    // ========================================================================
 
     fn emit_sse2_vec_accum_xmm4_xmm5(&mut self, rop: u8) {
         match rop {
@@ -1990,1360 +1737,276 @@ impl X86Emitter {
     fn emit_sse2_hreduce_xmm4_xmm5_to_rax(&mut self, rop: u8) {
         match rop {
             0 | 1 => {
-                self.emit(&[0x66, 0x0f, 0xd4, 0xe5]); // PADDQ XMM4, XMM5
-                self.emit(&[0x66, 0x0f, 0x6f, 0xd4]); // MOVDQA XMM2, XMM4
-                self.emit(&[0x66, 0x0f, 0x73, 0xda, 0x08]); // PSRLDQ XMM2, 8
-                self.emit(&[0x66, 0x0f, 0xd4, 0xe2]); // PADDQ XMM4, XMM2
-                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xe0]); // MOVQ RAX, XMM4
+                self.emit(&[0x66, 0x0f, 0xd4, 0xe5]);
+                self.emit(&[0x66, 0x0f, 0x6f, 0xd4]);
+                self.emit(&[0x66, 0x0f, 0x73, 0xda, 0x08]);
+                self.emit(&[0x66, 0x0f, 0xd4, 0xe2]);
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xe0]);
             }
             2 => {
-                self.emit(&[0x66, 0x0f, 0xef, 0xe5]); // PXOR XMM4, XMM5
-                self.emit(&[0x66, 0x0f, 0x6f, 0xd4]); // MOVDQA XMM2, XMM4
-                self.emit(&[0x66, 0x0f, 0x73, 0xda, 0x08]); // PSRLDQ XMM2, 8
-                self.emit(&[0x66, 0x0f, 0xef, 0xe2]); // PXOR XMM4, XMM2
-                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xe0]); // MOVQ RAX, XMM4
+                self.emit(&[0x66, 0x0f, 0xef, 0xe5]);
+                self.emit(&[0x66, 0x0f, 0x6f, 0xd4]);
+                self.emit(&[0x66, 0x0f, 0x73, 0xda, 0x08]);
+                self.emit(&[0x66, 0x0f, 0xef, 0xe2]);
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xe0]);
             }
             _ => {
-                self.emit(&[0x66, 0x0f, 0x58, 0xe5]); // ADDPD XMM4, XMM5
-                self.emit(&[0x66, 0x0f, 0x6f, 0xd4]); // MOVDQA XMM2, XMM4
-                self.emit(&[0x66, 0x0f, 0x73, 0xda, 0x08]); // PSRLDQ XMM2, 8
-                self.emit(&[0xf2, 0x0f, 0x58, 0xe2]); // ADDSD XMM4, XMM2
-                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xe0]); // MOVQ RAX, XMM4
+                self.emit(&[0x66, 0x0f, 0x58, 0xe5]);
+                self.emit(&[0x66, 0x0f, 0x6f, 0xd4]);
+                self.emit(&[0x66, 0x0f, 0x73, 0xda, 0x08]);
+                self.emit(&[0xf2, 0x0f, 0x58, 0xe2]);
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xe0]);
             }
         }
     }
 
-    fn emit_inc_slot_by_1(&mut self, slot: usize) {
-        self.emit_load_slot(slot);
-        self.emit(&[0x48, 0xff, 0xc0]); // INC RAX
-        self.emit_store_slot(slot);
-    }
-
-    /// Zero-LLVM x86_64 Baseline SSE2 128-bit (`XMM4`/`XMM5`) Auto-Vectorization + 4x Unrolling:
-    ///   - Case B (`--jit`): Direct 32-byte/iter `MOVDQU XMM2, [R11]; MOVDQU XMM3, [R11+16]`
-    ///     streaming over `Vec`/`Vec<f64>` on bounds-elided `v.get_unchecked(i)`.
-    ///   - Case A (`x86_64-fast` & `--jit`): 4x unrolled parallel SSE2 reduction (`PADDQ`/`PXOR`/`ADDPD`).
-    fn try_emit_simd_for_range(
+    fn emit_sse2_combine_rax_into_alloca(
         &mut self,
-        var: &str,
-        start: &Expr,
-        end: &Expr,
-        body: &Block,
-    ) -> Result<bool, String> {
-        if body.tail.is_some() || body.stmts.len() != 1 {
-            return Ok(false);
-        }
-        let Stmt::Assign {
-            target: LValue::Var(acc_name, _),
-            op,
-            value,
-            ..
-        } = &body.stmts[0]
-        else {
-            return Ok(false);
-        };
-        if acc_name == var
-            || self.lookup_struct_var(acc_name).is_some()
-            || self.lookup_enum_var(acc_name).is_some()
-        {
-            return Ok(false);
-        }
-        let Some((acc_slot, acc_kind)) = self.lookup_var(acc_name) else {
-            return Ok(false);
-        };
-        if acc_kind == ValKind::Bool {
-            return Ok(false);
-        }
-
-        let (rop, rhs): (u8, &Expr) = match op {
-            AssignOp::AddAssign => (if acc_kind.is_float() { 3 } else { 0 }, value),
-            AssignOp::SubAssign => (if acc_kind.is_float() { 4 } else { 1 }, value),
-            AssignOp::Assign => match value {
-                Expr::Binary {
-                    op: BinOp::Add,
-                    lhs,
-                    rhs,
-                    ..
-                } => {
-                    let r = if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
-                        rhs.as_ref()
-                    } else if matches!(rhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
-                        lhs.as_ref()
-                    } else {
-                        return Ok(false);
-                    };
-                    (if acc_kind.is_float() { 3 } else { 0 }, r)
-                }
-                Expr::Binary {
-                    op: BinOp::BitXor,
-                    lhs,
-                    rhs,
-                    ..
-                } if !acc_kind.is_float() => {
-                    let r = if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
-                        rhs.as_ref()
-                    } else if matches!(rhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
-                        lhs.as_ref()
-                    } else {
-                        return Ok(false);
-                    };
-                    (2, r)
-                }
-                _ => return Ok(false),
-            },
-        };
-
-        let signed = self.expr_kind(start).is_signed() || self.expr_kind(end).is_signed();
-        let idx_kind = if signed {
-            ValKind::Signed
-        } else {
-            ValKind::Unsigned
-        };
-        let jcc_ge: u8 = if signed { 0x8d } else { 0x83 }; // JGE / JAE
-
-        // Case B: Direct `Vec` / `Vec<f64>` SSE2 streaming (`MOVDQU XMM2/XMM3`)!
-        if self.jit_mode {
-            if let Expr::MethodCall {
-                receiver,
-                method,
-                args,
-                ..
-            } = rhs
-            {
-                let vec_ok = if acc_kind.is_float() {
-                    self.vec_f64_vars.contains(receiver)
-                } else {
-                    self.vec_vars.contains(receiver)
-                };
-                if vec_ok
-                    && matches!(method.as_str(), "get" | "get_unchecked")
-                    && receiver != acc_name
-                    && args.len() == 1
-                    && matches!(&args[0].expr, Expr::Var(iv, _) if iv == var)
-                {
-                    if let Some((v_slot, _)) = self.lookup_var(receiver) {
-                        self.scopes.push(HashMap::new());
-                        let vslot = self.alloc_slot(Some(var), idx_kind);
-                        let eslot = self.alloc_slot(None, idx_kind);
-                        self.emit_expr(start)?;
-                        self.emit_store_slot(vslot);
-                        self.emit_expr(end)?;
-                        self.emit_store_slot(eslot);
-
-                        // RCX = start, RAX = end
-                        self.emit_load_slot(vslot);
-                        self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX
-                        self.emit_load_slot(eslot);
-                        self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
-                        self.emit(&[0x0f, jcc_ge]);
-                        let j_done = self.code.len();
-                        self.emit_i32(0);
-
-                        // If checked `v.get(i)`, single pre-loop bounds check (`end <= v->len`)!
-                        if method == "get" {
-                            if let Some((oob_addr, _)) =
-                                crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")
-                            {
-                                self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX (save end)
-                                self.emit_load_slot(v_slot); // RAX = AxVec*
-                                self.emit(&[0x4c, 0x3b, 0x40, 0x08]); // CMP R8, [RAX + 8] (end vs len)
-                                self.emit(&[0x0f, 0x86]); // JBE .in_bounds
-                                let j_inb = self.code.len();
-                                self.emit_i32(0);
-                                self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX (vec)
-                                self.emit(&[0x4c, 0x89, 0xc6]); // MOV RSI, R8
-                                self.emit(&[0x48, 0xff, 0xce]); // DEC RSI (end - 1)
-                                self.emit(&[0x48, 0x83, 0xe4, 0xf0]); // AND RSP, -16
-                                self.emit(&[0x48, 0xb8]); // MOV RAX, imm64
-                                self.emit(&oob_addr.to_le_bytes());
-                                self.emit(&[0xff, 0xd0]); // CALL RAX
-                                let inb = self.code.len();
-                                self.patch_rel32(j_inb, inb);
-                                self.emit(&[0x4c, 0x89, 0xc0]); // MOV RAX, R8 (restore end)
-                            }
-                        }
-
-                        // R10 = (end - start) >> 2, R9 = (end - start) & 3
-                        self.emit(&[0x48, 0x29, 0xc8]); // SUB RAX, RCX
-                        self.emit(&[0x49, 0x89, 0xc2]); // MOV R10, RAX
-                        self.emit(&[0x49, 0xc1, 0xea, 0x02]); // SHR R10, 2
-                        self.emit(&[0x49, 0x89, 0xc1]); // MOV R9, RAX
-                        self.emit(&[0x49, 0x83, 0xe1, 0x03]); // AND R9, 3
-
-                        // R11 = ((AxVec*)v)->data + start * 8
-                        self.emit_load_slot(v_slot);
-                        self.emit(&[0x4c, 0x8b, 0x18]); // MOV R11, [RAX]
-                        self.emit(&[0x4d, 0x8d, 0x1c, 0xcb]); // LEA R11, [R11 + RCX*8]
-
-                        self.emit(&[0x66, 0x0f, 0xef, 0xe4]); // PXOR XMM4, XMM4
-                        self.emit(&[0x66, 0x0f, 0xef, 0xed]); // PXOR XMM5, XMM5
-                        self.emit(&[0x4d, 0x85, 0xd2]); // TEST R10, R10
-                        self.emit(&[0x0f, 0x84]); // JZ skip_vec
-                        let j_skip_vec = self.code.len();
-                        self.emit_i32(0);
-
-                        let vec_top = self.code.len();
-                        self.emit(&[0xf3, 0x41, 0x0f, 0x6f, 0x13]); // MOVDQU XMM2, [R11]
-                        self.emit(&[0xf3, 0x41, 0x0f, 0x6f, 0x5b, 0x10]); // MOVDQU XMM3, [R11+16]
-                        self.emit(&[0x49, 0x83, 0xc3, 0x20]); // ADD R11, 32
-                        self.emit_sse2_vec_accum_xmm4_xmm5(rop);
-                        self.emit(&[0x49, 0xff, 0xca]); // DEC R10
-                        self.emit(&[0x0f, 0x85]); // JNZ vec_top
-                        let j_back = self.code.len();
-                        self.emit_i32(0);
-                        self.patch_rel32(j_back, vec_top);
-
-                        let skip_vec = self.code.len();
-                        self.patch_rel32(j_skip_vec, skip_vec);
-
-                        self.emit_sse2_hreduce_xmm4_xmm5_to_rax(rop);
-                        self.emit_sse2_combine_rax_into_slot(acc_slot, rop);
-
-                        // Scalar remainder (0..3 elements)
-                        self.emit(&[0x4d, 0x85, 0xc9]); // TEST R9, R9
-                        self.emit(&[0x0f, 0x84]); // JZ done
-                        let j_skip_rem = self.code.len();
-                        self.emit_i32(0);
-
-                        let rem_top = self.code.len();
-                        self.emit(&[0x49, 0x8b, 0x03]); // MOV RAX, [R11]
-                        self.emit(&[0x49, 0x83, 0xc3, 0x08]); // ADD R11, 8
-                        self.emit_sse2_combine_rax_into_slot(acc_slot, rop);
-                        self.emit(&[0x49, 0xff, 0xc9]); // DEC R9
-                        self.emit(&[0x0f, 0x85]); // JNZ rem_top
-                        let j_rback = self.code.len();
-                        self.emit_i32(0);
-                        self.patch_rel32(j_rback, rem_top);
-
-                        let done = self.code.len();
-                        self.patch_rel32(j_done, done);
-                        self.patch_rel32(j_skip_rem, done);
-                        self.scopes.pop();
-                        self.simd_loops_vectorized += 1;
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-
-        // Case A: Pure 4x-unrolled baseline SSE2 compute reduction loop!
-        if !x86_expr_is_pure_simd_lane(rhs, acc_name)
-            || !x86_expr_has_non_trivial_op(rhs)
-            || self.expr_kind(rhs).is_float() != acc_kind.is_float()
-        {
-            return Ok(false);
-        }
-
-        self.scopes.push(HashMap::new());
-        let vslot = self.alloc_slot(Some(var), idx_kind);
-        let eslot = self.alloc_slot(None, idx_kind);
-        let veslot = self.alloc_slot(None, idx_kind);
-        self.emit_expr(start)?;
-        self.emit_store_slot(vslot);
-        self.emit_expr(end)?;
-        self.emit_store_slot(eslot);
-
-        // Guard: if start >= end -> done
-        self.emit_load_slot(vslot);
-        self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX (start)
-        self.emit_load_slot(eslot);
-        self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
-        self.emit(&[0x0f, jcc_ge]);
-        let j_done = self.code.len();
-        self.emit_i32(0);
-
-        // vec_end = end - ((end - start) & 3)
-        self.emit(&[0x48, 0x89, 0xc2]); // MOV RDX, RAX (end)
-        self.emit(&[0x48, 0x29, 0xca]); // SUB RDX, RCX
-        self.emit(&[0x48, 0x83, 0xe2, 0x03]); // AND RDX, 3
-        self.emit(&[0x48, 0x29, 0xd0]); // SUB RAX, RDX
-        self.emit_store_slot(veslot);
-
-        self.emit(&[0x66, 0x0f, 0xef, 0xe4]); // PXOR XMM4, XMM4
-        self.emit(&[0x66, 0x0f, 0xef, 0xed]); // PXOR XMM5, XMM5
-
-        let vec_top = self.code.len();
-        self.emit_load_slot(vslot);
+        layout: &X86FullSsaLayout,
+        acc_slot: ValueId,
+        rop: u8,
+    ) {
+        // RAX holds delta; preserves R9, R10, R11!
         self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX
-        self.emit_load_slot(veslot);
-        self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
-        self.emit(&[0x0f, jcc_ge]);
-        let j_vec_exit = self.code.len();
-        self.emit_i32(0);
-
-        // 4x unrolled lanes packed via baseline SSE2 MOVQ + PUNPCKLQDQ!
-        self.emit_expr(rhs)?;
-        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xd0]); // MOVQ XMM2, RAX
-        self.emit_inc_slot_by_1(vslot);
-
-        self.emit_expr(rhs)?;
-        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xf0]); // MOVQ XMM6, RAX
-        self.emit(&[0x66, 0x0f, 0x6c, 0xd6]); // PUNPCKLQDQ XMM2, XMM6
-        self.emit_inc_slot_by_1(vslot);
-
-        self.emit_expr(rhs)?;
-        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xd8]); // MOVQ XMM3, RAX
-        self.emit_inc_slot_by_1(vslot);
-
-        self.emit_expr(rhs)?;
-        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xf0]); // MOVQ XMM6, RAX
-        self.emit(&[0x66, 0x0f, 0x6c, 0xde]); // PUNPCKLQDQ XMM3, XMM6
-        self.emit_inc_slot_by_1(vslot);
-
-        self.emit_sse2_vec_accum_xmm4_xmm5(rop);
-        let j_vback = self.emit_jmp_placeholder();
-        self.patch_rel32(j_vback, vec_top);
-
-        let vec_done = self.code.len();
-        self.patch_rel32(j_vec_exit, vec_done);
-
-        self.emit_sse2_hreduce_xmm4_xmm5_to_rax(rop);
-        self.emit_sse2_combine_rax_into_slot(acc_slot, rop);
-
-        // Scalar remainder loop (0..3 iterations)
-        let rem_top = self.code.len();
-        self.emit_load_slot(vslot);
-        self.emit(&[0x48, 0x89, 0xc1]);
-        self.emit_load_slot(eslot);
-        self.emit(&[0x48, 0x39, 0xc1]);
-        self.emit(&[0x0f, jcc_ge]);
-        let j_rem_exit = self.code.len();
-        self.emit_i32(0);
-        self.emit_expr(rhs)?;
-        self.emit_sse2_combine_rax_into_slot(acc_slot, rop);
-        self.emit_inc_slot_by_1(vslot);
-        let j_rback = self.emit_jmp_placeholder();
-        self.patch_rel32(j_rback, rem_top);
-
-        let done = self.code.len();
-        self.patch_rel32(j_done, done);
-        self.patch_rel32(j_rem_exit, done);
-        self.scopes.pop();
-        self.simd_loops_vectorized += 1;
-        Ok(true)
+        let acc_off = layout.alloca_offs[&acc_slot];
+        self.emit_load_rbp_neg_rax(acc_off);
+        match rop {
+            0 => self.emit(&[0x48, 0x01, 0xc8]),
+            1 => self.emit(&[0x48, 0x29, 0xc8]),
+            2 => self.emit(&[0x48, 0x31, 0xc8]),
+            3 => {
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]);
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc9]);
+                self.emit(&[0xf2, 0x0f, 0x58, 0xc1]);
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+            }
+            _ => {
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]);
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc9]);
+                self.emit(&[0xf2, 0x0f, 0x5c, 0xc1]);
+                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+            }
+        }
+        self.emit_store_rbp_neg_rax(acc_off);
     }
 
-    fn emit_block_stmts(&mut self, blk: &Block) -> Result<(), String> {
-        self.scopes.push(HashMap::new());
-        self.struct_scopes.push(HashMap::new());
-        self.enum_scopes.push(HashMap::new());
-        for stmt in &blk.stmts {
-            match stmt {
-                Stmt::Let {
-                    name, ty, value, ..
-                } => {
-                    self.emit_let_stmt(name, ty.as_ref(), value)?;
-                }
-                Stmt::Assign {
-                    target, op, value, ..
-                } => match target {
-                    LValue::Var(name, _) => {
-                        if let Some((_, slots)) = self.lookup_struct_var(name) {
-                            self.emit_struct_expr_into_retregs(value)?;
-                            for (fi, (_, fslot, _)) in slots.iter().enumerate() {
-                                self.emit_mov_rax_from_retreg(fi);
-                                self.emit_store_slot(*fslot);
-                            }
-                        } else if let Some((_, tslot, pslot)) = self.lookup_enum_var(name) {
-                            self.emit_enum_expr_into_retregs(value)?;
-                            self.emit_store_slot(tslot);
-                            self.emit(&[0x48, 0x89, 0xd0]);
-                            self.emit_store_slot(pslot);
+    fn emit_inc_alloca_by_1(&mut self, layout: &X86FullSsaLayout, slot: ValueId) {
+        let off = layout.alloca_offs[&slot];
+        self.emit_load_rbp_neg_rax(off);
+        self.emit(&[0x48, 0xff, 0xc0]); // INC RAX
+        self.emit_store_rbp_neg_rax(off);
+    }
+
+    fn emit_ssa_sse2_simd_loop(
+        &mut self,
+        ssa: &SsaFn,
+        sl: &SsaSimdLoop,
+        layout: &X86FullSsaLayout,
+    ) -> Result<(), String> {
+        let iv_off = layout.alloca_offs[&sl.iv_slot];
+        let jcc_ge: u8 = if sl.signed { 0x8d } else { 0x83 }; // JGE / JAE
+
+        match &sl.kind {
+            SsaSimdKind::VecStream {
+                vec_val,
+                vec_slot,
+                checked,
+            } => {
+                // RCX = start, RAX = end
+                self.emit_load_rbp_neg_rcx(iv_off);
+                self.emit_load_val_word_rax(layout, sl.end_val, 0);
+                self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
+                self.emit(&[0x0f, jcc_ge]);
+                let j_done = self.code.len();
+                self.emit_i32(0);
+
+                // Pre-loop bounds check: BOTH `start < len` (unsigned — catches negative signed
+                // start!) AND `end <= len` (unsigned) before computing `data + start*8`!
+                if *checked {
+                    if let Some((oob_addr, _)) =
+                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")
+                    {
+                        self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX (save end)
+                        if let Some(vs) = vec_slot {
+                            self.emit_load_rbp_neg_rax(layout.alloca_offs[vs]);
                         } else {
-                            let (slot, kind) = self
-                                .lookup_var(name)
-                                .ok_or_else(|| format!("undefined variable `{}`", name))?;
-                            self.emit_assign_slot(slot, kind, op, value)?;
+                            self.emit_load_val_word_rax(layout, *vec_val, 0);
                         }
-                    }
-                    LValue::Field { base, field, .. } => {
-                        if let Some((_, slots)) = self.lookup_struct_var(base) {
-                            let (fslot, fkind) = slots
-                                .iter()
-                                .find(|(fnm, _, _)| fnm == field)
-                                .map(|(_, s, k)| (*s, *k))
-                                .ok_or_else(|| format!("unknown field `{}.{}`", base, field))?;
-                            self.emit_assign_slot(fslot, fkind, op, value)?;
-                        } else {
-                            return Err(format!(
-                                "`x86_64-fast` undefined struct `{}` in field assignment",
-                                base
-                            ));
-                        }
-                    }
-                    LValue::TableField { .. } | LValue::Index { .. } => {
-                        return Err(
-                            "`x86_64-fast` does not support unlowered index/table assignment — use `axiom build`"
-                                .into(),
-                        );
-                    }
-                },
-                Stmt::Return { value, .. } => {
-                    if let Some(v) = value {
-                        if self.cur_fn_ret_struct.is_some() {
-                            self.emit_struct_expr_into_retregs(v)?;
-                            self.emit_return_epilogue()?;
-                        } else if self.cur_fn_ret_payload_enum.is_some() {
-                            self.emit_enum_expr_into_retregs(v)?;
-                            self.emit_return_epilogue()?;
-                        } else if !self.try_emit_tail_call(v)? {
-                            self.emit_expr(v)?;
-                            self.emit_return_epilogue()?;
-                        }
-                    } else {
-                        self.emit_imm64_rax(0);
-                        self.emit_return_epilogue()?;
-                    }
-                }
-                Stmt::If {
-                    cond,
-                    then_blk,
-                    else_blk,
-                    ..
-                } => {
-                    self.emit_expr(cond)?;
-                    let j_false = self.emit_je_zero_placeholder();
-                    self.emit_block_stmts(then_blk)?;
-                    if let Some(t) = &then_blk.tail {
-                        self.emit_expr(t)?;
-                    }
-                    if let Some(eb) = else_blk {
-                        let j_end = self.emit_jmp_placeholder();
-                        let else_pos = self.code.len();
-                        self.patch_rel32(j_false, else_pos);
-                        self.emit_block_stmts(eb)?;
-                        if let Some(t) = &eb.tail {
-                            self.emit_expr(t)?;
-                        }
-                        let end_pos = self.code.len();
-                        self.patch_rel32(j_end, end_pos);
-                    } else {
-                        let end_pos = self.code.len();
-                        self.patch_rel32(j_false, end_pos);
-                    }
-                }
-                Stmt::While { cond, body, .. } => {
-                    let loop_top = self.code.len();
-                    self.emit_expr(cond)?;
-                    let j_exit = self.emit_je_zero_placeholder();
-                    self.emit_block_stmts(body)?;
-                    if let Some(t) = &body.tail {
-                        self.emit_expr(t)?;
-                    }
-                    let back = self.emit_jmp_placeholder();
-                    self.patch_rel32(back, loop_top);
-                    let end_pos = self.code.len();
-                    self.patch_rel32(j_exit, end_pos);
-                }
-                Stmt::ForRange {
-                    var,
-                    start,
-                    end,
-                    body,
-                    ..
-                }
-                | Stmt::ParFor {
-                    var,
-                    start,
-                    end,
-                    body,
-                    ..
-                } => {
-                    if self.try_emit_simd_for_range(var, start, end, body)? {
-                        continue;
-                    }
-                    let signed =
-                        self.expr_kind(start).is_signed() || self.expr_kind(end).is_signed();
-                    let kind = if signed {
-                        ValKind::Signed
-                    } else {
-                        ValKind::Unsigned
-                    };
-                    self.scopes.push(HashMap::new());
-                    let vslot = self.alloc_slot(Some(var), kind);
-                    let eslot = self.alloc_slot(None, kind);
-                    self.emit_expr(start)?;
-                    self.emit_store_slot(vslot);
-                    self.emit_expr(end)?;
-                    self.emit_store_slot(eslot);
-                    let loop_top = self.code.len();
-                    self.emit_load_slot(vslot);
-                    self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX
-                    self.emit_load_slot(eslot);
-                    self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX (var vs end)
-                    self.emit(&[0x0f, if signed { 0x8d } else { 0x83 }]); // JGE / JAE exit
-                    let j_exit = self.code.len();
-                    self.emit_i32(0);
-                    self.emit_block_stmts(body)?;
-                    if let Some(t) = &body.tail {
-                        self.emit_expr(t)?;
-                    }
-                    self.emit_load_slot(vslot);
-                    self.emit(&[0x48, 0xff, 0xc0]); // INC RAX
-                    self.emit_store_slot(vslot);
-                    let back = self.emit_jmp_placeholder();
-                    self.patch_rel32(back, loop_top);
-                    let end_pos = self.code.len();
-                    self.patch_rel32(j_exit, end_pos);
-                    self.scopes.pop();
-                }
-                Stmt::ForIn { .. } => {
-                    return Err("unlowered `for-in` in x86_64 backend".into());
-                }
-                Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
-                    self.emit_block_stmts(body)?;
-                }
-                Stmt::Arena { body, .. } => {
-                    if self.jit_mode {
-                        self.emit_jit_c_call("axiom_arena_enter", &[])?;
-                        self.arena_depth += 1;
-                    }
-                    self.emit_block_stmts(body)?;
-                    if let Some(t) = &body.tail {
-                        self.emit_expr(t)?;
-                    }
-                    if self.jit_mode {
-                        self.arena_depth -= 1;
-                        self.emit_jit_c_call("axiom_arena_exit", &[])?;
-                    }
-                }
-                Stmt::ExprStmt { expr, .. } => {
-                    self.emit_expr(expr)?;
-                }
-                Stmt::Fail { err_name, .. } => {
-                    return Err(format!(
-                        "`x86_64-fast` does not support `fail {}`",
-                        err_name
-                    ));
-                }
-            }
-        }
-        self.enum_scopes.pop();
-        self.struct_scopes.pop();
-        self.scopes.pop();
-        Ok(())
-    }
+                        self.emit(&[0x48, 0x3b, 0x48, 0x08]); // CMP RCX, [RAX + 8] (unsigned start < len)
+                        self.emit(&[0x0f, 0x82]); // JB .check_end
+                        let j_start_ok = self.code.len();
+                        self.emit_i32(0);
+                        self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+                        self.emit(&[0x48, 0x89, 0xce]); // MOV RSI, RCX (start)
+                        self.emit(&[0x48, 0xb8]);
+                        self.emit_u64(oob_addr);
+                        self.emit(&[0xff, 0xd0]); // CALL RAX
+                        let check_end = self.code.len();
+                        self.patch_rel32(j_start_ok, check_end);
 
-    fn emit_block_value(&mut self, blk: &Block) -> Result<(), String> {
-        self.scopes.push(HashMap::new());
-        self.struct_scopes.push(HashMap::new());
-        self.enum_scopes.push(HashMap::new());
-        for stmt in &blk.stmts {
-            if let Stmt::Let {
-                name, ty, value, ..
-            } = stmt
-            {
-                self.emit_let_stmt(name, ty.as_ref(), value)?;
-            } else {
-                let single = Block {
-                    stmts: vec![stmt.clone()],
-                    tail: None,
-                    span: blk.span,
-                };
-                self.emit_block_stmts(&single)?;
-            }
-        }
-        if let Some(t) = &blk.tail {
-            self.emit_expr(t)?;
-        } else {
-            self.emit_imm64_rax(0);
-        }
-        self.enum_scopes.pop();
-        self.struct_scopes.pop();
-        self.scopes.pop();
-        Ok(())
-    }
-
-    fn emit_abi_param_to_rax(&mut self, pi: usize) {
-        match pi {
-            0 => self.emit(&[0x48, 0x89, 0xf8]), // MOV RAX, RDI
-            1 => self.emit(&[0x48, 0x89, 0xf0]), // MOV RAX, RSI
-            2 => self.emit(&[0x48, 0x89, 0xd0]), // MOV RAX, RDX
-            3 => self.emit(&[0x48, 0x89, 0xc8]), // MOV RAX, RCX
-            4 => self.emit(&[0x4c, 0x89, 0xc0]), // MOV RAX, R8
-            5 => self.emit(&[0x4c, 0x89, 0xc8]), // MOV RAX, R9
-            _ => unreachable!(),
-        }
-    }
-
-    fn emit_function(&mut self, f: &FnDef, module: &Module) -> Result<(), String> {
-        let flat_params: usize = f
-            .params
-            .iter()
-            .map(|p| slot_width_for_type(&p.ty, &self.struct_defs, &self.payload_enums))
-            .sum();
-        if flat_params > 6 {
-            return Err(format!(
-                "`x86_64-fast` supports up to 6 flattened register parameters (`{}` has {})",
-                f.name, flat_params
-            ));
-        }
-        let f_off = self.code.len();
-        self.fn_offsets.insert(f.name.clone(), f_off);
-
-        // v3.2 SSA-Direct Register-Allocated x86_64 Machine Codegen (4× Unrolling + Inline AxVec!)
-        if !f.memo && !x86_fn_is_self_recursive(f) && !x86_fn_has_direct_simd_loop(f) {
-            if let Some(ssa_fn) = crate::opt::ssa::build_verified_ssa_fn_for_codegen(f, module) {
-                if let Some(ssa_code) =
-                    crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
-                        &ssa_fn,
-                        self.jit_mode,
-                    )
-                {
-                    self.code.extend_from_slice(&ssa_code.bytes);
-                    for (rel, callee) in ssa_code.call_patches {
-                        self.call_patches.push((f_off + rel, callee));
+                        self.emit(&[0x4c, 0x3b, 0x40, 0x08]); // CMP R8, [RAX + 8] (unsigned end <= len)
+                        self.emit(&[0x0f, 0x86]); // JBE .in_bounds
+                        let j_inb = self.code.len();
+                        self.emit_i32(0);
+                        self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+                        self.emit(&[0x4c, 0x89, 0xc6]); // MOV RSI, R8
+                        self.emit(&[0x48, 0xff, 0xce]); // DEC RSI
+                        self.emit(&[0x48, 0xb8]);
+                        self.emit_u64(oob_addr);
+                        self.emit(&[0xff, 0xd0]); // CALL RAX
+                        let inb = self.code.len();
+                        self.patch_rel32(j_inb, inb);
+                        self.emit(&[0x4c, 0x89, 0xc0]); // MOV RAX, R8 (restore end)
                     }
-                    self.ssa_direct_fns += 1;
-                    self.ssa_loops_unrolled += ssa_code.loops_unrolled;
-                    self.ssa_spills_used += ssa_code.spills_used;
-                    self.ssa_f64_ops += ssa_code.f64_ops;
-                    self.regalloc_reused_regs += ssa_code.reused_regs;
-                    self.stack_spills_avoided += ssa_code.spills_avoided;
-                    return Ok(());
                 }
-            }
-        }
 
-        let naive_max_slot =
-            flat_params + count_slots_block(&f.body, &self.struct_defs, &self.payload_enums);
-        let struct_names: BTreeSet<String> = self.struct_defs.keys().cloned().collect();
-        let regalloc_plan = crate::backend::regalloc::compute_linear_scan_plan(
-            f,
-            flat_params,
-            5,
-            naive_max_slot,
-            &struct_names,
-            &self.payload_enums,
-            &self.fn_ret_type,
-        );
-        self.regalloc_reused_regs += regalloc_plan.reused_regs;
-        self.stack_spills_avoided += regalloc_plan.spills_avoided;
-        self.cur_fn_regalloc = regalloc_plan.var_slots;
-        let regalloc_end_slot = regalloc_plan.end_slot;
-        let max_slot = naive_max_slot
-            .saturating_sub(regalloc_plan.reused_regs)
-            .max(regalloc_end_slot)
-            .max(5);
-        let frame_bytes = (max_slot * 8).div_ceil(16) * 16;
+                // R10 = (end - start) >> 2, R9 = (end - start) & 3
+                self.emit(&[0x48, 0x29, 0xc8]); // SUB RAX, RCX
+                self.emit(&[0x49, 0x89, 0xc2]); // MOV R10, RAX
+                self.emit(&[0x49, 0xc1, 0xea, 0x02]); // SHR R10, 2
+                self.emit(&[0x49, 0x89, 0xc1]); // MOV R9, RAX
+                self.emit(&[0x49, 0x83, 0xe1, 0x03]); // AND R9, 3
 
-        let ret_struct = match &f.ret_ty {
-            TypeExpr::Named(n) if self.struct_defs.contains_key(n) => Some(n.clone()),
-            _ => None,
-        };
-        let ret_payload_enum = match &f.ret_ty {
-            TypeExpr::Named(n) if self.payload_enums.contains(n) => Some(n.clone()),
-            _ => None,
-        };
-        let has_agg_param = f
-            .params
-            .iter()
-            .any(|p| slot_width_for_type(&p.ty, &self.struct_defs, &self.payload_enums) > 1);
-
-        self.cur_fn_name = f.name.clone();
-        self.cur_fn_default_kind = if matches!(f.ret_ty, TypeExpr::F64) {
-            ValKind::Float
-        } else if matches!(f.ret_ty, TypeExpr::I64)
-            || f.params.iter().any(|p| matches!(p.ty, TypeExpr::I64))
-        {
-            ValKind::Signed
-        } else {
-            ValKind::Unsigned
-        };
-        self.cur_fn_ret_struct = ret_struct;
-        self.cur_fn_ret_payload_enum = ret_payload_enum;
-        self.cur_fn_has_aggregate_param = has_agg_param;
-        self.cur_fn_memo_ptr = None;
-        self.scopes.clear();
-        self.scopes.push(HashMap::new());
-        self.struct_scopes.clear();
-        self.struct_scopes.push(HashMap::new());
-        self.enum_scopes.clear();
-        self.enum_scopes.push(HashMap::new());
-        self.vec_vars.clear();
-        self.vec_f64_vars.clear();
-        self.vec_str_vars.clear();
-        self.map_vars.clear();
-        self.smap_vars.clear();
-        self.chan_vars.clear();
-        self.chan_elem_types.clear();
-        self.map_val_types.clear();
-        self.tensor_vars.clear();
-        self.kv_vars.clear();
-        self.router_vars.clear();
-        self.gguf_vars.clear();
-        self.tok_vars.clear();
-        self.jdoc_vars.clear();
-        self.str_vars.clear();
-        self.arena_depth = 0;
-        self.next_slot = 0;
-
-        // Prologue: PUSH RBP; MOV RBP, RSP; SUB RSP, frame_bytes; save RBX/R12..R15!
-        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
-        self.emit(&[0x48, 0x81, 0xec]);
-        self.emit_u32(frame_bytes as u32);
-        self.emit(&[0x48, 0x89, 0x5d, 0xf8]); // MOV [RBP - 8], RBX
-        self.emit(&[0x4c, 0x89, 0x65, 0xf0]); // MOV [RBP - 16], R12
-        self.emit(&[0x4c, 0x89, 0x6d, 0xe8]); // MOV [RBP - 24], R13
-        self.emit(&[0x4c, 0x89, 0x75, 0xe0]); // MOV [RBP - 32], R14
-        self.emit(&[0x4c, 0x89, 0x7d, 0xd8]); // MOV [RBP - 40], R15
-
-        // Load System V ABI register parameters into hardware-allocated slots 0..k
-        let mut abi_idx = 0usize;
-        for p in &f.params {
-            if let TypeExpr::Named(n) = &p.ty {
-                if let Some(sdef) = self.struct_defs.get(n).cloned() {
-                    let mut bindings = Vec::with_capacity(sdef.len());
-                    for (fname, fk) in sdef {
-                        let fslot = self.alloc_slot(None, fk);
-                        self.emit_abi_param_to_rax(abi_idx);
-                        abi_idx += 1;
-                        self.emit_store_slot(fslot);
-                        bindings.push((fname, fslot, fk));
-                    }
-                    if let Some(stop) = self.struct_scopes.last_mut() {
-                        stop.insert(p.name.clone(), (n.clone(), bindings));
-                    }
-                    continue;
-                }
-                if self.payload_enums.contains(n) {
-                    let tslot = self.alloc_slot(None, ValKind::Signed);
-                    let pslot = self.alloc_slot(None, ValKind::Unsigned);
-                    self.emit_abi_param_to_rax(abi_idx);
-                    abi_idx += 1;
-                    self.emit_store_slot(tslot);
-                    self.emit_abi_param_to_rax(abi_idx);
-                    abi_idx += 1;
-                    self.emit_store_slot(pslot);
-                    if let Some(etop) = self.enum_scopes.last_mut() {
-                        etop.insert(p.name.clone(), (n.clone(), tslot, pslot));
-                    }
-                    continue;
-                }
-                if let Some(et) = crate::verify::check::parse_channel_elem_ty(n) {
-                    self.chan_vars.insert(p.name.clone());
-                    self.chan_elem_types.insert(p.name.clone(), et);
-                } else if let Some((kt, vt)) = crate::verify::check::parse_map_kv_tys(n) {
-                    if kt == TypeExpr::Str {
-                        self.smap_vars.insert(p.name.clone());
-                    } else {
-                        self.map_vars.insert(p.name.clone());
-                    }
-                    self.map_val_types.insert(p.name.clone(), vt);
+                // R11 = ((AxVec*)v)->data + start * 8
+                if let Some(vs) = vec_slot {
+                    self.emit_load_rbp_neg_rax(layout.alloca_offs[vs]);
                 } else {
-                    match n.as_str() {
-                        "Vec" => {
-                            self.vec_vars.insert(p.name.clone());
-                        }
-                        "Vec<f64>" => {
-                            self.vec_f64_vars.insert(p.name.clone());
-                        }
-                        "Vec<str>" => {
-                            self.vec_str_vars.insert(p.name.clone());
-                        }
-                        "Tensor" => {
-                            self.tensor_vars.insert(p.name.clone());
-                        }
-                        "KvCache" => {
-                            self.kv_vars.insert(p.name.clone());
-                        }
-                        "HttpRouter" => {
-                            self.router_vars.insert(p.name.clone());
-                        }
-                        "Gguf" => {
-                            self.gguf_vars.insert(p.name.clone());
-                        }
-                        "Tokenizer" => {
-                            self.tok_vars.insert(p.name.clone());
-                        }
-                        "JsonDoc" => {
-                            self.jdoc_vars.insert(p.name.clone());
-                        }
-                        _ => {}
-                    }
+                    self.emit_load_val_word_rax(layout, *vec_val, 0);
                 }
-            }
-            if matches!(p.ty, TypeExpr::Str) {
-                self.str_vars.insert(p.name.clone());
-            }
-            let kind = ValKind::from_type(&p.ty);
-            let slot = self.alloc_slot(Some(&p.name), kind);
-            self.emit_abi_param_to_rax(abi_idx);
-            abi_idx += 1;
-            self.emit_store_slot(slot);
-        }
-        self.next_slot = self.next_slot.max(regalloc_end_slot);
+                self.emit(&[0x4c, 0x8b, 0x18]); // MOV R11, [RAX]
+                self.emit(&[0x4d, 0x8d, 0x1c, 0xcb]); // LEA R11, [R11 + RCX*8]
 
-        // Direct-Mapped 2048-Slot L1 Memoization Cache (`@memo`) in x86_64 `--jit` mode!
-        if self.jit_mode
-            && f.memo
-            && flat_params == 1
-            && !has_agg_param
-            && self.cur_fn_ret_struct.is_none()
-            && self.cur_fn_ret_payload_enum.is_none()
-        {
-            let table = vec![0u64; 2048 * 3].into_boxed_slice();
-            let table_ptr = table.as_ptr() as usize as u64;
-            self.pinned_memo_tables.push(table);
-            self.memo_fn_count += 1;
-            self.cur_fn_memo_ptr = Some(table_ptr);
+                self.emit(&[0x66, 0x0f, 0xef, 0xe4]); // PXOR XMM4, XMM4
+                self.emit(&[0x66, 0x0f, 0xef, 0xed]); // PXOR XMM5, XMM5
+                self.emit(&[0x4d, 0x85, 0xd2]); // TEST R10, R10
+                self.emit(&[0x0f, 0x84]); // JZ skip_vec
+                let j_skip_vec = self.code.len();
+                self.emit_i32(0);
 
-            // Key is in slot 0 (RBX). Index = (RBX & 0x7ff) * 24 bytes!
-            self.emit(&[0x48, 0x89, 0xd8]); // MOV RAX, RBX
-            self.emit(&[0x48, 0x25, 0xff, 0x07, 0x00, 0x00]); // AND RAX, 0x7ff
-            self.emit(&[0x48, 0x8d, 0x04, 0x40]); // LEA RAX, [RAX + RAX*2]
-            self.emit(&[0x48, 0xc1, 0xe0, 0x03]); // SHL RAX, 3
-            self.emit(&[0x49, 0xba]); // MOV R10, table_ptr
-            self.emit_u64(table_ptr);
-            self.emit(&[0x49, 0x01, 0xc2]); // ADD R10, RAX
-            self.emit(&[0x49, 0x83, 0x3a, 0x00]); // CMP QWORD [R10], 0
-            self.emit(&[0x0f, 0x84]); // JE miss
-            let j_miss1 = self.code.len();
-            self.emit_i32(0);
-            self.emit(&[0x49, 0x39, 0x5a, 0x08]); // CMP [R10 + 8], RBX
-            self.emit(&[0x0f, 0x85]); // JNE miss
-            let j_miss2 = self.code.len();
-            self.emit_i32(0);
-            self.emit(&[0x49, 0x8b, 0x42, 0x10]); // MOV RAX, [R10 + 16]
-            self.emit_epilogue();
-            let miss_pos = self.code.len();
-            self.patch_rel32(j_miss1, miss_pos);
-            self.patch_rel32(j_miss2, miss_pos);
-        }
+                let vec_top = self.code.len();
+                self.emit(&[0xf3, 0x41, 0x0f, 0x6f, 0x13]); // MOVDQU XMM2, [R11]
+                self.emit(&[0xf3, 0x41, 0x0f, 0x6f, 0x5b, 0x10]); // MOVDQU XMM3, [R11+16]
+                self.emit(&[0x49, 0x83, 0xc3, 0x20]); // ADD R11, 32
+                self.emit_sse2_vec_accum_xmm4_xmm5(sl.rop);
+                self.emit(&[0x49, 0xff, 0xca]); // DEC R10
+                self.emit(&[0x0f, 0x85]); // JNZ vec_top
+                let j_back = self.code.len();
+                self.emit_i32(0);
+                self.patch_rel32(j_back, vec_top);
 
-        self.cur_fn_body_start = self.code.len();
+                let skip_vec = self.code.len();
+                self.patch_rel32(j_skip_vec, skip_vec);
 
-        for stmt in &f.body.stmts {
-            if let Stmt::Let {
-                name, ty, value, ..
-            } = stmt
-            {
-                self.emit_let_stmt(name, ty.as_ref(), value)?;
-            } else {
-                let single = Block {
-                    stmts: vec![stmt.clone()],
-                    tail: None,
-                    span: f.body.span,
-                };
-                self.emit_block_stmts(&single)?;
-            }
-        }
-        if let Some(tail) = &f.body.tail {
-            if self.cur_fn_ret_struct.is_some() {
-                self.emit_struct_expr_into_retregs(tail)?;
-                self.emit_return_epilogue()?;
-            } else if self.cur_fn_ret_payload_enum.is_some() {
-                self.emit_enum_expr_into_retregs(tail)?;
-                self.emit_return_epilogue()?;
-            } else if !self.try_emit_tail_call(tail)? {
-                self.emit_expr(tail)?;
-                self.emit_return_epilogue()?;
-            }
-        } else {
-            self.emit_imm64_rax(0);
-            self.emit_return_epilogue()?;
-        }
-        Ok(())
-    }
+                self.emit_sse2_hreduce_xmm4_xmm5_to_rax(sl.rop);
+                self.emit_sse2_combine_rax_into_alloca(layout, sl.acc_slot, sl.rop);
 
-    fn emit_jit_c_call(&mut self, sym: &str, arg_exprs: &[&Expr]) -> Result<(), String> {
-        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
-            return Err(format!("unknown x86_64 JIT runtime symbol `{}`", sym));
-        };
-        for e in arg_exprs {
-            self.emit_expr(e)?;
-            self.emit_push_aligned_rax();
-        }
-        for ri in (0..arg_exprs.len()).rev() {
-            match ri {
-                0 => self.emit(&[0x5f]),       // POP RDI
-                1 => self.emit(&[0x5e]),       // POP RSI
-                2 => self.emit(&[0x5a]),       // POP RDX
-                3 => self.emit(&[0x59]),       // POP RCX
-                4 => self.emit(&[0x41, 0x58]), // POP R8
-                5 => self.emit(&[0x41, 0x59]), // POP R9
-                _ => unreachable!(),
-            }
-            self.emit(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
-        }
-        self.emit(&[0x49, 0xbb]); // MOV R11, imm64
-        self.emit_u64(addr);
-        self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
-        if ret_f64 {
-            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
-        }
-        Ok(())
-    }
+                // Scalar remainder (0..3 elements)
+                self.emit(&[0x4d, 0x85, 0xc9]); // TEST R9, R9
+                self.emit(&[0x0f, 0x84]); // JZ done
+                let j_skip_rem = self.code.len();
+                self.emit_i32(0);
 
-    fn emit_jit_c_handle_method(
-        &mut self,
-        sym: &str,
-        recv_var: &str,
-        args: &[CallArg],
-    ) -> Result<(), String> {
-        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
-            return Err(format!("unknown x86_64 JIT runtime symbol `{}`", sym));
-        };
-        let (slot, _) = self
-            .lookup_var(recv_var)
-            .ok_or_else(|| format!("undefined x86_64 JIT handle `{}`", recv_var))?;
-        self.emit_load_slot(slot);
-        self.emit_push_aligned_rax();
-        for a in args {
-            self.emit_expr(&a.expr)?;
-            self.emit_push_aligned_rax();
-        }
-        let total = 1 + args.len();
-        for ri in (0..total).rev() {
-            match ri {
-                0 => self.emit(&[0x5f]),
-                1 => self.emit(&[0x5e]),
-                2 => self.emit(&[0x5a]),
-                3 => self.emit(&[0x59]),
-                _ => unreachable!(),
-            }
-            self.emit(&[0x48, 0x83, 0xc4, 0x08]);
-        }
-        self.emit(&[0x49, 0xbb]); // MOV R11, imm64
-        self.emit_u64(addr);
-        self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
-        if ret_f64 {
-            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
-        }
-        Ok(())
-    }
+                let rem_top = self.code.len();
+                self.emit(&[0x49, 0x8b, 0x03]); // MOV RAX, [R11]
+                self.emit(&[0x49, 0x83, 0xc3, 0x08]); // ADD R11, 8
+                self.emit_sse2_combine_rax_into_alloca(layout, sl.acc_slot, sl.rop);
+                self.emit(&[0x49, 0xff, 0xc9]); // DEC R9
+                self.emit(&[0x0f, 0x85]); // JNZ rem_top
+                let j_rback = self.code.len();
+                self.emit_i32(0);
+                self.patch_rel32(j_rback, rem_top);
 
-    fn emit_jit_c_call_f64_last(
-        &mut self,
-        sym: &str,
-        int_exprs: &[&Expr],
-        f64_expr: &Expr,
-    ) -> Result<(), String> {
-        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
-            return Err(format!("unknown x86_64 JIT runtime symbol `{}`", sym));
-        };
-        for e in int_exprs {
-            self.emit_expr(e)?;
-            self.emit_push_aligned_rax();
-        }
-        self.emit_expr(f64_expr)?;
-        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
-        for ri in (0..int_exprs.len()).rev() {
-            match ri {
-                0 => self.emit(&[0x5f]),
-                1 => self.emit(&[0x5e]),
-                2 => self.emit(&[0x5a]),
-                3 => self.emit(&[0x59]),
-                _ => unreachable!(),
+                let done = self.code.len();
+                self.patch_rel32(j_done, done);
+                self.patch_rel32(j_skip_rem, done);
             }
-            self.emit(&[0x48, 0x83, 0xc4, 0x08]);
-        }
-        self.emit(&[0x49, 0xbb]);
-        self.emit_u64(addr);
-        self.emit(&[0x41, 0xff, 0xd3]);
-        if ret_f64 {
-            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
-        }
-        Ok(())
-    }
+            SsaSimdKind::PureCompute {
+                lane_insts,
+                rhs_val,
+            } => {
+                let body_insts = &ssa.blocks[sl.body_bb].insts;
+                let vec_end_off = layout.simd_scratch_off.expect("simd scratch slot");
 
-    fn emit_jit_c_handle_method_f64_last(
-        &mut self,
-        sym: &str,
-        recv_var: &str,
-        int_args: &[CallArg],
-        f64_arg: &CallArg,
-    ) -> Result<(), String> {
-        let Some((addr, ret_f64)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym) else {
-            return Err(format!("unknown x86_64 JIT runtime symbol `{}`", sym));
-        };
-        let (slot, _) = self
-            .lookup_var(recv_var)
-            .ok_or_else(|| format!("undefined x86_64 JIT handle `{}`", recv_var))?;
-        self.emit_load_slot(slot);
-        self.emit_push_aligned_rax();
-        for a in int_args {
-            self.emit_expr(&a.expr)?;
-            self.emit_push_aligned_rax();
-        }
-        self.emit_expr(&f64_arg.expr)?;
-        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
-        let total = 1 + int_args.len();
-        for ri in (0..total).rev() {
-            match ri {
-                0 => self.emit(&[0x5f]),
-                1 => self.emit(&[0x5e]),
-                2 => self.emit(&[0x5a]),
-                3 => self.emit(&[0x59]),
-                _ => unreachable!(),
-            }
-            self.emit(&[0x48, 0x83, 0xc4, 0x08]);
-        }
-        self.emit(&[0x49, 0xbb]);
-        self.emit_u64(addr);
-        self.emit(&[0x41, 0xff, 0xd3]);
-        if ret_f64 {
-            self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
-        }
-        Ok(())
-    }
+                // Guard: if start >= end -> done
+                self.emit_load_rbp_neg_rcx(iv_off);
+                self.emit_load_val_word_rax(layout, sl.end_val, 0);
+                self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
+                self.emit(&[0x0f, jcc_ge]);
+                let j_done = self.code.len();
+                self.emit_i32(0);
 
-    fn emit_jit_runtime_method(
-        &mut self,
-        receiver: &str,
-        method: &str,
-        args: &[CallArg],
-    ) -> Result<(), String> {
-        let exprs: Vec<&Expr> = args.iter().map(|a| &a.expr).collect();
-        match (receiver, method) {
-            ("Vec", "new") | ("Vec", "new_f64") | ("Vec", "new_str") => {
-                self.emit_jit_c_call("axiom_vec_new", &[])
-            }
-            ("Map", "new") => self.emit_jit_c_call("axiom_map_new", &[]),
-            ("Map", "new_str") | ("StrMap", "new") => self.emit_jit_c_call("axiom_smap_new", &[]),
-            (r, "new") if r.starts_with("Map<str,") && r.ends_with('>') => {
-                self.emit_jit_c_call("axiom_smap_new", &[])
-            }
-            (r, "new") if r.starts_with("Map<") && r.ends_with('>') => {
-                self.emit_jit_c_call("axiom_map_new", &[])
-            }
-            ("Channel", "new") => self.emit_jit_c_call("axiom_chan_new", &[]),
-            (r, "new") if r.starts_with("Channel<") && r.ends_with('>') => {
-                self.emit_jit_c_call("axiom_chan_new", &[])
-            }
-            ("Ctx", "alloc") => self.emit_jit_c_call("axiom_ctx_alloc", &exprs),
-            ("Ctx", "set") => self.emit_jit_c_call("axiom_ctx_set", &exprs),
-            ("Ctx", "get_u64" | "get_i64" | "get_f64" | "get_bool" | "get_ptr") => {
-                self.emit_jit_c_call("axiom_ctx_get", &exprs)
-            }
-            ("Ctx", "free") => self.emit_jit_c_call("axiom_ctx_free", &exprs),
-            ("Task", "join_all") => self.emit_jit_c_call("axiom_spawn_wait_all", &[]),
-            ("Task", "spawn") => {
-                let Some((addr, _)) =
-                    crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_spawn_task")
-                else {
-                    return Err("unknown x86_64 JIT symbol `axiom_spawn_task`".into());
-                };
-                let fn_name = match args.first().map(|a| &a.expr) {
-                    Some(Expr::Var(n, _)) => n.clone(),
-                    _ => return Err("Task.spawn expects worker fn name in x86_64 --jit".into()),
-                };
-                // LEA RAX, [RIP + rel32] -> patched in finalize() to worker fn address
-                self.emit(&[0x48, 0x8d, 0x05]);
-                let rel_pos = self.code.len();
-                self.emit_u32(0);
-                self.fn_addr_patches.push((rel_pos, fn_name));
-                self.emit_push_aligned_rax(); // worker fn ptr
-                self.emit_expr(&args[1].expr)?;
-                self.emit_push_aligned_rax(); // ctx ptr
-                self.emit(&[0x5e, 0x48, 0x83, 0xc4, 0x08]); // POP RSI; ADD RSP, 8
-                self.emit(&[0x5f, 0x48, 0x83, 0xc4, 0x08]); // POP RDI; ADD RSP, 8
-                self.emit(&[0x49, 0xbb]); // MOV R11, imm64
-                self.emit_u64(addr);
-                self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
-                Ok(())
-            }
-            ("Net", "http_serve") => self.emit_jit_c_call("axiom_net_http_serve_bg", &exprs),
-            ("Net", "http_get") => self.emit_jit_c_call("axiom_net_http_get", &exprs),
-            ("Net", "http_post") => self.emit_jit_c_call("axiom_net_http_post", &exprs),
-            ("Tensor", "zeros") => self.emit_jit_c_call("axiom_tensor_zeros", &exprs),
-            ("Tensor", "fill") if exprs.len() == 3 => {
-                self.emit_jit_c_call_f64_last("axiom_tensor_fill", &exprs[0..2], exprs[2])
-            }
-            ("Tensor", "arange") => self.emit_jit_c_call("axiom_tensor_arange", &exprs),
-            ("Tensor", "load_gguf") => self.emit_jit_c_call("axiom_tensor_load_gguf", &exprs),
-            ("KvCache", "new") => self.emit_jit_c_call("axiom_kv_new", &exprs),
-            ("HttpRouter", "new") => self.emit_jit_c_call("axiom_http_router_new", &[]),
-            ("Gguf", "new") => self.emit_jit_c_call("axiom_gguf_new", &[]),
-            ("Gguf", "open") => self.emit_jit_c_call("axiom_gguf_open", &exprs),
-            ("Arena", "freed_bytes") => self.emit_jit_c_call("axiom_arena_freed_bytes", &[]),
-            ("Mem", "live_allocs") => self.emit_jit_c_call("axiom_mem_live_allocs", &[]),
-            ("Mem", "freed_allocs") => self.emit_jit_c_call("axiom_mem_freed_allocs", &[]),
-            ("Tokenizer", "new") => self.emit_jit_c_call("axiom_tokenizer_new", &[]),
-            ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
-            ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
-            ("Gpu", "matmul_f16_relu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_relu", &exprs),
-            ("Gpu", "matmul_f16_gelu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_gelu", &exprs),
-            ("Gpu", "rmsnorm") => self.emit_jit_c_call("axiom_gpu_rmsnorm", &exprs),
-            ("Gpu", "mlp_f16") => self.emit_jit_c_call("axiom_gpu_mlp_f16", &exprs),
-            ("Gpu", "softmax") => self.emit_jit_c_call("axiom_gpu_softmax", &exprs),
-            ("Gpu", "flash_attention_f16") => {
-                self.emit_jit_c_call("axiom_gpu_flash_attention_f16", &exprs)
-            }
-            ("Gpu", "transformer_block_f16") => {
-                self.emit_jit_c_call("axiom_gpu_transformer_block_f16", &exprs)
-            }
-            ("Gpu", "gemv_q4_f16") => self.emit_jit_c_call("axiom_gpu_gemv_q4_f16", &exprs),
-            ("Str", "len") => self.emit_jit_c_call("axiom_str_len", &exprs),
-            ("Str", "eq") => self.emit_jit_c_call("axiom_str_eq", &exprs),
-            ("Str", "contains") => self.emit_jit_c_call("axiom_str_contains", &exprs),
-            ("Str", "concat") => self.emit_jit_c_call("axiom_str_concat", &exprs),
-            ("Str", "to_u64") => self.emit_jit_c_call("axiom_str_to_u64", &exprs),
-            ("Str", "slice") => self.emit_jit_c_call("axiom_str_slice", &exprs),
-            ("Str", "trim") => self.emit_jit_c_call("axiom_str_trim", &exprs),
-            ("Str", "starts_with") => self.emit_jit_c_call("axiom_str_starts_with", &exprs),
-            ("Str", "ends_with") => self.emit_jit_c_call("axiom_str_ends_with", &exprs),
-            ("Str", "replace") => self.emit_jit_c_call("axiom_str_replace", &exprs),
-            ("Time", "now_ms") => self.emit_jit_c_call("axiom_time_now_ms", &exprs),
-            ("Time", "now_ns") => self.emit_jit_c_call("axiom_time_now_ns", &exprs),
-            ("Fs", "read_text") => self.emit_jit_c_call("axiom_fs_read_text", &exprs),
-            ("Fs", "write_text") => self.emit_jit_c_call("axiom_fs_write_text", &exprs),
-            ("Json", "parse") => self.emit_jit_c_call("axiom_json_parse", &exprs),
-            ("Json", "get_u64") => self.emit_jit_c_call("axiom_json_get_u64", &exprs),
-            ("Json", "get_str") => self.emit_jit_c_call("axiom_json_get_str", &exprs),
-            (r, m) if self.vec_vars.contains(r) || self.vec_str_vars.contains(r) => {
-                let sym = match m {
-                    "push" => "axiom_vec_push",
-                    "get" => "axiom_vec_get",
-                    "get_unchecked" => "axiom_vec_get_unchecked",
-                    "set" => "axiom_vec_set",
-                    "set_unchecked" => "axiom_vec_set_unchecked",
-                    "len" => "axiom_vec_len",
-                    "pop" => "axiom_vec_pop",
-                    "sum" => "axiom_vec_sum",
-                    "__drop" => "axiom_vec_drop",
-                    _ => return Err(format!("unknown Vec method `{}.{}` in x86_64 --jit", r, m)),
-                };
-                self.emit_jit_c_handle_method(sym, r, args)
-            }
-            (r, m) if self.vec_f64_vars.contains(r) => {
-                let sym = match m {
-                    "push" => "axiom_vec_push",
-                    "get" => "axiom_vec_get",
-                    "get_unchecked" => "axiom_vec_get_unchecked",
-                    "set" => "axiom_vec_set",
-                    "set_unchecked" => "axiom_vec_set_unchecked",
-                    "len" => "axiom_vec_len",
-                    "sum" => "axiom_vec_sum_f64",
-                    "__drop" => "axiom_vec_drop",
-                    _ => {
-                        return Err(format!(
-                            "unknown Vec<f64> method `{}.{}` in x86_64 --jit",
-                            r, m
-                        ))
+                // vec_end = end - ((end - start) & 3)
+                self.emit(&[0x48, 0x89, 0xc2]); // MOV RDX, RAX
+                self.emit(&[0x48, 0x29, 0xca]); // SUB RDX, RCX
+                self.emit(&[0x48, 0x83, 0xe2, 0x03]); // AND RDX, 3
+                self.emit(&[0x48, 0x29, 0xd0]); // SUB RAX, RDX
+                self.emit_store_rbp_neg_rax(vec_end_off);
+
+                self.emit(&[0x66, 0x0f, 0xef, 0xe4]); // PXOR XMM4, XMM4
+                self.emit(&[0x66, 0x0f, 0xef, 0xed]); // PXOR XMM5, XMM5
+
+                let vec_top = self.code.len();
+                self.emit_load_rbp_neg_rcx(iv_off);
+                self.emit_load_rbp_neg_rax(vec_end_off);
+                self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
+                self.emit(&[0x0f, jcc_ge]);
+                let j_vec_exit = self.code.len();
+                self.emit_i32(0);
+
+                // 4x unrolled SSA lane evaluations packed into XMM2 & XMM3
+                for lane in 0..4 {
+                    for &ii in lane_insts {
+                        self.emit_full_ssa_inst(&body_insts[ii], layout)?;
                     }
-                };
-                self.emit_jit_c_handle_method(sym, r, args)
-            }
-            (r, m) if self.map_vars.contains(r) => {
-                let sym = match m {
-                    "set" => "axiom_map_set",
-                    "get" => "axiom_map_get",
-                    "has" => "axiom_map_has",
-                    "len" => "axiom_map_len",
-                    "remove" => "axiom_map_remove",
-                    "__drop" => "axiom_map_drop",
-                    _ => return Err(format!("unknown Map method `{}.{}` in x86_64 --jit", r, m)),
-                };
-                self.emit_jit_c_handle_method(sym, r, args)
-            }
-            (r, m) if self.smap_vars.contains(r) => {
-                let sym = match m {
-                    "set" => "axiom_smap_set",
-                    "get" => "axiom_smap_get",
-                    "has" => "axiom_smap_has",
-                    "len" => "axiom_smap_len",
-                    "remove" => "axiom_smap_remove",
-                    "__drop" => "axiom_smap_drop",
-                    _ => {
-                        return Err(format!(
-                            "unknown Map<str,V> method `{}.{}` in x86_64 --jit",
-                            r, m
-                        ))
-                    }
-                };
-                self.emit_jit_c_handle_method(sym, r, args)
-            }
-            (r, m) if self.chan_vars.contains(r) => {
-                let sym = match m {
-                    "send" => "axiom_chan_send",
-                    "recv" => "axiom_chan_recv",
-                    "len" => "axiom_chan_len",
-                    "__retain" => "axiom_chan_retain",
-                    "__drop" => "axiom_chan_drop",
-                    _ => {
-                        return Err(format!(
-                            "unknown Channel method `{}.{}` in x86_64 --jit",
-                            r, m
-                        ))
-                    }
-                };
-                self.emit_jit_c_handle_method(sym, r, args)
-            }
-            (r, m) if self.tensor_vars.contains(r) => match m {
-                "set" if args.len() == 3 => self.emit_jit_c_handle_method_f64_last(
-                    "axiom_tensor_set",
-                    r,
-                    &args[0..2],
-                    &args[2],
-                ),
-                "sgd_step" if args.len() == 2 => self.emit_jit_c_handle_method_f64_last(
-                    "axiom_tensor_sgd_step",
-                    r,
-                    &args[0..1],
-                    &args[1],
-                ),
-                _ => {
-                    let sym = match m {
-                        "rows" => "axiom_tensor_rows",
-                        "cols" => "axiom_tensor_cols",
-                        "get" => "axiom_tensor_get",
-                        "sum" => "axiom_tensor_sum",
-                        "add" => "axiom_tensor_add",
-                        "matmul" => "axiom_tensor_matmul",
-                        "gelu" => "axiom_tensor_gelu",
-                        "softmax" => "axiom_tensor_softmax",
-                        "rmsnorm" => "axiom_tensor_rmsnorm",
-                        "mse_loss" => "axiom_tensor_mse_loss",
-                        "backward_mse" => "axiom_tensor_backward_mse",
-                        "linear_backward_w" => "axiom_tensor_linear_backward_w",
-                        "save_gguf" => "axiom_tensor_save_gguf",
-                        "quantize_q4" => "axiom_tensor_quantize_q4",
-                        "matmul_q4" => "axiom_tensor_matmul_q4",
-                        "transpose" => "axiom_tensor_transpose",
-                        "silu" => "axiom_tensor_silu",
-                        "rope" => "axiom_tensor_rope",
-                        "argmax" => "axiom_tensor_argmax",
-                        "__drop" => "axiom_tensor_drop",
+                    self.emit_load_val_word_rax(layout, *rhs_val, 0);
+                    match lane {
+                        0 => self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xd0]), // MOVQ XMM2, RAX
+                        1 => {
+                            self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xf0]); // MOVQ XMM6, RAX
+                            self.emit(&[0x66, 0x0f, 0x6c, 0xd6]); // PUNPCKLQDQ XMM2, XMM6
+                        }
+                        2 => self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xd8]), // MOVQ XMM3, RAX
                         _ => {
-                            return Err(format!(
-                                "unknown Tensor method `{}.{}` in x86_64 --jit",
-                                r, m
-                            ))
+                            self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xf0]); // MOVQ XMM6, RAX
+                            self.emit(&[0x66, 0x0f, 0x6c, 0xde]); // PUNPCKLQDQ XMM3, XMM6
                         }
-                    };
-                    self.emit_jit_c_handle_method(sym, r, args)
+                    }
+                    self.emit_inc_alloca_by_1(layout, sl.iv_slot);
                 }
-            },
-            (r, m) if self.kv_vars.contains(r) => {
-                let sym = match m {
-                    "append" => "axiom_kv_append",
-                    "len" => "axiom_kv_len",
-                    "attend" => "axiom_kv_attend",
-                    "__drop" => "axiom_kv_drop",
-                    _ => {
-                        return Err(format!(
-                            "unknown KvCache method `{}.{}` in x86_64 --jit",
-                            r, m
-                        ))
-                    }
-                };
-                self.emit_jit_c_handle_method(sym, r, args)
-            }
-            (r, m) if self.router_vars.contains(r) => {
-                if m == "route_fn" {
-                    let Some((addr, _)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
-                        "axiom_http_router_route_fn",
-                    ) else {
-                        return Err("unknown x86_64 JIT symbol `axiom_http_router_route_fn`".into());
-                    };
-                    let fn_name = match args.get(2).map(|a| &a.expr) {
-                        Some(Expr::Var(n, _)) => n.clone(),
-                        _ => {
-                            return Err(
-                                "HttpRouter.route_fn expects a function name as 3rd arg in x86_64 --jit"
-                                    .into(),
-                            )
-                        }
-                    };
-                    let (slot, _) = self
-                        .lookup_var(r)
-                        .ok_or_else(|| format!("undefined x86_64 JIT handle `{}`", r))?;
-                    self.emit_load_slot(slot);
-                    self.emit_push_aligned_rax(); // router handle
-                    self.emit_expr(&args[0].expr)?;
-                    self.emit_push_aligned_rax(); // method
-                    self.emit_expr(&args[1].expr)?;
-                    self.emit_push_aligned_rax(); // path
-                                                  // LEA RAX, [RIP + rel32] -> patched in finalize() to handler function address
-                    self.emit(&[0x48, 0x8d, 0x05]);
-                    let rel_pos = self.code.len();
-                    self.emit_u32(0);
-                    self.fn_addr_patches.push((rel_pos, fn_name));
-                    self.emit_push_aligned_rax(); // handler fn ptr
-                    for ri in (0..4).rev() {
-                        match ri {
-                            0 => self.emit(&[0x5f]), // POP RDI
-                            1 => self.emit(&[0x5e]), // POP RSI
-                            2 => self.emit(&[0x5a]), // POP RDX
-                            3 => self.emit(&[0x59]), // POP RCX
-                            _ => unreachable!(),
-                        }
-                        self.emit(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
-                    }
-                    self.emit(&[0x49, 0xbb]); // MOV R11, imm64
-                    self.emit_u64(addr);
-                    self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
-                    return Ok(());
+
+                self.emit_sse2_vec_accum_xmm4_xmm5(sl.rop);
+                let j_vback = self.emit_jmp_placeholder();
+                self.patch_rel32(j_vback, vec_top);
+
+                let vec_done = self.code.len();
+                self.patch_rel32(j_vec_exit, vec_done);
+
+                self.emit_sse2_hreduce_xmm4_xmm5_to_rax(sl.rop);
+                self.emit_sse2_combine_rax_into_alloca(layout, sl.acc_slot, sl.rop);
+
+                // Scalar remainder loop (0..3 iterations)
+                let rem_top = self.code.len();
+                self.emit_load_rbp_neg_rcx(iv_off);
+                self.emit_load_val_word_rax(layout, sl.end_val, 0);
+                self.emit(&[0x48, 0x39, 0xc1]);
+                self.emit(&[0x0f, jcc_ge]);
+                let j_rem_exit = self.code.len();
+                self.emit_i32(0);
+                for &ii in lane_insts {
+                    self.emit_full_ssa_inst(&body_insts[ii], layout)?;
                 }
-                let sym = match m {
-                    "route" => "axiom_http_router_route",
-                    "route_method" => "axiom_http_router_route_method",
-                    "serve" => "axiom_http_router_serve",
-                    "serve_async" => "axiom_http_router_serve_async",
-                    "__drop" => "axiom_http_router_drop",
-                    _ => {
-                        return Err(format!(
-                            "unknown HttpRouter method `{}.{}` in x86_64 --jit",
-                            r, m
-                        ))
-                    }
-                };
-                self.emit_jit_c_handle_method(sym, r, args)
+                self.emit_load_val_word_rax(layout, *rhs_val, 0);
+                self.emit_sse2_combine_rax_into_alloca(layout, sl.acc_slot, sl.rop);
+                self.emit_inc_alloca_by_1(layout, sl.iv_slot);
+                let j_rback = self.emit_jmp_placeholder();
+                self.patch_rel32(j_rback, rem_top);
+
+                let done = self.code.len();
+                self.patch_rel32(j_done, done);
+                self.patch_rel32(j_rem_exit, done);
             }
-            (r, m) if self.gguf_vars.contains(r) => {
-                let sym = match m {
-                    "add_tensor" => "axiom_gguf_add_tensor",
-                    "add_q4_tensor" => "axiom_gguf_add_q4_tensor",
-                    "set_meta_u64" => "axiom_gguf_set_meta_u64",
-                    "get_meta_u64" => "axiom_gguf_get_meta_u64",
-                    "save" => "axiom_gguf_save",
-                    "count" => "axiom_gguf_count",
-                    "get_tensor" => "axiom_gguf_get_tensor",
-                    "__drop" => "axiom_gguf_drop",
-                    _ => return Err(format!("unknown Gguf method `{}.{}` in x86_64 --jit", r, m)),
-                };
-                self.emit_jit_c_handle_method(sym, r, args)
-            }
-            (r, m) if self.jdoc_vars.contains(r) => {
-                let sym = match m {
-                    "is_valid" => "axiom_json_doc_is_valid",
-                    "len" => "axiom_json_doc_len",
-                    "has" => "axiom_json_doc_has",
-                    "get_u64" => "axiom_json_doc_get_u64",
-                    "get_str" => "axiom_json_doc_get_str",
-                    "get_bool" => "axiom_json_doc_get_bool",
-                    "__drop" => "axiom_json_doc_drop",
-                    _ => {
-                        return Err(format!(
-                            "unknown JsonDoc method `{}.{}` in x86_64 --jit",
-                            r, m
-                        ))
-                    }
-                };
-                self.emit_jit_c_handle_method(sym, r, args)
-            }
-            (r, m) if self.tok_vars.contains(r) => {
-                let sym = match m {
-                    "add_token" => "axiom_tokenizer_add_token",
-                    "vocab_size" => "axiom_tokenizer_vocab_size",
-                    "encode" => "axiom_tokenizer_encode",
-                    "decode" => "axiom_tokenizer_decode",
-                    "__drop" => "axiom_tokenizer_drop",
-                    _ => {
-                        return Err(format!(
-                            "unknown Tokenizer method `{}.{}` in x86_64 --jit",
-                            r, m
-                        ))
-                    }
-                };
-                self.emit_jit_c_handle_method(sym, r, args)
-            }
-            _ => Err(format!(
-                "`x86_64` JIT does not support method `{}.{}` — use default `axiom build`",
-                receiver, method
-            )),
         }
+        Ok(())
     }
 
     fn finalize(&mut self) -> Result<(), String> {
@@ -3354,7 +2017,6 @@ impl X86Emitter {
             self.emit_print_int_helper("__axiom_x64_print_i64", true);
         }
 
-        // Deduplicated read-only string pool at end of code buffer, patched via PC-relative LEA RSI!
         let mut pool: HashMap<Vec<u8>, usize> = HashMap::new();
         let patches = std::mem::take(&mut self.str_patches);
         for (rel_pos, raw) in patches {
@@ -3369,7 +2031,6 @@ impl X86Emitter {
             self.patch_rel32(rel_pos, target);
         }
 
-        // Patch all CALL rel32 sites
         let calls = std::mem::take(&mut self.call_patches);
         for (rel_pos, callee) in calls {
             let &tgt = self
@@ -3379,7 +2040,6 @@ impl X86Emitter {
             self.patch_rel32(rel_pos, tgt);
         }
 
-        // Patch all LEA RAX, [RIP + rel32] handler function-pointer sites
         let fn_addrs = std::mem::take(&mut self.fn_addr_patches);
         for (rel_pos, callee) in fn_addrs {
             let &tgt = self
@@ -3396,40 +2056,37 @@ impl X86Emitter {
         let base_vaddr: u64 = 0x40_0000;
         let ehdr_sz: u64 = 64;
         let phdr_sz: u64 = 56;
-        let code_off: u64 = ehdr_sz + phdr_sz; // 120 = 0x78
+        let code_off: u64 = ehdr_sz + phdr_sz;
         let entry_vaddr: u64 = base_vaddr + code_off;
         let total_sz: u64 = code_off + self.code.len() as u64;
 
         let mut elf = Vec::with_capacity(total_sz as usize);
-        // 1. Elf64_Ehdr (64 bytes)
         elf.extend_from_slice(b"\x7fELF");
-        elf.extend_from_slice(&[2, 1, 1, 0]); // 64-bit, little-endian, EV_CURRENT, SysV ABI
-        elf.extend_from_slice(&[0u8; 8]); // padding
-        elf.extend_from_slice(&2u16.to_le_bytes()); // e_type = ET_EXEC
-        elf.extend_from_slice(&62u16.to_le_bytes()); // e_machine = EM_X86_64
-        elf.extend_from_slice(&1u32.to_le_bytes()); // e_version = 1
-        elf.extend_from_slice(&entry_vaddr.to_le_bytes()); // e_entry
-        elf.extend_from_slice(&ehdr_sz.to_le_bytes()); // e_phoff = 64
-        elf.extend_from_slice(&0u64.to_le_bytes()); // e_shoff = 0
-        elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
-        elf.extend_from_slice(&(ehdr_sz as u16).to_le_bytes()); // e_ehsize = 64
-        elf.extend_from_slice(&(phdr_sz as u16).to_le_bytes()); // e_phentsize = 56
-        elf.extend_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
-        elf.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize
-        elf.extend_from_slice(&0u16.to_le_bytes()); // e_shnum
-        elf.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
+        elf.extend_from_slice(&[2, 1, 1, 0]);
+        elf.extend_from_slice(&[0u8; 8]);
+        elf.extend_from_slice(&2u16.to_le_bytes());
+        elf.extend_from_slice(&62u16.to_le_bytes());
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&entry_vaddr.to_le_bytes());
+        elf.extend_from_slice(&ehdr_sz.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+        elf.extend_from_slice(&(ehdr_sz as u16).to_le_bytes());
+        elf.extend_from_slice(&(phdr_sz as u16).to_le_bytes());
+        elf.extend_from_slice(&1u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
+        elf.extend_from_slice(&0u16.to_le_bytes());
 
-        // 2. Elf64_Phdr (56 bytes): single PT_LOAD RX segment mapping header + code + rodata
-        elf.extend_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
-        elf.extend_from_slice(&5u32.to_le_bytes()); // p_flags = PF_R | PF_X
-        elf.extend_from_slice(&0u64.to_le_bytes()); // p_offset = 0
-        elf.extend_from_slice(&base_vaddr.to_le_bytes()); // p_vaddr
-        elf.extend_from_slice(&base_vaddr.to_le_bytes()); // p_paddr
-        elf.extend_from_slice(&total_sz.to_le_bytes()); // p_filesz
-        elf.extend_from_slice(&total_sz.to_le_bytes()); // p_memsz
-        elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align = 4096
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&5u32.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&base_vaddr.to_le_bytes());
+        elf.extend_from_slice(&base_vaddr.to_le_bytes());
+        elf.extend_from_slice(&total_sz.to_le_bytes());
+        elf.extend_from_slice(&total_sz.to_le_bytes());
+        elf.extend_from_slice(&0x1000u64.to_le_bytes());
 
-        // 3. Machine code + PC-relative string pool
         elf.extend_from_slice(&self.code);
         Ok(elf)
     }
@@ -3652,121 +2309,6 @@ pub fn jit_run_native(module: &Module) -> Result<Arm64JitResult, String> {
     )))]
     {
         let _ = module;
-        Err("native zero-disk JIT supports Apple Silicon macOS (ARM64) and Linux x86_64".into())
+        Err("in-process native JIT requires Apple Silicon macOS or Linux x86_64".into())
     }
-}
-
-fn x86_expr_is_pure_simd_lane(e: &Expr, acc_name: &str) -> bool {
-    match e {
-        Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) => true,
-        Expr::Var(v, _) => v != acc_name,
-        Expr::Unary { expr, .. } | Expr::Declassify { expr, .. } | Expr::Sanitize { expr, .. } => {
-            x86_expr_is_pure_simd_lane(expr, acc_name)
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            x86_expr_is_pure_simd_lane(lhs, acc_name) && x86_expr_is_pure_simd_lane(rhs, acc_name)
-        }
-        _ => false,
-    }
-}
-
-fn x86_expr_has_non_trivial_op(e: &Expr) -> bool {
-    matches!(e, Expr::Binary { .. } | Expr::Unary { .. })
-}
-
-fn x86_fn_is_self_recursive(f: &FnDef) -> bool {
-    fn blk_calls(b: &Block, name: &str) -> bool {
-        b.stmts.iter().any(|s| stmt_calls(s, name))
-            || b.tail.as_deref().is_some_and(|e| expr_calls(e, name))
-    }
-    fn stmt_calls(s: &Stmt, name: &str) -> bool {
-        match s {
-            Stmt::Let { value, .. }
-            | Stmt::Assign { value, .. }
-            | Stmt::ExprStmt { expr: value, .. } => expr_calls(value, name),
-            Stmt::Return { value: Some(v), .. } => expr_calls(v, name),
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                expr_calls(cond, name)
-                    || blk_calls(then_blk, name)
-                    || else_blk.as_ref().is_some_and(|e| blk_calls(e, name))
-            }
-            Stmt::While { cond, body, .. } => expr_calls(cond, name) || blk_calls(body, name),
-            Stmt::ForRange {
-                start, end, body, ..
-            } => expr_calls(start, name) || expr_calls(end, name) || blk_calls(body, name),
-            _ => false,
-        }
-    }
-    fn expr_calls(e: &Expr, name: &str) -> bool {
-        match e {
-            Expr::Call { callee, args, .. } => {
-                callee == name || args.iter().any(|a| expr_calls(&a.expr, name))
-            }
-            Expr::Unary { expr, .. } => expr_calls(expr, name),
-            Expr::Binary { lhs, rhs, .. } => expr_calls(lhs, name) || expr_calls(rhs, name),
-            Expr::MethodCall { args, .. } => args.iter().any(|a| expr_calls(&a.expr, name)),
-            _ => false,
-        }
-    }
-    blk_calls(&f.body, &f.name)
-}
-
-fn x86_fn_has_direct_simd_loop(f: &FnDef) -> bool {
-    f.body.stmts.iter().any(|s| {
-        if let Stmt::ForRange { var, body, .. } = s {
-            if body.stmts.len() != 1 || body.tail.is_some() {
-                return false;
-            }
-            if let Stmt::Assign {
-                target: LValue::Var(acc, _),
-                op,
-                value,
-                ..
-            } = &body.stmts[0]
-            {
-                let rhs_opt: Option<&Expr> = match op {
-                    AssignOp::AddAssign | AssignOp::SubAssign => Some(value),
-                    AssignOp::Assign => match value {
-                        Expr::Binary {
-                            op: BinOp::BitXor | BinOp::Add | BinOp::WrapAdd,
-                            lhs,
-                            rhs,
-                            ..
-                        } if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc) => {
-                            Some(rhs.as_ref())
-                        }
-                        _ => None,
-                    },
-                };
-                if let Some(rhs) = rhs_opt {
-                    if x86_expr_is_pure_simd_lane(rhs, acc) && x86_expr_has_non_trivial_op(rhs) {
-                        return true;
-                    }
-                    if let Expr::MethodCall {
-                        receiver,
-                        method,
-                        args,
-                        ..
-                    } = rhs
-                    {
-                        if receiver != acc
-                            && matches!(method.as_str(), "get" | "get_unchecked")
-                            && args.len() == 1
-                            && matches!(&args[0].expr, Expr::Var(iv, _) if iv == var)
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        } else {
-            false
-        }
-    })
 }

@@ -1,8 +1,5 @@
-mod bounds;
-mod expressions;
 mod operations;
 mod ssa;
-mod statements;
 
 use crate::ast::*;
 use crate::backend::codegen_metal::compile_gpu_fn_to_msl;
@@ -29,12 +26,6 @@ pub struct NativeBuildResult {
 #[derive(Debug, Clone)]
 struct LlvmVal {
     reg: String,
-    ty: TypeExpr,
-}
-
-#[derive(Debug, Clone)]
-struct LocalSlot {
-    ptr_reg: String,
     ty: TypeExpr,
 }
 
@@ -90,10 +81,12 @@ pub fn emit_llvm_ir_full(
         }
     }
 
+    let layout = crate::backend::layout::NativeTypeLayout::from_module_unbounded(&m)?;
     let mut cg = LlvmCodegen {
         structs,
         tables,
         typestates,
+        layout,
         fns,
         extern_fns: extern_fns.clone(),
         proven_fns: proven_fns.clone(),
@@ -106,11 +99,6 @@ pub fn emit_llvm_ir_full(
         elided_checks: 0,
         guarded_checks: 0,
         current_fn_proven: false,
-        current_fn_ret: TypeExpr::Unit,
-        arena_depth: 0,
-        lt_pairs: Vec::new(),
-        gt_zero_vars: BTreeSet::new(),
-        strictly_lt_max: BTreeSet::new(),
     };
 
     let mut body_ir = String::new();
@@ -125,17 +113,11 @@ pub fn emit_llvm_ir_full(
         ));
     }
     for ts in cg.typestates.values() {
-        let max_fields = ts
-            .variants
-            .iter()
-            .map(|v| v.fields.len())
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        // Tagged union layout: { i64 tag, [max_fields x i64] payload }
+        let max_words = cg.layout.typestate_payload_words(&ts.name).max(1);
+        // Tagged union layout: { i64 tag, [max_words x i64] payload }
         body_ir.push_str(&format!(
             "%ts.{} = type {{ i64, [{} x i64] }}\n",
-            ts.name, max_fields
+            ts.name, max_words
         ));
     }
     body_ir.push('\n');
@@ -280,37 +262,9 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare void @axiom_smap_drop(ptr)\n");
     header.push_str("declare void @axiom_chan_drop(ptr)\n");
     header.push_str("declare void @axiom_tensor_drop(ptr)\n");
-    header.push_str("declare void @axiom_kv_drop(ptr)\n");
-    header.push_str("declare void @axiom_gguf_drop(ptr)\n");
-    header.push_str("declare void @axiom_http_router_drop(ptr)\n");
-    header.push_str("declare ptr @axiom_gguf_new()\n");
-    header.push_str("declare void @axiom_gguf_add_tensor(ptr, ptr, ptr)\n");
-    header.push_str("declare void @axiom_gguf_add_q4_tensor(ptr, ptr, ptr)\n");
-    header.push_str("declare void @axiom_gguf_set_meta_u64(ptr, ptr, i64)\n");
-    header.push_str("declare i64 @axiom_gguf_get_meta_u64(ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_gguf_save(ptr, ptr)\n");
-    header.push_str("declare ptr @axiom_gguf_open(ptr)\n");
-    header.push_str("declare i64 @axiom_gguf_count(ptr)\n");
-    header.push_str("declare ptr @axiom_gguf_get_tensor(ptr, ptr)\n");
-    header.push_str("declare ptr @axiom_tokenizer_new()\n");
-    header.push_str("declare void @axiom_tokenizer_drop(ptr)\n");
-    header.push_str("declare i64 @axiom_tokenizer_add_token(ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_tokenizer_vocab_size(ptr)\n");
-    header.push_str("declare ptr @axiom_tokenizer_encode(ptr, ptr)\n");
-    header.push_str("declare ptr @axiom_tokenizer_decode(ptr, ptr)\n");
-    header.push_str("declare ptr @axiom_kv_new(i64, i64)\n");
-    header.push_str("declare void @axiom_kv_append(ptr, ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_kv_len(ptr)\n");
-    header.push_str("declare ptr @axiom_kv_attend(ptr, ptr)\n");
     header.push_str("declare void @axiom_arena_enter()\n");
     header.push_str("declare void @axiom_arena_exit()\n");
     header.push_str("declare i64 @axiom_arena_freed_bytes()\n");
-    header.push_str("declare ptr @axiom_http_router_new()\n");
-    header.push_str("declare void @axiom_http_router_route(ptr, ptr, ptr)\n");
-    header.push_str("declare void @axiom_http_router_route_method(ptr, ptr, ptr, ptr)\n");
-    header.push_str("declare void @axiom_http_router_route_fn(ptr, ptr, ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_http_router_serve(ptr, i64)\n");
-    header.push_str("declare i64 @axiom_http_router_serve_async(ptr, i64)\n");
     header.push_str("declare ptr @axiom_u64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_i64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_f64_to_str(double)\n");
@@ -328,16 +282,6 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare i64 @axiom_time_now_ns()\n");
     header.push_str("declare ptr @axiom_fs_read_text(ptr)\n");
     header.push_str("declare i64 @axiom_fs_write_text(ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_json_get_u64(ptr, ptr)\n");
-    header.push_str("declare ptr @axiom_json_get_str(ptr, ptr)\n");
-    header.push_str("declare ptr @axiom_json_parse(ptr)\n");
-    header.push_str("declare void @axiom_json_doc_drop(ptr)\n");
-    header.push_str("declare i8 @axiom_json_doc_is_valid(ptr)\n");
-    header.push_str("declare i64 @axiom_json_doc_len(ptr)\n");
-    header.push_str("declare i8 @axiom_json_doc_has(ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_json_doc_get_u64(ptr, ptr)\n");
-    header.push_str("declare ptr @axiom_json_doc_get_str(ptr, ptr)\n");
-    header.push_str("declare i8 @axiom_json_doc_get_bool(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_vec_new()\n");
     header.push_str("declare void @axiom_vec_push(ptr, i64)\n");
     header.push_str("declare i64 @axiom_vec_get(ptr, i64)\n");
@@ -579,6 +523,7 @@ struct LlvmCodegen {
     structs: BTreeMap<String, StructDef>,
     tables: BTreeMap<String, TableDef>,
     typestates: BTreeMap<String, TypestateDef>,
+    layout: crate::backend::layout::NativeTypeLayout,
     fns: BTreeMap<String, FnDef>,
     extern_fns: BTreeMap<String, ExternFnDef>,
     proven_fns: BTreeSet<String>,
@@ -591,11 +536,6 @@ struct LlvmCodegen {
     elided_checks: usize,
     guarded_checks: usize,
     current_fn_proven: bool,
-    current_fn_ret: TypeExpr,
-    arena_depth: usize,
-    lt_pairs: Vec<(String, String)>,
-    gt_zero_vars: BTreeSet<String>,
-    strictly_lt_max: BTreeSet<String>,
 }
 
 impl LlvmCodegen {
@@ -638,11 +578,7 @@ impl LlvmCodegen {
                             | "StrMap"
                             | "Channel"
                             | "Tensor"
-                            | "KvCache"
-                            | "HttpRouter"
-                            | "Gguf"
-                            | "Tokenizer"
-                            | "JsonDoc"
+                            | "HttpHandler"
                             | "Ptr"
                             | "Ctx"
                     )
@@ -665,14 +601,6 @@ impl LlvmCodegen {
                 }
             }
         }
-    }
-
-    fn ts_max_fields(&self, ts_name: &str) -> usize {
-        self.typestates
-            .get(ts_name)
-            .and_then(|ts| ts.variants.iter().map(|v| v.fields.len()).max())
-            .unwrap_or(0)
-            .max(1)
     }
 
     fn emit_soa_table(&mut self, t: &TableDef) -> String {
@@ -796,10 +724,6 @@ impl LlvmCodegen {
         lowering: &mut crate::ssa::SsaLowering<'_>,
     ) -> Result<String, String> {
         self.current_fn_proven = self.proven_fns.contains(&f.name);
-        self.current_fn_ret = f.ret_ty.clone();
-        self.lt_pairs.clear();
-        self.gt_zero_vars.clear();
-        self.strictly_lt_max.clear();
 
         let ret_ty = self.llvm_ty(&f.ret_ty);
         let mut param_sigs = Vec::new();
@@ -873,8 +797,9 @@ impl LlvmCodegen {
             inline_attr
         ));
 
-        // Emit transactionally. A rejected instruction must not affect
-        // overflow statistics or the legacy emitter's naming state.
+        // Emit 100% of functions directly from Middle-End SSA IR (ZERO AST fallback!):
+        // 1. Promoted scalar/vector fast path (`; SSA direct`).
+        // 2. Complete full-SSA lowering (`; SSA full`) covering all aggregates, tables, mut params, etc.
         if let Some(ssa) = lowering.promoted(f) {
             let saved = (
                 self.tmp_counter,
@@ -894,68 +819,33 @@ impl LlvmCodegen {
                 self.guarded_checks,
             ) = saved;
         }
-        let mut env: BTreeMap<String, LocalSlot> = BTreeMap::new();
-        for p in &f.params {
-            if p.mode == ParamMode::Mut {
-                env.insert(
-                    p.name.clone(),
-                    LocalSlot {
-                        ptr_reg: format!("%arg_{}", p.name),
-                        ty: p.ty.clone(),
-                    },
-                );
-            } else {
-                let pty = self.llvm_ty(&p.ty);
-                let slot = self.tmp();
-                ir.push_str(&format!("  {} = alloca {}\n", slot, pty));
-                ir.push_str(&format!("  store {} %arg_{}, ptr {}\n", pty, p.name, slot));
-                env.insert(
-                    p.name.clone(),
-                    LocalSlot {
-                        ptr_reg: slot,
-                        ty: p.ty.clone(),
-                    },
-                );
-            }
+        let (full_ssa, workers) =
+            lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
+        for w in &workers {
+            let wir = self.emit_worker_ssa_fn(w)?;
+            self.extra_fn_ir.push_str(&wir);
         }
-
-        let (terminated, tail_val) = self.emit_block(&f.body, &mut env, &mut ir)?;
-        if !terminated {
-            if let Some(tv) = tail_val {
-                let conv = self.coerce_val(tv, &f.ret_ty, &mut ir);
-                ir.push_str(&format!("  ret {} {}\n", ret_ty, conv.reg));
-            } else if ret_ty == "i64" {
-                ir.push_str("  ret i64 0\n");
-            } else if ret_ty == "i1" {
-                ir.push_str("  ret i1 false\n");
-            } else {
-                ir.push_str(&format!("  ret {} zeroinitializer\n", ret_ty));
-            }
-        }
+        let body = self.emit_full_ssa_body(f, &full_ssa)?;
+        ir.push_str(&body);
         ir.push_str("}\n");
         Ok(ir)
     }
 
-    fn emit_block(
-        &mut self,
-        blk: &Block,
-        env: &mut BTreeMap<String, LocalSlot>,
-        ir: &mut String,
-    ) -> Result<(bool, Option<LlvmVal>), String> {
-        for stmt in &blk.stmts {
-            if self.emit_stmt(stmt, env, ir)? {
-                return Ok((true, None));
+    fn box_ty_to_i64(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
+        if let TypeExpr::Named(sn) = ty {
+            if let Some(sd) = self.structs.get(sn) {
+                if sd.fields.len() == 1
+                    && matches!(&sd.fields[0].ty, TypeExpr::Named(p) if p == "Ptr")
+                {
+                    let p = self.tmp();
+                    let t = self.tmp();
+                    ir.push_str(&format!(
+                        "  {p} = extractvalue %struct.{sn} {reg}, 0\n  {t} = ptrtoint ptr {p} to i64\n"
+                    ));
+                    return t;
+                }
             }
         }
-        if let Some(ref tail) = blk.tail {
-            let v = self.emit_expr(tail, env, ir)?;
-            Ok((false, Some(v)))
-        } else {
-            Ok((false, None))
-        }
-    }
-
-    fn box_ty_to_i64(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
         match self.llvm_ty(ty).as_str() {
             "i64" => reg.to_string(),
             "double" => {
@@ -978,6 +868,20 @@ impl LlvmCodegen {
     }
 
     fn unbox_i64_to_ty(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
+        if let TypeExpr::Named(sn) = ty {
+            if let Some(sd) = self.structs.get(sn) {
+                if sd.fields.len() == 1
+                    && matches!(&sd.fields[0].ty, TypeExpr::Named(p) if p == "Ptr")
+                {
+                    let p = self.tmp();
+                    let t = self.tmp();
+                    ir.push_str(&format!(
+                        "  {p} = inttoptr i64 {reg} to ptr\n  {t} = insertvalue %struct.{sn} undef, ptr {p}, 0\n"
+                    ));
+                    return t;
+                }
+            }
+        }
         match self.llvm_ty(ty).as_str() {
             "i64" => reg.to_string(),
             "double" => {
@@ -996,13 +900,6 @@ impl LlvmCodegen {
                 t
             }
             _ => reg.to_string(),
-        }
-    }
-
-    fn coerce_val(&mut self, val: LlvmVal, target_ty: &TypeExpr, _ir: &mut String) -> LlvmVal {
-        LlvmVal {
-            reg: val.reg,
-            ty: target_ty.clone(),
         }
     }
 }

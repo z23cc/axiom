@@ -64,7 +64,15 @@ impl Checker {
                                 );
                             }
                         }
-                        LValue::TableField { table, .. } => {
+                        LValue::TableField { table, key, .. } => {
+                            self.check_spawn_expr_races(
+                                key,
+                                outer_vars,
+                                inner_vars,
+                                taken_outer,
+                                env,
+                                fn_name,
+                            );
                             self.error(
                                 "DATA_RACE_SPAWN_SHARED_MUT",
                                 fn_name,
@@ -129,7 +137,36 @@ impl Checker {
                         fn_name,
                     );
                 }
-                Stmt::ForRange { var, body, .. } | Stmt::ParFor { var, body, .. } => {
+                Stmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                }
+                | Stmt::ParFor {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                } => {
+                    self.check_spawn_expr_races(
+                        start,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
+                    self.check_spawn_expr_races(
+                        end,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
                     let mut iv = inner_vars.clone();
                     iv.insert(var.clone());
                     self.check_spawn_race_freedom(
@@ -185,17 +222,18 @@ impl Checker {
                         fn_name,
                     );
                 }
-                Stmt::Return { value: Some(v), .. } => {
-                    self.check_spawn_expr_races(
-                        v,
-                        outer_vars,
-                        inner_vars,
-                        taken_outer,
-                        env,
-                        fn_name,
-                    );
+                Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
+                    if let Some(v) = value {
+                        self.check_spawn_expr_races(
+                            v,
+                            outer_vars,
+                            inner_vars,
+                            taken_outer,
+                            env,
+                            fn_name,
+                        );
+                    }
                 }
-                _ => {}
             }
         }
         if let Some(t) = &blk.tail {
@@ -394,6 +432,9 @@ impl Checker {
             }
             Expr::Unary { expr, .. }
             | Expr::FieldAccess { expr, .. }
+            | Expr::Sanitize { expr, .. }
+            | Expr::Declassify { expr, .. }
+            | Expr::Old(expr, _)
             | Expr::Comptime { expr, .. }
             | Expr::Try { expr, .. } => {
                 self.check_spawn_expr_races(
@@ -415,6 +456,32 @@ impl Checker {
                         env,
                         fn_name,
                     );
+                }
+            }
+            Expr::VecLit { elems, .. } => {
+                for el in elems {
+                    self.check_spawn_expr_races(
+                        el,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
+                }
+            }
+            Expr::FormatStr { parts, .. } => {
+                for p in parts {
+                    if let FormatPart::Expr(ex) = p {
+                        self.check_spawn_expr_races(
+                            ex,
+                            outer_vars,
+                            inner_vars,
+                            taken_outer,
+                            env,
+                            fn_name,
+                        );
+                    }
                 }
             }
             Expr::IfExpr {
@@ -448,7 +515,95 @@ impl Checker {
                     fn_name,
                 );
             }
-            _ => {}
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.check_spawn_expr_races(
+                    scrutinee,
+                    outer_vars,
+                    inner_vars,
+                    taken_outer,
+                    env,
+                    fn_name,
+                );
+                for arm in arms {
+                    let mut arm_inner = inner_vars.clone();
+                    match &arm.pattern {
+                        Pattern::Bind(b) => {
+                            arm_inner.insert(b.clone());
+                        }
+                        Pattern::Variant { bind: Some(b), .. } => {
+                            arm_inner.insert(b.clone());
+                        }
+                        _ => {}
+                    }
+                    if let Some(g) = &arm.guard {
+                        self.check_spawn_expr_races(
+                            g,
+                            outer_vars,
+                            &arm_inner,
+                            taken_outer,
+                            env,
+                            fn_name,
+                        );
+                    }
+                    self.check_spawn_expr_races(
+                        &arm.body,
+                        outer_vars,
+                        &arm_inner,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
+                }
+            }
+            Expr::Handle { body, arms, .. } => {
+                self.check_spawn_expr_races(
+                    body,
+                    outer_vars,
+                    inner_vars,
+                    taken_outer,
+                    env,
+                    fn_name,
+                );
+                for arm in arms {
+                    let mut arm_inner = inner_vars.clone();
+                    for p in &arm.params {
+                        arm_inner.insert(p.clone());
+                    }
+                    self.check_spawn_expr_races(
+                        &arm.body,
+                        outer_vars,
+                        &arm_inner,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
+                }
+            }
+            Expr::Closure { params, body, .. } => {
+                let mut c_inner = inner_vars.clone();
+                for p in params {
+                    c_inner.insert(p.clone());
+                }
+                self.check_spawn_expr_races(body, outer_vars, &c_inner, taken_outer, env, fn_name);
+            }
+            Expr::TierRpc { body, .. } => {
+                self.check_spawn_race_freedom(
+                    body,
+                    outer_vars,
+                    &mut inner_vars.clone(),
+                    taken_outer,
+                    env,
+                    fn_name,
+                );
+            }
+            Expr::IntLit(_, _)
+            | Expr::FloatLit(_, _)
+            | Expr::BoolLit(_, _)
+            | Expr::StrLit(_, _)
+            | Expr::UnitLit(_)
+            | Expr::Hole { .. } => {}
         }
     }
 

@@ -1,0 +1,52 @@
+module std_gguf
+
+priv extern fn axiom_gguf_new() -> Ptr uses {};
+priv extern fn axiom_gguf_open(path: str) -> Ptr uses { Fs };
+priv extern fn axiom_gguf_drop(g: Ptr) -> unit uses {};
+priv extern fn axiom_gguf_add_tensor(g: Ptr, name: str, t: Tensor) -> unit uses {};
+priv extern fn axiom_gguf_add_q4_tensor(g: Ptr, name: str, t: Tensor) -> unit uses {};
+priv extern fn axiom_gguf_set_meta_u64(g: Ptr, key: str, val: u64) -> unit uses {};
+priv extern fn axiom_gguf_get_meta_u64(g: Ptr, key: str) -> u64 uses {};
+priv extern fn axiom_gguf_save(g: Ptr, path: str) -> u64 uses { Fs };
+priv extern fn axiom_gguf_count(g: Ptr) -> u64 uses {};
+priv extern fn axiom_gguf_get_tensor(g: Ptr, name: str) -> Tensor uses {};
+
+pub struct Gguf {
+    priv raw: Ptr,
+}
+
+impl Drop for Gguf {
+    fn drop(self) {
+        axiom_gguf_drop(self.raw);
+    }
+}
+
+impl Gguf {
+    pub fn new() -> Gguf {
+        Gguf { raw: sanitize(axiom_gguf_new()) }
+    }
+    pub fn open(path: str) -> Gguf uses { Fs } {
+        Gguf { raw: sanitize(axiom_gguf_open(path)) }
+    }
+    pub fn add_tensor(self, name: str, t: Tensor) -> unit {
+        axiom_gguf_add_tensor(self.raw, name, t);
+    }
+    pub fn add_q4_tensor(self, name: str, t: Tensor) -> unit {
+        axiom_gguf_add_q4_tensor(self.raw, name, t);
+    }
+    pub fn set_meta_u64(self, key: str, val: u64) -> unit {
+        axiom_gguf_set_meta_u64(self.raw, key, val);
+    }
+    pub fn get_meta_u64(self, key: str) -> u64 {
+        sanitize(axiom_gguf_get_meta_u64(self.raw, key))
+    }
+    pub fn save(self, path: str) -> bool uses { Fs } {
+        sanitize(axiom_gguf_save(self.raw, path)) != 0
+    }
+    pub fn count(self) -> u64 {
+        sanitize(axiom_gguf_count(self.raw))
+    }
+    pub fn get_tensor(self, name: str) -> Tensor {
+        sanitize(axiom_gguf_get_tensor(self.raw, name))
+    }
+}

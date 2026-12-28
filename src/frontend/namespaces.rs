@@ -220,6 +220,23 @@ fn check_module_visibility(
                 walk_block(then_blk, check_ref, out);
                 walk_block(else_blk, check_ref, out);
             }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                walk_expr(scrutinee, check_ref, out);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        walk_expr(g, check_ref, out);
+                    }
+                    walk_expr(&a.body, check_ref, out);
+                }
+            }
+            Expr::Handle { body, arms, .. } => {
+                walk_expr(body, check_ref, out);
+                for a in arms {
+                    walk_expr(&a.body, check_ref, out);
+                }
+            }
             Expr::Closure { body, .. } => walk_expr(body, check_ref, out),
             Expr::VecLit { elems, .. } => {
                 for el in elems {

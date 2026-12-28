@@ -57,6 +57,7 @@ impl CheckResult {
 
 #[derive(Debug, Clone)]
 struct VarInfo {
+    binding_id: usize,
     ty: TypeExpr,
     mutable: bool,
     linear: bool,
@@ -66,12 +67,18 @@ struct VarInfo {
 }
 
 pub fn check_module(m: &Module) -> CheckResult {
+    let mut linked = m.clone();
+    crate::stdlib::link_referenced_stdlib(&mut linked);
+    check_module_linked(&linked)
+}
+
+fn check_module_linked(m: &Module) -> CheckResult {
     if crate::opt::generic_types::has_generic_adts(m) {
         let mut mono_mod = m.clone();
         let bound_obligations =
             crate::opt::mono::monomorphize_generic_fns_with_bounds(&mut mono_mod);
         crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
-        let mut res = check_module(&mono_mod);
+        let mut res = check_module_linked(&mono_mod);
         // Verify all trait-bound obligations recorded before monomorphization against concrete impls!
         let mut concrete_impls: BTreeSet<(String, String)> = BTreeSet::new();
         for it in &mono_mod.items {
@@ -209,6 +216,8 @@ pub fn check_module(m: &Module) -> CheckResult {
         active_type_bounds: BTreeMap::new(),
         arena_depth: 0,
         arena_vars: BTreeMap::new(),
+        next_binding_id: 1,
+        moved_bindings: BTreeMap::new(),
         diagnostics: Vec::new(),
         holes: Vec::new(),
         hole_counter: 0,
@@ -245,7 +254,25 @@ pub fn check_module(m: &Module) -> CheckResult {
 
     for item in &m.items {
         match item {
-            Item::Fn(f) => checker.check_fn(f),
+            Item::Fn(f) => {
+                if let Some(ef) = checker.extern_fns.get(&f.name).cloned() {
+                    if ef.trusted_stdlib
+                        && !Checker::same_module(&f.origin_module, &ef.origin_module)
+                    {
+                        checker.error(
+                            "RESERVED_SYMBOL",
+                            &f.name,
+                            f.span,
+                            format!(
+                                "cannot define function '{}' because it collides with private stdlib runtime symbol",
+                                f.name
+                            ),
+                            vec!["rename the user function".into()],
+                        );
+                    }
+                }
+                checker.check_fn(f);
+            }
             Item::ExternFn(ef) if matches!(ef.name.as_str(), "malloc" | "free") => {
                 let ptr = TypeExpr::Named("Ptr".into());
                 let (arg, ret) = if ef.name == "malloc" {
@@ -278,19 +305,15 @@ pub fn check_module(m: &Module) -> CheckResult {
                 vec![],
             ),
             Item::Struct(st) => {
-                for field in &st.fields {
-                    if checker.custom_drop(&field.ty).is_some() {
-                        checker.error(
-                            "DROP_FIELD",
-                            &st.name,
-                            field.span,
-                            format!(
-                                "field '{}' requires nested Drop cleanup, which is unsupported",
-                                field.name
-                            ),
-                            vec!["keep the owner in a local binding and pass it via take".into()],
-                        );
-                    }
+                let mut visiting = BTreeSet::new();
+                if checker.struct_has_cycle(&st.name, &mut visiting) {
+                    checker.error(
+                        "RECURSIVE_STRUCT",
+                        &st.name,
+                        st.span,
+                        format!("struct '{}' recursively contains itself by value", st.name),
+                        vec!["break the cycle using an opaque handle or table key".into()],
+                    );
                 }
             }
             Item::Impl(im) => {
@@ -351,6 +374,8 @@ pub fn check_module(m: &Module) -> CheckResult {
                     tier: Tier::Shared,
                     reactive: false,
                     memo: false,
+                    is_priv: false,
+                    origin_module: Some(m.name.clone()),
                     name: format!("test::{}", t.name),
                     type_params: Vec::new(),
                     type_bounds: Vec::new(),
@@ -407,12 +432,173 @@ struct Checker {
     active_type_bounds: BTreeMap<String, Vec<String>>,
     arena_depth: usize,
     arena_vars: BTreeMap<String, usize>,
+    next_binding_id: usize,
+    moved_bindings: BTreeMap<usize, usize>,
     diagnostics: Vec<Diagnostic>,
     holes: Vec<TypedHoleInfo>,
     hole_counter: usize,
 }
 
 impl Checker {
+    pub(super) fn same_module(caller: &Option<String>, target: &Option<String>) -> bool {
+        target.is_none() || caller == target
+    }
+
+    pub(super) fn peel_transparent_expr(mut e: &Expr) -> &Expr {
+        while let Expr::Sanitize { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Comptime { expr, .. } = e
+        {
+            e = expr;
+        }
+        e
+    }
+
+    pub(super) fn new_var(
+        &mut self,
+        ty: TypeExpr,
+        mutable: bool,
+        linear: bool,
+        owned: bool,
+    ) -> VarInfo {
+        let id = self.next_binding_id;
+        self.next_binding_id += 1;
+        VarInfo {
+            binding_id: id,
+            ty,
+            mutable,
+            linear,
+            owned,
+            moved: false,
+            moved_line: None,
+        }
+    }
+
+    pub(super) fn mark_var_moved(
+        &mut self,
+        env: &mut BTreeMap<String, VarInfo>,
+        name: &str,
+        line: usize,
+    ) {
+        if let Some(info) = env.get_mut(name) {
+            info.moved = true;
+            if info.moved_line.is_none() {
+                info.moved_line = Some(line);
+            }
+            self.moved_bindings.entry(info.binding_id).or_insert(line);
+        }
+    }
+
+    pub(super) fn sync_env_moved(&self, env: &mut BTreeMap<String, VarInfo>) {
+        for info in env.values_mut() {
+            if let Some(&line) = self.moved_bindings.get(&info.binding_id) {
+                info.moved = true;
+                if info.moved_line.is_none() {
+                    info.moved_line = Some(line);
+                }
+            }
+        }
+    }
+
+    pub(super) fn expr_always_terminates(e: &Expr) -> bool {
+        crate::ast::expr_always_terminates(e)
+    }
+
+    pub(super) fn is_container_ty(&self, ty: &TypeExpr) -> bool {
+        match self.resolve_alias(ty) {
+            TypeExpr::Named(n) => {
+                matches!(n.as_str(), "Vec" | "Map" | "StrMap")
+                    || (n.starts_with("Vec<") && n.ends_with('>'))
+                    || (n.starts_with("Map<") && n.ends_with('>'))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_container_read_expr(&self, e: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+        match Self::peel_transparent_expr(e) {
+            Expr::MethodCall {
+                receiver, method, ..
+            } => {
+                matches!(method.as_str(), "get" | "get_unchecked")
+                    && env
+                        .get(receiver)
+                        .is_some_and(|v| self.is_container_ty(&v.ty))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn block_tail_may_borrow_handle(
+        &self,
+        blk: &Block,
+        env: &BTreeMap<String, VarInfo>,
+    ) -> bool {
+        if block_always_terminates(blk) {
+            return false;
+        }
+        let Some(ref tail) = blk.tail else {
+            return false;
+        };
+        let mut local_env = env.clone();
+        for s in &blk.stmts {
+            if let Stmt::Let {
+                name,
+                ty,
+                value,
+                mutable,
+                ..
+            } = s
+            {
+                let borrowed = self.expr_may_borrow_handle(value, &local_env);
+                let inferred_ty = ty.clone().unwrap_or(TypeExpr::Unit);
+                let vi = VarInfo {
+                    ty: inferred_ty,
+                    mutable: *mutable,
+                    linear: false,
+                    moved: false,
+                    moved_line: None,
+                    owned: !borrowed,
+                    binding_id: 0,
+                };
+                local_env.insert(name.clone(), vi);
+            }
+        }
+        self.expr_may_borrow_handle(tail, &local_env)
+    }
+
+    pub(super) fn expr_may_borrow_handle(&self, e: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+        match Self::peel_transparent_expr(e) {
+            Expr::Var(vn, _) => env.get(vn).is_some_and(|v| !v.owned),
+            Expr::FieldAccess { .. } => true,
+            Expr::MethodCall { .. } => self.is_container_read_expr(e, env),
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => {
+                self.block_tail_may_borrow_handle(then_blk, env)
+                    || self.block_tail_may_borrow_handle(else_blk, env)
+            }
+            Expr::Match { arms, .. } => arms.iter().any(|arm| {
+                !Self::expr_always_terminates(&arm.body)
+                    && self.expr_may_borrow_handle(&arm.body, env)
+            }),
+            _ => false,
+        }
+    }
+
+    pub(super) fn types_branch_compatible(&self, t1: &TypeExpr, t2: &TypeExpr) -> bool {
+        if self.type_assignable(t1, t2) || self.type_assignable(t2, t1) {
+            return true;
+        }
+        let r1 = self.resolve_alias(t1);
+        let r2 = self.resolve_alias(t2);
+        if let (TypeExpr::Typestate(e1, _), TypeExpr::Typestate(e2, _)) = (r1, r2) {
+            if e1 == e2 && self.typestates.get(e1).is_some_and(|ts| !ts.is_linear) {
+                return true;
+            }
+        }
+        false
+    }
     fn is_linear_type(&self, ty: &TypeExpr) -> bool {
         match ty {
             TypeExpr::Typestate(name, _) => self
@@ -442,7 +628,7 @@ impl Checker {
     fn check_fn(&mut self, f: &FnDef) {
         // Check each returned owner for borrow escape on the same edges used by cleanup.
         let mut normalized;
-        let f = if self.custom_drop(&f.ret_ty).is_some() {
+        let f = if self.type_needs_drop(&f.ret_ty) {
             normalized = f.clone();
             normalized.body.split_owner_returns(true);
             &normalized
@@ -470,6 +656,7 @@ impl Checker {
                 .or_default()
                 .push(tr.clone());
         }
+        self.moved_bindings.clear();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
         for p in &f.params {
             let linear = p.mode == ParamMode::Take || self.is_linear_type(&p.ty);
@@ -477,21 +664,18 @@ impl Checker {
                 self.require_drop_effects(&p.ty, f, p.span);
             }
             let owned = p.mode == ParamMode::Take || !self.is_owned_heap_handle_ty(&p.ty);
-            env.insert(
-                p.name.clone(),
-                VarInfo {
-                    ty: p.ty.clone(),
-                    mutable: p.mode == ParamMode::Mut || p.mode == ParamMode::Take,
-                    linear,
-                    owned,
-                    moved: false,
-                    moved_line: None,
-                },
+            let vi = self.new_var(
+                p.ty.clone(),
+                p.mode == ParamMode::Mut || p.mode == ParamMode::Take,
+                linear,
+                owned,
             );
+            env.insert(p.name.clone(), vi);
         }
 
         // Typecheck requires clauses (read-only)
         for req in &f.requires {
+            let saved_moved = self.moved_bindings.clone();
             let rty = self.check_expr(
                 req,
                 f,
@@ -500,6 +684,7 @@ impl Checker {
                 Some(&TypeExpr::Bool),
                 true,
             );
+            self.moved_bindings = saved_moved;
             if rty != TypeExpr::Bool {
                 self.error(
                     "CONTRACT_NOT_BOOL",
@@ -517,19 +702,11 @@ impl Checker {
         // Typecheck ensures clauses
         let mut ens_env = env.clone();
         if let Some(ref bind) = f.ensures_bind {
-            ens_env.insert(
-                bind.clone(),
-                VarInfo {
-                    ty: f.ret_ty.clone(),
-                    mutable: false,
-                    linear: false,
-                    owned: true,
-                    moved: false,
-                    moved_line: None,
-                },
-            );
+            let vi = self.new_var(f.ret_ty.clone(), false, false, true);
+            ens_env.insert(bind.clone(), vi);
         }
         for ens in &f.ensures {
+            let saved_moved = self.moved_bindings.clone();
             let ety = self.check_expr(
                 ens,
                 f,
@@ -538,6 +715,7 @@ impl Checker {
                 Some(&TypeExpr::Bool),
                 true,
             );
+            self.moved_bindings = saved_moved;
             if ety != TypeExpr::Bool {
                 self.error(
                     "CONTRACT_NOT_BOOL",
@@ -555,7 +733,8 @@ impl Checker {
         // Check body
         let body_ty = self.check_block(&f.body, f, f.tier, &mut env, Some(&f.ret_ty));
         if let Some(ref tail) = f.body.tail {
-            if let Expr::Var(vn, vspan) = tail.as_ref() {
+            let peeled_tail = Self::peel_transparent_expr(tail);
+            if let Expr::Var(vn, vspan) = peeled_tail {
                 if let Some(vinfo) = env.get(vn) {
                     if !vinfo.owned && self.is_owned_heap_handle_ty(&vinfo.ty) {
                         self.error(
@@ -576,6 +755,30 @@ impl Checker {
                         );
                     }
                 }
+            } else if matches!(peeled_tail, Expr::FieldAccess { .. })
+                && self.is_owned_heap_handle_ty(&body_ty)
+            {
+                self.error(
+                    "DROP_ALIAS",
+                    &f.name,
+                    tail.span(),
+                    "cannot move an owned field out of its enclosing struct".into(),
+                    vec![],
+                );
+            } else if self.is_owned_heap_handle_ty(&body_ty)
+                && self.expr_may_borrow_handle(tail, &env)
+            {
+                self.error(
+                    "MVS_BORROW_ESCAPE_RETURN",
+                    &f.name,
+                    tail.span(),
+                    format!(
+                        "cannot return borrowed container element ({}) from '{}'",
+                        body_ty.display(),
+                        f.name
+                    ),
+                    vec![],
+                );
             }
         }
         if f.body.tail.is_some() && !self.type_assignable(&body_ty, &f.ret_ty) {
@@ -622,31 +825,31 @@ impl Checker {
         }
     }
 
-    // A conditional transfer needs an explicit exit until cleanup can carry
-    // a live flag for an outer owner across a control-flow join.
-    fn check_branch_moves(
+    fn check_loop_moves(
         &mut self,
-        block: &Block,
+        body: &Block,
         f: &FnDef,
         before: &BTreeMap<String, VarInfo>,
-        after: &BTreeMap<String, VarInfo>,
+        before_moved: &BTreeMap<usize, usize>,
+        after_moved: &BTreeMap<usize, usize>,
     ) {
-        if block_always_terminates(block) {
+        if block_always_terminates(body) {
             return;
         }
         for (name, owner) in before {
-            if !owner.moved
-                && after.get(name).is_some_and(|x| x.moved)
-                && self.custom_drop(&owner.ty).is_some()
+            if !before_moved.contains_key(&owner.binding_id)
+                && after_moved.contains_key(&owner.binding_id)
+                && self.is_owned_heap_handle_ty(&owner.ty)
             {
                 self.error(
-                    "DROP_CONDITIONAL_MOVE",
+                    "AFFINE_USE_AFTER_MOVE",
                     &f.name,
-                    block.span,
+                    body.span,
                     format!(
-                        "branch transfers Drop owner '{name}' and continues outside the branch"
+                        "cannot move outer owned value '{}' inside loop (would be moved again on next iteration)",
+                        name
                     ),
-                    vec!["return from the branch that transfers ownership".into()],
+                    vec!["construct the value inside the loop or exit after transferring ownership".into()],
                 );
             }
         }
@@ -677,8 +880,12 @@ impl Checker {
             Expr::MethodCall {
                 receiver, method, ..
             } => {
+                let is_owned_ctor = self
+                    .impl_methods
+                    .get(&(receiver.clone(), method.clone()))
+                    .is_some_and(|mf| self.type_needs_drop(&mf.ret_ty));
                 if matches!(receiver.as_str(), "Vec" | "Map" | "StrMap" | "Tensor")
-                    || crate::stdlib::Resource::constructor(receiver, method).is_some()
+                    || is_owned_ctor
                     || (receiver == "Str" && method == "concat")
                 {
                     self.arena_depth
@@ -767,12 +974,29 @@ impl Checker {
         base: &TypeExpr,
         field: &str,
         sym: &str,
+        caller_origin: &Option<String>,
         span: Span,
     ) -> TypeExpr {
-        match base {
+        let base = self.resolve_alias(base).clone();
+        match &base {
             TypeExpr::Named(name) => {
-                if let Some(s) = self.structs.get(name) {
+                if let Some(s) = self.structs.get(name).cloned() {
                     if let Some(fd) = s.fields.iter().find(|x| x.name == field) {
+                        if fd.is_priv && !Self::same_module(caller_origin, &s.origin_module) {
+                            self.error(
+                                "PRIVATE_FIELD_ACCESS",
+                                sym,
+                                span,
+                                format!(
+                                    "cannot access private field '{}.{}' outside its defining module",
+                                    name, field
+                                ),
+                                vec![format!(
+                                    "use public methods on '{}' instead of accessing private field '{}'",
+                                    name, field
+                                )],
+                            );
+                        }
                         return fd.ty.clone();
                     }
                 }
@@ -820,11 +1044,15 @@ impl Checker {
         }
     }
 
-    fn resolve_alias<'a>(&'a self, ty: &'a TypeExpr) -> &'a TypeExpr {
-        if let TypeExpr::Named(n) = ty {
-            if let Some(td) = self.type_aliases.get(n) {
-                return &td.base_ty;
+    pub(super) fn resolve_alias<'a>(&'a self, mut ty: &'a TypeExpr) -> &'a TypeExpr {
+        for _ in 0..32 {
+            if let TypeExpr::Named(n) = ty {
+                if let Some(td) = self.type_aliases.get(n) {
+                    ty = &td.base_ty;
+                    continue;
+                }
             }
+            break;
         }
         ty
     }
@@ -907,8 +1135,96 @@ pub(crate) fn parse_map_kv_tys(name: &str) -> Option<(TypeExpr, TypeExpr)> {
 }
 
 impl Checker {
+    pub(super) fn check_http_handler_arg(
+        &mut self,
+        arg: &CallArg,
+        f: &FnDef,
+        env: &BTreeMap<String, VarInfo>,
+    ) {
+        match &arg.expr {
+            Expr::Var(hname, hspan) => {
+                if let Some(v) = env.get(hname) {
+                    if v.ty == TypeExpr::Named("HttpHandler".into()) {
+                        return;
+                    }
+                    self.error(
+                        "ROUTE_FN_INVALID_HANDLER",
+                        &f.name,
+                        *hspan,
+                        format!(
+                            "HttpRouter.route_fn argument '{}' refers to local variable of type {}, not an HttpHandler function",
+                            hname,
+                            v.ty.display()
+                        ),
+                        vec!["rename the local variable or pass a top-level `fn(param: str, body: str) -> str`".into()],
+                    );
+                    return;
+                }
+                if let Some(hf) = self.fns.get(hname).cloned() {
+                    if hf.is_priv && !Self::same_module(&f.origin_module, &hf.origin_module) {
+                        self.error(
+                            "PRIVATE_SYMBOL_ACCESS",
+                            &f.name,
+                            *hspan,
+                            format!(
+                                "cannot use private handler '{}' outside its defining module",
+                                hname
+                            ),
+                            vec![format!("mark `fn {}` as `pub`", hname)],
+                        );
+                    }
+                    let sig_ok = hf.params.len() == 2
+                        && hf.params[0].mode == ParamMode::Read
+                        && hf.params[0].ty == TypeExpr::Str
+                        && hf.params[1].mode == ParamMode::Read
+                        && hf.params[1].ty == TypeExpr::Str
+                        && hf.ret_ty == TypeExpr::Str;
+                    if !sig_ok {
+                        self.error(
+                            "ROUTE_FN_SIGNATURE_MISMATCH",
+                            &f.name,
+                            *hspan,
+                            format!(
+                                "HttpRouter.route_fn handler '{}' must have signature fn(param: str, body: str) -> str",
+                                hname
+                            ),
+                            vec![format!(
+                                "declare `fn {}(param: str, body: str) -> str`",
+                                hname
+                            )],
+                        );
+                    }
+                } else {
+                    self.error(
+                        "ROUTE_FN_UNKNOWN_HANDLER",
+                        &f.name,
+                        *hspan,
+                        format!(
+                            "HttpRouter.route_fn handler '{}' is not a defined function",
+                            hname
+                        ),
+                        vec![],
+                    );
+                }
+            }
+            other_expr => {
+                self.error(
+                    "ROUTE_FN_INVALID_HANDLER",
+                    &f.name,
+                    other_expr.span(),
+                    "HttpRouter.route_fn 3rd argument must be a function name".into(),
+                    vec![],
+                );
+            }
+        }
+    }
+
     fn custom_drop(&self, ty: &TypeExpr) -> Option<&FnDef> {
-        if let TypeExpr::Named(name) = ty {
+        let mut inner = self.resolve_alias(ty);
+        while let TypeExpr::Secret(_, t) | TypeExpr::Tainted(t) = inner {
+            inner = self.resolve_alias(t);
+        }
+        if let TypeExpr::Named(name) = inner {
             if self.impl_traits.contains(&(name.clone(), "Drop".into())) {
                 return self.impl_methods.get(&(name.clone(), "drop".into()));
             }
@@ -916,36 +1232,131 @@ impl Checker {
         None
     }
 
-    fn require_drop_effects(&mut self, ty: &TypeExpr, f: &FnDef, span: Span) {
-        if let Some(drop) = self.custom_drop(ty) {
-            for effect in drop.uses.clone() {
-                self.require_effect(&effect, f, span);
+    fn struct_has_cycle(&self, name: &str, visiting: &mut BTreeSet<String>) -> bool {
+        if !visiting.insert(name.to_string()) {
+            return true;
+        }
+        let has_cycle = self.structs.get(name).is_some_and(|st| {
+            st.fields.iter().any(|f| {
+                let mut inner = self.resolve_alias(&f.ty);
+                while let TypeExpr::Secret(_, t) | TypeExpr::Tainted(t) = inner {
+                    inner = self.resolve_alias(t);
+                }
+                matches!(inner, TypeExpr::Named(n) if self.structs.contains_key(n) && self.struct_has_cycle(n, visiting))
+            })
+        });
+        visiting.remove(name);
+        has_cycle
+    }
+
+    fn struct_needs_drop(&self, name: &str, visiting: &mut BTreeSet<String>) -> bool {
+        if !visiting.insert(name.to_string()) {
+            return false;
+        }
+        let needs = self
+            .impl_traits
+            .contains(&(name.to_string(), "Drop".into()))
+            || self.structs.get(name).is_some_and(|st| {
+                st.fields
+                    .iter()
+                    .any(|f| self.type_needs_drop_visiting(&f.ty, visiting))
+            });
+        visiting.remove(name);
+        needs
+    }
+
+    fn type_needs_drop_visiting(&self, ty: &TypeExpr, visiting: &mut BTreeSet<String>) -> bool {
+        match self.resolve_alias(ty) {
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
+                self.type_needs_drop_visiting(inner, visiting)
             }
+            TypeExpr::Named(n) if self.structs.contains_key(n) => {
+                self.struct_needs_drop(n, visiting)
+            }
+            TypeExpr::Named(n) => {
+                self.impl_traits.contains(&(n.clone(), "Drop".into()))
+                    || n.starts_with("Vec<")
+                    || n.starts_with("Map<")
+                    || n.starts_with("Channel<")
+                    || matches!(n.as_str(), "Vec" | "Map" | "StrMap" | "Channel" | "Tensor")
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `ty` is a struct with an explicit `Drop` impl or transitively owns
+    /// any `Drop` / heap-handle field (requiring struct-level ownership discipline).
+    pub(super) fn type_needs_drop(&self, ty: &TypeExpr) -> bool {
+        match self.resolve_alias(ty) {
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.type_needs_drop(inner),
+            TypeExpr::Named(n) if self.structs.contains_key(n) => {
+                let mut visiting = BTreeSet::new();
+                self.struct_needs_drop(n, &mut visiting)
+            }
+            other => self.custom_drop(other).is_some(),
+        }
+    }
+
+    fn collect_drop_effects(
+        &self,
+        ty: &TypeExpr,
+        out: &mut BTreeSet<String>,
+        visiting: &mut BTreeSet<String>,
+    ) {
+        match self.resolve_alias(ty) {
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
+                self.collect_drop_effects(inner, out, visiting);
+            }
+            resolved @ TypeExpr::Named(name) => {
+                if !visiting.insert(name.clone()) {
+                    return;
+                }
+                if let Some(drop) = self.custom_drop(resolved) {
+                    for effect in &drop.uses {
+                        out.insert(effect.clone());
+                    }
+                }
+                if let Some(st) = self.structs.get(name) {
+                    for field in &st.fields {
+                        self.collect_drop_effects(&field.ty, out, visiting);
+                    }
+                }
+                visiting.remove(name);
+            }
+            _ => {}
+        }
+    }
+
+    fn require_drop_effects(&mut self, ty: &TypeExpr, f: &FnDef, span: Span) {
+        let mut effects = BTreeSet::new();
+        let mut visiting = BTreeSet::new();
+        self.collect_drop_effects(ty, &mut effects, &mut visiting);
+        for effect in effects {
+            self.require_effect(&effect, f, span);
         }
     }
 
     fn is_non_channel_owned_handle_ty(&self, ty: &TypeExpr) -> bool {
-        match ty {
+        match self.resolve_alias(ty) {
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
                 self.is_non_channel_owned_handle_ty(inner)
             }
             TypeExpr::Named(n) if parse_channel_elem_ty(n).is_some() => false,
-            _ => self.is_owned_heap_handle_ty(ty),
+            other => self.is_owned_heap_handle_ty(other),
         }
     }
 
     fn is_owned_heap_handle_ty(&self, ty: &TypeExpr) -> bool {
-        match ty {
+        match self.resolve_alias(ty) {
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
                 self.is_owned_heap_handle_ty(inner)
             }
-            TypeExpr::Named(n) => {
+            resolved @ TypeExpr::Named(n) => {
                 n.starts_with("Vec<")
                     || n.starts_with("Map<")
                     || n.starts_with("Channel<")
                     || matches!(n.as_str(), "Vec" | "Map" | "StrMap" | "Channel" | "Tensor")
-                    || crate::stdlib::Resource::named(n).is_some()
-                    || self.custom_drop(ty).is_some()
+                    || self.type_needs_drop(resolved)
             }
             _ => false,
         }
@@ -975,7 +1386,7 @@ fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExp
 }
 
 fn expr_root_var(e: &Expr) -> Option<String> {
-    match e {
+    match Checker::peel_transparent_expr(e) {
         Expr::Var(n, _) => Some(n.clone()),
         Expr::FieldAccess { expr, .. } => expr_root_var(expr),
         _ => None,

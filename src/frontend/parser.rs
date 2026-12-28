@@ -224,7 +224,7 @@ impl Parser {
         let mut public_symbols = std::collections::BTreeSet::new();
         let mut private_symbols = std::collections::BTreeSet::new();
         while !self.check(&TokenKind::Eof) {
-            let (vis, item) = self.parse_item_with_visibility()?;
+            let (vis, mut item) = self.parse_item_with_visibility()?;
             if let Some(sym) = item_top_symbol_name(&item) {
                 match vis {
                     1 => {
@@ -235,6 +235,24 @@ impl Parser {
                     }
                     _ => {}
                 }
+            }
+            let mod_origin = Some(name.clone());
+            match &mut item {
+                Item::Struct(s) => s.origin_module = mod_origin,
+                Item::Fn(f) => {
+                    f.is_priv = vis == 2;
+                    f.origin_module = mod_origin;
+                }
+                Item::ExternFn(ef) => {
+                    ef.is_priv = vis == 2;
+                    ef.origin_module = mod_origin;
+                }
+                Item::Impl(im) => {
+                    for mf in &mut im.methods {
+                        mf.origin_module = mod_origin.clone();
+                    }
+                }
+                _ => {}
             }
             items.push(item);
         }
@@ -354,10 +372,24 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let mut is_priv = false;
+            if let TokenKind::Ident(ref kw) = self.peek().kind {
+                if kw == "priv" {
+                    self.bump();
+                    is_priv = true;
+                } else if kw == "pub" {
+                    self.bump();
+                }
+            }
             let (name, span) = self.expect_ident("field name")?;
             self.expect(&TokenKind::Colon, "':'")?;
             let ty = self.parse_type()?;
-            fields.push(FieldDef { name, ty, span });
+            fields.push(FieldDef {
+                name,
+                ty,
+                is_priv,
+                span,
+            });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -392,6 +424,9 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if matches!(self.peek().kind, TokenKind::Ident(ref kw) if kw == "pub" || kw == "priv") {
+                self.bump();
+            }
             let mspan = self.expect(&TokenKind::Fn, "'fn'")?.span;
             let (mname, _) = self.expect_ident("trait method name")?;
             self.expect(&TokenKind::LParen, "'('")?;
@@ -466,6 +501,15 @@ impl Parser {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let mut is_priv = false;
+            if let TokenKind::Ident(ref kw) = self.peek().kind {
+                if kw == "priv" {
+                    self.bump();
+                    is_priv = true;
+                } else if kw == "pub" {
+                    self.bump();
+                }
+            }
             let mspan = self.expect(&TokenKind::Fn, "'fn'")?.span;
             let (mname, _) = self.expect_ident("impl method name")?;
             self.expect(&TokenKind::LParen, "'('")?;
@@ -512,6 +556,8 @@ impl Parser {
                 tier: Tier::Shared,
                 reactive: false,
                 memo: false,
+                is_priv,
+                origin_module: None,
                 name: mname,
                 type_params: Vec::new(),
                 type_bounds: Vec::new(),
@@ -546,6 +592,7 @@ impl Parser {
             name,
             type_params,
             fields,
+            origin_module: None,
             span,
         })
     }
@@ -841,11 +888,30 @@ impl Parser {
         } else {
             TypeExpr::Unit
         };
+        let uses = if self.eat(&TokenKind::Uses) {
+            self.expect(&TokenKind::LBrace, "'{'")?;
+            let mut effs = Vec::new();
+            while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                let (eff, _) = self.expect_ident("effect name")?;
+                effs.push(eff);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace, "'}'")?;
+            Some(effs)
+        } else {
+            None
+        };
         let _ = self.eat(&TokenKind::Semi);
         Ok(ExternFnDef {
             name,
             params,
             ret_ty,
+            uses,
+            trusted_stdlib: false,
+            is_priv: false,
+            origin_module: None,
             span,
         })
     }
@@ -950,6 +1016,8 @@ impl Parser {
             tier,
             reactive,
             memo,
+            is_priv: false,
+            origin_module: None,
             name,
             type_params,
             type_bounds,

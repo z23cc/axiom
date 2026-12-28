@@ -484,9 +484,9 @@ void axiom_json_doc_drop(void* dp) {
     ax_mem_track_free();
 }
 
-int8_t axiom_json_doc_is_valid(void* dp) {
+uint64_t axiom_json_doc_is_valid(void* dp) {
     AxJsonDoc* doc = (AxJsonDoc*)dp;
-    return doc ? (int8_t)doc->valid : 0;
+    return doc ? (uint64_t)(doc->valid != 0) : 0;
 }
 
 uint64_t axiom_json_doc_len(void* dp) {
@@ -494,7 +494,7 @@ uint64_t axiom_json_doc_len(void* dp) {
     return doc ? doc->count : 0;
 }
 
-int8_t axiom_json_doc_has(void* dp, const char* key) {
+uint64_t axiom_json_doc_has(void* dp, const char* key) {
     AxJsonDoc* doc = (AxJsonDoc*)dp;
     if (!doc || !key) return 0;
     size_t klen = strlen(key);
@@ -534,7 +534,7 @@ const char* axiom_json_doc_get_str(void* dp, const char* key) {
     return axiom_str_slice(value, 0, strlen(value));
 }
 
-int8_t axiom_json_doc_get_bool(void* dp, const char* key) {
+uint64_t axiom_json_doc_get_bool(void* dp, const char* key) {
     AxJsonDoc* doc = (AxJsonDoc*)dp;
     if (!doc || !key) return 0;
     size_t klen = strlen(key);

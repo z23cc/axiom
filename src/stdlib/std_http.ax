@@ -1,0 +1,40 @@
+module std_http
+
+priv extern fn axiom_http_router_new() -> Ptr uses {};
+priv extern fn axiom_http_router_drop(r: Ptr) -> unit uses {};
+priv extern fn axiom_http_router_route(r: Ptr, path: str, body: str) -> unit uses {};
+priv extern fn axiom_http_router_route_method(r: Ptr, method: str, path: str, body: str) -> unit uses {};
+priv extern fn axiom_http_router_route_fn(r: Ptr, method: str, path: str, handler: HttpHandler) -> unit uses {};
+priv extern fn axiom_http_router_serve(r: Ptr, port: u64) -> u64 uses { Net };
+priv extern fn axiom_http_router_serve_async(r: Ptr, port: u64) -> u64 uses { Net };
+
+pub struct HttpRouter {
+    priv raw: Ptr,
+}
+
+impl Drop for HttpRouter {
+    fn drop(self) {
+        axiom_http_router_drop(self.raw);
+    }
+}
+
+impl HttpRouter {
+    pub fn new() -> HttpRouter {
+        HttpRouter { raw: sanitize(axiom_http_router_new()) }
+    }
+    pub fn route(self, path: str, body: str) -> unit {
+        axiom_http_router_route(self.raw, path, body);
+    }
+    pub fn route_method(self, method: str, path: str, body: str) -> unit {
+        axiom_http_router_route_method(self.raw, method, path, body);
+    }
+    pub fn route_fn(self, method: str, path: str, handler: HttpHandler) -> unit {
+        axiom_http_router_route_fn(self.raw, method, path, handler);
+    }
+    pub fn serve(self, port: u64) -> u64 uses { Net } {
+        sanitize(axiom_http_router_serve(self.raw, port))
+    }
+    pub fn serve_async(self, port: u64) -> u64 uses { Net } {
+        sanitize(axiom_http_router_serve_async(self.raw, port))
+    }
+}

@@ -1,7 +1,7 @@
 use crate::ast::*;
 use crate::fmt;
-use crate::stdlib::{ForeignPtr, Handle, Resource};
-use std::collections::{BTreeMap, VecDeque};
+use crate::stdlib::ForeignPtr;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{c_void, CStr, CString};
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ pub enum Value {
     StrMapHandle(usize),
     ChanHandle(usize),
     TensorPtr(usize),
-    Resource(Arc<Handle>),
+    FnRef(String),
     Ptr(Arc<ForeignPtr>),
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
@@ -30,13 +30,6 @@ pub enum Value {
 }
 
 impl Value {
-    fn resource(&self, kind: Resource) -> Option<Arc<Handle>> {
-        match self {
-            Self::Resource(h) if h.kind() == kind => Some(h.clone()),
-            _ => None,
-        }
-    }
-
     pub fn display(&self) -> String {
         match self {
             Value::U64(v) => v.to_string(),
@@ -55,7 +48,7 @@ impl Value {
             Value::ChanHandle(id) => format!("Channel#{}", id),
             Value::TensorPtr(p) => format!("Tensor@0x{:x}", p),
             Value::Ptr(_) => "Ptr".into(),
-            Value::Resource(handle) => format!("{:?}@0x{:x}", handle.kind(), handle.addr()),
+            Value::FnRef(name) => format!("fn@{name}"),
             Value::Struct(n, fs) => {
                 let parts: Vec<String> = fs
                     .iter()
@@ -249,6 +242,8 @@ pub struct Interpreter<'a> {
     module: &'a Module,
     tables_def: BTreeMap<String, &'a TableDef>,
     fns: BTreeMap<String, Arc<FnDef>>,
+    extern_fns: BTreeSet<String>,
+    trusted_extern_fns: BTreeSet<String>,
     tests: BTreeMap<String, Block>,
     handlers: Vec<(String, Vec<HandlerArm>)>,
     memo_cache: BTreeMap<(String, i128), Value>,
@@ -267,13 +262,26 @@ impl<'a> Interpreter<'a> {
             })
             .collect();
         let mut lowered = m.clone();
+        crate::stdlib::link_referenced_stdlib(&mut lowered);
+        if crate::opt::generic_types::has_generic_adts(&lowered) {
+            let _ = crate::opt::mono::monomorphize_generic_fns_with_bounds(&mut lowered);
+            crate::opt::generic_types::monomorphize_generic_types(&mut lowered);
+        }
         crate::opt::drop_pass::lower_drops(&mut lowered, true);
         let mut fns = BTreeMap::new();
+        let mut extern_fns = BTreeSet::new();
+        let mut trusted_extern_fns = BTreeSet::new();
         let mut tests = BTreeMap::new();
         for item in lowered.items {
             match item {
                 Item::Fn(f) => {
                     fns.insert(f.name.clone(), Arc::new(f));
+                }
+                Item::ExternFn(ef) => {
+                    if ef.trusted_stdlib {
+                        trusted_extern_fns.insert(ef.name.clone());
+                    }
+                    extern_fns.insert(ef.name);
                 }
                 Item::Test(t) => {
                     tests.insert(t.name, t.body);
@@ -295,6 +303,8 @@ impl<'a> Interpreter<'a> {
             tables_def,
             tests,
             fns,
+            extern_fns,
+            trusted_extern_fns,
             handlers: Vec::new(),
             memo_cache: BTreeMap::new(),
             resources: crate::stdlib::Resources::default(),
@@ -416,9 +426,28 @@ impl<'a> Interpreter<'a> {
         }
 
         if let Some(mk) = memo_key {
-            self.memo_cache.insert(mk, ret_val.clone());
+            if !self.value_needs_drop(&ret_val) {
+                self.memo_cache.insert(mk, ret_val.clone());
+            }
         }
         Ok(ret_val)
+    }
+
+    fn value_needs_drop(&self, v: &Value) -> bool {
+        match v {
+            Value::Ptr(_)
+            | Value::VecHandle(_)
+            | Value::MapHandle(_)
+            | Value::ChanHandle(_)
+            | Value::TensorPtr(_) => true,
+            Value::Struct(sn, fields) => {
+                self.fns.contains_key(&format!("{sn}__drop"))
+                    || self.fns.contains_key(&format!("__ax_drop_glue_{sn}"))
+                    || fields.values().any(|fv| self.value_needs_drop(fv))
+            }
+            Value::Variant(_, _, fields) => fields.values().any(|fv| self.value_needs_drop(fv)),
+            _ => false,
+        }
     }
 
     fn tick(&mut self) -> Result<(), RuntimeFault> {
@@ -885,6 +914,7 @@ impl<'a> Interpreter<'a> {
             Expr::Var(n, _) => env
                 .get(n)
                 .cloned()
+                .or_else(|| self.fns.contains_key(n).then(|| Value::FnRef(n.clone())))
                 .ok_or_else(|| RuntimeFault::RuntimeError(format!("unknown var '{}'", n))),
             Expr::Old(inner, _) => {
                 let mut oe = old_env.cloned().unwrap_or_else(|| env.clone());
@@ -1127,10 +1157,12 @@ impl<'a> Interpreter<'a> {
         let sv = self.eval_expr(scrutinee, env, old_env, old_tables)?;
         for arm in arms {
             let mut arm_env = env.clone();
+            let mut bound_name: Option<String> = None;
             let matched = match (&arm.pattern, &sv) {
                 (Pattern::Wildcard, _) => true,
                 (Pattern::Bind(b), _) => {
                     arm_env.insert(b.clone(), sv.clone());
+                    bound_name = Some(b.clone());
                     true
                 }
                 (Pattern::Bool(b), Value::Bool(vb)) => b == vb,
@@ -1147,19 +1179,34 @@ impl<'a> Interpreter<'a> {
                 {
                     if let Some(b) = bind {
                         arm_env.insert(b.clone(), sv.clone());
+                        bound_name = Some(b.clone());
                     }
                     true
                 }
                 _ => false,
             };
             if matched {
+                let sync_outer = |env: &mut BTreeMap<String, Value>,
+                                  arm_env: &BTreeMap<String, Value>,
+                                  bound: &Option<String>| {
+                    for (k, v) in env.iter_mut() {
+                        if bound.as_deref() != Some(k.as_str()) {
+                            if let Some(updated) = arm_env.get(k) {
+                                *v = updated.clone();
+                            }
+                        }
+                    }
+                };
                 if let Some(ref g) = arm.guard {
                     let gv = self.eval_expr(g, &mut arm_env, old_env, old_tables)?;
+                    sync_outer(env, &arm_env, &bound_name);
                     if gv.as_bool() != Some(true) {
                         continue;
                     }
                 }
-                return self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
+                let res = self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
+                sync_outer(env, &arm_env, &bound_name);
+                return res;
             }
         }
         Err(RuntimeFault::RuntimeError("non-exhaustive match".into()))
@@ -1428,38 +1475,17 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        if !self.fns.contains_key(callee)
-            && matches!(callee, "malloc" | "free")
-            && self
-                .module
-                .items
-                .iter()
-                .any(|it| matches!(it, Item::ExternFn(ef) if ef.name == callee))
+        if self.trusted_extern_fns.contains(callee)
+            || (!self.fns.contains_key(callee) && self.extern_fns.contains(callee))
         {
-            return match (callee, evaluated.as_slice()) {
-                ("malloc", [Value::U64(n)]) => Ok(Value::Ptr(ForeignPtr::allocate(*n as usize))),
-                ("free", [Value::Ptr(p)]) => {
-                    p.release();
-                    Ok(Value::Unit)
-                }
-                _ => Err(RuntimeFault::RuntimeError(format!(
-                    "invalid arguments to {callee}"
-                ))),
-            };
-        }
-        for (i, arg) in args.iter().enumerate() {
-            if arg.mode == ParamMode::Take
-                || self
-                    .fns
-                    .get(callee)
-                    .and_then(|f| f.params.get(i))
-                    .is_some_and(|p| p.mode == ParamMode::Take)
-            {
-                if let Expr::Var(name, _) = &arg.expr {
-                    if matches!(env.get(name), Some(Value::Resource(_))) {
-                        env.remove(name);
-                    }
-                }
+            if let Some(res) = crate::stdlib::call_extern_runtime(
+                callee,
+                &evaluated,
+                self.module,
+                &mut self.world,
+                &mut self.resources,
+            ) {
+                return res;
             }
         }
         if !self.fns.contains_key(callee) && (callee == "labs" || callee == "abs") {
@@ -1728,47 +1754,9 @@ impl<'a> Interpreter<'a> {
                 _ => unreachable!(),
             }
         }
-        // Intercept `router.route_fn(method, path, handler_fn)` before arg eval so handler fn name isn't looked up as a local var
-        if method == "route_fn" {
-            if let Some(handle) = env
-                .get(receiver)
-                .and_then(|v| v.resource(Resource::HttpRouter))
-            {
-                let rp = handle.addr();
-                let m = match args
-                    .first()
-                    .map(|a| self.eval_expr(&a.expr, env, old_env, old_tables))
-                    .transpose()?
-                {
-                    Some(Value::Str(s)) => s,
-                    _ => "GET".to_string(),
-                };
-                let path = match args
-                    .get(1)
-                    .map(|a| self.eval_expr(&a.expr, env, old_env, old_tables))
-                    .transpose()?
-                {
-                    Some(Value::Str(s)) => s,
-                    _ => "/".to_string(),
-                };
-                let handler_name = match args.get(2).map(|a| &a.expr) {
-                    Some(Expr::Var(n, _)) => n.clone(),
-                    _ => {
-                        return Err(RuntimeFault::RuntimeError(
-                            "HttpRouter.route_fn expects a function name".into(),
-                        ))
-                    }
-                };
-                self.resources.add_handler(rp, m, path, handler_name);
-                return Ok(Value::Unit);
-            }
-        }
         let mut eval_args = Vec::new();
         for a in args {
             eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
-        }
-        if let Some(kind) = Resource::constructor(receiver, method) {
-            return Ok(Value::Resource(Handle::construct(kind, method, &eval_args)));
         }
         match (receiver, method) {
             ("Str", "len") => {
@@ -1875,7 +1863,6 @@ impl<'a> Interpreter<'a> {
                 };
                 Ok(Value::Bool(ok))
             }
-            ("Json", "get_u64" | "get_str") => Ok(crate::stdlib::json_field(method, &eval_args)),
             ("Str", "byte_at") => {
                 let b = match (eval_args.first(), eval_args.get(1)) {
                     (Some(Value::Str(s)), Some(v)) => {
@@ -2470,17 +2457,8 @@ impl<'a> Interpreter<'a> {
             _ => {
                 if method == "__drop" {
                     if let Some(val) = env.get(receiver).cloned() {
-                        match val {
-                            Value::TensorPtr(p) => unsafe {
-                                crate::backend::jit_rt::axiom_tensor_drop(p as *mut c_void)
-                            },
-                            Value::Resource(handle) => {
-                                if handle.kind() == Resource::HttpRouter {
-                                    self.resources.remove_router(handle.addr());
-                                }
-                                env.remove(receiver);
-                            }
-                            _ => {}
+                        if let Value::TensorPtr(p) = val {
+                            unsafe { crate::backend::jit_rt::axiom_tensor_drop(p as *mut c_void) }
                         }
                         return Ok(Value::Unit);
                     }
@@ -2862,15 +2840,6 @@ impl<'a> Interpreter<'a> {
                         ))),
                     };
                 }
-                if let Some(Value::Resource(handle)) = env.get(receiver) {
-                    return self.resources.invoke(
-                        handle,
-                        method,
-                        &eval_args,
-                        self.module,
-                        &mut self.world,
-                    );
-                }
                 if let Some(recv_val) = env.get(receiver).cloned() {
                     let tname = match &recv_val {
                         Value::Struct(n, _) | Value::Variant(n, _, _) => Some(n.clone()),
@@ -2889,12 +2858,54 @@ impl<'a> Interpreter<'a> {
                             fallback_mangled.filter(|k| self.fns.contains_key(k))
                         };
                         if let Some(fn_key) = target_fn_name {
-                            let mut cargs = Vec::with_capacity(1 + eval_args.len());
-                            cargs.push(recv_val);
-                            cargs.extend(eval_args);
-                            return self.call_fn(&fn_key, &mut cargs);
+                            let has_self = self.fns.get(&fn_key).is_some_and(|fd| {
+                                fd.params.first().is_some_and(|p| p.name == "self")
+                            });
+                            if has_self {
+                                let mut cargs = Vec::with_capacity(1 + eval_args.len());
+                                cargs.push(recv_val);
+                                cargs.extend(eval_args);
+                                let mut mut_targets: Vec<(usize, String)> = Vec::new();
+                                for (idx, a) in args.iter().enumerate() {
+                                    if a.mode == ParamMode::Mut {
+                                        if let Expr::Var(vn, _) = &a.expr {
+                                            mut_targets.push((idx + 1, vn.clone()));
+                                        }
+                                    }
+                                }
+                                let res = self.call_fn(&fn_key, &mut cargs)?;
+                                if self.fns.get(&fn_key).is_some_and(|fd| {
+                                    fd.params.first().is_some_and(|p| p.mode == ParamMode::Mut)
+                                }) {
+                                    env.insert(receiver.to_string(), cargs[0].clone());
+                                }
+                                for (idx, vn) in mut_targets {
+                                    env.insert(vn, cargs[idx].clone());
+                                }
+                                return Ok(res);
+                            }
                         }
                     }
+                }
+                let static_key = format!("{}__{}", receiver, method);
+                if self
+                    .fns
+                    .get(&static_key)
+                    .is_some_and(|fd| fd.params.first().is_none_or(|p| p.name != "self"))
+                {
+                    let mut mut_targets: Vec<(usize, String)> = Vec::new();
+                    for (idx, a) in args.iter().enumerate() {
+                        if a.mode == ParamMode::Mut {
+                            if let Expr::Var(vn, _) = &a.expr {
+                                mut_targets.push((idx, vn.clone()));
+                            }
+                        }
+                    }
+                    let res = self.call_fn(&static_key, &mut eval_args)?;
+                    for (idx, vn) in mut_targets {
+                        env.insert(vn, eval_args[idx].clone());
+                    }
+                    return Ok(res);
                 }
                 // Dynamic Algebraic Effect Handler dispatch!
                 let matched_arm = self.handlers.iter().rev().find_map(|(eff, arms)| {

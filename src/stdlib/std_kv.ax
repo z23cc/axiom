@@ -1,0 +1,32 @@
+module std_kv
+
+priv extern fn axiom_kv_new(max_seq: u64, head_dim: u64) -> Ptr uses {};
+priv extern fn axiom_kv_drop(kv: Ptr) -> unit uses {};
+priv extern fn axiom_kv_append(kv: Ptr, k: Tensor, v: Tensor) -> unit uses {};
+priv extern fn axiom_kv_len(kv: Ptr) -> u64 uses {};
+priv extern fn axiom_kv_attend(kv: Ptr, q: Tensor) -> Tensor uses {};
+
+pub struct KvCache {
+    priv raw: Ptr,
+}
+
+impl Drop for KvCache {
+    fn drop(self) {
+        axiom_kv_drop(self.raw);
+    }
+}
+
+impl KvCache {
+    pub fn new(max_seq: u64, head_dim: u64) -> KvCache {
+        KvCache { raw: sanitize(axiom_kv_new(max_seq, head_dim)) }
+    }
+    pub fn append(self, k: Tensor, v: Tensor) -> unit {
+        axiom_kv_append(self.raw, k, v);
+    }
+    pub fn len(self) -> u64 {
+        sanitize(axiom_kv_len(self.raw))
+    }
+    pub fn attend(self, q: Tensor) -> Tensor {
+        sanitize(axiom_kv_attend(self.raw, q))
+    }
+}

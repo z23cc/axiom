@@ -83,12 +83,16 @@ fn interpreter_releases_moved_resources_and_imports_std_ffi() {
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 fn jit_drops_resources_on_early_and_normal_return() {
-    // The direct JIT cannot link the extern malloc/free used by std_ffi.
     let output = cli("jit-drop", RESOURCES, &["run", "main.ax", "--jit"], 0);
     assert_released(&output);
     assert!(
         output.contains("JIT") && output.trim_end().ends_with("=> 41"),
         "{output}"
+    );
+    let ffi = cli("jit-ffi", IMPORT, &["run", "main.ax", "--jit"], 0);
+    assert!(
+        ffi.contains("JIT") && ffi.trim_end().ends_with("=> 41"),
+        "{ffi}"
     );
 }
 

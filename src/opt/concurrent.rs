@@ -69,18 +69,6 @@ fn infer_local_ty(
                 if receiver == "Channel" {
                     return TypeExpr::Named("Channel".into());
                 }
-                if receiver == "KvCache" {
-                    return TypeExpr::Named("KvCache".into());
-                }
-                if receiver == "HttpRouter" {
-                    return TypeExpr::Named("HttpRouter".into());
-                }
-                if receiver == "Gguf" {
-                    return TypeExpr::Named("Gguf".into());
-                }
-                if receiver == "Tokenizer" {
-                    return TypeExpr::Named("Tokenizer".into());
-                }
                 if receiver.starts_with("Channel<")
                     || receiver.starts_with("Map<")
                     || receiver.starts_with("Vec<")
@@ -93,16 +81,14 @@ fn infer_local_ty(
                 ("Vec", "new_str") => return TypeExpr::Named("Vec<str>".into()),
                 ("Map", "new_str") => return TypeExpr::Named("Map<str,u64>".into()),
                 ("Tensor", _) => return TypeExpr::Named("Tensor".into()),
-                ("Gguf", "open") => return TypeExpr::Named("Gguf".into()),
                 ("Ctx", "alloc") => return TypeExpr::Named("Ctx".into()),
                 ("Ctx", "get_f64") => return TypeExpr::F64,
                 ("Ctx", "get_i64") => return TypeExpr::I64,
                 ("Ctx", "get_bool") => return TypeExpr::Bool,
                 ("Ctx", "get_ptr") => return TypeExpr::Named("Ctx".into()),
-                ("Str", "concat")
-                | ("Fs", "read_text")
-                | ("Json", "get_str")
-                | ("Net", "http_get" | "http_post") => return TypeExpr::Str,
+                ("Str", "concat") | ("Fs", "read_text") | ("Net", "http_get" | "http_post") => {
+                    return TypeExpr::Str
+                }
                 _ => {}
             }
             if let Some(TypeExpr::Named(rn)) = vars.get(receiver) {
@@ -137,18 +123,6 @@ fn infer_local_ty(
                 }
                 if rn == "Tensor" && matches!(method.as_str(), "get" | "sum" | "mse_loss") {
                     return TypeExpr::F64;
-                }
-                if rn == "KvCache" && method == "attend" {
-                    return TypeExpr::Named("Tensor".into());
-                }
-                if rn == "Gguf" && method == "get_tensor" {
-                    return TypeExpr::Named("Tensor".into());
-                }
-                if rn == "Tokenizer" && method == "encode" {
-                    return TypeExpr::Named("Vec".into());
-                }
-                if rn == "Tokenizer" && method == "decode" {
-                    return TypeExpr::Str;
                 }
                 if rn == "Vec<f64>" && matches!(method.as_str(), "get" | "get_unchecked" | "sum") {
                     return TypeExpr::F64;
@@ -215,31 +189,206 @@ pub fn lower_channel_structs(m: &mut Module) -> usize {
     let mut counter = 0usize;
 
     for item in &mut m.items {
-        if let Item::Fn(f) = item {
-            if !f.type_params.is_empty() {
-                continue;
+        match item {
+            Item::Fn(f) if f.type_params.is_empty() => {
+                let mut chan_structs: BTreeMap<String, String> = BTreeMap::new();
+                for p in &mut f.params {
+                    if let Some(sname) = channel_struct_name(&p.ty, &struct_defs) {
+                        chan_structs.insert(p.name.clone(), sname);
+                        p.ty = TypeExpr::Named("Channel<Ctx>".into());
+                    }
+                }
+                if let Some(sname) = channel_struct_name(&f.ret_ty, &struct_defs) {
+                    let _ = sname;
+                    f.ret_ty = TypeExpr::Named("Channel<Ctx>".into());
+                }
+                lower_chan_struct_block(
+                    &mut f.body,
+                    &struct_defs,
+                    &mut chan_structs,
+                    &mut counter,
+                    &mut lowered,
+                );
             }
-            let mut chan_structs: BTreeMap<String, String> = BTreeMap::new();
-            for p in &mut f.params {
-                if let Some(sname) = channel_struct_name(&p.ty, &struct_defs) {
-                    chan_structs.insert(p.name.clone(), sname);
-                    p.ty = TypeExpr::Named("Channel<Ctx>".into());
+            Item::Test(t) => {
+                let mut chan_structs: BTreeMap<String, String> = BTreeMap::new();
+                lower_chan_struct_block(
+                    &mut t.body,
+                    &struct_defs,
+                    &mut chan_structs,
+                    &mut counter,
+                    &mut lowered,
+                );
+            }
+            Item::Impl(im) if im.type_params.is_empty() => {
+                for mf in &mut im.methods {
+                    let mut chan_structs: BTreeMap<String, String> = BTreeMap::new();
+                    for p in &mut mf.params {
+                        if let Some(sname) = channel_struct_name(&p.ty, &struct_defs) {
+                            chan_structs.insert(p.name.clone(), sname);
+                            p.ty = TypeExpr::Named("Channel<Ctx>".into());
+                        }
+                    }
+                    if channel_struct_name(&mf.ret_ty, &struct_defs).is_some() {
+                        mf.ret_ty = TypeExpr::Named("Channel<Ctx>".into());
+                    }
+                    lower_chan_struct_block(
+                        &mut mf.body,
+                        &struct_defs,
+                        &mut chan_structs,
+                        &mut counter,
+                        &mut lowered,
+                    );
                 }
             }
-            if let Some(sname) = channel_struct_name(&f.ret_ty, &struct_defs) {
-                let _ = sname;
-                f.ret_ty = TypeExpr::Named("Channel<Ctx>".into());
-            }
-            lower_chan_struct_block(
-                &mut f.body,
-                &struct_defs,
-                &mut chan_structs,
-                &mut counter,
-                &mut lowered,
-            );
+            _ => {}
         }
     }
     lowered
+}
+
+fn flatten_struct_slots(
+    ty: &TypeExpr,
+    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
+    depth: usize,
+) -> usize {
+    if depth > 16 {
+        return 1;
+    }
+    match ty {
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
+            flatten_struct_slots(inner, struct_defs, depth + 1)
+        }
+        TypeExpr::Named(sn) => {
+            if let Some(fields) = struct_defs.get(sn) {
+                fields
+                    .iter()
+                    .map(|(_, fty)| flatten_struct_slots(fty, struct_defs, depth + 1))
+                    .sum()
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_pack_packet_field(
+    pkt_tmp: &str,
+    slot_idx: &mut usize,
+    expr: Expr,
+    ty: &TypeExpr,
+    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
+    out: &mut Vec<Stmt>,
+    sp: Span,
+    depth: usize,
+) {
+    if depth <= 16 {
+        let unwrapped = match ty {
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner.as_ref(),
+            other => other,
+        };
+        if let TypeExpr::Named(sn) = unwrapped {
+            if let Some(fields) = struct_defs.get(sn) {
+                for (fname, fty) in fields {
+                    emit_pack_packet_field(
+                        pkt_tmp,
+                        slot_idx,
+                        Expr::FieldAccess {
+                            expr: Box::new(expr.clone()),
+                            field: fname.clone(),
+                            span: sp,
+                        },
+                        fty,
+                        struct_defs,
+                        out,
+                        sp,
+                        depth + 1,
+                    );
+                }
+                return;
+            }
+        }
+    }
+    let idx = *slot_idx;
+    *slot_idx += 1;
+    out.push(Stmt::ExprStmt {
+        expr: Expr::MethodCall {
+            receiver: "Ctx".into(),
+            method: "set".into(),
+            args: vec![
+                CallArg {
+                    mode: ParamMode::Read,
+                    expr: Expr::Var(pkt_tmp.to_string(), sp),
+                    span: sp,
+                },
+                CallArg {
+                    mode: ParamMode::Read,
+                    expr: Expr::IntLit(idx as i128, sp),
+                    span: sp,
+                },
+                CallArg {
+                    mode: ParamMode::Read,
+                    expr,
+                    span: sp,
+                },
+            ],
+            span: sp,
+        },
+        span: sp,
+    });
+}
+
+fn emit_unpack_packet_field(
+    pkt: &str,
+    slot_idx: &mut usize,
+    ty: &TypeExpr,
+    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
+    sp: Span,
+    depth: usize,
+) -> Expr {
+    if depth <= 16 {
+        let unwrapped = match ty {
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner.as_ref(),
+            other => other,
+        };
+        if let TypeExpr::Named(sn) = unwrapped {
+            if let Some(fields) = struct_defs.get(sn) {
+                let mut slit_fields = Vec::with_capacity(fields.len());
+                for (fname, fty) in fields {
+                    let fexpr =
+                        emit_unpack_packet_field(pkt, slot_idx, fty, struct_defs, sp, depth + 1);
+                    slit_fields.push((fname.clone(), fexpr));
+                }
+                return Expr::StructLit {
+                    name: sn.clone(),
+                    fields: slit_fields,
+                    span: sp,
+                };
+            }
+        }
+    }
+    let idx = *slot_idx;
+    *slot_idx += 1;
+    let getter = ctx_get_method_for_ty(ty);
+    Expr::MethodCall {
+        receiver: "Ctx".into(),
+        method: getter.into(),
+        args: vec![
+            CallArg {
+                mode: ParamMode::Read,
+                expr: Expr::Var(pkt.to_string(), sp),
+                span: sp,
+            },
+            CallArg {
+                mode: ParamMode::Read,
+                expr: Expr::IntLit(idx as i128, sp),
+                span: sp,
+            },
+        ],
+        span: sp,
+    }
 }
 
 fn channel_struct_name(
@@ -310,7 +459,6 @@ fn lower_chan_struct_block(
                 };
                 if let Some(ch_var) = recv_chan {
                     let sname = chan_structs[&ch_var].clone();
-                    let fields = &struct_defs[&sname];
                     let sp = *span;
                     *counter += 1;
                     let pkt = format!("__ax_cr_pkt_{}", *counter);
@@ -326,39 +474,20 @@ fn lower_chan_struct_block(
                         },
                         span: sp,
                     });
-                    let mut slit_fields = Vec::with_capacity(fields.len());
-                    for (idx, (fname, fty)) in fields.iter().enumerate() {
-                        let getter = ctx_get_method_for_ty(fty);
-                        slit_fields.push((
-                            fname.clone(),
-                            Expr::MethodCall {
-                                receiver: "Ctx".into(),
-                                method: getter.into(),
-                                args: vec![
-                                    CallArg {
-                                        mode: ParamMode::Read,
-                                        expr: Expr::Var(pkt.clone(), sp),
-                                        span: sp,
-                                    },
-                                    CallArg {
-                                        mode: ParamMode::Read,
-                                        expr: Expr::IntLit(idx as i128, sp),
-                                        span: sp,
-                                    },
-                                ],
-                                span: sp,
-                            },
-                        ));
-                    }
+                    let mut slot_idx = 0usize;
+                    let unpacked = emit_unpack_packet_field(
+                        &pkt,
+                        &mut slot_idx,
+                        &TypeExpr::Named(sname.clone()),
+                        struct_defs,
+                        sp,
+                        0,
+                    );
                     out.push(Stmt::Let {
                         mutable: *mutable,
                         name: name.clone(),
-                        ty: Some(TypeExpr::Named(sname.clone())),
-                        value: Expr::StructLit {
-                            name: sname,
-                            fields: slit_fields,
-                            span: sp,
-                        },
+                        ty: Some(TypeExpr::Named(sname)),
+                        value: unpacked,
                         span: sp,
                     });
                     out.push(Stmt::ExprStmt {
@@ -380,6 +509,78 @@ fn lower_chan_struct_block(
                 out.push(stmt);
             }
             Stmt::ExprStmt { expr, span } => {
+                // Check discarded `ch.recv();` where `ch: Channel<Job>` so the packet is freed
+                // and any owned struct payload is still dropped cleanly!
+                let discard_recv = match expr {
+                    Expr::MethodCall {
+                        receiver, method, ..
+                    } if method == "recv" && chan_structs.contains_key(receiver) => {
+                        Some(receiver.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(ch_var) = discard_recv {
+                    let sname = chan_structs[&ch_var].clone();
+                    let sp = *span;
+                    *counter += 1;
+                    let pkt = format!("__ax_cr_pkt_{}", *counter);
+                    let tmp_val = format!("__ax_cr_discard_{}", *counter);
+                    let mut slot_idx = 0usize;
+                    let unpacked = emit_unpack_packet_field(
+                        &pkt,
+                        &mut slot_idx,
+                        &TypeExpr::Named(sname.clone()),
+                        struct_defs,
+                        sp,
+                        0,
+                    );
+                    let inner_stmts = vec![
+                        Stmt::Let {
+                            mutable: false,
+                            name: pkt.clone(),
+                            ty: Some(TypeExpr::Named("Ctx".into())),
+                            value: Expr::MethodCall {
+                                receiver: ch_var,
+                                method: "recv".into(),
+                                args: Vec::new(),
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            mutable: false,
+                            name: tmp_val,
+                            ty: Some(TypeExpr::Named(sname)),
+                            value: unpacked,
+                            span: sp,
+                        },
+                        Stmt::ExprStmt {
+                            expr: Expr::MethodCall {
+                                receiver: "Ctx".into(),
+                                method: "free".into(),
+                                args: vec![CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: Expr::Var(pkt, sp),
+                                    span: sp,
+                                }],
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                    ];
+                    out.push(Stmt::If {
+                        cond: Expr::BoolLit(true, sp),
+                        then_blk: Block {
+                            stmts: inner_stmts,
+                            tail: None,
+                            span: sp,
+                        },
+                        else_blk: None,
+                        span: sp,
+                    });
+                    *lowered += 1;
+                    continue;
+                }
                 // Check `ch.send(job_expr)` where `ch: Channel<Job>`!
                 let send_info = match expr {
                     Expr::MethodCall {
@@ -397,15 +598,17 @@ fn lower_chan_struct_block(
                 };
                 if let Some((ch_var, arg_expr)) = send_info {
                     let sname = chan_structs[&ch_var].clone();
-                    let fields = &struct_defs[&sname];
                     let sp = *span;
+                    let slot_count =
+                        flatten_struct_slots(&TypeExpr::Named(sname.clone()), struct_defs, 0)
+                            .max(1);
                     *counter += 1;
                     let val_tmp = format!("__ax_cs_val_{}", *counter);
                     let pkt_tmp = format!("__ax_cs_pkt_{}", *counter);
                     out.push(Stmt::Let {
                         mutable: false,
                         name: val_tmp.clone(),
-                        ty: Some(TypeExpr::Named(sname)),
+                        ty: Some(TypeExpr::Named(sname.clone())),
                         value: arg_expr,
                         span: sp,
                     });
@@ -418,44 +621,24 @@ fn lower_chan_struct_block(
                             method: "alloc".into(),
                             args: vec![CallArg {
                                 mode: ParamMode::Read,
-                                expr: Expr::IntLit(fields.len() as i128, sp),
+                                expr: Expr::IntLit(slot_count as i128, sp),
                                 span: sp,
                             }],
                             span: sp,
                         },
                         span: sp,
                     });
-                    for (idx, (fname, _)) in fields.iter().enumerate() {
-                        out.push(Stmt::ExprStmt {
-                            expr: Expr::MethodCall {
-                                receiver: "Ctx".into(),
-                                method: "set".into(),
-                                args: vec![
-                                    CallArg {
-                                        mode: ParamMode::Read,
-                                        expr: Expr::Var(pkt_tmp.clone(), sp),
-                                        span: sp,
-                                    },
-                                    CallArg {
-                                        mode: ParamMode::Read,
-                                        expr: Expr::IntLit(idx as i128, sp),
-                                        span: sp,
-                                    },
-                                    CallArg {
-                                        mode: ParamMode::Read,
-                                        expr: Expr::FieldAccess {
-                                            expr: Box::new(Expr::Var(val_tmp.clone(), sp)),
-                                            field: fname.clone(),
-                                            span: sp,
-                                        },
-                                        span: sp,
-                                    },
-                                ],
-                                span: sp,
-                            },
-                            span: sp,
-                        });
-                    }
+                    let mut slot_idx = 0usize;
+                    emit_pack_packet_field(
+                        &pkt_tmp,
+                        &mut slot_idx,
+                        Expr::Var(val_tmp, sp),
+                        &TypeExpr::Named(sname),
+                        struct_defs,
+                        &mut out,
+                        sp,
+                        0,
+                    );
                     out.push(Stmt::ExprStmt {
                         expr: Expr::MethodCall {
                             receiver: ch_var,
@@ -785,6 +968,8 @@ fn outline_spawns_in_block(
                     tier: Tier::Shared,
                     reactive: false,
                     memo: false,
+                    is_priv: false,
+                    origin_module: None,
                     params: vec![Param {
                         mode: ParamMode::Read,
                         name: "__ctx".into(),
@@ -1016,13 +1201,8 @@ fn collect_free_vars_expr(e: &Expr, bound: &BTreeSet<String>, free: &mut BTreeSe
                     | "StrMap"
                     | "Channel"
                     | "Tensor"
-                    | "KvCache"
-                    | "Gguf"
-                    | "HttpRouter"
-                    | "Tokenizer"
                     | "Str"
                     | "Fs"
-                    | "Json"
                     | "Net"
                     | "Gpu"
                     | "Arena"

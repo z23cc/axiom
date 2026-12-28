@@ -1,7 +1,12 @@
-//! LLVM consumes promoted SSA before machine optimizations. Those passes can
-//! speculate arithmetic, while LLVM must retain checked operations and traps.
+//! Unified LLVM IR emission from Middle-End SSA IR (`SsaFn`).
+//!
+//! 100% of Axiom functions compile through `SsaFn` — ZERO AST fallback:
+//! - Promoted scalar/vector functions hit `emit_ssa_body` (`; SSA direct`).
+//! - All remaining functions (aggregates, tables, `mut` params, strings, concurrency,
+//!   extern calls, arena, match) hit `emit_full_ssa_body` on the same `SsaFn` IR.
+
 use super::*;
-use crate::ssa::{SsaFn, SsaOp, SsaType, Terminator, ValueId};
+use crate::ssa::{BlockId, SsaFn, SsaOp, SsaTableOp, SsaType, SsaWorkerKind, Terminator, ValueId};
 use std::fmt::Write;
 
 impl LlvmCodegen {
@@ -53,7 +58,7 @@ impl LlvmCodegen {
         writeln!(ir, "  br label %bb{}", ssa.entry).ok()?;
         for &id in &rpo {
             let bb = &ssa.blocks[id];
-            let body = bodies.entry(id).or_insert_with(String::new);
+            let body = bodies.entry(id).or_default();
             for phi in &bb.phis {
                 values.insert(
                     phi.id,
@@ -72,7 +77,6 @@ impl LlvmCodegen {
                     SsaOp::ConstFloat(x) => format!("0x{:016X}", x.to_bits()),
                     SsaOp::ConstBool(x) => x.to_string(),
                     SsaOp::BinOp { op, lhs, rhs } => {
-                        // Short-circuit operators require lazy RHS evaluation.
                         if matches!(op, BinOp::And | BinOp::Or) {
                             return None;
                         }
@@ -121,7 +125,12 @@ impl LlvmCodegen {
                                             return None;
                                         }
                                         let dst = format!("%agg{}.{}", inst.id, actual.len());
-                                        writeln!(body,"  {dst} = insertvalue {lty} {agg}, {lane_ty} {}, {idx}",v.reg).ok()?;
+                                        writeln!(
+                                            body,
+                                            "  {dst} = insertvalue {lty} {agg}, {lane_ty} {}, {idx}",
+                                            v.reg
+                                        )
+                                        .ok()?;
                                         agg = dst;
                                     }
                                     operands.push(format!("{lty} {agg}"));
@@ -145,7 +154,11 @@ impl LlvmCodegen {
                         } else {
                             let dst = self.tmp();
                             if runtime && ty == TypeExpr::Bool {
-                                writeln!(body,"  {dst}.byte = call i8 @{symbol}({args})\n  {dst} = icmp ne i8 {dst}.byte, 0").ok()?;
+                                writeln!(
+                                    body,
+                                    "  {dst}.byte = call i8 @{symbol}({args})\n  {dst} = icmp ne i8 {dst}.byte, 0"
+                                )
+                                .ok()?;
                             } else {
                                 writeln!(
                                     body,
@@ -162,7 +175,9 @@ impl LlvmCodegen {
                         idx,
                         unchecked,
                         ..
-                    } if inst.ty == SsaType::U64 => {
+                    } if inst.ty == SsaType::U64
+                        && matches!(values.get(idx)?.ty, TypeExpr::U64 | TypeExpr::I64) =>
+                    {
                         self.emit_inline_vec_get(reg(vec_val)?, reg(idx)?, *unchecked, body)
                     }
                     SsaOp::VecSet {
@@ -171,7 +186,9 @@ impl LlvmCodegen {
                         val,
                         unchecked,
                         ..
-                    } if values.get(val)?.ty == TypeExpr::U64 => {
+                    } if matches!(values.get(idx)?.ty, TypeExpr::U64 | TypeExpr::I64)
+                        && values.get(val)?.ty == TypeExpr::U64 =>
+                    {
                         self.emit_inline_vec_set(
                             reg(vec_val)?,
                             reg(idx)?,
@@ -218,8 +235,6 @@ impl LlvmCodegen {
                 };
                 values.insert(inst.id, LlvmVal { ty, reg: out });
             }
-            // Arithmetic and bounds checks may split blocks. Give every
-            // outgoing edge a stable predecessor name for loop phis.
             writeln!(body, "  br label %exit{id}\nexit{id}:").ok()?;
             match bb.term {
                 Terminator::Jump(b) => writeln!(body, "  br label %bb{b}"),
@@ -271,5 +286,1092 @@ impl LlvmCodegen {
             ir.push_str(bodies.get(&id)?);
         }
         Some(ir)
+    }
+
+    pub(super) fn emit_worker_ssa_fn(&mut self, w: &SsaFn) -> Result<String, String> {
+        let (sig, param_regs) = match w.worker_kind {
+            Some(SsaWorkerKind::ParFor) => (
+                format!(
+                    "define internal void @{}(i64 %lo, i64 %hi, ptr %ctx) {{\nentry:\n",
+                    w.name
+                ),
+                vec!["%lo".to_string(), "%hi".to_string(), "%ctx".to_string()],
+            ),
+            Some(SsaWorkerKind::ParTask) | Some(SsaWorkerKind::Spawn) => (
+                format!("define internal void @{}(ptr %ctx) {{\nentry:\n", w.name),
+                vec!["%ctx".to_string()],
+            ),
+            None => return Err(format!("expected worker_kind on {}", w.name)),
+        };
+        let mut ir = sig;
+        let body = self.emit_full_ssa_body_with_params(&TypeExpr::Unit, &param_regs, true, w)?;
+        ir.push_str(&body);
+        ir.push_str("}\n\n");
+        Ok(ir)
+    }
+
+    pub(super) fn emit_full_ssa_body(&mut self, f: &FnDef, ssa: &SsaFn) -> Result<String, String> {
+        let param_regs: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| format!("%arg_{}", p.name))
+            .collect();
+        self.emit_full_ssa_body_with_params(&f.ret_ty, &param_regs, false, ssa)
+    }
+
+    fn emit_full_ssa_body_with_params(
+        &mut self,
+        ret_ty_expr: &TypeExpr,
+        param_regs: &[String],
+        void_ret: bool,
+        ssa: &SsaFn,
+    ) -> Result<String, String> {
+        let mut ir = String::from("  ; SSA full\n");
+        let rpo = ssa.compute_rpo();
+        let mut values: BTreeMap<ValueId, LlvmVal> = BTreeMap::new();
+        let mut bodies: BTreeMap<BlockId, String> = BTreeMap::new();
+
+        // Pre-hoist all Allocas (including ParFor/Parallel capture arrays) into entry block
+        // so loops never grow stack!
+        let mut cap_allocas: BTreeMap<ValueId, String> = BTreeMap::new();
+        let mut par_task_allocas: BTreeMap<ValueId, (String, String)> = BTreeMap::new();
+        for &id in &rpo {
+            for inst in &ssa.blocks[id].insts {
+                match &inst.op {
+                    SsaOp::Alloca(aty) => {
+                        let lty = self.llvm_ty(aty);
+                        let dst = self.tmp();
+                        writeln!(ir, "  {dst} = alloca {lty}").map_err(|e| e.to_string())?;
+                        values.insert(
+                            inst.id,
+                            LlvmVal {
+                                reg: dst,
+                                ty: TypeExpr::Named("__slot".into()),
+                            },
+                        );
+                    }
+                    SsaOp::ParForCall { captures, .. } if !captures.is_empty() => {
+                        let arr = self.tmp();
+                        writeln!(ir, "  {arr} = alloca [{} x i64]", captures.len())
+                            .map_err(|e| e.to_string())?;
+                        cap_allocas.insert(inst.id, arr);
+                    }
+                    SsaOp::ParallelCall { workers, captures } => {
+                        if !captures.is_empty() {
+                            let arr = self.tmp();
+                            writeln!(ir, "  {arr} = alloca [{} x i64]", captures.len())
+                                .map_err(|e| e.to_string())?;
+                            cap_allocas.insert(inst.id, arr);
+                        }
+                        let fn_arr = self.tmp();
+                        let ctx_arr = self.tmp();
+                        let n = workers.len();
+                        writeln!(
+                            ir,
+                            "  {fn_arr} = alloca [{n} x ptr]\n  {ctx_arr} = alloca [{n} x ptr]"
+                        )
+                        .map_err(|e| e.to_string())?;
+                        par_task_allocas.insert(inst.id, (fn_arr, ctx_arr));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        writeln!(ir, "  br label %bb{}", ssa.entry).map_err(|e| e.to_string())?;
+
+        for &id in &rpo {
+            let bb = &ssa.blocks[id];
+            let body = bodies.entry(id).or_default();
+            for phi in &bb.phis {
+                values.insert(
+                    phi.id,
+                    LlvmVal {
+                        reg: format!("%phi{}", phi.id),
+                        ty: phi.ty.to_type_expr(),
+                    },
+                );
+            }
+            for inst in &bb.insts {
+                if matches!(inst.op, SsaOp::Alloca(_)) {
+                    continue;
+                }
+                let ty = inst.ty.to_type_expr();
+                let out = self.emit_full_ssa_inst(
+                    inst,
+                    &ty,
+                    param_regs,
+                    &values,
+                    &cap_allocas,
+                    &par_task_allocas,
+                    ssa,
+                    body,
+                )?;
+                values.insert(inst.id, LlvmVal { ty, reg: out });
+            }
+            let ended_with_trap = bb.insts.last().is_some_and(|i| matches!(i.op, SsaOp::Trap));
+            if ended_with_trap {
+                writeln!(body, "  unreachable").map_err(|e| e.to_string())?;
+                continue;
+            }
+            match bb.term {
+                Terminator::Jump(b) => {
+                    writeln!(body, "  br label %bb{b}").map_err(|e| e.to_string())?;
+                }
+                Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let cv = values
+                        .get(&cond)
+                        .ok_or_else(|| format!("llvm ssa: missing branch cond %v{cond}"))?;
+                    writeln!(
+                        body,
+                        "  br i1 {}, label %bb{then_bb}, label %bb{else_bb}",
+                        cv.reg
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                Terminator::Return(vopt) => {
+                    if void_ret {
+                        writeln!(body, "  ret void").map_err(|e| e.to_string())?;
+                    } else {
+                        let rlty = self.llvm_ty(ret_ty_expr);
+                        if let Some(vid) = vopt {
+                            let rv = values
+                                .get(&vid)
+                                .cloned()
+                                .ok_or_else(|| format!("llvm ssa: missing ret %v{vid}"))?;
+                            let reg = self.emit_llvm_coerce(&rv, ret_ty_expr, body);
+                            writeln!(body, "  ret {rlty} {reg}").map_err(|e| e.to_string())?;
+                        } else if rlty == "i64" {
+                            writeln!(body, "  ret i64 0").map_err(|e| e.to_string())?;
+                        } else if rlty == "i1" {
+                            writeln!(body, "  ret i1 false").map_err(|e| e.to_string())?;
+                        } else {
+                            writeln!(body, "  ret {rlty} zeroinitializer")
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                Terminator::Unreachable => {
+                    writeln!(body, "  unreachable").map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        for id in rpo {
+            writeln!(ir, "bb{id}:").map_err(|e| e.to_string())?;
+            ir.push_str(bodies.get(&id).map(String::as_str).unwrap_or(""));
+        }
+        Ok(ir)
+    }
+
+    fn pack_val_to_i64_words(
+        &mut self,
+        reg: &str,
+        ty: &TypeExpr,
+        out: &mut Vec<String>,
+        ir: &mut String,
+    ) {
+        let unwrapped = match ty {
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner.as_ref(),
+            other => other,
+        };
+        if let TypeExpr::Named(sn) = unwrapped {
+            if let Some(sdef) = self.structs.get(sn).cloned() {
+                for (idx, fd) in sdef.fields.iter().enumerate() {
+                    let fv = self.tmp();
+                    ir.push_str(&format!(
+                        "  {fv} = extractvalue %struct.{sn} {reg}, {idx}\n"
+                    ));
+                    self.pack_val_to_i64_words(&fv, &fd.ty, out, ir);
+                }
+                return;
+            }
+            if self.typestates.contains_key(sn) {
+                let pw = self.layout.typestate_payload_words(sn);
+                let tag = self.tmp();
+                ir.push_str(&format!("  {tag} = extractvalue %ts.{sn} {reg}, 0\n"));
+                out.push(tag);
+                for wi in 0..pw {
+                    let w = self.tmp();
+                    ir.push_str(&format!("  {w} = extractvalue %ts.{sn} {reg}, 1, {wi}\n"));
+                    out.push(w);
+                }
+                return;
+            }
+        }
+        if let TypeExpr::Typestate(tsn, _) = unwrapped {
+            let pw = self.layout.typestate_payload_words(tsn);
+            let tag = self.tmp();
+            ir.push_str(&format!("  {tag} = extractvalue %ts.{tsn} {reg}, 0\n"));
+            out.push(tag);
+            for wi in 0..pw {
+                let w = self.tmp();
+                ir.push_str(&format!("  {w} = extractvalue %ts.{tsn} {reg}, 1, {wi}\n"));
+                out.push(w);
+            }
+            return;
+        }
+        out.push(self.box_ty_to_i64(reg, unwrapped, ir));
+    }
+
+    fn unpack_variant_words_to_ty(
+        &mut self,
+        base_reg: &str,
+        typestate: &str,
+        word_idx: &mut usize,
+        ty: &TypeExpr,
+        ir: &mut String,
+    ) -> String {
+        let unwrapped = match ty {
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner.as_ref(),
+            other => other,
+        };
+        if let TypeExpr::Named(sn) = unwrapped {
+            if let Some(sdef) = self.structs.get(sn).cloned() {
+                let mut agg = "zeroinitializer".to_string();
+                for (idx, fd) in sdef.fields.iter().enumerate() {
+                    let fv =
+                        self.unpack_variant_words_to_ty(base_reg, typestate, word_idx, &fd.ty, ir);
+                    let flty = self.llvm_ty(&fd.ty);
+                    let next = self.tmp();
+                    ir.push_str(&format!(
+                        "  {next} = insertvalue %struct.{sn} {agg}, {flty} {fv}, {idx}\n"
+                    ));
+                    agg = next;
+                }
+                return agg;
+            }
+            if self.typestates.contains_key(sn) {
+                let pw = self.layout.typestate_payload_words(sn);
+                let tag_idx = *word_idx;
+                *word_idx += 1;
+                let tag = self.tmp();
+                ir.push_str(&format!(
+                    "  {tag} = extractvalue %ts.{typestate} {base_reg}, 1, {tag_idx}\n"
+                ));
+                let mut agg = self.tmp();
+                ir.push_str(&format!(
+                    "  {agg} = insertvalue %ts.{sn} zeroinitializer, i64 {tag}, 0\n"
+                ));
+                for wi in 0..pw {
+                    let wi_src = *word_idx;
+                    *word_idx += 1;
+                    let w = self.tmp();
+                    let next = self.tmp();
+                    ir.push_str(&format!(
+                        "  {w} = extractvalue %ts.{typestate} {base_reg}, 1, {wi_src}\n\
+                           {next} = insertvalue %ts.{sn} {agg}, i64 {w}, 1, {wi}\n"
+                    ));
+                    agg = next;
+                }
+                return agg;
+            }
+        }
+        if let TypeExpr::Typestate(tsn, _) = unwrapped {
+            let pw = self.layout.typestate_payload_words(tsn);
+            let tag_idx = *word_idx;
+            *word_idx += 1;
+            let tag = self.tmp();
+            ir.push_str(&format!(
+                "  {tag} = extractvalue %ts.{typestate} {base_reg}, 1, {tag_idx}\n"
+            ));
+            let mut agg = self.tmp();
+            ir.push_str(&format!(
+                "  {agg} = insertvalue %ts.{tsn} zeroinitializer, i64 {tag}, 0\n"
+            ));
+            for wi in 0..pw {
+                let wi_src = *word_idx;
+                *word_idx += 1;
+                let w = self.tmp();
+                let next = self.tmp();
+                ir.push_str(&format!(
+                    "  {w} = extractvalue %ts.{typestate} {base_reg}, 1, {wi_src}\n\
+                       {next} = insertvalue %ts.{tsn} {agg}, i64 {w}, 1, {wi}\n"
+                ));
+                agg = next;
+            }
+            return agg;
+        }
+        let wi = *word_idx;
+        *word_idx += 1;
+        let raw = self.tmp();
+        ir.push_str(&format!(
+            "  {raw} = extractvalue %ts.{typestate} {base_reg}, 1, {wi}\n"
+        ));
+        self.unbox_i64_to_ty(&raw, unwrapped, ir)
+    }
+
+    fn emit_llvm_coerce(&mut self, val: &LlvmVal, target_ty: &TypeExpr, ir: &mut String) -> String {
+        let from_lty = self.llvm_ty(&val.ty);
+        let to_lty = self.llvm_ty(target_ty);
+        if from_lty == to_lty {
+            return val.reg.clone();
+        }
+        match (from_lty.as_str(), to_lty.as_str()) {
+            ("i1", "i64") => {
+                let t = self.tmp();
+                ir.push_str(&format!("  {t} = zext i1 {} to i64\n", val.reg));
+                t
+            }
+            ("i64", "i1") => {
+                let t = self.tmp();
+                ir.push_str(&format!("  {t} = icmp ne i64 {}, 0\n", val.reg));
+                t
+            }
+            ("i64", "ptr") => {
+                if val.reg == "0" {
+                    "null".into()
+                } else {
+                    let t = self.tmp();
+                    ir.push_str(&format!("  {t} = inttoptr i64 {} to ptr\n", val.reg));
+                    t
+                }
+            }
+            ("ptr", "i64") => {
+                let t = self.tmp();
+                ir.push_str(&format!("  {t} = ptrtoint ptr {} to i64\n", val.reg));
+                t
+            }
+            ("i64", "double") => {
+                let t = self.tmp();
+                let cvt = if val.ty == TypeExpr::I64 {
+                    "sitofp"
+                } else {
+                    "uitofp"
+                };
+                ir.push_str(&format!("  {t} = {cvt} i64 {} to double\n", val.reg));
+                t
+            }
+            ("double", "i64") => {
+                let t = self.tmp();
+                let cvt = if *target_ty == TypeExpr::I64 {
+                    "fptosi"
+                } else {
+                    "fptoui"
+                };
+                ir.push_str(&format!("  {t} = {cvt} double {} to i64\n", val.reg));
+                t
+            }
+            ("i64", _) if val.reg == "0" => "zeroinitializer".into(),
+            _ => val.reg.clone(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_full_ssa_inst(
+        &mut self,
+        inst: &crate::ssa::SsaInst,
+        ty: &TypeExpr,
+        param_regs: &[String],
+        values: &BTreeMap<ValueId, LlvmVal>,
+        cap_allocas: &BTreeMap<ValueId, String>,
+        par_task_allocas: &BTreeMap<ValueId, (String, String)>,
+        ssa: &SsaFn,
+        ir: &mut String,
+    ) -> Result<String, String> {
+        let get = |id: &ValueId| -> Result<LlvmVal, String> {
+            values
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("llvm ssa: missing value %v{id}"))
+        };
+        match &inst.op {
+            SsaOp::Param(i, _) | SsaOp::ParamPtr(i, _) => param_regs
+                .get(*i)
+                .cloned()
+                .ok_or_else(|| format!("llvm ssa: missing param #{i}")),
+            SsaOp::ConstInt(x) => Ok(x.to_string()),
+            SsaOp::ConstFloat(x) => Ok(format!("0x{:016X}", x.to_bits())),
+            SsaOp::ConstBool(x) => Ok(x.to_string()),
+            SsaOp::ConstStr(s) => Ok(self.intern_str(s)),
+            SsaOp::ConstUnit => Ok("0".into()),
+            SsaOp::FnAddr(name) => Ok(format!("@axiom_fn_{name}")),
+            SsaOp::Copy(v) => Ok(get(v)?.reg),
+            SsaOp::Load { ptr, ty: lty_expr } => {
+                let p = get(ptr)?;
+                let lty = self.llvm_ty(lty_expr);
+                let out = self.tmp();
+                ir.push_str(&format!("  {out} = load {lty}, ptr {}\n", p.reg));
+                Ok(out)
+            }
+            SsaOp::Store { ptr, val } => {
+                let p = get(ptr)?;
+                let v = get(val)?;
+                let lty = self.llvm_ty(&v.ty);
+                ir.push_str(&format!("  store {lty} {}, ptr {}\n", v.reg, p.reg));
+                Ok("0".into())
+            }
+            SsaOp::FieldAddr {
+                ptr,
+                struct_name,
+                field_idx,
+                ..
+            } => {
+                let p = get(ptr)?;
+                let gep = self.tmp();
+                ir.push_str(&format!(
+                    "  {gep} = getelementptr inbounds %struct.{struct_name}, ptr {}, i32 0, i32 {field_idx}\n",
+                    p.reg
+                ));
+                Ok(gep)
+            }
+            SsaOp::StructInit { name, fields } => {
+                let sdef = self.structs[name].clone();
+                let mut agg = "undef".to_string();
+                for (idx, (fdef, fvid)) in sdef.fields.iter().zip(fields.iter()).enumerate() {
+                    let fv = get(fvid)?;
+                    let flty = self.llvm_ty(&fdef.ty);
+                    let freg = self.emit_llvm_coerce(&fv, &fdef.ty, ir);
+                    let next = self.tmp();
+                    ir.push_str(&format!(
+                        "  {next} = insertvalue %struct.{name} {agg}, {flty} {freg}, {idx}\n"
+                    ));
+                    agg = next;
+                }
+                Ok(agg)
+            }
+            SsaOp::FieldGet {
+                base,
+                struct_name,
+                field_idx,
+            } => {
+                let b = get(base)?;
+                let out = self.tmp();
+                ir.push_str(&format!(
+                    "  {out} = extractvalue %struct.{struct_name} {}, {field_idx}\n",
+                    b.reg
+                ));
+                Ok(out)
+            }
+            SsaOp::VariantInit {
+                typestate,
+                variant_idx,
+                fields,
+            } => {
+                let ts = self.typestates[typestate].clone();
+                let vdef = &ts.variants[*variant_idx];
+                let init = self.tmp();
+                ir.push_str(&format!(
+                    "  {init} = insertvalue %ts.{typestate} zeroinitializer, i64 {variant_idx}, 0\n"
+                ));
+                let mut agg = init;
+                let mut word_idx = 0usize;
+                for (fdef, fvid) in vdef.fields.iter().zip(fields.iter()) {
+                    let fv = get(fvid)?;
+                    let coerced = self.emit_llvm_coerce(&fv, &fdef.ty, ir);
+                    let mut packed = Vec::new();
+                    self.pack_val_to_i64_words(&coerced, &fdef.ty, &mut packed, ir);
+                    for w in packed {
+                        let next = self.tmp();
+                        ir.push_str(&format!(
+                            "  {next} = insertvalue %ts.{typestate} {agg}, i64 {w}, 1, {word_idx}\n"
+                        ));
+                        agg = next;
+                        word_idx += 1;
+                    }
+                }
+                Ok(agg)
+            }
+            SsaOp::VariantTag { base, typestate } => {
+                let b = get(base)?;
+                let out = self.tmp();
+                ir.push_str(&format!(
+                    "  {out} = extractvalue %ts.{typestate} {}, 0\n",
+                    b.reg
+                ));
+                Ok(out)
+            }
+            SsaOp::VariantField {
+                base,
+                typestate,
+                variant_idx,
+                field_idx,
+                field_ty,
+            } => {
+                let b = get(base)?;
+                let ts = self.typestates[typestate].clone();
+                let vdef = &ts.variants[*variant_idx];
+                let mut word_idx: usize = vdef.fields[..*field_idx]
+                    .iter()
+                    .map(|fd| self.layout.type_expr_word_width(&fd.ty))
+                    .sum();
+                Ok(self.unpack_variant_words_to_ty(&b.reg, typestate, &mut word_idx, field_ty, ir))
+            }
+            SsaOp::BinOp { op, lhs, rhs } => {
+                let l = get(lhs)?;
+                let r = get(rhs)?;
+                let proven = ssa.proven_ops.contains(&inst.id);
+                Ok(self.emit_binary_values(op, l, r, proven, ir)?.reg)
+            }
+            SsaOp::UnaryOp { op, val } => {
+                let v = get(val)?;
+                let out = self.tmp();
+                match op {
+                    UnaryOp::Not => ir.push_str(&format!("  {out} = xor i1 {}, true\n", v.reg)),
+                    UnaryOp::Neg if v.ty == TypeExpr::F64 => {
+                        ir.push_str(&format!("  {out} = fneg double {}\n", v.reg))
+                    }
+                    UnaryOp::Neg => ir.push_str(&format!("  {out} = sub i64 0, {}\n", v.reg)),
+                }
+                Ok(out)
+            }
+            SsaOp::IntToBool(v) => {
+                let x = get(v)?;
+                let out = self.tmp();
+                ir.push_str(&format!("  {out} = icmp ne i64 {}, 0\n", x.reg));
+                Ok(out)
+            }
+            SsaOp::ByteToBool(v) => {
+                let x = get(v)?;
+                Ok(x.reg)
+            }
+            SsaOp::BoxI64(v) => {
+                let x = get(v)?;
+                Ok(self.box_ty_to_i64(&x.reg, &x.ty, ir))
+            }
+            SsaOp::UnboxI64 { val, to_ty } => {
+                let x = get(val)?;
+                Ok(self.unbox_i64_to_ty(&x.reg, to_ty, ir))
+            }
+            SsaOp::Coerce { val, to_ty } => {
+                let x = get(val)?;
+                Ok(self.emit_llvm_coerce(&x, to_ty, ir))
+            }
+            SsaOp::ExternCall {
+                callee,
+                args,
+                ret_ty,
+            } => {
+                let ef = self.extern_fns[callee].clone();
+                let mut operands = Vec::with_capacity(args.len());
+                for (a, p) in args.iter().zip(ef.params.iter()) {
+                    let v = get(a)?;
+                    let reg = self.emit_llvm_coerce(&v, &p.ty, ir);
+                    operands.push(format!("{} {reg}", self.llvm_ty(&p.ty)));
+                }
+                if *ret_ty == TypeExpr::Unit {
+                    ir.push_str(&format!("  call void @{callee}({})\n", operands.join(", ")));
+                    Ok("0".into())
+                } else {
+                    let rlty = self.llvm_ty(ret_ty);
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {out} = call {rlty} @{callee}({})\n",
+                        operands.join(", ")
+                    ));
+                    Ok(out)
+                }
+            }
+            SsaOp::Call { callee, args, .. } => {
+                let def = self
+                    .fns
+                    .get(callee)
+                    .cloned()
+                    .ok_or_else(|| format!("llvm ssa: unknown fn '{callee}'"))?;
+                let mut operands = Vec::with_capacity(args.len());
+                for ((mode, a), p) in args.iter().zip(def.params.iter()) {
+                    let v = get(a)?;
+                    if *mode == ParamMode::Mut || p.mode == ParamMode::Mut {
+                        operands.push(format!("ptr {}", v.reg));
+                    } else {
+                        let reg = self.emit_llvm_coerce(&v, &p.ty, ir);
+                        operands.push(format!("{} {reg}", self.llvm_ty(&p.ty)));
+                    }
+                }
+                let rlty = self.llvm_ty(&def.ret_ty);
+                let out = self.tmp();
+                ir.push_str(&format!(
+                    "  {out} = call {rlty} @axiom_fn_{callee}({})\n",
+                    operands.join(", ")
+                ));
+                Ok(out)
+            }
+            SsaOp::RuntimeCall { callee, args } => {
+                let mut operands = Vec::with_capacity(args.len());
+                for (_, a) in args {
+                    let v = get(a)?;
+                    operands.push(format!("{} {}", self.llvm_ty(&v.ty), v.reg));
+                }
+                let args_s = operands.join(", ");
+                if *ty == TypeExpr::Unit {
+                    ir.push_str(&format!("  call void @{callee}({args_s})\n"));
+                    Ok("0".into())
+                } else if *ty == TypeExpr::Bool {
+                    let b8 = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {b8} = call i8 @{callee}({args_s})\n  {out} = icmp ne i8 {b8}, 0\n"
+                    ));
+                    Ok(out)
+                } else {
+                    let rlty = self.llvm_ty(ty);
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {out} = call {rlty} @{callee}({args_s})\n"));
+                    Ok(out)
+                }
+            }
+            SsaOp::VecGet {
+                vec_val,
+                idx,
+                unchecked,
+                ..
+            } => {
+                let vh = get(vec_val)?;
+                let iv = get(idx)?;
+                Ok(self.emit_inline_vec_get(&vh.reg, &iv.reg, *unchecked, ir))
+            }
+            SsaOp::VecSet {
+                vec_val,
+                idx,
+                val,
+                unchecked,
+                ..
+            } => {
+                let vh = get(vec_val)?;
+                let iv = get(idx)?;
+                let vv = get(val)?;
+                self.emit_inline_vec_set(&vh.reg, &iv.reg, &vv.reg, *unchecked, ir);
+                Ok("0".into())
+            }
+            SsaOp::VecLen { vec_val, .. } => {
+                let vh = get(vec_val)?;
+                Ok(self.emit_inline_vec_len(&vh.reg, ir))
+            }
+            SsaOp::MethodCall {
+                receiver_val: Some(rv),
+                method,
+                args,
+                ..
+            } if method == "push" => {
+                let vh = get(rv)?;
+                let av = get(&args[0].1)?;
+                self.emit_inline_vec_push(&vh.reg, &av.reg, ir);
+                Ok("0".into())
+            }
+            SsaOp::Print { args } => {
+                for (idx, a) in args.iter().enumerate() {
+                    if idx > 0 {
+                        ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_sp)\n");
+                    }
+                    let v = get(a)?;
+                    let lty = self.llvm_ty(&v.ty);
+                    if lty == "ptr" {
+                        ir.push_str(&format!(
+                            "  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr {})\n",
+                            v.reg
+                        ));
+                    } else if lty == "double" {
+                        ir.push_str(&format!(
+                            "  call i32 (ptr, ...) @printf(ptr @.fmt_f64, double {})\n",
+                            v.reg
+                        ));
+                    } else if lty == "i1" {
+                        let ext = self.tmp();
+                        ir.push_str(&format!(
+                            "  {ext} = zext i1 {} to i64\n  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 {ext})\n",
+                            v.reg
+                        ));
+                    } else if lty.starts_with("%ts.") {
+                        let tag = self.tmp();
+                        ir.push_str(&format!(
+                            "  {tag} = extractvalue {lty} {}, 0\n  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 {tag})\n",
+                            v.reg
+                        ));
+                    } else if lty == "i64" {
+                        ir.push_str(&format!(
+                            "  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 {})\n",
+                            v.reg
+                        ));
+                    } else {
+                        ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 0)\n");
+                    }
+                }
+                ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_nl)\n");
+                Ok("0".into())
+            }
+            SsaOp::Assert { cond } => {
+                let c = get(cond)?;
+                let l_ok = self.lbl("assert_ok");
+                let l_fail = self.lbl("assert_fail");
+                ir.push_str(&format!(
+                    "  br i1 {}, label %{l_ok}, label %{l_fail}\n\n{l_fail}:\n  call void @exit(i32 102)\n  unreachable\n\n{l_ok}:\n",
+                    c.reg
+                ));
+                Ok("0".into())
+            }
+            SsaOp::Trap => {
+                ir.push_str("  call void @__axiom_panic_overflow()\n");
+                Ok("0".into())
+            }
+            SsaOp::GlobalClockNow => {
+                let out = self.tmp();
+                ir.push_str(&format!("  {out} = call i64 @__axiom_clock_now()\n"));
+                Ok(out)
+            }
+            SsaOp::GlobalRandNext => {
+                let out = self.tmp();
+                ir.push_str(&format!("  {out} = call i64 @__axiom_rng_next()\n"));
+                Ok(out)
+            }
+            SsaOp::GlobalAuditRecord => {
+                let out = self.tmp();
+                ir.push_str(&format!("  {out} = call i64 @__axiom_audit_next()\n"));
+                Ok(out)
+            }
+            SsaOp::CtxLoad {
+                ctx_ptr,
+                idx,
+                ty: cty,
+            } => {
+                let cp = get(ctx_ptr)?;
+                let gep = self.tmp();
+                let raw = self.tmp();
+                ir.push_str(&format!(
+                    "  {gep} = getelementptr i64, ptr {}, i64 {idx}\n  {raw} = load i64, ptr {gep}\n",
+                    cp.reg
+                ));
+                Ok(self.unbox_i64_to_ty(&raw, cty, ir))
+            }
+            SsaOp::ParForCall {
+                start,
+                end,
+                worker,
+                captures,
+            } => {
+                let sv = get(start)?;
+                let ev = get(end)?;
+                let ctx_ptr = self.emit_stack_captures(
+                    captures,
+                    cap_allocas.get(&inst.id).map(String::as_str),
+                    values,
+                    ir,
+                )?;
+                ir.push_str(&format!(
+                    "  call void @axiom_parallel_for(i64 {}, i64 {}, ptr @{worker}, ptr {ctx_ptr})\n",
+                    sv.reg, ev.reg
+                ));
+                Ok("0".into())
+            }
+            SsaOp::ParallelCall { workers, captures } => {
+                let ctx_ptr = self.emit_stack_captures(
+                    captures,
+                    cap_allocas.get(&inst.id).map(String::as_str),
+                    values,
+                    ir,
+                )?;
+                let n = workers.len();
+                let (fn_arr, ctx_arr) = par_task_allocas[&inst.id].clone();
+                for (bi, wname) in workers.iter().enumerate() {
+                    let fgep = self.tmp();
+                    let cgep = self.tmp();
+                    ir.push_str(&format!(
+                        "  {fgep} = getelementptr [{n} x ptr], ptr {fn_arr}, i64 0, i64 {bi}\n\
+                           store ptr @{wname}, ptr {fgep}\n\
+                           {cgep} = getelementptr [{n} x ptr], ptr {ctx_arr}, i64 0, i64 {bi}\n\
+                           store ptr {ctx_ptr}, ptr {cgep}\n"
+                    ));
+                }
+                ir.push_str(&format!(
+                    "  call void @axiom_parallel_tasks(i64 {n}, ptr {fn_arr}, ptr {ctx_arr})\n"
+                ));
+                Ok("0".into())
+            }
+            SsaOp::SpawnCall { worker, captures } => {
+                let ctx_ptr = if captures.is_empty() {
+                    "null".to_string()
+                } else {
+                    let bytes = (captures.len() * 8) as u64;
+                    let heap = self.tmp();
+                    ir.push_str(&format!("  {heap} = call ptr @malloc(i64 {bytes})\n"));
+                    for (idx, cid) in captures.iter().enumerate() {
+                        let cv = get(cid)?;
+                        let boxed = self.box_ty_to_i64(&cv.reg, &cv.ty, ir);
+                        let gep = self.tmp();
+                        ir.push_str(&format!(
+                            "  {gep} = getelementptr i64, ptr {heap}, i64 {idx}\n\
+                               store i64 {boxed}, ptr {gep}\n"
+                        ));
+                    }
+                    heap
+                };
+                ir.push_str(&format!(
+                    "  call void @axiom_spawn_task(ptr @{worker}, ptr {ctx_ptr})\n"
+                ));
+                Ok("0".into())
+            }
+            SsaOp::TableOp(top) => self.emit_table_op(top, values, ir),
+            other => Err(format!("llvm ssa: unsupported op {:?}", other)),
+        }
+    }
+
+    fn emit_stack_captures(
+        &mut self,
+        captures: &[ValueId],
+        prealloc: Option<&str>,
+        values: &BTreeMap<ValueId, LlvmVal>,
+        ir: &mut String,
+    ) -> Result<String, String> {
+        if captures.is_empty() {
+            return Ok("null".into());
+        }
+        let n = captures.len();
+        let arr = match prealloc {
+            Some(r) => r.to_string(),
+            None => {
+                let t = self.tmp();
+                ir.push_str(&format!("  {t} = alloca [{n} x i64]\n"));
+                t
+            }
+        };
+        for (idx, cid) in captures.iter().enumerate() {
+            let cv = values
+                .get(cid)
+                .cloned()
+                .ok_or_else(|| format!("llvm ssa: missing capture %v{cid}"))?;
+            let boxed = self.box_ty_to_i64(&cv.reg, &cv.ty, ir);
+            let gep = self.tmp();
+            ir.push_str(&format!(
+                "  {gep} = getelementptr [{n} x i64], ptr {arr}, i64 0, i64 {idx}\n\
+                   store i64 {boxed}, ptr {gep}\n"
+            ));
+        }
+        Ok(arr)
+    }
+
+    fn emit_table_op(
+        &mut self,
+        top: &SsaTableOp,
+        values: &BTreeMap<ValueId, LlvmVal>,
+        ir: &mut String,
+    ) -> Result<String, String> {
+        let get = |id: &ValueId| -> Result<LlvmVal, String> {
+            values
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("llvm ssa: missing value %v{id}"))
+        };
+        match top {
+            SsaTableOp::Load {
+                table,
+                key,
+                field,
+                ty,
+            } => {
+                let kv = get(key)?;
+                let lty = self.llvm_ty(ty);
+                let load_ty = if lty == "ptr" { "ptr" } else { "i64" };
+                let arr = self.tmp();
+                let gep = self.tmp();
+                let raw = self.tmp();
+                ir.push_str(&format!(
+                    "  {arr} = load ptr, ptr @tbl_{table}_col_{field}\n\
+                       {gep} = getelementptr inbounds {load_ty}, ptr {arr}, i64 {}\n\
+                       {raw} = load {load_ty}, ptr {gep}\n",
+                    kv.reg
+                ));
+                if lty == "i1" {
+                    let b = self.tmp();
+                    ir.push_str(&format!("  {b} = trunc i64 {raw} to i1\n"));
+                    Ok(b)
+                } else {
+                    Ok(raw)
+                }
+            }
+            SsaTableOp::Store {
+                table,
+                key,
+                field,
+                val,
+                ty,
+            } => {
+                let kv = get(key)?;
+                let vv = get(val)?;
+                let lty = self.llvm_ty(ty);
+                let store_ty = if lty == "ptr" { "ptr" } else { "i64" };
+                let vreg = if lty == "i1" {
+                    let ext = self.tmp();
+                    ir.push_str(&format!("  {ext} = zext i1 {} to i64\n", vv.reg));
+                    ext
+                } else {
+                    self.emit_llvm_coerce(&vv, ty, ir)
+                };
+                let arr = self.tmp();
+                let gep = self.tmp();
+                ir.push_str(&format!(
+                    "  {arr} = load ptr, ptr @tbl_{table}_col_{field}\n\
+                       {gep} = getelementptr inbounds {store_ty}, ptr {arr}, i64 {}\n\
+                       store {store_ty} {vreg}, ptr {gep}\n",
+                    kv.reg
+                ));
+                Ok("0".into())
+            }
+            SsaTableOp::Insert { table, args } => {
+                let tdef = self.tables[table].clone();
+                let mut ops = Vec::with_capacity(args.len());
+                for (a, col) in args.iter().zip(tdef.fields.iter()) {
+                    let v = get(a)?;
+                    let reg = self.emit_llvm_coerce(&v, &col.ty, ir);
+                    ops.push(format!("{} {reg}", self.llvm_ty(&col.ty)));
+                }
+                let out = self.tmp();
+                ir.push_str(&format!(
+                    "  {out} = call i64 @__axiom_tbl_{table}_insert({})\n",
+                    ops.join(", ")
+                ));
+                Ok(out)
+            }
+            SsaTableOp::Len { table } => {
+                let out = self.tmp();
+                ir.push_str(&format!("  {out} = load i64, ptr @tbl_{table}_len\n"));
+                Ok(out)
+            }
+            SsaTableOp::Clear { table } => {
+                ir.push_str(&format!("  store i64 0, ptr @tbl_{table}_len\n"));
+                Ok("0".into())
+            }
+            SsaTableOp::Reserve { table, cap } => {
+                let cv = get(cap)?;
+                ir.push_str(&format!(
+                    "  call void @__axiom_tbl_{table}_reserve(i64 {})\n",
+                    cv.reg
+                ));
+                Ok("0".into())
+            }
+            SsaTableOp::FillSeq { table, n, start } => {
+                let nv = get(n)?;
+                let sv = get(start)?;
+                ir.push_str(&format!(
+                    "  call void @__axiom_tbl_{table}_fill_seq(i64 {}, i64 {})\n",
+                    nv.reg, sv.reg
+                ));
+                Ok("0".into())
+            }
+            SsaTableOp::Sum { table, col } => {
+                let ptr = self.tmp();
+                let len = self.tmp();
+                let out = self.tmp();
+                ir.push_str(&format!(
+                    "  {ptr} = load ptr, ptr @tbl_{table}_col_{col}\n\
+                       {len} = load i64, ptr @tbl_{table}_len\n\
+                       {out} = call i64 @axiom_parallel_sum_u64(ptr {ptr}, i64 {len})\n"
+                ));
+                Ok(out)
+            }
+            SsaTableOp::AddAll { table, col, delta } => {
+                let dv = get(delta)?;
+                let ptr = self.tmp();
+                let len = self.tmp();
+                ir.push_str(&format!(
+                    "  {ptr} = load ptr, ptr @tbl_{table}_col_{col}\n\
+                       {len} = load i64, ptr @tbl_{table}_len\n\
+                       call void @axiom_gpu_map_u64(ptr {ptr}, i64 {len}, i64 1, i64 {})\n",
+                    dv.reg
+                ));
+                Ok("0".into())
+            }
+            SsaTableOp::MapGpu {
+                table,
+                col,
+                mul,
+                add,
+            } => {
+                let mv = get(mul)?;
+                let av = get(add)?;
+                let ptr = self.tmp();
+                let len = self.tmp();
+                ir.push_str(&format!(
+                    "  {ptr} = load ptr, ptr @tbl_{table}_col_{col}\n\
+                       {len} = load i64, ptr @tbl_{table}_len\n\
+                       call void @axiom_gpu_map_u64(ptr {ptr}, i64 {len}, i64 {}, i64 {})\n",
+                    mv.reg, av.reg
+                ));
+                Ok("0".into())
+            }
+            SsaTableOp::MapReduceSumGpu {
+                table,
+                col,
+                mul,
+                add,
+            } => {
+                let mv = get(mul)?;
+                let av = get(add)?;
+                let ptr = self.tmp();
+                let len = self.tmp();
+                let out = self.tmp();
+                ir.push_str(&format!(
+                    "  {ptr} = load ptr, ptr @tbl_{table}_col_{col}\n\
+                       {len} = load i64, ptr @tbl_{table}_len\n\
+                       {out} = call i64 @axiom_gpu_map_reduce_sum_u64(ptr {ptr}, i64 {len}, i64 {}, i64 {})\n",
+                    mv.reg, av.reg
+                ));
+                Ok(out)
+            }
+            SsaTableOp::GpuApply {
+                table,
+                col,
+                gpu_fn,
+                extra,
+            } => {
+                let gfn = self
+                    .fns
+                    .get(gpu_fn)
+                    .cloned()
+                    .ok_or_else(|| format!("codegen: unknown @gpu fn '{gpu_fn}'"))?;
+                let compiled = compile_gpu_fn_to_msl(&gfn)?;
+                if !self.metal_kernels.contains(&compiled.kernel_name) {
+                    self.metal_kernels.push(compiled.kernel_name.clone());
+                }
+                let msl_sym = self.intern_str(&compiled.msl_source);
+                let kname_sym = self.intern_str(&compiled.kernel_name);
+                let arg1_reg = match extra {
+                    Some(id) => get(id)?.reg,
+                    None => "0".into(),
+                };
+                let ptr = self.tmp();
+                let len = self.tmp();
+                ir.push_str(&format!(
+                    "  {ptr} = load ptr, ptr @tbl_{table}_col_{col}\n\
+                       {len} = load i64, ptr @tbl_{table}_len\n\
+                       call void @axiom_gpu_run_custom_msl(ptr {ptr}, i64 {len}, i64 {arg1_reg}, ptr {msl_sym}, ptr {kname_sym}, ptr @axiom_fn_{gpu_fn})\n"
+                ));
+                Ok("0".into())
+            }
+            SsaTableOp::GpuApply2 {
+                table,
+                col_a,
+                col_b,
+                gpu_fn,
+                extra,
+            } => {
+                let gfn = self
+                    .fns
+                    .get(gpu_fn)
+                    .cloned()
+                    .ok_or_else(|| format!("codegen: unknown @gpu fn '{gpu_fn}'"))?;
+                let compiled = crate::backend::codegen_metal::compile_gpu_fn2_to_msl(&gfn)?;
+                if !self.metal_kernels.contains(&compiled.kernel_name) {
+                    self.metal_kernels.push(compiled.kernel_name.clone());
+                }
+                let msl_sym = self.intern_str(&compiled.msl_source);
+                let kname_sym = self.intern_str(&compiled.kernel_name);
+                let arg1_reg = match extra {
+                    Some(id) => get(id)?.reg,
+                    None => "0".into(),
+                };
+                let ptr_a = self.tmp();
+                let ptr_b = self.tmp();
+                let len = self.tmp();
+                ir.push_str(&format!(
+                    "  {ptr_a} = load ptr, ptr @tbl_{table}_col_{col_a}\n\
+                       {ptr_b} = load ptr, ptr @tbl_{table}_col_{col_b}\n\
+                       {len} = load i64, ptr @tbl_{table}_len\n\
+                       call void @axiom_gpu_run_custom_msl2(ptr {ptr_a}, ptr {ptr_b}, i64 {len}, i64 {arg1_reg}, ptr {msl_sym}, ptr {kname_sym}, ptr @axiom_fn_{gpu_fn})\n"
+                ));
+                Ok("0".into())
+            }
+        }
     }
 }

@@ -1215,6 +1215,24 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                                 _ => RAX,
                             };
                             emit_setcc(code, rd, cc);
+                            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                                // UCOMISD sets ZF=1,PF=1,CF=1 for unordered NaN:
+                                // Eq requires ZF=1 && PF=0; Ne requires ZF=0 || PF=1.
+                                code.extend_from_slice(&[
+                                    0x0f,
+                                    if *op == BinOp::Eq { 0x9b } else { 0x9a }, // SETNP / SETP CL
+                                    0xc1,
+                                    0x48,
+                                    0x0f,
+                                    0xb6,
+                                    0xc9, // MOVZX RCX, CL
+                                ]);
+                                if *op == BinOp::Eq {
+                                    emit_alu_rr(code, 0x21, rd, RCX); // AND rd, RCX
+                                } else {
+                                    emit_alu_rr(code, 0x09, rd, RCX); // OR rd, RCX
+                                }
+                            }
                             store_gpr(code, dst, rd);
                         }
                     }
@@ -1685,6 +1703,9 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
             return None;
         };
         if val_types.get(lhs) == Some(&SsaType::F64) || val_types.get(rhs) == Some(&SsaType::F64) {
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                return None; // NaN-safe Eq/Ne checks both ZF and PF
+            }
             let xn = mat_fpr(code, *lhs, 0, RAX)?;
             let xm = mat_fpr(code, *rhs, 1, RCX)?;
             return emit_fcmp_x86(code, *op, xn, xm);

@@ -25,9 +25,13 @@ use crate::ast::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 mod inline;
+mod lower;
 mod normalize;
 mod passes;
 mod reconstruct;
+pub mod simd;
+
+pub use simd::{detect_ssa_simd_loops, SsaSimdKind, SsaSimdLoop};
 
 use inline::inline_small_pure_fns;
 use reconstruct::reconstruct_ast_from_ssa;
@@ -72,6 +76,7 @@ pub enum SsaType {
     Str,
     Ptr(String),
     Unit,
+    Agg(TypeExpr),
 }
 
 impl SsaType {
@@ -89,6 +94,34 @@ impl SsaType {
         }
     }
 
+    pub fn from_type_expr_full(
+        ty: &TypeExpr,
+        structs: &BTreeSet<String>,
+        typestates: &BTreeSet<String>,
+    ) -> Self {
+        match ty {
+            TypeExpr::U64 => SsaType::U64,
+            TypeExpr::I64 => SsaType::I64,
+            TypeExpr::F64 => SsaType::F64,
+            TypeExpr::Bool => SsaType::Bool,
+            TypeExpr::Str => SsaType::Str,
+            TypeExpr::Unit => SsaType::Unit,
+            TypeExpr::Key(_) | TypeExpr::Typestate(_, _) | TypeExpr::Union(_) => {
+                SsaType::Agg(ty.clone())
+            }
+            TypeExpr::Named(n) => {
+                if structs.contains(n) || typestates.contains(n) {
+                    SsaType::Agg(TypeExpr::Named(n.clone()))
+                } else {
+                    SsaType::Ptr(n.clone())
+                }
+            }
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
+                Self::from_type_expr_full(inner, structs, typestates)
+            }
+        }
+    }
+
     pub fn to_type_expr(&self) -> TypeExpr {
         match self {
             SsaType::U64 => TypeExpr::U64,
@@ -98,6 +131,7 @@ impl SsaType {
             SsaType::Str => TypeExpr::Str,
             SsaType::Ptr(n) => TypeExpr::Named(n.clone()),
             SsaType::Unit => TypeExpr::Unit,
+            SsaType::Agg(ty) => ty.clone(),
         }
     }
 
@@ -110,8 +144,86 @@ impl SsaType {
             SsaType::Str => "str".into(),
             SsaType::Ptr(n) => format!("ptr<{}>", n),
             SsaType::Unit => "unit".into(),
+            SsaType::Agg(ty) => ty.display(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsaWorkerKind {
+    ParFor,
+    ParTask,
+    Spawn,
+}
+
+#[derive(Debug, Clone)]
+pub enum SsaTableOp {
+    Load {
+        table: String,
+        key: ValueId,
+        field: String,
+        ty: TypeExpr,
+    },
+    Store {
+        table: String,
+        key: ValueId,
+        field: String,
+        val: ValueId,
+        ty: TypeExpr,
+    },
+    Insert {
+        table: String,
+        args: Vec<ValueId>,
+    },
+    Len {
+        table: String,
+    },
+    Clear {
+        table: String,
+    },
+    Reserve {
+        table: String,
+        cap: ValueId,
+    },
+    FillSeq {
+        table: String,
+        n: ValueId,
+        start: ValueId,
+    },
+    Sum {
+        table: String,
+        col: String,
+    },
+    AddAll {
+        table: String,
+        col: String,
+        delta: ValueId,
+    },
+    MapGpu {
+        table: String,
+        col: String,
+        mul: ValueId,
+        add: ValueId,
+    },
+    MapReduceSumGpu {
+        table: String,
+        col: String,
+        mul: ValueId,
+        add: ValueId,
+    },
+    GpuApply {
+        table: String,
+        col: String,
+        gpu_fn: String,
+        extra: Option<ValueId>,
+    },
+    GpuApply2 {
+        table: String,
+        col_a: String,
+        col_b: String,
+        gpu_fn: String,
+        extra: Option<ValueId>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +295,96 @@ pub enum SsaOp {
     Crc32Byte {
         val: ValueId,
     },
+    // General full-SSA operations (no AST fallback needed in LLVM/ARM64/x86_64):
+    ConstUnit,
+    ParamPtr(usize, String),
+    FnAddr(String),
+    Alloca(TypeExpr),
+    Load {
+        ptr: ValueId,
+        ty: TypeExpr,
+    },
+    Store {
+        ptr: ValueId,
+        val: ValueId,
+    },
+    FieldAddr {
+        ptr: ValueId,
+        struct_name: String,
+        field_idx: usize,
+        field_ty: TypeExpr,
+    },
+    StructInit {
+        name: String,
+        fields: Vec<ValueId>,
+    },
+    FieldGet {
+        base: ValueId,
+        struct_name: String,
+        field_idx: usize,
+    },
+    VariantInit {
+        typestate: String,
+        variant_idx: usize,
+        fields: Vec<ValueId>,
+    },
+    VariantTag {
+        base: ValueId,
+        typestate: String,
+    },
+    VariantField {
+        base: ValueId,
+        typestate: String,
+        variant_idx: usize,
+        field_idx: usize,
+        field_ty: TypeExpr,
+    },
+    ExternCall {
+        callee: String,
+        args: Vec<ValueId>,
+        ret_ty: TypeExpr,
+    },
+    IntToBool(ValueId),
+    ByteToBool(ValueId),
+    BoxI64(ValueId),
+    UnboxI64 {
+        val: ValueId,
+        to_ty: TypeExpr,
+    },
+    Coerce {
+        val: ValueId,
+        to_ty: TypeExpr,
+    },
+    Print {
+        args: Vec<ValueId>,
+    },
+    Assert {
+        cond: ValueId,
+    },
+    Trap,
+    GlobalClockNow,
+    GlobalRandNext,
+    GlobalAuditRecord,
+    TableOp(SsaTableOp),
+    ParForCall {
+        start: ValueId,
+        end: ValueId,
+        worker: String,
+        captures: Vec<ValueId>,
+    },
+    ParallelCall {
+        workers: Vec<String>,
+        captures: Vec<ValueId>,
+    },
+    SpawnCall {
+        worker: String,
+        captures: Vec<ValueId>,
+    },
+    CtxLoad {
+        ctx_ptr: ValueId,
+        idx: usize,
+        ty: TypeExpr,
+    },
     // Pre-SSA memory ops eliminated completely by `mem2reg`!
     LoadVar(String),
     StoreVar(String, ValueId),
@@ -192,23 +394,33 @@ impl SsaOp {
     pub fn is_pure(&self) -> bool {
         match self {
             SsaOp::Param(_, _)
+            | SsaOp::ParamPtr(_, _)
             | SsaOp::ConstInt(_)
             | SsaOp::ConstFloat(_)
             | SsaOp::ConstBool(_)
             | SsaOp::ConstStr(_)
+            | SsaOp::ConstUnit
+            | SsaOp::FnAddr(_)
             | SsaOp::Copy(_)
             | SsaOp::UnaryOp { .. }
             | SsaOp::VecLen { .. }
             | SsaOp::Select { .. }
-            | SsaOp::Crc32Byte { .. } => true,
+            | SsaOp::Crc32Byte { .. }
+            | SsaOp::StructInit { .. }
+            | SsaOp::FieldGet { .. }
+            | SsaOp::VariantInit { .. }
+            | SsaOp::VariantTag { .. }
+            | SsaOp::VariantField { .. }
+            | SsaOp::IntToBool(_)
+            | SsaOp::ByteToBool(_)
+            | SsaOp::BoxI64(_)
+            | SsaOp::UnboxI64 { .. }
+            | SsaOp::Coerce { .. } => true,
             SsaOp::BinOp { op, .. } => !matches!(op, BinOp::Div | BinOp::Mod),
             SsaOp::Call { pure, .. } => *pure,
             SsaOp::MethodCall { pure, .. } => *pure,
             SsaOp::VecGet { .. } => true,
-            SsaOp::RuntimeCall { .. }
-            | SsaOp::VecSet { .. }
-            | SsaOp::LoadVar(_)
-            | SsaOp::StoreVar(_, _) => false,
+            _ => false,
         }
     }
 
@@ -258,6 +470,55 @@ impl SsaOp {
                 vec_val, idx, val, ..
             } => vec![*vec_val, *idx, *val],
             SsaOp::VecLen { vec_val, .. } => vec![*vec_val],
+            SsaOp::Load { ptr, .. }
+            | SsaOp::FieldAddr { ptr, .. }
+            | SsaOp::FieldGet { base: ptr, .. }
+            | SsaOp::VariantTag { base: ptr, .. }
+            | SsaOp::VariantField { base: ptr, .. }
+            | SsaOp::IntToBool(ptr)
+            | SsaOp::ByteToBool(ptr)
+            | SsaOp::BoxI64(ptr)
+            | SsaOp::UnboxI64 { val: ptr, .. }
+            | SsaOp::Coerce { val: ptr, .. }
+            | SsaOp::Assert { cond: ptr }
+            | SsaOp::CtxLoad { ctx_ptr: ptr, .. } => vec![*ptr],
+            SsaOp::Store { ptr, val } => vec![*ptr, *val],
+            SsaOp::StructInit { fields, .. }
+            | SsaOp::VariantInit { fields, .. }
+            | SsaOp::ExternCall { args: fields, .. }
+            | SsaOp::Print { args: fields }
+            | SsaOp::ParallelCall {
+                captures: fields, ..
+            }
+            | SsaOp::SpawnCall {
+                captures: fields, ..
+            } => fields.clone(),
+            SsaOp::ParForCall {
+                start,
+                end,
+                captures,
+                ..
+            } => {
+                let mut out = vec![*start, *end];
+                out.extend(captures.iter().copied());
+                out
+            }
+            SsaOp::TableOp(top) => match top {
+                SsaTableOp::Load { key, .. } => vec![*key],
+                SsaTableOp::Store { key, val, .. } => vec![*key, *val],
+                SsaTableOp::Insert { args, .. } => args.clone(),
+                SsaTableOp::Reserve { cap, .. } => vec![*cap],
+                SsaTableOp::FillSeq { n, start, .. } => vec![*n, *start],
+                SsaTableOp::AddAll { delta, .. } => vec![*delta],
+                SsaTableOp::MapGpu { mul, add, .. }
+                | SsaTableOp::MapReduceSumGpu { mul, add, .. } => vec![*mul, *add],
+                SsaTableOp::GpuApply { extra, .. } | SsaTableOp::GpuApply2 { extra, .. } => {
+                    extra.iter().copied().collect()
+                }
+                SsaTableOp::Len { .. } | SsaTableOp::Clear { .. } | SsaTableOp::Sum { .. } => {
+                    Vec::new()
+                }
+            },
             _ => Vec::new(),
         }
     }
@@ -318,6 +579,77 @@ impl SsaOp {
                 r(else_val);
             }
             SsaOp::Crc32Byte { val } => r(val),
+            SsaOp::Load { ptr, .. }
+            | SsaOp::FieldAddr { ptr, .. }
+            | SsaOp::FieldGet { base: ptr, .. }
+            | SsaOp::VariantTag { base: ptr, .. }
+            | SsaOp::VariantField { base: ptr, .. }
+            | SsaOp::IntToBool(ptr)
+            | SsaOp::ByteToBool(ptr)
+            | SsaOp::BoxI64(ptr)
+            | SsaOp::UnboxI64 { val: ptr, .. }
+            | SsaOp::Coerce { val: ptr, .. }
+            | SsaOp::Assert { cond: ptr }
+            | SsaOp::CtxLoad { ctx_ptr: ptr, .. } => r(ptr),
+            SsaOp::Store { ptr, val } => {
+                r(ptr);
+                r(val);
+            }
+            SsaOp::StructInit { fields, .. }
+            | SsaOp::VariantInit { fields, .. }
+            | SsaOp::ExternCall { args: fields, .. }
+            | SsaOp::Print { args: fields }
+            | SsaOp::ParallelCall {
+                captures: fields, ..
+            }
+            | SsaOp::SpawnCall {
+                captures: fields, ..
+            } => {
+                for v in fields {
+                    r(v);
+                }
+            }
+            SsaOp::ParForCall {
+                start,
+                end,
+                captures,
+                ..
+            } => {
+                r(start);
+                r(end);
+                for v in captures {
+                    r(v);
+                }
+            }
+            SsaOp::TableOp(top) => match top {
+                SsaTableOp::Load { key, .. } => r(key),
+                SsaTableOp::Store { key, val, .. } => {
+                    r(key);
+                    r(val);
+                }
+                SsaTableOp::Insert { args, .. } => {
+                    for v in args {
+                        r(v);
+                    }
+                }
+                SsaTableOp::Reserve { cap, .. } => r(cap),
+                SsaTableOp::FillSeq { n, start, .. } => {
+                    r(n);
+                    r(start);
+                }
+                SsaTableOp::AddAll { delta, .. } => r(delta),
+                SsaTableOp::MapGpu { mul, add, .. }
+                | SsaTableOp::MapReduceSumGpu { mul, add, .. } => {
+                    r(mul);
+                    r(add);
+                }
+                SsaTableOp::GpuApply { extra, .. } | SsaTableOp::GpuApply2 { extra, .. } => {
+                    if let Some(v) = extra {
+                        r(v);
+                    }
+                }
+                SsaTableOp::Len { .. } | SsaTableOp::Clear { .. } | SsaTableOp::Sum { .. } => {}
+            },
             _ => {}
         }
     }
@@ -403,6 +735,10 @@ pub struct SsaFn {
     pub modified: bool,
     pub has_early_return: bool,
     pub var_types: BTreeMap<String, SsaType>,
+    pub is_full_ssa: bool,
+    pub param_modes: Vec<ParamMode>,
+    pub proven_ops: BTreeSet<ValueId>,
+    pub worker_kind: Option<SsaWorkerKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -486,6 +822,17 @@ impl<'a> SsaLowering<'a> {
         let ssa = build_ssa_fn(&f, &self.sigs)?;
         ssa.verify_ssa().ok()?;
         Some(ssa)
+    }
+
+    /// Complete AST -> SSA IR lowering covering 100% of Axiom constructs (structs, enums,
+    /// unions, tables, mut params, strings, extern fn, concurrency, arena, match, etc.).
+    pub(crate) fn lower_full(
+        &self,
+        f: &FnDef,
+        proven_fn: bool,
+        par_counter: &mut usize,
+    ) -> Result<(SsaFn, Vec<SsaFn>), String> {
+        lower::lower_fn_to_full_ssa(f, self.module, proven_fn, par_counter)
     }
 }
 
@@ -1036,6 +1383,7 @@ fn format_ssa_op(op: &SsaOp) -> String {
         SsaOp::Crc32Byte { val } => format!("crc32.byte %v{}", val),
         SsaOp::LoadVar(n) => format!("load ${}", n),
         SsaOp::StoreVar(n, v) => format!("store ${}, %v{}", n, v),
+        other => format!("{:?}", other),
     }
 }
 
@@ -1048,20 +1396,165 @@ struct FnSigInfo {
     is_pure: bool,
 }
 
+fn expr_is_pure_for_dce(e: &Expr, pure_fns: &BTreeSet<String>) -> bool {
+    match e {
+        Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::BoolLit(_, _)
+        | Expr::StrLit(_, _)
+        | Expr::UnitLit(_)
+        | Expr::Var(_, _)
+        | Expr::Hole { .. } => true,
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Old(expr, _)
+        | Expr::Comptime { expr, .. }
+        | Expr::Try { expr, .. } => expr_is_pure_for_dce(expr, pure_fns),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_is_pure_for_dce(lhs, pure_fns) && expr_is_pure_for_dce(rhs, pure_fns)
+        }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => fields
+            .iter()
+            .all(|(_, v)| expr_is_pure_for_dce(v, pure_fns)),
+        Expr::Call { callee, args, .. } => {
+            pure_fns.contains(callee)
+                && args
+                    .iter()
+                    .all(|a| a.mode == ParamMode::Read && expr_is_pure_for_dce(&a.expr, pure_fns))
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            receiver == "Math"
+                && args
+                    .iter()
+                    .all(|a| a.mode == ParamMode::Read && expr_is_pure_for_dce(&a.expr, pure_fns))
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            expr_is_pure_for_dce(cond, pure_fns)
+                && block_is_pure_for_dce(then_blk, pure_fns)
+                && block_is_pure_for_dce(else_blk, pure_fns)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_is_pure_for_dce(scrutinee, pure_fns)
+                && arms.iter().all(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_none_or(|g| expr_is_pure_for_dce(g, pure_fns))
+                        && expr_is_pure_for_dce(&a.body, pure_fns)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn block_is_pure_for_dce(blk: &Block, pure_fns: &BTreeSet<String>) -> bool {
+    for s in &blk.stmts {
+        let ok = match s {
+            Stmt::Let { value, .. } => expr_is_pure_for_dce(value, pure_fns),
+            Stmt::Assign { target, value, .. } => {
+                matches!(target, LValue::Var(_, _) | LValue::Field { .. })
+                    && expr_is_pure_for_dce(value, pure_fns)
+            }
+            Stmt::Return { value, .. } => value
+                .as_ref()
+                .is_none_or(|v| expr_is_pure_for_dce(v, pure_fns)),
+            Stmt::ExprStmt { expr, .. } => expr_is_pure_for_dce(expr, pure_fns),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                expr_is_pure_for_dce(cond, pure_fns)
+                    && block_is_pure_for_dce(then_blk, pure_fns)
+                    && else_blk
+                        .as_ref()
+                        .is_none_or(|eb| block_is_pure_for_dce(eb, pure_fns))
+            }
+            Stmt::While { cond, body, .. } => {
+                expr_is_pure_for_dce(cond, pure_fns) && block_is_pure_for_dce(body, pure_fns)
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                expr_is_pure_for_dce(start, pure_fns)
+                    && expr_is_pure_for_dce(end, pure_fns)
+                    && block_is_pure_for_dce(body, pure_fns)
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    blk.tail
+        .as_deref()
+        .is_none_or(|t| expr_is_pure_for_dce(t, pure_fns))
+}
+
+/// Fixed-point computation of functions that are genuinely side-effect-free for SSA DCE:
+/// excludes destructors, drop glue, extern calls, runtime/handle calls, and mut/take params.
+pub(crate) fn compute_pure_fns(m: &Module) -> BTreeSet<String> {
+    let fns: Vec<&FnDef> = m
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) if f.type_params.is_empty() => Some(f),
+            _ => None,
+        })
+        .collect();
+    let mut pure: BTreeSet<String> = fns
+        .iter()
+        .filter(|f| {
+            let is_drop = f.name.ends_with("__drop") || f.name.starts_with("__ax_drop_glue_");
+            let has_mut_take_or_handle = f.params.iter().any(|p| {
+                p.mode != ParamMode::Read
+                    || matches!(
+                        &p.ty,
+                        TypeExpr::Named(n)
+                            if normalize::is_map(n)
+                                || matches!(n.as_str(), "Ptr" | "Ctx" | "Tensor")
+                                || n.starts_with("Channel")
+                    )
+            });
+            !is_drop && f.uses.is_empty() && f.fails.is_empty() && !has_mut_take_or_handle
+        })
+        .map(|f| f.name.clone())
+        .collect();
+    loop {
+        let mut changed = false;
+        for f in &fns {
+            if pure.contains(&f.name) && !block_is_pure_for_dce(&f.body, &pure) {
+                pure.remove(&f.name);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    pure
+}
+
 fn collect_fn_sigs(m: &Module) -> BTreeMap<String, FnSigInfo> {
+    let pure_fns = compute_pure_fns(m);
     let mut map = BTreeMap::new();
     for item in &m.items {
         if let Item::Fn(f) = item {
             if f.type_params.is_empty() {
-                let has_mut_or_take = f.params.iter().any(|p| {
-                    p.mode != ParamMode::Read
-                        || matches!(&p.ty,TypeExpr::Named(n) if normalize::is_map(n))
-                });
                 map.insert(
                     f.name.clone(),
                     FnSigInfo {
                         ret_ty: SsaType::from_type_expr(&f.ret_ty),
-                        is_pure: f.uses.is_empty() && f.fails.is_empty() && !has_mut_or_take,
+                        is_pure: pure_fns.contains(&f.name),
                     },
                 );
             }
@@ -1195,13 +1688,8 @@ fn expr_is_ssa_eligible(e: &Expr) -> bool {
                 "Console"
                     | "Gpu"
                     | "Tensor"
-                    | "KvCache"
-                    | "Gguf"
-                    | "HttpRouter"
-                    | "Tokenizer"
                     | "Net"
                     | "Fs"
-                    | "Json"
                     | "Str"
                     | "Time"
                     | "Map"
@@ -1308,7 +1796,23 @@ impl<'a> CfgBuilder<'a> {
                         return (Region::Seq(regions), None);
                     }
                     let (val, vty) = self.lower_expr(value);
-                    let final_ty = ty.as_ref().map(SsaType::from_type_expr).unwrap_or(vty);
+                    let final_ty = ty
+                        .as_ref()
+                        .map(SsaType::from_type_expr)
+                        .unwrap_or(vty.clone());
+                    // Cross-signedness or int/float coercions need explicit `SsaOp::Coerce` in Full-SSA
+                    if final_ty != vty
+                        && matches!(
+                            (&vty, &final_ty),
+                            (SsaType::U64, SsaType::I64)
+                                | (SsaType::I64, SsaType::U64)
+                                | (SsaType::F64, SsaType::U64 | SsaType::I64)
+                                | (SsaType::U64 | SsaType::I64, SsaType::F64)
+                        )
+                    {
+                        self.ok = false;
+                        return (Region::Seq(regions), None);
+                    }
                     self.var_types.insert(name.clone(), final_ty.clone());
                     self.emit(SsaType::Unit, SsaOp::StoreVar(name.clone(), val), *span);
                 }
@@ -1319,7 +1823,12 @@ impl<'a> CfgBuilder<'a> {
                     span,
                 } => {
                     let vty = self.var_types.get(name).cloned().unwrap_or(SsaType::U64);
-                    let (rhs, _) = self.lower_expr(value);
+                    let (rhs, rhs_ty) = self.lower_expr(value);
+                    if (vty == SsaType::F64) != (rhs_ty == SsaType::F64)
+                        || (vty == SsaType::U64 && rhs_ty == SsaType::I64)
+                    {
+                        self.ok = false;
+                    }
                     let final_val = match op {
                         AssignOp::Assign => rhs,
                         AssignOp::AddAssign | AssignOp::SubAssign => {
@@ -1560,7 +2069,13 @@ impl<'a> CfgBuilder<'a> {
                 let (v, vty) = self.lower_expr(expr);
                 let ty = match op {
                     UnaryOp::Not => SsaType::Bool,
-                    UnaryOp::Neg => vty,
+                    UnaryOp::Neg => {
+                        if vty == SsaType::F64 {
+                            SsaType::F64
+                        } else {
+                            SsaType::I64
+                        }
+                    }
                 };
                 (
                     self.emit(ty.clone(), SsaOp::UnaryOp { op: *op, val: v }, *span),
@@ -1570,6 +2085,10 @@ impl<'a> CfgBuilder<'a> {
             Expr::Binary { op, lhs, rhs, span } => {
                 let (l, lty) = self.lower_expr(lhs);
                 let (r, rty) = self.lower_expr(rhs);
+                // Bail out on mixed integer/float operations so Full-SSA emits exact u64/i64 <-> f64 coercions.
+                if (lty == SsaType::F64) != (rty == SsaType::F64) {
+                    self.ok = false;
+                }
                 let ty = match op {
                     BinOp::Eq
                     | BinOp::Ne
@@ -1674,7 +2193,10 @@ impl<'a> CfgBuilder<'a> {
                 let vec_val = self.emit(rty.clone(), SsaOp::LoadVar(receiver.clone()), *span);
                 match method.as_str() {
                     "get" | "get_unchecked" if args.len() == 1 => {
-                        let (idx, _) = self.lower_expr(&args[0].expr);
+                        let (idx, idx_ty) = self.lower_expr(&args[0].expr);
+                        if !matches!(idx_ty, SsaType::U64 | SsaType::I64) {
+                            self.ok = false;
+                        }
                         let id = self.emit(
                             elem_ty.clone(),
                             SsaOp::VecGet {
@@ -1688,8 +2210,11 @@ impl<'a> CfgBuilder<'a> {
                         (id, elem_ty)
                     }
                     "set" | "set_unchecked" if args.len() == 2 => {
-                        let (idx, _) = self.lower_expr(&args[0].expr);
-                        let (val, _) = self.lower_expr(&args[1].expr);
+                        let (idx, idx_ty) = self.lower_expr(&args[0].expr);
+                        let (val, val_ty) = self.lower_expr(&args[1].expr);
+                        if !matches!(idx_ty, SsaType::U64 | SsaType::I64) || val_ty != elem_ty {
+                            self.ok = false;
+                        }
                         let id = self.emit(
                             SsaType::Unit,
                             SsaOp::VecSet {
@@ -1715,10 +2240,14 @@ impl<'a> CfgBuilder<'a> {
                         (id, SsaType::U64)
                     }
                     _ => {
-                        let lowered_args: Vec<(ParamMode, ValueId)> = args
-                            .iter()
-                            .map(|a| (a.mode, self.lower_expr(&a.expr).0))
-                            .collect();
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        for a in args {
+                            let (v, ty) = self.lower_expr(&a.expr);
+                            if method == "push" && ty != elem_ty {
+                                self.ok = false;
+                            }
+                            lowered_args.push((a.mode, v));
+                        }
                         let ret_ty = match method.as_str() {
                             "sum" => elem_ty,
                             "pop" => elem_ty,
@@ -1798,6 +2327,10 @@ fn build_ssa_fn(f: &FnDef, fn_sigs: &BTreeMap<String, FnSigInfo>) -> Option<SsaF
         modified: false,
         has_early_return: b.has_early_return,
         var_types: b.var_types,
+        is_full_ssa: false,
+        param_modes: f.params.iter().map(|p| p.mode).collect(),
+        proven_ops: BTreeSet::new(),
+        worker_kind: None,
     };
     ssa.rebuild_cfg_edges();
     ssa.compute_dominators();

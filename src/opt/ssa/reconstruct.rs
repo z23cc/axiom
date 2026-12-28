@@ -351,6 +351,7 @@ impl<'a> ReconstructCtx<'a> {
                 | SsaOp::StoreVar(_, _)
                 | SsaOp::Select { .. }
                 | SsaOp::Crc32Byte { .. } => return None,
+                _ => return None,
             }
         }
         Some(())

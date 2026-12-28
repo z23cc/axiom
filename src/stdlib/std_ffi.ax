@@ -4,7 +4,7 @@ priv extern fn malloc(size: u64) -> Ptr;
 priv extern fn free(ptr: Ptr) -> unit;
 
 pub struct OwnedBuffer {
-    raw: Ptr,
+    priv raw: Ptr,
     size: u64,
 }
 

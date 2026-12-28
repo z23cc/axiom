@@ -37,9 +37,16 @@ impl Checker {
                     vty
                 };
                 self.require_drop_effects(&final_ty, f, *span);
-                if self.custom_drop(&final_ty).is_some()
-                    && (!matches!(value, Expr::StructLit { .. } | Expr::Call { .. })
-                        || env.contains_key(name))
+                let peeled_val = Self::peel_transparent_expr(value);
+                if self.type_needs_drop(&final_ty)
+                    && (!matches!(
+                        peeled_val,
+                        Expr::StructLit { .. }
+                            | Expr::Call { .. }
+                            | Expr::MethodCall { .. }
+                            | Expr::IfExpr { .. }
+                            | Expr::Match { .. }
+                    ) || env.contains_key(name))
                 {
                     self.error(
                         "DROP_ALIAS",
@@ -48,23 +55,26 @@ impl Checker {
                         "a Drop value needs a fresh owner; transfer it via take".into(),
                         vec![],
                     );
+                } else if matches!(peeled_val, Expr::FieldAccess { .. })
+                    && self.is_owned_heap_handle_ty(&final_ty)
+                {
+                    self.error(
+                        "DROP_ALIAS",
+                        &f.name,
+                        *span,
+                        "cannot alias an owned field out of its enclosing struct".into(),
+                        vec![],
+                    );
                 }
                 let linear = self.is_linear_type(&final_ty);
                 if self.arena_depth > 0 && self.is_heap_handle_ty(&final_ty) {
                     let src_depth = self.expr_arena_depth(value).max(self.arena_depth);
                     self.arena_vars.insert(name.clone(), src_depth);
                 }
-                env.insert(
-                    name.clone(),
-                    VarInfo {
-                        ty: final_ty,
-                        mutable: *mutable,
-                        linear,
-                        owned: true,
-                        moved: false,
-                        moved_line: None,
-                    },
-                );
+                let owned = !(self.is_owned_heap_handle_ty(&final_ty)
+                    && self.expr_may_borrow_handle(value, env));
+                let vi = self.new_var(final_ty, *mutable, linear, owned);
+                env.insert(name.clone(), vi);
             }
             Stmt::Assign {
                 target,
@@ -75,7 +85,7 @@ impl Checker {
                 let target_ty = match target {
                     LValue::Var(name, tspan) => {
                         if let Some(info) = env.get(name).cloned() {
-                            if self.custom_drop(&info.ty).is_some() {
+                            if self.type_needs_drop(&info.ty) {
                                 self.error(
                                     "DROP_OVERWRITE",
                                     &f.name,
@@ -148,7 +158,23 @@ impl Checker {
                                     )],
                                 );
                             }
-                            self.lookup_field_type(&info.ty, field, &f.name, *fspan)
+                            let fty = self.lookup_field_type(
+                                &info.ty,
+                                field,
+                                &f.name,
+                                &f.origin_module,
+                                *fspan,
+                            );
+                            if self.is_owned_heap_handle_ty(&fty) {
+                                self.error(
+                                    "DROP_OVERWRITE",
+                                    &f.name,
+                                    *fspan,
+                                    "cannot overwrite an owned field in place".into(),
+                                    vec![],
+                                );
+                            }
+                            fty
                         } else {
                             self.error(
                                 "UNKNOWN_VAR",
@@ -294,26 +320,53 @@ impl Checker {
                     Some(v) => self.check_expr(v, f, active_tier, env, Some(&f.ret_ty), false),
                     None => TypeExpr::Unit,
                 };
-                if let Some(Expr::Var(vn, vspan)) = value {
-                    if let Some(vinfo) = env.get(vn) {
-                        if !vinfo.owned && self.is_owned_heap_handle_ty(&vinfo.ty) {
-                            self.error(
-                                "MVS_BORROW_ESCAPE_RETURN",
-                                &f.name,
-                                *vspan,
-                                format!(
-                                    "cannot return borrowed handle '{}' ({}) from '{}'; ownership must be transferred via `take`",
-                                    vn,
-                                    vinfo.ty.display(),
-                                    f.name
-                                ),
-                                vec![format!(
-                                    "change parameter signature to `take {}: {}`",
-                                    vn,
-                                    vinfo.ty.display()
-                                )],
-                            );
+                if let Some(v) = value {
+                    let peeled_ret = Self::peel_transparent_expr(v);
+                    if let Expr::Var(vn, vspan) = peeled_ret {
+                        if let Some(vinfo) = env.get(vn) {
+                            if !vinfo.owned && self.is_owned_heap_handle_ty(&vinfo.ty) {
+                                self.error(
+                                    "MVS_BORROW_ESCAPE_RETURN",
+                                    &f.name,
+                                    *vspan,
+                                    format!(
+                                        "cannot return borrowed handle '{}' ({}) from '{}'; ownership must be transferred via `take`",
+                                        vn,
+                                        vinfo.ty.display(),
+                                        f.name
+                                    ),
+                                    vec![format!(
+                                        "change parameter signature to `take {}: {}`",
+                                        vn,
+                                        vinfo.ty.display()
+                                    )],
+                                );
+                            }
                         }
+                    } else if matches!(peeled_ret, Expr::FieldAccess { .. })
+                        && self.is_owned_heap_handle_ty(&rty)
+                    {
+                        self.error(
+                            "DROP_ALIAS",
+                            &f.name,
+                            *span,
+                            "cannot move an owned field out of its enclosing struct".into(),
+                            vec![],
+                        );
+                    } else if self.is_owned_heap_handle_ty(&rty)
+                        && self.expr_may_borrow_handle(v, env)
+                    {
+                        self.error(
+                            "MVS_BORROW_ESCAPE_RETURN",
+                            &f.name,
+                            *span,
+                            format!(
+                                "cannot return borrowed container element ({}) from '{}'",
+                                rty.display(),
+                                f.name
+                            ),
+                            vec![],
+                        );
                     }
                 }
                 if self.arena_depth > 0 && self.is_heap_handle_ty(&rty) {
@@ -383,22 +436,37 @@ impl Checker {
                         vec![],
                     );
                 }
+                let base_moved = self.moved_bindings.clone();
                 let mut then_env = env.clone();
+                self.moved_bindings = base_moved.clone();
                 self.check_block(then_blk, f, active_tier, &mut then_env, None);
+                let then_moved = self.moved_bindings.clone();
+
                 let mut else_env = env.clone();
+                self.moved_bindings = base_moved.clone();
                 if let Some(eb) = else_blk {
                     self.check_block(eb, f, active_tier, &mut else_env, None);
                 }
-                self.check_branch_moves(then_blk, f, env, &then_env);
-                if let Some(eb) = else_blk {
-                    self.check_branch_moves(eb, f, env, &else_env);
-                }
+                let else_moved = self.moved_bindings.clone();
+
                 let then_term = block_always_terminates(then_blk);
                 let else_term = else_blk.as_ref().is_some_and(block_always_terminates);
-                for (k, v) in env.iter_mut() {
-                    let tm = !then_term && then_env.get(k).is_some_and(|x| x.moved);
-                    let em = !else_term && else_env.get(k).is_some_and(|x| x.moved);
-                    v.moved |= tm || em || (then_term && else_term);
+                self.moved_bindings = base_moved;
+                if !then_term {
+                    for (bid, line) in &then_moved {
+                        self.moved_bindings.entry(*bid).or_insert(*line);
+                    }
+                }
+                if !else_term {
+                    for (bid, line) in &else_moved {
+                        self.moved_bindings.entry(*bid).or_insert(*line);
+                    }
+                }
+                self.sync_env_moved(env);
+                if then_term && else_term {
+                    for v in env.values_mut() {
+                        v.moved = true;
+                    }
                 }
             }
             Stmt::While {
@@ -408,6 +476,8 @@ impl Checker {
                 body,
                 ..
             } => {
+                let before_loop_env = env.clone();
+                let before_loop_moved = self.moved_bindings.clone();
                 let cty = self.check_expr(cond, f, active_tier, env, Some(&TypeExpr::Bool), false);
                 if cty != TypeExpr::Bool {
                     self.error(
@@ -419,6 +489,7 @@ impl Checker {
                     );
                 }
                 for inv in invariants {
+                    let saved = self.moved_bindings.clone();
                     self.check_expr(
                         inv,
                         f,
@@ -427,8 +498,10 @@ impl Checker {
                         Some(&TypeExpr::Bool),
                         true,
                     );
+                    self.moved_bindings = saved;
                 }
                 if let Some(dec) = decreases {
+                    let saved = self.moved_bindings.clone();
                     let dty = self.check_expr(
                         dec,
                         f,
@@ -437,6 +510,7 @@ impl Checker {
                         Some(&TypeExpr::U64),
                         true,
                     );
+                    self.moved_bindings = saved;
                     if !dty.is_numeric() {
                         self.error(
                             "TYPE_MISMATCH",
@@ -452,6 +526,15 @@ impl Checker {
                 }
                 let mut body_env = env.clone();
                 self.check_block(body, f, active_tier, &mut body_env, None);
+                let after_loop_moved = self.moved_bindings.clone();
+                self.check_loop_moves(
+                    body,
+                    f,
+                    &before_loop_env,
+                    &before_loop_moved,
+                    &after_loop_moved,
+                );
+                self.sync_env_moved(env);
             }
             Stmt::ForIn {
                 var, iter, body, ..
@@ -479,19 +562,14 @@ impl Checker {
                         TypeExpr::U64
                     }
                 };
+                let before_loop_moved = self.moved_bindings.clone();
                 let mut body_env = env.clone();
-                body_env.insert(
-                    var.clone(),
-                    VarInfo {
-                        ty: elem_ty,
-                        mutable: false,
-                        linear: false,
-                        owned: true,
-                        moved: false,
-                        moved_line: None,
-                    },
-                );
+                let vi = self.new_var(elem_ty, false, false, true);
+                body_env.insert(var.clone(), vi);
                 self.check_block(body, f, active_tier, &mut body_env, None);
+                let after_loop_moved = self.moved_bindings.clone();
+                self.check_loop_moves(body, f, env, &before_loop_moved, &after_loop_moved);
+                self.sync_env_moved(env);
             }
             Stmt::ForRange {
                 var,
@@ -511,19 +589,14 @@ impl Checker {
                         vec![],
                     );
                 }
+                let before_loop_moved = self.moved_bindings.clone();
                 let mut body_env = env.clone();
-                body_env.insert(
-                    var.clone(),
-                    VarInfo {
-                        ty: TypeExpr::U64,
-                        mutable: false,
-                        linear: false,
-                        owned: true,
-                        moved: false,
-                        moved_line: None,
-                    },
-                );
+                let vi = self.new_var(TypeExpr::U64, false, false, true);
+                body_env.insert(var.clone(), vi);
                 self.check_block(body, f, active_tier, &mut body_env, None);
+                let after_loop_moved = self.moved_bindings.clone();
+                self.check_loop_moves(body, f, env, &before_loop_moved, &after_loop_moved);
+                self.sync_env_moved(env);
             }
             Stmt::ParFor {
                 var,
@@ -549,17 +622,8 @@ impl Checker {
                 self.check_par_for_race_freedom(body, var, &outer_vars, &mut inner_vars, &f.name);
 
                 let mut body_env = env.clone();
-                body_env.insert(
-                    var.clone(),
-                    VarInfo {
-                        ty: TypeExpr::U64,
-                        mutable: false,
-                        linear: false,
-                        owned: true,
-                        moved: false,
-                        moved_line: None,
-                    },
-                );
+                let vi = self.new_var(TypeExpr::U64, false, false, true);
+                body_env.insert(var.clone(), vi);
                 self.check_block(body, f, active_tier, &mut body_env, None);
             }
             Stmt::Parallel { body, span } => {
@@ -622,10 +686,7 @@ impl Checker {
                 self.check_block(body, f, active_tier, &mut spawn_env, None);
                 // Any outer owned handle moved via `take v` into `spawn` is moved in the parent!
                 for tv in taken_outer {
-                    if let Some(vi) = env.get_mut(&tv) {
-                        vi.moved = true;
-                        vi.moved_line = Some(span.line);
-                    }
+                    self.mark_var_moved(env, &tv, span.line);
                 }
             }
             Stmt::Arena { body, .. } => {
@@ -635,9 +696,29 @@ impl Checker {
                 self.check_block(body, f, active_tier, &mut arena_env, None);
                 self.arena_depth -= 1;
                 self.arena_vars = saved_vars;
+                self.sync_env_moved(env);
             }
             Stmt::ExprStmt { expr, .. } => {
-                self.check_expr(expr, f, active_tier, env, None, false);
+                if let Expr::Match {
+                    scrutinee,
+                    arms,
+                    span,
+                } = expr
+                {
+                    self.check_match_expr(
+                        scrutinee,
+                        arms,
+                        *span,
+                        f,
+                        active_tier,
+                        env,
+                        None,
+                        false,
+                        true,
+                    );
+                } else {
+                    self.check_expr(expr, f, active_tier, env, None, false);
+                }
             }
         }
     }

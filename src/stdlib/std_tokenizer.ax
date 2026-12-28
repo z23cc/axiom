@@ -1,0 +1,36 @@
+module std_tokenizer
+
+priv extern fn axiom_tokenizer_new() -> Ptr uses {};
+priv extern fn axiom_tokenizer_drop(tk: Ptr) -> unit uses {};
+priv extern fn axiom_tokenizer_add_token(tk: Ptr, piece: str) -> u64 uses {};
+priv extern fn axiom_tokenizer_vocab_size(tk: Ptr) -> u64 uses {};
+priv extern fn axiom_tokenizer_encode(tk: Ptr, text: str) -> Vec uses {};
+priv extern fn axiom_tokenizer_decode(tk: Ptr, ids: Vec) -> str uses {};
+
+pub struct Tokenizer {
+    priv raw: Ptr,
+}
+
+impl Drop for Tokenizer {
+    fn drop(self) {
+        axiom_tokenizer_drop(self.raw);
+    }
+}
+
+impl Tokenizer {
+    pub fn new() -> Tokenizer {
+        Tokenizer { raw: sanitize(axiom_tokenizer_new()) }
+    }
+    pub fn add_token(self, piece: str) -> u64 {
+        sanitize(axiom_tokenizer_add_token(self.raw, piece))
+    }
+    pub fn vocab_size(self) -> u64 {
+        sanitize(axiom_tokenizer_vocab_size(self.raw))
+    }
+    pub fn encode(self, text: str) -> Vec {
+        sanitize(axiom_tokenizer_encode(self.raw, text))
+    }
+    pub fn decode(self, ids: Vec) -> str {
+        sanitize(axiom_tokenizer_decode(self.raw, ids))
+    }
+}

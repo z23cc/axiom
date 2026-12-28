@@ -8,6 +8,9 @@
 use std::ffi::c_void;
 
 extern "C" {
+    pub fn malloc(size: usize) -> *mut c_void;
+    pub fn free(ptr: *mut c_void);
+
     // Arena Vec
     pub fn axiom_vec_new() -> *mut c_void;
     pub fn axiom_vec_push(v: *mut c_void, val: u64);
@@ -362,6 +365,8 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_json_doc_has" => (axiom_json_doc_has as *const () as usize as u64, false),
         "axiom_json_doc_get_u64" => (axiom_json_doc_get_u64 as *const () as usize as u64, false),
         "axiom_json_doc_get_str" => (axiom_json_doc_get_str as *const () as usize as u64, false),
+        "malloc" => (malloc as *const () as usize as u64, false),
+        "free" => (free as *const () as usize as u64, false),
         "axiom_json_doc_get_bool" => (axiom_json_doc_get_bool as *const () as usize as u64, false),
         _ => return None,
     };

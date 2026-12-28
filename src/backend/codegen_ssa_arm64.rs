@@ -1689,20 +1689,36 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
 
     for (site, target) in b_patches {
         let to = *bb_offsets.get(&target)?;
+        let delta = (to as isize) - (site as isize);
+        if !(-(1 << 25)..(1 << 25)).contains(&delta) {
+            return None;
+        }
         words[site] = enc_b(site, to);
     }
     for (site, target, cc) in bcond_patches {
         let to = *bb_offsets.get(&target)?;
+        let delta = (to as isize) - (site as isize);
+        if !(-(1 << 18)..(1 << 18)).contains(&delta) {
+            return None;
+        }
         words[site] = enc_b_cond(site, to, cc);
     }
     for (site, target, rt) in cbz_patches {
         let to = *bb_offsets.get(&target)?;
+        let delta = (to as isize) - (site as isize);
+        if !(-(1 << 18)..(1 << 18)).contains(&delta) {
+            return None;
+        }
         words[site] = enc_cbz(rt, site, to);
     }
 
     // Emit out-of-line cold Vec OOB trap stubs at the tail of the function (zero I-cache pollution!)
     for (bhs_site, oob_addr, rv, ri, opt_rval) in cold_oobs {
         let stub_pos = words.len();
+        let delta = (stub_pos as isize) - (bhs_site as isize);
+        if !(-(1 << 18)..(1 << 18)).contains(&delta) {
+            return None;
+        }
         words[bhs_site] = enc_b_cond(bhs_site, stub_pos, COND_CS); // B.HS stub_pos
         if !has_calls && spill_frame == 0 {
             words.push(enc_sub_imm(31, 31, 16));

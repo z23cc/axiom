@@ -174,6 +174,7 @@ impl GenericMonoCtx {
                         FieldDef {
                             name: fd.name.clone(),
                             ty,
+                            is_priv: fd.is_priv,
                             span: fd.span,
                         }
                     })
@@ -182,6 +183,7 @@ impl GenericMonoCtx {
                     name: mangled.clone(),
                     type_params: Vec::new(),
                     fields,
+                    origin_module: sdef.origin_module.clone(),
                     span: sdef.span,
                 }));
                 self.instantiate_matching_impls(base, &norm_args, &mangled);
@@ -212,6 +214,7 @@ impl GenericMonoCtx {
                                 FieldDef {
                                     name: fd.name.clone(),
                                     ty,
+                                    is_priv: fd.is_priv,
                                     span: fd.span,
                                 }
                             })

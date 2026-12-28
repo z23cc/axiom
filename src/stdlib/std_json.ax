@@ -1,0 +1,59 @@
+module std_json
+
+priv extern fn axiom_json_parse(json: str) -> Ptr uses {};
+priv extern fn axiom_json_doc_drop(doc: Ptr) -> unit uses {};
+priv extern fn axiom_json_doc_is_valid(doc: Ptr) -> u64 uses {};
+priv extern fn axiom_json_doc_len(doc: Ptr) -> u64 uses {};
+priv extern fn axiom_json_doc_has(doc: Ptr, key: str) -> u64 uses {};
+priv extern fn axiom_json_doc_get_u64(doc: Ptr, key: str) -> u64 uses {};
+priv extern fn axiom_json_doc_get_str(doc: Ptr, key: str) -> str uses {};
+priv extern fn axiom_json_doc_get_bool(doc: Ptr, key: str) -> u64 uses {};
+priv extern fn axiom_json_get_u64(json: str, key: str) -> u64 uses {};
+priv extern fn axiom_json_get_str(json: str, key: str) -> str uses {};
+
+pub struct JsonDoc {
+    priv raw: Ptr,
+}
+
+impl Drop for JsonDoc {
+    fn drop(self) {
+        axiom_json_doc_drop(self.raw);
+    }
+}
+
+impl JsonDoc {
+    pub fn is_valid(self) -> bool {
+        sanitize(axiom_json_doc_is_valid(self.raw)) != 0
+    }
+    pub fn len(self) -> u64 {
+        sanitize(axiom_json_doc_len(self.raw))
+    }
+    pub fn has(self, key: str) -> bool {
+        sanitize(axiom_json_doc_has(self.raw, key)) != 0
+    }
+    pub fn get_u64(self, key: str) -> Tainted<u64> {
+        axiom_json_doc_get_u64(self.raw, key)
+    }
+    pub fn get_str(self, key: str) -> Tainted<str> {
+        axiom_json_doc_get_str(self.raw, key)
+    }
+    pub fn get_bool(self, key: str) -> bool {
+        sanitize(axiom_json_doc_get_bool(self.raw, key)) != 0
+    }
+}
+
+pub struct Json {
+    priv _unused: u64,
+}
+
+impl Json {
+    pub fn parse(json: str) -> JsonDoc {
+        JsonDoc { raw: sanitize(axiom_json_parse(json)) }
+    }
+    pub fn get_u64(json: str, key: str) -> Tainted<u64> {
+        axiom_json_get_u64(json, key)
+    }
+    pub fn get_str(json: str, key: str) -> Tainted<str> {
+        axiom_json_get_str(json, key)
+    }
+}

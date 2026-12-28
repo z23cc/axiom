@@ -114,6 +114,7 @@ pub fn lower_soa_struct_vecs(m: &mut Module) -> usize {
                 FieldDef {
                     name: c.col_suffix.clone(),
                     ty: TypeExpr::Named(vty.to_string()),
+                    is_priv: false,
                     span,
                 }
             })
@@ -122,6 +123,7 @@ pub fn lower_soa_struct_vecs(m: &mut Module) -> usize {
             name: soa_ret_struct_name(sname),
             type_params: Vec::new(),
             fields,
+            origin_module: None,
             span,
         }));
     }
@@ -583,14 +585,15 @@ fn build_soa_struct_read(
     unchecked: bool,
     span: Span,
     counter: &mut usize,
-    hoist: &mut Vec<Stmt>,
+    _hoist: &mut Vec<Stmt>,
 ) -> Expr {
+    let mut stmts = Vec::new();
     let idx_ref = match &idx_expr {
         Expr::Var(_, _) | Expr::IntLit(_, _) => idx_expr,
         _ => {
             *counter += 1;
             let idx_tmp = format!("__soa_idx_{}", *counter);
-            hoist.push(Stmt::Let {
+            stmts.push(Stmt::Let {
                 mutable: false,
                 name: idx_tmp.clone(),
                 ty: Some(TypeExpr::U64),
@@ -601,7 +604,7 @@ fn build_soa_struct_read(
         }
     };
     let get_method = if unchecked { "get_unchecked" } else { "get" };
-    build_nested_struct_lit(
+    let lit = build_nested_struct_lit(
         &layout.struct_name,
         all_structs,
         vname,
@@ -609,7 +612,33 @@ fn build_soa_struct_read(
         &idx_ref,
         get_method,
         span,
-    )
+    );
+    // Bind through `__soa_read_*` inside an inline block so `drop_pass` recognizes this as
+    // a borrowed container read (never a freshly constructed owner) without speculating past
+    // short-circuit or branch conditions.
+    *counter += 1;
+    let read_tmp = format!("__soa_read_{}", *counter);
+    stmts.push(Stmt::Let {
+        mutable: false,
+        name: read_tmp.clone(),
+        ty: Some(TypeExpr::Named(layout.struct_name.clone())),
+        value: lit,
+        span,
+    });
+    Expr::IfExpr {
+        cond: Box::new(Expr::BoolLit(true, span)),
+        then_blk: Block {
+            stmts,
+            tail: Some(Box::new(Expr::Var(read_tmp, span))),
+            span,
+        },
+        else_blk: Block {
+            stmts: Vec::new(),
+            tail: None,
+            span,
+        },
+        span,
+    }
 }
 
 fn build_soa_ret_pack(vname: &str, layout: &SoaStructLayout, span: Span) -> Expr {

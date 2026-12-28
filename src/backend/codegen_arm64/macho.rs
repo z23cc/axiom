@@ -109,11 +109,12 @@ impl Arm64Emitter {
         }
 
         // 4. LC_SEGMENT_64 __LINKEDIT (72 bytes)
+        let linkedit_vmsize = (super_len as u64).div_ceil(page_sz).max(1) * page_sz;
         put_u32le(&mut buf, 25);
         put_u32le(&mut buf, 72);
         put_padded(&mut buf, b"__LINKEDIT", 16);
         put_u64le(&mut buf, data_vmaddr + data_vmsize);
-        put_u64le(&mut buf, page_sz);
+        put_u64le(&mut buf, linkedit_vmsize);
         put_u64le(&mut buf, code_limit);
         put_u64le(&mut buf, super_len as u64);
         put_u32le(&mut buf, 1);

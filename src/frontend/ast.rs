@@ -106,6 +106,10 @@ pub struct ExternFnDef {
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
+    pub uses: Option<Vec<String>>,
+    pub trusted_stdlib: bool,
+    pub is_priv: bool,
+    pub origin_module: Option<String>,
     pub span: Span,
 }
 
@@ -134,6 +138,7 @@ impl Tier {
 pub struct FieldDef {
     pub name: String,
     pub ty: TypeExpr,
+    pub is_priv: bool,
     pub span: Span,
 }
 
@@ -142,6 +147,7 @@ pub struct StructDef {
     pub name: String,
     pub type_params: Vec<String>,
     pub fields: Vec<FieldDef>,
+    pub origin_module: Option<String>,
     pub span: Span,
 }
 
@@ -263,6 +269,8 @@ pub struct FnDef {
     pub tier: Tier,
     pub reactive: bool,
     pub memo: bool,
+    pub is_priv: bool,
+    pub origin_module: Option<String>,
     pub name: String,
     pub type_params: Vec<String>,
     pub type_bounds: Vec<(String, String)>, // (type_param, trait_name)
@@ -285,6 +293,25 @@ pub struct Block {
     pub span: Span,
 }
 
+pub(crate) fn expr_always_terminates(e: &Expr) -> bool {
+    let mut cur = e;
+    while let Expr::Sanitize { expr, .. }
+    | Expr::Declassify { expr, .. }
+    | Expr::Comptime { expr, .. } = cur
+    {
+        cur = expr;
+    }
+    match cur {
+        Expr::IfExpr {
+            then_blk, else_blk, ..
+        } => block_always_terminates(then_blk) && block_always_terminates(else_blk),
+        Expr::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| expr_always_terminates(&a.body))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn block_always_terminates(b: &Block) -> bool {
     for s in &b.stmts {
         match s {
@@ -296,10 +323,11 @@ pub(crate) fn block_always_terminates(b: &Block) -> bool {
             } if block_always_terminates(then_blk) && block_always_terminates(eb) => {
                 return true;
             }
+            Stmt::ExprStmt { expr, .. } if expr_always_terminates(expr) => return true,
             _ => {}
         }
     }
-    false
+    b.tail.as_deref().is_some_and(expr_always_terminates)
 }
 
 impl Block {
