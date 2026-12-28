@@ -1450,13 +1450,15 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                     if rn != RAX {
                         emit_mov_rr(code, RAX, rn);
                     }
-                    // Branchless 8-step IEEE 802.3 CRC32 (SHR sets CF -> CMOVC!)
+                    // Branchless 8-step IEEE 802.3 CRC32 (`TEST RDX, 1` AFTER `XOR` so flags are never clobbered!)
                     emit_mov_ri64(code, RCX, 0xEDB8_8320u64);
                     for _ in 0..8 {
-                        emit_sh_imm(code, 5, RAX, 1); // SHR RAX, 1 (CF = LSB)
-                        emit_mov_rr(code, RDX, RAX);
-                        emit_alu_rr(code, 0x31, RDX, RCX); // XOR RDX, 0xEDB88320
-                        emit_cmovcc(code, RAX, RDX, CC_B); // CMOVC RAX, RDX
+                        emit_mov_rr(code, RDX, RAX); // RDX = old crc
+                        emit_sh_imm(code, 5, RAX, 1); // RAX = crc >> 1
+                        emit_mov_rr(code, RSI, RAX); // RSI = crc >> 1
+                        emit_alu_rr(code, 0x31, RSI, RCX); // RSI = (crc >> 1) ^ 0xEDB88320
+                        code.extend_from_slice(&[0x48, 0xf7, 0xc2, 0x01, 0x00, 0x00, 0x00]); // TEST RDX, 1
+                        emit_cmovcc(code, RAX, RSI, CC_NE); // CMOVNE RAX, RSI
                     }
                     store_gpr(code, dst, RAX);
                 }
