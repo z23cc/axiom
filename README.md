@@ -5,7 +5,7 @@
 
 > **Human writes the Axioms (Intent, Boundaries, Policies). AI writes the Implementation. The Compiler Proves, Repairs, Splits & Accelerates the Rest.**
 
-**Axiom** is an experimental **AI-native, proof-carrying, multi-target programming language** (v0.6) designed to eliminate the structural bottlenecks of text-based systems and full-stack programming. Zero external Rust crate dependencies — built on pure Rust stdlib + native Z3, LLVM/Clang, Apple Metal, WebAssembly 1.0, and `libsqlite3`.
+**Axiom** is an experimental **AI-native, proof-carrying, self-hosting, multi-target programming language** (v0.7) designed to eliminate the structural bottlenecks of text-based systems and full-stack programming. Zero external Rust crate dependencies — built on pure Rust stdlib + native Z3, LLVM/Clang, Apple Metal, WebAssembly 1.0, and `libsqlite3`.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
@@ -13,6 +13,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
 ## Core Capabilities
 
+- **Stage-1 Self-Hosting Bootstrap (`bootstrap/axiomc.ax`)**: A complete 5-module compiler (`lexer.ax`, `parser.ax`, `verify.ax`, `codegen.ax`, `axiomc.ax`) written **100% in Axiom itself** using 10 zero-lifetime SoA columnar tables and Z3-proven lexer classifiers. Stage-0 compiles `bootstrap/axiomc.ax` to a native ARM64 binary `axiomc_stage1`, which lexes, parses, MVS-verifies, and compiles `.ax` programs into standalone LLVM 23 native executables!
 - **Zero-Lifetime Memory & Security Safety (Tier 0)**: Mutable Value Semantics (`x: T`, `mut x: T`, `take x: T`), compile-time aliasing rejection, affine/linear `typestate` state machines (preventing double-spend), explicit typed effects (`uses`/`fails`), static Information-Flow Security (`Secret<owner, T>`, `Tainted<T>`, `audit declassify`), and `@server`/`@client` tier boundary verification.
 - **Modular Interprocedural & Inductive Loop Z3 Proofs (Tier 1)**: Path-sensitive symbolic execution + SMT Array theory for `table` columns + **Hoare Inductive Loop Invariants** (`while cond invariant { ... }`). Automatically proves `u64` overflow/underflow safety, call-site preconditions, loops for all inputs, and `requires`/`ensures` postconditions (`old(...)`), returning structured minimal counterexamples on failure.
 - **Self-Verifying E-Graph Optimizer + GPU Kernel Fusion (`src/opt/egraph.rs`)**: Globally optimal algebraic simplification and multi-stage GPU pipeline fusion (`add_all` + `map_gpu` + `sum` → single-pass zero-copy `map_reduce_sum_gpu`), where **every rewrite is mathematically verified via Z3 Translation Validation** to eliminate compiler miscompilations.
@@ -52,7 +53,8 @@ src/
 runtime/
 ├── axiom_silicon.m            # Apple Silicon Metal GPU zero-copy Unified Memory + 16-way GCD SIMD runtime
 └── axiom_portable.c           # Portable C fallback runtime for Linux / non-macOS targets
-examples/                      # Proven billing, overflow counterexample, security demo, multi-file escrow, 10M-row GPU
+bootstrap/                 # Stage-1 self-hosted Axiom compiler written 100% in Axiom (lexer, parser, verify, codegen, axiomc)
+examples/                  # Proven billing, overflow counterexample, security demo, multi-file escrow, 10M-row GPU, bootstrap target
 bench/                         # Idiomatic Rust+SQL+TS and TypeScript reference stacks for objective comparison
 docs/DESIGN.md                 # Full Axiom language architecture specification
 ```
@@ -86,8 +88,13 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 ### Commands
 
 ```bash
-# Run all 26 end-to-end tests
+# Run all 27 end-to-end tests (including full Stage-0 -> Stage-1 self-hosting bootstrap!)
 cargo test -- --nocapture
+
+# Build Stage-1 self-hosted compiler (written in Axiom!) and use it to compile an Axiom program -> native binary
+cargo run --release -- build bootstrap/axiomc.ax -o /tmp/axiomc_stage1
+/tmp/axiomc_stage1 examples/bootstrap_target.ax /tmp/stage1_target.ll
+clang -O3 -Wno-override-module /tmp/stage1_target.ll -o /tmp/stage1_prog && /tmp/stage1_prog
 
 # Automatically infer & Z3-prove loop invariants from ZERO hand-written annotations
 cargo run --release -- fix examples/auto_invariant_loop.ax

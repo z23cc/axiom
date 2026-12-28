@@ -1,0 +1,219 @@
+module lexer
+
+// Self-Hosted Axiom Lexer (Stage-1 Bootstrap)
+// Stores the entire token stream in a zero-lifetime SoA columnar table!
+table Tokens {
+    kind: u64,
+    start: u64,
+    len: u64,
+    int_val: u64,
+}
+
+// Token Kind constants:
+//   1=module, 2=fn, 3=let, 4=mut, 5=if, 6=else, 7=while, 8=return, 9=true, 10=false, 11=import
+//   20=IDENT, 21=INT
+//   30=(, 31=), 32={, 33=}, 34=,, 35=:, 36=;, 37=->
+//   40=+, 41=-, 42=*, 43=/, 44=%
+//   50==, 51=+=, 52=-=
+//   60===, 61=!=, 62=<, 63=<=, 64=>, 65=>=
+//   70=&&, 71=||
+//   99=EOF
+
+// Z3-PROVEN ASCII character classifiers!
+fn is_digit(b: u64) -> bool
+    requires {
+        b <= 255,
+    }
+    ensures |ok| {
+        ok == (b >= 48 && b <= 57),
+    }
+{
+    b >= 48 && b <= 57
+}
+
+fn is_ident_start(b: u64) -> bool
+    requires {
+        b <= 255,
+    }
+    ensures |ok| {
+        ok == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95),
+    }
+{
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_ident_cont(b: u64) -> bool
+    requires {
+        b <= 255,
+    }
+    ensures |ok| {
+        ok == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95),
+    }
+{
+    is_ident_start(b) || is_digit(b)
+}
+
+fn is_space(b: u64) -> bool
+    requires {
+        b <= 255,
+    }
+    ensures |ok| {
+        ok == (b == 32 || b == 9 || b == 10 || b == 13),
+    }
+{
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn classify_keyword(src: str, start: u64, len: u64) -> u64 {
+    if Str.eq_slice(src, start, len, "module") {
+        return 1;
+    }
+    if Str.eq_slice(src, start, len, "fn") {
+        return 2;
+    }
+    if Str.eq_slice(src, start, len, "let") {
+        return 3;
+    }
+    if Str.eq_slice(src, start, len, "mut") {
+        return 4;
+    }
+    if Str.eq_slice(src, start, len, "if") {
+        return 5;
+    }
+    if Str.eq_slice(src, start, len, "else") {
+        return 6;
+    }
+    if Str.eq_slice(src, start, len, "while") {
+        return 7;
+    }
+    if Str.eq_slice(src, start, len, "return") {
+        return 8;
+    }
+    if Str.eq_slice(src, start, len, "true") {
+        return 9;
+    }
+    if Str.eq_slice(src, start, len, "false") {
+        return 10;
+    }
+    if Str.eq_slice(src, start, len, "import") {
+        return 11;
+    }
+    20
+}
+
+fn lex_source(src: str) -> u64
+    uses { Tokens }
+{
+    Tokens.clear();
+    let total = Str.len(src);
+    let mut i: u64 = 0;
+
+    while i < total {
+        let b = Str.byte_at(src, i);
+
+        // Skip whitespace
+        if is_space(b) {
+            i += 1;
+        } else if b == 47 && i + 1 < total && Str.byte_at(src, i + 1) == 47 {
+            // Skip `//` line comment
+            i += 2;
+            while i < total && Str.byte_at(src, i) != 10 {
+                i += 1;
+            }
+        } else if is_digit(b) {
+            let st = i;
+            let mut val: u64 = 0;
+            while i < total && (is_digit(Str.byte_at(src, i)) || Str.byte_at(src, i) == 95) {
+                let d = Str.byte_at(src, i);
+                if d != 95 {
+                    val = val * 10 + (d - 48);
+                }
+                i += 1;
+            }
+            let _t = Tokens.insert(21, st, i - st, val);
+        } else if is_ident_start(b) {
+            let st = i;
+            while i < total && is_ident_cont(Str.byte_at(src, i)) {
+                i += 1;
+            }
+            let ln = i - st;
+            let k = classify_keyword(src, st, ln);
+            let _t = Tokens.insert(k, st, ln, 0);
+        } else {
+            let mut next_b: u64 = 0;
+            if i + 1 < total {
+                next_b = Str.byte_at(src, i + 1);
+            }
+            // Two-char tokens
+            if b == 45 && next_b == 62 {
+                let _t = Tokens.insert(37, i, 2, 0);
+                i += 2;
+            } else if b == 61 && next_b == 61 {
+                let _t = Tokens.insert(60, i, 2, 0);
+                i += 2;
+            } else if b == 33 && next_b == 61 {
+                let _t = Tokens.insert(61, i, 2, 0);
+                i += 2;
+            } else if b == 60 && next_b == 61 {
+                let _t = Tokens.insert(63, i, 2, 0);
+                i += 2;
+            } else if b == 62 && next_b == 61 {
+                let _t = Tokens.insert(65, i, 2, 0);
+                i += 2;
+            } else if b == 43 && next_b == 61 {
+                let _t = Tokens.insert(51, i, 2, 0);
+                i += 2;
+            } else if b == 45 && next_b == 61 {
+                let _t = Tokens.insert(52, i, 2, 0);
+                i += 2;
+            } else if b == 38 && next_b == 38 {
+                let _t = Tokens.insert(70, i, 2, 0);
+                i += 2;
+            } else if b == 124 && next_b == 124 {
+                let _t = Tokens.insert(71, i, 2, 0);
+                i += 2;
+            } else {
+                // Single-char tokens
+                let mut sk: u64 = 0;
+                if b == 40 {
+                    sk = 30;
+                } else if b == 41 {
+                    sk = 31;
+                } else if b == 123 {
+                    sk = 32;
+                } else if b == 125 {
+                    sk = 33;
+                } else if b == 44 {
+                    sk = 34;
+                } else if b == 58 {
+                    sk = 35;
+                } else if b == 59 {
+                    sk = 36;
+                } else if b == 43 {
+                    sk = 40;
+                } else if b == 45 {
+                    sk = 41;
+                } else if b == 42 {
+                    sk = 42;
+                } else if b == 47 {
+                    sk = 43;
+                } else if b == 37 {
+                    sk = 44;
+                } else if b == 61 {
+                    sk = 50;
+                } else if b == 60 {
+                    sk = 62;
+                } else if b == 62 {
+                    sk = 64;
+                }
+                if sk != 0 {
+                    let _t = Tokens.insert(sk, i, 1, 0);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let _eof = Tokens.insert(99, total, 0, 0);
+    Tokens.len()
+}

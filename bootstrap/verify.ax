@@ -1,0 +1,164 @@
+module verify
+
+import lexer;
+import parser;
+
+// Self-Hosted Axiom Static Safety & MVS Checker (Stage-1 Bootstrap)
+// Checks:
+//   1. Undefined variable references
+//   2. MVS Immutability enforcement (cannot mutate non-`mut` bindings!)
+//   3. Callee existence & exact argument arity
+table SymTab {
+    fn_id: u64,
+    name_tok: u64,
+    is_mut: u64,
+    slot_id: u64,
+}
+
+table VerifyState {
+    errors: u64,
+    next_slot: u64,
+}
+
+fn sym_lookup(src: str, fn_id: u64, tok_idx: u64) -> u64
+    uses { Tokens, SymTab }
+{
+    let s1 = Tokens[tok_idx].start;
+    let l1 = Tokens[tok_idx].len;
+    let n = SymTab.len();
+    let mut i: u64 = 1;
+    while i < n {
+        if SymTab[i].fn_id == fn_id {
+            let nt = SymTab[i].name_tok;
+            if Str.slice_eq(src, s1, l1, Tokens[nt].start, Tokens[nt].len) {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+fn fn_lookup(src: str, tok_idx: u64) -> u64
+    uses { Tokens, Fns }
+{
+    let s1 = Tokens[tok_idx].start;
+    let l1 = Tokens[tok_idx].len;
+    let n = Fns.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let nt = Fns[i].name_tok;
+        if Str.slice_eq(src, s1, l1, Tokens[nt].start, Tokens[nt].len) {
+            return i + 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn verify_expr(src: str, fn_id: u64, node_id: u64)
+    uses { Tokens, AstNodes, ListItems, Fns, SymTab, VerifyState, Console }
+{
+    if node_id == 0 {
+        return;
+    }
+    let k = AstNodes[node_id].kind;
+    if k == 2 {
+        let tok = AstNodes[node_id].a;
+        if sym_lookup(src, fn_id, tok) == 0 {
+            VerifyState[0].errors += 1;
+            Console.print("Stage-1 Verify Error: undefined variable at byte", Tokens[tok].start);
+        }
+    } else if k == 3 {
+        verify_expr(src, fn_id, AstNodes[node_id].b);
+        verify_expr(src, fn_id, AstNodes[node_id].c);
+    } else if k == 4 {
+        let callee_tok = AstNodes[node_id].a;
+        let f_plus_1 = fn_lookup(src, callee_tok);
+        if f_plus_1 == 0 {
+            VerifyState[0].errors += 1;
+            Console.print("Stage-1 Verify Error: undefined function at byte", Tokens[callee_tok].start);
+        } else {
+            let target_fn = f_plus_1 - 1;
+            if Fns[target_fn].param_count != AstNodes[node_id].c {
+                VerifyState[0].errors += 1;
+                Console.print("Stage-1 Verify Error: arity mismatch at byte", Tokens[callee_tok].start);
+            }
+        }
+        let mut cur = AstNodes[node_id].b;
+        while cur != 0 {
+            verify_expr(src, fn_id, ListItems[cur].node_id);
+            cur = ListItems[cur].next;
+        }
+    }
+}
+
+fn verify_block(src: str, fn_id: u64, blk_id: u64)
+    uses { Tokens, AstNodes, ListItems, Fns, SymTab, VerifyState, Console }
+{
+    if blk_id == 0 {
+        return;
+    }
+    let mut cur = AstNodes[blk_id].a;
+    while cur != 0 {
+        let sid = ListItems[cur].node_id;
+        let sk = AstNodes[sid].kind;
+        if sk == 10 {
+            // STMT_LET
+            verify_expr(src, fn_id, AstNodes[sid].c);
+            let slot = VerifyState[0].next_slot;
+            VerifyState[0].next_slot = slot + 1;
+            let _sy = SymTab.insert(fn_id, AstNodes[sid].b, AstNodes[sid].a, slot);
+        } else if sk == 11 {
+            // STMT_ASSIGN: enforce MVS immutability!
+            let name_tok = AstNodes[sid].b;
+            let sym_idx = sym_lookup(src, fn_id, name_tok);
+            if sym_idx == 0 {
+                VerifyState[0].errors += 1;
+                Console.print("Stage-1 Verify Error: assign to undefined var at byte", Tokens[name_tok].start);
+            } else if SymTab[sym_idx].is_mut == 0 {
+                VerifyState[0].errors += 1;
+                Console.print("Stage-1 MVS Error: cannot mutate immutable binding at byte", Tokens[name_tok].start);
+            }
+            verify_expr(src, fn_id, AstNodes[sid].c);
+        } else if sk == 12 {
+            verify_expr(src, fn_id, AstNodes[sid].a);
+        } else if sk == 13 {
+            verify_expr(src, fn_id, AstNodes[sid].a);
+            verify_block(src, fn_id, AstNodes[sid].b);
+            verify_block(src, fn_id, AstNodes[sid].c);
+        } else if sk == 14 {
+            verify_expr(src, fn_id, AstNodes[sid].a);
+            verify_block(src, fn_id, AstNodes[sid].b);
+        } else if sk == 15 {
+            verify_expr(src, fn_id, AstNodes[sid].a);
+        }
+        cur = ListItems[cur].next;
+    }
+    verify_expr(src, fn_id, AstNodes[blk_id].b);
+}
+
+fn verify_all(src: str) -> u64
+    uses { Tokens, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, Console }
+{
+    SymTab.clear();
+    VerifyState.clear();
+    let _s0 = SymTab.insert(999999, 0, 0, 0);
+    let _vs = VerifyState.insert(0, 0);
+
+    let fn_count = Fns.len();
+    let mut fi: u64 = 0;
+    while fi < fn_count {
+        VerifyState[0].next_slot = 0;
+        let mut pcur = Fns[fi].param_head;
+        while pcur != 0 {
+            let slot = VerifyState[0].next_slot;
+            VerifyState[0].next_slot = slot + 1;
+            let _sy = SymTab.insert(fi, Params[pcur].name_tok, 0, slot);
+            pcur = Params[pcur].next;
+        }
+        verify_block(src, fi, Fns[fi].body_node);
+        fi += 1;
+    }
+    VerifyState[0].errors
+}

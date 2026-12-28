@@ -1,0 +1,392 @@
+module parser
+
+import lexer;
+
+// Self-Hosted Axiom Parser (Stage-1 Bootstrap)
+// Arena-allocated AST inside SoA columnar tables — zero pointers, zero lifetime annotations!
+table ParserState {
+    pos: u64,
+    errors: u64,
+}
+
+table AstNodes {
+    kind: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+table ListItems {
+    node_id: u64,
+    next: u64,
+}
+
+table Params {
+    name_tok: u64,
+    next: u64,
+}
+
+table Fns {
+    name_tok: u64,
+    param_head: u64,
+    param_count: u64,
+    body_node: u64,
+}
+
+fn init_parser()
+    uses { ParserState, AstNodes, ListItems, Params, Fns }
+{
+    ParserState.clear();
+    AstNodes.clear();
+    ListItems.clear();
+    Params.clear();
+    Fns.clear();
+    let _s = ParserState.insert(0, 0);
+    // Row 0 in arenas is sentinel NONE (0)
+    let _n0 = AstNodes.insert(0, 0, 0, 0);
+    let _l0 = ListItems.insert(0, 0);
+    let _p0 = Params.insert(0, 0);
+}
+
+fn p_pos() -> u64
+    uses { ParserState }
+{
+    ParserState[0].pos
+}
+
+fn peek_kind() -> u64
+    uses { Tokens, ParserState }
+{
+    let p = ParserState[0].pos;
+    if p >= Tokens.len() {
+        return 99;
+    }
+    Tokens[p].kind
+}
+
+fn peek_kind_n(offset: u64) -> u64
+    uses { Tokens, ParserState }
+{
+    let p = ParserState[0].pos + offset;
+    if p >= Tokens.len() {
+        return 99;
+    }
+    Tokens[p].kind
+}
+
+fn bump() -> u64
+    uses { Tokens, ParserState }
+{
+    let p = ParserState[0].pos;
+    if p + 1 < Tokens.len() {
+        ParserState[0].pos = p + 1;
+    }
+    p
+}
+
+fn eat(k: u64) -> bool
+    uses { Tokens, ParserState }
+{
+    if peek_kind() == k {
+        let _b = bump();
+        return true;
+    }
+    false
+}
+
+fn expect(k: u64) -> u64
+    uses { Tokens, ParserState }
+{
+    if peek_kind() == k {
+        return bump();
+    }
+    ParserState[0].errors += 1;
+    p_pos()
+}
+
+fn new_node(kind: u64, a: u64, b: u64, c: u64) -> u64
+    uses { AstNodes }
+{
+    let id = AstNodes.len();
+    let _k = AstNodes.insert(kind, a, b, c);
+    id
+}
+
+fn new_list_item(node_id: u64) -> u64
+    uses { ListItems }
+{
+    let id = ListItems.len();
+    let _k = ListItems.insert(node_id, 0);
+    id
+}
+
+fn parse_primary() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems }
+{
+    let k = peek_kind();
+    if k == 21 {
+        let t = bump();
+        return new_node(1, Tokens[t].int_val, 0, 0);
+    }
+    if k == 9 {
+        let _t = bump();
+        return new_node(1, 1, 0, 0);
+    }
+    if k == 10 {
+        let _t = bump();
+        return new_node(1, 0, 0, 0);
+    }
+    if k == 30 {
+        let _lp = bump();
+        let inner = parse_expr();
+        let _rp = expect(31);
+        return inner;
+    }
+    if k == 20 {
+        let name_t = bump();
+        // Function call `callee(arg0, arg1, ...)`
+        if eat(30) {
+            let mut head: u64 = 0;
+            let mut tail: u64 = 0;
+            let mut count: u64 = 0;
+            while peek_kind() != 31 && peek_kind() != 99 {
+                let arg_node = parse_expr();
+                let item_id = new_list_item(arg_node);
+                if head == 0 {
+                    head = item_id;
+                    tail = item_id;
+                } else {
+                    ListItems[tail].next = item_id;
+                    tail = item_id;
+                }
+                count += 1;
+                if !eat(34) {
+                    let _done = 0;
+                }
+            }
+            let _rp = expect(31);
+            return new_node(4, name_t, head, count);
+        }
+        return new_node(2, name_t, 0, 0);
+    }
+    ParserState[0].errors += 1;
+    let _skip = bump();
+    new_node(1, 0, 0, 0)
+}
+
+fn parse_mul() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems }
+{
+    let mut lhs = parse_primary();
+    while peek_kind() == 42 || peek_kind() == 43 || peek_kind() == 44 {
+        let op = peek_kind();
+        let _b = bump();
+        let rhs = parse_primary();
+        lhs = new_node(3, op, lhs, rhs);
+    }
+    lhs
+}
+
+fn parse_add() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems }
+{
+    let mut lhs = parse_mul();
+    while peek_kind() == 40 || peek_kind() == 41 {
+        let op = peek_kind();
+        let _b = bump();
+        let rhs = parse_mul();
+        lhs = new_node(3, op, lhs, rhs);
+    }
+    lhs
+}
+
+fn parse_cmp() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems }
+{
+    let mut lhs = parse_add();
+    while peek_kind() >= 60 && peek_kind() <= 65 {
+        let op = peek_kind();
+        let _b = bump();
+        let rhs = parse_add();
+        lhs = new_node(3, op, lhs, rhs);
+    }
+    lhs
+}
+
+fn parse_and() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems }
+{
+    let mut lhs = parse_cmp();
+    while peek_kind() == 70 {
+        let _b = bump();
+        let rhs = parse_cmp();
+        lhs = new_node(3, 70, lhs, rhs);
+    }
+    lhs
+}
+
+fn parse_expr() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems }
+{
+    let mut lhs = parse_and();
+    while peek_kind() == 71 {
+        let _b = bump();
+        let rhs = parse_and();
+        lhs = new_node(3, 71, lhs, rhs);
+    }
+    lhs
+}
+
+fn parse_if_stmt() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems }
+{
+    let _kw = expect(5);
+    let cond = parse_expr();
+    let then_blk = parse_block();
+    let mut else_blk: u64 = 0;
+    if eat(6) {
+        if peek_kind() == 5 {
+            let nested = parse_if_stmt();
+            let item = new_list_item(nested);
+            else_blk = new_node(20, item, 0, 0);
+        } else {
+            else_blk = parse_block();
+        }
+    }
+    new_node(13, cond, then_blk, else_blk)
+}
+
+fn parse_block() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems }
+{
+    let _lb = expect(32);
+    let mut head: u64 = 0;
+    let mut tail: u64 = 0;
+    let mut tail_expr: u64 = 0;
+
+    while peek_kind() != 33 && peek_kind() != 99 {
+        let k = peek_kind();
+        let mut stmt_node: u64 = 0;
+
+        if k == 3 {
+            // `let [mut] name [: type] = expr;`
+            let _lk = bump();
+            let mut is_mut: u64 = 0;
+            if eat(4) {
+                is_mut = 1;
+            }
+            let name_t = expect(20);
+            if eat(35) {
+                let _ty = expect(20);
+            }
+            let _eq = expect(50);
+            let val = parse_expr();
+            let _sc = expect(36);
+            stmt_node = new_node(10, is_mut, name_t, val);
+        } else if k == 8 {
+            // `return expr;`
+            let _rk = bump();
+            let mut val: u64 = 0;
+            if peek_kind() != 36 {
+                val = parse_expr();
+            }
+            let _sc = expect(36);
+            stmt_node = new_node(12, val, 0, 0);
+        } else if k == 5 {
+            stmt_node = parse_if_stmt();
+        } else if k == 7 {
+            // `while cond { ... }`
+            let _wk = bump();
+            let cond = parse_expr();
+            let body = parse_block();
+            stmt_node = new_node(14, cond, body, 0);
+        } else if k == 20 && (peek_kind_n(1) == 50 || peek_kind_n(1) == 51 || peek_kind_n(1) == 52) {
+            // Assignment `x = expr;` | `x += expr;` | `x -= expr;`
+            let name_t = bump();
+            let op_k = peek_kind();
+            let _op = bump();
+            let val = parse_expr();
+            let _sc = expect(36);
+            stmt_node = new_node(11, op_k, name_t, val);
+        } else {
+            let e = parse_expr();
+            if eat(36) {
+                stmt_node = new_node(15, e, 0, 0);
+            } else {
+                tail_expr = e;
+            }
+        }
+
+        if stmt_node != 0 {
+            let item = new_list_item(stmt_node);
+            if head == 0 {
+                head = item;
+                tail = item;
+            } else {
+                ListItems[tail].next = item;
+                tail = item;
+            }
+        }
+    }
+
+    let _rb = expect(33);
+    new_node(20, head, tail_expr, 0)
+}
+
+fn parse_fn_def() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns }
+{
+    let _fk = expect(2);
+    let name_t = expect(20);
+    let _lp = expect(30);
+    let mut p_head: u64 = 0;
+    let mut p_tail: u64 = 0;
+    let mut p_count: u64 = 0;
+    while peek_kind() != 31 && peek_kind() != 99 {
+        let pn = expect(20);
+        let _col = expect(35);
+        let _pt = expect(20);
+        let pid = Params.len();
+        let _pk = Params.insert(pn, 0);
+        if p_head == 0 {
+            p_head = pid;
+            p_tail = pid;
+        } else {
+            Params[p_tail].next = pid;
+            p_tail = pid;
+        }
+        p_count += 1;
+        let _c = eat(34);
+    }
+    let _rp = expect(31);
+    if eat(37) {
+        let _rt = expect(20);
+    }
+    let body = parse_block();
+    let fid = Fns.len();
+    let _fk2 = Fns.insert(name_t, p_head, p_count, body);
+    fid
+}
+
+fn parse_all() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns }
+{
+    init_parser();
+    if eat(1) {
+        let _mn = expect(20);
+        let _sc = eat(36);
+    }
+    while eat(11) {
+        let _imp = expect(20);
+        let _sc = eat(36);
+    }
+    while peek_kind() != 99 {
+        if peek_kind() == 2 {
+            let _fid = parse_fn_def();
+        } else {
+            ParserState[0].errors += 1;
+            let _skip = bump();
+        }
+    }
+    ParserState[0].errors
+}

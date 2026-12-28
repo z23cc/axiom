@@ -1260,6 +1260,48 @@ impl Checker {
                             _ => TypeExpr::U64,
                         }
                     }
+                    "Str" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        match method.as_str() {
+                            "len" | "byte_at" => TypeExpr::U64,
+                            "eq_slice" | "slice_eq" => TypeExpr::Bool,
+                            _ => TypeExpr::U64,
+                        }
+                    }
+                    "Io" => {
+                        self.require_effect("Io", f, *span);
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        match method.as_str() {
+                            "argc" => TypeExpr::U64,
+                            "arg" | "read_file" => TypeExpr::Str,
+                            _ => TypeExpr::Unit,
+                        }
+                    }
+                    "Out" => {
+                        self.require_effect("Out", f, *span);
+                        for a in args {
+                            let aty =
+                                self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                            if aty.is_secret() {
+                                self.error(
+                                    "INFO_FLOW_SECRET_LEAK",
+                                    &f.name,
+                                    a.span,
+                                    "cannot emit Secret value into Out buffer".into(),
+                                    vec![],
+                                );
+                            }
+                        }
+                        match method.as_str() {
+                            "len" => TypeExpr::U64,
+                            "write_file" => TypeExpr::Bool,
+                            _ => TypeExpr::Unit,
+                        }
+                    }
                     "Console" | "AuditLog" => {
                         self.require_effect(receiver, f, *span);
                         for a in args {
@@ -1386,9 +1428,8 @@ impl Checker {
                                 "insert" => TypeExpr::Key(other.into()),
                                 "len" | "sum" | "map_reduce_sum_gpu" => TypeExpr::U64,
                                 "exists" => TypeExpr::Bool,
-                                "reserve" | "fill_seq" | "add_all" | "map_gpu" | "gpu_apply" => {
-                                    TypeExpr::Unit
-                                }
+                                "reserve" | "fill_seq" | "add_all" | "map_gpu" | "gpu_apply"
+                                | "clear" => TypeExpr::Unit,
                                 _ => TypeExpr::Unit,
                             }
                         } else {

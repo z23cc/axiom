@@ -107,6 +107,8 @@ pub struct VirtualWorld {
     pub tables: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
     pub audit_log: Vec<String>,
     pub console_out: Vec<String>,
+    pub out_buf: String,
+    pub cli_args: Vec<String>,
     pub steps: usize,
     pub max_steps: usize,
 }
@@ -124,6 +126,8 @@ impl VirtualWorld {
             tables: BTreeMap::new(),
             audit_log: Vec::new(),
             console_out: Vec::new(),
+            out_buf: String::new(),
+            cli_args: Vec::new(),
             steps: 0,
             max_steps: 50_000,
         }
@@ -693,6 +697,122 @@ impl<'a> Interpreter<'a> {
                     eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
                 }
                 match (receiver.as_str(), method.as_str()) {
+                    ("Str", "len") => {
+                        let s = match eval_args.first() {
+                            Some(Value::Str(s)) => s.len() as u64,
+                            _ => 0,
+                        };
+                        Ok(Value::U64(s))
+                    }
+                    ("Str", "byte_at") => {
+                        let b = match (eval_args.first(), eval_args.get(1)) {
+                            (Some(Value::Str(s)), Some(v)) => {
+                                let idx = v.as_i128().unwrap_or(0) as usize;
+                                s.as_bytes().get(idx).copied().unwrap_or(0) as u64
+                            }
+                            _ => 0,
+                        };
+                        Ok(Value::U64(b))
+                    }
+                    ("Str", "eq_slice") => {
+                        let ok = match (
+                            eval_args.first(),
+                            eval_args.get(1),
+                            eval_args.get(2),
+                            eval_args.get(3),
+                        ) {
+                            (Some(Value::Str(src)), Some(st), Some(ln), Some(Value::Str(lit))) => {
+                                let s = st.as_i128().unwrap_or(0) as usize;
+                                let l = ln.as_i128().unwrap_or(0) as usize;
+                                src.as_bytes()
+                                    .get(s..s.saturating_add(l))
+                                    .map(|sl| sl == lit.as_bytes())
+                                    .unwrap_or(false)
+                            }
+                            _ => false,
+                        };
+                        Ok(Value::Bool(ok))
+                    }
+                    ("Str", "slice_eq") => {
+                        let ok = match (
+                            eval_args.first(),
+                            eval_args.get(1),
+                            eval_args.get(2),
+                            eval_args.get(3),
+                            eval_args.get(4),
+                        ) {
+                            (Some(Value::Str(src)), Some(s1), Some(l1), Some(s2), Some(l2)) => {
+                                let a = s1.as_i128().unwrap_or(0) as usize;
+                                let al = l1.as_i128().unwrap_or(0) as usize;
+                                let b = s2.as_i128().unwrap_or(0) as usize;
+                                let bl = l2.as_i128().unwrap_or(0) as usize;
+                                match (
+                                    src.as_bytes().get(a..a.saturating_add(al)),
+                                    src.as_bytes().get(b..b.saturating_add(bl)),
+                                ) {
+                                    (Some(x), Some(y)) => x == y,
+                                    _ => false,
+                                }
+                            }
+                            _ => false,
+                        };
+                        Ok(Value::Bool(ok))
+                    }
+                    ("Io", "argc") => Ok(Value::U64(self.world.cli_args.len() as u64)),
+                    ("Io", "arg") => {
+                        let idx = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                        Ok(Value::Str(
+                            self.world.cli_args.get(idx).cloned().unwrap_or_default(),
+                        ))
+                    }
+                    ("Io", "read_file") => {
+                        let p = match eval_args.first() {
+                            Some(Value::Str(s)) => s.as_str(),
+                            _ => "",
+                        };
+                        Ok(Value::Str(std::fs::read_to_string(p).unwrap_or_default()))
+                    }
+                    ("Out", "reset") => {
+                        self.world.out_buf.clear();
+                        Ok(Value::Unit)
+                    }
+                    ("Out", "str") => {
+                        if let Some(Value::Str(s)) = eval_args.first() {
+                            self.world.out_buf.push_str(s);
+                        }
+                        Ok(Value::Unit)
+                    }
+                    ("Out", "u64") => {
+                        let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                        self.world.out_buf.push_str(&v.to_string());
+                        Ok(Value::Unit)
+                    }
+                    ("Out", "slice") => {
+                        if let (Some(Value::Str(src)), Some(st), Some(ln)) =
+                            (eval_args.first(), eval_args.get(1), eval_args.get(2))
+                        {
+                            let s = st.as_i128().unwrap_or(0) as usize;
+                            let l = ln.as_i128().unwrap_or(0) as usize;
+                            if let Some(sub) = src.get(s..s.saturating_add(l)) {
+                                self.world.out_buf.push_str(sub);
+                            }
+                        }
+                        Ok(Value::Unit)
+                    }
+                    ("Out", "len") => Ok(Value::U64(self.world.out_buf.len() as u64)),
+                    ("Out", "write_file") => {
+                        let ok = match eval_args.first() {
+                            Some(Value::Str(p)) => std::fs::write(p, &self.world.out_buf).is_ok(),
+                            _ => false,
+                        };
+                        Ok(Value::Bool(ok))
+                    }
+                    (tbl, "clear") if self.tables_def.contains_key(tbl) => {
+                        if let Some(rows) = self.world.tables.get_mut(tbl) {
+                            rows.clear();
+                        }
+                        Ok(Value::Unit)
+                    }
                     ("Clock", "now") => Ok(Value::U64(self.world.now())),
                     ("Clock", "elapsed_us") => Ok(Value::U64(self.world.now())),
                     ("Net", "node_id") => Ok(Value::U64(self.world.node_id)),

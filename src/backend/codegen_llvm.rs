@@ -146,11 +146,12 @@ pub fn emit_llvm_ir_full(
         body_ir.push('\n');
     }
 
-    // 4. Emit C entry point `main()` if Axiom module defines `fn main()`
+    // 4. Emit C entry point `main(argc, argv)` if Axiom module defines `fn main()`
     if has_main {
         let main_f = &cg.fns["main"];
         let ret_ty = cg.llvm_ty(&main_f.ret_ty);
-        body_ir.push_str("define i32 @main() {\nentry:\n");
+        body_ir.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
+        body_ir.push_str("  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n");
         if ret_ty == "i64" {
             body_ir.push_str("  %res = call i64 @axiom_fn_main()\n");
             body_ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_ret_u64, i64 %res)\n");
@@ -184,6 +185,20 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare void @axiom_gpu_map_u64(ptr, i64, i64, i64)\n");
     header.push_str("declare i64 @axiom_gpu_map_reduce_sum_u64(ptr, i64, i64, i64)\n");
     header.push_str("declare void @axiom_gpu_run_custom_msl(ptr, i64, i64, ptr, ptr, ptr)\n");
+    header.push_str("declare void @axiom_io_set_args(i32, ptr)\n");
+    header.push_str("declare i64 @axiom_io_argc()\n");
+    header.push_str("declare ptr @axiom_io_arg(i64)\n");
+    header.push_str("declare ptr @axiom_io_read_file(ptr)\n");
+    header.push_str("declare i64 @axiom_str_len(ptr)\n");
+    header.push_str("declare i64 @axiom_str_byte_at(ptr, i64)\n");
+    header.push_str("declare i8 @axiom_str_eq_slice(ptr, i64, i64, ptr)\n");
+    header.push_str("declare i8 @axiom_str_slice_eq(ptr, i64, i64, i64, i64)\n");
+    header.push_str("declare void @axiom_out_reset()\n");
+    header.push_str("declare void @axiom_out_str(ptr)\n");
+    header.push_str("declare void @axiom_out_u64(i64)\n");
+    header.push_str("declare void @axiom_out_slice(ptr, i64, i64)\n");
+    header.push_str("declare i64 @axiom_out_len()\n");
+    header.push_str("declare i8 @axiom_out_write_file(ptr)\n");
     for ef in extern_fns.values() {
         let p_tys: Vec<String> = ef.params.iter().map(|p| cg.llvm_ty(&p.ty)).collect();
         header.push_str(&format!(
@@ -1254,6 +1269,163 @@ impl LlvmCodegen {
                     Ok(LlvmVal {
                         reg: out,
                         ty: TypeExpr::U64,
+                    })
+                }
+                ("Str", "len") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_str_len(ptr {})\n",
+                        out, s.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Str", "byte_at") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let i = self.emit_expr(&args[1].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_str_byte_at(ptr {}, i64 {})\n",
+                        out, s.reg, i.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Str", "eq_slice") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let st = self.emit_expr(&args[1].expr, env, ir)?;
+                    let ln = self.emit_expr(&args[2].expr, env, ir)?;
+                    let lit = self.emit_expr(&args[3].expr, env, ir)?;
+                    let raw = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i8 @axiom_str_eq_slice(ptr {}, i64 {}, i64 {}, ptr {})\n\
+                           {} = icmp ne i8 {}, 0\n",
+                        raw, s.reg, st.reg, ln.reg, lit.reg, out, raw
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Bool,
+                    })
+                }
+                ("Str", "slice_eq") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let s1 = self.emit_expr(&args[1].expr, env, ir)?;
+                    let l1 = self.emit_expr(&args[2].expr, env, ir)?;
+                    let s2 = self.emit_expr(&args[3].expr, env, ir)?;
+                    let l2 = self.emit_expr(&args[4].expr, env, ir)?;
+                    let raw = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i8 @axiom_str_slice_eq(ptr {}, i64 {}, i64 {}, i64 {}, i64 {})\n\
+                           {} = icmp ne i8 {}, 0\n",
+                        raw, s.reg, s1.reg, l1.reg, s2.reg, l2.reg, out, raw
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Bool,
+                    })
+                }
+                ("Io", "argc") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @axiom_io_argc()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Io", "arg") => {
+                    let idx = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_io_arg(i64 {})\n",
+                        out, idx.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Str,
+                    })
+                }
+                ("Io", "read_file") => {
+                    let p = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_io_read_file(ptr {})\n",
+                        out, p.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Str,
+                    })
+                }
+                ("Out", "reset") => {
+                    ir.push_str("  call void @axiom_out_reset()\n");
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                ("Out", "str") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    ir.push_str(&format!("  call void @axiom_out_str(ptr {})\n", s.reg));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                ("Out", "u64") => {
+                    let v = self.emit_expr(&args[0].expr, env, ir)?;
+                    ir.push_str(&format!("  call void @axiom_out_u64(i64 {})\n", v.reg));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                ("Out", "slice") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let st = self.emit_expr(&args[1].expr, env, ir)?;
+                    let ln = self.emit_expr(&args[2].expr, env, ir)?;
+                    ir.push_str(&format!(
+                        "  call void @axiom_out_slice(ptr {}, i64 {}, i64 {})\n",
+                        s.reg, st.reg, ln.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                ("Out", "len") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @axiom_out_len()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Out", "write_file") => {
+                    let p = self.emit_expr(&args[0].expr, env, ir)?;
+                    let raw = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i8 @axiom_out_write_file(ptr {})\n\
+                           {} = icmp ne i8 {}, 0\n",
+                        raw, p.reg, out, raw
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Bool,
+                    })
+                }
+                (tbl, "clear") if self.tables.contains_key(tbl) => {
+                    ir.push_str(&format!("  store i64 0, ptr @tbl_{}_len\n", tbl));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
                     })
                 }
                 ("Rand", "next_u64") => {

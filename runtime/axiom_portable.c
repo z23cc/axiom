@@ -1,5 +1,6 @@
 // Portable C runtime fallback for non-macOS targets (Linux / x86_64 / aarch64 CI)
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -80,4 +81,126 @@ void axiom_gpu_run_custom_msl(
     for (uint64_t i = 0; i < len; i++) {
         col[i] = fallback(col[i], arg1);
     }
+}
+
+static int g_axiom_argc = 0;
+static char** g_axiom_argv = NULL;
+
+void axiom_io_set_args(int argc, char** argv) {
+    g_axiom_argc = argc;
+    g_axiom_argv = argv;
+}
+
+uint64_t axiom_io_argc(void) {
+    return (uint64_t)g_axiom_argc;
+}
+
+const char* axiom_io_arg(uint64_t idx) {
+    if (g_axiom_argv == NULL || idx >= (uint64_t)g_axiom_argc) return "";
+    return g_axiom_argv[idx];
+}
+
+const char* axiom_io_read_file(const char* path) {
+    if (!path) return "";
+    FILE* f = fopen(path, "rb");
+    if (!f) return "";
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return ""; }
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return ""; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+uint64_t axiom_str_len(const char* s) {
+    return s ? (uint64_t)strlen(s) : 0;
+}
+
+uint64_t axiom_str_byte_at(const char* s, uint64_t idx) {
+    if (!s) return 0;
+    size_t n = strlen(s);
+    if (idx >= n) return 0;
+    return (uint64_t)(unsigned char)s[idx];
+}
+
+int8_t axiom_str_eq_slice(const char* src, uint64_t start, uint64_t len, const char* lit) {
+    if (!src || !lit) return 0;
+    size_t slen = strlen(src);
+    size_t llen = strlen(lit);
+    if (len != llen || start + len > slen) return 0;
+    return memcmp(src + start, lit, (size_t)len) == 0 ? 1 : 0;
+}
+
+int8_t axiom_str_slice_eq(const char* src, uint64_t s1, uint64_t l1, uint64_t s2, uint64_t l2) {
+    if (!src || l1 != l2) return 0;
+    size_t slen = strlen(src);
+    if (s1 + l1 > slen || s2 + l2 > slen) return 0;
+    return memcmp(src + s1, src + s2, (size_t)l1) == 0 ? 1 : 0;
+}
+
+static char* g_out_buf = NULL;
+static size_t g_out_len = 0;
+static size_t g_out_cap = 0;
+
+static void out_ensure(size_t extra) {
+    if (g_out_len + extra + 1 <= g_out_cap) return;
+    size_t next = g_out_cap == 0 ? 4096 : g_out_cap * 2;
+    while (next < g_out_len + extra + 1) next *= 2;
+    g_out_buf = (char*)realloc(g_out_buf, next);
+    g_out_cap = next;
+}
+
+void axiom_out_reset(void) {
+    g_out_len = 0;
+    if (g_out_buf) g_out_buf[0] = '\0';
+}
+
+void axiom_out_str(const char* s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    out_ensure(n);
+    memcpy(g_out_buf + g_out_len, s, n);
+    g_out_len += n;
+    g_out_buf[g_out_len] = '\0';
+}
+
+void axiom_out_u64(uint64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)v);
+    if (n > 0) {
+        out_ensure((size_t)n);
+        memcpy(g_out_buf + g_out_len, tmp, (size_t)n);
+        g_out_len += (size_t)n;
+        g_out_buf[g_out_len] = '\0';
+    }
+}
+
+void axiom_out_slice(const char* src, uint64_t start, uint64_t len) {
+    if (!src || len == 0) return;
+    size_t slen = strlen(src);
+    if (start >= slen) return;
+    if (start + len > slen) len = slen - start;
+    out_ensure((size_t)len);
+    memcpy(g_out_buf + g_out_len, src + start, (size_t)len);
+    g_out_len += (size_t)len;
+    g_out_buf[g_out_len] = '\0';
+}
+
+uint64_t axiom_out_len(void) {
+    return (uint64_t)g_out_len;
+}
+
+int8_t axiom_out_write_file(const char* path) {
+    if (!path) return 0;
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    if (g_out_len > 0 && g_out_buf) {
+        fwrite(g_out_buf, 1, g_out_len, f);
+    }
+    fclose(f);
+    return 1;
 }

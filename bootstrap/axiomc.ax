@@ -1,0 +1,63 @@
+module axiomc
+
+import lexer;
+import parser;
+import verify;
+import codegen;
+
+// Axiom Stage-1 Self-Hosted Compiler Entry Point!
+// Usage (as compiled native ARM64 binary):
+//   ./axiomc_stage1 <input.ax> <output.ll>
+fn compile_file(in_path: str, out_path: str) -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, CgState, CallTmps, Io, Out, Console }
+{
+    let src = Io.read_file(in_path);
+    if Str.len(src) == 0 {
+        Console.print("[axiomc stage-1] error: empty or unreadable input file:", in_path);
+        return 1;
+    }
+
+    let tok_count = lex_source(src);
+    let parse_errs = parse_all();
+    if parse_errs > 0 {
+        Console.print("[axiomc stage-1] parse failed with errors:", parse_errs);
+        return 2;
+    }
+
+    let verify_errs = verify_all(src);
+    if verify_errs > 0 {
+        Console.print("[axiomc stage-1] static verification failed with errors:", verify_errs);
+        return 3;
+    }
+
+    let ir_bytes = emit_llvm_module(src);
+    let ok = Out.write_file(out_path);
+    if !ok {
+        Console.print("[axiomc stage-1] failed writing LLVM IR to:", out_path);
+        return 4;
+    }
+
+    Console.print(
+        "[axiomc stage-1] OK | tokens:",
+        tok_count,
+        "| fns:",
+        Fns.len(),
+        "| ast_nodes:",
+        AstNodes.len(),
+        "| llvm_ir_bytes:",
+        ir_bytes
+    );
+    0
+}
+
+fn main() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, CgState, CallTmps, Io, Out, Console }
+{
+    if Io.argc() < 3 {
+        Console.print("Usage: axiomc_stage1 <input.ax> <output.ll>");
+        return 1;
+    }
+    let in_path = Io.arg(1);
+    let out_path = Io.arg(2);
+    compile_file(in_path, out_path)
+}

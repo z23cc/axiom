@@ -891,6 +891,108 @@ fn cluster_chaos_simulator_catches_and_shrinks_duplicate_bug_and_verifies_idempo
     assert!(fixed_rep.total_drops > 10);
 }
 
+#[test]
+fn stage1_self_hosted_compiler_bootstraps_and_compiles_native_binary() {
+    // 1. Stage-0 loads, Tier-0 verifies, and Z3-proves the 5-file self-hosted Axiom compiler!
+    let ws = load_workspace(Path::new("bootstrap/axiomc.ax")).expect("load bootstrap workspace");
+    assert_eq!(ws.files.len(), 5);
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(
+        !rep.tier0.has_errors(),
+        "bootstrap compiler Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+    assert!(proven.contains("is_digit"));
+    assert!(proven.contains("is_ident_cont"));
+
+    // 2. Stage-0 compiles `bootstrap/axiomc.ax` -> standalone native binary `axiomc_stage1`!
+    let stage1_bin = std::env::temp_dir().join("axiom_test_stage1_compiler");
+    let built = compile_to_native(&ws.merged, &proven, &stage1_bin, false)
+        .expect("Stage-0 compile axiomc_stage1");
+    assert!(built.soa_tables.contains(&"Tokens".to_string()));
+    assert!(built.soa_tables.contains(&"AstNodes".to_string()));
+
+    // 3. Stage-1 (written 100% in Axiom!) compiles `examples/bootstrap_target.ax` -> LLVM IR!
+    let stage1_ll = std::env::temp_dir().join("axiom_test_stage1_out.ll");
+    let s1_run = Command::new(&built.bin_path)
+        .args(["examples/bootstrap_target.ax", stage1_ll.to_str().unwrap()])
+        .output()
+        .expect("run axiomc_stage1");
+    assert!(
+        s1_run.status.success(),
+        "axiomc_stage1 failed: {}",
+        String::from_utf8_lossy(&s1_run.stdout)
+    );
+    let s1_out = String::from_utf8_lossy(&s1_run.stdout);
+    assert!(s1_out.contains("[axiomc stage-1] OK"), "got: {}", s1_out);
+
+    // 4. Compile Stage-1's emitted LLVM IR -> native executable and run!
+    let clang_bin = if Path::new("/opt/homebrew/opt/llvm/bin/clang").exists() {
+        "/opt/homebrew/opt/llvm/bin/clang"
+    } else {
+        "clang"
+    };
+    let prog_bin = std::env::temp_dir().join("axiom_test_stage1_prog");
+    let cc = Command::new(clang_bin)
+        .args([
+            "-O3",
+            "-Wno-override-module",
+            stage1_ll.to_str().unwrap(),
+            "-o",
+            prog_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile stage-1 emitted LLVM IR");
+    assert!(
+        cc.status.success(),
+        "clang failed on Stage-1 LLVM IR:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let prog_run = Command::new(&prog_bin)
+        .output()
+        .expect("run stage-1 compiled binary");
+    assert!(prog_run.status.success());
+    let prog_stdout = String::from_utf8_lossy(&prog_run.stdout);
+    // fib(20)=6765 + fact(10)=3628800 + gcd(1071,462)=21 == 3635586
+    assert!(
+        prog_stdout.contains("[Axiom Stage-1 Native] 3635586"),
+        "expected exact 3635586 from Stage-1 compiled binary, got: {}",
+        prog_stdout
+    );
+
+    // 5. Stage-1's own MVS checker rejects mutating an immutable `let` binding!
+    let bad_ax = std::env::temp_dir().join("axiom_test_stage1_bad_mvs.ax");
+    let bad_ll = std::env::temp_dir().join("axiom_test_stage1_bad_mvs.ll");
+    std::fs::write(
+        &bad_ax,
+        "module bad_mvs\nfn main() -> u64 {\n    let x: u64 = 1;\n    x = 2;\n    x\n}\n",
+    )
+    .unwrap();
+    let bad_run = Command::new(&built.bin_path)
+        .args([bad_ax.to_str().unwrap(), bad_ll.to_str().unwrap()])
+        .output()
+        .expect("run stage-1 on bad MVS");
+    let bad_out = String::from_utf8_lossy(&bad_run.stdout);
+    assert!(
+        bad_out.contains("Stage-1 MVS Error") && bad_out.contains("[Axiom Native] 3"),
+        "expected Stage-1 MVS rejection (code 3), got: {}",
+        bad_out
+    );
+
+    let _ = std::fs::remove_file(&built.bin_path);
+    let _ = std::fs::remove_file(&stage1_ll);
+    let _ = std::fs::remove_file(&prog_bin);
+    let _ = std::fs::remove_file(&bad_ax);
+    let _ = std::fs::remove_file(&bad_ll);
+}
+
 fn serde_esc_path(p: &Path) -> String {
     format!("\"{}\"", p.display().to_string().replace('\\', "\\\\"))
 }
