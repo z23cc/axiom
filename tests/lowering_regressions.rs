@@ -1414,9 +1414,11 @@ fn f(c: bool, done: Channel<u64>) -> u64 uses { Console } {
 }
 fn main() -> u64 uses { Console } {
     let done = Channel<u64>.new();
-    let r = f(true, done) + f(false, done);
+    let r1 = f(true, done);
     let _w = done.recv();
-    r
+    Task.join_all();
+    let r2 = f(false, done);
+    r1 + r2
 }
 "#;
     let sb_path = dir.join("spawn_branch.ax");
@@ -1488,6 +1490,7 @@ fn main() -> u64 uses { Console } {
     let done = Channel<u64>.new();
     let r = f(false, done);
     let _w = done.recv();
+    Task.join_all();
     r
 }
 "#;
