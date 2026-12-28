@@ -2201,7 +2201,7 @@ fn v13_ologn_matrix_fast_pow_step_s_madd_csel_disk_cache_and_metal_f16_relu() {
     assert!(r2.fn_cache_hits >= 5, "got {}", r2.fn_cache_hits);
     assert!(
         std::env::temp_dir()
-            .join("axiom_v20_a64_fn_cache.bin")
+            .join("axiom_v30b_a64_fn_cache.bin")
             .exists(),
         "expected persistent disk fn machine-code cache"
     );
