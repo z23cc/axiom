@@ -28,6 +28,15 @@ enum OwnedKind {
 }
 
 fn kind_from_type_name(n: &str) -> Option<OwnedKind> {
+    if n.starts_with("Channel<") && n.ends_with('>') {
+        return Some(OwnedKind::Channel);
+    }
+    if n.starts_with("Map<str,") && n.ends_with('>') {
+        return Some(OwnedKind::StrMap);
+    }
+    if n.starts_with("Map<") && n.ends_with('>') {
+        return Some(OwnedKind::Map);
+    }
     match n {
         "Vec" | "Vec<f64>" | "Vec<str>" => Some(OwnedKind::Vec),
         "Map" => Some(OwnedKind::Map),
@@ -40,6 +49,14 @@ fn kind_from_type_name(n: &str) -> Option<OwnedKind> {
         "Tokenizer" => Some(OwnedKind::Tokenizer),
         _ => None,
     }
+}
+
+fn chan_elem_owned_from_type_name(n: &str) -> Option<OwnedKind> {
+    if n.starts_with("Channel<") && n.ends_with('>') {
+        let inner = n[8..n.len() - 1].trim();
+        return kind_from_type_name(inner);
+    }
+    None
 }
 
 fn kind_from_type_expr(ty: &TypeExpr) -> Option<OwnedKind> {
@@ -60,6 +77,7 @@ fn infer_owned_ctor(
     val: &Expr,
     ty_hint: Option<&TypeExpr>,
     var_kinds: &BTreeMap<String, OwnedKind>,
+    chan_elem_kinds: &BTreeMap<String, OwnedKind>,
     soa_ret_vars: &BTreeSet<String>,
     ip: &InterprocInfo,
 ) -> Option<OwnedKind> {
@@ -67,9 +85,37 @@ fn infer_owned_ctor(
         receiver, method, ..
     } = val
     {
+        if method == "new" {
+            if receiver.starts_with("Channel<") && receiver.ends_with('>') {
+                return Some(OwnedKind::Channel);
+            }
+            if receiver.starts_with("Map<str,") && receiver.ends_with('>') {
+                return Some(OwnedKind::StrMap);
+            }
+            if receiver.starts_with("Map<") && receiver.ends_with('>') {
+                return Some(OwnedKind::Map);
+            }
+        }
+        if method == "recv" {
+            if let Some(&ek) = chan_elem_kinds.get(receiver) {
+                return Some(ek);
+            }
+            if let Some(th) = ty_hint {
+                if let Some(k) = kind_from_type_expr(th) {
+                    return Some(k);
+                }
+            }
+        }
         return match (receiver.as_str(), method.as_str()) {
             ("Vec", "new" | "new_f64" | "new_str") => Some(OwnedKind::Vec),
-            ("Map", "new") => Some(OwnedKind::Map),
+            ("Map", "new") => {
+                if let Some(TypeExpr::Named(n)) = ty_hint {
+                    if n.starts_with("Map<str,") || n == "StrMap" {
+                        return Some(OwnedKind::StrMap);
+                    }
+                }
+                Some(OwnedKind::Map)
+            }
             ("Map", "new_str") | ("StrMap", "new") => Some(OwnedKind::StrMap),
             ("Channel", "new") => Some(OwnedKind::Channel),
             ("Tensor", "zeros" | "fill" | "arange" | "load_gguf") => Some(OwnedKind::Tensor),
@@ -177,10 +223,16 @@ fn run_drop_pass_on_fn(
     moves_tracked: &mut usize,
 ) {
     let mut var_kinds = BTreeMap::new();
+    let mut chan_elem_kinds = BTreeMap::new();
     let mut initial_owned: Vec<(String, Span)> = Vec::new();
     for p in &f.params {
         if let Some(k) = kind_from_type_expr(&p.ty) {
             var_kinds.insert(p.name.clone(), k);
+            if let TypeExpr::Named(n) = &p.ty {
+                if let Some(ek) = chan_elem_owned_from_type_name(n) {
+                    chan_elem_kinds.insert(p.name.clone(), ek);
+                }
+            }
             // `take` parameters transfer ownership into this function: callee MUST auto-drop them
             // unless callee moves them onward via `take` or returns them!
             if p.mode == ParamMode::Take {
@@ -195,6 +247,7 @@ fn run_drop_pass_on_fn(
         false,
         ip,
         &mut var_kinds,
+        &mut chan_elem_kinds,
         &mut soa_ret_vars,
         initial_owned,
         &outer_live,
@@ -268,8 +321,12 @@ fn collect_escaped_in_block(
                 collect_escaped_in_expr(iter, ip, true, escaped);
                 collect_escaped_in_block(body, ip, false, escaped);
             }
-            Stmt::Spawn { body, .. } | Stmt::Parallel { body, .. } => {
+            Stmt::Parallel { body, .. } => {
                 collect_all_vars_in_block(body, escaped);
+            }
+            Stmt::Spawn { .. } => {
+                // `spawn` handles refcounted `Channel`s via `__retain`/`__drop` and moves `take` handles
+                // directly — do NOT blanket-escape parent handles so they still drop deterministically!
             }
             Stmt::Arena { body, .. } => {
                 collect_escaped_in_block(body, ip, false, escaped);
@@ -382,6 +439,11 @@ fn collect_moved_in_expr(e: &Expr, ip: &InterprocInfo, moved: &mut BTreeSet<Stri
         }
         Expr::MethodCall { args, .. } => {
             for a in args {
+                if a.mode == ParamMode::Take {
+                    if let Expr::Var(v, _) = &a.expr {
+                        moved.insert(v.clone());
+                    }
+                }
                 collect_moved_in_expr(&a.expr, ip, moved);
             }
         }
@@ -498,6 +560,62 @@ fn collect_all_vars_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_moved_in_block(blk: &Block, ip: &InterprocInfo, moved: &mut BTreeSet<String>) {
+    for s in &blk.stmts {
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt { expr: value, .. } => collect_moved_in_expr(value, ip, moved),
+            Stmt::Return { value: Some(v), .. } => collect_moved_in_expr(v, ip, moved),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                collect_moved_in_expr(cond, ip, moved);
+                collect_moved_in_block(then_blk, ip, moved);
+                if let Some(eb) = else_blk {
+                    collect_moved_in_block(eb, ip, moved);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_moved_in_expr(cond, ip, moved);
+                collect_moved_in_block(body, ip, moved);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            }
+            | Stmt::ParFor {
+                start, end, body, ..
+            } => {
+                collect_moved_in_expr(start, ip, moved);
+                collect_moved_in_expr(end, ip, moved);
+                collect_moved_in_block(body, ip, moved);
+            }
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+                collect_moved_in_block(body, ip, moved);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_moved_in_expr(t, ip, moved);
+    }
+}
+
+fn make_retain_stmt(var: &str, span: Span) -> Stmt {
+    Stmt::ExprStmt {
+        expr: Expr::MethodCall {
+            receiver: var.to_string(),
+            method: "__retain".into(),
+            args: Vec::new(),
+            span,
+        },
+        span,
+    }
+}
+
 fn make_drop_stmt(var: &str, span: Span) -> Stmt {
     Stmt::ExprStmt {
         expr: Expr::MethodCall {
@@ -525,6 +643,7 @@ fn process_block(
     in_arena: bool,
     ip: &InterprocInfo,
     var_kinds: &mut BTreeMap<String, OwnedKind>,
+    chan_elem_kinds: &mut BTreeMap<String, OwnedKind>,
     soa_ret_vars: &mut BTreeSet<String>,
     initial_owned: Vec<(String, Span)>,
     outer_live: &[(String, Span)],
@@ -572,9 +691,29 @@ fn process_block(
                         soa_ret_vars.insert(name.clone());
                     }
                 }
-                if let Some(kind) =
-                    infer_owned_ctor(value, ty.as_ref(), var_kinds, soa_ret_vars, ip)
+                if let Some(TypeExpr::Named(tn)) = ty.as_ref() {
+                    if let Some(ek) = chan_elem_owned_from_type_name(tn) {
+                        chan_elem_kinds.insert(name.clone(), ek);
+                    }
+                }
+                if let Expr::MethodCall {
+                    receiver, method, ..
+                } = value
                 {
+                    if method == "new" {
+                        if let Some(ek) = chan_elem_owned_from_type_name(receiver) {
+                            chan_elem_kinds.insert(name.clone(), ek);
+                        }
+                    }
+                }
+                if let Some(kind) = infer_owned_ctor(
+                    value,
+                    ty.as_ref(),
+                    var_kinds,
+                    chan_elem_kinds,
+                    soa_ret_vars,
+                    ip,
+                ) {
                     var_kinds.insert(name.clone(), kind);
                     if !in_arena && !escaped.contains(name) && seen_names.insert(name.clone()) {
                         local_owned.push((name.clone(), *span));
@@ -646,12 +785,14 @@ fn process_block(
                 let mut combined = outer_live.to_vec();
                 combined.extend(local_owned.iter().cloned());
                 let mut vk1 = var_kinds.clone();
+                let mut ck1 = chan_elem_kinds.clone();
                 let mut sr1 = soa_ret_vars.clone();
                 process_block(
                     then_blk,
                     in_arena,
                     ip,
                     &mut vk1,
+                    &mut ck1,
                     &mut sr1,
                     Vec::new(),
                     &combined,
@@ -661,12 +802,14 @@ fn process_block(
                 );
                 if let Some(eb) = else_blk {
                     let mut vk2 = var_kinds.clone();
+                    let mut ck2 = chan_elem_kinds.clone();
                     let mut sr2 = soa_ret_vars.clone();
                     process_block(
                         eb,
                         in_arena,
                         ip,
                         &mut vk2,
+                        &mut ck2,
                         &mut sr2,
                         Vec::new(),
                         &combined,
@@ -684,15 +827,55 @@ fn process_block(
                 let mut combined = outer_live.to_vec();
                 combined.extend(local_owned.iter().cloned());
                 let mut vkb = var_kinds.clone();
+                let mut ckb = chan_elem_kinds.clone();
                 let mut srb = soa_ret_vars.clone();
                 process_block(
                     body,
                     in_arena,
                     ip,
                     &mut vkb,
+                    &mut ckb,
                     &mut srb,
                     Vec::new(),
                     &combined,
+                    counter,
+                    inserted,
+                    moves_tracked,
+                );
+                out.push(stmt);
+            }
+            Stmt::Spawn { body, span } => {
+                // 1. Disarm any parent-owned handle moved via `take` into the spawned thread!
+                let mut moved_in_spawn = BTreeSet::new();
+                collect_moved_in_block(body, ip, &mut moved_in_spawn);
+                if !moved_in_spawn.is_empty() {
+                    let before = local_owned.len();
+                    local_owned.retain(|(vn, _)| !moved_in_spawn.contains(vn));
+                    *moves_tracked += before - local_owned.len();
+                }
+                // 2. Retain any captured `Channel` before spawning so parent & worker share it safely!
+                let mut used_in_spawn = BTreeSet::new();
+                collect_all_vars_in_block(body, &mut used_in_spawn);
+                let mut spawn_initial_owned: Vec<(String, Span)> = Vec::new();
+                for vn in &used_in_spawn {
+                    if var_kinds.get(vn) == Some(&OwnedKind::Channel) {
+                        out.push(make_retain_stmt(vn, *span));
+                        spawn_initial_owned.push((vn.clone(), *span));
+                    }
+                }
+                // 3. Process the spawned body independently (worker owns its own locals & retained Channels!)
+                let mut vkb = var_kinds.clone();
+                let mut ckb = chan_elem_kinds.clone();
+                let mut srb = soa_ret_vars.clone();
+                process_block(
+                    body,
+                    false,
+                    ip,
+                    &mut vkb,
+                    &mut ckb,
+                    &mut srb,
+                    spawn_initial_owned,
+                    &[],
                     counter,
                     inserted,
                     moves_tracked,
@@ -703,12 +886,14 @@ fn process_block(
                 let mut combined = outer_live.to_vec();
                 combined.extend(local_owned.iter().cloned());
                 let mut vkb = var_kinds.clone();
+                let mut ckb = chan_elem_kinds.clone();
                 let mut srb = soa_ret_vars.clone();
                 process_block(
                     body,
                     true,
                     ip,
                     &mut vkb,
+                    &mut ckb,
                     &mut srb,
                     Vec::new(),
                     &combined,

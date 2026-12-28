@@ -20,6 +20,8 @@ pub struct MonoStats {
     pub bounds_checks_elided: usize,
     pub auto_drops_inserted: usize,
     pub ownership_moves_tracked: usize,
+    pub channel_structs_lowered: usize,
+    pub spawns_outlined: usize,
 }
 
 pub fn specialize_module(m: &mut Module) -> MonoStats {
@@ -37,9 +39,11 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
     monomorphize_generics(m, &mut stats);
     defunctionalize_vec_closures(m, &mut stats);
     eval_comptime_exprs(m, &mut stats);
+    stats.channel_structs_lowered = crate::opt::concurrent::lower_channel_structs(m);
     let (drops, moves) = crate::opt::drop_pass::insert_deterministic_drops(m);
     stats.auto_drops_inserted = drops;
     stats.ownership_moves_tracked = moves;
+    stats.spawns_outlined = crate::opt::concurrent::outline_spawns(m);
     stats
 }
 

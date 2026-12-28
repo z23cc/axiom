@@ -46,12 +46,20 @@ extern "C" {
     pub fn axiom_smap_get(m: *mut c_void, key: *const i8) -> u64;
     pub fn axiom_smap_has(m: *mut c_void, key: *const i8) -> u64;
     pub fn axiom_smap_len(m: *mut c_void) -> u64;
+    pub fn axiom_smap_remove(m: *mut c_void, key: *const i8) -> u64;
 
-    // Thread-Safe Channel & Native POSIX Socket Http
+    // Thread-Safe Refcounted Channel, Context Packets, Structured `spawn` & Native POSIX Socket Http
     pub fn axiom_chan_new() -> *mut c_void;
+    pub fn axiom_chan_retain(c: *mut c_void);
     pub fn axiom_chan_send(c: *mut c_void, val: u64);
     pub fn axiom_chan_recv(c: *mut c_void) -> u64;
     pub fn axiom_chan_len(c: *mut c_void) -> u64;
+    pub fn axiom_ctx_alloc(nwords: u64) -> *mut c_void;
+    pub fn axiom_ctx_set(ctx: *mut c_void, idx: u64, val: u64);
+    pub fn axiom_ctx_get(ctx: *mut c_void, idx: u64) -> u64;
+    pub fn axiom_ctx_free(ctx: *mut c_void);
+    pub fn axiom_spawn_task(fn_ptr: *mut c_void, ctx: *mut c_void);
+    pub fn axiom_spawn_wait_all();
     pub fn axiom_net_http_serve_bg(port: u64, body: *const i8) -> u64;
     pub fn axiom_net_http_get(host: *const i8, port: u64, path: *const i8) -> *const i8;
     pub fn axiom_net_http_post(
@@ -208,10 +216,18 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_smap_get" => (axiom_smap_get as *const () as usize as u64, false),
         "axiom_smap_has" => (axiom_smap_has as *const () as usize as u64, false),
         "axiom_smap_len" => (axiom_smap_len as *const () as usize as u64, false),
+        "axiom_smap_remove" => (axiom_smap_remove as *const () as usize as u64, false),
         "axiom_chan_new" => (axiom_chan_new as *const () as usize as u64, false),
+        "axiom_chan_retain" => (axiom_chan_retain as *const () as usize as u64, false),
         "axiom_chan_send" => (axiom_chan_send as *const () as usize as u64, false),
         "axiom_chan_recv" => (axiom_chan_recv as *const () as usize as u64, false),
         "axiom_chan_len" => (axiom_chan_len as *const () as usize as u64, false),
+        "axiom_ctx_alloc" => (axiom_ctx_alloc as *const () as usize as u64, false),
+        "axiom_ctx_set" => (axiom_ctx_set as *const () as usize as u64, false),
+        "axiom_ctx_get" => (axiom_ctx_get as *const () as usize as u64, false),
+        "axiom_ctx_free" => (axiom_ctx_free as *const () as usize as u64, false),
+        "axiom_spawn_task" => (axiom_spawn_task as *const () as usize as u64, false),
+        "axiom_spawn_wait_all" => (axiom_spawn_wait_all as *const () as usize as u64, false),
         "axiom_net_http_serve_bg" => (axiom_net_http_serve_bg as *const () as usize as u64, false),
         "axiom_net_http_get" => (axiom_net_http_get as *const () as usize as u64, false),
         "axiom_net_http_post" => (axiom_net_http_post as *const () as usize as u64, false),

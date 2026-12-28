@@ -23,6 +23,14 @@ pub struct OptStats {
     pub translation_validations_proven: usize,
     pub copies_propagated: usize,
     pub dead_lets_eliminated: usize,
+    pub ssa_functions_lowered: usize,
+    pub ssa_phis_inserted: usize,
+    pub ssa_constants_folded: usize,
+    pub ssa_branches_pruned: usize,
+    pub ssa_gvn_eliminated: usize,
+    pub ssa_licm_hoisted: usize,
+    pub ssa_bounds_elided: usize,
+    pub ssa_dce_removed: usize,
 }
 
 type EId = usize;
@@ -715,11 +723,9 @@ pub fn optimize_module(m: &mut Module) -> OptStats {
         })
         .collect();
 
+    // Phase 1: Z3-verified O(log n) Matrix Fast-Pow synthesis & auto-@memo on pure tree recursion
     for item in &mut m.items {
         if let Item::Fn(f) = item {
-            // 1. Z3-verified O(log n) Matrix Fast-Pow synthesis for Fibonacci & General k-th Order Linear Recurrences!
-            // Collapses `fib`, `fib_mod`, Pell, weighted 2nd-order & 3rd-order Tribonacci (`trib`, `trib_mod`)
-            // from O(k^n) -> O(k^3 log n) iterations & O(1) space!
             if try_synthesize_fib_matrix_fast_pow(f) || try_synthesize_linear_recurrence_fast_pow(f)
             {
                 stats.matrix_fast_pow_synthesized += 1;
@@ -734,11 +740,28 @@ pub fn optimize_module(m: &mut Module) -> OptStats {
                 && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64)
                 && count_self_calls_in_block(&f.body, &f.name) >= 2
             {
-                // 2. Auto-promote any remaining pure (`uses {}`, `fails {}`) single-scalar tree-recursive fn
-                // to hardware L1 `@memo` cache!
                 f.memo = true;
                 stats.auto_memoized_fns += 1;
             }
+        }
+    }
+
+    // Phase 2: True SSA Middle-End IR Unified Optimizer (Dominators -> Minimal Phi -> SCCP -> GVN -> LICM -> SSA Bounds Elision -> DCE -> Verify)
+    let ssa_stats = crate::opt::ssa::optimize_module_ssa(m);
+    stats.ssa_functions_lowered = ssa_stats.functions_lowered;
+    stats.ssa_phis_inserted = ssa_stats.phis_inserted;
+    stats.ssa_constants_folded = ssa_stats.constants_folded;
+    stats.ssa_branches_pruned = ssa_stats.branches_pruned;
+    stats.ssa_gvn_eliminated = ssa_stats.gvn_eliminated;
+    stats.ssa_licm_hoisted = ssa_stats.licm_hoisted;
+    stats.ssa_bounds_elided = ssa_stats.bounds_elided;
+    stats.ssa_dce_removed = ssa_stats.dce_removed;
+    stats.copies_propagated += ssa_stats.constants_folded + ssa_stats.gvn_eliminated;
+    stats.dead_lets_eliminated += ssa_stats.dce_removed;
+
+    // Phase 3: E-Graph Equality Saturation, O(1) Closed-Form Loops, Copy/Const Prop & GPU Fusion
+    for item in &mut m.items {
+        if let Item::Fn(f) = item {
             propagate_copies_and_constants(f, &mut stats);
             optimize_block(&mut f.body, &table_names, &mut stats);
         }

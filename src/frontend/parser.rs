@@ -706,6 +706,19 @@ impl Parser {
                     Ok(TypeExpr::Named("Map".into()))
                 }
             }
+            "Channel" => {
+                if self.eat(&TokenKind::Lt) {
+                    let inner = self.parse_type()?;
+                    self.expect_gt()?;
+                    if inner == TypeExpr::U64 {
+                        Ok(TypeExpr::Named("Channel".into()))
+                    } else {
+                        Ok(TypeExpr::Named(format!("Channel<{}>", inner.display())))
+                    }
+                } else {
+                    Ok(TypeExpr::Named("Channel".into()))
+                }
+            }
             _ => {
                 if self.eat(&TokenKind::Lt) {
                     let mut args = Vec::new();
@@ -1719,7 +1732,15 @@ impl Parser {
                     .unwrap_or(false);
                 if is_upper_head && self.check(&TokenKind::Lt) {
                     if let Some(targs) = self.try_parse_expr_type_args() {
-                        name = format!("{}<{}>", name, targs);
+                        if name == "Channel" && targs == "u64" {
+                            // canonical `Channel`
+                        } else if name == "Map" && targs == "u64,u64" {
+                            // canonical `Map`
+                        } else if name == "Vec" && targs == "u64" {
+                            // canonical `Vec`
+                        } else {
+                            name = format!("{}<{}>", name, targs);
+                        }
                     }
                 }
                 if name == "comptime" && self.check(&TokenKind::LParen) {

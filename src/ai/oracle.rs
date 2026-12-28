@@ -189,7 +189,7 @@ pub fn render_perf_explain_json(rep: &PerfExplainReport) -> String {
         })
         .collect();
     format!(
-        "{{\n  \"module\": {},\n  \"fast_arm64_module_eligible\": {},\n  \"summary\": {{\n    \"exprs_optimized\": {},\n    \"closed_form_loops_synthesized\": {},\n    \"matrix_fast_pow_synthesized\": {},\n    \"auto_memoized_fns\": {},\n    \"auto_gpu_loops_offloaded\": {},\n    \"gpu_kernels_fused\": {},\n    \"map_reduce_fusions\": {},\n    \"z3_validations_proven\": {},\n    \"effects_inlined\": {},\n    \"generics_specialized\": {},\n    \"bounds_checks_elided\": {}\n  }},\n  \"functions\": {}\n}}",
+        "{{\n  \"module\": {},\n  \"fast_arm64_module_eligible\": {},\n  \"summary\": {{\n    \"exprs_optimized\": {},\n    \"closed_form_loops_synthesized\": {},\n    \"matrix_fast_pow_synthesized\": {},\n    \"auto_memoized_fns\": {},\n    \"auto_gpu_loops_offloaded\": {},\n    \"gpu_kernels_fused\": {},\n    \"map_reduce_fusions\": {},\n    \"z3_validations_proven\": {},\n    \"effects_inlined\": {},\n    \"generics_specialized\": {},\n    \"bounds_checks_elided\": {},\n    \"ssa_functions_lowered\": {},\n    \"ssa_phis_inserted\": {},\n    \"ssa_constants_folded\": {},\n    \"ssa_branches_pruned\": {},\n    \"ssa_gvn_eliminated\": {},\n    \"ssa_licm_hoisted\": {},\n    \"ssa_bounds_elided\": {},\n    \"ssa_dce_removed\": {}\n  }},\n  \"functions\": {}\n}}",
         json::esc(&rep.module_name),
         rep.fast_arm64_module_eligible,
         rep.opt_stats.exprs_optimized,
@@ -203,6 +203,14 @@ pub fn render_perf_explain_json(rep: &PerfExplainReport) -> String {
         rep.mono_effects_inlined,
         rep.mono_generics_specialized,
         rep.mono_bounds_checks_elided,
+        rep.opt_stats.ssa_functions_lowered,
+        rep.opt_stats.ssa_phis_inserted,
+        rep.opt_stats.ssa_constants_folded,
+        rep.opt_stats.ssa_branches_pruned,
+        rep.opt_stats.ssa_gvn_eliminated,
+        rep.opt_stats.ssa_licm_hoisted,
+        rep.opt_stats.ssa_bounds_elided,
+        rep.opt_stats.ssa_dce_removed,
         json::raw_array(&fns_json)
     )
 }
@@ -222,6 +230,17 @@ pub fn render_perf_explain_human(rep: &PerfExplainReport) -> String {
         rep.opt_stats.auto_gpu_loops_offloaded,
         rep.opt_stats.gpu_kernels_fused,
         rep.opt_stats.map_reduce_fusions
+    ));
+    out.push_str(&format!(
+        "  SSA IR (A-IR): fns={} | phis={} | SCCP const={} branches_pruned={} | GVN CSE={} | LICM hoisted={} | bounds_elided={} | DCE={}\n",
+        rep.opt_stats.ssa_functions_lowered,
+        rep.opt_stats.ssa_phis_inserted,
+        rep.opt_stats.ssa_constants_folded,
+        rep.opt_stats.ssa_branches_pruned,
+        rep.opt_stats.ssa_gvn_eliminated,
+        rep.opt_stats.ssa_licm_hoisted,
+        rep.opt_stats.ssa_bounds_elided,
+        rep.opt_stats.ssa_dce_removed
     ));
     for f in &rep.functions {
         out.push_str(&format!(

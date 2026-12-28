@@ -42,7 +42,7 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v2.1 — Ownership & Generics Singularity: Trait-Bounded `fn<T: Trait>`, Generic `impl<T> Option<T>`/`Result<T,E>` Methods, Cross-Fn Zero-Copy MVS `take` Ownership Moves + Static Use-After-Move/Borrow-Escape Enforcement, Nested-Struct Cross-Fn SoA `Vec<Struct>` (Zero Materialization, Zero Leaks) & 100% Self-Hosted Fixed-Point Bootstrap
+        "Axiom v2.2 — SSA IR & Concurrent Ownership Singularity: True Middle-End SSA IR (`--emit-ssa`: CFG + Dominators + Minimal Phi + SCCP + Commutative GVN + Natural-Loop LICM + SSA Bounds Elision + DCE + Verifier), Real OS Pthread `spawn` + Generic `Channel<T>`/`Map<K,V>` with Compile-Time Zero-Copy `take` Ownership Transfer (ZERO Races, ZERO Copies, ZERO Leaks) & 100% Self-Hosted Fixed-Point Bootstrap
 
 USAGE:
   axiom ship         <spec.ax> [-o out] [--iters 50000] [--fast] [--write] [--json] (Spec -> Synth -> Z3 -> Fuzz-Heal -> Certified Binary)
@@ -59,7 +59,7 @@ USAGE:
   axiom trace        <file.ax|dir> [--json]        (AI time-travel counterexample & test-failure trace debugger)
   axiom explain      <file.ax|dir> [--json]        (AI Performance Oracle: optimization hits + actionable rewrite hints)
   axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--json] (blast-radius workspace skeleton; saves 90-99% tokens)
-  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|x86_64-fast|wasm] [--cert] [-o out] [--emit-llvm] [--run]
+  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|x86_64-fast|wasm] [--cert] [-o out] [--emit-ssa] [--emit-llvm] [--run]
   axiom run          <file.ax|dir> [--jit] [--fn main] [--seed 0x1234] [--db ./durable.db]
   axiom bootstrap [bootstrap/axiomc_self.ax]    (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
   axiom split     <file.ax|dir> [-o dist_dir]
@@ -671,6 +671,14 @@ pub fn run() {
                 .filter(|v| v.status == VerifyStatus::Proven)
                 .map(|v| v.fn_name.clone())
                 .collect();
+
+            if args.iter().any(|a| a == "--emit-ssa") {
+                let mut m_ssa = ws.merged.clone();
+                let _ = crate::mono::specialize_module(&mut m_ssa);
+                let ssa_mod = crate::ssa::lower_and_optimize_module(&m_ssa);
+                print!("{}", ssa_mod.dump());
+                return;
+            }
 
             let out_bin = flag_val(&args, "-o")
                 .map(PathBuf::from)

@@ -156,9 +156,9 @@ pub struct VirtualWorld {
     pub vec_f64s: Vec<Vec<f64>>,
     pub vec_strs: Vec<Vec<String>>,
     pub vec_structs: Vec<Vec<Value>>,
-    pub maps: Vec<BTreeMap<u64, u64>>,
-    pub smaps: Vec<BTreeMap<String, u64>>,
-    pub chans: Vec<VecDeque<u64>>,
+    pub maps: Vec<BTreeMap<u64, Value>>,
+    pub smaps: Vec<BTreeMap<String, Value>>,
+    pub chans: Vec<VecDeque<Value>>,
     pub audit_log: Vec<String>,
     pub console_out: Vec<String>,
     pub out_buf: String,
@@ -813,9 +813,9 @@ impl<'a> Interpreter<'a> {
                         let m = self.world.maps.get_mut(mid).ok_or_else(|| {
                             RuntimeFault::RuntimeError("invalid Map handle".into())
                         })?;
-                        let old = Value::U64(m.get(&k).copied().unwrap_or(0));
+                        let old = m.get(&k).cloned().unwrap_or(Value::U64(0));
                         let nv = apply_assign_op(&old, op, &rhs, base)?;
-                        m.insert(k, nv.as_i128().unwrap_or(0) as u64);
+                        m.insert(k, nv);
                     }
                     Value::StrMapHandle(mid) => {
                         let k = match iv {
@@ -823,11 +823,11 @@ impl<'a> Interpreter<'a> {
                             o => o.display(),
                         };
                         let m = self.world.smaps.get_mut(mid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Map<str,u64> handle".into())
+                            RuntimeFault::RuntimeError("invalid Map<str,V> handle".into())
                         })?;
-                        let old = Value::U64(m.get(&k).copied().unwrap_or(0));
+                        let old = m.get(&k).cloned().unwrap_or(Value::U64(0));
                         let nv = apply_assign_op(&old, op, &rhs, base)?;
-                        m.insert(k, nv.as_i128().unwrap_or(0) as u64);
+                        m.insert(k, nv);
                     }
                     _ => {
                         return Err(RuntimeFault::RuntimeError(format!(
@@ -1062,7 +1062,7 @@ impl<'a> Interpreter<'a> {
                         self.world.maps.get(mid).ok_or_else(|| {
                             RuntimeFault::RuntimeError("invalid Map handle".into())
                         })?;
-                    Ok(Value::U64(m.get(&k).copied().unwrap_or(0)))
+                    Ok(m.get(&k).cloned().unwrap_or(Value::U64(0)))
                 }
                 Value::StrMapHandle(mid) => {
                     let k = match kv {
@@ -1070,9 +1070,9 @@ impl<'a> Interpreter<'a> {
                         o => o.display(),
                     };
                     let m = self.world.smaps.get(mid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Map<str,u64> handle".into())
+                        RuntimeFault::RuntimeError("invalid Map<str,V> handle".into())
                     })?;
-                    Ok(Value::U64(m.get(&k).copied().unwrap_or(0)))
+                    Ok(m.get(&k).cloned().unwrap_or(Value::U64(0)))
                 }
                 other => Err(RuntimeFault::RuntimeError(format!(
                     "cannot index {}",
@@ -2277,11 +2277,28 @@ impl<'a> Interpreter<'a> {
                 self.world.smaps.push(BTreeMap::new());
                 Ok(Value::StrMapHandle(id))
             }
+            (recv, "new") if recv.starts_with("Map<") && recv.ends_with('>') => {
+                if recv.starts_with("Map<str,") {
+                    let id = self.world.smaps.len();
+                    self.world.smaps.push(BTreeMap::new());
+                    Ok(Value::StrMapHandle(id))
+                } else {
+                    let id = self.world.maps.len();
+                    self.world.maps.push(BTreeMap::new());
+                    Ok(Value::MapHandle(id))
+                }
+            }
             ("Channel", "new") => {
                 let id = self.world.chans.len();
                 self.world.chans.push(VecDeque::new());
                 Ok(Value::ChanHandle(id))
             }
+            (recv, "new") if recv.starts_with("Channel<") && recv.ends_with('>') => {
+                let id = self.world.chans.len();
+                self.world.chans.push(VecDeque::new());
+                Ok(Value::ChanHandle(id))
+            }
+            ("Task", "join_all") => Ok(Value::Unit),
             ("Tensor", "zeros") => {
                 let r = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
                 let c = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
@@ -2425,13 +2442,13 @@ impl<'a> Interpreter<'a> {
                     return match method {
                         "set" => {
                             let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            let v = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let v = eval_args.get(1).cloned().unwrap_or(Value::U64(0));
                             map.insert(k, v);
                             Ok(Value::Unit)
                         }
                         "get" => {
                             let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            Ok(Value::U64(map.get(&k).copied().unwrap_or(0)))
+                            Ok(map.get(&k).cloned().unwrap_or(Value::U64(0)))
                         }
                         "has" => {
                             let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
@@ -2553,7 +2570,7 @@ impl<'a> Interpreter<'a> {
                 }
                 if let Some(Value::StrMapHandle(mid)) = env.get(receiver).cloned() {
                     let map = self.world.smaps.get_mut(mid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Map<str,u64> handle".into())
+                        RuntimeFault::RuntimeError("invalid Map<str,V> handle".into())
                     })?;
                     return match method {
                         "set" => {
@@ -2561,7 +2578,7 @@ impl<'a> Interpreter<'a> {
                                 Some(Value::Str(s)) => s.clone(),
                                 _ => String::new(),
                             };
-                            let v = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let v = eval_args.get(1).cloned().unwrap_or(Value::U64(0));
                             map.insert(k, v);
                             Ok(Value::Unit)
                         }
@@ -2570,7 +2587,7 @@ impl<'a> Interpreter<'a> {
                                 Some(Value::Str(s)) => s.as_str(),
                                 _ => "",
                             };
-                            Ok(Value::U64(map.get(k).copied().unwrap_or(0)))
+                            Ok(map.get(k).cloned().unwrap_or(Value::U64(0)))
                         }
                         "has" => {
                             let k = match eval_args.first() {
@@ -2579,9 +2596,16 @@ impl<'a> Interpreter<'a> {
                             };
                             Ok(Value::Bool(map.contains_key(k)))
                         }
+                        "remove" => {
+                            let k = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            Ok(Value::Bool(map.remove(k).is_some()))
+                        }
                         "len" => Ok(Value::U64(map.len() as u64)),
                         _ => Err(RuntimeFault::RuntimeError(format!(
-                            "unknown Map<str,u64> method '{}'",
+                            "unknown Map<str,V> method '{}'",
                             method
                         ))),
                     };
@@ -2592,12 +2616,13 @@ impl<'a> Interpreter<'a> {
                     })?;
                     return match method {
                         "send" => {
-                            let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let v = eval_args.first().cloned().unwrap_or(Value::U64(0));
                             q.push_back(v);
                             Ok(Value::Unit)
                         }
-                        "recv" => Ok(Value::U64(q.pop_front().unwrap_or(0))),
+                        "recv" => Ok(q.pop_front().unwrap_or(Value::U64(0))),
                         "len" => Ok(Value::U64(q.len() as u64)),
+                        "__retain" => Ok(Value::Unit),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Channel method '{}'",
                             method

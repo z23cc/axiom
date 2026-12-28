@@ -660,24 +660,51 @@ const char* axiom_json_get_str(const char* json, const char* key) {
     return "";
 }
 
-static __thread int64_t g_ax_live_allocs = 0;
-static __thread uint64_t g_ax_freed_allocs = 0;
+typedef struct {
+    int64_t live;
+    uint64_t freed;
+    int64_t active_spawns;
+    pthread_mutex_t spawn_mu;
+    pthread_cond_t spawn_cv;
+} AxMemScope;
+
+static __thread AxMemScope* g_ax_mem_scope = NULL;
+
+static inline AxMemScope* ax_cur_mem_scope(void) {
+    if (!g_ax_mem_scope) {
+        AxMemScope* s = (AxMemScope*)calloc(1, sizeof(AxMemScope));
+        if (s) {
+            pthread_mutex_init(&s->spawn_mu, NULL);
+            pthread_cond_init(&s->spawn_cv, NULL);
+            g_ax_mem_scope = s;
+        }
+    }
+    return g_ax_mem_scope;
+}
 
 static inline void ax_mem_track_alloc(void) {
-    g_ax_live_allocs++;
+    AxMemScope* s = ax_cur_mem_scope();
+    if (s) __atomic_add_fetch(&s->live, 1, __ATOMIC_RELAXED);
 }
 
 static inline void ax_mem_track_free(void) {
-    g_ax_live_allocs--;
-    g_ax_freed_allocs++;
+    AxMemScope* s = ax_cur_mem_scope();
+    if (s) {
+        __atomic_sub_fetch(&s->live, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s->freed, 1, __ATOMIC_RELAXED);
+    }
 }
 
 uint64_t axiom_mem_live_allocs(void) {
-    return g_ax_live_allocs > 0 ? (uint64_t)g_ax_live_allocs : 0u;
+    AxMemScope* s = ax_cur_mem_scope();
+    if (!s) return 0u;
+    int64_t v = __atomic_load_n(&s->live, __ATOMIC_ACQUIRE);
+    return v > 0 ? (uint64_t)v : 0u;
 }
 
 uint64_t axiom_mem_freed_allocs(void) {
-    return g_ax_freed_allocs;
+    AxMemScope* s = ax_cur_mem_scope();
+    return s ? __atomic_load_n(&s->freed, __ATOMIC_ACQUIRE) : 0u;
 }
 
 typedef struct {
@@ -1421,16 +1448,19 @@ void axiom_smap_set(void* mp, const char* key, uint64_t val) {
     if ((m->len + 1) * 10 >= m->cap * 7) ax_smap_grow(m);
     uint64_t mask = m->cap - 1;
     uint64_t idx = ax_fnv1a_str(key) & mask;
-    while (m->states[idx] == 1) {
-        if (strcmp(m->keys[idx], key) == 0) {
+    uint64_t first_tomb = UINT64_MAX;
+    while (m->states[idx] != 0) {
+        if (m->states[idx] == 1 && strcmp(m->keys[idx], key) == 0) {
             m->vals[idx] = val;
             return;
         }
+        if (m->states[idx] == 2 && first_tomb == UINT64_MAX) first_tomb = idx;
         idx = (idx + 1) & mask;
     }
-    m->keys[idx] = ax_strdup(key);
-    m->vals[idx] = val;
-    m->states[idx] = 1;
+    uint64_t dst = first_tomb != UINT64_MAX ? first_tomb : idx;
+    m->keys[dst] = ax_strdup(key);
+    m->vals[dst] = val;
+    m->states[dst] = 1;
     m->len++;
 }
 
@@ -1463,12 +1493,32 @@ uint64_t axiom_smap_len(void* mp) {
     return m ? m->len : 0;
 }
 
+uint64_t axiom_smap_remove(void* mp, const char* key) {
+    AxStrMap* m = (AxStrMap*)mp;
+    if (!m || !key) return 0;
+    uint64_t mask = m->cap - 1;
+    uint64_t idx = ax_fnv1a_str(key) & mask;
+    while (m->states[idx] != 0) {
+        if (m->states[idx] == 1 && strcmp(m->keys[idx], key) == 0) {
+            free(m->keys[idx]);
+            m->keys[idx] = NULL;
+            m->vals[idx] = 0;
+            m->states[idx] = 2;
+            m->len--;
+            return 1;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
 typedef struct {
     uint64_t* buf;
     uint64_t head;
     uint64_t tail;
     uint64_t count;
     uint64_t cap;
+    int64_t refcount;
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } AxChannel;
@@ -1478,15 +1528,23 @@ void* axiom_chan_new(void) {
     if (!ch) return NULL;
     ch->cap = 64;
     ch->buf = (uint64_t*)malloc(ch->cap * sizeof(uint64_t));
+    ch->refcount = 1;
     pthread_mutex_init(&ch->mu, NULL);
     pthread_cond_init(&ch->cv, NULL);
     ax_mem_track_alloc();
     return ch;
 }
 
+void axiom_chan_retain(void* cp) {
+    AxChannel* ch = (AxChannel*)cp;
+    if (!ch) return;
+    __atomic_add_fetch(&ch->refcount, 1, __ATOMIC_RELAXED);
+}
+
 void axiom_chan_drop(void* cp) {
     AxChannel* ch = (AxChannel*)cp;
     if (!ch) return;
+    if (__atomic_sub_fetch(&ch->refcount, 1, __ATOMIC_ACQ_REL) > 0) return;
     pthread_mutex_destroy(&ch->mu);
     pthread_cond_destroy(&ch->cv);
     free(ch->buf);
@@ -1540,35 +1598,88 @@ uint64_t axiom_chan_len(void* cp) {
     return c;
 }
 
+void* axiom_ctx_alloc(uint64_t nwords) {
+    uint64_t n = nwords == 0 ? 1 : nwords;
+    return calloc((size_t)n, sizeof(uint64_t));
+}
+
+void axiom_ctx_set(void* ctx, uint64_t idx, uint64_t val) {
+    if (!ctx) return;
+    ((uint64_t*)ctx)[idx] = val;
+}
+
+uint64_t axiom_ctx_get(void* ctx, uint64_t idx) {
+    if (!ctx) return 0;
+    return ((uint64_t*)ctx)[idx];
+}
+
+void axiom_ctx_free(void* ctx) {
+    free(ctx);
+}
+
 typedef struct {
     axiom_par_task_fn fn;
     void* ctx;
+    AxMemScope* scope;
 } AxSpawnArg;
 
 static void* ax_spawn_entry(void* raw) {
     AxSpawnArg* a = (AxSpawnArg*)raw;
     axiom_par_task_fn fn = a->fn;
     void* ctx = a->ctx;
+    AxMemScope* scope = a->scope;
     free(a);
+    g_ax_mem_scope = scope;
     if (fn) fn(ctx);
+    if (scope) {
+        pthread_mutex_lock(&scope->spawn_mu);
+        scope->active_spawns--;
+        if (scope->active_spawns <= 0) {
+            pthread_cond_broadcast(&scope->spawn_cv);
+        }
+        pthread_mutex_unlock(&scope->spawn_mu);
+    }
     return NULL;
 }
 
 void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
     if (!fn) return;
+    AxMemScope* scope = ax_cur_mem_scope();
     AxSpawnArg* a = (AxSpawnArg*)malloc(sizeof(AxSpawnArg));
     if (!a) { fn(ctx); return; }
     a->fn = fn;
     a->ctx = ctx;
+    a->scope = scope;
+    if (scope) {
+        pthread_mutex_lock(&scope->spawn_mu);
+        scope->active_spawns++;
+        pthread_mutex_unlock(&scope->spawn_mu);
+    }
     pthread_t th;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th, &attr, ax_spawn_entry, a) != 0) {
         free(a);
+        if (scope) {
+            pthread_mutex_lock(&scope->spawn_mu);
+            scope->active_spawns--;
+            if (scope->active_spawns <= 0) pthread_cond_broadcast(&scope->spawn_cv);
+            pthread_mutex_unlock(&scope->spawn_mu);
+        }
         fn(ctx);
     }
     pthread_attr_destroy(&attr);
+}
+
+void axiom_spawn_wait_all(void) {
+    AxMemScope* scope = ax_cur_mem_scope();
+    if (!scope) return;
+    pthread_mutex_lock(&scope->spawn_mu);
+    while (scope->active_spawns > 0) {
+        pthread_cond_wait(&scope->spawn_cv, &scope->spawn_mu);
+    }
+    pthread_mutex_unlock(&scope->spawn_mu);
 }
 
 typedef struct {

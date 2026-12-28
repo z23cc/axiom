@@ -274,6 +274,8 @@ struct X86Emitter {
     map_vars: BTreeSet<String>,
     smap_vars: BTreeSet<String>,
     chan_vars: BTreeSet<String>,
+    chan_elem_types: HashMap<String, TypeExpr>,
+    map_val_types: HashMap<String, TypeExpr>,
     tensor_vars: BTreeSet<String>,
     kv_vars: BTreeSet<String>,
     router_vars: BTreeSet<String>,
@@ -395,6 +397,8 @@ impl X86Emitter {
             map_vars: BTreeSet::new(),
             smap_vars: BTreeSet::new(),
             chan_vars: BTreeSet::new(),
+            chan_elem_types: HashMap::new(),
+            map_val_types: HashMap::new(),
             tensor_vars: BTreeSet::new(),
             kv_vars: BTreeSet::new(),
             router_vars: BTreeSet::new(),
@@ -638,6 +642,9 @@ impl X86Emitter {
                     || (self.vec_str_vars.contains(receiver)
                         && (method == "get" || method == "get_unchecked"))
                     || (self.tok_vars.contains(receiver) && method == "decode")
+                    || (method == "recv"
+                        && self.chan_elem_types.get(receiver) == Some(&TypeExpr::Str))
+                    || (method == "get" && self.map_val_types.get(receiver) == Some(&TypeExpr::Str))
             }
             _ => false,
         }
@@ -970,18 +977,31 @@ impl X86Emitter {
                 || (self.vec_f64_vars.contains(receiver)
                     && matches!(method.as_str(), "get" | "get_unchecked" | "sum"))
                 || (self.tensor_vars.contains(receiver)
-                    && matches!(method.as_str(), "get" | "sum" | "mse_loss")) =>
+                    && matches!(method.as_str(), "get" | "sum" | "mse_loss"))
+                || (receiver == "Ctx" && method == "get_f64")
+                || (method == "recv"
+                    && self.chan_elem_types.get(receiver) == Some(&TypeExpr::F64))
+                || (method == "get"
+                    && self.map_val_types.get(receiver) == Some(&TypeExpr::F64)) =>
             {
                 ValKind::Float
             }
             Expr::MethodCall {
                 receiver, method, ..
+            } if receiver == "Ctx" && method == "get_i64" => ValKind::Signed,
+            Expr::MethodCall {
+                receiver, method, ..
             } if (receiver == "Str" && (method == "eq" || method == "contains"))
                 || (receiver == "Fs" && method == "write_text")
+                || (receiver == "Ctx" && method == "get_bool")
                 || (self.tensor_vars.contains(receiver) && method == "save_gguf")
                 || (self.gguf_vars.contains(receiver) && method == "save")
                 || ((self.map_vars.contains(receiver) || self.smap_vars.contains(receiver))
-                    && method == "has") =>
+                    && matches!(method.as_str(), "has" | "remove"))
+                || (method == "recv"
+                    && self.chan_elem_types.get(receiver) == Some(&TypeExpr::Bool))
+                || (method == "get"
+                    && self.map_val_types.get(receiver) == Some(&TypeExpr::Bool)) =>
             {
                 ValKind::Bool
             }
@@ -1765,12 +1785,24 @@ impl X86Emitter {
             return Ok(());
         }
 
-        let call_ret_ty = if let Expr::Call { callee, .. } = value {
-            self.fn_ret_type.get(callee)
-        } else {
-            None
+        let inferred_ret_ty: Option<TypeExpr> = match value {
+            Expr::Call { callee, .. } => self.fn_ret_type.get(callee).cloned(),
+            Expr::MethodCall {
+                receiver, method, ..
+            } if method == "recv" => self.chan_elem_types.get(receiver).cloned(),
+            Expr::MethodCall {
+                receiver, method, ..
+            } if method == "get" => self.map_val_types.get(receiver).cloned(),
+            Expr::MethodCall {
+                receiver, method, ..
+            } if method == "new"
+                && (receiver.starts_with("Channel<") || receiver.starts_with("Map<")) =>
+            {
+                Some(TypeExpr::Named(receiver.clone()))
+            }
+            _ => None,
         };
-        let eff_ty = ty.or(call_ret_ty);
+        let eff_ty = ty.or(inferred_ret_ty.as_ref());
         let kind = eff_ty
             .map(ValKind::from_type)
             .unwrap_or_else(|| self.expr_kind(value));
@@ -1781,12 +1813,21 @@ impl X86Emitter {
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_f64");
         let is_vec_str = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Vec<str>")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_str");
-        let is_map = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Map")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Map" && method == "new");
-        let is_smap = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Map<str,u64>" || n == "StrMap")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if (receiver == "Map" && method == "new_str") || (receiver == "StrMap" && method == "new"));
-        let is_chan = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Channel")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Channel" && method == "new");
+        let is_smap = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Map<str,u64>" || n == "StrMap" || n.starts_with("Map<str,"))
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if ((receiver == "Map" && method == "new_str") || (receiver == "StrMap" && method == "new") || (receiver.starts_with("Map<str,") && method == "new")));
+        let is_map = !is_smap
+            && (matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Map" || n.starts_with("Map<"))
+                || matches!(value, Expr::MethodCall { receiver, method, .. } if (receiver == "Map" || receiver.starts_with("Map<")) && method == "new"));
+        let is_chan = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Channel" || n.starts_with("Channel<"))
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if (receiver == "Channel" || receiver.starts_with("Channel<")) && method == "new");
+        if let Some(TypeExpr::Named(n)) = eff_ty {
+            if let Some(et) = crate::verify::check::parse_channel_elem_ty(n) {
+                self.chan_elem_types.insert(name.to_string(), et);
+            }
+            if let Some((_, vt)) = crate::verify::check::parse_map_kv_tys(n) {
+                self.map_val_types.insert(name.to_string(), vt);
+            }
+        }
         let is_tensor = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Tensor")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tensor")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w" | "quantize_q4" | "matmul_q4" | "transpose" | "silu" | "rope"))
@@ -2550,6 +2591,8 @@ impl X86Emitter {
         self.map_vars.clear();
         self.smap_vars.clear();
         self.chan_vars.clear();
+        self.chan_elem_types.clear();
+        self.map_val_types.clear();
         self.tensor_vars.clear();
         self.kv_vars.clear();
         self.router_vars.clear();
@@ -2601,41 +2644,44 @@ impl X86Emitter {
                     }
                     continue;
                 }
-                match n.as_str() {
-                    "Vec" => {
-                        self.vec_vars.insert(p.name.clone());
-                    }
-                    "Vec<f64>" => {
-                        self.vec_f64_vars.insert(p.name.clone());
-                    }
-                    "Vec<str>" => {
-                        self.vec_str_vars.insert(p.name.clone());
-                    }
-                    "Map" => {
+                if let Some(et) = crate::verify::check::parse_channel_elem_ty(n) {
+                    self.chan_vars.insert(p.name.clone());
+                    self.chan_elem_types.insert(p.name.clone(), et);
+                } else if let Some((kt, vt)) = crate::verify::check::parse_map_kv_tys(n) {
+                    if kt == TypeExpr::Str {
+                        self.smap_vars.insert(p.name.clone());
+                    } else {
                         self.map_vars.insert(p.name.clone());
                     }
-                    "Map<str,u64>" | "StrMap" => {
-                        self.smap_vars.insert(p.name.clone());
+                    self.map_val_types.insert(p.name.clone(), vt);
+                } else {
+                    match n.as_str() {
+                        "Vec" => {
+                            self.vec_vars.insert(p.name.clone());
+                        }
+                        "Vec<f64>" => {
+                            self.vec_f64_vars.insert(p.name.clone());
+                        }
+                        "Vec<str>" => {
+                            self.vec_str_vars.insert(p.name.clone());
+                        }
+                        "Tensor" => {
+                            self.tensor_vars.insert(p.name.clone());
+                        }
+                        "KvCache" => {
+                            self.kv_vars.insert(p.name.clone());
+                        }
+                        "HttpRouter" => {
+                            self.router_vars.insert(p.name.clone());
+                        }
+                        "Gguf" => {
+                            self.gguf_vars.insert(p.name.clone());
+                        }
+                        "Tokenizer" => {
+                            self.tok_vars.insert(p.name.clone());
+                        }
+                        _ => {}
                     }
-                    "Channel" => {
-                        self.chan_vars.insert(p.name.clone());
-                    }
-                    "Tensor" => {
-                        self.tensor_vars.insert(p.name.clone());
-                    }
-                    "KvCache" => {
-                        self.kv_vars.insert(p.name.clone());
-                    }
-                    "HttpRouter" => {
-                        self.router_vars.insert(p.name.clone());
-                    }
-                    "Gguf" => {
-                        self.gguf_vars.insert(p.name.clone());
-                    }
-                    "Tokenizer" => {
-                        self.tok_vars.insert(p.name.clone());
-                    }
-                    _ => {}
                 }
             }
             if matches!(p.ty, TypeExpr::Str) {
@@ -2876,7 +2922,48 @@ impl X86Emitter {
             }
             ("Map", "new") => self.emit_jit_c_call("axiom_map_new", &[]),
             ("Map", "new_str") | ("StrMap", "new") => self.emit_jit_c_call("axiom_smap_new", &[]),
+            (r, "new") if r.starts_with("Map<str,") && r.ends_with('>') => {
+                self.emit_jit_c_call("axiom_smap_new", &[])
+            }
+            (r, "new") if r.starts_with("Map<") && r.ends_with('>') => {
+                self.emit_jit_c_call("axiom_map_new", &[])
+            }
             ("Channel", "new") => self.emit_jit_c_call("axiom_chan_new", &[]),
+            (r, "new") if r.starts_with("Channel<") && r.ends_with('>') => {
+                self.emit_jit_c_call("axiom_chan_new", &[])
+            }
+            ("Ctx", "alloc") => self.emit_jit_c_call("axiom_ctx_alloc", &exprs),
+            ("Ctx", "set") => self.emit_jit_c_call("axiom_ctx_set", &exprs),
+            ("Ctx", "get_u64" | "get_i64" | "get_f64" | "get_bool" | "get_ptr") => {
+                self.emit_jit_c_call("axiom_ctx_get", &exprs)
+            }
+            ("Ctx", "free") => self.emit_jit_c_call("axiom_ctx_free", &exprs),
+            ("Task", "join_all") => self.emit_jit_c_call("axiom_spawn_wait_all", &[]),
+            ("Task", "spawn") => {
+                let Some((addr, _)) =
+                    crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_spawn_task")
+                else {
+                    return Err("unknown x86_64 JIT symbol `axiom_spawn_task`".into());
+                };
+                let fn_name = match args.first().map(|a| &a.expr) {
+                    Some(Expr::Var(n, _)) => n.clone(),
+                    _ => return Err("Task.spawn expects worker fn name in x86_64 --jit".into()),
+                };
+                // LEA RAX, [RIP + rel32] -> patched in finalize() to worker fn address
+                self.emit(&[0x48, 0x8d, 0x05]);
+                let rel_pos = self.code.len();
+                self.emit_u32(0);
+                self.fn_addr_patches.push((rel_pos, fn_name));
+                self.emit_push_aligned_rax(); // worker fn ptr
+                self.emit_expr(&args[1].expr)?;
+                self.emit_push_aligned_rax(); // ctx ptr
+                self.emit(&[0x5e, 0x48, 0x83, 0xc4, 0x08]); // POP RSI; ADD RSP, 8
+                self.emit(&[0x5f, 0x48, 0x83, 0xc4, 0x08]); // POP RDI; ADD RSP, 8
+                self.emit(&[0x49, 0xbb]); // MOV R11, imm64
+                self.emit_u64(addr);
+                self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+                Ok(())
+            }
             ("Net", "http_serve") => self.emit_jit_c_call("axiom_net_http_serve_bg", &exprs),
             ("Net", "http_get") => self.emit_jit_c_call("axiom_net_http_get", &exprs),
             ("Net", "http_post") => self.emit_jit_c_call("axiom_net_http_post", &exprs),
@@ -2969,10 +3056,11 @@ impl X86Emitter {
                     "get" => "axiom_smap_get",
                     "has" => "axiom_smap_has",
                     "len" => "axiom_smap_len",
+                    "remove" => "axiom_smap_remove",
                     "__drop" => "axiom_smap_drop",
                     _ => {
                         return Err(format!(
-                            "unknown Map<str,u64> method `{}.{}` in x86_64 --jit",
+                            "unknown Map<str,V> method `{}.{}` in x86_64 --jit",
                             r, m
                         ))
                     }
@@ -2984,6 +3072,7 @@ impl X86Emitter {
                     "send" => "axiom_chan_send",
                     "recv" => "axiom_chan_recv",
                     "len" => "axiom_chan_len",
+                    "__retain" => "axiom_chan_retain",
                     "__drop" => "axiom_chan_drop",
                     _ => {
                         return Err(format!(
@@ -3395,6 +3484,7 @@ pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
         let entry: extern "C" fn() -> u64 = std::mem::transmute(ptr);
         let t_exec = Instant::now();
         raw_ret = entry();
+        crate::backend::jit_rt::axiom_spawn_wait_all();
         exec_ns = t_exec.elapsed().as_nanos();
         munmap(ptr, map_sz);
     }

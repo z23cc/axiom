@@ -697,6 +697,9 @@ impl Checker {
                             match vinfo.ty {
                                 TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
                                 TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
+                                TypeExpr::Named(ref n) if parse_map_kv_tys(n).is_some() => {
+                                    parse_map_kv_tys(n).unwrap().1
+                                }
                                 TypeExpr::Named(ref n)
                                     if n.starts_with("Vec<") && n.ends_with('>') =>
                                 {
@@ -1081,12 +1084,33 @@ impl Checker {
                 }
                 self.check_block(body, f, active_tier, env, None);
             }
-            Stmt::Spawn { body, .. } => {
+            Stmt::Spawn { body, span } => {
                 let outer_vars: BTreeSet<String> = env.keys().cloned().collect();
                 let mut inner_vars = BTreeSet::new();
-                self.check_spawn_race_freedom(body, &outer_vars, &mut inner_vars, env, &f.name);
+                let mut taken_outer = BTreeSet::new();
+                self.check_spawn_race_freedom(
+                    body,
+                    &outer_vars,
+                    &mut inner_vars,
+                    &mut taken_outer,
+                    env,
+                    &f.name,
+                );
                 let mut spawn_env = env.clone();
+                for tv in &taken_outer {
+                    if let Some(vi) = spawn_env.get_mut(tv) {
+                        vi.owned = true;
+                        vi.moved = false;
+                    }
+                }
                 self.check_block(body, f, active_tier, &mut spawn_env, None);
+                // Any outer owned handle moved via `take v` into `spawn` is moved in the parent!
+                for tv in taken_outer {
+                    if let Some(vi) = env.get_mut(&tv) {
+                        vi.moved = true;
+                        vi.moved_line = Some(span.line);
+                    }
+                }
             }
             Stmt::Arena { body, .. } => {
                 let saved_vars = self.arena_vars.clone();
@@ -1383,10 +1407,9 @@ impl Checker {
                     match vinfo.ty {
                         TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
                         TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
-                        TypeExpr::Named(ref n)
-                            if matches!(n.as_str(), "Vec" | "Map" | "Map<str,u64>") =>
-                        {
-                            TypeExpr::U64
+                        TypeExpr::Named(ref n) if n == "Vec" => TypeExpr::U64,
+                        TypeExpr::Named(ref n) if parse_map_kv_tys(n).is_some() => {
+                            parse_map_kv_tys(n).unwrap().1
                         }
                         TypeExpr::Named(ref n) if n.starts_with("Vec<") && n.ends_with('>') => {
                             TypeExpr::Named(n[4..n.len() - 1].to_string())
@@ -2117,7 +2140,7 @@ impl Checker {
                         if method == "new_str" {
                             TypeExpr::Named("Map<str,u64>".into())
                         } else if let Some(TypeExpr::Named(n)) = expected {
-                            if n == "Map<str,u64>" {
+                            if n.starts_with("Map<") || n == "StrMap" {
                                 TypeExpr::Named(n.clone())
                             } else {
                                 TypeExpr::Named("Map".into())
@@ -2136,7 +2159,30 @@ impl Checker {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
+                        if let Some(TypeExpr::Named(n)) = expected {
+                            if n.starts_with("Channel<") {
+                                return TypeExpr::Named(n.clone());
+                            }
+                        }
                         TypeExpr::Named("Channel".into())
+                    }
+                    "Task" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        match method.as_str() {
+                            "join_all" => TypeExpr::Unit,
+                            _ => {
+                                self.error(
+                                    "UNKNOWN_METHOD",
+                                    &f.name,
+                                    *span,
+                                    format!("Task has no method '{}'", method),
+                                    vec![],
+                                );
+                                TypeExpr::Unit
+                            }
+                        }
                     }
                     "Tensor" => {
                         if method == "load_gguf" {
@@ -2414,70 +2460,200 @@ impl Checker {
                                     };
                                 }
                             }
-                            if vinfo.ty == TypeExpr::Named("Map<str,u64>".into()) {
-                                for a in args {
-                                    self.check_expr(
-                                        &a.expr,
-                                        f,
-                                        active_tier,
-                                        env,
-                                        None,
-                                        in_contract,
-                                    );
-                                }
-                                if method == "set" && !vinfo.mutable {
-                                    self.error(
-                                        "IMMUTABLE_MUTATION",
-                                        &f.name,
-                                        *span,
-                                        format!(
-                                            "cannot call mutating method '{}.{}' on immutable Map<str,u64>",
-                                            other, method
-                                        ),
-                                        vec![format!("declare `let mut {} = Map.new_str();`", other)],
-                                    );
-                                }
-                                return match method.as_str() {
-                                    "set" => TypeExpr::Unit,
-                                    "get" | "len" => TypeExpr::U64,
-                                    "has" => TypeExpr::Bool,
-                                    _ => {
+                            if let TypeExpr::Named(ref mn) = vinfo.ty {
+                                if let Some((kty, vty)) = parse_map_kv_tys(mn) {
+                                    if method == "set" {
+                                        if let Some(ka) = args.first() {
+                                            let kt = self.check_expr(
+                                                &ka.expr,
+                                                f,
+                                                active_tier,
+                                                env,
+                                                Some(&kty),
+                                                in_contract,
+                                            );
+                                            if !self.type_assignable(&kt, &kty) {
+                                                self.error(
+                                                    "TYPE_MISMATCH",
+                                                    &f.name,
+                                                    ka.span,
+                                                    format!(
+                                                        "Map key type mismatch: expected {}, found {}",
+                                                        kty.display(),
+                                                        kt.display()
+                                                    ),
+                                                    vec![],
+                                                );
+                                            }
+                                        }
+                                        if let Some(va) = args.get(1) {
+                                            let vt = self.check_expr(
+                                                &va.expr,
+                                                f,
+                                                active_tier,
+                                                env,
+                                                Some(&vty),
+                                                in_contract,
+                                            );
+                                            if !self.type_assignable(&vt, &vty) {
+                                                self.error(
+                                                    "TYPE_MISMATCH",
+                                                    &f.name,
+                                                    va.span,
+                                                    format!(
+                                                        "Map value type mismatch: expected {}, found {}",
+                                                        vty.display(),
+                                                        vt.display()
+                                                    ),
+                                                    vec![],
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        for a in args {
+                                            self.check_expr(
+                                                &a.expr,
+                                                f,
+                                                active_tier,
+                                                env,
+                                                Some(&kty),
+                                                in_contract,
+                                            );
+                                        }
+                                    }
+                                    if matches!(method.as_str(), "set" | "remove") && !vinfo.mutable
+                                    {
                                         self.error(
-                                            "UNKNOWN_METHOD",
+                                            "IMMUTABLE_MUTATION",
                                             &f.name,
                                             *span,
-                                            format!("Map<str,u64> has no method '{}'", method),
-                                            vec![],
+                                            format!(
+                                                "cannot call mutating method '{}.{}' on immutable {}",
+                                                other, method, mn
+                                            ),
+                                            vec![format!("declare `let mut {} = {}.new();`", other, mn)],
                                         );
-                                        TypeExpr::Unit
                                     }
-                                };
+                                    return match method.as_str() {
+                                        "set" => TypeExpr::Unit,
+                                        "get" => vty,
+                                        "len" => TypeExpr::U64,
+                                        "has" | "remove" => TypeExpr::Bool,
+                                        _ => {
+                                            self.error(
+                                                "UNKNOWN_METHOD",
+                                                &f.name,
+                                                *span,
+                                                format!("{} has no method '{}'", mn, method),
+                                                vec![],
+                                            );
+                                            TypeExpr::Unit
+                                        }
+                                    };
+                                }
                             }
-                            if vinfo.ty == TypeExpr::Named("Channel".into()) {
-                                for a in args {
-                                    self.check_expr(
-                                        &a.expr,
-                                        f,
-                                        active_tier,
-                                        env,
-                                        Some(&TypeExpr::U64),
-                                        in_contract,
-                                    );
-                                }
-                                return match method.as_str() {
-                                    "send" => TypeExpr::Unit,
-                                    "recv" | "len" => TypeExpr::U64,
-                                    _ => {
-                                        self.error(
-                                            "UNKNOWN_METHOD",
-                                            &f.name,
-                                            *span,
-                                            format!("Channel has no method '{}'", method),
-                                            vec![],
-                                        );
-                                        TypeExpr::Unit
+                            if let TypeExpr::Named(ref cn) = vinfo.ty {
+                                if let Some(elem_ty) = parse_channel_elem_ty(cn) {
+                                    if method == "send" {
+                                        if let Some(a) = args.first() {
+                                            let aty = self.check_expr(
+                                                &a.expr,
+                                                f,
+                                                active_tier,
+                                                env,
+                                                Some(&elem_ty),
+                                                in_contract,
+                                            );
+                                            if !self.type_assignable(&aty, &elem_ty) {
+                                                self.error(
+                                                    "TYPE_MISMATCH",
+                                                    &f.name,
+                                                    a.span,
+                                                    format!(
+                                                        "Channel send type mismatch: expected {}, found {}",
+                                                        elem_ty.display(),
+                                                        aty.display()
+                                                    ),
+                                                    vec![],
+                                                );
+                                            }
+                                            if is_non_channel_owned_handle_ty(&elem_ty) {
+                                                if a.mode != ParamMode::Take {
+                                                    if let Some(vn) = expr_root_var(&a.expr) {
+                                                        self.error(
+                                                            "CONCURRENT_SEND_REQUIRES_TAKE",
+                                                            &f.name,
+                                                            a.span,
+                                                            format!(
+                                                                "sending owned heap handle '{}' ({}) over '{}' requires explicit ownership transfer `take {}` (prevents cross-thread data race & double-free!)",
+                                                                vn,
+                                                                elem_ty.display(),
+                                                                other,
+                                                                vn
+                                                            ),
+                                                            vec![format!("{}.send(take {})", other, vn)],
+                                                        );
+                                                    }
+                                                } else if let Some(vn) = expr_root_var(&a.expr) {
+                                                    if let Some(src_info) = env.get_mut(&vn) {
+                                                        if !src_info.owned {
+                                                            self.error(
+                                                                "MVS_MOVE_FROM_BORROW",
+                                                                &f.name,
+                                                                a.span,
+                                                                format!(
+                                                                    "cannot transfer ownership via `take {}` into '{}' because '{}' is borrowed",
+                                                                    vn, other, vn
+                                                                ),
+                                                                vec![format!(
+                                                                    "accept parameter as `take {}: {}`",
+                                                                    vn,
+                                                                    src_info.ty.display()
+                                                                )],
+                                                            );
+                                                        } else {
+                                                            src_info.moved = true;
+                                                            src_info.moved_line = Some(a.span.line);
+                                                        }
+                                                    }
+                                                }
+                                            } else if a.mode == ParamMode::Take {
+                                                if let Some(vn) = expr_root_var(&a.expr) {
+                                                    if let Some(src_info) = env.get_mut(&vn) {
+                                                        src_info.moved = true;
+                                                        src_info.moved_line = Some(a.span.line);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for a in args {
+                                            self.check_expr(
+                                                &a.expr,
+                                                f,
+                                                active_tier,
+                                                env,
+                                                None,
+                                                in_contract,
+                                            );
+                                        }
                                     }
-                                };
+                                    return match method.as_str() {
+                                        "send" | "__retain" => TypeExpr::Unit,
+                                        "recv" => elem_ty,
+                                        "len" => TypeExpr::U64,
+                                        _ => {
+                                            self.error(
+                                                "UNKNOWN_METHOD",
+                                                &f.name,
+                                                *span,
+                                                format!("{} has no method '{}'", cn, method),
+                                                vec![],
+                                            );
+                                            TypeExpr::Unit
+                                        }
+                                    };
+                                }
                             }
                             if vinfo.ty == TypeExpr::Named("Tensor".into()) {
                                 if method == "save_gguf" {
@@ -3038,6 +3214,31 @@ impl Checker {
                             let inner = &other[4..other.len() - 1];
                             if inner == "u64" {
                                 TypeExpr::Named("Vec".into())
+                            } else {
+                                TypeExpr::Named(other.to_string())
+                            }
+                        } else if other.starts_with("Channel<")
+                            && other.ends_with('>')
+                            && method == "new"
+                        {
+                            for a in args {
+                                self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                            }
+                            let inner = &other[8..other.len() - 1];
+                            if inner == "u64" {
+                                TypeExpr::Named("Channel".into())
+                            } else {
+                                TypeExpr::Named(other.to_string())
+                            }
+                        } else if other.starts_with("Map<")
+                            && other.ends_with('>')
+                            && method == "new"
+                        {
+                            for a in args {
+                                self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                            }
+                            if other == "Map<u64,u64>" {
+                                TypeExpr::Named("Map".into())
                             } else {
                                 TypeExpr::Named(other.to_string())
                             }
@@ -3643,13 +3844,21 @@ impl Checker {
         blk: &Block,
         outer_vars: &BTreeSet<String>,
         inner_vars: &mut BTreeSet<String>,
+        taken_outer: &mut BTreeSet<String>,
         env: &BTreeMap<String, VarInfo>,
         fn_name: &str,
     ) {
         for s in &blk.stmts {
             match s {
                 Stmt::Let { name, value, .. } => {
-                    self.check_spawn_expr_races(value, outer_vars, inner_vars, env, fn_name);
+                    self.check_spawn_expr_races(
+                        value,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
                     inner_vars.insert(name.clone());
                 }
                 Stmt::Assign {
@@ -3658,14 +3867,26 @@ impl Checker {
                     span,
                     ..
                 } => {
-                    self.check_spawn_expr_races(value, outer_vars, inner_vars, env, fn_name);
+                    self.check_spawn_expr_races(
+                        value,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
                     match target {
                         LValue::Var(v, _)
                         | LValue::Field { base: v, .. }
                         | LValue::Index { base: v, .. } => {
                             if let LValue::Index { index, .. } = target {
                                 self.check_spawn_expr_races(
-                                    index, outer_vars, inner_vars, env, fn_name,
+                                    index,
+                                    outer_vars,
+                                    inner_vars,
+                                    taken_outer,
+                                    env,
+                                    fn_name,
                                 );
                             }
                             if outer_vars.contains(v) && !inner_vars.contains(v) {
@@ -3701,11 +3922,19 @@ impl Checker {
                     else_blk,
                     ..
                 } => {
-                    self.check_spawn_expr_races(cond, outer_vars, inner_vars, env, fn_name);
+                    self.check_spawn_expr_races(
+                        cond,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
                     self.check_spawn_race_freedom(
                         then_blk,
                         outer_vars,
                         &mut inner_vars.clone(),
+                        taken_outer,
                         env,
                         fn_name,
                     );
@@ -3714,17 +3943,26 @@ impl Checker {
                             eb,
                             outer_vars,
                             &mut inner_vars.clone(),
+                            taken_outer,
                             env,
                             fn_name,
                         );
                     }
                 }
                 Stmt::While { cond, body, .. } => {
-                    self.check_spawn_expr_races(cond, outer_vars, inner_vars, env, fn_name);
+                    self.check_spawn_expr_races(
+                        cond,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
                     self.check_spawn_race_freedom(
                         body,
                         outer_vars,
                         &mut inner_vars.clone(),
+                        taken_outer,
                         env,
                         fn_name,
                     );
@@ -3732,7 +3970,36 @@ impl Checker {
                 Stmt::ForRange { var, body, .. } | Stmt::ParFor { var, body, .. } => {
                     let mut iv = inner_vars.clone();
                     iv.insert(var.clone());
-                    self.check_spawn_race_freedom(body, outer_vars, &mut iv, env, fn_name);
+                    self.check_spawn_race_freedom(
+                        body,
+                        outer_vars,
+                        &mut iv,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
+                }
+                Stmt::ForIn {
+                    var, iter, body, ..
+                } => {
+                    self.check_spawn_expr_races(
+                        iter,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
+                    let mut iv = inner_vars.clone();
+                    iv.insert(var.clone());
+                    self.check_spawn_race_freedom(
+                        body,
+                        outer_vars,
+                        &mut iv,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
                 }
                 Stmt::Parallel { body, .. }
                 | Stmt::Spawn { body, .. }
@@ -3741,18 +4008,36 @@ impl Checker {
                         body,
                         outer_vars,
                         &mut inner_vars.clone(),
+                        taken_outer,
                         env,
                         fn_name,
                     );
                 }
                 Stmt::ExprStmt { expr, .. } => {
-                    self.check_spawn_expr_races(expr, outer_vars, inner_vars, env, fn_name);
+                    self.check_spawn_expr_races(
+                        expr,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
                 }
                 Stmt::Return { value: Some(v), .. } => {
-                    self.check_spawn_expr_races(v, outer_vars, inner_vars, env, fn_name);
+                    self.check_spawn_expr_races(
+                        v,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
                 }
                 _ => {}
             }
+        }
+        if let Some(t) = &blk.tail {
+            self.check_spawn_expr_races(t, outer_vars, inner_vars, taken_outer, env, fn_name);
         }
     }
 
@@ -3761,10 +4046,59 @@ impl Checker {
         e: &Expr,
         outer_vars: &BTreeSet<String>,
         inner_vars: &BTreeSet<String>,
+        taken_outer: &mut BTreeSet<String>,
         env: &BTreeMap<String, VarInfo>,
         fn_name: &str,
     ) {
         match e {
+            Expr::Var(v, span) => {
+                if outer_vars.contains(v) && !inner_vars.contains(v) {
+                    if let Some(vi) = env.get(v) {
+                        if is_non_channel_owned_handle_ty(&vi.ty) {
+                            self.error(
+                                "CONCURRENT_SHARED_OWNED_HANDLE",
+                                fn_name,
+                                *span,
+                                format!(
+                                    "spawn block cannot borrow parent-owned heap handle '{}' ({}) across threads without ownership transfer",
+                                    v,
+                                    vi.ty.display()
+                                ),
+                                vec![format!(
+                                    "transfer ownership with `take {}` or send `take {}` over a `Channel<{}>`",
+                                    v,
+                                    v,
+                                    vi.ty.display()
+                                )],
+                            );
+                        }
+                    }
+                }
+            }
+            Expr::TableIndex { table, key, span } => {
+                if outer_vars.contains(table) && !inner_vars.contains(table) {
+                    if let Some(vi) = env.get(table) {
+                        if is_non_channel_owned_handle_ty(&vi.ty) {
+                            self.error(
+                                "CONCURRENT_SHARED_OWNED_HANDLE",
+                                fn_name,
+                                *span,
+                                format!(
+                                    "spawn block cannot index parent-owned collection '{}' ({}) across threads",
+                                    table,
+                                    vi.ty.display()
+                                ),
+                                vec![format!(
+                                    "send `take {}` over a `Channel<{}>` instead",
+                                    table,
+                                    vi.ty.display()
+                                )],
+                            );
+                        }
+                    }
+                }
+                self.check_spawn_expr_races(key, outer_vars, inner_vars, taken_outer, env, fn_name);
+            }
             Expr::Call { args, .. } => {
                 for a in args {
                     if a.mode == ParamMode::Mut {
@@ -3783,7 +4117,37 @@ impl Checker {
                             }
                         }
                     }
-                    self.check_spawn_expr_races(&a.expr, outer_vars, inner_vars, env, fn_name);
+                    if a.mode == ParamMode::Take {
+                        if let Some(root) = expr_root_var(&a.expr) {
+                            if outer_vars.contains(&root) && !inner_vars.contains(&root) {
+                                if let Some(vi) = env.get(&root) {
+                                    if !vi.owned && is_non_channel_owned_handle_ty(&vi.ty) {
+                                        self.error(
+                                            "MVS_MOVE_FROM_BORROW",
+                                            fn_name,
+                                            a.span,
+                                            format!(
+                                                "spawn block cannot `take {}` because '{}' is only borrowed in enclosing function",
+                                                root, root
+                                            ),
+                                            vec![],
+                                        );
+                                    } else if is_non_channel_owned_handle_ty(&vi.ty) {
+                                        taken_outer.insert(root);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    self.check_spawn_expr_races(
+                        &a.expr,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
                 }
             }
             Expr::MethodCall {
@@ -3792,39 +4156,135 @@ impl Checker {
                 args,
                 span,
             } => {
-                if outer_vars.contains(receiver)
-                    && !inner_vars.contains(receiver)
-                    && matches!(method.as_str(), "push" | "pop" | "set" | "remove")
-                {
+                if outer_vars.contains(receiver) && !inner_vars.contains(receiver) {
                     let is_chan = env
                         .get(receiver)
-                        .is_some_and(|v| v.ty == TypeExpr::Named("Channel".into()));
+                        .is_some_and(|v| matches!(&v.ty, TypeExpr::Named(n) if parse_channel_elem_ty(n).is_some()));
                     if !is_chan {
-                        self.error(
-                            "DATA_RACE_SPAWN_SHARED_MUT",
-                            fn_name,
-                            *span,
-                            format!(
-                                "spawn block cannot mutate outer non-sync collection '{}.{}' across threads",
-                                receiver, method
-                            ),
-                            vec!["send updates over a `Channel` instead".into()],
-                        );
+                        if matches!(method.as_str(), "push" | "pop" | "set" | "remove") {
+                            self.error(
+                                "DATA_RACE_SPAWN_SHARED_MUT",
+                                fn_name,
+                                *span,
+                                format!(
+                                    "spawn block cannot mutate outer non-sync collection '{}.{}' across threads",
+                                    receiver, method
+                                ),
+                                vec!["send updates over a `Channel` instead".into()],
+                            );
+                        } else if env
+                            .get(receiver)
+                            .is_some_and(|v| is_non_channel_owned_handle_ty(&v.ty))
+                        {
+                            self.error(
+                                "CONCURRENT_SHARED_OWNED_HANDLE",
+                                fn_name,
+                                *span,
+                                format!(
+                                    "spawn block cannot call '{}.{}' on parent-owned heap handle across threads without `take` ownership transfer",
+                                    receiver, method
+                                ),
+                                vec![format!(
+                                    "move '{}' into a `Channel` via `ch.send(take {})` or into a `take` function",
+                                    receiver, receiver
+                                )],
+                            );
+                        }
                     }
                 }
                 for a in args {
-                    self.check_spawn_expr_races(&a.expr, outer_vars, inner_vars, env, fn_name);
+                    if a.mode == ParamMode::Take {
+                        if let Some(root) = expr_root_var(&a.expr) {
+                            if outer_vars.contains(&root) && !inner_vars.contains(&root) {
+                                if let Some(vi) = env.get(&root) {
+                                    if !vi.owned && is_non_channel_owned_handle_ty(&vi.ty) {
+                                        self.error(
+                                            "MVS_MOVE_FROM_BORROW",
+                                            fn_name,
+                                            a.span,
+                                            format!(
+                                                "spawn block cannot `take {}` because '{}' is only borrowed in enclosing function",
+                                                root, root
+                                            ),
+                                            vec![],
+                                        );
+                                    } else if is_non_channel_owned_handle_ty(&vi.ty) {
+                                        taken_outer.insert(root);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    self.check_spawn_expr_races(
+                        &a.expr,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
                 }
             }
             Expr::Binary { lhs, rhs, .. } => {
-                self.check_spawn_expr_races(lhs, outer_vars, inner_vars, env, fn_name);
-                self.check_spawn_expr_races(rhs, outer_vars, inner_vars, env, fn_name);
+                self.check_spawn_expr_races(lhs, outer_vars, inner_vars, taken_outer, env, fn_name);
+                self.check_spawn_expr_races(rhs, outer_vars, inner_vars, taken_outer, env, fn_name);
             }
             Expr::Unary { expr, .. }
             | Expr::FieldAccess { expr, .. }
             | Expr::Comptime { expr, .. }
             | Expr::Try { expr, .. } => {
-                self.check_spawn_expr_races(expr, outer_vars, inner_vars, env, fn_name);
+                self.check_spawn_expr_races(
+                    expr,
+                    outer_vars,
+                    inner_vars,
+                    taken_outer,
+                    env,
+                    fn_name,
+                );
+            }
+            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+                for (_, fe) in fields {
+                    self.check_spawn_expr_races(
+                        fe,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.check_spawn_expr_races(
+                    cond,
+                    outer_vars,
+                    inner_vars,
+                    taken_outer,
+                    env,
+                    fn_name,
+                );
+                self.check_spawn_race_freedom(
+                    then_blk,
+                    outer_vars,
+                    &mut inner_vars.clone(),
+                    taken_outer,
+                    env,
+                    fn_name,
+                );
+                self.check_spawn_race_freedom(
+                    else_blk,
+                    outer_vars,
+                    &mut inner_vars.clone(),
+                    taken_outer,
+                    env,
+                    fn_name,
+                );
             }
             _ => {}
         }
@@ -4175,11 +4635,76 @@ impl Checker {
     }
 }
 
+fn parse_type_str_simple(s: &str) -> TypeExpr {
+    match s.trim() {
+        "u64" => TypeExpr::U64,
+        "i64" => TypeExpr::I64,
+        "f64" => TypeExpr::F64,
+        "bool" => TypeExpr::Bool,
+        "str" => TypeExpr::Str,
+        "unit" => TypeExpr::Unit,
+        other => TypeExpr::Named(other.to_string()),
+    }
+}
+
+pub(crate) fn parse_channel_elem_ty(name: &str) -> Option<TypeExpr> {
+    if name == "Channel" {
+        return Some(TypeExpr::U64);
+    }
+    if name.starts_with("Channel<") && name.ends_with('>') {
+        return Some(parse_type_str_simple(&name[8..name.len() - 1]));
+    }
+    None
+}
+
+pub(crate) fn parse_map_kv_tys(name: &str) -> Option<(TypeExpr, TypeExpr)> {
+    if name == "Map" {
+        return Some((TypeExpr::U64, TypeExpr::U64));
+    }
+    if name == "StrMap" {
+        return Some((TypeExpr::Str, TypeExpr::U64));
+    }
+    if name.starts_with("Map<") && name.ends_with('>') {
+        let inner = &name[4..name.len() - 1];
+        let mut depth = 0usize;
+        let mut split_at = None;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    split_at = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(pos) = split_at {
+            let k = parse_type_str_simple(&inner[..pos]);
+            let v = parse_type_str_simple(&inner[pos + 1..]);
+            return Some((k, v));
+        }
+    }
+    None
+}
+
+fn is_non_channel_owned_handle_ty(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
+            is_non_channel_owned_handle_ty(inner)
+        }
+        TypeExpr::Named(n) if parse_channel_elem_ty(n).is_some() => false,
+        _ => is_owned_heap_handle_ty(ty),
+    }
+}
+
 fn is_owned_heap_handle_ty(ty: &TypeExpr) -> bool {
     match ty {
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_owned_heap_handle_ty(inner),
         TypeExpr::Named(n) => {
             n.starts_with("Vec<")
+                || n.starts_with("Map<")
+                || n.starts_with("Channel<")
                 || matches!(
                     n.as_str(),
                     "Vec"
@@ -4206,6 +4731,8 @@ fn is_heap_handle_ty(ty: &TypeExpr) -> bool {
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_heap_handle_ty(inner),
         TypeExpr::Named(n) => {
             n.starts_with("Vec<")
+                || n.starts_with("Map<")
+                || n.starts_with("Channel<")
                 || matches!(
                     n.as_str(),
                     "Vec"
@@ -4213,6 +4740,8 @@ fn is_heap_handle_ty(ty: &TypeExpr) -> bool {
                         | "Vec<str>"
                         | "Map"
                         | "Map<str,u64>"
+                        | "StrMap"
+                        | "Channel"
                         | "Tensor"
                         | "KvCache"
                         | "HttpRouter"

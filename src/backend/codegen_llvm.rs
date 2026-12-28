@@ -223,11 +223,18 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare i64 @axiom_smap_get(ptr, ptr)\n");
     header.push_str("declare i64 @axiom_smap_has(ptr, ptr)\n");
     header.push_str("declare i64 @axiom_smap_len(ptr)\n");
+    header.push_str("declare i64 @axiom_smap_remove(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_chan_new()\n");
+    header.push_str("declare void @axiom_chan_retain(ptr)\n");
     header.push_str("declare void @axiom_chan_send(ptr, i64)\n");
     header.push_str("declare i64 @axiom_chan_recv(ptr)\n");
     header.push_str("declare i64 @axiom_chan_len(ptr)\n");
+    header.push_str("declare ptr @axiom_ctx_alloc(i64)\n");
+    header.push_str("declare void @axiom_ctx_set(ptr, i64, i64)\n");
+    header.push_str("declare i64 @axiom_ctx_get(ptr, i64)\n");
+    header.push_str("declare void @axiom_ctx_free(ptr)\n");
     header.push_str("declare void @axiom_spawn_task(ptr, ptr)\n");
+    header.push_str("declare void @axiom_spawn_wait_all()\n");
     header.push_str("declare i64 @axiom_net_http_serve_bg(i64, ptr)\n");
     header.push_str("declare ptr @axiom_net_http_get(ptr, i64, ptr)\n");
     header.push_str("declare ptr @axiom_net_http_post(ptr, i64, ptr, ptr)\n");
@@ -562,20 +569,25 @@ impl LlvmCodegen {
             TypeExpr::Str => "ptr".into(),
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.llvm_ty(inner),
             TypeExpr::Named(n) => {
-                if matches!(
-                    n.as_str(),
-                    "Vec"
-                        | "Vec<f64>"
-                        | "Vec<str>"
-                        | "Map"
-                        | "Map<str,u64>"
-                        | "Channel"
-                        | "Tensor"
-                        | "KvCache"
-                        | "HttpRouter"
-                        | "Gguf"
-                        | "Tokenizer"
-                ) {
+                if n.starts_with("Channel<")
+                    || n.starts_with("Map<")
+                    || matches!(
+                        n.as_str(),
+                        "Vec"
+                            | "Vec<f64>"
+                            | "Vec<str>"
+                            | "Map"
+                            | "Map<str,u64>"
+                            | "StrMap"
+                            | "Channel"
+                            | "Tensor"
+                            | "KvCache"
+                            | "HttpRouter"
+                            | "Gguf"
+                            | "Tokenizer"
+                            | "Ctx"
+                    )
+                {
                     "ptr".into()
                 } else if self.structs.contains_key(n) {
                     format!("%struct.{}", n)
@@ -2522,6 +2534,106 @@ impl LlvmCodegen {
                         ty: TypeExpr::Named("Channel".into()),
                     })
                 }
+                (recv, "new") if recv.starts_with("Channel<") && recv.ends_with('>') => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @axiom_chan_new()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named(recv.to_string()),
+                    })
+                }
+                (recv, "new") if recv.starts_with("Map<") && recv.ends_with('>') => {
+                    let out = self.tmp();
+                    let sym = if recv.starts_with("Map<str,") {
+                        "axiom_smap_new"
+                    } else {
+                        "axiom_map_new"
+                    };
+                    ir.push_str(&format!("  {} = call ptr @{}()\n", out, sym));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named(recv.to_string()),
+                    })
+                }
+                ("Ctx", "alloc") => {
+                    let n = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_ctx_alloc(i64 {})\n",
+                        out, n.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Ctx".into()),
+                    })
+                }
+                ("Ctx", "set") => {
+                    let p = self.emit_expr(&args[0].expr, env, ir)?;
+                    let idx = self.emit_expr(&args[1].expr, env, ir)?;
+                    let val = self.emit_expr(&args[2].expr, env, ir)?;
+                    let boxed = self.box_ty_to_i64(&val.reg, &val.ty, ir);
+                    ir.push_str(&format!(
+                        "  call void @axiom_ctx_set(ptr {}, i64 {}, i64 {})\n",
+                        p.reg, idx.reg, boxed
+                    ));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                ("Ctx", m)
+                    if matches!(m, "get_u64" | "get_i64" | "get_f64" | "get_bool" | "get_ptr") =>
+                {
+                    let p = self.emit_expr(&args[0].expr, env, ir)?;
+                    let idx = self.emit_expr(&args[1].expr, env, ir)?;
+                    let raw = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_ctx_get(ptr {}, i64 {})\n",
+                        raw, p.reg, idx.reg
+                    ));
+                    let target_ty = match m {
+                        "get_f64" => TypeExpr::F64,
+                        "get_i64" => TypeExpr::I64,
+                        "get_bool" => TypeExpr::Bool,
+                        "get_ptr" => TypeExpr::Named("Ctx".into()),
+                        _ => TypeExpr::U64,
+                    };
+                    let unboxed = self.unbox_i64_to_ty(&raw, &target_ty, ir);
+                    Ok(LlvmVal {
+                        reg: unboxed,
+                        ty: target_ty,
+                    })
+                }
+                ("Ctx", "free") => {
+                    let p = self.emit_expr(&args[0].expr, env, ir)?;
+                    ir.push_str(&format!("  call void @axiom_ctx_free(ptr {})\n", p.reg));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                ("Task", "spawn") => {
+                    let wname = match args.first().map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err("codegen: Task.spawn expects worker fn name".into()),
+                    };
+                    let ctx = self.emit_expr(&args[1].expr, env, ir)?;
+                    ir.push_str(&format!(
+                        "  call void @axiom_spawn_task(ptr @axiom_fn_{}, ptr {})\n",
+                        wname, ctx.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                ("Task", "join_all") => {
+                    ir.push_str("  call void @axiom_spawn_wait_all()\n");
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
                 ("Tensor", "zeros") => {
                     let r = self.emit_expr(&args[0].expr, env, ir)?;
                     let c = self.emit_expr(&args[1].expr, env, ir)?;
@@ -2913,6 +3025,9 @@ impl LlvmCodegen {
                 _ if method == "__drop" && env.contains_key(receiver) => {
                     let slot_ptr = env[receiver].ptr_reg.clone();
                     let sym = match &env[receiver].ty {
+                        TypeExpr::Named(n) if n.starts_with("Channel<") => Some("axiom_chan_drop"),
+                        TypeExpr::Named(n) if n.starts_with("Map<str,") => Some("axiom_smap_drop"),
+                        TypeExpr::Named(n) if n.starts_with("Map<") => Some("axiom_map_drop"),
                         TypeExpr::Named(n) => match n.as_str() {
                             "Vec" | "Vec<f64>" | "Vec<str>" => Some("axiom_vec_drop"),
                             "Map" => Some("axiom_map_drop"),
@@ -3251,21 +3366,36 @@ impl LlvmCodegen {
                         _ => Err(format!("codegen: unknown Vec<str> method '{}'", method)),
                     }
                 }
-                _ if env
-                    .get(receiver)
-                    .is_some_and(|s| s.ty == TypeExpr::Named("Map<str,u64>".into())) =>
+                _ if env.get(receiver).is_some_and(|s| {
+                    matches!(&s.ty, TypeExpr::Named(n) if crate::verify::check::parse_map_kv_tys(n).is_some())
+                }) =>
                 {
                     let slot_ptr = env[receiver].ptr_reg.clone();
+                    let (kty, vty) = match &env[receiver].ty {
+                        TypeExpr::Named(n) => {
+                            crate::verify::check::parse_map_kv_tys(n).unwrap()
+                        }
+                        _ => unreachable!(),
+                    };
+                    let is_str_key = kty == TypeExpr::Str;
                     let h = self.tmp();
                     ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
                     match method.as_str() {
                         "set" => {
                             let k = self.emit_expr(&args[0].expr, env, ir)?;
                             let v = self.emit_expr(&args[1].expr, env, ir)?;
-                            ir.push_str(&format!(
-                                "  call void @axiom_smap_set(ptr {}, ptr {}, i64 {})\n",
-                                h, k.reg, v.reg
-                            ));
+                            let vboxed = self.box_ty_to_i64(&v.reg, &vty, ir);
+                            if is_str_key {
+                                ir.push_str(&format!(
+                                    "  call void @axiom_smap_set(ptr {}, ptr {}, i64 {})\n",
+                                    h, k.reg, vboxed
+                                ));
+                            } else {
+                                ir.push_str(&format!(
+                                    "  call void @axiom_map_set(ptr {}, i64 {}, i64 {})\n",
+                                    h, k.reg, vboxed
+                                ));
+                            }
                             Ok(LlvmVal {
                                 reg: "0".into(),
                                 ty: TypeExpr::Unit,
@@ -3273,24 +3403,56 @@ impl LlvmCodegen {
                         }
                         "get" => {
                             let k = self.emit_expr(&args[0].expr, env, ir)?;
-                            let out = self.tmp();
-                            ir.push_str(&format!(
-                                "  {} = call i64 @axiom_smap_get(ptr {}, ptr {})\n",
-                                out, h, k.reg
-                            ));
-                            Ok(LlvmVal {
-                                reg: out,
-                                ty: TypeExpr::U64,
-                            })
+                            let raw = self.tmp();
+                            if is_str_key {
+                                ir.push_str(&format!(
+                                    "  {} = call i64 @axiom_smap_get(ptr {}, ptr {})\n",
+                                    raw, h, k.reg
+                                ));
+                            } else {
+                                ir.push_str(&format!(
+                                    "  {} = call i64 @axiom_map_get(ptr {}, i64 {})\n",
+                                    raw, h, k.reg
+                                ));
+                            }
+                            let out = self.unbox_i64_to_ty(&raw, &vty, ir);
+                            Ok(LlvmVal { reg: out, ty: vty })
                         }
                         "has" => {
                             let k = self.emit_expr(&args[0].expr, env, ir)?;
                             let raw = self.tmp();
                             let out = self.tmp();
-                            ir.push_str(&format!(
-                                "  {} = call i64 @axiom_smap_has(ptr {}, ptr {})\n  {} = icmp ne i64 {}, 0\n",
-                                raw, h, k.reg, out, raw
-                            ));
+                            if is_str_key {
+                                ir.push_str(&format!(
+                                    "  {} = call i64 @axiom_smap_has(ptr {}, ptr {})\n  {} = icmp ne i64 {}, 0\n",
+                                    raw, h, k.reg, out, raw
+                                ));
+                            } else {
+                                ir.push_str(&format!(
+                                    "  {} = call i8 @axiom_map_has(ptr {}, i64 {})\n  {} = icmp ne i8 {}, 0\n",
+                                    raw, h, k.reg, out, raw
+                                ));
+                            }
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Bool,
+                            })
+                        }
+                        "remove" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let raw = self.tmp();
+                            let out = self.tmp();
+                            if is_str_key {
+                                ir.push_str(&format!(
+                                    "  {} = call i64 @axiom_smap_remove(ptr {}, ptr {})\n  {} = icmp ne i64 {}, 0\n",
+                                    raw, h, k.reg, out, raw
+                                ));
+                            } else {
+                                ir.push_str(&format!(
+                                    "  {} = call i8 @axiom_map_remove(ptr {}, i64 {})\n  {} = icmp ne i8 {}, 0\n",
+                                    raw, h, k.reg, out, raw
+                                ));
+                            }
                             Ok(LlvmVal {
                                 reg: out,
                                 ty: TypeExpr::Bool,
@@ -3298,31 +3460,47 @@ impl LlvmCodegen {
                         }
                         "len" => {
                             let out = self.tmp();
-                            ir.push_str(&format!(
-                                "  {} = call i64 @axiom_smap_len(ptr {})\n",
-                                out, h
-                            ));
+                            let sym = if is_str_key {
+                                "axiom_smap_len"
+                            } else {
+                                "axiom_map_len"
+                            };
+                            ir.push_str(&format!("  {} = call i64 @{}(ptr {})\n", out, sym, h));
                             Ok(LlvmVal {
                                 reg: out,
                                 ty: TypeExpr::U64,
                             })
                         }
-                        _ => Err(format!("codegen: unknown Map<str,u64> method '{}'", method)),
+                        _ => Err(format!("codegen: unknown Map method '{}'", method)),
                     }
                 }
-                _ if env
-                    .get(receiver)
-                    .is_some_and(|s| s.ty == TypeExpr::Named("Channel".into())) =>
+                _ if env.get(receiver).is_some_and(|s| {
+                    matches!(&s.ty, TypeExpr::Named(n) if crate::verify::check::parse_channel_elem_ty(n).is_some())
+                }) =>
                 {
                     let slot_ptr = env[receiver].ptr_reg.clone();
+                    let elem_ty = match &env[receiver].ty {
+                        TypeExpr::Named(n) => {
+                            crate::verify::check::parse_channel_elem_ty(n).unwrap()
+                        }
+                        _ => unreachable!(),
+                    };
                     let h = self.tmp();
                     ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
                     match method.as_str() {
+                        "__retain" => {
+                            ir.push_str(&format!("  call void @axiom_chan_retain(ptr {})\n", h));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
                         "send" => {
                             let v = self.emit_expr(&args[0].expr, env, ir)?;
+                            let boxed = self.box_ty_to_i64(&v.reg, &elem_ty, ir);
                             ir.push_str(&format!(
                                 "  call void @axiom_chan_send(ptr {}, i64 {})\n",
-                                h, v.reg
+                                h, boxed
                             ));
                             Ok(LlvmVal {
                                 reg: "0".into(),
@@ -3330,14 +3508,15 @@ impl LlvmCodegen {
                             })
                         }
                         "recv" => {
-                            let out = self.tmp();
+                            let raw = self.tmp();
                             ir.push_str(&format!(
                                 "  {} = call i64 @axiom_chan_recv(ptr {})\n",
-                                out, h
+                                raw, h
                             ));
+                            let out = self.unbox_i64_to_ty(&raw, &elem_ty, ir);
                             Ok(LlvmVal {
                                 reg: out,
-                                ty: TypeExpr::U64,
+                                ty: elem_ty,
                             })
                         }
                         "len" => {

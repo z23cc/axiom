@@ -6102,3 +6102,475 @@ fn v21_full_ownership_generics_showcase_end_to_end() {
     let jit_res = jit_run_native(&m).expect("jit_run_native v21 showcase");
     assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(3201));
 }
+
+#[test]
+fn v22_concurrent_ownership_static_rejection_channel_send_take_and_spawn_move() {
+    // 1. Sending an owned `Vec` over `Channel<Vec>` WITHOUT `take` MUST be rejected!
+    let no_take_send = r#"module v22_no_take_send
+fn main() -> u64 {
+    let ch = Channel<Vec>.new();
+    let mut v = Vec.new();
+    v.push(1);
+    ch.send(v);
+    0
+}
+"#;
+    let r1 = acp::analyze_source(no_take_send).expect("analyze no_take_send");
+    assert!(
+        r1.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CONCURRENT_SEND_REQUIRES_TAKE"),
+        "expected CONCURRENT_SEND_REQUIRES_TAKE, got {:?}",
+        r1.tier0.diagnostics
+    );
+
+    // 2. Using `v` AFTER `ch.send(take v)` MUST be rejected (`AFFINE_USE_AFTER_MOVE`)!
+    let uaf_after_send = r#"module v22_uaf_after_send
+fn main() -> u64 {
+    let ch = Channel<Vec>.new();
+    let mut v = Vec.new();
+    v.push(42);
+    ch.send(take v);
+    v.len()
+}
+"#;
+    let r2 = acp::analyze_source(uaf_after_send).expect("analyze uaf_after_send");
+    assert!(
+        r2.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "AFFINE_USE_AFTER_MOVE"),
+        "expected AFFINE_USE_AFTER_MOVE after ch.send(take v), got {:?}",
+        r2.tier0.diagnostics
+    );
+
+    // 3. Sending a borrowed param via `ch.send(take v)` MUST be rejected (`MVS_MOVE_FROM_BORROW`)!
+    let steal_to_chan = r#"module v22_steal_to_chan
+fn forward(v: Vec, ch: Channel<Vec>) {
+    ch.send(take v);
+}
+"#;
+    let r3 = acp::analyze_source(steal_to_chan).expect("analyze steal_to_chan");
+    assert!(
+        r3.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MVS_MOVE_FROM_BORROW"),
+        "expected MVS_MOVE_FROM_BORROW, got {:?}",
+        r3.tier0.diagnostics
+    );
+
+    // 4. Borrowing a parent-owned `Vec` inside `spawn` without `take` MUST be rejected!
+    let shared_spawn = r#"module v22_shared_spawn
+fn main() -> u64 {
+    let mut v = Vec.new();
+    v.push(10);
+    let ch = Channel.new();
+    spawn {
+        ch.send(v.sum());
+    }
+    ch.recv()
+}
+"#;
+    let r4 = acp::analyze_source(shared_spawn).expect("analyze shared_spawn");
+    assert!(
+        r4.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CONCURRENT_SHARED_OWNED_HANDLE"),
+        "expected CONCURRENT_SHARED_OWNED_HANDLE, got {:?}",
+        r4.tier0.diagnostics
+    );
+
+    // 5. Using `v` in parent AFTER moving `take v` into `spawn` MUST be rejected!
+    let uaf_after_spawn = r#"module v22_uaf_after_spawn
+fn consume(take v: Vec) -> u64 { v.sum() }
+fn main() -> u64 {
+    let mut v = Vec.new();
+    v.push(99);
+    let ch = Channel.new();
+    spawn {
+        ch.send(consume(take v));
+    }
+    ch.recv() + v.len()
+}
+"#;
+    let r5 = acp::analyze_source(uaf_after_spawn).expect("analyze uaf_after_spawn");
+    assert!(
+        r5.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "AFFINE_USE_AFTER_MOVE"),
+        "expected AFFINE_USE_AFTER_MOVE after take into spawn, got {:?}",
+        r5.tier0.diagnostics
+    );
+
+    // 6. Valid direct `take v` into `spawn` runs concurrently with ZERO leaks across LLVM & JIT!
+    let ok_spawn_move = r#"module v22_ok_spawn_move
+fn consume(take v: Vec) -> u64 { v.sum() }
+fn run_once() -> u64 {
+    let mut v = Vec.new();
+    v.push(10);
+    v.push(32);
+    let ch = Channel.new();
+    spawn {
+        let s: u64 = consume(take v);
+        ch.send(s);
+    }
+    let r: u64 = ch.recv();
+    Task.join_all();
+    r
+}
+fn main() -> u64 {
+    let live0: u64 = Mem.live_allocs();
+    let freed0: u64 = Mem.freed_allocs();
+    let mut acc: u64 = 0;
+    for _i in 0..40 {
+        acc = acc + run_once();
+    }
+    let live1: u64 = Mem.live_allocs();
+    let freed1: u64 = Mem.freed_allocs();
+    if live1 == live0 && freed1 >= freed0 + 80 && acc == 1680 { 777 } else { 0 }
+}
+"#;
+    let r6 = acp::analyze_source(ok_spawn_move).expect("analyze ok_spawn_move");
+    assert!(!r6.tier0.has_errors(), "{:?}", r6.tier0.diagnostics);
+    let m = parse_module(ok_spawn_move).expect("parse ok_spawn_move");
+
+    let bin = std::env::temp_dir().join("axiom_v22_spawn_move_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build spawn_move");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("exec spawn_move");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("[Axiom Native] 777"),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT spawn_move");
+    assert!(x64.bytes.len() > 128);
+    let jit = jit_run_native(&m).expect("JIT spawn_move");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(777));
+}
+
+#[test]
+fn v22_multithreaded_pthread_channel_vec_tensor_struct_pipeline_zero_leak() {
+    let src = r#"module v22_mt_channels
+struct Packet {
+    id: u64,
+    scale: f64,
+}
+
+fn main() -> u64 {
+    let live0: u64 = Mem.live_allocs();
+    let freed0: u64 = Mem.freed_allocs();
+
+    let ch_vec = Channel<Vec>.new();
+    let ch_ten = Channel<Tensor>.new();
+    let ch_pkt = Channel<Packet>.new();
+    let ch_str = Channel<str>.new();
+    let ch_out = Channel<f64>.new();
+
+    // Real concurrent OS pthread worker blocking on typed channels!
+    spawn {
+        for _k in 0..100 {
+            let v = ch_vec.recv();
+            let t = ch_ten.recv();
+            let p = ch_pkt.recv();
+            let tag = ch_str.recv();
+            let ok: f64 = if v.sum() == 15 && Str.eq(tag, "ok") && p.id > 0 {
+                t.sum() * p.scale
+            } else {
+                0.0
+            };
+            ch_out.send(ok);
+        }
+    }
+
+    for k in 0..100 {
+        let mut v = Vec.new();
+        v.push(5);
+        v.push(10);
+        let t = Tensor.fill(2, 2, 1.5); // sum = 6.0
+        let p = Packet { id: k + 1, scale: 2.0 };
+        ch_vec.send(take v);
+        ch_ten.send(take t);
+        ch_pkt.send(p);
+        ch_str.send("ok");
+    }
+
+    let mut total: f64 = 0.0;
+    for _k in 0..100 {
+        total = total + ch_out.recv(); // 12.0 * 100 = 1200.0
+    }
+    Task.join_all();
+
+    // Channels are dropped at end of helper; run in helper or check that Vec+Tensor (200) all freed!
+    let live1: u64 = Mem.live_allocs();
+    let freed1: u64 = Mem.freed_allocs();
+    // 5 Channels remain live until `main` returns, while ALL 200 moved Vec+Tensor handles are freed!
+    let vec_ten_zero_leak: u64 = if live1 == live0 + 5 { 1000 } else { 0 };
+    let freed_ok: u64 = if freed1 >= freed0 + 200 { 200 } else { 0 };
+    let val_ok: u64 = if total > 1199.9 && total < 1200.1 { 34 } else { 0 };
+    vec_ten_zero_leak + freed_ok + val_ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v22_mt_channels");
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let m = parse_module(src).expect("parse v22_mt_channels");
+
+    // 1. LLVM Native (real OS pthreads!)
+    let bin = std::env::temp_dir().join("axiom_v22_mt_channels_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build mt_channels");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("exec mt_channels");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("[Axiom Native] 1234"),
+        "expected [Axiom Native] 1234, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 2. Zero-LLVM JIT (real OS pthreads inside ARM64 MAP_JIT + Linux x86_64 mmap JIT!)
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT mt_channels");
+    assert!(x64.bytes.len() > 128);
+    let jit = jit_run_native(&m).expect("JIT mt_channels");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(1234));
+}
+
+#[test]
+fn v22_generic_map_kv_all_types_and_zero_leak_auto_drop() {
+    // 1. Type mismatch on `Map<str, f64>` MUST be rejected by Tier 0!
+    let bad_map = r#"module v22_bad_map
+fn main() -> u64 {
+    let mut m = Map<str, f64>.new();
+    m.set(123, 4.5);
+    0
+}
+"#;
+    let rbad = acp::analyze_source(bad_map).expect("analyze bad_map");
+    assert!(
+        rbad.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TYPE_MISMATCH"),
+        "expected TYPE_MISMATCH on Map<str,f64>.set(123, ...), got {:?}",
+        rbad.tier0.diagnostics
+    );
+
+    // 2. Full `Map<u64, f64>`, `Map<u64, str>`, `Map<str, f64>`, `Map<str, str>` with zero-leak auto-drop!
+    let src = r#"module v22_generic_maps
+fn run_maps_once() -> u64 {
+    let mut mf = Map<u64, f64>.new();
+    mf.set(1, 3.25);
+    mf.set(2, 6.75);
+    let sf: f64 = mf.get(1) + mf.get(2); // 10.0
+
+    let mut ms = Map<u64, str>.new();
+    ms.set(42, "axiom");
+    let s_ok: bool = ms.has(42) && Str.eq(ms.get(42), "axiom");
+
+    let mut smf = Map<str, f64>.new();
+    smf.set("alpha", 1.5);
+    smf.set("beta", 2.5);
+    let rem_ok: bool = smf.remove("alpha");
+    let smf_ok: bool = rem_ok && !smf.has("alpha") && smf.len() == 1 && smf.get("beta") > 2.4 && smf.get("beta") < 2.6;
+
+    let mut sms = Map<str, str>.new();
+    sms.set("lang", "Axiom");
+    let sms_ok: bool = Str.eq(sms.get("lang"), "Axiom");
+
+    if sf > 9.9 && sf < 10.1 && s_ok && smf_ok && sms_ok { 1 } else { 0 }
+}
+
+fn main() -> u64 {
+    let live0: u64 = Mem.live_allocs();
+    let freed0: u64 = Mem.freed_allocs();
+    let mut ok_cnt: u64 = 0;
+    for _k in 0..500 {
+        ok_cnt = ok_cnt + run_maps_once();
+    }
+    let live1: u64 = Mem.live_allocs();
+    let freed1: u64 = Mem.freed_allocs();
+    let zero_leak: u64 = if live1 == live0 { 1000 } else { 0 };
+    let freed_ok: u64 = if freed1 >= freed0 + 2000 { 200 } else { 0 };
+    let val_ok: u64 = if ok_cnt == 500 { 34 } else { 0 };
+    zero_leak + freed_ok + val_ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v22_generic_maps");
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let m = parse_module(src).expect("parse v22_generic_maps");
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp
+            .call_fn("run_maps_once", &mut [])
+            .expect("interp")
+            .as_i128(),
+        Some(1)
+    );
+
+    // 2. LLVM Native (2,000 typed maps created & auto-dropped, ZERO leaks!)
+    let bin = std::env::temp_dir().join("axiom_v22_generic_maps_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build generic_maps");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("exec generic_maps");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("[Axiom Native] 1234"),
+        "expected [Axiom Native] 1234, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM JIT (ARM64 + x86_64)
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT generic_maps");
+    assert!(x64.bytes.len() > 128);
+    let jit = jit_run_native(&m).expect("JIT generic_maps");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(1234));
+}
+
+#[test]
+fn v22_ssa_middle_end_ir_dominators_sccp_gvn_licm_bounds_dce_and_oracle() {
+    let src = r#"module v22_ssa_pipeline
+fn compute_opt(n: u64, a: u64, b: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mode: u64 = 10 * 4 + 2;
+    for i in 0..n {
+        let inv1: u64 = (a * 37 + b) ^ (b + a * 37 + 1);
+        let inv2: u64 = (a * 37 + b) * 3;
+        let dead_calc: u64 = i * 12345 + 77;
+        if mode == 42 {
+            acc = acc + inv1 + inv2 + i;
+        } else {
+            acc = acc + dead_calc * 9;
+        }
+    }
+    acc
+}
+
+fn while_vec_sum(v: Vec) -> u64 {
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < v.len() {
+        acc = acc + v.get(i);
+        i = i + 1;
+    }
+    acc
+}
+
+fn main() -> u64 {
+    let mut v = Vec.new();
+    for i in 0..10 {
+        v.push(i + 1);
+    }
+    let s1: u64 = compute_opt(10, 3, 5); // 3535
+    let s2: u64 = while_vec_sum(v);      // 55
+    s1 + s2                              // 3590
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v22_ssa_pipeline");
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let m = parse_module(src).expect("parse v22_ssa_pipeline");
+
+    // 1. Directly inspect & verify the true SSA IR (A-IR) pipeline!
+    let mut m_spec = m.clone();
+    let _ = specialize_module(&mut m_spec);
+    let ssa_mod = axiom::ssa::lower_and_optimize_module(&m_spec);
+    assert_eq!(
+        ssa_mod.stats.verified_fns, ssa_mod.stats.functions_lowered,
+        "ALL lowered SSA functions must pass strict dominance & phi verification!"
+    );
+    assert!(
+        ssa_mod.stats.phis_inserted >= 3
+            && ssa_mod.stats.constants_folded >= 2
+            && ssa_mod.stats.branches_pruned >= 1
+            && ssa_mod.stats.gvn_eliminated >= 2
+            && ssa_mod.stats.licm_hoisted >= 2
+            && ssa_mod.stats.bounds_elided >= 1
+            && ssa_mod.stats.dce_removed >= 1,
+        "expected ALL SSA passes (Phi, SCCP, Branch Prune, GVN, LICM, Bounds, DCE) to fire: {:?}",
+        ssa_mod.stats
+    );
+    let dump = ssa_mod.dump();
+    assert!(
+        dump.contains("phi") && dump.contains("idom=bb") && dump.contains("vec.get.unchecked"),
+        "expected real SSA IR textual dump with phi, idom, and vec.get.unchecked:\n{}",
+        dump
+    );
+
+    // 2. AI Performance Oracle reports unified SSA IR metrics!
+    let perf = axiom::oracle::explain_module_perf(&m);
+    assert!(perf.opt_stats.ssa_licm_hoisted >= 2 && perf.opt_stats.ssa_gvn_eliminated >= 2);
+    let perf_json = axiom::oracle::render_perf_explain_json(&perf);
+    assert!(
+        perf_json.contains("\"ssa_licm_hoisted\"") && perf_json.contains("\"ssa_gvn_eliminated\"")
+    );
+
+    // 3. Bit-exact execution across Interpreter, LLVM Native, ARM64 JIT, and x86_64 JIT!
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(3590)
+    );
+
+    let bin = std::env::temp_dir().join("axiom_v22_ssa_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v22_ssa");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v22_ssa");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("[Axiom Native] 3590"),
+        "expected [Axiom Native] 3590, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v22_ssa");
+    assert!(x64.bytes.len() > 128);
+    let jit = jit_run_native(&m).expect("JIT v22_ssa");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(3590));
+}
+
+#[test]
+fn v22_full_ssa_concurrent_ownership_showcase_end_to_end() {
+    let showcase = include_str!("../examples/v22_ssa_concurrent_ownership.ax");
+    let rep = acp::analyze_source(showcase).expect("analyze v22 showcase");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v22 showcase Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(showcase).expect("parse v22 showcase");
+
+    // 1. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v22_showcase_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v22 showcase");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v22 showcase");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 2722"),
+        "expected [Axiom Native] 2722 from v22 showcase:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 2. Zero-LLVM JIT (x86_64 compile + live native pthread ARM64/x86_64 run!)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v22 showcase");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v22 showcase");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(2722));
+}

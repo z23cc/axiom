@@ -19,7 +19,7 @@ pub use backend::{
 };
 pub use bench::compare as compare_bench;
 pub use frontend::{ast, fmt, lexer, parser, workspace};
-pub use opt::{egraph, mono};
+pub use opt::{egraph, mono, ssa};
 pub use runtime::{cluster_sim, durable_sqlite, server, sim};
 pub use util::{json, sha256};
 pub use verify::{check, csg, incremental, smt, z3_pool};

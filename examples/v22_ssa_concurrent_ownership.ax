@@ -1,0 +1,130 @@
+module v22_ssa_concurrent_ownership
+
+// ============================================================================
+// Axiom v2.2 "SSA IR & Concurrent Ownership Singularity" Full Showcase:
+//   1. True SSA Middle-End IR (CFG + Dominator Tree + Minimal Phi + SCCP +
+//      Commutative GVN CSE + Natural-Loop LICM + SSA Bounds Elision + DCE)
+//   2. Real OS Multi-Threaded `spawn` + Generic `Channel<Vec>`, `Channel<Tensor>`,
+//      `Channel<Job>`, `Channel<f64>` with Compile-Time `take` Ownership Transfer
+//      (ZERO Data Races, ZERO Copies, ZERO Double-Frees, ZERO Memory Leaks!)
+//   3. Generic `Map<K, V>` (`Map<str, f64>`, `Map<u64, str>`, `Map<str, str>`)
+// ============================================================================
+
+struct Job {
+    id: u64,
+    weight: f64,
+}
+
+// SSA IR Showcase: SCCP constant-folds `mode == 42` & prunes dead branch,
+// GVN deduplicates `a * 37 + b` == `b + a * 37`, LICM hoists loop-invariant
+// expressions out of `for i in 0..n`, and DCE strips `unused_work`!
+fn ssa_compute_kernel(n: u64, a: u64, b: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mode: u64 = 10 * 4 + 2;
+    for i in 0..n {
+        let k1: u64 = (a * 37 + b) ^ (b + a * 37 + 1);
+        let k2: u64 = (a * 37 + b) * 3;
+        let unused_work: u64 = i * 99991 + 777;
+        if mode == 42 {
+            acc = acc + k1 + k2 + i;
+        } else {
+            acc = acc + unused_work * 13;
+        }
+    }
+    acc
+}
+
+// SSA Induction-Variable Bounds-Check Elimination on `while i < v.len()`!
+fn ssa_while_vec_sum(v: Vec) -> u64 {
+    let mut i: u64 = 0;
+    let mut s: u64 = 0;
+    while i < v.len() {
+        s = s + v.get(i);
+        i = i + 1;
+    }
+    s
+}
+
+fn run_concurrent_pipeline(iters: u64) -> u64 {
+    let ch_vec = Channel<Vec>.new();
+    let ch_ten = Channel<Tensor>.new();
+    let ch_job = Channel<Job>.new();
+    let ch_out = Channel<f64>.new();
+
+    // Real concurrent OS pthread worker receiving owned `Vec`, `Tensor`, and `Job`!
+    spawn {
+        for _k in 0..iters {
+            let v = ch_vec.recv();
+            let t = ch_ten.recv();
+            let j = ch_job.recv();
+            let vs: u64 = ssa_while_vec_sum(v);
+            let ts: f64 = t.sum();
+            // Worker automatically drops received `v` and `t` on every iteration (ZERO leaks!)
+            let bonus: f64 = if vs == 60 && j.id > 0 { j.weight } else { 0.0 };
+            ch_out.send(ts + bonus);
+        }
+    }
+
+    // Main thread produces & transfers ownership via zero-copy `take`!
+    for k in 0..iters {
+        let mut v = Vec.new();
+        v.push(10);
+        v.push(20);
+        v.push(30);
+        let t = Tensor.fill(2, 2, 1.5); // sum = 6.0
+        let j = Job { id: k + 1, weight: 2.5 };
+        ch_vec.send(take v);
+        ch_ten.send(take t);
+        ch_job.send(j);
+    }
+
+    let mut total: f64 = 0.0;
+    for _k in 0..iters {
+        total = total + ch_out.recv(); // 6.0 + 2.5 = 8.5 per iter
+    }
+    Task.join_all();
+    // 50 * 8.5 = 425.0
+    if total > 424.9 && total < 425.1 {
+        1000
+    } else {
+        0
+    }
+}
+
+fn run_generic_maps() -> u64 {
+    let mut prices = Map<str, f64>.new();
+    prices.set("gpu", 199.5);
+    prices.set("cpu", 100.5);
+    let mut labels = Map<u64, str>.new();
+    labels.set(7, "axiom-ssa");
+    let mut removed: bool = prices.remove("cpu");
+    let p_gpu: f64 = prices.get("gpu");
+    let lbl: str = labels.get(7);
+    if removed && prices.len() == 1 && p_gpu > 199.4 && p_gpu < 199.6 && Str.eq(lbl, "axiom-ssa") {
+        500
+    } else {
+        0
+    }
+}
+
+fn main() -> u64 {
+    let live0: u64 = Mem.live_allocs();
+    let freed0: u64 = Mem.freed_allocs();
+
+    // 1. SSA IR kernel (`a=3, b=5 => a*37+b = 116; k1 = 116^117 = 1; k2 = 348; n=10 => 10*349 + 45 = 3535`)
+    let ssa_v: u64 = ssa_compute_kernel(10, 3, 5);
+    let p1: u64 = if ssa_v == 3535 { 1000 } else { 0 };
+
+    // 2. Concurrent pthread pipeline (50 Vec + 50 Tensor + 4 refcounted Channels = 104 cross-thread objects!)
+    let p2: u64 = run_concurrent_pipeline(50);
+
+    // 3. Generic Map<str, f64> & Map<u64, str> (auto-dropped!)
+    let p3: u64 = run_generic_maps();
+
+    // 4. Zero-leak cross-thread allocator telemetry verification!
+    let live1: u64 = Mem.live_allocs();
+    let freed1: u64 = Mem.freed_allocs();
+    let p4: u64 = if live1 == live0 && freed1 >= freed0 + 100 { 222 } else { 0 };
+
+    p1 + p2 + p3 + p4 // 1000 + 1000 + 500 + 222 = 2722!
+}
