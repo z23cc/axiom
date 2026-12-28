@@ -1,0 +1,29 @@
+module inductive_loop
+
+// Mathematically PROVEN by Z3 for ALL n <= 1,000,000 via Hoare Inductive Loop Invariants!
+// Base case + Inductive preservation + Postcondition exit all verified statically!
+fn sum_upto_proven(n: u64) -> u64
+    requires {
+        n <= 1_000_000,
+    }
+    ensures |res| {
+        res * 2 == n * (n + 1),
+    }
+{
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n
+        invariant {
+            i <= n,
+            acc * 2 == i * (i + 1),
+        }
+    {
+        i += 1;
+        acc += i;
+    }
+    acc
+}
+
+fn main() -> u64 {
+    sum_upto_proven(100)
+}

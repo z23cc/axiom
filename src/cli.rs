@@ -303,6 +303,13 @@ pub fn run() {
                         res.elided_overflow_checks,
                         res.guarded_overflow_checks
                     );
+                    println!(
+                        "  E-Graph Optimizer: {} exprs simplified | {} GPU kernels fused | {} map-reduce fusions | Metal shaders: [{}]",
+                        res.opt_stats.exprs_optimized,
+                        res.opt_stats.gpu_kernels_fused,
+                        res.opt_stats.map_reduce_fusions,
+                        res.metal_kernels.join(", ")
+                    );
                     if emit_ll {
                         println!("  LLVM IR written to: {}", res.ll_path.display());
                     }

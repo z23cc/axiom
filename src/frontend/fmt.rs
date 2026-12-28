@@ -23,6 +23,19 @@ pub fn format_item(item: &Item) -> String {
         Item::Table(t) => format_table(t),
         Item::Typestate(ts) => format_typestate(ts),
         Item::Fn(f) => format_fn(f, true),
+        Item::ExternFn(ef) => {
+            let params: Vec<String> = ef
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, p.ty.display()))
+                .collect();
+            format!(
+                "extern fn {}({}) -> {};",
+                ef.name,
+                params.join(", "),
+                ef.ret_ty.display()
+            )
+        }
     }
 }
 

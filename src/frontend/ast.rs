@@ -20,6 +20,15 @@ pub enum Item {
     Table(TableDef),
     Typestate(TypestateDef),
     Fn(FnDef),
+    ExternFn(ExternFnDef),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternFnDef {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

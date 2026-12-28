@@ -12,7 +12,7 @@ use std::time::Instant;
 pub fn run_full_benchmark_suite() -> Result<String, String> {
     let mut out = String::new();
     out.push_str("======================================================================\n");
-    out.push_str("  Axiom v0.4 Benchmark Suite — AI-Native Closed Loop + Apple M5 Max Metal GPU\n");
+    out.push_str("  Axiom v0.5 Benchmark Suite — E-Graph Superopt + Apple M5 Max Metal GPU\n");
     out.push_str("======================================================================\n\n");
 
     // ------------------------------------------------------------------
@@ -297,9 +297,78 @@ fn main() -> u64
         gpu_stdout
     ));
     out.push_str(&format!(
-        "  => {:.0}x faster per row than interpreter (end-to-end process launch + 80MB alloc + Metal GPU + parallel sum)!\n",
+        "  => {:.0}x faster per row than interpreter (end-to-end process launch + 80MB alloc + Metal GPU + parallel sum)!\n\n",
         gpu_speedup_vs_interp
     ));
+
+    // ------------------------------------------------------------------
+    // BENCH 6: E-Graph 3-Stage Kernel Fusion + Warm Apple M5 Max Metal GPU Custom `@gpu fn` (10M Rows!)
+    // ------------------------------------------------------------------
+    let fused_src = r#"module v05_superopt
+table Ledger {
+    balance: u64,
+}
+@gpu
+fn risk_boost(bal: u64, threshold: u64) -> u64
+    requires { bal <= 1_000_000_000, threshold <= 1_000_000_000 }
+    ensures |out| { out >= bal }
+{
+    if bal > threshold {
+        let bonus = (bal - threshold) / 4;
+        return bal + bonus;
+    }
+    bal
+}
+fn main() -> u64
+    uses { Ledger, Clock, Console }
+{
+    Ledger.fill_seq(10_000_000, 1);
+    // Warm up Metal GPU shader cache once
+    Ledger.add_all(balance, 0);
+    Ledger.gpu_apply(balance, risk_boost, 10_000_000);
+
+    // Timed HOT PASS 1: 3-stage pipeline automatically FUSED by E-Graph into ONE single GPU map-reduce kernel!
+    //   add_all(10) + map_gpu(2, 5) + add_all(3) + sum()  ==>  map_reduce_sum_gpu(2, 28)
+    let t0 = Clock.elapsed_us();
+    Ledger.add_all(balance, 10);
+    Ledger.map_gpu(balance, 2, 5);
+    Ledger.add_all(balance, 3);
+    let fused_sum = Ledger.sum(balance);
+    let t1 = Clock.elapsed_us();
+
+    // Timed HOT PASS 2: Custom Z3-proven `@gpu fn risk_boost` compiled to Metal Shading Language across 10M rows!
+    let t2 = Clock.elapsed_us();
+    Ledger.gpu_apply(balance, risk_boost, 10_000_000);
+    let t3 = Clock.elapsed_us();
+
+    Console.print("HOT_FUSED_US", t1 - t0, "HOT_CUSTOM_GPU_US", t3 - t2, "SUM", fused_sum);
+    fused_sum
+}
+"#;
+    let fused_mod = parse_module(fused_src).map_err(|e| e.message)?;
+    let fused_verifs = verify_module(&fused_mod);
+    let fused_proven: BTreeSet<String> = fused_verifs
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+    let fused_bin = std::env::temp_dir().join("axiom_v05_superopt_bin");
+    let fused_build = compile_to_native(&fused_mod, &fused_proven, &fused_bin, false)?;
+    let fused_run = Command::new(&fused_build.bin_path)
+        .output()
+        .map_err(|e| format!("failed running v0.5 superopt binary: {}", e))?;
+    let fused_out = String::from_utf8_lossy(&fused_run.stdout);
+    let first_line = fused_out.lines().next().unwrap_or("").trim();
+    let _ = std::fs::remove_file(&fused_build.bin_path);
+
+    out.push_str("[Bench 6] E-Graph Kernel Fusion + Warm Apple M5 Max Metal GPU Custom `@gpu fn` (10,000,000 Rows!)\n");
+    out.push_str(&format!(
+        "  E-Graph Fusions: {} GPU kernels fused + {} map-reduce fusion | Custom Metal Shaders: {:?}\n",
+        fused_build.opt_stats.gpu_kernels_fused,
+        fused_build.opt_stats.map_reduce_fusions,
+        fused_build.metal_kernels
+    ));
+    out.push_str(&format!("  Raw GPU Timings: {}\n", first_line));
 
     Ok(out)
 }

@@ -6,6 +6,7 @@ use axiom::codegen_wasm::emit_wasm_module;
 use axiom::compare_bench;
 use axiom::csg::SemanticGraph;
 use axiom::durable_sqlite::SqliteStore;
+use axiom::egraph::{optimize_expr_egraph, optimize_module};
 use axiom::fmt;
 use axiom::incremental::IncrementalDb;
 use axiom::parser::parse_module;
@@ -657,6 +658,147 @@ fn studio_http_api_serves_ui_check_and_autofix() {
     let s = String::from_utf8_lossy(&out.stdout);
     assert!(s.contains("\"hasTitle\":true"), "got {}", s);
     assert!(s.contains("\"proven\":true"), "got {}", s);
+}
+
+#[test]
+fn egraph_equality_saturation_and_gpu_kernel_fusion() {
+    // 1. Algebraic factoring: (k * a) + (k * b) -> k * (a + b) (eliminates a multiply!)
+    let expr = axiom::parser::parse_expr_str("(k * a) + (k * b)").unwrap();
+    let (opt, before, after) = optimize_expr_egraph(&expr).expect("should factor via e-graph");
+    assert!(after < before, "cost should drop: {} -> {}", before, after);
+    assert!(
+        fmt::format_expr(&opt).contains("(a + b)") || fmt::format_expr(&opt).contains("(b + a)"),
+        "expected factored expression, got {}",
+        fmt::format_expr(&opt)
+    );
+
+    // 2. Multi-pass GPU pipeline fusion: add_all(10) + map_gpu(2, 5) + add_all(3) + sum()
+    //    fuses into ONE single `map_reduce_sum_gpu(balance, 2, 28)`!
+    let src = r#"module fuse_test
+table T { v: u64 }
+fn run() -> u64 uses { T } {
+    T.fill_seq(100, 1);
+    T.add_all(v, 10);
+    T.map_gpu(v, 2, 5);
+    T.add_all(v, 3);
+    T.sum(v)
+}
+"#;
+    let mut m = parse_module(src).unwrap();
+    let stats = optimize_module(&mut m);
+    assert_eq!(stats.gpu_kernels_fused, 2);
+    assert_eq!(stats.map_reduce_fusions, 1);
+    let formatted = fmt::format_module(&m);
+    assert!(
+        formatted.contains("T.map_reduce_sum_gpu(v, 2, 28)"),
+        "expected single fused kernel, got:\n{}",
+        formatted
+    );
+}
+
+#[test]
+fn inductive_loop_invariant_proves_while_loop_in_z3() {
+    let src = include_str!("../examples/inductive_loop_proof.ax");
+    let rep = acp::analyze_source(src).unwrap();
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let v = rep
+        .tier1
+        .iter()
+        .find(|x| x.fn_name == "sum_upto_proven")
+        .unwrap();
+    assert_eq!(
+        v.status,
+        VerifyStatus::Proven,
+        "while loop with invariant must be mathematically proven by Z3: {:?}",
+        v
+    );
+    assert!(v.obligations_proven >= 6);
+
+    // Also verify that a WRONG loop invariant is caught by Z3!
+    let bad_inv = src.replace("acc * 2 == i * (i + 1)", "acc * 2 == i * i");
+    let bad_rep = acp::analyze_source(&bad_inv).unwrap();
+    let bv = bad_rep
+        .tier1
+        .iter()
+        .find(|x| x.fn_name == "sum_upto_proven")
+        .unwrap();
+    assert_eq!(bv.status, VerifyStatus::ProofFailed);
+}
+
+#[test]
+fn custom_gpu_fn_compiles_to_metal_shader_and_runs_with_exact_results() {
+    let src = include_str!("../examples/gpu_custom_shader.ax");
+    let rep = acp::analyze_source(src).unwrap();
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+    assert!(proven.contains("risk_boost"));
+
+    let m = parse_module(src).unwrap();
+    let out_bin = std::env::temp_dir().join("axiom_test_custom_msl_bin");
+    let built = compile_to_native(&m, &proven, &out_bin, false).expect("build custom MSL");
+    assert!(built
+        .metal_kernels
+        .contains(&"axiom_kernel_risk_boost".to_string()));
+    assert!(built.opt_stats.gpu_kernels_fused >= 1);
+    assert!(built.opt_stats.map_reduce_fusions >= 1);
+
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("run custom MSL bin");
+    assert!(run.status.success());
+    // Exact check for N=1_000_000:
+    //   1..=500_000 unchanged; 500_001..=1_000_000 add floor((x - 500_000)/4)
+    //   sum of floor(k/4) for k=1..=500_000 = 4*(124999*125000/2) + 125000 = 31_249_875_000
+    //   base sum = 500_000_500_000 -> after risk_boost = 531_250_375_000
+    //   after E-Graph fused add_all(10) + map_gpu(2, 5) => 2*x + 25 for each of 1M rows
+    //   final = 2 * 531_250_375_000 + 25_000_000 = 1_062_525_750_000
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("1062525750000"),
+        "expected exact 1M custom Metal GPU + fused sum 1062525750000, got: {}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn zero_trust_ffi_taints_returns_requires_ffi_effect_and_links_libc() {
+    // 1. Clean audited FFI compiles & executes natively calling real libc `labs(-42)` -> 42!
+    let src = include_str!("../examples/zero_trust_ffi.ax");
+    let rep = acp::analyze_source(src).unwrap();
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let m = parse_module(src).unwrap();
+    let bin = std::env::temp_dir().join("axiom_test_ffi_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build ffi");
+    let run = Command::new(&built.bin_path).output().expect("run ffi bin");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("[Axiom Native] 42"));
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 2. Unsanitized extern return passed directly to AuditLog MUST be rejected at Tier 0!
+    let unsafe_ffi = r#"module bad_ffi
+extern fn labs(x: i64) -> i64;
+fn leak(x: i64) -> i64 uses { Ffi, AuditLog } {
+    let raw = labs(x);
+    let _id = AuditLog.record(raw);
+    0
+}
+"#;
+    let bad_rep = acp::analyze_source(unsafe_ffi).unwrap();
+    assert!(
+        bad_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "INFO_FLOW_TAINTED_SINK"),
+        "expected INFO_FLOW_TAINTED_SINK, got: {:?}",
+        bad_rep.tier0.diagnostics
+    );
 }
 
 fn serde_esc_path(p: &Path) -> String {

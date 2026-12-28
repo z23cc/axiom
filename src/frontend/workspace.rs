@@ -135,5 +135,6 @@ pub fn item_name(it: &Item) -> String {
         Item::Table(t) => t.name.clone(),
         Item::Typestate(ts) => ts.name.clone(),
         Item::Fn(f) => f.name.clone(),
+        Item::ExternFn(ef) => ef.name.clone(),
     }
 }

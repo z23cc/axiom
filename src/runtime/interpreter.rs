@@ -538,6 +538,13 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
+                if !self.fns.contains_key(callee.as_str()) {
+                    // Built-in deterministic interpreter shims for standard C `extern fn`s
+                    if callee == "labs" || callee == "abs" {
+                        let v = evaluated.first().and_then(|x| x.as_i128()).unwrap_or(0);
+                        return Ok(Value::I64(v.unsigned_abs() as i64));
+                    }
+                }
                 let res = self.call_fn(callee, &mut evaluated)?;
                 for (idx, vopt) in mut_targets {
                     if let Some(vname) = vopt {
@@ -554,7 +561,10 @@ impl<'a> Interpreter<'a> {
             } => {
                 // Declarative columnar ops pass column name as first ident arg
                 if self.tables_def.contains_key(receiver.as_str())
-                    && matches!(method.as_str(), "sum" | "add_all" | "map_gpu")
+                    && matches!(
+                        method.as_str(),
+                        "sum" | "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply"
+                    )
                 {
                     let col_name = match args.first().map(|a| &a.expr) {
                         Some(Expr::Var(n, _)) => n.clone(),
@@ -604,6 +614,62 @@ impl<'a> Interpreter<'a> {
                             }
                             return Ok(Value::Unit);
                         }
+                        "map_reduce_sum_gpu" => {
+                            let mul = self
+                                .eval_expr(&args[1].expr, env, old_env, old_tables)?
+                                .as_i128()
+                                .unwrap_or(1) as u64;
+                            let add = self
+                                .eval_expr(&args[2].expr, env, old_env, old_tables)?
+                                .as_i128()
+                                .unwrap_or(0) as u64;
+                            let mut total: u64 = 0;
+                            if let Some(rows) = self.world.tables.get_mut(receiver) {
+                                for r in rows {
+                                    if let Some(Value::U64(v)) = r.get_mut(&col_name) {
+                                        *v = v.wrapping_mul(mul).wrapping_add(add);
+                                        total = total.wrapping_add(*v);
+                                    }
+                                }
+                            }
+                            return Ok(Value::U64(total));
+                        }
+                        "gpu_apply" => {
+                            let gpu_fn = match args.get(1).map(|a| &a.expr) {
+                                Some(Expr::Var(n, _)) => n.clone(),
+                                _ => {
+                                    return Err(RuntimeFault::RuntimeError(
+                                        "gpu_apply expects @gpu fn name".into(),
+                                    ))
+                                }
+                            };
+                            let extra_arg = if let Some(a2) = args.get(2) {
+                                Some(self.eval_expr(&a2.expr, env, old_env, old_tables)?)
+                            } else {
+                                None
+                            };
+                            let n = self
+                                .world
+                                .tables
+                                .get(receiver)
+                                .map(|r| r.len())
+                                .unwrap_or(0);
+                            for idx in 0..n {
+                                let cur_val = self.world.tables[receiver][idx]
+                                    .get(&col_name)
+                                    .cloned()
+                                    .unwrap_or(Value::U64(0));
+                                let mut cargs = match &extra_arg {
+                                    Some(ea) => vec![cur_val, ea.clone()],
+                                    None => vec![cur_val],
+                                };
+                                let new_val = self.call_fn(&gpu_fn, &mut cargs)?;
+                                if let Some(rows) = self.world.tables.get_mut(receiver) {
+                                    rows[idx].insert(col_name.clone(), new_val);
+                                }
+                            }
+                            return Ok(Value::Unit);
+                        }
                         _ => unreachable!(),
                     }
                 }
@@ -613,6 +679,7 @@ impl<'a> Interpreter<'a> {
                 }
                 match (receiver.as_str(), method.as_str()) {
                     ("Clock", "now") => Ok(Value::U64(self.world.now())),
+                    ("Clock", "elapsed_us") => Ok(Value::U64(self.world.now())),
                     ("Rand", "next_u64") => Ok(Value::U64(self.world.next_u64())),
                     ("Rand", "range") if eval_args.len() == 2 => {
                         let lo = eval_args[0].as_i128().unwrap_or(0) as u64;

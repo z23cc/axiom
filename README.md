@@ -5,7 +5,7 @@
 
 > **Human writes the Axioms (Intent, Boundaries, Policies). AI writes the Implementation. The Compiler Proves, Repairs, Splits & Accelerates the Rest.**
 
-**Axiom** is an experimental **AI-native, proof-carrying, multi-target programming language** (v0.4) designed to eliminate the structural bottlenecks of text-based systems and full-stack programming. Zero external Rust crate dependencies — built on pure Rust stdlib + native Z3, LLVM/Clang, Apple Metal, WebAssembly 1.0, and `libsqlite3`.
+**Axiom** is an experimental **AI-native, proof-carrying, multi-target programming language** (v0.5) designed to eliminate the structural bottlenecks of text-based systems and full-stack programming. Zero external Rust crate dependencies — built on pure Rust stdlib + native Z3, LLVM/Clang, Apple Metal, WebAssembly 1.0, and `libsqlite3`.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
@@ -14,7 +14,10 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 ## Core Capabilities
 
 - **Zero-Lifetime Memory & Security Safety (Tier 0)**: Mutable Value Semantics (`x: T`, `mut x: T`, `take x: T`), compile-time aliasing rejection, affine/linear `typestate` state machines (preventing double-spend), explicit typed effects (`uses`/`fails`), static Information-Flow Security (`Secret<owner, T>`, `Tainted<T>`, `audit declassify`), and `@server`/`@client` tier boundary verification.
-- **Modular Interprocedural Z3 Formal Proofs (Tier 1)**: Path-sensitive symbolic execution + SMT Array theory for `table` columns. Automatically proves `u64` overflow/underflow safety, call-site preconditions, and `requires`/`ensures` postconditions (`old(...)`), returning structured minimal counterexamples & repair constraints on failure.
+- **Modular Interprocedural & Inductive Loop Z3 Proofs (Tier 1)**: Path-sensitive symbolic execution + SMT Array theory for `table` columns + **Hoare Inductive Loop Invariants** (`while cond invariant { ... }`). Automatically proves `u64` overflow/underflow safety, call-site preconditions, loops for all inputs, and `requires`/`ensures` postconditions (`old(...)`), returning structured minimal counterexamples on failure.
+- **E-Graph Equality Saturation + GPU Kernel Fusion (`src/opt/egraph.rs`)**: Globally optimal algebraic simplification (e.g. `(k*a)+(k*b) -> k*(a+b)`) and automatic multi-stage GPU pipeline fusion (`add_all` + `map_gpu` + `sum` → single-pass zero-copy `map_reduce_sum_gpu`).
+- **Custom `@gpu fn` → Apple Metal Shading Language (MSL) Compiler (`src/backend/codegen_metal.rs`)**: Write ordinary memory-safe, Z3-proven `@gpu fn` functions and execute them zero-copy over 16KB page-aligned Unified Memory SoA tables directly on **Apple Silicon Metal GPU** via `Table.gpu_apply`.
+- **Zero-Trust Safe FFI (`extern fn`)**: Call native C/Rust symbols directly via LLVM with zero runtime overhead, while Tier 0 automatically requires `uses { Ffi }` and wraps every foreign return value in `Tainted<T>` until explicitly validated by `sanitize(...)`.
 - **1-Command Auto-Repair & SyGuS Hole Synthesis (`axiom fix`)**: Automatically infers missing `uses`/`fails`, inserts missing `mut`/`take`, synthesizes Z3 overflow guards, and synthesizes `?hole` expressions until `✓ Proven (SMT_T1)`.
 - **Peak Hardware Performance (LLVM + SoA + Apple Metal GPU)**:
   - Compiles `.ax` to standalone `-O3 -mcpu=native` native binaries (`axiom build`) with **16KB page-aligned True SoA columnar tables**, LLVM `noalias` on `mut` params, and **Proof-Guided Optimization** (`add nuw` / `sub nuw` overflow-check elision on Z3-proven functions).
@@ -37,8 +40,9 @@ src/
 ├── cli.rs                     # CLI command dispatch & flag handling
 ├── lib.rs                     # Public crate facade & re-exports
 ├── frontend/                  # AST, lexer, parser, canonical formatter, multi-file workspace loader
-├── verify/                    # Tier 0 static safety checker, Tier 1 Z3 SMT verifier, CSG, incremental cache
-├── backend/                   # LLVM native SoA/Metal GPU backend, Wasm 1.0 emitter, multi-tier splitter
+├── verify/                    # Tier 0 static safety checker, Tier 1 Z3 SMT verifier (incl. inductive loops), CSG, incremental cache
+├── opt/                       # E-Graph equality saturation optimizer & SoA/Metal GPU kernel fusion pass
+├── backend/                   # LLVM native SoA backend, `@gpu fn` -> Metal MSL compiler, Wasm 1.0 emitter, multi-tier splitter
 ├── runtime/                   # Deterministic Virtual World interpreter, Tier 2 simulator, SQLite store, HTTP/RPC server
 ├── ai/                        # Agent Compiler Protocol (ACP/MCP), transactional AST patcher, auto-fix synthesizer, Web Studio
 ├── bench/                     # 5-part performance suite & objective Axiom vs Rust+SQL+TS vs TypeScript comparison
@@ -61,7 +65,9 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 | **CSG Context Token Compression (`axiom slice`)** | 32-fn codebase `~1606` → `~176` tokens (**9.1× compression, 89% saved**) |
 | **Incremental Early Cutoff (`--incremental`)** | Cold `423 ms` (32 Z3 runs) → callee body-only edit **`12.3 ms`** (1 Z3 run, **34.5× faster**) → warm **`0.24 ms`** (**1756× faster**) |
 | **Native LLVM `-O3` SoA (1,000,000 rows)** | Compile `123 ms`, exec `223.8 ms` (**270× faster/row** vs interpreter, proof-elided `nuw`) |
-| **Apple M5 Max Metal GPU + SIMD (10,000,000 rows)** | Compile `143 ms`, total wall-clock **`267.8 ms`** (`26.8 ns/row`, **2,254× faster/row** vs interpreter) |
+| **Apple M5 Max Metal GPU + SIMD (10M rows, cold start)** | Compile `150 ms`, cold total **`311.6 ms`** (incl. process spawn + 80MB alloc + online MSL compile) |
+| **E-Graph Fused 3-Stage Pipeline + `map_reduce_sum` (10M rows, warm GPU)** | 4 ops fused into **1 single Metal GPU pass**: **`2.44 ms`** (`0.244 ns/row`, **246,000×** faster than interpreter!) |
+| **Custom Z3-Proven `@gpu fn` → Metal Shader (10M rows, warm GPU)** | `risk_boost` compiled to MSL on Apple M5 Max: **`1.55 ms`** (`0.155 ns/row`, **>103 GB/s**, **387,000×** vs interpreter!) |
 | **Full-Stack Billing Audit Surface (`axiom compare`)** | Rust+SQL+TS `107 LOC` / TS+SQL `76 LOC` → Axiom **`29 LOC` Spec-Only** + **187B `client.wasm`** |
 
 ---
@@ -78,8 +84,17 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 ### Commands
 
 ```bash
-# Run all 19 end-to-end tests
+# Run all 23 end-to-end tests
 cargo test -- --nocapture
+
+# Compile & run Z3-proven custom `@gpu fn` -> Apple Metal Shader + E-Graph fused map-reduce
+cargo run --release -- build examples/gpu_custom_shader.ax -o /tmp/axiom_gpu_shader --run
+
+# Mathematically prove a `while` loop for all inputs via Z3 inductive loop invariants
+cargo run --release -- check examples/inductive_loop_proof.ax
+
+# Compile & run Zero-Trust FFI (`extern fn labs` -> Tainted<i64> -> sanitize -> libc)
+cargo run --release -- build examples/zero_trust_ffi.ax -o /tmp/axiom_ffi --run
 
 # 1-command auto-repair & Z3 hole synthesis
 cargo run --release -- fix examples/autofix_messy_draft.ax

@@ -51,6 +51,7 @@ pub fn check_module(m: &Module) -> CheckResult {
     let mut tables: BTreeMap<String, TableDef> = BTreeMap::new();
     let mut typestates: BTreeMap<String, TypestateDef> = BTreeMap::new();
     let mut fns: BTreeMap<String, FnDef> = BTreeMap::new();
+    let mut extern_fns: BTreeMap<String, ExternFnDef> = BTreeMap::new();
 
     for item in &m.items {
         match item {
@@ -66,6 +67,9 @@ pub fn check_module(m: &Module) -> CheckResult {
             Item::Fn(f) => {
                 fns.insert(f.name.clone(), f.clone());
             }
+            Item::ExternFn(ef) => {
+                extern_fns.insert(ef.name.clone(), ef.clone());
+            }
         }
     }
 
@@ -74,6 +78,7 @@ pub fn check_module(m: &Module) -> CheckResult {
         tables,
         typestates,
         fns,
+        extern_fns,
         diagnostics: Vec::new(),
         holes: Vec::new(),
         hole_counter: 0,
@@ -96,6 +101,7 @@ struct Checker {
     tables: BTreeMap<String, TableDef>,
     typestates: BTreeMap<String, TypestateDef>,
     fns: BTreeMap<String, FnDef>,
+    extern_fns: BTreeMap<String, ExternFnDef>,
     diagnostics: Vec<Diagnostic>,
     holes: Vec<TypedHoleInfo>,
     hole_counter: usize,
@@ -1148,6 +1154,53 @@ impl Checker {
                         }
                     }
                     target_fn.ret_ty
+                } else if let Some(ef) = self.extern_fns.get(callee).cloned() {
+                    // Zero-Trust Safe FFI:
+                    //   1. Caller MUST explicitly declare `uses { Ffi }`
+                    //   2. Return value is AUTOMATICALLY wrapped in `Tainted<T>`!
+                    self.require_effect("Ffi", f, *span);
+                    if args.len() != ef.params.len() {
+                        self.error(
+                            "ARG_COUNT_MISMATCH",
+                            &f.name,
+                            *span,
+                            format!(
+                                "extern fn '{}' expects {} arguments, got {}",
+                                callee,
+                                ef.params.len(),
+                                args.len()
+                            ),
+                            vec![],
+                        );
+                    }
+                    for (arg, param) in args.iter().zip(ef.params.iter()) {
+                        let aty = self.check_expr(
+                            &arg.expr,
+                            f,
+                            active_tier,
+                            env,
+                            Some(&param.ty),
+                            in_contract,
+                        );
+                        if aty.is_secret() {
+                            self.error(
+                                "INFO_FLOW_SECRET_LEAK",
+                                &f.name,
+                                arg.span,
+                                format!(
+                                    "cannot pass Secret value ({}) across untrusted FFI boundary '{}'",
+                                    aty.display(),
+                                    callee
+                                ),
+                                vec!["use `audit declassify(...)` before passing secrets to FFI".into()],
+                            );
+                        }
+                    }
+                    if ef.ret_ty == TypeExpr::Unit {
+                        TypeExpr::Unit
+                    } else {
+                        TypeExpr::Tainted(Box::new(ef.ret_ty))
+                    }
                 } else {
                     self.error(
                         "UNKNOWN_FUNCTION",
@@ -1225,13 +1278,58 @@ impl Checker {
                     other => {
                         if self.tables.contains_key(other) {
                             self.check_effect_and_tier_for_table(other, f, active_tier, *span);
-                            let is_col_op =
-                                matches!(method.as_str(), "sum" | "add_all" | "map_gpu");
+                            let is_col_op = matches!(
+                                method.as_str(),
+                                "sum" | "add_all" | "map_gpu" | "map_reduce_sum_gpu" | "gpu_apply"
+                            );
                             for (aidx, a) in args.iter().enumerate() {
                                 if is_col_op && aidx == 0 {
                                     if let Expr::Var(col_name, cspan) = &a.expr {
                                         let _ = self
                                             .lookup_table_field(other, col_name, &f.name, *cspan);
+                                        continue;
+                                    }
+                                }
+                                if method == "gpu_apply" && aidx == 1 {
+                                    if let Expr::Var(gpu_fn_name, gspan) = &a.expr {
+                                        if let Some(gfn) = self.fns.get(gpu_fn_name).cloned() {
+                                            if gfn.tier != Tier::Gpu {
+                                                self.error(
+                                                    "GPU_FN_REQUIRED",
+                                                    &f.name,
+                                                    *gspan,
+                                                    format!(
+                                                        "gpu_apply requires a `@gpu fn`, but '{}' is {}",
+                                                        gpu_fn_name,
+                                                        gfn.tier.as_str()
+                                                    ),
+                                                    vec![format!("annotate `{}` with `@gpu`", gpu_fn_name)],
+                                                );
+                                            }
+                                            if !gfn.uses.is_empty() {
+                                                self.error(
+                                                    "GPU_FN_IMPURE",
+                                                    &f.name,
+                                                    *gspan,
+                                                    format!(
+                                                        "@gpu fn '{}' must be pure (cannot declare `uses {{ ... }}`)",
+                                                        gpu_fn_name
+                                                    ),
+                                                    vec!["remove side effects from @gpu kernel function".into()],
+                                                );
+                                            }
+                                        } else {
+                                            self.error(
+                                                "UNKNOWN_FUNCTION",
+                                                &f.name,
+                                                *gspan,
+                                                format!(
+                                                    "undefined @gpu function '{}'",
+                                                    gpu_fn_name
+                                                ),
+                                                vec![],
+                                            );
+                                        }
                                         continue;
                                     }
                                 }
@@ -1260,9 +1358,11 @@ impl Checker {
                             }
                             match method.as_str() {
                                 "insert" => TypeExpr::Key(other.into()),
-                                "len" | "sum" => TypeExpr::U64,
+                                "len" | "sum" | "map_reduce_sum_gpu" => TypeExpr::U64,
                                 "exists" => TypeExpr::Bool,
-                                "reserve" | "fill_seq" | "add_all" | "map_gpu" => TypeExpr::Unit,
+                                "reserve" | "fill_seq" | "add_all" | "map_gpu" | "gpu_apply" => {
+                                    TypeExpr::Unit
+                                }
                                 _ => TypeExpr::Unit,
                             }
                         } else {

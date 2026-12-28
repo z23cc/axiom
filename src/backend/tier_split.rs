@@ -72,6 +72,9 @@ pub fn split_fullstack(m: &Module) -> Result<SplitBundle, String> {
                 server_items.push(item.clone());
                 client_items.push(item.clone());
             }
+            Item::ExternFn(_) => {
+                server_items.push(item.clone());
+            }
             Item::Table(t) => {
                 if t.tier == Tier::Client {
                     client_items.push(item.clone());

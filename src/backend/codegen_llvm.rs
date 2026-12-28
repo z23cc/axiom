@@ -1,4 +1,6 @@
 use crate::ast::*;
+use crate::backend::codegen_metal::compile_gpu_fn_to_msl;
+use crate::opt::egraph::{optimize_module, OptStats};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,8 @@ pub struct NativeBuildResult {
     pub elided_overflow_checks: usize,
     pub guarded_overflow_checks: usize,
     pub soa_tables: Vec<String>,
+    pub opt_stats: OptStats,
+    pub metal_kernels: Vec<String>,
     pub compile_ms: u128,
 }
 
@@ -32,10 +36,24 @@ pub fn emit_llvm_ir(
     m: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<(String, usize, usize, Vec<String>), String> {
+    let (ir, elided, guarded, tables, _, _) = emit_llvm_ir_full(m, proven_fns)?;
+    Ok((ir, elided, guarded, tables))
+}
+
+#[allow(clippy::type_complexity)]
+pub fn emit_llvm_ir_full(
+    m_in: &Module,
+    proven_fns: &BTreeSet<String>,
+) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
+    // Run E-Graph Equality Saturation + SoA/Metal GPU Kernel Fusion pass first!
+    let mut m = m_in.clone();
+    let opt_stats = optimize_module(&mut m);
+
     let mut structs = BTreeMap::new();
     let mut tables = BTreeMap::new();
     let mut typestates = BTreeMap::new();
     let mut fns = BTreeMap::new();
+    let mut extern_fns = BTreeMap::new();
     let mut soa_tables = Vec::new();
 
     for item in &m.items {
@@ -53,6 +71,9 @@ pub fn emit_llvm_ir(
             Item::Fn(f) => {
                 fns.insert(f.name.clone(), f.clone());
             }
+            Item::ExternFn(ef) => {
+                extern_fns.insert(ef.name.clone(), ef.clone());
+            }
         }
     }
 
@@ -61,8 +82,10 @@ pub fn emit_llvm_ir(
         tables,
         typestates,
         fns,
+        extern_fns: extern_fns.clone(),
         proven_fns: proven_fns.clone(),
         str_lits: Vec::new(),
+        metal_kernels: Vec::new(),
         tmp_counter: 0,
         lbl_counter: 0,
         elided_checks: 0,
@@ -145,14 +168,31 @@ pub fn emit_llvm_ir(
         cg.elided_checks, cg.guarded_checks
     ));
     header.push_str(&format!(
-        "; SoA Columnar Tables: [{}]\n\n",
-        soa_tables.join(", ")
+        "; E-Graph Optimizer: {} exprs simplified, {} GPU kernels fused, {} map-reduce fusions\n",
+        opt_stats.exprs_optimized, opt_stats.gpu_kernels_fused, opt_stats.map_reduce_fusions
+    ));
+    header.push_str(&format!(
+        "; SoA Columnar Tables: [{}] | Custom Metal Kernels: [{}]\n\n",
+        soa_tables.join(", "),
+        cg.metal_kernels.join(", ")
     ));
     header.push_str("declare ptr @realloc(ptr, i64)\n");
+    header.push_str("declare i64 @axiom_timer_us()\n");
     header.push_str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
     header.push_str("declare void @axiom_parallel_fill_seq(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_parallel_sum_u64(ptr, i64)\n");
     header.push_str("declare void @axiom_gpu_map_u64(ptr, i64, i64, i64)\n");
+    header.push_str("declare i64 @axiom_gpu_map_reduce_sum_u64(ptr, i64, i64, i64)\n");
+    header.push_str("declare void @axiom_gpu_run_custom_msl(ptr, i64, i64, ptr, ptr, ptr)\n");
+    for ef in extern_fns.values() {
+        let p_tys: Vec<String> = ef.params.iter().map(|p| cg.llvm_ty(&p.ty)).collect();
+        header.push_str(&format!(
+            "declare {} @{}({})\n",
+            cg.llvm_ty(&ef.ret_ty),
+            ef.name,
+            p_tys.join(", ")
+        ));
+    }
     header.push_str("declare i32 @printf(ptr, ...)\n");
     header.push_str("declare void @exit(i32)\n");
     header.push_str("declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)\n");
@@ -223,7 +263,14 @@ pub fn emit_llvm_ir(
     );
 
     header.push_str(&body_ir);
-    Ok((header, cg.elided_checks, cg.guarded_checks, soa_tables))
+    Ok((
+        header,
+        cg.elided_checks,
+        cg.guarded_checks,
+        soa_tables,
+        opt_stats,
+        cg.metal_kernels,
+    ))
 }
 
 pub fn compile_to_native(
@@ -233,7 +280,8 @@ pub fn compile_to_native(
     keep_ll: bool,
 ) -> Result<NativeBuildResult, String> {
     let t0 = Instant::now();
-    let (llvm_ir, elided, guarded, soa_tables) = emit_llvm_ir(m, proven_fns)?;
+    let (llvm_ir, elided, guarded, soa_tables, opt_stats, metal_kernels) =
+        emit_llvm_ir_full(m, proven_fns)?;
     let ll_path = out_bin.with_extension("ll");
     if let Some(parent) = out_bin.parent() {
         if !parent.as_os_str().is_empty() {
@@ -284,6 +332,8 @@ pub fn compile_to_native(
         elided_overflow_checks: elided,
         guarded_overflow_checks: guarded,
         soa_tables,
+        opt_stats,
+        metal_kernels,
         compile_ms: t0.elapsed().as_millis(),
     })
 }
@@ -293,8 +343,10 @@ struct LlvmCodegen {
     tables: BTreeMap<String, TableDef>,
     typestates: BTreeMap<String, TypestateDef>,
     fns: BTreeMap<String, FnDef>,
+    extern_fns: BTreeMap<String, ExternFnDef>,
     proven_fns: BTreeSet<String>,
     str_lits: Vec<String>,
+    metal_kernels: Vec<String>,
     tmp_counter: usize,
     lbl_counter: usize,
     elided_checks: usize,
@@ -1125,6 +1177,27 @@ impl LlvmCodegen {
                 if (callee == "secret" || callee == "taint") && args.len() == 1 {
                     return self.emit_expr(&args[0].expr, env, ir);
                 }
+                if let Some(ef) = self.extern_fns.get(callee).cloned() {
+                    let mut arg_strs = Vec::new();
+                    for (arg, param) in args.iter().zip(ef.params.iter()) {
+                        let v = self.emit_expr(&arg.expr, env, ir)?;
+                        let cv = self.coerce_val(v, &param.ty, ir);
+                        arg_strs.push(format!("{} {}", self.llvm_ty(&param.ty), cv.reg));
+                    }
+                    let rty = self.llvm_ty(&ef.ret_ty);
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call {} @{}({})\n",
+                        out,
+                        rty,
+                        ef.name,
+                        arg_strs.join(", ")
+                    ));
+                    return Ok(LlvmVal {
+                        reg: out,
+                        ty: ef.ret_ty,
+                    });
+                }
                 let target = self
                     .fns
                     .get(callee)
@@ -1170,6 +1243,14 @@ impl LlvmCodegen {
                 ("Clock", "now") => {
                     let out = self.tmp();
                     ir.push_str(&format!("  {} = call i64 @__axiom_clock_now()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Clock", "elapsed_us") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @axiom_timer_us()\n", out));
                     Ok(LlvmVal {
                         reg: out,
                         ty: TypeExpr::U64,
@@ -1340,6 +1421,65 @@ impl LlvmCodegen {
                            {} = load i64, ptr @tbl_{}_len\n\
                            call void @axiom_gpu_map_u64(ptr {}, i64 {}, i64 {}, i64 {})\n",
                         ptr, tbl, col_name, len, tbl, ptr, len, mul.reg, add.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                (tbl, "map_reduce_sum_gpu") if self.tables.contains_key(tbl) => {
+                    let col_name = match args.first().map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err("codegen: map_reduce_sum_gpu expects column ident".into()),
+                    };
+                    let mul = self.emit_expr(&args[1].expr, env, ir)?;
+                    let add = self.emit_expr(&args[2].expr, env, ir)?;
+                    let ptr = self.tmp();
+                    let len = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = load ptr, ptr @tbl_{}_col_{}\n\
+                           {} = load i64, ptr @tbl_{}_len\n\
+                           {} = call i64 @axiom_gpu_map_reduce_sum_u64(ptr {}, i64 {}, i64 {}, i64 {})\n",
+                        ptr, tbl, col_name, len, tbl, out, ptr, len, mul.reg, add.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                (tbl, "gpu_apply") if self.tables.contains_key(tbl) => {
+                    let col_name = match args.first().map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err("codegen: gpu_apply expects column ident".into()),
+                    };
+                    let gpu_fn_name = match args.get(1).map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err("codegen: gpu_apply expects @gpu fn name".into()),
+                    };
+                    let gfn = self
+                        .fns
+                        .get(&gpu_fn_name)
+                        .cloned()
+                        .ok_or_else(|| format!("codegen: unknown @gpu fn '{}'", gpu_fn_name))?;
+                    let compiled = compile_gpu_fn_to_msl(&gfn)?;
+                    if !self.metal_kernels.contains(&compiled.kernel_name) {
+                        self.metal_kernels.push(compiled.kernel_name.clone());
+                    }
+                    let msl_sym = self.intern_str(&compiled.msl_source);
+                    let kname_sym = self.intern_str(&compiled.kernel_name);
+                    let arg1_reg = if let Some(a2) = args.get(2) {
+                        self.emit_expr(&a2.expr, env, ir)?.reg
+                    } else {
+                        "0".to_string()
+                    };
+                    let ptr = self.tmp();
+                    let len = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = load ptr, ptr @tbl_{}_col_{}\n\
+                           {} = load i64, ptr @tbl_{}_len\n\
+                           call void @axiom_gpu_run_custom_msl(ptr {}, i64 {}, i64 {}, ptr {}, ptr {}, ptr @axiom_fn_{})\n",
+                        ptr, tbl, col_name, len, tbl, ptr, len, arg1_reg, msl_sym, kname_sym, gpu_fn_name
                     ));
                     Ok(LlvmVal {
                         reg: "0".into(),

@@ -1,0 +1,37 @@
+module gpu_custom_shader
+
+table Portfolio {
+    balance: u64,
+}
+
+// Ordinary safe, Z3-proven Axiom function compiled directly to an Apple Metal Compute Shader (MSL)!
+@gpu
+fn risk_boost(bal: u64, threshold: u64) -> u64
+    requires {
+        bal <= 1_000_000_000,
+        threshold <= 1_000_000_000,
+    }
+    ensures |score| {
+        score >= bal,
+    }
+{
+    if bal > threshold {
+        let bonus = (bal - threshold) / 4;
+        return bal + bonus;
+    }
+    bal
+}
+
+fn main() -> u64
+    uses { Portfolio, Console }
+{
+    Portfolio.fill_seq(1_000_000, 1);
+    // Custom @gpu fn compiled to MSL & dispatched zero-copy on Apple Silicon Metal GPU:
+    Portfolio.gpu_apply(balance, risk_boost, 500_000);
+    // E-Graph fuses `add_all(10) + map_gpu(2, 5) + sum()` into ONE single Metal GPU map-reduce pass!
+    Portfolio.add_all(balance, 10);
+    Portfolio.map_gpu(balance, 2, 5);
+    let total = Portfolio.sum(balance);
+    Console.print("Custom Metal Shader + E-Graph Fused Sum:", total);
+    total
+}

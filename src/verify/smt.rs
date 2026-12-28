@@ -997,9 +997,132 @@ impl<'a> SmtBuilder<'a> {
                     self.exec_stmts(rest, tail, else_state, initial, out_paths);
                 }
             }
-            Stmt::While { .. } | Stmt::ForRange { .. } => {
-                self.unsupported_reason =
-                    Some("loop verification deferred to Tier 2 Deterministic Simulation".into());
+            Stmt::While {
+                cond,
+                invariants,
+                body,
+                ..
+            } => {
+                if invariants.is_empty() {
+                    self.unsupported_reason = Some(
+                        "loop without `invariant { ... }` deferred to Tier 2 Deterministic Simulation"
+                            .into(),
+                    );
+                    return;
+                }
+                // Inductive Hoare Logic Loop Verification in Z3:
+                //   1. Base Case (Entry): pre-loop state |= invariants
+                //   2. Inductive Step (Preservation): havoc(modified) & invariants & cond -> body -> invariants'
+                //   3. Post-Loop Exit: havoc(modified) & invariants & !cond -> continue remaining statements
+                for (iidx, inv) in invariants.iter().enumerate() {
+                    if let Some(iv) = self.eval_expr(inv, &mut cur, initial, false) {
+                        if let Some(ismt) = iv.smt_expr() {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "loop invariant base[{}]: {}",
+                                    iidx,
+                                    fmt::format_expr(inv)
+                                ),
+                                fault_kind: "loop_invariant_entry_violated".into(),
+                                path_conds: cur.path_conds.clone(),
+                                assertion: ismt,
+                                extra_assumptions: cur.assumptions.clone(),
+                                suggestions: vec![
+                                    "ensure loop invariant holds before entering the loop".into(),
+                                ],
+                                inspect_exprs: cur.inspect_exprs.clone(),
+                            });
+                        }
+                    }
+                }
+
+                let mut modified = BTreeSet::new();
+                collect_modified_vars_in_block(body, &mut modified);
+
+                let mut ind_state = cur.clone();
+                for vname in &modified {
+                    if let Some(old_v) = ind_state.vars.get(vname).cloned() {
+                        let fresh = self.fresh_val_for_type(
+                            &format!("inv_{}", vname),
+                            &old_v.ty(),
+                            &mut ind_state.assumptions,
+                        );
+                        ind_state.vars.insert(vname.clone(), fresh);
+                    }
+                }
+                for inv in invariants {
+                    if let Some(iv) = self.eval_expr(inv, &mut ind_state, initial, false) {
+                        if let Some(ismt) = iv.smt_expr() {
+                            ind_state.assumptions.push(ismt);
+                        }
+                    }
+                }
+                if let Some(cv) = self.eval_expr(cond, &mut ind_state, initial, true) {
+                    if let Some(csmt) = cv.smt_expr() {
+                        ind_state.path_conds.push(csmt);
+                    }
+                }
+
+                let mut step_paths = Vec::new();
+                self.exec_stmts(&body.stmts, None, ind_state, initial, &mut step_paths);
+                for mut sp in step_paths {
+                    if sp.returned || sp.failed {
+                        out_paths.push(sp);
+                        continue;
+                    }
+                    for (iidx, inv) in invariants.iter().enumerate() {
+                        if let Some(iv) = self.eval_expr(inv, &mut sp, initial, false) {
+                            if let Some(ismt) = iv.smt_expr() {
+                                self.obligations.push(Obligation {
+                                    clause_label: format!(
+                                        "loop invariant step[{}]: {}",
+                                        iidx,
+                                        fmt::format_expr(inv)
+                                    ),
+                                    fault_kind: "loop_invariant_not_preserved".into(),
+                                    path_conds: sp.path_conds.clone(),
+                                    assertion: ismt,
+                                    extra_assumptions: sp.assumptions.clone(),
+                                    suggestions: vec![
+                                        "strengthen or correct loop invariant so one iteration preserves it".into(),
+                                    ],
+                                    inspect_exprs: sp.inspect_exprs.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                let mut post_loop = cur;
+                for vname in &modified {
+                    if let Some(old_v) = post_loop.vars.get(vname).cloned() {
+                        let fresh = self.fresh_val_for_type(
+                            &format!("postloop_{}", vname),
+                            &old_v.ty(),
+                            &mut post_loop.assumptions,
+                        );
+                        post_loop.vars.insert(vname.clone(), fresh);
+                    }
+                }
+                for inv in invariants {
+                    if let Some(iv) = self.eval_expr(inv, &mut post_loop, initial, false) {
+                        if let Some(ismt) = iv.smt_expr() {
+                            post_loop.assumptions.push(ismt);
+                        }
+                    }
+                }
+                if let Some(cv) = self.eval_expr(cond, &mut post_loop, initial, false) {
+                    if let Some(csmt) = cv.smt_expr() {
+                        post_loop.path_conds.push(format!("(not {})", csmt));
+                    }
+                }
+                self.exec_stmts(rest, tail, post_loop, initial, out_paths);
+            }
+            Stmt::ForRange { .. } => {
+                self.unsupported_reason = Some(
+                    "for-range loop verification deferred to Tier 2 Deterministic Simulation"
+                        .into(),
+                );
             }
             Stmt::ExprStmt { expr, .. } => {
                 let _ = self.eval_expr(expr, &mut cur, initial, true);
@@ -1104,6 +1227,7 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
             Item::Fn(f) => {
                 fns.insert(f.name.clone(), f.clone());
             }
+            Item::ExternFn(_) => {}
         }
     }
 
@@ -1135,6 +1259,7 @@ pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {
             Item::Fn(f) => {
                 fns.insert(f.name.clone(), f.clone());
             }
+            Item::ExternFn(_) => {}
         }
     }
     let f = fns.get(fn_name)?;
@@ -1314,7 +1439,7 @@ enum Z3Outcome {
 fn check_obligation_with_z3(decls: &[(String, String)], ob: &Obligation) -> Z3Outcome {
     let mut script = String::new();
     script.push_str("(set-option :produce-models true)\n");
-    script.push_str("(set-option :rlimit 500000)\n");
+    script.push_str("(set-option :rlimit 5000000)\n");
     for (name, sort) in decls {
         script.push_str(&format!("(declare-const {} {})\n", name, sort));
     }
@@ -1372,6 +1497,31 @@ fn check_obligation_with_z3(decls: &[(String, String)], ob: &Obligation) -> Z3Ou
         } else {
             other.to_string()
         }),
+    }
+}
+
+fn collect_modified_vars_in_block(blk: &Block, out: &mut BTreeSet<String>) {
+    for stmt in &blk.stmts {
+        match stmt {
+            Stmt::Assign {
+                target: LValue::Var(n, _) | LValue::Field { base: n, .. },
+                ..
+            } => {
+                out.insert(n.clone());
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                collect_modified_vars_in_block(then_blk, out);
+                if let Some(eb) = else_blk {
+                    collect_modified_vars_in_block(eb, out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::ForRange { body, .. } => {
+                collect_modified_vars_in_block(body, out);
+            }
+            _ => {}
+        }
     }
 }
 

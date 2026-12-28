@@ -186,6 +186,7 @@ impl Parser {
                 }
                 Ok(Item::Typestate(self.parse_typestate()?))
             }
+            TokenKind::Extern => Ok(Item::ExternFn(self.parse_extern_fn()?)),
             TokenKind::Fn => {
                 if durable {
                     return Err(ParseError {
@@ -346,6 +347,42 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(exprs)
+    }
+
+    fn parse_extern_fn(&mut self) -> Result<ExternFnDef, ParseError> {
+        let span = self.expect(&TokenKind::Extern, "'extern'")?.span;
+        self.expect(&TokenKind::Fn, "'fn'")?;
+        let (name, _) = self.expect_ident("extern function name")?;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+            let pspan = self.peek().span;
+            let (pname, _) = self.expect_ident("parameter name")?;
+            self.expect(&TokenKind::Colon, "':'")?;
+            let pty = self.parse_type()?;
+            params.push(Param {
+                mode: ParamMode::Read,
+                name: pname,
+                ty: pty,
+                span: pspan,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "')'")?;
+        let ret_ty = if self.eat(&TokenKind::Arrow) {
+            self.parse_type()?
+        } else {
+            TypeExpr::Unit
+        };
+        let _ = self.eat(&TokenKind::Semi);
+        Ok(ExternFnDef {
+            name,
+            params,
+            ret_ty,
+            span,
+        })
     }
 
     fn parse_fn(&mut self, tier: Tier, reactive: bool) -> Result<FnDef, ParseError> {

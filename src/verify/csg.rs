@@ -71,6 +71,7 @@ impl SemanticGraph {
                 Item::Table(t) => t.name.clone(),
                 Item::Typestate(ts) => ts.name.clone(),
                 Item::Fn(f) => f.name.clone(),
+                Item::ExternFn(ef) => ef.name.clone(),
             })
             .collect();
 
@@ -130,6 +131,13 @@ impl SemanticGraph {
                     let sig = fmt::format_fn_signature(f);
                     let canon = fmt::format_item(item);
                     raw_nodes.insert(f.name.clone(), ("fn".into(), sig, canon, deps));
+                }
+                Item::ExternFn(ef) => {
+                    let canon = fmt::format_item(item);
+                    raw_nodes.insert(
+                        ef.name.clone(),
+                        ("extern_fn".into(), canon.clone(), canon, deps),
+                    );
                 }
             }
         }

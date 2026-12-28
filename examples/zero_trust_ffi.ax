@@ -1,0 +1,22 @@
+module zero_trust_ffi
+
+extern fn labs(x: i64) -> i64;
+
+// Zero-Trust FFI:
+//   1. Caller MUST declare `uses { Ffi }` (visible in 5% Human Audit Manifest)
+//   2. Return value of `labs(...)` is AUTOMATICALLY `Tainted<i64>` and cannot reach
+//      AuditLog or durable tables until explicitly validated via `sanitize(...)`!
+fn audited_abs(x: i64) -> i64
+    uses { Ffi, AuditLog }
+{
+    let raw = labs(x);
+    let clean = sanitize(raw);
+    let _id = AuditLog.record(clean);
+    clean
+}
+
+fn main() -> i64
+    uses { Ffi, AuditLog }
+{
+    audited_abs(-42)
+}
