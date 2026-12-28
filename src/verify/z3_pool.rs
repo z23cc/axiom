@@ -131,6 +131,53 @@ struct MultiCoreZ3Pool {
     workers_spawned: AtomicUsize,
 }
 
+fn z3_unsat_disk_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("axiom_v14_z3_unsat_cache.bin")
+}
+
+fn load_z3_unsat_disk_cache() -> HashMap<[u8; 32], Z3Reply> {
+    let mut map = HashMap::new();
+    let Ok(bytes) = std::fs::read(z3_unsat_disk_path()) else {
+        return map;
+    };
+    if bytes.len() < 8 || &bytes[0..8] != b"AXZ314\0\0" {
+        return map;
+    }
+    let mut pos = 8usize;
+    while pos + 32 <= bytes.len() && map.len() < 16384 {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes[pos..pos + 32]);
+        pos += 32;
+        map.insert(
+            key,
+            Z3Reply {
+                status: "unsat".to_string(),
+                model_raw: String::new(),
+            },
+        );
+    }
+    map
+}
+
+fn append_z3_unsat_disk_cache(key: &[u8; 32]) {
+    let path = z3_unsat_disk_path();
+    let needs_header = std::fs::metadata(&path)
+        .map(|m| m.len() < 8)
+        .unwrap_or(true);
+    let mut rec = Vec::with_capacity(40);
+    if needs_header {
+        rec.extend_from_slice(b"AXZ314\0\0");
+    }
+    rec.extend_from_slice(key);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(&rec);
+    }
+}
+
 fn pool() -> &'static MultiCoreZ3Pool {
     static POOL: OnceLock<MultiCoreZ3Pool> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -138,7 +185,7 @@ fn pool() -> &'static MultiCoreZ3Pool {
             .map(|n| n.get())
             .unwrap_or(4);
         MultiCoreZ3Pool {
-            cache: RwLock::new(HashMap::new()),
+            cache: RwLock::new(load_z3_unsat_disk_cache()),
             idle_sessions: Mutex::new(Vec::new()),
             max_idle: cores.clamp(2, 8),
             queries_executed: AtomicUsize::new(0),
@@ -190,7 +237,10 @@ pub fn query_z3(script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, St
                 }
                 p.queries_executed.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut cache_w) = p.cache.write() {
-                    if cache_w.len() < 16384 {
+                    if cache_w.len() < 16384 && !cache_w.contains_key(&key) {
+                        if reply.status == "unsat" && get_value_cmd.is_none() {
+                            append_z3_unsat_disk_cache(&key);
+                        }
                         cache_w.insert(key, reply.clone());
                     }
                 }

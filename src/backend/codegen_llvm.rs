@@ -194,6 +194,9 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare double @axiom_gpu_matmul_f32(i64)\n");
     header.push_str("declare double @axiom_gpu_matmul_f16(i64)\n");
     header.push_str("declare double @axiom_gpu_matmul_f16_relu(i64)\n");
+    header.push_str("declare double @axiom_gpu_matmul_f16_gelu(i64)\n");
+    header.push_str("declare double @axiom_gpu_rmsnorm(i64)\n");
+    header.push_str("declare double @axiom_gpu_mlp_f16(i64)\n");
     header.push_str("declare void @axiom_io_set_args(i32, ptr)\n");
     header.push_str("declare i64 @axiom_io_argc()\n");
     header.push_str("declare ptr @axiom_io_arg(i64)\n");
@@ -334,6 +337,8 @@ pub fn link_llvm_ir_with_runtime(ll_path: &Path, out_bin: &Path) -> Result<(), S
         cmd.arg(obj.to_str().unwrap());
         if cfg!(target_os = "macos") {
             cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
+        } else {
+            cmd.arg("-lm");
         }
     }
     cmd.args(["-o", out_bin.to_str().unwrap()]);
@@ -1756,6 +1761,42 @@ impl LlvmCodegen {
                     let out = self.tmp();
                     ir.push_str(&format!(
                         "  {} = call double @axiom_gpu_matmul_f16_relu(i64 {})\n",
+                        out, n.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::F64,
+                    })
+                }
+                ("Gpu", "matmul_f16_gelu") => {
+                    let n = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call double @axiom_gpu_matmul_f16_gelu(i64 {})\n",
+                        out, n.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::F64,
+                    })
+                }
+                ("Gpu", "rmsnorm") => {
+                    let n = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call double @axiom_gpu_rmsnorm(i64 {})\n",
+                        out, n.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::F64,
+                    })
+                }
+                ("Gpu", "mlp_f16") => {
+                    let n = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call double @axiom_gpu_mlp_f16(i64 {})\n",
                         out, n.reg
                     ));
                     Ok(LlvmVal {

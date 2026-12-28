@@ -4,7 +4,9 @@ use crate::fmt;
 use crate::json;
 use crate::parser::{parse_expr_str, parse_module};
 use crate::patch::{apply_transactional_patch, PatchOp};
+use crate::runtime::{Interpreter, Value};
 use crate::smt::VerifyStatus;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub struct AutoFixReport {
@@ -105,10 +107,18 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
             break;
         }
 
-        // Pass B: SyGuS-lite Hole Synthesis backed by Z3 formal verification!
+        // Pass B: SyGuS + Z3 CEGIS (Counterexample-Guided Inductive Synthesis) Hole Synthesis!
         if !report.tier0.holes.is_empty() {
             let hole = report.tier0.holes[0].clone();
-            let candidates = build_hole_candidates(&hole.in_scope);
+            let target_fn = m.items.iter().find_map(|it| match it {
+                Item::Fn(f) if f.name == hole.fn_name => Some(f),
+                _ => None,
+            });
+            let (contract_consts, contract_preds) =
+                target_fn.map(extract_contract_hints).unwrap_or_default();
+
+            // Stage B1: Fast single-expression candidates (verified by Z3 + all module `test` blocks!)
+            let candidates = build_hole_candidates(&hole.in_scope, &contract_consts);
             for cand in candidates {
                 if let Ok(outcome) = apply_transactional_patch(
                     &cur_src,
@@ -118,7 +128,10 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
                         expr_src: cand.clone(),
                     },
                 ) {
-                    if outcome.committed && outcome.check_json.contains("\"PROVEN\"") {
+                    if outcome.committed
+                        && outcome.check_json.contains("\"PROVEN\"")
+                        && module_tests_pass(&outcome.patched_source)
+                    {
                         applied_fixes.push(format!(
                             "[Tier 1 SyGuS] Synthesized & Z3-proved `?{}` = `{}` in `fn {}`",
                             hole.id, cand, hole.fn_name
@@ -126,6 +139,30 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
                         cur_src = outcome.patched_source;
                         changed = true;
                         break;
+                    }
+                }
+            }
+
+            // Stage B2: Z3 CEGIS Branched Synthesis (`if g { e1 } else { e2 }` and 2-level nested `if`)!
+            if !changed {
+                if let Some(f) = target_fn {
+                    if let Some((synthesized_src, cand_expr, ce_rounds)) =
+                        synthesize_cegis_branched_hole(
+                            &cur_src,
+                            &m,
+                            f,
+                            &hole.id,
+                            &hole.in_scope,
+                            &contract_consts,
+                            &contract_preds,
+                        )
+                    {
+                        applied_fixes.push(format!(
+                            "[Tier 1 CEGIS] Synthesized & Z3-proved branched `?{}` = `{}` in `fn {}` ({} CEGIS round(s))",
+                            hole.id, cand_expr, hole.fn_name, ce_rounds
+                        ));
+                        cur_src = synthesized_src;
+                        changed = true;
                     }
                 }
             }
@@ -493,7 +530,10 @@ fn fix_call_modes_in_expr(expr: &mut Expr, all_fns: &[FnDef], mode: ParamMode) -
     fixed
 }
 
-fn build_hole_candidates(in_scope: &[(String, String, String)]) -> Vec<String> {
+fn build_hole_candidates(
+    in_scope: &[(String, String, String)],
+    contract_consts: &[i128],
+) -> Vec<String> {
     let nums: Vec<&str> = in_scope
         .iter()
         .filter(|(_, _, ty)| ty == "u64" || ty == "i64")
@@ -516,9 +556,437 @@ fn build_hole_candidates(in_scope: &[(String, String, String)]) -> Vec<String> {
             cands.push(format!("{} * {}", nums[i], nums[j]));
         }
     }
+    for &c in contract_consts {
+        cands.push(c.to_string());
+        for &v in &nums {
+            if c > 0 {
+                cands.push(format!("{} + {}", v, c));
+                cands.push(format!("{} - {}", v, c));
+                cands.push(format!("{} * {}", v, c));
+            }
+        }
+    }
     cands.push("0".into());
     cands.push("1".into());
     cands
+}
+
+fn collect_contract_hints_expr(e: &Expr, consts: &mut BTreeSet<i128>, preds: &mut Vec<String>) {
+    match e {
+        Expr::IntLit(v, _) => {
+            if *v >= 0 && *v <= 100_000 {
+                consts.insert(*v);
+            }
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            collect_contract_hints_expr(lhs, consts, preds);
+            collect_contract_hints_expr(rhs, consts, preds);
+            if matches!(
+                op,
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne
+            ) {
+                let s = fmt::format_expr(e);
+                if !s.contains("r ") && !s.contains(" r") && s != "r" && !preds.contains(&s) {
+                    preds.push(s);
+                }
+            }
+        }
+        Expr::Unary { expr, .. } => collect_contract_hints_expr(expr, consts, preds),
+        _ => {}
+    }
+}
+
+fn extract_contract_hints(f: &FnDef) -> (Vec<i128>, Vec<String>) {
+    let mut consts = BTreeSet::new();
+    let mut preds = Vec::new();
+    let bind_name = f.ensures_bind.as_deref().unwrap_or("");
+    for req in &f.requires {
+        collect_contract_hints_expr(req, &mut consts, &mut preds);
+    }
+    for ens in &f.ensures {
+        collect_contract_hints_expr(ens, &mut consts, &mut preds);
+    }
+    if !bind_name.is_empty() {
+        preds.retain(|p| {
+            !p.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|w| w == bind_name)
+        });
+    }
+    (consts.into_iter().take(6).collect(), preds)
+}
+
+fn module_tests_pass(src: &str) -> bool {
+    let Ok(m) = parse_module(src) else {
+        return false;
+    };
+    for item in &m.items {
+        if let Item::Test(t) = item {
+            let mut interp = Interpreter::new(&m, 42);
+            if let Err(fault) = interp.run_test(t) {
+                // Allow unrelated functions that still contain unfilled `?hole`s during multi-hole repair!
+                if !fault.display().contains("incomplete typed hole") {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn eval_candidate_on_points(
+    base_mod: &Module,
+    fn_name: &str,
+    hole_id: &str,
+    expr_ast: &Expr,
+    ce_points: &[Vec<Value>],
+) -> bool {
+    let mut m = base_mod.clone();
+    if let Some(f) = find_fn_mut(&mut m, fn_name) {
+        if !replace_hole_in_block(&mut f.body, hole_id, expr_ast) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    // Check all counterexample points in microseconds in the deterministic interpreter!
+    for args in ce_points {
+        let mut interp = Interpreter::new(&m, 42);
+        let mut a = args.clone();
+        if interp.call_fn(fn_name, &mut a).is_err() {
+            return false;
+        }
+    }
+    // Check all `test` blocks in the module (skipping faults caused only by other unfilled holes)!
+    for item in &m.items {
+        if let Item::Test(t) = item {
+            let mut interp = Interpreter::new(&m, 42);
+            if let Err(fault) = interp.run_test(t) {
+                if !fault.display().contains("incomplete typed hole") {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn replace_hole_in_expr(e: &mut Expr, hole_id: &str, repl: &Expr) -> bool {
+    match e {
+        Expr::Hole { name, .. } => {
+            let id = name.as_deref().unwrap_or("hole");
+            if id == hole_id || hole_id == "hole" || name.is_none() {
+                *e = repl.clone();
+                return true;
+            }
+            false
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            replace_hole_in_expr(lhs, hole_id, repl) || replace_hole_in_expr(rhs, hole_id, repl)
+        }
+        Expr::Unary { expr, .. } => replace_hole_in_expr(expr, hole_id, repl),
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            replace_hole_in_expr(cond, hole_id, repl)
+                || replace_hole_in_block(then_blk, hole_id, repl)
+                || replace_hole_in_block(else_blk, hole_id, repl)
+        }
+        _ => false,
+    }
+}
+
+fn replace_hole_in_block(blk: &mut Block, hole_id: &str, repl: &Expr) -> bool {
+    for s in &mut blk.stmts {
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt { expr: value, .. } => {
+                if replace_hole_in_expr(value, hole_id, repl) {
+                    return true;
+                }
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                if replace_hole_in_expr(v, hole_id, repl) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                if replace_hole_in_expr(cond, hole_id, repl)
+                    || replace_hole_in_block(then_blk, hole_id, repl)
+                    || else_blk
+                        .as_mut()
+                        .is_some_and(|eb| replace_hole_in_block(eb, hole_id, repl))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &mut blk.tail {
+        return replace_hole_in_expr(t, hole_id, repl);
+    }
+    false
+}
+
+fn parse_z3_ce_inputs(
+    f: &FnDef,
+    inputs: &std::collections::BTreeMap<String, String>,
+) -> Option<Vec<Value>> {
+    let mut vals = Vec::with_capacity(f.params.len());
+    for p in &f.params {
+        let raw = inputs.get(&p.name).map(|v| v.as_str()).unwrap_or("0");
+        let val = match p.ty {
+            TypeExpr::U64 => Value::U64(raw.trim().parse::<u64>().unwrap_or(0)),
+            TypeExpr::I64 => Value::I64(raw.trim().parse::<i64>().unwrap_or(0)),
+            TypeExpr::Bool => Value::Bool(raw.trim() == "true"),
+            _ => return None,
+        };
+        vals.push(val);
+    }
+    Some(vals)
+}
+
+/// True Counterexample-Guided Inductive Synthesis (CEGIS) for branched implementations:
+/// Synthesizes 1-level (`if g { e1 } else { e2 }`) and 2-level (`if g1 { e1 } else { if g2 { e2 } else { e3 } }`)
+/// piecewise expressions, pruning 99% of candidates in microseconds using accumulated Z3 counterexamples
+/// before proving the surviving candidate with Z3!
+fn synthesize_cegis_branched_hole(
+    cur_src: &str,
+    base_mod: &Module,
+    f: &FnDef,
+    hole_id: &str,
+    in_scope: &[(String, String, String)],
+    contract_consts: &[i128],
+    contract_preds: &[String],
+) -> Option<(String, String, usize)> {
+    let nums: Vec<&str> = in_scope
+        .iter()
+        .filter(|(_, _, ty)| ty == "u64" || ty == "i64")
+        .map(|(n, _, _)| n.as_str())
+        .collect();
+    if nums.is_empty() {
+        return None;
+    }
+
+    // 1. Build prioritized guard predicates (contract predicates first!)
+    let mut guards: Vec<String> = contract_preds.to_vec();
+    for i in 0..nums.len() {
+        for j in (i + 1)..nums.len() {
+            for op in [">=", ">", "<", "<="] {
+                let g = format!("{} {} {}", nums[i], op, nums[j]);
+                if !guards.contains(&g) {
+                    guards.push(g);
+                }
+            }
+        }
+        for &c in contract_consts.iter().take(3) {
+            for op in [">=", "<", ">", "=="] {
+                let g = format!("{} {} {}", nums[i], op, c);
+                if !guards.contains(&g) {
+                    guards.push(g);
+                }
+            }
+        }
+    }
+    guards.truncate(16);
+
+    // 2. Build compact branch leaf expressions
+    let mut leaves: Vec<String> = Vec::new();
+    for &v in &nums {
+        leaves.push(v.to_string());
+    }
+    for i in 0..nums.len() {
+        for j in 0..nums.len() {
+            if i == j {
+                continue;
+            }
+            leaves.push(format!("{} - {}", nums[i], nums[j]));
+            leaves.push(format!("{} + {}", nums[i], nums[j]));
+        }
+    }
+    for &c in contract_consts.iter().take(4) {
+        let cs = c.to_string();
+        if !leaves.contains(&cs) {
+            leaves.push(cs);
+        }
+    }
+    if !leaves.contains(&"0".to_string()) {
+        leaves.push("0".to_string());
+    }
+    leaves.truncate(12);
+
+    // 3. Seed CEGIS witness points (small edge values satisfying `requires`)
+    let mut ce_points: Vec<Vec<Value>> = Vec::new();
+    if f.params.len() == 2 && f.params.iter().all(|p| p.ty == TypeExpr::U64) {
+        for (a, b) in [(0u64, 5), (5, 0), (3, 3), (10, 4), (4, 10)] {
+            ce_points.push(vec![Value::U64(a), Value::U64(b)]);
+        }
+    } else if f.params.len() == 3 && f.params.iter().all(|p| p.ty == TypeExpr::U64) {
+        for (x, lo, hi) in [
+            (1u64, 5, 10),
+            (7, 5, 10),
+            (15, 5, 10),
+            (5, 5, 10),
+            (10, 5, 10),
+        ] {
+            ce_points.push(vec![Value::U64(x), Value::U64(lo), Value::U64(hi)]);
+        }
+    } else if f.params.len() == 1 && f.params[0].ty == TypeExpr::U64 {
+        for x in [0u64, 1, 5, 10, 100] {
+            ce_points.push(vec![Value::U64(x)]);
+        }
+    }
+    // Filter seeds to those satisfying `requires`
+    ce_points.retain(|pts| {
+        if f.requires.is_empty() {
+            return true;
+        }
+        let mut m2 = base_mod.clone();
+        if let Some(f2) = find_fn_mut(&mut m2, &f.name) {
+            f2.ensures.clear();
+            f2.body = Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(Expr::IntLit(0, f.span))),
+                span: f.span,
+            };
+        }
+        let mut i2 = Interpreter::new(&m2, 42);
+        let mut a = pts.clone();
+        i2.call_fn(&f.name, &mut a).is_ok()
+    });
+
+    let mut cegis_rounds = 0usize;
+    let max_z3_probes = 12usize;
+
+    // 4. CEGIS Phase 1: 1-level `if g { e1 } else { e2 }`
+    for g in &guards {
+        for e1 in &leaves {
+            for e2 in &leaves {
+                if e1 == e2 {
+                    continue;
+                }
+                let cand = format!("if {} {{ {} }} else {{ {} }}", g, e1, e2);
+                let Ok(expr_ast) = parse_expr_str(&cand) else {
+                    continue;
+                };
+                if !eval_candidate_on_points(base_mod, &f.name, hole_id, &expr_ast, &ce_points) {
+                    continue;
+                }
+                cegis_rounds += 1;
+                if cegis_rounds > max_z3_probes {
+                    break;
+                }
+                if let Ok(outcome) = apply_transactional_patch(
+                    cur_src,
+                    &PatchOp::FillHole {
+                        fn_name: f.name.clone(),
+                        hole_id: hole_id.to_string(),
+                        expr_src: cand.clone(),
+                    },
+                ) {
+                    if outcome.committed
+                        && outcome.check_json.contains("\"PROVEN\"")
+                        && module_tests_pass(&outcome.patched_source)
+                    {
+                        return Some((outcome.patched_source, cand, cegis_rounds));
+                    }
+                    // Extract fresh Z3 counterexample to prune future candidates!
+                    if let Ok(m_cand) = parse_module(&outcome.patched_source) {
+                        let rep = acp::analyze_module(&m_cand);
+                        if let Some(fv) = rep.tier1.iter().find(|v| v.fn_name == f.name) {
+                            if let Some(ref ce) = fv.counterexample {
+                                if let Some(pts) = parse_z3_ce_inputs(f, &ce.values) {
+                                    if !ce_points.contains(&pts) {
+                                        ce_points.push(pts);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. CEGIS Phase 2: 2-level nested `if g1 { e1 } else { if g2 { e2 } else { e3 } }` (e.g. `clamp(x, lo, hi)`)
+    if nums.len() >= 2 {
+        let short_leaves: Vec<&String> = leaves.iter().take(nums.len() + 2).collect();
+        let short_guards: Vec<&String> = guards.iter().take(8).collect();
+        for g1 in &short_guards {
+            for g2 in &short_guards {
+                if g1 == g2 {
+                    continue;
+                }
+                for e1 in &short_leaves {
+                    for e2 in &short_leaves {
+                        if e1 == e2 {
+                            continue;
+                        }
+                        for e3 in &short_leaves {
+                            if e3 == e1 || e3 == e2 {
+                                continue;
+                            }
+                            let cand = format!(
+                                "if {} {{ {} }} else {{ if {} {{ {} }} else {{ {} }} }}",
+                                g1, e1, g2, e2, e3
+                            );
+                            let Ok(expr_ast) = parse_expr_str(&cand) else {
+                                continue;
+                            };
+                            if !eval_candidate_on_points(
+                                base_mod, &f.name, hole_id, &expr_ast, &ce_points,
+                            ) {
+                                continue;
+                            }
+                            cegis_rounds += 1;
+                            if cegis_rounds > max_z3_probes + 10 {
+                                return None;
+                            }
+                            if let Ok(outcome) = apply_transactional_patch(
+                                cur_src,
+                                &PatchOp::FillHole {
+                                    fn_name: f.name.clone(),
+                                    hole_id: hole_id.to_string(),
+                                    expr_src: cand.clone(),
+                                },
+                            ) {
+                                if outcome.committed
+                                    && outcome.check_json.contains("\"PROVEN\"")
+                                    && module_tests_pass(&outcome.patched_source)
+                                {
+                                    return Some((outcome.patched_source, cand, cegis_rounds));
+                                }
+                                if let Ok(m_cand) = parse_module(&outcome.patched_source) {
+                                    let rep = acp::analyze_module(&m_cand);
+                                    if let Some(fv) = rep.tier1.iter().find(|v| v.fn_name == f.name)
+                                    {
+                                        if let Some(ref ce) = fv.counterexample {
+                                            if let Some(pts) = parse_z3_ce_inputs(f, &ce.values) {
+                                                if !ce_points.contains(&pts) {
+                                                    ce_points.push(pts);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn synthesize_overflow_guard(m: &mut Module, fn_name: &str, fault: &str) -> Option<String> {

@@ -809,7 +809,9 @@ impl<'a> SmtBuilder<'a> {
                     .eval_expr(cond, state, initial, check_safety)?
                     .smt_expr()?;
                 let mut s1 = state.clone();
+                s1.path_conds.push(c.clone());
                 let mut s2 = state.clone();
+                s2.path_conds.push(format!("(not {})", c));
                 let t = then_blk
                     .tail
                     .as_ref()

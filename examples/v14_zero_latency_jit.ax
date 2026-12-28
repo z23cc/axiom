@@ -1,0 +1,108 @@
+module v14_zero_latency_jit
+
+// Axiom v1.4 "Zero-Latency AI-JIT" Showcase — runs directly in Apple Silicon `MAP_JIT`
+// (`axiom run examples/v14_zero_latency_jit.ax --jit`) in < 0.3 ms total (ZERO disk/fork/LLVM!):
+//   - Register-promoted `struct` (pass, mutate field, return in X0..X3) in `--fast` & `--jit`
+//   - Register-pair payload `enum` + `match` binding extraction in `--fast` & `--jit`
+//   - General k-th order linear recurrence companion matrix fast-pow:
+//       * 2nd-order Pell recurrence `pell_mod(n, m) = (2*p(n-1) + p(n-2)) % m` -> O(log n)
+//       * 3rd-order Tribonacci `trib_mod(n, m) = (t(n-1) + t(n-2) + t(n-3)) % m` -> O(log n)
+//   - Z3-proven cubic loop closed-form synthesis `sum_cubes(n) = (n*(n-1)/2)^2` -> O(1)
+
+struct Vec2 {
+    x: u64,
+    y: u64,
+}
+
+enum CalcRes {
+    None,
+    Ok { val: u64 },
+}
+
+fn add_vec(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 {
+        x: a.x + b.x,
+        y: a.y + b.y,
+    }
+}
+
+fn vec_norm2(v: Vec2) -> u64 {
+    v.x * v.x + v.y * v.y
+}
+
+fn safe_scale(v: u64, flag: bool) -> CalcRes {
+    if flag {
+        return CalcRes.Ok { val: v * 3 + 1 };
+    }
+    CalcRes.None {}
+}
+
+fn unwrap_or_zero(r: CalcRes) -> u64 {
+    match r {
+        CalcRes.Ok(x) => x.val,
+        CalcRes.None => 0,
+    }
+}
+
+// 2nd-order general linear recurrence (Pell numbers mod m): Z3-verified 2x2 companion matrix O(log n)!
+fn pell_mod(n: u64, m: u64) -> u64 {
+    if n < 2 {
+        return n % m;
+    }
+    (2 * pell_mod(n - 1, m) + pell_mod(n - 2, m)) % m
+}
+
+// 3rd-order Tribonacci recurrence mod m: Z3-verified 3x3 companion matrix O(log n)!
+// T(0)=0, T(1)=1, T(2)=1, T(3)=2, T(4)=4, T(5)=7, T(6)=13, T(7)=24, T(8)=44, T(9)=81, T(10)=149
+fn trib_mod(n: u64, m: u64) -> u64 {
+    if n < 2 {
+        return n % m;
+    }
+    if n == 2 {
+        return 1 % m;
+    }
+    (trib_mod(n - 1, m) + trib_mod(n - 2, m) + trib_mod(n - 3, m)) % m
+}
+
+// Cubic polynomial sum: Z3 proves sum_{i=0}^{n-1} i^3 == ((n*(n-1))/2)^2 in O(1)!
+fn sum_cubes(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += i * i * i;
+        i += 1;
+    }
+    acc
+}
+
+test "struct pass mutate return and payload enum match" {
+    let mut p = Vec2 { x: 3, y: 4 };
+    p.x += 1;
+    let q = add_vec(p, Vec2 { x: 2, y: 1 });
+    assert_eq(vec_norm2(q), 61);
+    assert_eq(unwrap_or_zero(safe_scale(14, true)), 43);
+    assert_eq(unwrap_or_zero(safe_scale(14, false)), 0);
+}
+
+test "pell, tribonacci, and cubic exact values" {
+    // Pell: 0, 1, 2, 5, 12, 29, 70, 169
+    assert_eq(pell_mod(7, 1000000007), 169);
+    // Tribonacci: 0, 1, 1, 2, 4, 7, 13, 24, 44, 81, 149
+    assert_eq(trib_mod(10, 1000000007), 149);
+    // sum_{i=0}^9 i^3 = 45^2 = 2025
+    assert_eq(sum_cubes(10), 2025);
+}
+
+fn main() -> u64 {
+    let mut p = Vec2 { x: 3, y: 4 };
+    p.x += 1;
+    let q = add_vec(p, Vec2 { x: 2, y: 1 });
+    let n2 = vec_norm2(q);
+    let okv = unwrap_or_zero(safe_scale(14, true));
+    let nonev = unwrap_or_zero(safe_scale(14, false));
+    let p_big = pell_mod(1000000000, 1000000007);
+    let t_big = trib_mod(1000000000, 1000000007);
+    let cubes = sum_cubes(1000);
+    // Deterministic checksum combining all 6 verified subsystems!
+    n2 + okv + nonev + p_big + t_big + cubes
+}

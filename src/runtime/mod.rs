@@ -6,4 +6,4 @@ pub mod interpreter;
 pub mod server;
 pub mod sim;
 
-pub use interpreter::{Interpreter, NetMessage, RuntimeFault, Value, VirtualWorld};
+pub use interpreter::{Interpreter, NetMessage, RuntimeFault, TraceEvent, Value, VirtualWorld};

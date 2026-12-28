@@ -12,8 +12,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 static const size_t AXIOM_PAGE = 16384; // Apple Silicon 16KB hardware page alignment
 
@@ -105,6 +109,10 @@ static id<MTLComputePipelineState> g_matmul_pso = nil;
 static id<MTLComputePipelineState> g_matmul_tiled64_pso = nil;
 static id<MTLComputePipelineState> g_matmul_f16_tiled64_pso = nil;
 static id<MTLComputePipelineState> g_matmul_f16_relu_pso = nil;
+static id<MTLComputePipelineState> g_matmul_f16_gelu_pso = nil;
+static id<MTLComputePipelineState> g_matmul_f16_gelu_out_pso = nil;
+static id<MTLComputePipelineState> g_rmsnorm_pass1_pso = nil;
+static id<MTLComputePipelineState> g_rmsnorm_pass2_pso = nil;
 static id<MTLComputePipelineState> g_reduce_f32_pso = nil;
 static NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* g_custom_psos = nil;
 static id<MTLBuffer> g_mm_buf_a = nil;
@@ -115,8 +123,13 @@ static uint64_t g_mm_cached_n = 0;
 static id<MTLBuffer> g_mm16_buf_a = nil;
 static id<MTLBuffer> g_mm16_buf_b = nil;
 static id<MTLBuffer> g_mm16_buf_c = nil;
+static id<MTLBuffer> g_mm16_buf_h = nil;
 static id<MTLBuffer> g_mm16_buf_part = nil;
 static uint64_t g_mm16_cached_n = 0;
+static id<MTLBuffer> g_rms_buf_x = nil;
+static id<MTLBuffer> g_rms_buf_y = nil;
+static id<MTLBuffer> g_rms_buf_part = nil;
+static uint64_t g_rms_cached_n = 0;
 static int g_metal_init_attempted = 0;
 
 static id<MTLComputePipelineState> get_builtin_pso(NSString* fn_name, id<MTLComputePipelineState> __strong * slot) {
@@ -393,6 +406,205 @@ static void init_metal_once(void) {
              "        partials[ty * tiles + tx] = (sg_sums[0] + sg_sums[1]) + (sg_sums[2] + sg_sums[3]);\n"
              "    }\n"
              "}\n"
+             "inline float axiom_gelu_fast(float x) {\n"
+             "    float u = clamp(0.7978845608f * (x + 0.044715f * x * x * x), -10.0f, 10.0f);\n"
+             "    return 0.5f * x * (1.0f + tanh(u));\n"
+             "}\n"
+             "kernel void axiom_matmul_f16_gelu_sum(\n"
+             "    device const half* A [[buffer(0)]],\n"
+             "    device const half* B [[buffer(1)]],\n"
+             "    device float* partials [[buffer(2)]],\n"
+             "    constant uint& N [[buffer(3)]],\n"
+             "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+             "    uint tid [[thread_index_in_threadgroup]],\n"
+             "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+             "    uint lane [[thread_index_in_simdgroup]])\n"
+             "{\n"
+             "    uint tiles = N >> 6;\n"
+             "    uint linear = tgid.y * tiles + tgid.x;\n"
+             "    uint grp_cols = min(8u, tiles);\n"
+             "    uint grp_sz = grp_cols * tiles;\n"
+             "    uint grp = linear / grp_sz;\n"
+             "    uint rem = linear - grp * grp_sz;\n"
+             "    uint ty = rem / grp_cols;\n"
+             "    uint tx = grp * grp_cols + (rem - ty * grp_cols);\n"
+             "    uint row0 = ty * 64 + (sg_id >> 1) * 32;\n"
+             "    uint col0 = tx * 64 + (sg_id & 1) * 32;\n"
+             "    simdgroup_float8x8 acc[4][4];\n"
+             "    for (uint r = 0; r < 4; r++) {\n"
+             "        for (uint c = 0; c < 4; c++) {\n"
+             "            acc[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "        }\n"
+             "    }\n"
+             "    for (uint k = 0; k < N; k += 16) {\n"
+             "        simdgroup_half8x8 a[4], b[4];\n"
+             "        for (uint r = 0; r < 4; r++) simdgroup_load(a[r], A + (row0 + r * 8) * N + k, N);\n"
+             "        for (uint c = 0; c < 4; c++) simdgroup_load(b[c], B + k * N + col0 + c * 8, N);\n"
+             "        for (uint r = 0; r < 4; r++) {\n"
+             "            for (uint c = 0; c < 4; c++) {\n"
+             "                simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);\n"
+             "            }\n"
+             "        }\n"
+             "        for (uint r = 0; r < 4; r++) simdgroup_load(a[r], A + (row0 + r * 8) * N + k + 8, N);\n"
+             "        for (uint c = 0; c < 4; c++) simdgroup_load(b[c], B + (k + 8) * N + col0 + c * 8, N);\n"
+             "        for (uint r = 0; r < 4; r++) {\n"
+             "            for (uint c = 0; c < 4; c++) {\n"
+             "                simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);\n"
+             "            }\n"
+             "        }\n"
+             "    }\n"
+             "    threadgroup float Tile[64][64];\n"
+             "    uint sg_r = (sg_id >> 1) * 32;\n"
+             "    uint sg_c = (sg_id & 1) * 32;\n"
+             "    for (uint r = 0; r < 4; r++) {\n"
+             "        for (uint c = 0; c < 4; c++) {\n"
+             "            simdgroup_store(acc[r][c], &Tile[sg_r + r * 8][sg_c + c * 8], 64);\n"
+             "        }\n"
+             "    }\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    float local_sum = 0.0f;\n"
+             "    for (uint i = tid; i < 4096; i += 128) {\n"
+             "        float x = Tile[i >> 6][i & 63] * 0.05f - 1.0f;\n"
+             "        local_sum += axiom_gelu_fast(x);\n"
+             "    }\n"
+             "    local_sum = simd_sum(local_sum);\n"
+             "    threadgroup float sg_sums[4];\n"
+             "    if (lane == 0) sg_sums[sg_id] = local_sum;\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    if (tid == 0) {\n"
+             "        partials[ty * tiles + tx] = (sg_sums[0] + sg_sums[1]) + (sg_sums[2] + sg_sums[3]);\n"
+             "    }\n"
+             "}\n"
+             "kernel void axiom_matmul_f16_gelu_out(\n"
+             "    device const half* A [[buffer(0)]],\n"
+             "    device const half* B [[buffer(1)]],\n"
+             "    device half* H [[buffer(2)]],\n"
+             "    constant uint& N [[buffer(3)]],\n"
+             "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+             "    uint tid [[thread_index_in_threadgroup]],\n"
+             "    uint sg_id [[simdgroup_index_in_threadgroup]])\n"
+             "{\n"
+             "    // Layer-1 of async single-CommandBuffer MLP: FP16 GEMM + fused GELU -> FP16 hidden H!\n"
+             "    uint tiles = N >> 6;\n"
+             "    uint linear = tgid.y * tiles + tgid.x;\n"
+             "    uint grp_cols = min(8u, tiles);\n"
+             "    uint grp_sz = grp_cols * tiles;\n"
+             "    uint grp = linear / grp_sz;\n"
+             "    uint rem = linear - grp * grp_sz;\n"
+             "    uint ty = rem / grp_cols;\n"
+             "    uint tx = grp * grp_cols + (rem - ty * grp_cols);\n"
+             "    uint row0 = ty * 64 + (sg_id >> 1) * 32;\n"
+             "    uint col0 = tx * 64 + (sg_id & 1) * 32;\n"
+             "    simdgroup_float8x8 acc[4][4];\n"
+             "    for (uint r = 0; r < 4; r++) {\n"
+             "        for (uint c = 0; c < 4; c++) {\n"
+             "            acc[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "        }\n"
+             "    }\n"
+             "    for (uint k = 0; k < N; k += 16) {\n"
+             "        simdgroup_half8x8 a[4], b[4];\n"
+             "        for (uint r = 0; r < 4; r++) simdgroup_load(a[r], A + (row0 + r * 8) * N + k, N);\n"
+             "        for (uint c = 0; c < 4; c++) simdgroup_load(b[c], B + k * N + col0 + c * 8, N);\n"
+             "        for (uint r = 0; r < 4; r++) {\n"
+             "            for (uint c = 0; c < 4; c++) {\n"
+             "                simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);\n"
+             "            }\n"
+             "        }\n"
+             "        for (uint r = 0; r < 4; r++) simdgroup_load(a[r], A + (row0 + r * 8) * N + k + 8, N);\n"
+             "        for (uint c = 0; c < 4; c++) simdgroup_load(b[c], B + (k + 8) * N + col0 + c * 8, N);\n"
+             "        for (uint r = 0; r < 4; r++) {\n"
+             "            for (uint c = 0; c < 4; c++) {\n"
+             "                simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);\n"
+             "            }\n"
+             "        }\n"
+             "    }\n"
+             "    threadgroup float Tile[64][64];\n"
+             "    uint sg_r = (sg_id >> 1) * 32;\n"
+             "    uint sg_c = (sg_id & 1) * 32;\n"
+             "    for (uint r = 0; r < 4; r++) {\n"
+             "        for (uint c = 0; c < 4; c++) {\n"
+             "            simdgroup_store(acc[r][c], &Tile[sg_r + r * 8][sg_c + c * 8], 64);\n"
+             "        }\n"
+             "    }\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    uint base_r = ty * 64;\n"
+             "    uint base_c = tx * 64;\n"
+             "    for (uint i = tid; i < 4096; i += 128) {\n"
+             "        uint lr = i >> 6;\n"
+             "        uint lc = i & 63;\n"
+             "        float x = Tile[lr][lc] * 0.05f - 1.0f;\n"
+             "        float g = clamp(axiom_gelu_fast(x) * 0.5f, -32.0f, 32.0f);\n"
+             "        H[(base_r + lr) * N + (base_c + lc)] = half(g);\n"
+             "    }\n"
+             "}\n"
+             "kernel void axiom_rmsnorm_pass1(\n"
+             "    device const float* X [[buffer(0)]],\n"
+             "    device float* sq_partials [[buffer(1)]],\n"
+             "    constant uint& total [[buffer(2)]],\n"
+             "    uint tid [[thread_index_in_threadgroup]],\n"
+             "    uint tgid [[threadgroup_position_in_grid]],\n"
+             "    uint num_tgs [[threadgroups_per_grid]],\n"
+             "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+             "    uint lane [[thread_index_in_simdgroup]])\n"
+             "{\n"
+             "    threadgroup float sg_sums[8];\n"
+             "    uint stride = num_tgs * 256;\n"
+             "    float sum_sq = 0.0f;\n"
+             "    for (uint i = tgid * 256 + tid; i < total; i += stride) {\n"
+             "        float v = X[i];\n"
+             "        sum_sq += v * v;\n"
+             "    }\n"
+             "    sum_sq = simd_sum(sum_sq);\n"
+             "    if (lane == 0) sg_sums[sg_id] = sum_sq;\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    if (tid == 0) {\n"
+             "        float acc = 0.0f;\n"
+             "        for (uint s = 0; s < 8; s++) acc += sg_sums[s];\n"
+             "        sq_partials[tgid] = acc;\n"
+             "    }\n"
+             "}\n"
+             "kernel void axiom_rmsnorm_pass2(\n"
+             "    device const float* X [[buffer(0)]],\n"
+             "    device const float* sq_partials [[buffer(1)]],\n"
+             "    device float* Y [[buffer(2)]],\n"
+             "    device float* out_partials [[buffer(3)]],\n"
+             "    constant uint& total [[buffer(4)]],\n"
+             "    uint tid [[thread_index_in_threadgroup]],\n"
+             "    uint tgid [[threadgroup_position_in_grid]],\n"
+             "    uint num_tgs [[threadgroups_per_grid]],\n"
+             "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+             "    uint lane [[thread_index_in_simdgroup]])\n"
+             "{\n"
+             "    threadgroup float sg_sums[8];\n"
+             "    float total_sq = 0.0f;\n"
+             "    for (uint g = tid; g < num_tgs; g += 256) total_sq += sq_partials[g];\n"
+             "    total_sq = simd_sum(total_sq);\n"
+             "    if (lane == 0) sg_sums[sg_id] = total_sq;\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    threadgroup float shared_inv_rms;\n"
+             "    if (tid == 0) {\n"
+             "        float s = 0.0f;\n"
+             "        for (uint i = 0; i < 8; i++) s += sg_sums[i];\n"
+             "        shared_inv_rms = rsqrt(s / float(total) + 1e-5f);\n"
+             "    }\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    float inv_rms = shared_inv_rms;\n"
+             "    uint stride = num_tgs * 256;\n"
+             "    float sum_y = 0.0f;\n"
+             "    for (uint i = tgid * 256 + tid; i < total; i += stride) {\n"
+             "        float y = X[i] * inv_rms;\n"
+             "        Y[i] = y;\n"
+             "        sum_y += y;\n"
+             "    }\n"
+             "    sum_y = simd_sum(sum_y);\n"
+             "    if (lane == 0) sg_sums[sg_id] = sum_y;\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    if (tid == 0) {\n"
+             "        float acc = 0.0f;\n"
+             "        for (uint i = 0; i < 8; i++) acc += sg_sums[i];\n"
+             "        out_partials[tgid] = acc;\n"
+             "    }\n"
+             "}\n"
              "kernel void axiom_reduce_sum_f32(\n"
              "    device const float* data [[buffer(0)]],\n"
              "    device float* partials [[buffer(1)]],\n"
@@ -423,7 +635,7 @@ static void init_metal_once(void) {
         if (!g_builtin_lib) return;
 
         // Load or create persistent on-disk MTLBinaryArchive for compiled GPU ISA reuse!
-        g_bin_archive_url = [NSURL fileURLWithPath:@"/tmp/axiom_metal_v12_archive.bin"];
+        g_bin_archive_url = [NSURL fileURLWithPath:@"/tmp/axiom_metal_v14_archive.bin"];
         MTLBinaryArchiveDescriptor* bad = [MTLBinaryArchiveDescriptor new];
         if ([[NSFileManager defaultManager] fileExistsAtPath:[g_bin_archive_url path]]) {
             bad.url = g_bin_archive_url;
@@ -466,7 +678,29 @@ void axiom_gpu_map_u64(uint64_t* col, uint64_t len, uint64_t mul, uint64_t add) 
             }
         }
     }
-    for (uint64_t i = 0; i < len; i++) col[i] = col[i] * mul + add;
+    // Small/medium tables (< 65536): zero-latency Apple Silicon ARM64 NEON 128-bit SIMD fast-path!
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    if (mul == 1) {
+        uint64x2_t vadd = vdupq_n_u64(add);
+        uint64_t i = 0;
+        for (; i + 4 <= len; i += 4) {
+            uint64x2_t v0 = vld1q_u64(col + i);
+            uint64x2_t v1 = vld1q_u64(col + i + 2);
+            vst1q_u64(col + i, vaddq_u64(v0, vadd));
+            vst1q_u64(col + i + 2, vaddq_u64(v1, vadd));
+        }
+        for (; i < len; i++) col[i] += add;
+        return;
+    }
+#endif
+    uint64_t i = 0;
+    for (; i + 4 <= len; i += 4) {
+        col[i] = col[i] * mul + add;
+        col[i + 1] = col[i + 1] * mul + add;
+        col[i + 2] = col[i + 2] * mul + add;
+        col[i + 3] = col[i + 3] * mul + add;
+    }
+    for (; i < len; i++) col[i] = col[i] * mul + add;
 }
 
 uint64_t axiom_gpu_map_reduce_sum_u64(uint64_t* col, uint64_t len, uint64_t mul, uint64_t add) {
@@ -508,8 +742,43 @@ uint64_t axiom_gpu_map_reduce_sum_u64(uint64_t* col, uint64_t len, uint64_t mul,
             }
         }
     }
-    uint64_t total = 0;
-    for (uint64_t i = 0; i < len; i++) {
+    // Small/medium tables (< 65536): zero-latency ARM64 NEON 128-bit fused map-reduce!
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    if (mul == 1) {
+        uint64x2_t vadd = vdupq_n_u64(add);
+        uint64x2_t acc0 = vdupq_n_u64(0);
+        uint64x2_t acc1 = vdupq_n_u64(0);
+        uint64_t i = 0;
+        for (; i + 4 <= len; i += 4) {
+            uint64x2_t v0 = vaddq_u64(vld1q_u64(col + i), vadd);
+            uint64x2_t v1 = vaddq_u64(vld1q_u64(col + i + 2), vadd);
+            vst1q_u64(col + i, v0);
+            vst1q_u64(col + i + 2, v1);
+            acc0 = vaddq_u64(acc0, v0);
+            acc1 = vaddq_u64(acc1, v1);
+        }
+        uint64x2_t acc = vaddq_u64(acc0, acc1);
+        uint64_t total = vgetq_lane_u64(acc, 0) + vgetq_lane_u64(acc, 1);
+        for (; i < len; i++) {
+            uint64_t v = col[i] + add;
+            col[i] = v;
+            total += v;
+        }
+        return total;
+    }
+#endif
+    uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    uint64_t i = 0;
+    for (; i + 4 <= len; i += 4) {
+        uint64_t v0 = col[i] * mul + add;
+        uint64_t v1 = col[i + 1] * mul + add;
+        uint64_t v2 = col[i + 2] * mul + add;
+        uint64_t v3 = col[i + 3] * mul + add;
+        col[i] = v0; col[i + 1] = v1; col[i + 2] = v2; col[i + 3] = v3;
+        s0 += v0; s1 += v1; s2 += v2; s3 += v3;
+    }
+    uint64_t total = (s0 + s1) + (s2 + s3);
+    for (; i < len; i++) {
         uint64_t v = col[i] * mul + add;
         col[i] = v;
         total += v;
@@ -784,6 +1053,232 @@ double axiom_gpu_matmul_f16_relu(uint64_t n) {
             if (v > 0.0f) total += (double)v;
         }
     }
+    return total;
+}
+
+static inline float cpu_gelu_fast(float x) {
+    float u = 0.7978845608f * (x + 0.044715f * x * x * x);
+    if (u > 10.0f) u = 10.0f;
+    if (u < -10.0f) u = -10.0f;
+    return 0.5f * x * (1.0f + tanhf(u));
+}
+
+double axiom_gpu_matmul_f16_gelu(uint64_t n) {
+    if (n == 0) return 0.0;
+    if (n >= 64 && (n % 64) == 0) {
+        init_metal_once();
+        id<MTLComputePipelineState> pso_gelu = get_builtin_pso(@"axiom_matmul_f16_gelu_sum", &g_matmul_f16_gelu_pso);
+        if (pso_gelu != nil) {
+            @autoreleasepool {
+                size_t elems = (size_t)n * (size_t)n;
+                NSUInteger tiles = (NSUInteger)(n / 64);
+                NSUInteger total_tiles = tiles * tiles;
+                if (g_mm16_cached_n != n || g_mm16_buf_a == nil) {
+                    g_mm16_buf_a = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_mm16_buf_b = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_mm16_buf_c = [g_dev newBufferWithLength:elems * sizeof(float) options:MTLResourceStorageModeShared];
+                    g_mm16_buf_h = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_mm16_buf_part = [g_dev newBufferWithLength:(total_tiles > 256 ? total_tiles : 256) * sizeof(float) options:MTLResourceStorageModeShared];
+                    g_mm16_cached_n = n;
+                    _Float16* ap = (_Float16*)[g_mm16_buf_a contents];
+                    _Float16* bp = (_Float16*)[g_mm16_buf_b contents];
+                    dispatch_apply((size_t)n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                        uint64_t row = (uint64_t)i;
+                        for (uint64_t j = 0; j < n; j++) {
+                            ap[row * n + j] = (_Float16)((float)((row + j) % 7) * 0.25f);
+                            bp[row * n + j] = (_Float16)((float)((row + 2 * j) % 5) * 0.25f);
+                        }
+                    });
+                } else if ([g_mm16_buf_part length] < total_tiles * sizeof(float)) {
+                    g_mm16_buf_part = [g_dev newBufferWithLength:total_tiles * sizeof(float) options:MTLResourceStorageModeShared];
+                }
+                uint32_t nu = (uint32_t)n;
+                id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:pso_gelu];
+                [enc setBuffer:g_mm16_buf_a offset:0 atIndex:0];
+                [enc setBuffer:g_mm16_buf_b offset:0 atIndex:1];
+                [enc setBuffer:g_mm16_buf_part offset:0 atIndex:2];
+                [enc setBytes:&nu length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(tiles, tiles, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                const float* pp = (const float*)[g_mm16_buf_part contents];
+                double total = 0.0;
+                for (NSUInteger t = 0; t < total_tiles; t++) total += (double)pp[t];
+                return total;
+            }
+        }
+    }
+    double total = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        for (uint64_t j = 0; j < n; j++) {
+            float acc = 0.0f;
+            for (uint64_t k = 0; k < n; k++) {
+                float a = (float)((i + k) % 7) * 0.25f;
+                float b = (float)((k + 2 * j) % 5) * 0.25f;
+                acc += a * b;
+            }
+            float x = acc * 0.05f - 1.0f;
+            total += (double)cpu_gelu_fast(x);
+        }
+    }
+    return total;
+}
+
+double axiom_gpu_rmsnorm(uint64_t n) {
+    if (n == 0) return 0.0;
+    if (n >= 1024) {
+        init_metal_once();
+        id<MTLComputePipelineState> p1 = get_builtin_pso(@"axiom_rmsnorm_pass1", &g_rmsnorm_pass1_pso);
+        id<MTLComputePipelineState> p2 = get_builtin_pso(@"axiom_rmsnorm_pass2", &g_rmsnorm_pass2_pso);
+        if (p1 != nil && p2 != nil) {
+            @autoreleasepool {
+                const NSUInteger tgs = 256;
+                if (g_rms_cached_n != n || g_rms_buf_x == nil) {
+                    g_rms_buf_x = [g_dev newBufferWithLength:(size_t)n * sizeof(float) options:MTLResourceStorageModeShared];
+                    g_rms_buf_y = [g_dev newBufferWithLength:(size_t)n * sizeof(float) options:MTLResourceStorageModeShared];
+                    g_rms_buf_part = [g_dev newBufferWithLength:tgs * 2 * sizeof(float) options:MTLResourceStorageModeShared];
+                    g_rms_cached_n = n;
+                    float* xp = (float*)[g_rms_buf_x contents];
+                    for (uint64_t i = 0; i < n; i++) {
+                        xp[i] = (float)((i % 13) + 1) * 0.25f;
+                    }
+                }
+                uint32_t nu = (uint32_t)n;
+                // Single MTLCommandBuffer 2-stage RMSNorm (pass1 -> GPU barrier -> pass2)!
+                id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:p1];
+                [enc setBuffer:g_rms_buf_x offset:0 atIndex:0];
+                [enc setBuffer:g_rms_buf_part offset:0 atIndex:1];
+                [enc setBytes:&nu length:sizeof(uint32_t) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:p2];
+                [enc setBuffer:g_rms_buf_x offset:0 atIndex:0];
+                [enc setBuffer:g_rms_buf_part offset:0 atIndex:1];
+                [enc setBuffer:g_rms_buf_y offset:0 atIndex:2];
+                [enc setBuffer:g_rms_buf_part offset:tgs * sizeof(float) atIndex:3];
+                [enc setBytes:&nu length:sizeof(uint32_t) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                const float* outp = (const float*)[g_rms_buf_part contents] + tgs;
+                double total = 0.0;
+                for (NSUInteger g = 0; g < tgs; g++) total += (double)outp[g];
+                return total;
+            }
+        }
+    }
+    double sq_sum = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        double v = (double)((i % 13) + 1) * 0.25;
+        sq_sum += v * v;
+    }
+    double inv_rms = 1.0 / sqrt(sq_sum / (double)n + 1e-5);
+    double total = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        double v = (double)((i % 13) + 1) * 0.25;
+        total += v * inv_rms;
+    }
+    return total;
+}
+
+double axiom_gpu_mlp_f16(uint64_t n) {
+    if (n == 0) return 0.0;
+    if (n >= 64 && (n % 64) == 0) {
+        init_metal_once();
+        id<MTLComputePipelineState> p_l1 = get_builtin_pso(@"axiom_matmul_f16_gelu_out", &g_matmul_f16_gelu_out_pso);
+        id<MTLComputePipelineState> p_l2 = get_builtin_pso(@"axiom_matmul_f16_relu_sum", &g_matmul_f16_relu_pso);
+        if (p_l1 != nil && p_l2 != nil) {
+            @autoreleasepool {
+                size_t elems = (size_t)n * (size_t)n;
+                NSUInteger tiles = (NSUInteger)(n / 64);
+                NSUInteger total_tiles = tiles * tiles;
+                if (g_mm16_cached_n != n || g_mm16_buf_a == nil || g_mm16_buf_h == nil) {
+                    g_mm16_buf_a = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_mm16_buf_b = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_mm16_buf_c = [g_dev newBufferWithLength:elems * sizeof(float) options:MTLResourceStorageModeShared];
+                    g_mm16_buf_h = [g_dev newBufferWithLength:elems * sizeof(_Float16) options:MTLResourceStorageModeShared];
+                    g_mm16_buf_part = [g_dev newBufferWithLength:(total_tiles > 256 ? total_tiles : 256) * sizeof(float) options:MTLResourceStorageModeShared];
+                    g_mm16_cached_n = n;
+                    _Float16* ap = (_Float16*)[g_mm16_buf_a contents];
+                    _Float16* bp = (_Float16*)[g_mm16_buf_b contents];
+                    dispatch_apply((size_t)n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                        uint64_t row = (uint64_t)i;
+                        for (uint64_t j = 0; j < n; j++) {
+                            ap[row * n + j] = (_Float16)((float)((row + j) % 7) * 0.25f);
+                            bp[row * n + j] = (_Float16)((float)((row + 2 * j) % 5) * 0.25f);
+                        }
+                    });
+                } else if ([g_mm16_buf_part length] < total_tiles * sizeof(float)) {
+                    g_mm16_buf_part = [g_dev newBufferWithLength:total_tiles * sizeof(float) options:MTLResourceStorageModeShared];
+                }
+                uint32_t nu = (uint32_t)n;
+                // Async Single-MTLCommandBuffer 2-Layer Transformer MLP (MatMul1+GELU -> GPU Barrier -> MatMul2+ReLU+Sum)!
+                // ZERO CPU-GPU sync bubbles between layers!
+                id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:p_l1];
+                [enc setBuffer:g_mm16_buf_a offset:0 atIndex:0];
+                [enc setBuffer:g_mm16_buf_b offset:0 atIndex:1];
+                [enc setBuffer:g_mm16_buf_h offset:0 atIndex:2];
+                [enc setBytes:&nu length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(tiles, tiles, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:p_l2];
+                [enc setBuffer:g_mm16_buf_h offset:0 atIndex:0];
+                [enc setBuffer:g_mm16_buf_b offset:0 atIndex:1];
+                [enc setBuffer:g_mm16_buf_part offset:0 atIndex:2];
+                [enc setBytes:&nu length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(tiles, tiles, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                const float* pp = (const float*)[g_mm16_buf_part contents];
+                double total = 0.0;
+                for (NSUInteger t = 0; t < total_tiles; t++) total += (double)pp[t];
+                return total;
+            }
+        }
+    }
+    float* h = (float*)malloc((size_t)n * (size_t)n * sizeof(float));
+    if (!h) return 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        for (uint64_t j = 0; j < n; j++) {
+            float acc = 0.0f;
+            for (uint64_t k = 0; k < n; k++) {
+                float a = (float)((i + k) % 7) * 0.25f;
+                float b = (float)((k + 2 * j) % 5) * 0.25f;
+                acc += a * b;
+            }
+            float g = cpu_gelu_fast(acc * 0.05f - 1.0f) * 0.5f;
+            if (g > 32.0f) g = 32.0f;
+            if (g < -32.0f) g = -32.0f;
+            h[i * n + j] = g;
+        }
+    }
+    double total = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        for (uint64_t j = 0; j < n; j++) {
+            float acc = 0.0f;
+            for (uint64_t k = 0; k < n; k++) {
+                float b = (float)((k + 2 * j) % 5) * 0.25f;
+                acc += h[i * n + k] * b;
+            }
+            float v = acc - 0.5f;
+            if (v > 0.0f) total += (double)v;
+        }
+    }
+    free(h);
     return total;
 }
 

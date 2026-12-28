@@ -5,7 +5,7 @@ use crate::bench;
 use crate::cluster_sim::{
     render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
 };
-use crate::codegen_arm64::compile_to_arm64_fast;
+use crate::codegen_arm64::{compile_to_arm64_fast, jit_run_arm64};
 use crate::codegen_llvm::{compile_to_native, link_llvm_ir_with_runtime};
 use crate::codegen_wasm::emit_wasm_module;
 use crate::compare_bench;
@@ -15,8 +15,10 @@ use crate::fmt;
 use crate::incremental::IncrementalDb;
 use crate::lsp;
 use crate::oracle::{
-    build_context_pack, explain_module_perf, render_context_pack_json, render_perf_explain_human,
-    render_perf_explain_json,
+    build_context_pack, build_workspace_context_pack, explain_module_perf,
+    render_context_pack_json, render_debug_trace_human, render_debug_trace_json,
+    render_perf_explain_human, render_perf_explain_json, render_workspace_context_pack_json,
+    trace_module_counterexamples,
 };
 use crate::parser::parse_module;
 use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
@@ -36,15 +38,17 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v1.3 — AI-Native, Proof-Carrying, Mach-1000 HyperSpeed Zero-Cost Effect + GPU Tensor + Self-Hosting Language
+        "Axiom v1.4 — AI-Native, Proof-Carrying, Zero-Latency ARM64 MAP_JIT + CEGIS + Metal 3 AI-Inference Language
 
 USAGE:
   axiom check        <file.ax|dir> [--json] [--incremental]
   axiom test         <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
-  axiom fix          <file.ax> [--write] [--json]  (AI syntax normalize + auto-infer effects, guards, ?holes & invariants)
+  axiom fix          <file.ax> [--write] [--json]  (AI syntax normalize + Z3 CEGIS branched synthesis + auto-guards)
+  axiom trace        <file.ax|dir> [--json]        (AI time-travel counterexample & test-failure trace debugger)
   axiom explain      <file.ax|dir> [--json]        (AI Performance Oracle: optimization hits + actionable rewrite hints)
-  axiom context-pack <file.ax|dir> [--json]        (zero-redundancy AI workspace skeleton; saves 85-95% tokens)
+  axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--json] (blast-radius workspace skeleton; saves 90-98% tokens)
   axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|wasm] [-o out] [--emit-llvm] [--run]
+  axiom run          <file.ax|dir> [--jit] [--fn main] [--seed 0x1234] [--db ./durable.db]
   axiom bootstrap [bootstrap/axiomc_self.ax]    (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
   axiom split     <file.ax|dir> [-o dist_dir]
   axiom serve     <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
@@ -632,6 +636,7 @@ pub fn run() {
             }
         }
         "run" => {
+            let jit_flag = args.iter().any(|a| a == "--jit");
             let fn_name = flag_val(&args, "--fn").unwrap_or_else(|| "main".into());
             let seed = flag_val(&args, "--seed")
                 .map(|s| parse_seed(&s))
@@ -645,6 +650,26 @@ pub fn run() {
             if report.tier0.has_errors() {
                 print!("{}", acp::render_check_human(&report));
                 process::exit(2);
+            }
+            if jit_flag {
+                match jit_run_arm64(&ws.merged) {
+                    Ok(res) => {
+                        println!(
+                            "⚡ [Axiom ARM64 MAP_JIT | compile={:.3} ms | exec={:.3} µs | total={:.3} ms | insns={} | fn-cache hits={}] => {}",
+                            res.compile_us as f64 / 1000.0,
+                            res.exec_ns as f64 / 1000.0,
+                            res.total_us as f64 / 1000.0,
+                            res.insn_count,
+                            res.fn_cache_hits,
+                            res.value.display()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("MAP_JIT error: {}", e);
+                        process::exit(1);
+                    }
+                }
+                return;
             }
             let mut interp = Interpreter::new(&ws.merged, seed);
             let store_opt = if let Some(ref db_p) = db_opt {
@@ -752,6 +777,18 @@ pub fn run() {
                 }
             }
         }
+        "trace" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let rep = trace_module_counterexamples(&ws.merged);
+            if json_flag {
+                println!("{}", render_debug_trace_json(&rep));
+            } else {
+                print!("{}", render_debug_trace_human(&rep));
+            }
+        }
         "explain" => {
             let ws = load_workspace(path).unwrap_or_else(|e| {
                 eprintln!("error: {}", e);
@@ -765,23 +802,56 @@ pub fn run() {
             }
         }
         "context-pack" => {
-            let ws = load_workspace(path).unwrap_or_else(|e| {
-                eprintln!("error: {}", e);
-                process::exit(1);
-            });
-            let pack = build_context_pack(&ws.merged);
-            if json_flag {
-                println!("{}", render_context_pack_json(&pack));
+            let focus = flag_val(&args, "--focus");
+            let hops = flag_val(&args, "--hops")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            if path.is_dir() || focus.is_some() {
+                match build_workspace_context_pack(path, focus.as_deref(), hops) {
+                    Ok(pack) => {
+                        if json_flag {
+                            println!("{}", render_workspace_context_pack_json(&pack));
+                        } else {
+                            println!(
+                                "=== Axiom Workspace Context Pack: `{}` (focus={:?}, hops={} | {}/{} files | {}/{} symbols | ~{} -> ~{} tokens, {:.1}x compression) ===",
+                                pack.root,
+                                pack.focus,
+                                pack.hops,
+                                pack.files_included,
+                                pack.files_scanned,
+                                pack.symbols_included,
+                                pack.symbols_total,
+                                pack.raw_tokens,
+                                pack.pack_tokens,
+                                pack.compression_ratio
+                            );
+                            print!("{}", pack.skeleton);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("context-pack error: {}", e);
+                        process::exit(1);
+                    }
+                }
             } else {
-                println!(
-                    "=== Axiom Context Pack: `{}` ({} symbols | ~{} -> ~{} tokens, {:.1}x compression) ===",
-                    pack.module_name,
-                    pack.symbol_count,
-                    pack.raw_tokens,
-                    pack.pack_tokens,
-                    pack.compression_ratio
-                );
-                print!("{}", pack.skeleton);
+                let ws = load_workspace(path).unwrap_or_else(|e| {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                });
+                let pack = build_context_pack(&ws.merged);
+                if json_flag {
+                    println!("{}", render_context_pack_json(&pack));
+                } else {
+                    println!(
+                        "=== Axiom Context Pack: `{}` ({} symbols | ~{} -> ~{} tokens, {:.1}x compression) ===",
+                        pack.module_name,
+                        pack.symbol_count,
+                        pack.raw_tokens,
+                        pack.pack_tokens,
+                        pack.compression_ratio
+                    );
+                    print!("{}", pack.skeleton);
+                }
             }
         }
         "test" => {

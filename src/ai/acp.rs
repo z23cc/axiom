@@ -2,13 +2,15 @@ use crate::ast::*;
 use crate::autofix::{auto_fix_source, render_autofix_json};
 use crate::check::{check_module, CheckResult, Diagnostic, TypedHoleInfo};
 use crate::cluster_sim::{render_cluster_sim_json, simulate_cluster, ChaosConfig};
-use crate::codegen_arm64::compile_to_arm64_fast;
+use crate::codegen_arm64::{compile_to_arm64_fast, jit_run_arm64};
 use crate::csg::{ContextSlice, SemanticGraph};
 use crate::fmt;
 use crate::json;
 use crate::oracle::{
-    build_context_pack, explain_module_perf, render_context_pack_json, render_perf_explain_json,
-    render_tournament_json, run_patch_tournament,
+    build_context_pack, build_workspace_context_pack, explain_module_perf,
+    render_context_pack_json, render_debug_trace_json, render_perf_explain_json,
+    render_tournament_json, render_workspace_context_pack_json, run_patch_tournament,
+    trace_module_counterexamples,
 };
 use crate::parser::parse_module;
 use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
@@ -466,12 +468,12 @@ pub fn run_mcp_stdio_server() {
 
         let response = match method.as_str() {
             "initialize" => Some(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"axiomd\",\"version\":\"1.3.0\"}}}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"axiomd\",\"version\":\"1.4.0\"}}}}}}",
                 id
             )),
             "notifications/initialized" => None,
             "tools/list" => Some(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 multi-core Z3 formal proofs and return structured counterexamples & typed holes\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Auto-normalize AI cross-language syntax slips, repair effects/failures, synthesize Z3 overflow guards, loop invariants & typed holes to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_perf_explain\",\"description\":\"AI Performance Oracle: explain which optimizations fired (Z3 O(1) loops, auto-@memo, Metal 3 GPU fusion) and give actionable hints for every missed optimization\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_tournament\",\"description\":\"Speculative Parallel Patch Tournament: evaluate K candidate bodies in parallel with Axiom Lock + Z3 + sub-ms ARM64 codegen and return the mathematically proven fastest winner\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"candidates\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"source\",\"fn_name\",\"candidates\"]}}}},{{\"name\":\"axiom_context_pack\",\"description\":\"Zero-redundancy AI workspace pack (types, contracts, effects, CSG hashes without bodies; saves 85-95% tokens)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_build_fast\",\"description\":\"Sub-millisecond direct ARM64 Mach-O compilation (ZERO LLVM/clang/ld/codesign) returning instruction count, compile_us & optimization stats\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_test\",\"description\":\"Run Tier 0 + Z3 proofs + all embedded `test` blocks deterministically\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole, replace_body, add_fn, add_test) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\",\"add_fn\",\"add_test\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay and input shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_cluster_sim\",\"description\":\"Run multi-node deterministic distributed chaos simulation (drops, duplicates, reorders) with automatic trace shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"nodes\":{{\"type\":\"integer\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}}]}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 multi-core Z3 formal proofs and return structured counterexamples & typed holes\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Auto-normalize AI cross-language syntax slips, repair effects/failures, run Z3 CEGIS branched hole synthesis & loop invariants to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_debug_trace\",\"description\":\"Time-travel counterexample debugger: replays Z3 ProofFailed counterexamples and failing tests step-by-step and returns line-by-line branch/variable JSON traces\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_jit_run\",\"description\":\"Zero-disk in-process Apple Silicon ARM64 MAP_JIT compile+execute (<0.3ms) returning exact return value and microsecond compile/exec timings\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_perf_explain\",\"description\":\"AI Performance Oracle: explain which optimizations fired (Z3 O(1) loops, k-order O(log n) matrix fast-pow, auto-@memo, Metal 3 GPU fusion) and give actionable hints\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_tournament\",\"description\":\"Speculative Parallel Patch Tournament: evaluate K candidate bodies in parallel with Axiom Lock + Z3 + sub-ms ARM64 codegen and return the mathematically proven fastest winner\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"candidates\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"source\",\"fn_name\",\"candidates\"]}}}},{{\"name\":\"axiom_context_pack\",\"description\":\"Zero-redundancy AI workspace pack (supports single-file `source` or multi-file `root` + optional `focus` symbol blast-radius slicing; saves 85-98% tokens)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"focus\":{{\"type\":\"string\"}},\"hops\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_build_fast\",\"description\":\"Sub-millisecond direct ARM64 Mach-O compilation (ZERO LLVM/clang/ld/codesign) returning instruction count, compile_us & optimization stats\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_test\",\"description\":\"Run Tier 0 + Z3 proofs + all embedded `test` blocks deterministically\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole, replace_body, add_fn, add_test) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\",\"add_fn\",\"add_test\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay and input shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_cluster_sim\",\"description\":\"Run multi-node deterministic distributed chaos simulation (drops, duplicates, reorders) with automatic trace shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"nodes\":{{\"type\":\"integer\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}}]}}}}",
                 id
             )),
             "tools/call" => {
@@ -486,6 +488,25 @@ pub fn run_mcp_stdio_server() {
                         Ok(r) => render_autofix_json(&r),
                         Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
                     },
+                    "axiom_debug_trace" => match parse_module(&source) {
+                        Ok(m) => render_debug_trace_json(&trace_module_counterexamples(&m)),
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
+                    },
+                    "axiom_jit_run" => match parse_module(&source) {
+                        Ok(m) => match jit_run_arm64(&m) {
+                            Ok(r) => format!(
+                                "{{\"ok\": true, \"value\": {}, \"compile_us\": {}, \"exec_ns\": {}, \"total_us\": {}, \"insn_count\": {}, \"fn_cache_hits\": {}}}",
+                                json::esc(&r.value.display()),
+                                r.compile_us,
+                                r.exec_ns,
+                                r.total_us,
+                                r.insn_count,
+                                r.fn_cache_hits
+                            ),
+                            Err(e) => format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e)),
+                        },
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
+                    },
                     "axiom_perf_explain" => match parse_module(&source) {
                         Ok(m) => render_perf_explain_json(&explain_module_perf(&m)),
                         Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
@@ -498,10 +519,27 @@ pub fn run_mcp_stdio_server() {
                             Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
                         }
                     }
-                    "axiom_context_pack" => match parse_module(&source) {
-                        Ok(m) => render_context_pack_json(&build_context_pack(&m)),
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                    },
+                    "axiom_context_pack" => {
+                        if let Some(root_str) = extract_json_string_field(trimmed, "root") {
+                            let focus = extract_json_string_field(trimmed, "focus");
+                            let hops = extract_json_raw_field(trimmed, "hops")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(1);
+                            match build_workspace_context_pack(
+                                std::path::Path::new(&root_str),
+                                focus.as_deref(),
+                                hops,
+                            ) {
+                                Ok(cp) => render_workspace_context_pack_json(&cp),
+                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                            }
+                        } else {
+                            match parse_module(&source) {
+                                Ok(m) => render_context_pack_json(&build_context_pack(&m)),
+                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
+                            }
+                        }
+                    }
                     "axiom_build_fast" => match parse_module(&source) {
                         Ok(m) => {
                             let tmp_bin = std::env::temp_dir()

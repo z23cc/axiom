@@ -109,6 +109,15 @@ pub struct NetMessage {
     pub msg_id: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceEvent {
+    pub step: usize,
+    pub line: usize,
+    pub kind: String,
+    pub detail: String,
+    pub env_snapshot: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct VirtualWorld {
     pub seed: u64,
@@ -124,6 +133,8 @@ pub struct VirtualWorld {
     pub cli_args: Vec<String>,
     pub steps: usize,
     pub max_steps: usize,
+    pub trace_enabled: bool,
+    pub trace_log: Vec<TraceEvent>,
 }
 
 impl VirtualWorld {
@@ -143,7 +154,29 @@ impl VirtualWorld {
             cli_args: Vec::new(),
             steps: 0,
             max_steps: 50_000,
+            trace_enabled: false,
+            trace_log: Vec::new(),
         }
+    }
+
+    pub fn record_trace(
+        &mut self,
+        line: usize,
+        kind: &str,
+        detail: String,
+        env: &BTreeMap<String, Value>,
+    ) {
+        if !self.trace_enabled || self.trace_log.len() >= 256 {
+            return;
+        }
+        let env_snapshot = env.iter().map(|(k, v)| (k.clone(), v.display())).collect();
+        self.trace_log.push(TraceEvent {
+            step: self.steps,
+            line,
+            kind: kind.to_string(),
+            detail,
+            env_snapshot,
+        });
     }
 
     pub fn next_u64(&mut self) -> u64 {
@@ -234,6 +267,10 @@ impl<'a> Interpreter<'a> {
         for (p, val) in f.params.iter().zip(args.iter()) {
             env.insert(p.name.clone(), val.clone());
         }
+        if self.world.trace_enabled {
+            self.world
+                .record_trace(f.span.line, "call", format!("enter fn {}", name), &env);
+        }
 
         let need_old = !f.requires.is_empty() || !f.ensures.is_empty();
         let old_env = if need_old { Some(env.clone()) } else { None };
@@ -247,12 +284,24 @@ impl<'a> Interpreter<'a> {
         for req in &f.requires {
             let rv = self.eval_expr(req, &mut env, old_env.as_ref(), old_tables.as_ref())?;
             if rv.as_bool() != Some(true) {
-                return Err(RuntimeFault::RequiresViolated(fmt::format_expr(req)));
+                let rs = fmt::format_expr(req);
+                self.world.record_trace(
+                    req.span().line,
+                    "fault",
+                    format!("requires violated: {}", rs),
+                    &env,
+                );
+                return Err(RuntimeFault::RequiresViolated(rs));
             }
         }
 
-        let ret_val = match self.exec_block(&f.body, &mut env)? {
-            ControlFlow::Normal(v) | ControlFlow::Return(v) => v,
+        let ret_val = match self.exec_block(&f.body, &mut env) {
+            Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => v,
+            Err(fault) => {
+                self.world
+                    .record_trace(f.span.line, "fault", fault.display(), &env);
+                return Err(fault);
+            }
         };
 
         // Check `ensures`
@@ -265,9 +314,24 @@ impl<'a> Interpreter<'a> {
                 let ev =
                     self.eval_expr(ens, &mut ens_env, old_env.as_ref(), old_tables.as_ref())?;
                 if ev.as_bool() != Some(true) {
-                    return Err(RuntimeFault::EnsuresViolated(fmt::format_expr(ens)));
+                    let es = fmt::format_expr(ens);
+                    self.world.record_trace(
+                        ens.span().line,
+                        "fault",
+                        format!("ensures violated: {} (ret={})", es, ret_val.display()),
+                        &ens_env,
+                    );
+                    return Err(RuntimeFault::EnsuresViolated(es));
                 }
             }
+        }
+        if self.world.trace_enabled {
+            self.world.record_trace(
+                f.span.line,
+                "return",
+                format!("fn {} => {}", name, ret_val.display()),
+                &env,
+            );
         }
 
         // Write back `mut` parameters (Mutable Value Semantics inout!)
@@ -301,12 +365,30 @@ impl<'a> Interpreter<'a> {
         for stmt in &blk.stmts {
             self.tick()?;
             match stmt {
-                Stmt::Let { name, value, .. } => {
+                Stmt::Let {
+                    name, value, span, ..
+                } => {
                     let v = self.eval_expr(value, env, None, None)?;
+                    let v_disp = if self.world.trace_enabled {
+                        v.display()
+                    } else {
+                        String::new()
+                    };
                     env.insert(name.clone(), v);
+                    if self.world.trace_enabled {
+                        self.world.record_trace(
+                            span.line,
+                            "let",
+                            format!("{} = {}", name, v_disp),
+                            env,
+                        );
+                    }
                 }
                 Stmt::Assign {
-                    target, op, value, ..
+                    target,
+                    op,
+                    value,
+                    span,
                 } => {
                     let rhs = self.eval_expr(value, env, None, None)?;
                     match target {
@@ -319,7 +401,20 @@ impl<'a> Interpreter<'a> {
                                 })?;
                                 apply_assign_op(&old, *op, &rhs, vname)?
                             };
+                            let v_disp = if self.world.trace_enabled {
+                                new_v.display()
+                            } else {
+                                String::new()
+                            };
                             env.insert(vname.clone(), new_v);
+                            if self.world.trace_enabled {
+                                self.world.record_trace(
+                                    span.line,
+                                    "assign",
+                                    format!("{} {} => {}", vname, op.as_str(), v_disp),
+                                    env,
+                                );
+                            }
                         }
                         LValue::Field { base, field, .. } => {
                             let label = format!("{}.{}", base, field);
@@ -373,7 +468,20 @@ impl<'a> Interpreter<'a> {
                             } else {
                                 apply_assign_op(&old_val, *op, &rhs, &label)?
                             };
+                            let v_disp = if self.world.trace_enabled {
+                                new_v.display()
+                            } else {
+                                String::new()
+                            };
                             row.insert(field.clone(), new_v);
+                            if self.world.trace_enabled {
+                                self.world.record_trace(
+                                    span.line,
+                                    "assign",
+                                    format!("{} {} => {}", label, op.as_str(), v_disp),
+                                    env,
+                                );
+                            }
                         }
                     }
                 }
@@ -397,10 +505,19 @@ impl<'a> Interpreter<'a> {
                     cond,
                     then_blk,
                     else_blk,
-                    ..
+                    span,
                 } => {
                     let c = self.eval_expr(cond, env, None, None)?;
-                    if c.as_bool() == Some(true) {
+                    let taken = c.as_bool() == Some(true);
+                    if self.world.trace_enabled {
+                        self.world.record_trace(
+                            span.line,
+                            "branch",
+                            format!("if ({}) => {}", fmt::format_expr(cond), taken),
+                            env,
+                        );
+                    }
+                    if taken {
                         if let ControlFlow::Return(v) = self.exec_block(then_blk, env)? {
                             return Ok(ControlFlow::Return(v));
                         }
@@ -410,9 +527,19 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-                Stmt::While { cond, body, .. } => {
+                Stmt::While {
+                    cond, body, span, ..
+                } => {
                     while self.eval_expr(cond, env, None, None)?.as_bool() == Some(true) {
                         self.tick()?;
+                        if self.world.trace_enabled {
+                            self.world.record_trace(
+                                span.line,
+                                "while",
+                                format!("loop ({}) => true", fmt::format_expr(cond)),
+                                env,
+                            );
+                        }
                         if let ControlFlow::Return(v) = self.exec_block(body, env)? {
                             return Ok(ControlFlow::Return(v));
                         }
@@ -1183,6 +1310,78 @@ impl<'a> Interpreter<'a> {
                             let a = (((i + k) % 7) as f32) * 0.25f32;
                             let b = (((k + 2 * j) % 5) as f32) * 0.25f32;
                             acc += a * b;
+                        }
+                        let v = acc - 0.5f32;
+                        if v > 0.0f32 {
+                            sum += v as f64;
+                        }
+                    }
+                }
+                Ok(Value::F64(sum))
+            }
+            ("Gpu", "matmul_f16_gelu") => {
+                let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                let gelu = |x: f32| -> f32 {
+                    let u = (0.797_884_6_f32 * (x + 0.044715f32 * x * x * x)).clamp(-10.0, 10.0);
+                    0.5 * x * (1.0 + u.tanh())
+                };
+                let mut sum = 0.0f64;
+                for i in 0..n {
+                    for j in 0..n {
+                        let mut acc = 0.0f32;
+                        for k in 0..n {
+                            let a = (((i + k) % 7) as f32) * 0.25f32;
+                            let b = (((k + 2 * j) % 5) as f32) * 0.25f32;
+                            acc += a * b;
+                        }
+                        sum += gelu(acc * 0.05 - 1.0) as f64;
+                    }
+                }
+                Ok(Value::F64(sum))
+            }
+            ("Gpu", "rmsnorm") => {
+                let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                if n == 0 {
+                    return Ok(Value::F64(0.0));
+                }
+                let mut sq_sum = 0.0f64;
+                for i in 0..n {
+                    let v = ((i % 13) + 1) as f64 * 0.25;
+                    sq_sum += v * v;
+                }
+                let inv_rms = 1.0 / (sq_sum / (n as f64) + 1e-5).sqrt();
+                let mut sum = 0.0f64;
+                for i in 0..n {
+                    let v = ((i % 13) + 1) as f64 * 0.25;
+                    sum += v * inv_rms;
+                }
+                Ok(Value::F64(sum))
+            }
+            ("Gpu", "mlp_f16") => {
+                let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                let gelu = |x: f32| -> f32 {
+                    let u = (0.797_884_6_f32 * (x + 0.044715f32 * x * x * x)).clamp(-10.0, 10.0);
+                    0.5 * x * (1.0 + u.tanh())
+                };
+                let mut h = vec![0.0f32; n * n];
+                for i in 0..n {
+                    for j in 0..n {
+                        let mut acc = 0.0f32;
+                        for k in 0..n {
+                            let a = (((i + k) % 7) as f32) * 0.25f32;
+                            let b = (((k + 2 * j) % 5) as f32) * 0.25f32;
+                            acc += a * b;
+                        }
+                        h[i * n + j] = (gelu(acc * 0.05 - 1.0) * 0.5).clamp(-32.0, 32.0);
+                    }
+                }
+                let mut sum = 0.0f64;
+                for i in 0..n {
+                    for j in 0..n {
+                        let mut acc = 0.0f32;
+                        for k in 0..n {
+                            let b = (((k + 2 * j) % 5) as f32) * 0.25f32;
+                            acc += h[i * n + k] * b;
                         }
                         let v = acc - 0.5f32;
                         if v > 0.0f32 {
