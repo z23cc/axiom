@@ -1421,6 +1421,11 @@ impl<'a> SmtBuilder<'a> {
 }
 
 pub fn verify_module(m: &Module) -> Vec<FnVerification> {
+    if crate::opt::generic_types::has_generic_adts(m) {
+        let mut mono_mod = m.clone();
+        crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
+        return verify_module(&mono_mod);
+    }
     let mut structs = BTreeMap::new();
     let mut tables = BTreeMap::new();
     let mut typestates = BTreeMap::new();

@@ -42,7 +42,7 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v1.9 — Apex Singularity: Pure-Axiom Q4_0 LLM Stack (355+ GB/s Metal 3), Multi-Tensor GGUF, Concurrent HttpRouter, Z3 Bounds Elision & Termination Proofs, Zero-LLVM NEON/SSE2 SIMD, `axiom ship` & Self-Certified Bootstrap
+        "Axiom v2.0 — Foundation Singularity: Zero-Leak Deterministic MVS Auto-Drop + TLS Allocator Telemetry, Generic ADTs (`Pair<A,B>`, `Option<T>`, `Result<T,E>`), Data-Oriented SoA `Vec<Struct>`, Collision-Free `mod::sym` Namespaces, Dynamic `HttpRouter.route_fn`, Native Q4_0 GGUF KV + BPE Tokenizer, Shared Linear-Scan Regalloc (ARM64 + x86_64) & 100% Self-Hosted Fixed-Point Bootstrap
 
 USAGE:
   axiom ship         <spec.ax> [-o out] [--iters 50000] [--fast] [--write] [--json] (Spec -> Synth -> Z3 -> Fuzz-Heal -> Certified Binary)

@@ -1669,6 +1669,21 @@ fn emit_method_call(src: str, fn_id: u64, nid: u64) -> u64
         acur = ListItems[acur].next;
     }
 
+    // `Mem.*` (v2.0 Real Heap Allocator Telemetry)
+    if Str.eq_slice(src, rs, rl, "Mem") {
+        let out = next_tmp();
+        if Str.eq_slice(src, ms, ml, "live_allocs") {
+            Out.str("  %t");
+            Out.u64(out);
+            Out.str(" = call i64 @axiom_mem_live_allocs()\n");
+            return out;
+        }
+        Out.str("  %t");
+        Out.u64(out);
+        Out.str(" = call i64 @axiom_mem_freed_allocs()\n");
+        return out;
+    }
+
     // `Str.*`
     if Str.eq_slice(src, rs, rl, "Str") {
         let a0 = CallTmps[head].tmp_id;
@@ -2776,6 +2791,10 @@ fn emit_llvm_module(src: str) -> u64
     Out.str("declare void @axiom_out_append_cert(ptr, i64)\n");
     Out.str("declare void @axiom_arena_enter()\n");
     Out.str("declare void @axiom_arena_exit()\n");
+    Out.str("declare i64 @axiom_mem_live_allocs()\n");
+    Out.str("declare i64 @axiom_mem_freed_allocs()\n");
+    Out.str("declare void @axiom_vec_drop(ptr)\n");
+    Out.str("declare void @axiom_map_drop(ptr)\n");
     Out.str("declare i64 @axiom_out_len()\n");
     Out.str("declare i8 @axiom_out_write_file(ptr)\n");
     Out.str("declare i8 @axiom_out_write_exec_file(ptr)\n");

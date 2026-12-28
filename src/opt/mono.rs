@@ -11,15 +11,22 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct MonoStats {
     pub effect_handlers_inlined: usize,
     pub generic_instances_created: usize,
+    pub generic_types_monomorphized: usize,
+    pub soa_vecs_lowered: usize,
     pub closures_inlined: usize,
     pub refinement_types_lowered: usize,
     pub comptime_exprs_folded: usize,
     pub trait_methods_monomorphized: usize,
     pub bounds_checks_elided: usize,
+    pub auto_drops_inserted: usize,
 }
 
 pub fn specialize_module(m: &mut Module) -> MonoStats {
-    let mut stats = MonoStats::default();
+    let mut stats = MonoStats {
+        generic_types_monomorphized: crate::opt::generic_types::monomorphize_generic_types(m),
+        soa_vecs_lowered: crate::opt::generic_types::lower_soa_struct_vecs(m),
+        ..Default::default()
+    };
     lower_refinement_types(m, &mut stats);
     lower_ergonomics_and_bounds(m, &mut stats);
     monomorphize_traits_and_impls(m, &mut stats);
@@ -27,6 +34,7 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
     monomorphize_generics(m, &mut stats);
     defunctionalize_vec_closures(m, &mut stats);
     eval_comptime_exprs(m, &mut stats);
+    stats.auto_drops_inserted = crate::opt::drop_pass::insert_deterministic_drops(m);
     stats
 }
 

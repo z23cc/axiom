@@ -100,33 +100,7 @@ fn load_file_recursive(
 }
 
 fn merge_modules(entry: &str, files: &BTreeMap<String, (PathBuf, String, Module)>) -> Module {
-    let mut items = Vec::new();
-    let mut seen_names = BTreeSet::new();
-    // Deterministic dependency order: imported modules first, entry module last
-    for (mname, (_, _, m)) in files {
-        if mname == entry {
-            continue;
-        }
-        for it in &m.items {
-            let iname = item_name(it);
-            if seen_names.insert(iname) {
-                items.push(it.clone());
-            }
-        }
-    }
-    if let Some((_, _, m)) = files.get(entry) {
-        for it in &m.items {
-            let iname = item_name(it);
-            if seen_names.insert(iname) {
-                items.push(it.clone());
-            }
-        }
-    }
-    Module {
-        name: entry.to_string(),
-        imports: Vec::new(),
-        items,
-    }
+    crate::frontend::namespaces::merge_namespaced_modules(entry, files)
 }
 
 pub fn item_name(it: &Item) -> String {

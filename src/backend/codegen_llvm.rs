@@ -256,12 +256,31 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare ptr @axiom_tensor_silu(ptr)\n");
     header.push_str("declare ptr @axiom_tensor_rope(ptr, i64)\n");
     header.push_str("declare i64 @axiom_tensor_argmax(ptr)\n");
+    header.push_str("declare i64 @axiom_mem_live_allocs()\n");
+    header.push_str("declare i64 @axiom_mem_freed_allocs()\n");
+    header.push_str("declare void @axiom_vec_drop(ptr)\n");
+    header.push_str("declare void @axiom_map_drop(ptr)\n");
+    header.push_str("declare void @axiom_smap_drop(ptr)\n");
+    header.push_str("declare void @axiom_chan_drop(ptr)\n");
+    header.push_str("declare void @axiom_tensor_drop(ptr)\n");
+    header.push_str("declare void @axiom_kv_drop(ptr)\n");
+    header.push_str("declare void @axiom_gguf_drop(ptr)\n");
+    header.push_str("declare void @axiom_http_router_drop(ptr)\n");
     header.push_str("declare ptr @axiom_gguf_new()\n");
     header.push_str("declare void @axiom_gguf_add_tensor(ptr, ptr, ptr)\n");
+    header.push_str("declare void @axiom_gguf_add_q4_tensor(ptr, ptr, ptr)\n");
+    header.push_str("declare void @axiom_gguf_set_meta_u64(ptr, ptr, i64)\n");
+    header.push_str("declare i64 @axiom_gguf_get_meta_u64(ptr, ptr)\n");
     header.push_str("declare i64 @axiom_gguf_save(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_gguf_open(ptr)\n");
     header.push_str("declare i64 @axiom_gguf_count(ptr)\n");
     header.push_str("declare ptr @axiom_gguf_get_tensor(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_tokenizer_new()\n");
+    header.push_str("declare void @axiom_tokenizer_drop(ptr)\n");
+    header.push_str("declare i64 @axiom_tokenizer_add_token(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_tokenizer_vocab_size(ptr)\n");
+    header.push_str("declare ptr @axiom_tokenizer_encode(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_tokenizer_decode(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_kv_new(i64, i64)\n");
     header.push_str("declare void @axiom_kv_append(ptr, ptr, ptr)\n");
     header.push_str("declare i64 @axiom_kv_len(ptr)\n");
@@ -272,6 +291,7 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare ptr @axiom_http_router_new()\n");
     header.push_str("declare void @axiom_http_router_route(ptr, ptr, ptr)\n");
     header.push_str("declare void @axiom_http_router_route_method(ptr, ptr, ptr, ptr)\n");
+    header.push_str("declare void @axiom_http_router_route_fn(ptr, ptr, ptr, ptr)\n");
     header.push_str("declare i64 @axiom_http_router_serve(ptr, i64)\n");
     header.push_str("declare ptr @axiom_u64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_i64_to_str(i64)\n");
@@ -554,6 +574,7 @@ impl LlvmCodegen {
                         | "KvCache"
                         | "HttpRouter"
                         | "Gguf"
+                        | "Tokenizer"
                 ) {
                     "ptr".into()
                 } else if self.structs.contains_key(n) {
@@ -2605,6 +2626,30 @@ impl LlvmCodegen {
                         ty: TypeExpr::U64,
                     })
                 }
+                ("Mem", "live_allocs") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @axiom_mem_live_allocs()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Mem", "freed_allocs") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @axiom_mem_freed_allocs()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Tokenizer", "new") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @axiom_tokenizer_new()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Tokenizer".into()),
+                    })
+                }
                 ("Console", "print") => {
                     for (idx, a) in args.iter().enumerate() {
                         if idx > 0 {
@@ -2860,6 +2905,35 @@ impl LlvmCodegen {
                            call void @axiom_gpu_run_custom_msl2(ptr {}, ptr {}, i64 {}, i64 {}, ptr {}, ptr {}, ptr @axiom_fn_{})\n",
                         ptr_a, tbl, col_a, ptr_b, tbl, col_b, len, tbl, ptr_a, ptr_b, len, arg1_reg, msl_sym, kname_sym, gpu_fn_name
                     ));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                _ if method == "__drop" && env.contains_key(receiver) => {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let sym = match &env[receiver].ty {
+                        TypeExpr::Named(n) => match n.as_str() {
+                            "Vec" | "Vec<f64>" | "Vec<str>" => Some("axiom_vec_drop"),
+                            "Map" => Some("axiom_map_drop"),
+                            "Map<str,u64>" | "Map<str, u64>" | "StrMap" => Some("axiom_smap_drop"),
+                            "Channel" => Some("axiom_chan_drop"),
+                            "Tensor" => Some("axiom_tensor_drop"),
+                            "KvCache" => Some("axiom_kv_drop"),
+                            "Gguf" => Some("axiom_gguf_drop"),
+                            "HttpRouter" => Some("axiom_http_router_drop"),
+                            "Tokenizer" => Some("axiom_tokenizer_drop"),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(dsym) = sym {
+                        let h = self.tmp();
+                        ir.push_str(&format!(
+                            "  {} = load ptr, ptr {}\n  call void @{}(ptr {})\n",
+                            h, slot_ptr, dsym, h
+                        ));
+                    }
                     Ok(LlvmVal {
                         reg: "0".into(),
                         ty: TypeExpr::Unit,
@@ -3615,6 +3689,27 @@ impl LlvmCodegen {
                                 ty: TypeExpr::Unit,
                             })
                         }
+                        "route_fn" => {
+                            let m = self.emit_expr(&args[0].expr, env, ir)?;
+                            let path = self.emit_expr(&args[1].expr, env, ir)?;
+                            let fn_name = match &args[2].expr {
+                                Expr::Var(n, _) => n.clone(),
+                                _ => {
+                                    return Err(
+                                        "codegen: HttpRouter.route_fn expects a function name"
+                                            .into(),
+                                    )
+                                }
+                            };
+                            ir.push_str(&format!(
+                                "  call void @axiom_http_router_route_fn(ptr {}, ptr {}, ptr {}, ptr @axiom_fn_{})\n",
+                                h, m.reg, path.reg, fn_name
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
                         "serve" => {
                             let port = self.emit_expr(&args[0].expr, env, ir)?;
                             let out = self.tmp();
@@ -3648,6 +3743,42 @@ impl LlvmCodegen {
                             Ok(LlvmVal {
                                 reg: "0".into(),
                                 ty: TypeExpr::Unit,
+                            })
+                        }
+                        "add_q4_tensor" => {
+                            let nm = self.emit_expr(&args[0].expr, env, ir)?;
+                            let tp = self.emit_expr(&args[1].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_gguf_add_q4_tensor(ptr {}, ptr {}, ptr {})\n",
+                                h, nm.reg, tp.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "set_meta_u64" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let v = self.emit_expr(&args[1].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_gguf_set_meta_u64(ptr {}, ptr {}, i64 {})\n",
+                                h, k.reg, v.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "get_meta_u64" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_gguf_get_meta_u64(ptr {}, ptr {})\n",
+                                out, h, k.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
                             })
                         }
                         "save" => {
@@ -3687,6 +3818,64 @@ impl LlvmCodegen {
                             })
                         }
                         _ => Err(format!("codegen: unknown Gguf method '{}'", method)),
+                    }
+                }
+                _ if env
+                    .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("Tokenizer".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "add_token" => {
+                            let piece = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_tokenizer_add_token(ptr {}, ptr {})\n",
+                                out, h, piece.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "vocab_size" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_tokenizer_vocab_size(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "encode" => {
+                            let text = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_tokenizer_encode(ptr {}, ptr {})\n",
+                                out, h, text.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Named("Vec".into()),
+                            })
+                        }
+                        "decode" => {
+                            let ids = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_tokenizer_decode(ptr {}, ptr {})\n",
+                                out, h, ids.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Str,
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown Tokenizer method '{}'", method)),
                     }
                 }
                 _ => Err(format!(

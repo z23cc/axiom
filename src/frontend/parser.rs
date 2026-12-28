@@ -94,6 +94,84 @@ impl Parser {
         }
     }
 
+    fn expect_gt(&mut self) -> Result<(), ParseError> {
+        if self.eat(&TokenKind::Gt) {
+            return Ok(());
+        }
+        if self.check(&TokenKind::Shr) {
+            // Split `>>` into two `>` tokens for nested generics like `Box<Option<u64>>`
+            self.tokens[self.pos].kind = TokenKind::Gt;
+            return Ok(());
+        }
+        Err(ParseError {
+            message: format!("expected '>', found {:?}", self.peek().kind),
+            span: self.peek().span,
+        })
+    }
+
+    fn parse_type_params_opt(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut type_params = Vec::new();
+        if self.eat(&TokenKind::Lt) {
+            while !self.check(&TokenKind::Gt)
+                && !self.check(&TokenKind::Shr)
+                && !self.check(&TokenKind::Eof)
+            {
+                let (tp, _) = self.expect_ident("type parameter")?;
+                type_params.push(tp);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_gt()?;
+        }
+        Ok(type_params)
+    }
+
+    /// Speculatively parse `<T1, T2, ...>` only when followed by `{` or `.`
+    /// (for generic struct literals, generic enum variants, and `Vec<Point>.new()`).
+    fn try_parse_expr_type_args(&mut self) -> Option<String> {
+        if !self.check(&TokenKind::Lt) {
+            return None;
+        }
+        let saved_pos = self.pos;
+        let saved_tokens = self.tokens[saved_pos..].to_vec();
+        self.bump(); // consume `<`
+        let mut args = Vec::new();
+        loop {
+            match self.parse_type() {
+                Ok(t) => args.push(t),
+                Err(_) => {
+                    self.tokens.truncate(saved_pos);
+                    self.tokens.extend(saved_tokens);
+                    self.pos = saved_pos;
+                    return None;
+                }
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        if self.expect_gt().is_err() {
+            self.tokens.truncate(saved_pos);
+            self.tokens.extend(saved_tokens);
+            self.pos = saved_pos;
+            return None;
+        }
+        if self.check(&TokenKind::LBrace) || self.check(&TokenKind::Dot) {
+            let joined = args
+                .iter()
+                .map(|t| t.display())
+                .collect::<Vec<_>>()
+                .join(",");
+            Some(joined)
+        } else {
+            self.tokens.truncate(saved_pos);
+            self.tokens.extend(saved_tokens);
+            self.pos = saved_pos;
+            None
+        }
+    }
+
     fn expect_ident(&mut self, label: &str) -> Result<(String, Span), ParseError> {
         let tok = self.peek().clone();
         match tok.kind {
@@ -420,8 +498,14 @@ impl Parser {
     fn parse_struct(&mut self) -> Result<StructDef, ParseError> {
         let span = self.expect(&TokenKind::Struct, "'struct'")?.span;
         let (name, _) = self.expect_ident("struct name")?;
+        let type_params = self.parse_type_params_opt()?;
         let fields = self.parse_fields()?;
-        Ok(StructDef { name, fields, span })
+        Ok(StructDef {
+            name,
+            type_params,
+            fields,
+            span,
+        })
     }
 
     fn parse_table(&mut self, tier: Tier, durable: bool) -> Result<TableDef, ParseError> {
@@ -448,6 +532,7 @@ impl Parser {
         } else {
             "enum name"
         })?;
+        let type_params = self.parse_type_params_opt()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut variants = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
@@ -467,6 +552,7 @@ impl Parser {
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(TypestateDef {
             name,
+            type_params,
             is_linear,
             variants,
             span,
@@ -552,7 +638,11 @@ impl Parser {
     }
 
     fn parse_single_type(&mut self) -> Result<TypeExpr, ParseError> {
-        let (name, _span) = self.expect_ident("type name")?;
+        let (mut name, _span) = self.expect_ident("type name")?;
+        if self.eat(&TokenKind::ColonColon) {
+            let (sub, _) = self.expect_ident("qualified type name")?;
+            name = format!("{}::{}", name, sub);
+        }
         match name.as_str() {
             "i64" => Ok(TypeExpr::I64),
             "u64" => Ok(TypeExpr::U64),
@@ -563,7 +653,7 @@ impl Parser {
             "Key" => {
                 self.expect(&TokenKind::Lt, "'<'")?;
                 let (tbl, _) = self.expect_ident("table name")?;
-                self.expect(&TokenKind::Gt, "'>'")?;
+                self.expect_gt()?;
                 Ok(TypeExpr::Key(tbl))
             }
             "Secret" => {
@@ -571,19 +661,19 @@ impl Parser {
                 let (owner, _) = self.expect_ident("owner label")?;
                 self.expect(&TokenKind::Comma, "','")?;
                 let inner = self.parse_type()?;
-                self.expect(&TokenKind::Gt, "'>'")?;
+                self.expect_gt()?;
                 Ok(TypeExpr::Secret(owner, Box::new(inner)))
             }
             "Tainted" => {
                 self.expect(&TokenKind::Lt, "'<'")?;
                 let inner = self.parse_type()?;
-                self.expect(&TokenKind::Gt, "'>'")?;
+                self.expect_gt()?;
                 Ok(TypeExpr::Tainted(Box::new(inner)))
             }
             "Vec" => {
                 if self.eat(&TokenKind::Lt) {
                     let inner = self.parse_type()?;
-                    self.expect(&TokenKind::Gt, "'>'")?;
+                    self.expect_gt()?;
                     if inner == TypeExpr::U64 {
                         Ok(TypeExpr::Named("Vec".into()))
                     } else {
@@ -598,7 +688,7 @@ impl Parser {
                     let k = self.parse_type()?;
                     self.expect(&TokenKind::Comma, "','")?;
                     let v = self.parse_type()?;
-                    self.expect(&TokenKind::Gt, "'>'")?;
+                    self.expect_gt()?;
                     if k == TypeExpr::U64 && v == TypeExpr::U64 {
                         Ok(TypeExpr::Named("Map".into()))
                     } else {
@@ -614,9 +704,27 @@ impl Parser {
             }
             _ => {
                 if self.eat(&TokenKind::Lt) {
-                    let (variant, _) = self.expect_ident("typestate variant")?;
-                    self.expect(&TokenKind::Gt, "'>'")?;
-                    Ok(TypeExpr::Typestate(name, variant))
+                    let mut args = Vec::new();
+                    loop {
+                        args.push(self.parse_type()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_gt()?;
+                    if args.len() == 1 {
+                        if let TypeExpr::Named(ref single) = args[0] {
+                            if !single.contains('<') && !single.contains("::") {
+                                return Ok(TypeExpr::Typestate(name, single.clone()));
+                            }
+                        }
+                    }
+                    let joined = args
+                        .iter()
+                        .map(|t| t.display())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    Ok(TypeExpr::Named(format!("{}<{}>", name, joined)))
                 } else {
                     Ok(TypeExpr::Named(name))
                 }
@@ -1324,7 +1432,8 @@ impl Parser {
                 }
                 // Check VariantLit: `Payment.Settled { ... }` or unit enum variant `Shape.Empty`
                 if let Expr::Var(ref base_name, bspan) = expr {
-                    let upper_base = base_name
+                    let last_seg = base_name.rsplit("::").next().unwrap_or(base_name);
+                    let upper_base = last_seg
                         .chars()
                         .next()
                         .map(|c| c.is_uppercase())
@@ -1576,8 +1685,25 @@ impl Parser {
                     span: tok.span,
                 })
             }
-            TokenKind::Ident(name) => {
+            TokenKind::Ident(mut name) => {
                 self.bump();
+                if self.eat(&TokenKind::ColonColon) {
+                    let (sub, _) = self.expect_ident("qualified symbol name")?;
+                    name = format!("{}::{}", name, sub);
+                }
+                let is_upper_head = name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&name)
+                    .chars()
+                    .next()
+                    .map(|c| c.is_uppercase())
+                    .unwrap_or(false);
+                if is_upper_head && self.check(&TokenKind::Lt) {
+                    if let Some(targs) = self.try_parse_expr_type_args() {
+                        name = format!("{}<{}>", name, targs);
+                    }
+                }
                 if name == "comptime" && self.check(&TokenKind::LParen) {
                     self.bump();
                     let inner = self.parse_expr()?;
@@ -1609,15 +1735,8 @@ impl Parser {
                         span: tok.span,
                     });
                 }
-                // Struct literal: CapitalizedIdent { field: val, ... }
-                if self.check(&TokenKind::LBrace)
-                    && name
-                        .chars()
-                        .next()
-                        .map(|c| c.is_uppercase())
-                        .unwrap_or(false)
-                    && self.looks_like_struct_lit()
-                {
+                // Struct literal: CapitalizedIdent { field: val, ... } or Pair<u64, f64> { ... }
+                if self.check(&TokenKind::LBrace) && is_upper_head && self.looks_like_struct_lit() {
                     let fields = self.parse_struct_field_inits()?;
                     return Ok(Expr::StructLit {
                         name,
@@ -1732,15 +1851,43 @@ impl Parser {
                 self.bump();
                 Ok(Pattern::Bool(false))
             }
-            TokenKind::Ident(ts) => {
+            TokenKind::Ident(mut ts) => {
                 self.bump();
+                if self.eat(&TokenKind::ColonColon) {
+                    let (sub, _) = self.expect_ident("qualified enum/typestate name")?;
+                    ts = format!("{}::{}", ts, sub);
+                }
                 if self.check(&TokenKind::If) || self.check(&TokenKind::FatArrow) {
                     return Ok(Pattern::Bind(ts));
                 }
                 let variant = if self.eat(&TokenKind::Lt) {
-                    let (v, _) = self.expect_ident("state variant")?;
-                    self.expect(&TokenKind::Gt, "'>'")?;
-                    v
+                    let mut targs = Vec::new();
+                    loop {
+                        targs.push(self.parse_type()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_gt()?;
+                    if self.eat(&TokenKind::Dot) {
+                        let joined = targs
+                            .iter()
+                            .map(|t| t.display())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        ts = format!("{}<{}>", ts, joined);
+                        let (v, _) = self.expect_ident("enum variant")?;
+                        v
+                    } else {
+                        if targs.len() != 1 {
+                            return Err(ParseError {
+                                message: "expected '.' after generic type arguments in pattern"
+                                    .into(),
+                                span: self.peek().span,
+                            });
+                        }
+                        targs[0].display()
+                    }
                 } else {
                     self.expect(&TokenKind::Dot, "'<' or '.'")?;
                     let (v, _) = self.expect_ident("enum variant")?;

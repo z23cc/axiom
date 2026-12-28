@@ -2201,7 +2201,7 @@ fn v13_ologn_matrix_fast_pow_step_s_madd_csel_disk_cache_and_metal_f16_relu() {
     assert!(r2.fn_cache_hits >= 5, "got {}", r2.fn_cache_hits);
     assert!(
         std::env::temp_dir()
-            .join("axiom_v19_a64_fn_cache.bin")
+            .join("axiom_v20_a64_fn_cache.bin")
             .exists(),
         "expected persistent disk fn machine-code cache"
     );
@@ -4954,4 +4954,607 @@ fn main() -> u64 {
     ] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+#[test]
+fn v20_zero_leak_deterministic_mvs_auto_drop_across_10000_iters_llvm_and_jit() {
+    let src = r#"module v20_zero_leak
+fn burn_allocs(iters: u64) -> u64 {
+    let mut total: u64 = 0;
+    for i in 0..iters {
+        let mut v = Vec.new();
+        v.push(i);
+        v.push(i + 1);
+        let mut m = Map.new();
+        m.set(7, v[0] + v[1]);
+        let t = Tensor.fill(2, 2, 1.0);
+        if t.sum() > 3.5 {
+            total = total + m.get(7);
+        }
+    }
+    total
+}
+
+fn main() -> u64 {
+    let live0: u64 = Mem.live_allocs();
+    let freed0: u64 = Mem.freed_allocs();
+    let total: u64 = burn_allocs(10000);
+    let live1: u64 = Mem.live_allocs();
+    let freed1: u64 = Mem.freed_allocs();
+    let zero_leak: u64 = if live1 == live0 { 1000 } else { 0 };
+    let freed_ok: u64 = if freed1 >= freed0 + 30000 { 200 } else { 0 };
+    let sum_ok: u64 = if total == 100000000 { 34 } else { 0 };
+    zero_leak + freed_ok + sum_ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v20_zero_leak");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v20_zero_leak Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v20_zero_leak");
+    let mut m_spec = m.clone();
+    let mstats = specialize_module(&mut m_spec);
+    assert!(
+        mstats.auto_drops_inserted >= 3,
+        "expected >= 3 deterministic MVS auto-drops inserted, got {:?}",
+        mstats
+    );
+
+    // 1. LLVM Native binary: 30,000 real heap allocations, ZERO leaks!
+    let bin = std::env::temp_dir().join("axiom_v20_zero_leak_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v20_zero_leak");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v20_zero_leak");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 1234"),
+        "expected ZERO-LEAK [Axiom Native] 1234:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 2. Zero-LLVM `--jit`: both ARM64 & x86_64 emit deterministic drops, live JIT verifies 0 leaks!
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("compile v20_zero_leak x86_64 JIT");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v20_zero_leak");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(1234));
+}
+
+#[test]
+fn v20_generic_struct_enum_option_result_and_soa_vec_struct_zero_cost() {
+    // 1. Exhaustiveness check MUST catch missing variant on generic `enum Option<T>`!
+    let bad_src = r#"module v20_bad_opt
+enum Option<T> {
+    Some { val: T },
+    None,
+}
+fn bad(o: Option<u64>) -> u64 {
+    match o {
+        Option<u64>.Some(s) => s.val,
+    }
+}
+"#;
+    let bad_rep = acp::analyze_source(bad_src).expect("analyze bad_opt");
+    assert!(
+        bad_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MATCH_NON_EXHAUSTIVE"),
+        "expected MATCH_NON_EXHAUSTIVE on generic Option<u64>: {:?}",
+        bad_rep.tier0.diagnostics
+    );
+
+    // 2. Full generic ADTs (`Pair<A,B>`, `Option<T>`, `Result<T,E>`) + SoA `Vec<Point>`
+    let src = r#"module v20_generics_soa
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+enum Option<T> {
+    Some { val: T },
+    None,
+}
+
+enum Result<T, E> {
+    Ok { val: T },
+    Err { err: E },
+}
+
+struct Point {
+    x: u64,
+    y: f64,
+    active: bool,
+}
+
+fn eval_opt(o: Option<u64>) -> u64 {
+    match o {
+        Option<u64>.Some(s) => s.val,
+        Option<u64>.None => 100,
+    }
+}
+
+fn eval_res(r: Result<u64, u64>) -> u64 {
+    match r {
+        Result<u64, u64>.Ok(ok) => ok.val,
+        Result<u64, u64>.Err(e) => e.err,
+    }
+}
+
+fn main() -> u64 {
+    let p: Pair<u64, f64> = Pair<u64, f64> { first: 30, second: 4.5 };
+    let o1: Option<u64> = Option<u64>.Some { val: p.first + 12 };
+    let o2: Option<u64> = Option<u64>.None;
+    let r1: Result<u64, u64> = Result<u64, u64>.Ok { val: eval_opt(o1) + eval_opt(o2) };
+    let r2: Result<u64, u64> = Result<u64, u64>.Err { err: 7 };
+    let adt_sum: u64 = eval_res(r1) + eval_res(r2); // 142 + 7 = 149
+
+    let mut pts: Vec<Point> = Vec<Point>.new();
+    pts.push(Point { x: 10, y: 1.5, active: true });
+    pts.push(Point { x: 20, y: 2.5, active: false });
+    pts.push(Point { x: 30, y: 3.5, active: true });
+    pts[1] = Point { x: 25, y: 2.0, active: true };
+
+    let mut active_x: u64 = 0;
+    let mut y_acc: f64 = 0.0;
+    for pt in pts {
+        if pt.active {
+            active_x = active_x + pt.x;
+        }
+        y_acc = y_acc + pt.y;
+    }
+    let col_proj: u64 = pts[2].x; // SoA column projection!
+    let y_ok: u64 = if y_acc > 6.9 && y_acc < 7.1 && p.second > 4.4 { 1000 } else { 0 };
+    // 149 + 65 + 30 + 1000 = 1244
+    adt_sum + active_x + col_proj + y_ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v20_generics_soa");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v20_generics_soa Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v20_generics_soa");
+    let mut m_spec = m.clone();
+    let mstats = specialize_module(&mut m_spec);
+    assert!(
+        mstats.generic_types_monomorphized >= 3 && mstats.soa_vecs_lowered >= 1,
+        "expected generic types monomorphized & SoA Vec lowered: {:?}",
+        mstats
+    );
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(1244)
+    );
+
+    // 2. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v20_generics_soa_bin");
+    let built =
+        compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v20_generics_soa");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v20_generics_soa");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 1244"),
+        "unexpected v20_generics_soa LLVM stdout:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM JIT (ARM64 + x86_64)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v20_generics_soa");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v20_generics_soa");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(1244));
+}
+
+#[test]
+fn v20_multifile_module_namespaces_collision_free_mod_colon_sym() {
+    let dir = std::env::temp_dir().join("axiom_v20_namespaces_ws");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp ws dir");
+
+    std::fs::write(
+        dir.join("billing.ax"),
+        r#"module billing
+struct Record {
+    amount: u64,
+}
+fn compute(x: u64) -> u64
+    requires { x < 10000 }
+{
+    let r: Record = Record { amount: x * 2 };
+    r.amount
+}
+"#,
+    )
+    .expect("write billing.ax");
+
+    std::fs::write(
+        dir.join("analytics.ax"),
+        r#"module analytics
+struct Record {
+    score: u64,
+}
+fn compute(x: u64) -> u64
+    requires { x < 10000 }
+{
+    let r: Record = Record { score: x + 100 };
+    r.score
+}
+"#,
+    )
+    .expect("write analytics.ax");
+
+    std::fs::write(
+        dir.join("main.ax"),
+        r#"module main
+import billing;
+import analytics;
+
+fn main() -> u64 {
+    let a: u64 = billing::compute(21);
+    let b: u64 = analytics::compute(21);
+    let br: billing::Record = billing::Record { amount: a };
+    let ar: analytics::Record = analytics::Record { score: b };
+    br.amount + ar.score
+}
+"#,
+    )
+    .expect("write main.ax");
+
+    let ws = axiom::workspace::load_workspace(&dir.join("main.ax")).expect("load namespaced ws");
+    let chk = axiom::check::check_module(&ws.merged);
+    assert!(
+        !chk.has_errors(),
+        "namespaced workspace Tier 0 errors: {:?}",
+        chk.diagnostics
+    );
+
+    // Z3 formal proof across colliding modules!
+    let verifs = axiom::smt::verify_module(&ws.merged);
+    assert!(
+        verifs
+            .iter()
+            .all(|v| v.status != axiom::smt::VerifyStatus::ProofFailed),
+        "unexpected Z3 failure on namespaced ws: {:?}",
+        verifs
+    );
+
+    // 1. Interpreter -> 42 + 121 = 163
+    let mut interp = Interpreter::new(&ws.merged, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(163)
+    );
+
+    // 2. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v20_namespaces_bin");
+    let built =
+        compile_to_native(&ws.merged, &BTreeSet::new(), &bin, false).expect("build v20_namespaces");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v20_namespaces");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("[Axiom Native] 163"));
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM JIT (ARM64 + x86_64)
+    let x64_jit = compile_to_x86_64_jit_bytes(&ws.merged).expect("x86_64 JIT v20_namespaces");
+    assert!(x64_jit.bytes.len() > 64);
+    let jit_res = jit_run_native(&ws.merged).expect("jit_run_native v20_namespaces");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(163));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v20_dynamic_fn_handler_http_router_executes_live_axiom_logic_per_request() {
+    // 1. Wrong handler signature MUST be rejected at Tier 0!
+    let bad_src = r#"module v20_bad_route_fn
+fn wrong_sig(x: u64) -> u64 { x + 1 }
+fn main() -> u64 uses { Net } {
+    let mut r = HttpRouter.new();
+    r.route_fn("GET", "/bad/:x", wrong_sig);
+    r.serve(0)
+}
+"#;
+    let bad_rep = acp::analyze_source(bad_src).expect("analyze bad_route_fn");
+    assert!(
+        bad_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "ROUTE_FN_SIGNATURE_MISMATCH"),
+        "expected ROUTE_FN_SIGNATURE_MISMATCH: {:?}",
+        bad_rep.tier0.diagnostics
+    );
+
+    // 2. Real dynamic Axiom function-callback handlers over POSIX TCP loopback!
+    let src = r#"module v20_route_fn
+fn handle_double(param: str, _body: str) -> str {
+    let n: u64 = Str.to_u64(param);
+    f"{n * 2}"
+}
+
+fn handle_post_tag(param: str, body: str) -> str {
+    let blen: u64 = Str.len(body);
+    f"{param}:{blen}"
+}
+
+fn main() -> u64 uses { Net } {
+    let mut r = HttpRouter.new();
+    r.route_fn("GET", "/double/:n", handle_double);
+    r.route_fn("POST", "/tag/:name", handle_post_tag);
+    let port: u64 = r.serve(0);
+
+    let g1: str = sanitize(Net.http_get("127.0.0.1", port, "/double/21"));
+    let g2: str = sanitize(Net.http_get("127.0.0.1", port, "/double/100"));
+    let p1: str = sanitize(Net.http_post("127.0.0.1", port, "/tag/axiom", "hello-v20"));
+
+    let ok1: u64 = if Str.eq(g1, "42") { 100 } else { 0 };
+    let ok2: u64 = if Str.eq(g2, "200") { 200 } else { 0 };
+    let ok3: u64 = if Str.eq(p1, "axiom:9") { 300 } else { 0 };
+    ok1 + ok2 + ok3
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v20_route_fn");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v20_route_fn Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v20_route_fn");
+
+    // 1. Interpreter live dynamic callback server
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(600)
+    );
+
+    // 2. LLVM Native live dynamic callback server
+    let bin = std::env::temp_dir().join("axiom_v20_route_fn_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v20_route_fn");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v20_route_fn");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 600"),
+        "unexpected v20_route_fn LLVM stdout:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM JIT (`ADR X0` on ARM64 / `LEA RAX, [RIP + rel32]` on x86_64)!
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v20_route_fn");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v20_route_fn");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(600));
+}
+
+#[test]
+fn v20_real_q4_gguf_kv_metadata_bpe_tokenizer_and_multilayer_llm_decode() {
+    let gguf_path = std::env::temp_dir().join("axiom_v20_q4_meta_llm.gguf");
+    let path_str = gguf_path.to_str().unwrap().replace('\\', "/");
+    let src = format!(
+        r#"module v20_q4_llm
+fn run_llm() -> u64 uses {{ Fs }} {{
+    let p: str = "{path}";
+    let w0_f = Tensor.fill(32, 32, 0.25);
+    let w0_q = w0_f.quantize_q4();
+    let w1_f = Tensor.fill(32, 32, 0.5);
+    let w1_q = w1_f.quantize_q4();
+
+    let mut gw = Gguf.new();
+    gw.set_meta_u64("n_layer", 2);
+    gw.set_meta_u64("vocab_size", 6);
+    gw.add_q4_tensor("blk0.w", w0_q);
+    gw.add_q4_tensor("blk1.w", w1_q);
+    let saved: bool = gw.save(p);
+
+    let gr = Gguf.open(p);
+    let nl: u64 = gr.get_meta_u64("n_layer");
+    let vs: u64 = gr.get_meta_u64("vocab_size");
+    let cnt: u64 = gr.count();
+    let l0 = gr.get_tensor("blk0.w");
+    let l1 = gr.get_tensor("blk1.w");
+
+    let mut tok = Tokenizer.new();
+    let _i0 = tok.add_token("hello");
+    let _i1 = tok.add_token("axiom");
+    let _i2 = tok.add_token("world");
+    let _i3 = tok.add_token(" ");
+    let _i4 = tok.add_token("gguf");
+    let _i5 = tok.add_token("fast");
+    let enc = tok.encode("hello axiom world");
+    let dec_all: str = tok.decode(enc);
+
+    // 2-Layer Pure-Axiom Q4_0 Forward Pass: RoPE -> KvCache -> matmul_q4 -> SiLU -> matmul_q4 -> argmax -> decode
+    let mut kv = KvCache.new(16, 32);
+    let x = Tensor.fill(1, 32, 1.0);
+    let x_rope = x.rope(0);
+    kv.append(x_rope, x_rope);
+    let attn = kv.attend(x_rope);
+    let h0 = l0.matmul_q4(attn);
+    let h0_act = h0.silu();
+    let logits = l1.matmul_q4(h0_act);
+    let next_id: u64 = logits.argmax();
+    let mut out_ids = Vec.new();
+    out_ids.push(next_id % 6);
+    let next_tok: str = tok.decode(out_ids);
+
+    let ok_gguf: u64 = if saved && nl == 2 && vs == 6 && cnt == 2 {{ 1000 }} else {{ 0 }};
+    let ok_tok: u64 = if tok.vocab_size() == 6 && enc.len() == 5 && Str.eq(dec_all, "hello axiom world") && Str.len(next_tok) > 0 {{ 200 }} else {{ 0 }};
+    let ok_dec: u64 = if next_id < 32 && logits.sum() > 0.0 {{ 34 }} else {{ 0 }};
+    ok_gguf + ok_tok + ok_dec
+}}
+
+fn main() -> u64 uses {{ Fs }} {{
+    let live0: u64 = Mem.live_allocs();
+    let res: u64 = run_llm();
+    let live1: u64 = Mem.live_allocs();
+    let leak_bonus: u64 = if live1 == live0 {{ 5000 }} else {{ 0 }};
+    res + leak_bonus
+}}
+"#,
+        path = path_str
+    );
+
+    let rep = acp::analyze_source(&src).expect("analyze v20_q4_llm");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v20_q4_llm Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(&src).expect("parse v20_q4_llm");
+
+    // 1. Interpreter (note Interpreter doesn't run auto-drop pass, so check res == 1234)
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp
+            .call_fn("run_llm", &mut [])
+            .expect("interp")
+            .as_i128(),
+        Some(1234)
+    );
+
+    // 2. LLVM Native (runs with ZERO-LEAK auto-drop -> 1234 + 5000 = 6234!)
+    let bin = std::env::temp_dir().join("axiom_v20_q4_llm_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v20_q4_llm");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v20_q4_llm");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 6234"),
+        "expected ZERO-LEAK Q4 GGUF+Tokenizer [Axiom Native] 6234:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM JIT (ARM64 + x86_64) — ZERO LEAKS across all Tensor/KvCache/Gguf/Tokenizer/Vec!
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v20_q4_llm");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v20_q4_llm");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(6234));
+
+    let _ = std::fs::remove_file(&gguf_path);
+}
+
+#[test]
+fn v20_linear_scan_register_allocator_copy_prop_and_full_v20_showcase() {
+    // 1. Verify Linear-Scan Register Allocation (16 sequential locals fit in 2 hw regs -> ZERO spills!)
+    //    AND AST Copy/Constant Propagation + Dead-Let Elimination!
+    let reg_src = r#"module v20_regalloc
+fn chain16(x: u64) -> u64 {
+    let k1: u64 = 7;
+    let k2: u64 = k1;
+    let dead_unused: u64 = k2 + 999;
+    let mut a1: u64 = x + k2;
+    let mut a2: u64 = a1 + 1;
+    let mut a3: u64 = a2 + 2;
+    let mut a4: u64 = a3 + 3;
+    let mut a5: u64 = a4 + 4;
+    let mut a6: u64 = a5 + 5;
+    let mut a7: u64 = a6 + 6;
+    let mut a8: u64 = a7 + 7;
+    let mut a9: u64 = a8 + 8;
+    let mut a10: u64 = a9 + 9;
+    let mut a11: u64 = a10 + 10;
+    let mut a12: u64 = a11 + 11;
+    let mut a13: u64 = a12 + 12;
+    let mut a14: u64 = a13 + 13;
+    let mut a15: u64 = a14 + 14;
+    let mut a16: u64 = a15 + 15;
+    a16
+}
+
+fn main() -> u64 {
+    let mut acc: u64 = 0;
+    for i in 0..10 {
+        acc = acc + chain16(i);
+    }
+    acc
+}
+"#;
+    let m_reg = parse_module(reg_src).expect("parse v20_regalloc");
+    let mut interp_reg = Interpreter::new(&m_reg, 1);
+    let expected_reg = interp_reg
+        .call_fn("main", &mut [])
+        .expect("interp v20_regalloc")
+        .as_i128()
+        .unwrap() as u64;
+    // chain16(i) = i + 7 + (1..=15 = 120) = i + 127; sum_{0..10} = 45 + 1270 = 1315
+    assert_eq!(expected_reg, 1315);
+
+    let a64_jit = compile_to_arm64_jit_words(&m_reg).expect("ARM64 JIT v20_regalloc");
+    assert!(
+        a64_jit.opt_stats.copies_propagated >= 1 && a64_jit.opt_stats.dead_lets_eliminated >= 1,
+        "expected copy-prop & dead-let elimination: {:?}",
+        a64_jit.opt_stats
+    );
+    assert!(
+        a64_jit.regalloc_reused_regs >= 10 && a64_jit.stack_spills_avoided >= 6,
+        "expected ARM64 Linear-Scan reg reuse >= 10 and spills avoided >= 6, got reused={} avoided={}",
+        a64_jit.regalloc_reused_regs,
+        a64_jit.stack_spills_avoided
+    );
+
+    let x64_jit = compile_to_x86_64_jit_bytes(&m_reg).expect("x86_64 JIT v20_regalloc");
+    assert!(
+        x64_jit.regalloc_reused_regs >= 10 && x64_jit.stack_spills_avoided >= 9,
+        "expected x86_64 Linear-Scan reg reuse >= 10 and spills avoided >= 9, got reused={} avoided={}",
+        x64_jit.regalloc_reused_regs,
+        x64_jit.stack_spills_avoided
+    );
+
+    let live_reg = jit_run_native(&m_reg).expect("jit_run_native v20_regalloc");
+    assert_eq!(
+        live_reg.value,
+        axiom::codegen_arm64::JitValue::U64(expected_reg)
+    );
+
+    // 2. Full `examples/v20_foundation_singularity.ax` Showcase End-to-End (LLVM + Zero-LLVM JIT)!
+    let showcase = include_str!("../examples/v20_foundation_singularity.ax");
+    let show_rep = acp::analyze_source(showcase).expect("analyze v20 showcase");
+    assert!(
+        !show_rep.tier0.has_errors(),
+        "v20 showcase Tier 0 errors: {:?}",
+        show_rep.tier0.diagnostics
+    );
+    let m_show = parse_module(showcase).expect("parse v20 showcase");
+
+    let bin = std::env::temp_dir().join("axiom_v20_showcase_bin");
+    let built =
+        compile_to_native(&m_show, &BTreeSet::new(), &bin, false).expect("build v20 showcase");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v20 showcase");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 1942"),
+        "expected [Axiom Native] 1942 from v20 showcase:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    let jit_show = jit_run_native(&m_show).expect("jit_run_native v20 showcase");
+    assert_eq!(jit_show.value, axiom::codegen_arm64::JitValue::U64(1942));
+    let _ = std::fs::remove_file("/tmp/axiom_v20_showcase.gguf");
 }

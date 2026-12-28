@@ -15,6 +15,7 @@ pub enum Value {
     VecHandle(usize),
     VecF64Handle(usize),
     VecStrHandle(usize),
+    VecStructHandle(usize),
     MapHandle(usize),
     StrMapHandle(usize),
     ChanHandle(usize),
@@ -22,6 +23,7 @@ pub enum Value {
     KvCachePtr(usize),
     HttpRouterPtr(usize),
     GgufPtr(usize),
+    TokenizerPtr(usize),
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
 }
@@ -39,6 +41,7 @@ impl Value {
             Value::VecHandle(id) => format!("Vec#{}", id),
             Value::VecF64Handle(id) => format!("Vec<f64>#{}", id),
             Value::VecStrHandle(id) => format!("Vec<str>#{}", id),
+            Value::VecStructHandle(id) => format!("Vec<struct>#{}", id),
             Value::MapHandle(id) => format!("Map#{}", id),
             Value::StrMapHandle(id) => format!("Map<str,u64>#{}", id),
             Value::ChanHandle(id) => format!("Channel#{}", id),
@@ -46,6 +49,7 @@ impl Value {
             Value::KvCachePtr(p) => format!("KvCache@0x{:x}", p),
             Value::HttpRouterPtr(p) => format!("HttpRouter@0x{:x}", p),
             Value::GgufPtr(p) => format!("Gguf@0x{:x}", p),
+            Value::TokenizerPtr(p) => format!("Tokenizer@0x{:x}", p),
             Value::Struct(n, fs) => {
                 let parts: Vec<String> = fs
                     .iter()
@@ -151,6 +155,7 @@ pub struct VirtualWorld {
     pub vecs: Vec<Vec<u64>>,
     pub vec_f64s: Vec<Vec<f64>>,
     pub vec_strs: Vec<Vec<String>>,
+    pub vec_structs: Vec<Vec<Value>>,
     pub maps: Vec<BTreeMap<u64, u64>>,
     pub smaps: Vec<BTreeMap<String, u64>>,
     pub chans: Vec<VecDeque<u64>>,
@@ -178,6 +183,7 @@ impl VirtualWorld {
             vecs: Vec::new(),
             vec_f64s: Vec::new(),
             vec_strs: Vec::new(),
+            vec_structs: Vec::new(),
             maps: Vec::new(),
             smaps: Vec::new(),
             chans: Vec::new(),
@@ -233,10 +239,13 @@ enum ControlFlow {
 }
 
 pub struct Interpreter<'a> {
+    module: &'a Module,
     tables_def: BTreeMap<String, &'a TableDef>,
     fns: BTreeMap<String, &'a FnDef>,
     handlers: Vec<(String, Vec<HandlerArm>)>,
     memo_cache: BTreeMap<(String, i128), Value>,
+    router_static_routes: BTreeMap<usize, Vec<(String, String, String)>>,
+    router_fn_routes: BTreeMap<usize, Vec<(String, String, String)>>,
     pub world: VirtualWorld,
 }
 
@@ -261,10 +270,13 @@ impl<'a> Interpreter<'a> {
             }
         }
         Interpreter {
+            module: m,
             tables_def,
             fns,
             handlers: Vec::new(),
             memo_cache: BTreeMap::new(),
+            router_static_routes: BTreeMap::new(),
+            router_fn_routes: BTreeMap::new(),
             world: VirtualWorld::new(seed),
         }
     }
@@ -404,9 +416,25 @@ impl<'a> Interpreter<'a> {
             self.tick()?;
             match stmt {
                 Stmt::Let {
-                    name, value, span, ..
+                    name,
+                    ty,
+                    value,
+                    span,
+                    ..
                 } => {
-                    let v = self.eval_expr(value, env, None, None)?;
+                    let mut v = self.eval_expr(value, env, None, None)?;
+                    if let (Some(TypeExpr::Named(n)), Value::VecHandle(vid)) = (ty, &v) {
+                        if n.starts_with("Vec<")
+                            && n.ends_with('>')
+                            && n != "Vec<f64>"
+                            && n != "Vec<str>"
+                            && self.world.vecs.get(*vid).is_some_and(|w| w.is_empty())
+                        {
+                            let sid = self.world.vec_structs.len();
+                            self.world.vec_structs.push(Vec::new());
+                            v = Value::VecStructHandle(sid);
+                        }
+                    }
                     let v_disp = if self.world.trace_enabled {
                         v.display()
                     } else {
@@ -588,6 +616,9 @@ impl<'a> Interpreter<'a> {
                 .into_iter()
                 .map(Value::Str)
                 .collect(),
+            Value::VecStructHandle(vid) => {
+                self.world.vec_structs.get(vid).cloned().unwrap_or_default()
+            }
             other => {
                 return Err(RuntimeFault::RuntimeError(format!(
                     "cannot iterate over {}",
@@ -757,6 +788,20 @@ impl<'a> Interpreter<'a> {
                         if let Value::Str(s) = rhs {
                             v[idx] = s;
                         }
+                    }
+                    Value::VecStructHandle(vid) => {
+                        let idx = iv.as_i128().unwrap_or(0) as usize;
+                        let v = self.world.vec_structs.get_mut(vid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Vec<struct> handle".into())
+                        })?;
+                        if idx >= v.len() {
+                            return Err(RuntimeFault::RuntimeError(format!(
+                                "Vec<struct> index {} out of bounds (len={})",
+                                idx,
+                                v.len()
+                            )));
+                        }
+                        v[idx] = rhs;
                     }
                     Value::MapHandle(mid) => {
                         let k = iv.as_i128().unwrap_or(0) as u64;
@@ -992,6 +1037,20 @@ impl<'a> Interpreter<'a> {
                     })?;
                     Ok(Value::Str(val))
                 }
+                Value::VecStructHandle(vid) => {
+                    let idx = kv.as_i128().unwrap_or(0) as usize;
+                    let v = self.world.vec_structs.get(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<struct> handle".into())
+                    })?;
+                    let val = v.get(idx).cloned().ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!(
+                            "Vec<struct> index {} out of bounds (len={})",
+                            idx,
+                            v.len()
+                        ))
+                    })?;
+                    Ok(val)
+                }
                 Value::MapHandle(mid) => {
                     let k = kv.as_i128().unwrap_or(0) as u64;
                     let m =
@@ -1138,6 +1197,11 @@ impl<'a> Interpreter<'a> {
                         .collect(),
                 );
                 Ok(Value::VecStrHandle(id))
+            }
+            Some(Value::Struct(_, _)) | Some(Value::Variant(_, _, _)) => {
+                let id = self.world.vec_structs.len();
+                self.world.vec_structs.push(vals);
+                Ok(Value::VecStructHandle(id))
             }
             _ => {
                 let id = self.world.vecs.len();
@@ -1549,6 +1613,40 @@ impl<'a> Interpreter<'a> {
                     return Ok(Value::Unit);
                 }
                 _ => unreachable!(),
+            }
+        }
+        // Intercept `router.route_fn(method, path, handler_fn)` before arg eval so handler fn name isn't looked up as a local var
+        if method == "route_fn" {
+            if let Some(Value::HttpRouterPtr(rp)) = env.get(receiver).cloned() {
+                let m = match args
+                    .first()
+                    .map(|a| self.eval_expr(&a.expr, env, old_env, old_tables))
+                    .transpose()?
+                {
+                    Some(Value::Str(s)) => s,
+                    _ => "GET".to_string(),
+                };
+                let path = match args
+                    .get(1)
+                    .map(|a| self.eval_expr(&a.expr, env, old_env, old_tables))
+                    .transpose()?
+                {
+                    Some(Value::Str(s)) => s,
+                    _ => "/".to_string(),
+                };
+                let handler_name = match args.get(2).map(|a| &a.expr) {
+                    Some(Expr::Var(n, _)) => n.clone(),
+                    _ => {
+                        return Err(RuntimeFault::RuntimeError(
+                            "HttpRouter.route_fn expects a function name".into(),
+                        ))
+                    }
+                };
+                self.router_fn_routes
+                    .entry(rp)
+                    .or_default()
+                    .push((m, path, handler_name));
+                return Ok(Value::Unit);
             }
         }
         let mut eval_args = Vec::new();
@@ -2140,6 +2238,28 @@ impl<'a> Interpreter<'a> {
                 self.world.vec_strs.push(Vec::new());
                 Ok(Value::VecStrHandle(id))
             }
+            (recv, "new") if recv.starts_with("Vec<") && recv.ends_with('>') => match recv {
+                "Vec<u64>" => {
+                    let id = self.world.vecs.len();
+                    self.world.vecs.push(Vec::new());
+                    Ok(Value::VecHandle(id))
+                }
+                "Vec<f64>" => {
+                    let id = self.world.vec_f64s.len();
+                    self.world.vec_f64s.push(Vec::new());
+                    Ok(Value::VecF64Handle(id))
+                }
+                "Vec<str>" => {
+                    let id = self.world.vec_strs.len();
+                    self.world.vec_strs.push(Vec::new());
+                    Ok(Value::VecStrHandle(id))
+                }
+                _ => {
+                    let id = self.world.vec_structs.len();
+                    self.world.vec_structs.push(Vec::new());
+                    Ok(Value::VecStructHandle(id))
+                }
+            },
             ("Map", "new") => {
                 let id = self.world.maps.len();
                 self.world.maps.push(BTreeMap::new());
@@ -2209,7 +2329,40 @@ impl<'a> Interpreter<'a> {
             ("Arena", "freed_bytes") => Ok(Value::U64(unsafe {
                 crate::backend::jit_rt::axiom_arena_freed_bytes()
             })),
+            ("Mem", "live_allocs") => Ok(Value::U64(unsafe {
+                crate::backend::jit_rt::axiom_mem_live_allocs()
+            })),
+            ("Mem", "freed_allocs") => Ok(Value::U64(unsafe {
+                crate::backend::jit_rt::axiom_mem_freed_allocs()
+            })),
+            ("Tokenizer", "new") => {
+                let p = unsafe { crate::backend::jit_rt::axiom_tokenizer_new() };
+                Ok(Value::TokenizerPtr(p as usize))
+            }
             _ => {
+                if method == "__drop" {
+                    if let Some(val) = env.get(receiver).cloned() {
+                        match val {
+                            Value::TensorPtr(p) => unsafe {
+                                crate::backend::jit_rt::axiom_tensor_drop(p as *mut c_void)
+                            },
+                            Value::KvCachePtr(p) => unsafe {
+                                crate::backend::jit_rt::axiom_kv_drop(p as *mut c_void)
+                            },
+                            Value::GgufPtr(p) => unsafe {
+                                crate::backend::jit_rt::axiom_gguf_drop(p as *mut c_void)
+                            },
+                            Value::HttpRouterPtr(p) => unsafe {
+                                crate::backend::jit_rt::axiom_http_router_drop(p as *mut c_void)
+                            },
+                            Value::TokenizerPtr(p) => unsafe {
+                                crate::backend::jit_rt::axiom_tokenizer_drop(p as *mut c_void)
+                            },
+                            _ => {}
+                        }
+                        return Ok(Value::Unit);
+                    }
+                }
                 if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
                     let vec =
                         self.world.vecs.get_mut(vid).ok_or_else(|| {
@@ -2353,6 +2506,40 @@ impl<'a> Interpreter<'a> {
                         "len" => Ok(Value::U64(vec.len() as u64)),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Vec<str> method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::VecStructHandle(vid)) = env.get(receiver).cloned() {
+                    let vec = self.world.vec_structs.get_mut(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<struct> handle".into())
+                    })?;
+                    return match method {
+                        "push" => {
+                            if let Some(v) = eval_args.first() {
+                                vec.push(v.clone());
+                            }
+                            Ok(Value::Unit)
+                        }
+                        "get" | "get_unchecked" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            Ok(vec.get(idx).cloned().unwrap_or(Value::Unit))
+                        }
+                        "set" | "set_unchecked" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            if let Some(v) = eval_args.get(1) {
+                                if let Some(slot) = vec.get_mut(idx) {
+                                    *slot = v.clone();
+                                }
+                            }
+                            Ok(Value::Unit)
+                        }
+                        "len" => Ok(Value::U64(vec.len() as u64)),
+                        "__drop" => Ok(Value::Unit),
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Vec<struct> method '{}'",
                             method
                         ))),
                     };
@@ -2590,6 +2777,11 @@ impl<'a> Interpreter<'a> {
                                 Some(Value::Str(s)) => s.as_str(),
                                 _ => "",
                             };
+                            self.router_static_routes.entry(rp).or_default().push((
+                                "GET".to_string(),
+                                path.to_string(),
+                                body.to_string(),
+                            ));
                             let cp = CString::new(path).unwrap_or_default();
                             let cb = CString::new(body).unwrap_or_default();
                             unsafe {
@@ -2614,6 +2806,11 @@ impl<'a> Interpreter<'a> {
                                 Some(Value::Str(s)) => s.as_str(),
                                 _ => "",
                             };
+                            self.router_static_routes.entry(rp).or_default().push((
+                                m.to_string(),
+                                path.to_string(),
+                                body.to_string(),
+                            ));
                             let cm = CString::new(m).unwrap_or_default();
                             let cp = CString::new(path).unwrap_or_default();
                             let cb = CString::new(body).unwrap_or_default();
@@ -2630,9 +2827,32 @@ impl<'a> Interpreter<'a> {
                         "serve" => {
                             let port =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            if let Some(fn_routes) = self.router_fn_routes.get(&rp).cloned() {
+                                if !fn_routes.is_empty() {
+                                    let static_routes = self
+                                        .router_static_routes
+                                        .get(&rp)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let mod_arc = std::sync::Arc::new(self.module.clone());
+                                    let seed = self.world.seed;
+                                    let bound = serve_interpreter_dynamic_router(
+                                        port as u16,
+                                        mod_arc,
+                                        seed,
+                                        fn_routes,
+                                        static_routes,
+                                    )?;
+                                    return Ok(Value::U64(bound as u64));
+                                }
+                            }
                             Ok(Value::U64(unsafe {
                                 crate::backend::jit_rt::axiom_http_router_serve(p, port)
                             }))
+                        }
+                        "__drop" => {
+                            unsafe { crate::backend::jit_rt::axiom_http_router_drop(p) };
+                            Ok(Value::Unit)
                         }
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown HttpRouter method '{}'",
@@ -2656,6 +2876,51 @@ impl<'a> Interpreter<'a> {
                             unsafe {
                                 crate::backend::jit_rt::axiom_gguf_add_tensor(p, cnm.as_ptr(), tp)
                             };
+                            Ok(Value::Unit)
+                        }
+                        "add_q4_tensor" => {
+                            let nm = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "w",
+                            };
+                            let tp = match eval_args.get(1) {
+                                Some(Value::TensorPtr(t)) => *t as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            let cnm = CString::new(nm).unwrap_or_default();
+                            unsafe {
+                                crate::backend::jit_rt::axiom_gguf_add_q4_tensor(
+                                    p,
+                                    cnm.as_ptr(),
+                                    tp,
+                                )
+                            };
+                            Ok(Value::Unit)
+                        }
+                        "set_meta_u64" => {
+                            let k = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let v = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let ck = CString::new(k).unwrap_or_default();
+                            unsafe {
+                                crate::backend::jit_rt::axiom_gguf_set_meta_u64(p, ck.as_ptr(), v)
+                            };
+                            Ok(Value::Unit)
+                        }
+                        "get_meta_u64" => {
+                            let k = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let ck = CString::new(k).unwrap_or_default();
+                            Ok(Value::U64(unsafe {
+                                crate::backend::jit_rt::axiom_gguf_get_meta_u64(p, ck.as_ptr())
+                            }))
+                        }
+                        "__drop" => {
+                            unsafe { crate::backend::jit_rt::axiom_gguf_drop(p) };
                             Ok(Value::Unit)
                         }
                         "save" => {
@@ -2684,6 +2949,69 @@ impl<'a> Interpreter<'a> {
                         }
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Gguf method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::TokenizerPtr(tp)) = env.get(receiver).cloned() {
+                    let p = tp as *mut c_void;
+                    return match method {
+                        "add_token" => {
+                            let piece = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let cp = CString::new(piece).unwrap_or_default();
+                            Ok(Value::U64(unsafe {
+                                crate::backend::jit_rt::axiom_tokenizer_add_token(p, cp.as_ptr())
+                            }))
+                        }
+                        "vocab_size" => Ok(Value::U64(unsafe {
+                            crate::backend::jit_rt::axiom_tokenizer_vocab_size(p)
+                        })),
+                        "encode" => {
+                            let text = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let ct = CString::new(text).unwrap_or_default();
+                            let cv = unsafe {
+                                crate::backend::jit_rt::axiom_tokenizer_encode(p, ct.as_ptr())
+                            };
+                            let n = unsafe { crate::backend::jit_rt::axiom_vec_len(cv) };
+                            let mut out_v = Vec::with_capacity(n as usize);
+                            for i in 0..n {
+                                out_v.push(unsafe {
+                                    crate::backend::jit_rt::axiom_vec_get_unchecked(cv, i)
+                                });
+                            }
+                            unsafe { crate::backend::jit_rt::axiom_vec_drop(cv) };
+                            let vid = self.world.vecs.len();
+                            self.world.vecs.push(out_v);
+                            Ok(Value::VecHandle(vid))
+                        }
+                        "decode" => {
+                            let vid = match eval_args.first() {
+                                Some(Value::VecHandle(id)) => *id,
+                                _ => usize::MAX,
+                            };
+                            let items = self.world.vecs.get(vid).cloned().unwrap_or_default();
+                            let cv = unsafe { crate::backend::jit_rt::axiom_vec_new() };
+                            for x in items {
+                                unsafe { crate::backend::jit_rt::axiom_vec_push(cv, x) };
+                            }
+                            let ptr =
+                                unsafe { crate::backend::jit_rt::axiom_tokenizer_decode(p, cv) };
+                            unsafe { crate::backend::jit_rt::axiom_vec_drop(cv) };
+                            let s = if ptr.is_null() {
+                                String::new()
+                            } else {
+                                unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+                            };
+                            Ok(Value::Str(s))
+                        }
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Tokenizer method '{}'",
                             method
                         ))),
                     };
@@ -2829,4 +3157,101 @@ fn apply_assign_op(
         AssignOp::AddAssign => eval_arith_add(old, rhs, ctx),
         AssignOp::SubAssign => eval_arith_sub(old, rhs, ctx),
     }
+}
+
+fn match_http_route_pattern(pattern: &str, req_path: &str) -> Option<String> {
+    let clean_path = req_path.split('?').next().unwrap_or(req_path);
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let req_segs: Vec<&str> = clean_path.split('/').filter(|s| !s.is_empty()).collect();
+    if pat_segs.len() != req_segs.len() {
+        return None;
+    }
+    let mut param = String::new();
+    for (ps, rs) in pat_segs.iter().zip(req_segs.iter()) {
+        if ps.starts_with(':') {
+            param = (*rs).to_string();
+        } else if ps != rs {
+            return None;
+        }
+    }
+    Some(param)
+}
+
+fn serve_interpreter_dynamic_router(
+    port: u16,
+    module: std::sync::Arc<Module>,
+    seed: u64,
+    fn_routes: Vec<(String, String, String)>,
+    static_routes: Vec<(String, String, String)>,
+) -> Result<u16, RuntimeFault> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
+        RuntimeFault::RuntimeError(format!("HttpRouter bind 127.0.0.1:{} failed: {}", port, e))
+    })?;
+    let bound_port = listener
+        .local_addr()
+        .map_err(|e| RuntimeFault::RuntimeError(format!("local_addr failed: {}", e)))?
+        .port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let mut buf = vec![0u8; 8192];
+            let n = match stream.read(&mut buf) {
+                Ok(n) if n > 0 => n,
+                _ => continue,
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (head, body_part) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+            let first_line = head.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let path = parts.next().unwrap_or("/");
+            let body = body_part.to_string();
+
+            let mut resp_status = "404 Not Found";
+            let mut resp_body = "not found".to_string();
+
+            for (rm, pat, hname) in &fn_routes {
+                if rm == "*" || rm == method {
+                    if let Some(param) = match_http_route_pattern(pat, path) {
+                        let mut interp = Interpreter::new(&module, seed);
+                        let mut call_args = vec![Value::Str(param), Value::Str(body.clone())];
+                        match interp.call_fn(hname, &mut call_args) {
+                            Ok(Value::Str(s)) => {
+                                resp_status = "200 OK";
+                                resp_body = s;
+                            }
+                            Ok(other) => {
+                                resp_status = "200 OK";
+                                resp_body = other.display();
+                            }
+                            Err(e) => {
+                                resp_status = "500 Internal Server Error";
+                                resp_body = e.display();
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if resp_status == "404 Not Found" {
+                for (rm, pat, sbody) in &static_routes {
+                    if (rm == "*" || rm == method) && match_http_route_pattern(pat, path).is_some()
+                    {
+                        resp_status = "200 OK";
+                        resp_body = sbody.clone();
+                        break;
+                    }
+                }
+            }
+            let http = format!(
+                "HTTP/1.1 {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_status,
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(http.as_bytes());
+        }
+    });
+    Ok(bound_port)
 }

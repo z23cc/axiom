@@ -88,13 +88,36 @@ extern "C" {
     pub fn axiom_tensor_rope(t: *mut c_void, pos: u64) -> *mut c_void;
     pub fn axiom_tensor_argmax(t: *mut c_void) -> u64;
 
-    // Multi-Tensor GGUF v3 Model Archive
+    // Zero-Leak Deterministic MVS Memory Telemetry & Destructors (v2.0)
+    pub fn axiom_mem_live_allocs() -> u64;
+    pub fn axiom_mem_freed_allocs() -> u64;
+    pub fn axiom_vec_drop(v: *mut c_void);
+    pub fn axiom_map_drop(m: *mut c_void);
+    pub fn axiom_smap_drop(m: *mut c_void);
+    pub fn axiom_chan_drop(c: *mut c_void);
+    pub fn axiom_tensor_drop(t: *mut c_void);
+    pub fn axiom_kv_drop(kv: *mut c_void);
+    pub fn axiom_gguf_drop(g: *mut c_void);
+    pub fn axiom_http_router_drop(r: *mut c_void);
+
+    // Multi-Tensor GGUF v3 Model Archive (F32 + Q4_0 + KV Metadata)
     pub fn axiom_gguf_new() -> *mut c_void;
     pub fn axiom_gguf_add_tensor(g: *mut c_void, name: *const i8, t: *mut c_void);
+    pub fn axiom_gguf_add_q4_tensor(g: *mut c_void, name: *const i8, t: *mut c_void);
+    pub fn axiom_gguf_set_meta_u64(g: *mut c_void, key: *const i8, val: u64);
+    pub fn axiom_gguf_get_meta_u64(g: *mut c_void, key: *const i8) -> u64;
     pub fn axiom_gguf_save(g: *mut c_void, path: *const i8) -> u64;
     pub fn axiom_gguf_open(path: *const i8) -> *mut c_void;
     pub fn axiom_gguf_count(g: *mut c_void) -> u64;
     pub fn axiom_gguf_get_tensor(g: *mut c_void, name: *const i8) -> *mut c_void;
+
+    // BPE / Vocab Tokenizer (v2.0)
+    pub fn axiom_tokenizer_new() -> *mut c_void;
+    pub fn axiom_tokenizer_drop(tk: *mut c_void);
+    pub fn axiom_tokenizer_add_token(tk: *mut c_void, piece: *const i8) -> u64;
+    pub fn axiom_tokenizer_vocab_size(tk: *mut c_void) -> u64;
+    pub fn axiom_tokenizer_encode(tk: *mut c_void, text: *const i8) -> *mut c_void;
+    pub fn axiom_tokenizer_decode(tk: *mut c_void, ids: *mut c_void) -> *const i8;
 
     // Autoregressive KvCache
     pub fn axiom_kv_new(max_seq: u64, head_dim: u64) -> *mut c_void;
@@ -115,6 +138,12 @@ extern "C" {
         method: *const i8,
         path: *const i8,
         body: *const i8,
+    );
+    pub fn axiom_http_router_route_fn(
+        r: *mut c_void,
+        method: *const i8,
+        path: *const i8,
+        fn_ptr: *mut c_void,
     );
     pub fn axiom_http_router_serve(r: *mut c_void, port: u64) -> u64;
     pub fn axiom_u64_to_str(v: u64) -> *const i8;
@@ -219,12 +248,39 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_tensor_silu" => (axiom_tensor_silu as *const () as usize as u64, false),
         "axiom_tensor_rope" => (axiom_tensor_rope as *const () as usize as u64, false),
         "axiom_tensor_argmax" => (axiom_tensor_argmax as *const () as usize as u64, false),
+        "axiom_mem_live_allocs" => (axiom_mem_live_allocs as *const () as usize as u64, false),
+        "axiom_mem_freed_allocs" => (axiom_mem_freed_allocs as *const () as usize as u64, false),
+        "axiom_vec_drop" => (axiom_vec_drop as *const () as usize as u64, false),
+        "axiom_map_drop" => (axiom_map_drop as *const () as usize as u64, false),
+        "axiom_smap_drop" => (axiom_smap_drop as *const () as usize as u64, false),
+        "axiom_chan_drop" => (axiom_chan_drop as *const () as usize as u64, false),
+        "axiom_tensor_drop" => (axiom_tensor_drop as *const () as usize as u64, false),
+        "axiom_kv_drop" => (axiom_kv_drop as *const () as usize as u64, false),
+        "axiom_gguf_drop" => (axiom_gguf_drop as *const () as usize as u64, false),
+        "axiom_http_router_drop" => (axiom_http_router_drop as *const () as usize as u64, false),
         "axiom_gguf_new" => (axiom_gguf_new as *const () as usize as u64, false),
         "axiom_gguf_add_tensor" => (axiom_gguf_add_tensor as *const () as usize as u64, false),
+        "axiom_gguf_add_q4_tensor" => {
+            (axiom_gguf_add_q4_tensor as *const () as usize as u64, false)
+        }
+        "axiom_gguf_set_meta_u64" => (axiom_gguf_set_meta_u64 as *const () as usize as u64, false),
+        "axiom_gguf_get_meta_u64" => (axiom_gguf_get_meta_u64 as *const () as usize as u64, false),
         "axiom_gguf_save" => (axiom_gguf_save as *const () as usize as u64, false),
         "axiom_gguf_open" => (axiom_gguf_open as *const () as usize as u64, false),
         "axiom_gguf_count" => (axiom_gguf_count as *const () as usize as u64, false),
         "axiom_gguf_get_tensor" => (axiom_gguf_get_tensor as *const () as usize as u64, false),
+        "axiom_tokenizer_new" => (axiom_tokenizer_new as *const () as usize as u64, false),
+        "axiom_tokenizer_drop" => (axiom_tokenizer_drop as *const () as usize as u64, false),
+        "axiom_tokenizer_add_token" => (
+            axiom_tokenizer_add_token as *const () as usize as u64,
+            false,
+        ),
+        "axiom_tokenizer_vocab_size" => (
+            axiom_tokenizer_vocab_size as *const () as usize as u64,
+            false,
+        ),
+        "axiom_tokenizer_encode" => (axiom_tokenizer_encode as *const () as usize as u64, false),
+        "axiom_tokenizer_decode" => (axiom_tokenizer_decode as *const () as usize as u64, false),
         "axiom_kv_new" => (axiom_kv_new as *const () as usize as u64, false),
         "axiom_kv_append" => (axiom_kv_append as *const () as usize as u64, false),
         "axiom_kv_len" => (axiom_kv_len as *const () as usize as u64, false),
@@ -236,6 +292,10 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_http_router_route" => (axiom_http_router_route as *const () as usize as u64, false),
         "axiom_http_router_route_method" => (
             axiom_http_router_route_method as *const () as usize as u64,
+            false,
+        ),
+        "axiom_http_router_route_fn" => (
+            axiom_http_router_route_fn as *const () as usize as u64,
             false,
         ),
         "axiom_http_router_serve" => (axiom_http_router_serve as *const () as usize as u64, false),

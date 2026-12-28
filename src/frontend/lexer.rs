@@ -58,6 +58,7 @@ pub enum TokenKind {
     RBracket,
     Comma,
     Colon,
+    ColonColon, // ::
     Semi,
     Dot,
     DotDot,   // ..
@@ -386,6 +387,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             None
         };
         let two_char = match (ch, next) {
+            (':', Some(':')) => Some(TokenKind::ColonColon),
             ('-', Some('>')) => Some(TokenKind::Arrow),
             ('=', Some('>')) => Some(TokenKind::FatArrow),
             ('=', Some('=')) => Some(TokenKind::EqEq),

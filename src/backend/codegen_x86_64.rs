@@ -32,6 +32,8 @@ pub struct X86FastBuildResult {
     pub compile_us: u128,
     pub opt_stats: OptStats,
     pub simd_loops_vectorized: usize,
+    pub regalloc_reused_regs: usize,
+    pub stack_spills_avoided: usize,
 }
 
 #[derive(Debug)]
@@ -44,6 +46,8 @@ pub struct X86JitCompiled {
     pub compile_us: u128,
     pub opt_stats: OptStats,
     pub simd_loops_vectorized: usize,
+    pub regalloc_reused_regs: usize,
+    pub stack_spills_avoided: usize,
 }
 
 type X86StructSlotBinding = (String, Vec<(String, usize, ValKind)>);
@@ -240,6 +244,7 @@ struct X86Emitter {
     variant_payload_field: BTreeMap<(String, String), Option<(String, ValKind)>>,
     payload_enums: BTreeSet<String>,
     call_patches: Vec<(usize, String)>, // offset of rel32 inside E8 rel32
+    fn_addr_patches: Vec<(usize, String)>, // offset of rel32 inside 48 8D 05 rel32 (LEA RAX)
     str_patches: Vec<(usize, Vec<u8>)>, // offset of rel32 inside 48 8D 35 rel32 (LEA RSI)
     needs_print_u64: bool,
     needs_print_i64: bool,
@@ -248,6 +253,9 @@ struct X86Emitter {
     pinned_memo_tables: Vec<Box<[u64]>>,
     memo_fn_count: usize,
     simd_loops_vectorized: usize,
+    regalloc_reused_regs: usize,
+    stack_spills_avoided: usize,
+    cur_fn_regalloc: HashMap<String, usize>,
 
     // Per-function state
     cur_fn_name: String,
@@ -270,6 +278,7 @@ struct X86Emitter {
     kv_vars: BTreeSet<String>,
     router_vars: BTreeSet<String>,
     gguf_vars: BTreeSet<String>,
+    tok_vars: BTreeSet<String>,
     str_vars: BTreeSet<String>,
     arena_depth: usize,
     next_slot: usize,
@@ -363,6 +372,7 @@ impl X86Emitter {
             variant_payload_field,
             payload_enums,
             call_patches: Vec::new(),
+            fn_addr_patches: Vec::new(),
             str_patches: Vec::new(),
             needs_print_u64: false,
             needs_print_i64: false,
@@ -371,6 +381,9 @@ impl X86Emitter {
             pinned_memo_tables: Vec::new(),
             memo_fn_count: 0,
             simd_loops_vectorized: 0,
+            regalloc_reused_regs: 0,
+            stack_spills_avoided: 0,
+            cur_fn_regalloc: HashMap::new(),
             cur_fn_name: String::new(),
             cur_fn_body_start: 0,
             cur_fn_default_kind: ValKind::Unsigned,
@@ -391,6 +404,7 @@ impl X86Emitter {
             kv_vars: BTreeSet::new(),
             router_vars: BTreeSet::new(),
             gguf_vars: BTreeSet::new(),
+            tok_vars: BTreeSet::new(),
             str_vars: BTreeSet::new(),
             arena_depth: 0,
             next_slot: 0,
@@ -628,6 +642,7 @@ impl X86Emitter {
                     || (receiver == "Net" && (method == "http_get" || method == "http_post"))
                     || (self.vec_str_vars.contains(receiver)
                         && (method == "get" || method == "get_unchecked"))
+                    || (self.tok_vars.contains(receiver) && method == "decode")
             }
             _ => false,
         }
@@ -1759,7 +1774,8 @@ impl X86Emitter {
             .map(ValKind::from_type)
             .unwrap_or_else(|| self.expr_kind(value));
         let is_vec = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new");
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tok_vars.contains(receiver) && method == "encode");
         let is_vec_f64 = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec<f64>")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_f64");
         let is_vec_str = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec<str>")
@@ -1781,9 +1797,18 @@ impl X86Emitter {
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "HttpRouter");
         let is_gguf = matches!(ty, Some(TypeExpr::Named(n)) if n == "Gguf")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Gguf");
+        let is_tok = matches!(ty, Some(TypeExpr::Named(n)) if n == "Tokenizer")
+            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tokenizer");
         let is_str = matches!(ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
         self.emit_expr(value)?;
-        let slot = self.alloc_slot(Some(name), kind);
+        let slot = if let Some(&planned_slot) = self.cur_fn_regalloc.get(name) {
+            if let Some(top) = self.scopes.last_mut() {
+                top.insert(name.to_string(), (planned_slot, kind));
+            }
+            planned_slot
+        } else {
+            self.alloc_slot(Some(name), kind)
+        };
         if is_vec_f64 {
             self.vec_f64_vars.insert(name.to_string());
         } else if is_vec_str {
@@ -1804,6 +1829,8 @@ impl X86Emitter {
             self.router_vars.insert(name.to_string());
         } else if is_gguf {
             self.gguf_vars.insert(name.to_string());
+        } else if is_tok {
+            self.tok_vars.insert(name.to_string());
         }
         if is_str {
             self.str_vars.insert(name.to_string());
@@ -2461,9 +2488,26 @@ impl X86Emitter {
         let f_off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), f_off);
 
-        let max_slot = (flat_params
-            + count_slots_block(&f.body, &self.struct_defs, &self.payload_enums))
-        .max(5);
+        let naive_max_slot =
+            flat_params + count_slots_block(&f.body, &self.struct_defs, &self.payload_enums);
+        let struct_names: BTreeSet<String> = self.struct_defs.keys().cloned().collect();
+        let regalloc_plan = crate::backend::regalloc::compute_linear_scan_plan(
+            f,
+            flat_params,
+            5,
+            naive_max_slot,
+            &struct_names,
+            &self.payload_enums,
+            &self.fn_ret_type,
+        );
+        self.regalloc_reused_regs += regalloc_plan.reused_regs;
+        self.stack_spills_avoided += regalloc_plan.spills_avoided;
+        self.cur_fn_regalloc = regalloc_plan.var_slots;
+        let regalloc_end_slot = regalloc_plan.end_slot;
+        let max_slot = naive_max_slot
+            .saturating_sub(regalloc_plan.reused_regs)
+            .max(regalloc_end_slot)
+            .max(5);
         let frame_bytes = (max_slot * 8).div_ceil(16) * 16;
 
         let ret_struct = match &f.ret_ty {
@@ -2509,6 +2553,7 @@ impl X86Emitter {
         self.kv_vars.clear();
         self.router_vars.clear();
         self.gguf_vars.clear();
+        self.tok_vars.clear();
         self.str_vars.clear();
         self.arena_depth = 0;
         self.next_slot = 0;
@@ -2586,6 +2631,9 @@ impl X86Emitter {
                     "Gguf" => {
                         self.gguf_vars.insert(p.name.clone());
                     }
+                    "Tokenizer" => {
+                        self.tok_vars.insert(p.name.clone());
+                    }
                     _ => {}
                 }
             }
@@ -2598,6 +2646,7 @@ impl X86Emitter {
             abi_idx += 1;
             self.emit_store_slot(slot);
         }
+        self.next_slot = self.next_slot.max(regalloc_end_slot);
 
         // Direct-Mapped 2048-Slot L1 Memoization Cache (`@memo`) in x86_64 `--jit` mode!
         if self.jit_mode
@@ -2841,6 +2890,9 @@ impl X86Emitter {
             ("Gguf", "new") => self.emit_jit_c_call("axiom_gguf_new", &[]),
             ("Gguf", "open") => self.emit_jit_c_call("axiom_gguf_open", &exprs),
             ("Arena", "freed_bytes") => self.emit_jit_c_call("axiom_arena_freed_bytes", &[]),
+            ("Mem", "live_allocs") => self.emit_jit_c_call("axiom_mem_live_allocs", &[]),
+            ("Mem", "freed_allocs") => self.emit_jit_c_call("axiom_mem_freed_allocs", &[]),
+            ("Tokenizer", "new") => self.emit_jit_c_call("axiom_tokenizer_new", &[]),
             ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
             ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
             ("Gpu", "matmul_f16_relu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_relu", &exprs),
@@ -2874,6 +2926,7 @@ impl X86Emitter {
                     "len" => "axiom_vec_len",
                     "pop" => "axiom_vec_pop",
                     "sum" => "axiom_vec_sum",
+                    "__drop" => "axiom_vec_drop",
                     _ => return Err(format!("unknown Vec method `{}.{}` in x86_64 --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
@@ -2887,6 +2940,7 @@ impl X86Emitter {
                     "set_unchecked" => "axiom_vec_set_unchecked",
                     "len" => "axiom_vec_len",
                     "sum" => "axiom_vec_sum_f64",
+                    "__drop" => "axiom_vec_drop",
                     _ => {
                         return Err(format!(
                             "unknown Vec<f64> method `{}.{}` in x86_64 --jit",
@@ -2903,6 +2957,7 @@ impl X86Emitter {
                     "has" => "axiom_map_has",
                     "len" => "axiom_map_len",
                     "remove" => "axiom_map_remove",
+                    "__drop" => "axiom_map_drop",
                     _ => return Err(format!("unknown Map method `{}.{}` in x86_64 --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
@@ -2913,6 +2968,7 @@ impl X86Emitter {
                     "get" => "axiom_smap_get",
                     "has" => "axiom_smap_has",
                     "len" => "axiom_smap_len",
+                    "__drop" => "axiom_smap_drop",
                     _ => {
                         return Err(format!(
                             "unknown Map<str,u64> method `{}.{}` in x86_64 --jit",
@@ -2927,6 +2983,7 @@ impl X86Emitter {
                     "send" => "axiom_chan_send",
                     "recv" => "axiom_chan_recv",
                     "len" => "axiom_chan_len",
+                    "__drop" => "axiom_chan_drop",
                     _ => {
                         return Err(format!(
                             "unknown Channel method `{}.{}` in x86_64 --jit",
@@ -2970,6 +3027,7 @@ impl X86Emitter {
                         "silu" => "axiom_tensor_silu",
                         "rope" => "axiom_tensor_rope",
                         "argmax" => "axiom_tensor_argmax",
+                        "__drop" => "axiom_tensor_drop",
                         _ => {
                             return Err(format!(
                                 "unknown Tensor method `{}.{}` in x86_64 --jit",
@@ -2985,6 +3043,7 @@ impl X86Emitter {
                     "append" => "axiom_kv_append",
                     "len" => "axiom_kv_len",
                     "attend" => "axiom_kv_attend",
+                    "__drop" => "axiom_kv_drop",
                     _ => {
                         return Err(format!(
                             "unknown KvCache method `{}.{}` in x86_64 --jit",
@@ -2995,10 +3054,56 @@ impl X86Emitter {
                 self.emit_jit_c_handle_method(sym, r, args)
             }
             (r, m) if self.router_vars.contains(r) => {
+                if m == "route_fn" {
+                    let Some((addr, _)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
+                        "axiom_http_router_route_fn",
+                    ) else {
+                        return Err("unknown x86_64 JIT symbol `axiom_http_router_route_fn`".into());
+                    };
+                    let fn_name = match args.get(2).map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => {
+                            return Err(
+                                "HttpRouter.route_fn expects a function name as 3rd arg in x86_64 --jit"
+                                    .into(),
+                            )
+                        }
+                    };
+                    let (slot, _) = self
+                        .lookup_var(r)
+                        .ok_or_else(|| format!("undefined x86_64 JIT handle `{}`", r))?;
+                    self.emit_load_slot(slot);
+                    self.emit_push_aligned_rax(); // router handle
+                    self.emit_expr(&args[0].expr)?;
+                    self.emit_push_aligned_rax(); // method
+                    self.emit_expr(&args[1].expr)?;
+                    self.emit_push_aligned_rax(); // path
+                                                  // LEA RAX, [RIP + rel32] -> patched in finalize() to handler function address
+                    self.emit(&[0x48, 0x8d, 0x05]);
+                    let rel_pos = self.code.len();
+                    self.emit_u32(0);
+                    self.fn_addr_patches.push((rel_pos, fn_name));
+                    self.emit_push_aligned_rax(); // handler fn ptr
+                    for ri in (0..4).rev() {
+                        match ri {
+                            0 => self.emit(&[0x5f]), // POP RDI
+                            1 => self.emit(&[0x5e]), // POP RSI
+                            2 => self.emit(&[0x5a]), // POP RDX
+                            3 => self.emit(&[0x59]), // POP RCX
+                            _ => unreachable!(),
+                        }
+                        self.emit(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
+                    }
+                    self.emit(&[0x49, 0xbb]); // MOV R11, imm64
+                    self.emit_u64(addr);
+                    self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+                    return Ok(());
+                }
                 let sym = match m {
                     "route" => "axiom_http_router_route",
                     "route_method" => "axiom_http_router_route_method",
                     "serve" => "axiom_http_router_serve",
+                    "__drop" => "axiom_http_router_drop",
                     _ => {
                         return Err(format!(
                             "unknown HttpRouter method `{}.{}` in x86_64 --jit",
@@ -3011,10 +3116,30 @@ impl X86Emitter {
             (r, m) if self.gguf_vars.contains(r) => {
                 let sym = match m {
                     "add_tensor" => "axiom_gguf_add_tensor",
+                    "add_q4_tensor" => "axiom_gguf_add_q4_tensor",
+                    "set_meta_u64" => "axiom_gguf_set_meta_u64",
+                    "get_meta_u64" => "axiom_gguf_get_meta_u64",
                     "save" => "axiom_gguf_save",
                     "count" => "axiom_gguf_count",
                     "get_tensor" => "axiom_gguf_get_tensor",
+                    "__drop" => "axiom_gguf_drop",
                     _ => return Err(format!("unknown Gguf method `{}.{}` in x86_64 --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.tok_vars.contains(r) => {
+                let sym = match m {
+                    "add_token" => "axiom_tokenizer_add_token",
+                    "vocab_size" => "axiom_tokenizer_vocab_size",
+                    "encode" => "axiom_tokenizer_encode",
+                    "decode" => "axiom_tokenizer_decode",
+                    "__drop" => "axiom_tokenizer_drop",
+                    _ => {
+                        return Err(format!(
+                            "unknown Tokenizer method `{}.{}` in x86_64 --jit",
+                            r, m
+                        ))
+                    }
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
@@ -3055,6 +3180,16 @@ impl X86Emitter {
                 .fn_offsets
                 .get(&callee)
                 .ok_or_else(|| format!("unresolved x86_64 fn `{}`", callee))?;
+            self.patch_rel32(rel_pos, tgt);
+        }
+
+        // Patch all LEA RAX, [RIP + rel32] handler function-pointer sites
+        let fn_addrs = std::mem::take(&mut self.fn_addr_patches);
+        for (rel_pos, callee) in fn_addrs {
+            let &tgt = self
+                .fn_offsets
+                .get(&callee)
+                .ok_or_else(|| format!("unresolved x86_64 handler fn `{}`", callee))?;
             self.patch_rel32(rel_pos, tgt);
         }
         Ok(())
@@ -3152,6 +3287,8 @@ pub fn compile_to_x86_64_fast(
         compile_us: t0.elapsed().as_micros(),
         opt_stats,
         simd_loops_vectorized: emitter.simd_loops_vectorized,
+        regalloc_reused_regs: emitter.regalloc_reused_regs,
+        stack_spills_avoided: emitter.stack_spills_avoided,
     })
 }
 
@@ -3199,6 +3336,8 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
         compile_us: t0.elapsed().as_micros(),
         opt_stats,
         simd_loops_vectorized: emitter.simd_loops_vectorized,
+        regalloc_reused_regs: emitter.regalloc_reused_regs,
+        stack_spills_avoided: emitter.stack_spills_avoided,
     })
 }
 
@@ -3277,6 +3416,8 @@ pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
         inlined_calls: 0,
         fn_cache_hits: 0,
         simd_loops_vectorized: compiled.simd_loops_vectorized,
+        regalloc_reused_regs: compiled.regalloc_reused_regs,
+        stack_spills_avoided: compiled.stack_spills_avoided,
     })
 }
 

@@ -47,6 +47,11 @@ struct VarInfo {
 }
 
 pub fn check_module(m: &Module) -> CheckResult {
+    if crate::opt::generic_types::has_generic_adts(m) {
+        let mut mono_mod = m.clone();
+        crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
+        return check_module(&mono_mod);
+    }
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut tables: BTreeMap<String, TableDef> = BTreeMap::new();
     let mut typestates: BTreeMap<String, TypestateDef> = BTreeMap::new();
@@ -576,6 +581,11 @@ impl Checker {
                             match vinfo.ty {
                                 TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
                                 TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
+                                TypeExpr::Named(ref n)
+                                    if n.starts_with("Vec<") && n.ends_with('>') =>
+                                {
+                                    TypeExpr::Named(n[4..n.len() - 1].to_string())
+                                }
                                 _ => TypeExpr::U64,
                             }
                         } else {
@@ -794,13 +804,16 @@ impl Checker {
                     TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
                     TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
                     TypeExpr::Named(ref n) if n == "Vec" => TypeExpr::U64,
+                    TypeExpr::Named(ref n) if n.starts_with("Vec<") && n.ends_with('>') => {
+                        TypeExpr::Named(n[4..n.len() - 1].to_string())
+                    }
                     _ => {
                         self.error(
                             "TYPE_MISMATCH",
                             &f.name,
                             iter.span(),
                             format!(
-                                "`for {} in ...` requires Vec/Vec<f64>/Vec<str>, found {}",
+                                "`for {} in ...` requires Vec/Vec<T>, found {}",
                                 var,
                                 ity.display()
                             ),
@@ -1217,6 +1230,9 @@ impl Checker {
                             if matches!(n.as_str(), "Vec" | "Map" | "Map<str,u64>") =>
                         {
                             TypeExpr::U64
+                        }
+                        TypeExpr::Named(ref n) if n.starts_with("Vec<") && n.ends_with('>') => {
+                            TypeExpr::Named(n[4..n.len() - 1].to_string())
                         }
                         other => {
                             self.error(
@@ -1882,7 +1898,7 @@ impl Checker {
                             "new_str" => TypeExpr::Named("Vec<str>".into()),
                             _ => {
                                 if let Some(TypeExpr::Named(n)) = expected {
-                                    if n == "Vec<f64>" || n == "Vec<str>" {
+                                    if n.starts_with("Vec<") && n.ends_with('>') {
                                         return TypeExpr::Named(n.clone());
                                     }
                                 }
@@ -1948,14 +1964,23 @@ impl Checker {
                         }
                         TypeExpr::Named("Gguf".into())
                     }
-                    "Arena" => {
+                    "Arena" | "Mem" => {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
                         TypeExpr::U64
                     }
+                    "Tokenizer" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        TypeExpr::Named("Tokenizer".into())
+                    }
                     other => {
                         if let Some(vinfo) = env.get(other).cloned() {
+                            if method == "__drop" {
+                                return TypeExpr::Unit;
+                            }
                             if vinfo.ty == TypeExpr::Named("Vec".into()) {
                                 for a in args {
                                     self.check_expr(
@@ -2116,6 +2141,57 @@ impl Checker {
                                     }
                                 };
                             }
+                            if let TypeExpr::Named(ref vn) = vinfo.ty {
+                                if vn.starts_with("Vec<")
+                                    && vn.ends_with('>')
+                                    && vn != "Vec<f64>"
+                                    && vn != "Vec<str>"
+                                {
+                                    let elem_name = vn[4..vn.len() - 1].to_string();
+                                    let elem_ty = TypeExpr::Named(elem_name);
+                                    for a in args {
+                                        self.check_expr(
+                                            &a.expr,
+                                            f,
+                                            active_tier,
+                                            env,
+                                            None,
+                                            in_contract,
+                                        );
+                                    }
+                                    if matches!(method.as_str(), "push" | "set" | "set_unchecked")
+                                        && !vinfo.mutable
+                                    {
+                                        self.error(
+                                            "IMMUTABLE_MUTATION",
+                                            &f.name,
+                                            *span,
+                                            format!(
+                                                "cannot call mutating method '{}.{}' on immutable {}",
+                                                other, method, vn
+                                            ),
+                                            vec![format!("declare `let mut {} = ...;`", other)],
+                                        );
+                                    }
+                                    return match method.as_str() {
+                                        "push" | "set" | "set_unchecked" | "__drop" => {
+                                            TypeExpr::Unit
+                                        }
+                                        "get" | "get_unchecked" => elem_ty,
+                                        "len" => TypeExpr::U64,
+                                        _ => {
+                                            self.error(
+                                                "UNKNOWN_METHOD",
+                                                &f.name,
+                                                *span,
+                                                format!("{} has no method '{}'", vn, method),
+                                                vec![],
+                                            );
+                                            TypeExpr::Unit
+                                        }
+                                    };
+                                }
+                            }
                             if vinfo.ty == TypeExpr::Named("Map<str,u64>".into()) {
                                 for a in args {
                                     self.check_expr(
@@ -2259,9 +2335,11 @@ impl Checker {
                                     );
                                 }
                                 return match method.as_str() {
-                                    "add_tensor" => TypeExpr::Unit,
+                                    "add_tensor" | "add_q4_tensor" | "set_meta_u64" => {
+                                        TypeExpr::Unit
+                                    }
                                     "save" => TypeExpr::Bool,
-                                    "count" => TypeExpr::U64,
+                                    "count" | "get_meta_u64" => TypeExpr::U64,
                                     "get_tensor" => TypeExpr::Named("Tensor".into()),
                                     _ => {
                                         self.error(
@@ -2275,9 +2353,113 @@ impl Checker {
                                     }
                                 };
                             }
+                            if vinfo.ty == TypeExpr::Named("Tokenizer".into()) {
+                                for a in args {
+                                    self.check_expr(
+                                        &a.expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        None,
+                                        in_contract,
+                                    );
+                                }
+                                return match method.as_str() {
+                                    "add_token" | "vocab_size" => TypeExpr::U64,
+                                    "encode" => TypeExpr::Named("Vec".into()),
+                                    "decode" => TypeExpr::Str,
+                                    _ => {
+                                        self.error(
+                                            "UNKNOWN_METHOD",
+                                            &f.name,
+                                            *span,
+                                            format!("Tokenizer has no method '{}'", method),
+                                            vec![],
+                                        );
+                                        TypeExpr::Unit
+                                    }
+                                };
+                            }
                             if vinfo.ty == TypeExpr::Named("HttpRouter".into()) {
                                 if method == "serve" {
                                     self.require_effect("Net", f, *span);
+                                }
+                                if method == "route_fn" {
+                                    if args.len() != 3 {
+                                        self.error(
+                                            "ARG_COUNT_MISMATCH",
+                                            &f.name,
+                                            *span,
+                                            format!(
+                                                "HttpRouter.route_fn expects 3 arguments (method, path, handler_fn), got {}",
+                                                args.len()
+                                            ),
+                                            vec![],
+                                        );
+                                        return TypeExpr::Unit;
+                                    }
+                                    self.check_expr(
+                                        &args[0].expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        Some(&TypeExpr::Str),
+                                        in_contract,
+                                    );
+                                    self.check_expr(
+                                        &args[1].expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        Some(&TypeExpr::Str),
+                                        in_contract,
+                                    );
+                                    match &args[2].expr {
+                                        Expr::Var(hname, hspan) => {
+                                            if let Some(hf) = self.fns.get(hname).cloned() {
+                                                let sig_ok = hf.params.len() == 2
+                                                    && hf.params[0].ty == TypeExpr::Str
+                                                    && hf.params[1].ty == TypeExpr::Str
+                                                    && hf.ret_ty == TypeExpr::Str;
+                                                if !sig_ok {
+                                                    self.error(
+                                                        "ROUTE_FN_SIGNATURE_MISMATCH",
+                                                        &f.name,
+                                                        *hspan,
+                                                        format!(
+                                                            "HttpRouter.route_fn handler '{}' must have signature fn(param: str, body: str) -> str",
+                                                            hname
+                                                        ),
+                                                        vec![format!(
+                                                            "declare `fn {}(param: str, body: str) -> str`",
+                                                            hname
+                                                        )],
+                                                    );
+                                                }
+                                            } else {
+                                                self.error(
+                                                    "ROUTE_FN_UNKNOWN_HANDLER",
+                                                    &f.name,
+                                                    *hspan,
+                                                    format!(
+                                                        "HttpRouter.route_fn handler '{}' is not a defined function",
+                                                        hname
+                                                    ),
+                                                    vec![],
+                                                );
+                                            }
+                                        }
+                                        other_expr => {
+                                            self.error(
+                                                "ROUTE_FN_INVALID_HANDLER",
+                                                &f.name,
+                                                other_expr.span(),
+                                                "HttpRouter.route_fn 3rd argument must be a function name".into(),
+                                                vec![],
+                                            );
+                                        }
+                                    }
+                                    return TypeExpr::Unit;
                                 }
                                 for a in args {
                                     self.check_expr(
@@ -2290,7 +2472,7 @@ impl Checker {
                                     );
                                 }
                                 return match method.as_str() {
-                                    "route" | "route_method" => TypeExpr::Unit,
+                                    "route" | "route_method" | "__drop" => TypeExpr::Unit,
                                     "serve" => TypeExpr::U64,
                                     _ => {
                                         self.error(
@@ -2525,6 +2707,19 @@ impl Checker {
                                 "reserve" | "fill_seq" | "add_all" | "map_gpu" | "gpu_apply"
                                 | "clear" => TypeExpr::Unit,
                                 _ => TypeExpr::Unit,
+                            }
+                        } else if other.starts_with("Vec<")
+                            && other.ends_with('>')
+                            && method == "new"
+                        {
+                            for a in args {
+                                self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                            }
+                            let inner = &other[4..other.len() - 1];
+                            if inner == "u64" {
+                                TypeExpr::Named("Vec".into())
+                            } else {
+                                TypeExpr::Named(other.to_string())
                             }
                         } else {
                             self.error(
@@ -2912,9 +3107,12 @@ impl Checker {
                 match elem_ty {
                     Some(TypeExpr::F64) => TypeExpr::Named("Vec<f64>".into()),
                     Some(TypeExpr::Str) => TypeExpr::Named("Vec<str>".into()),
+                    Some(TypeExpr::Named(ref s)) if self.structs.contains_key(s) => {
+                        TypeExpr::Named(format!("Vec<{}>", s))
+                    }
                     _ => {
                         if let Some(TypeExpr::Named(n)) = expected {
-                            if n == "Vec<f64>" || n == "Vec<str>" {
+                            if n.starts_with("Vec<") && n.ends_with('>') {
                                 return TypeExpr::Named(n.clone());
                             }
                         }
@@ -2934,7 +3132,14 @@ impl Checker {
             } => {
                 if matches!(
                     receiver.as_str(),
-                    "Vec" | "Map" | "StrMap" | "Tensor" | "KvCache" | "HttpRouter" | "Gguf"
+                    "Vec"
+                        | "Map"
+                        | "StrMap"
+                        | "Tensor"
+                        | "KvCache"
+                        | "HttpRouter"
+                        | "Gguf"
+                        | "Tokenizer"
                 ) || (receiver == "Str" && method == "concat")
                 {
                     self.arena_depth
@@ -3649,18 +3854,22 @@ fn is_heap_handle_ty(ty: &TypeExpr) -> bool {
     match ty {
         TypeExpr::Str => true,
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_heap_handle_ty(inner),
-        TypeExpr::Named(n) => matches!(
-            n.as_str(),
-            "Vec"
-                | "Vec<f64>"
-                | "Vec<str>"
-                | "Map"
-                | "Map<str,u64>"
-                | "Tensor"
-                | "KvCache"
-                | "HttpRouter"
-                | "Gguf"
-        ),
+        TypeExpr::Named(n) => {
+            n.starts_with("Vec<")
+                || matches!(
+                    n.as_str(),
+                    "Vec"
+                        | "Vec<f64>"
+                        | "Vec<str>"
+                        | "Map"
+                        | "Map<str,u64>"
+                        | "Tensor"
+                        | "KvCache"
+                        | "HttpRouter"
+                        | "Gguf"
+                        | "Tokenizer"
+                )
+        }
         _ => false,
     }
 }

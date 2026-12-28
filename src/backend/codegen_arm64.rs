@@ -39,6 +39,8 @@ pub struct Arm64FastBuildResult {
     pub inlined_calls: usize,
     pub fn_cache_hits: usize,
     pub simd_loops_vectorized: usize,
+    pub regalloc_reused_regs: usize,
+    pub stack_spills_avoided: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +74,8 @@ pub struct Arm64JitResult {
     pub inlined_calls: usize,
     pub fn_cache_hits: usize,
     pub simd_loops_vectorized: usize,
+    pub regalloc_reused_regs: usize,
+    pub stack_spills_avoided: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,10 +119,12 @@ struct CachedFnCode {
     needs_print_i64: bool,
     needs_print_f64: bool,
     simd_loops: u32,
+    regalloc_reused: u32,
+    spills_avoided: u32,
 }
 
 fn fn_cache_disk_path() -> PathBuf {
-    std::env::temp_dir().join("axiom_v19_a64_fn_cache.bin")
+    std::env::temp_dir().join("axiom_v20_a64_fn_cache.bin")
 }
 
 fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
@@ -126,7 +132,7 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
     let Ok(bytes) = fs::read(fn_cache_disk_path()) else {
         return map;
     };
-    if bytes.len() < 8 || &bytes[0..8] != b"AXMC19\0\0" {
+    if bytes.len() < 8 || &bytes[0..8] != b"AXMC20\0\0" {
         return map;
     }
     let mut pos = 8usize;
@@ -216,6 +222,12 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
         let Some(simd_loops) = read_u32(&bytes, &mut pos) else {
             break;
         };
+        let Some(regalloc_reused) = read_u32(&bytes, &mut pos) else {
+            break;
+        };
+        let Some(spills_avoided) = read_u32(&bytes, &mut pos) else {
+            break;
+        };
         map.insert(
             key,
             CachedFnCode {
@@ -227,6 +239,8 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
                 needs_print_i64: (flags & 2) != 0,
                 needs_print_f64: (flags & 4) != 0,
                 simd_loops,
+                regalloc_reused,
+                spills_avoided,
             },
         );
     }
@@ -239,7 +253,7 @@ fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
     let needs_header = fs::metadata(&path).map(|m| m.len() < 8).unwrap_or(true);
     let mut rec = Vec::with_capacity(64 + entry.words.len() * 4);
     if needs_header {
-        rec.extend_from_slice(b"AXMC19\0\0");
+        rec.extend_from_slice(b"AXMC20\0\0");
     }
     rec.extend_from_slice(key);
     let flags = u8::from(entry.needs_print_u64)
@@ -267,6 +281,8 @@ fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
         rec.extend_from_slice(raw);
     }
     put_u32le(&mut rec, entry.simd_loops);
+    put_u32le(&mut rec, entry.regalloc_reused);
+    put_u32le(&mut rec, entry.spills_avoided);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(&rec);
     }
@@ -993,11 +1009,15 @@ struct Arm64Emitter {
     variant_payload_field: BTreeMap<(String, String), Option<(String, ValKind)>>,
     payload_enums: BTreeSet<String>,
     call_patches: Vec<(usize, String)>,
-    adrp_patches: Vec<(usize, usize)>,  // (word_idx, memo_idx)
-    str_patches: Vec<(usize, Vec<u8>)>, // (word_idx, raw bytes for ADR X1)
+    fn_addr_patches: Vec<(usize, String)>, // (word_idx, fn_name for ADR X0)
+    adrp_patches: Vec<(usize, usize)>,     // (word_idx, memo_idx)
+    str_patches: Vec<(usize, Vec<u8>)>,    // (word_idx, raw bytes for ADR X1)
     memo_fn_count: usize,
     fn_cache_hits: usize,
     simd_loops_vectorized: usize,
+    regalloc_reused_regs: usize,
+    stack_spills_avoided: usize,
+    cur_fn_regalloc: HashMap<String, usize>,
 
     needs_print_u64: bool,
     needs_print_i64: bool,
@@ -1027,6 +1047,7 @@ struct Arm64Emitter {
     kv_vars: BTreeSet<String>,
     router_vars: BTreeSet<String>,
     gguf_vars: BTreeSet<String>,
+    tok_vars: BTreeSet<String>,
     str_vars: BTreeSet<String>,
     arena_depth: usize,
     next_slot: usize,
@@ -1131,11 +1152,15 @@ impl Arm64Emitter {
             variant_payload_field,
             payload_enums,
             call_patches: Vec::new(),
+            fn_addr_patches: Vec::new(),
             adrp_patches: Vec::new(),
             str_patches: Vec::new(),
             memo_fn_count: 0,
             fn_cache_hits: 0,
             simd_loops_vectorized: 0,
+            regalloc_reused_regs: 0,
+            stack_spills_avoided: 0,
+            cur_fn_regalloc: HashMap::new(),
             needs_print_u64: false,
             needs_print_i64: false,
             needs_print_f64: false,
@@ -1162,6 +1187,7 @@ impl Arm64Emitter {
             kv_vars: BTreeSet::new(),
             router_vars: BTreeSet::new(),
             gguf_vars: BTreeSet::new(),
+            tok_vars: BTreeSet::new(),
             str_vars: BTreeSet::new(),
             arena_depth: 0,
             next_slot: 0,
@@ -2564,7 +2590,8 @@ impl Arm64Emitter {
             .map(ValKind::from_type)
             .unwrap_or_else(|| self.expr_kind(value));
         let is_vec = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new");
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tok_vars.contains(receiver) && method == "encode");
         let is_vec_f64 = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec<f64>")
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Vec" && method == "new_f64");
         let is_vec_str = matches!(ty, Some(TypeExpr::Named(n)) if n == "Vec<str>")
@@ -2586,9 +2613,18 @@ impl Arm64Emitter {
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "HttpRouter");
         let is_gguf = matches!(ty, Some(TypeExpr::Named(n)) if n == "Gguf")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Gguf");
+        let is_tok = matches!(ty, Some(TypeExpr::Named(n)) if n == "Tokenizer")
+            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tokenizer");
         let is_str = matches!(ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
         self.emit_expr(value)?;
-        let slot = self.alloc_slot(Some(name), kind);
+        let slot = if let Some(&planned_slot) = self.cur_fn_regalloc.get(name) {
+            if let Some(top) = self.scopes.last_mut() {
+                top.insert(name.to_string(), (planned_slot, kind));
+            }
+            planned_slot
+        } else {
+            self.alloc_slot(Some(name), kind)
+        };
         if is_vec_f64 {
             self.vec_f64_vars.insert(name.to_string());
         } else if is_vec_str {
@@ -2609,6 +2645,8 @@ impl Arm64Emitter {
             self.router_vars.insert(name.to_string());
         } else if is_gguf {
             self.gguf_vars.insert(name.to_string());
+        } else if is_tok {
+            self.tok_vars.insert(name.to_string());
         }
         if is_str {
             self.str_vars.insert(name.to_string());
@@ -2634,6 +2672,7 @@ impl Arm64Emitter {
                     || (receiver == "Net" && (method == "http_get" || method == "http_post"))
                     || (self.vec_str_vars.contains(receiver)
                         && (method == "get" || method == "get_unchecked"))
+                    || (self.tok_vars.contains(receiver) && method == "decode")
             }
             _ => false,
         }
@@ -2783,6 +2822,9 @@ impl Arm64Emitter {
             ("Gguf", "new") => self.emit_jit_c_call("axiom_gguf_new", &[]),
             ("Gguf", "open") => self.emit_jit_c_call("axiom_gguf_open", &exprs),
             ("Arena", "freed_bytes") => self.emit_jit_c_call("axiom_arena_freed_bytes", &[]),
+            ("Mem", "live_allocs") => self.emit_jit_c_call("axiom_mem_live_allocs", &[]),
+            ("Mem", "freed_allocs") => self.emit_jit_c_call("axiom_mem_freed_allocs", &[]),
+            ("Tokenizer", "new") => self.emit_jit_c_call("axiom_tokenizer_new", &[]),
             ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
             ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
             ("Gpu", "matmul_f16_relu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_relu", &exprs),
@@ -2816,6 +2858,7 @@ impl Arm64Emitter {
                     "len" => "axiom_vec_len",
                     "pop" => "axiom_vec_pop",
                     "sum" => "axiom_vec_sum",
+                    "__drop" => "axiom_vec_drop",
                     _ => return Err(format!("unknown Vec method `{}.{}` in --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
@@ -2829,6 +2872,7 @@ impl Arm64Emitter {
                     "set_unchecked" => "axiom_vec_set_unchecked",
                     "len" => "axiom_vec_len",
                     "sum" => "axiom_vec_sum_f64",
+                    "__drop" => "axiom_vec_drop",
                     _ => return Err(format!("unknown Vec<f64> method `{}.{}` in --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
@@ -2840,6 +2884,7 @@ impl Arm64Emitter {
                     "has" => "axiom_map_has",
                     "len" => "axiom_map_len",
                     "remove" => "axiom_map_remove",
+                    "__drop" => "axiom_map_drop",
                     _ => return Err(format!("unknown Map method `{}.{}` in --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
@@ -2850,6 +2895,7 @@ impl Arm64Emitter {
                     "get" => "axiom_smap_get",
                     "has" => "axiom_smap_has",
                     "len" => "axiom_smap_len",
+                    "__drop" => "axiom_smap_drop",
                     _ => {
                         return Err(format!(
                             "unknown Map<str,u64> method `{}.{}` in --jit",
@@ -2864,6 +2910,7 @@ impl Arm64Emitter {
                     "send" => "axiom_chan_send",
                     "recv" => "axiom_chan_recv",
                     "len" => "axiom_chan_len",
+                    "__drop" => "axiom_chan_drop",
                     _ => return Err(format!("unknown Channel method `{}.{}` in --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
@@ -2902,6 +2949,7 @@ impl Arm64Emitter {
                         "silu" => "axiom_tensor_silu",
                         "rope" => "axiom_tensor_rope",
                         "argmax" => "axiom_tensor_argmax",
+                        "__drop" => "axiom_tensor_drop",
                         _ => return Err(format!("unknown Tensor method `{}.{}` in --jit", r, m)),
                     };
                     self.emit_jit_c_handle_method(sym, r, args)
@@ -2912,15 +2960,52 @@ impl Arm64Emitter {
                     "append" => "axiom_kv_append",
                     "len" => "axiom_kv_len",
                     "attend" => "axiom_kv_attend",
+                    "__drop" => "axiom_kv_drop",
                     _ => return Err(format!("unknown KvCache method `{}.{}` in --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
             (r, m) if self.router_vars.contains(r) => {
+                if m == "route_fn" {
+                    let Some((addr, _)) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
+                        "axiom_http_router_route_fn",
+                    ) else {
+                        return Err("unknown JIT symbol `axiom_http_router_route_fn`".into());
+                    };
+                    let fn_name =
+                        match args.get(2).map(|a| &a.expr) {
+                            Some(Expr::Var(n, _)) => n.clone(),
+                            _ => return Err(
+                                "HttpRouter.route_fn expects a function name as 3rd arg in --jit"
+                                    .into(),
+                            ),
+                        };
+                    let (slot, _) = self
+                        .lookup_var(r)
+                        .ok_or_else(|| format!("undefined JIT handle `{}`", r))?;
+                    self.emit_load_slot(slot);
+                    self.emit(0xf81f_0fe0); // push router handle
+                    self.emit_expr(&args[0].expr)?;
+                    self.emit(0xf81f_0fe0); // push method
+                    self.emit_expr(&args[1].expr)?;
+                    self.emit(0xf81f_0fe0); // push path
+                                            // Emit placeholder patched in finalize_code to `ADR X0, <fn_name>`
+                    let patch_site = self.words.len();
+                    self.fn_addr_patches.push((patch_site, fn_name));
+                    self.emit(0xd503_201f); // NOP -> ADR X0, fn_name
+                    self.emit(0xf81f_0fe0); // push fn ptr
+                    for ri in (0..4).rev() {
+                        self.emit(0xf841_07e0 | (ri as u32));
+                    }
+                    self.emit_imm64_reg(16, addr);
+                    self.emit(0xd63f_0200); // BLR X16
+                    return Ok(());
+                }
                 let sym = match m {
                     "route" => "axiom_http_router_route",
                     "route_method" => "axiom_http_router_route_method",
                     "serve" => "axiom_http_router_serve",
+                    "__drop" => "axiom_http_router_drop",
                     _ => return Err(format!("unknown HttpRouter method `{}.{}` in --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
@@ -2928,10 +3013,25 @@ impl Arm64Emitter {
             (r, m) if self.gguf_vars.contains(r) => {
                 let sym = match m {
                     "add_tensor" => "axiom_gguf_add_tensor",
+                    "add_q4_tensor" => "axiom_gguf_add_q4_tensor",
+                    "set_meta_u64" => "axiom_gguf_set_meta_u64",
+                    "get_meta_u64" => "axiom_gguf_get_meta_u64",
                     "save" => "axiom_gguf_save",
                     "count" => "axiom_gguf_count",
                     "get_tensor" => "axiom_gguf_get_tensor",
+                    "__drop" => "axiom_gguf_drop",
                     _ => return Err(format!("unknown Gguf method `{}.{}` in --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.tok_vars.contains(r) => {
+                let sym = match m {
+                    "add_token" => "axiom_tokenizer_add_token",
+                    "vocab_size" => "axiom_tokenizer_vocab_size",
+                    "encode" => "axiom_tokenizer_encode",
+                    "decode" => "axiom_tokenizer_decode",
+                    "__drop" => "axiom_tokenizer_drop",
+                    _ => return Err(format!("unknown Tokenizer method `{}.{}` in --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
@@ -3868,6 +3968,8 @@ impl Arm64Emitter {
                     self.needs_print_i64 |= hit.needs_print_i64;
                     self.needs_print_f64 |= hit.needs_print_f64;
                     self.simd_loops_vectorized += hit.simd_loops as usize;
+                    self.regalloc_reused_regs += hit.regalloc_reused as usize;
+                    self.stack_spills_avoided += hit.spills_avoided as usize;
                     self.fn_cache_hits += 1;
                     return Ok(());
                 }
@@ -3875,6 +3977,7 @@ impl Arm64Emitter {
         }
 
         let call_start = self.call_patches.len();
+        let fn_addr_start = self.fn_addr_patches.len();
         let adrp_start = self.adrp_patches.len();
         let str_start = self.str_patches.len();
         let simd_start = self.simd_loops_vectorized;
@@ -3885,13 +3988,32 @@ impl Arm64Emitter {
         self.needs_print_i64 = false;
         self.needs_print_f64 = false;
 
-        let max_slot = param_slots
+        let naive_max_slot = param_slots
             + count_slots_in_block_with_ret(
                 &f.body,
                 &self.struct_defs,
                 &self.payload_enums,
                 &self.fn_ret_type,
             );
+        let struct_names: BTreeSet<String> = self.struct_defs.keys().cloned().collect();
+        let regalloc_plan = crate::backend::regalloc::compute_linear_scan_plan(
+            f,
+            param_slots,
+            8,
+            naive_max_slot,
+            &struct_names,
+            &self.payload_enums,
+            &self.fn_ret_type,
+        );
+        let fn_regalloc_reused = regalloc_plan.reused_regs;
+        let fn_spills_avoided = regalloc_plan.spills_avoided;
+        self.regalloc_reused_regs += fn_regalloc_reused;
+        self.stack_spills_avoided += fn_spills_avoided;
+        self.cur_fn_regalloc = regalloc_plan.var_slots;
+        let regalloc_end_slot = regalloc_plan.end_slot;
+        let max_slot = naive_max_slot
+            .saturating_sub(fn_regalloc_reused)
+            .max(regalloc_end_slot);
         let reg_cnt = max_slot.min(8);
 
         self.cur_fn_name = f.name.clone();
@@ -3926,6 +4048,7 @@ impl Arm64Emitter {
         self.kv_vars.clear();
         self.router_vars.clear();
         self.gguf_vars.clear();
+        self.tok_vars.clear();
         self.str_vars.clear();
         self.arena_depth = 0;
         for p in &f.params {
@@ -3963,6 +4086,9 @@ impl Arm64Emitter {
                     }
                     "Gguf" => {
                         self.gguf_vars.insert(p.name.clone());
+                    }
+                    "Tokenizer" => {
+                        self.tok_vars.insert(p.name.clone());
                     }
                     _ => {}
                 }
@@ -4028,6 +4154,7 @@ impl Arm64Emitter {
                 arg_reg += 1;
             }
         }
+        self.next_slot = self.next_slot.max(regalloc_end_slot);
 
         if let Some(midx) = memo_idx {
             let adrp_idx = self.emit(0);
@@ -4100,8 +4227,10 @@ impl Arm64Emitter {
             needs_print_i64: fn_needs_i64,
             needs_print_f64: fn_needs_f64,
             simd_loops: (self.simd_loops_vectorized - simd_start) as u32,
+            regalloc_reused: fn_regalloc_reused as u32,
+            spills_avoided: fn_spills_avoided as u32,
         };
-        if use_fn_cache {
+        if use_fn_cache && self.fn_addr_patches.len() == fn_addr_start {
             if let Ok(mut cache_w) = fn_mc_cache().write() {
                 if cache_w.len() < 4096 && !cache_w.contains_key(&cache_key) {
                     append_fn_cache_to_disk(&cache_key, &cached);
@@ -4154,6 +4283,16 @@ impl Arm64Emitter {
                 .get(callee)
                 .ok_or_else(|| format!("unresolved function `{}`", callee))?;
             self.words[*site] = enc_bl(*site, tgt);
+        }
+
+        // Patch all ADR X0 function-pointer loads (e.g. HttpRouter.route_fn)
+        for (site, callee) in &self.fn_addr_patches {
+            let &tgt = self
+                .fn_offsets
+                .get(callee)
+                .ok_or_else(|| format!("unresolved handler function `{}`", callee))?;
+            let byte_off = ((tgt as isize) - (*site as isize)) * 4;
+            self.words[*site] = enc_adr(0, byte_off);
         }
         Ok(())
     }
@@ -4451,6 +4590,8 @@ pub fn compile_to_arm64_fast(
         inlined_calls,
         fn_cache_hits: emitter.fn_cache_hits,
         simd_loops_vectorized: emitter.simd_loops_vectorized,
+        regalloc_reused_regs: emitter.regalloc_reused_regs,
+        stack_spills_avoided: emitter.stack_spills_avoided,
     })
 }
 
@@ -4467,6 +4608,8 @@ pub struct Arm64JitCompiled {
     pub inlined_calls: usize,
     pub fn_cache_hits: usize,
     pub simd_loops_vectorized: usize,
+    pub regalloc_reused_regs: usize,
+    pub stack_spills_avoided: usize,
 }
 
 /// Compile an Axiom module into raw in-memory AArch64 machine code with C-ABI entry stub
@@ -4517,6 +4660,8 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
         inlined_calls,
         fn_cache_hits: emitter.fn_cache_hits,
         simd_loops_vectorized: emitter.simd_loops_vectorized,
+        regalloc_reused_regs: emitter.regalloc_reused_regs,
+        stack_spills_avoided: emitter.stack_spills_avoided,
     })
 }
 
@@ -4649,6 +4794,8 @@ pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
         inlined_calls: compiled.inlined_calls,
         fn_cache_hits: compiled.fn_cache_hits,
         simd_loops_vectorized: compiled.simd_loops_vectorized,
+        regalloc_reused_regs: compiled.regalloc_reused_regs,
+        stack_spills_avoided: compiled.stack_spills_avoided,
     })
 }
 

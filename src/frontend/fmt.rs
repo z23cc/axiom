@@ -78,7 +78,12 @@ pub fn format_fn_signature(f: &FnDef) -> String {
 }
 
 fn format_struct(s: &StructDef) -> String {
-    let mut out = format!("struct {} {{\n", s.name);
+    let tparams = if s.type_params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", s.type_params.join(", "))
+    };
+    let mut out = format!("struct {}{} {{\n", s.name, tparams);
     for f in &s.fields {
         out.push_str(&format!("    {}: {},\n", f.name, f.ty.display()));
     }
@@ -105,7 +110,12 @@ fn format_table(t: &TableDef) -> String {
 
 fn format_typestate(ts: &TypestateDef) -> String {
     let kw = if ts.is_linear { "typestate" } else { "enum" };
-    let mut out = format!("{} {} {{\n", kw, ts.name);
+    let tparams = if ts.type_params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", ts.type_params.join(", "))
+    };
+    let mut out = format!("{} {}{} {{\n", kw, ts.name, tparams);
     for v in &ts.variants {
         if v.fields.is_empty() {
             out.push_str(&format!("    {},\n", v.name));

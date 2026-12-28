@@ -128,6 +128,7 @@ pub struct FieldDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDef {
     pub name: String,
+    pub type_params: Vec<String>,
     pub fields: Vec<FieldDef>,
     pub span: Span,
 }
@@ -151,6 +152,7 @@ pub struct StateVariant {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypestateDef {
     pub name: String,
+    pub type_params: Vec<String>,
     pub is_linear: bool,
     pub variants: Vec<StateVariant>,
     pub span: Span,
