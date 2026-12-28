@@ -960,6 +960,8 @@ impl X86Emitter {
             Expr::MethodCall {
                 receiver, method, ..
             } if (receiver == "Str" && (method == "eq" || method == "contains"))
+                || (receiver == "Fs" && method == "write_text")
+                || (self.tensor_vars.contains(receiver) && method == "save_gguf")
                 || ((self.map_vars.contains(receiver) || self.smap_vars.contains(receiver))
                     && method == "has") =>
             {
