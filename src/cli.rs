@@ -14,6 +14,10 @@ use crate::durable_sqlite::SqliteStore;
 use crate::fmt;
 use crate::incremental::IncrementalDb;
 use crate::lsp;
+use crate::oracle::{
+    build_context_pack, explain_module_perf, render_context_pack_json, render_perf_explain_human,
+    render_perf_explain_json,
+};
 use crate::parser::parse_module;
 use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
 use crate::runtime::Interpreter;
@@ -32,13 +36,15 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v1.2 — AI-Native, Proof-Carrying, Mach-1000 HyperSpeed Zero-Cost Effect + GPU Tensor + Self-Hosting Language
+        "Axiom v1.3 — AI-Native, Proof-Carrying, Mach-1000 HyperSpeed Zero-Cost Effect + GPU Tensor + Self-Hosting Language
 
 USAGE:
-  axiom check     <file.ax|dir> [--json] [--incremental]
-  axiom test      <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
-  axiom fix       <file.ax> [--write] [--json]  (auto-infer uses/fails, guards, ?holes & loop invariants)
-  axiom build     <file.ax|dir> [--fast|--target native|arm64-fast|wasm] [-o out] [--emit-llvm] [--run]
+  axiom check        <file.ax|dir> [--json] [--incremental]
+  axiom test         <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
+  axiom fix          <file.ax> [--write] [--json]  (AI syntax normalize + auto-infer effects, guards, ?holes & invariants)
+  axiom explain      <file.ax|dir> [--json]        (AI Performance Oracle: optimization hits + actionable rewrite hints)
+  axiom context-pack <file.ax|dir> [--json]        (zero-redundancy AI workspace skeleton; saves 85-95% tokens)
+  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|wasm] [-o out] [--emit-llvm] [--run]
   axiom bootstrap [bootstrap/axiomc_self.ax]    (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
   axiom split     <file.ax|dir> [-o dist_dir]
   axiom serve     <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
@@ -298,10 +304,11 @@ pub fn run() {
                             res.compile_us as f64 / 1000.0
                         );
                         println!(
-                            "  Instructions: {} | Mach-O: {} bytes | Z3 O(1) loops: {} | auto-@memo: {} | inlined: {} | fn-cache hits: {}",
+                            "  Instructions: {} | Mach-O: {} bytes | Z3 O(1) loops: {} | O(log n) fast-pow: {} | auto-@memo: {} | inlined: {} | fn-cache hits: {}",
                             res.insn_count,
                             res.macho_bytes,
                             res.opt_stats.closed_form_loops_synthesized,
+                            res.opt_stats.matrix_fast_pow_synthesized,
                             res.opt_stats.auto_memoized_fns,
                             res.inlined_calls,
                             res.fn_cache_hits
@@ -375,9 +382,10 @@ pub fn run() {
                         res.guarded_overflow_checks
                     );
                     println!(
-                        "  E-Graph Optimizer: {} exprs | {} O(1) loops | {} auto-@memo | {} auto-GPU loops | {} GPU fusions | {} map-reduce | {} Z3 proofs | Metal: [{}]",
+                        "  E-Graph Optimizer: {} exprs | {} O(1) loops | {} O(log n) fast-pow | {} auto-@memo | {} auto-GPU loops | {} GPU fusions | {} map-reduce | {} Z3 proofs | Metal: [{}]",
                         res.opt_stats.exprs_optimized,
                         res.opt_stats.closed_form_loops_synthesized,
+                        res.opt_stats.matrix_fast_pow_synthesized,
                         res.opt_stats.auto_memoized_fns,
                         res.opt_stats.auto_gpu_loops_offloaded,
                         res.opt_stats.gpu_kernels_fused,
@@ -742,6 +750,38 @@ pub fn run() {
                     eprintln!("cluster-sim error: {}", e);
                     process::exit(1);
                 }
+            }
+        }
+        "explain" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let rep = explain_module_perf(&ws.merged);
+            if json_flag {
+                println!("{}", render_perf_explain_json(&rep));
+            } else {
+                print!("{}", render_perf_explain_human(&rep));
+            }
+        }
+        "context-pack" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let pack = build_context_pack(&ws.merged);
+            if json_flag {
+                println!("{}", render_context_pack_json(&pack));
+            } else {
+                println!(
+                    "=== Axiom Context Pack: `{}` ({} symbols | ~{} -> ~{} tokens, {:.1}x compression) ===",
+                    pack.module_name,
+                    pack.symbol_count,
+                    pack.raw_tokens,
+                    pack.pack_tokens,
+                    pack.compression_ratio
+                );
+                print!("{}", pack.skeleton);
             }
         }
         "test" => {

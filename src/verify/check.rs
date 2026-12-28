@@ -1495,7 +1495,7 @@ impl Checker {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
                         match method.as_str() {
-                            "matmul_f32" | "matmul_f16" => TypeExpr::F64,
+                            "matmul_f32" | "matmul_f16" | "matmul_f16_relu" => TypeExpr::F64,
                             _ => TypeExpr::U64,
                         }
                     }

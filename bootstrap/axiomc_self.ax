@@ -61,6 +61,10 @@ table Fns {
     ens_ret_tok: u64,
 }
 
+table FnHash {
+    fn_p1: u64,
+}
+
 table LoadedMods {
     start: u64,
     len: u64,
@@ -891,11 +895,68 @@ fn sym_lookup(src: str, tok_idx: u64) -> u64
     found
 }
 
+fn tok_hash512(src: str, tok_idx: u64) -> u64
+    uses { Tokens }
+{
+    let st = Tokens[tok_idx].start;
+    let ln = Tokens[tok_idx].len;
+    let mut h: u64 = 5381;
+    let mut i: u64 = 0;
+    while i < ln {
+        h = (h * 33 + Str.byte_at(src, st + i)) % 65536;
+        i += 1;
+    }
+    h % 512
+}
+
+fn fn_hash_build(src: str)
+    uses { Tokens, Fns, FnHash }
+{
+    FnHash.clear();
+    let mut zi: u64 = 0;
+    while zi < 512 {
+        let _z = FnHash.insert(0);
+        zi += 1;
+    }
+    let n = Fns.len();
+    let mut fi: u64 = 0;
+    while fi < n {
+        let mut slot = tok_hash512(src, Fns[fi].name_tok);
+        let mut probes: u64 = 0;
+        while probes < 512 {
+            if FnHash[slot].fn_p1 == 0 {
+                FnHash[slot].fn_p1 = fi + 1;
+                probes = 512;
+            } else {
+                slot = (slot + 1) % 512;
+                probes += 1;
+            }
+        }
+        fi += 1;
+    }
+}
+
 fn fn_lookup(src: str, tok_idx: u64) -> u64
-    uses { Tokens, Fns }
+    uses { Tokens, Fns, FnHash }
 {
     let s1 = Tokens[tok_idx].start;
     let l1 = Tokens[tok_idx].len;
+    if FnHash.len() == 512 {
+        let mut slot = tok_hash512(src, tok_idx);
+        let mut probes: u64 = 0;
+        while probes < 512 {
+            let fp1 = FnHash[slot].fn_p1;
+            if fp1 == 0 {
+                return 0;
+            }
+            let nt = Fns[fp1 - 1].name_tok;
+            if Str.slice_eq(src, s1, l1, Tokens[nt].start, Tokens[nt].len) {
+                return fp1;
+            }
+            slot = (slot + 1) % 512;
+            probes += 1;
+        }
+    }
     let n = Fns.len();
     let mut i: u64 = 0;
     while i < n {
@@ -926,7 +987,7 @@ fn tbl_lookup(src: str, tok_idx: u64) -> u64
 }
 
 fn verify_expr(src: str, fn_id: u64, nid: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, SymTab, VerifyState, Console }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, SymTab, VerifyState, Console }
 {
     if nid == 0 {
         return;
@@ -973,7 +1034,7 @@ fn verify_expr(src: str, fn_id: u64, nid: u64)
 }
 
 fn verify_block(src: str, fn_id: u64, blk_id: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, SymTab, VerifyState, Console }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, SymTab, VerifyState, Console }
 {
     if blk_id == 0 {
         return;
@@ -1030,8 +1091,9 @@ fn verify_block(src: str, fn_id: u64, blk_id: u64)
 }
 
 fn verify_all(src: str) -> u64
-    uses { Tokens, AstNodes, ListItems, Params, Fns, SymTab, VerifyState, Console }
+    uses { Tokens, AstNodes, ListItems, Params, Fns, FnHash, SymTab, VerifyState, Console }
 {
+    fn_hash_build(src);
     SymTab.clear();
     VerifyState.clear();
     let _s0 = SymTab.insert(999999, 0, 0, 0, 0);
@@ -2725,7 +2787,7 @@ fn flush_wasm_section(sec_id: u64, start_idx: u64)
 }
 
 fn emit_wasm_expr(src: str, nid: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, WasmBuf }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, WasmBuf }
 {
     if nid == 0 {
         wb_push(66);
@@ -2838,7 +2900,7 @@ fn emit_wasm_expr(src: str, nid: u64)
 }
 
 fn emit_wasm_block(src: str, blk_id: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, WasmBuf }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, WasmBuf }
 {
     if blk_id == 0 {
         return;
@@ -2909,7 +2971,7 @@ fn emit_wasm_block(src: str, blk_id: u64)
 }
 
 fn emit_wasm_binary(src: str) -> u64
-    uses { Tokens, AstNodes, ListItems, Fns, SymTab, CallTmps, WasmBuf, Out }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, SymTab, CallTmps, WasmBuf, Out }
 {
     Out.reset();
     // Magic `\0asm` + Version 1
@@ -3227,7 +3289,7 @@ fn a64_emit_epilogue()
 }
 
 fn emit_a64_expr(src: str, nid: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, A64Words, A64Calls }
 {
     if nid == 0 {
         a64_emit_imm64(0);
@@ -3460,7 +3522,7 @@ fn emit_a64_expr(src: str, nid: u64)
 }
 
 fn a64_try_emit_tail_call(src: str, expr_id: u64) -> bool
-    uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls, A64FnCtx }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, A64Words, A64Calls, A64FnCtx }
 {
     if expr_id == 0 || AstNodes[expr_id].kind != 4 {
         return false;
@@ -3501,7 +3563,7 @@ fn a64_try_emit_tail_call(src: str, expr_id: u64) -> bool
 }
 
 fn a64_emit_branch_false(src: str, cond_nid: u64) -> u64
-    uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, A64Words, A64Calls }
 {
     // Register-Direct Compare-Branch Fusion (`CMP` + inverted `B.cond`, zero `CSET`/`CBZ`)!
     if cond_nid != 0 && AstNodes[cond_nid].kind == 3 {
@@ -3551,7 +3613,7 @@ fn a64_emit_branch_false(src: str, cond_nid: u64) -> u64
 }
 
 fn emit_a64_block(src: str, blk_id: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls, A64FnCtx }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, A64Words, A64Calls, A64FnCtx }
 {
     if blk_id == 0 {
         return;
@@ -3670,7 +3732,7 @@ fn out_padded_str(s: str, total_len: u64)
 }
 
 fn emit_arm64_macho(src: str) -> u64
-    uses { Tokens, AstNodes, ListItems, Fns, SymTab, A64Words, A64FnOff, A64Calls, A64FnCtx, Out }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, SymTab, A64Words, A64FnOff, A64Calls, A64FnCtx, Out }
 {
     A64Words.clear();
     A64FnOff.clear();
@@ -3946,7 +4008,7 @@ fn emit_arm64_macho(src: str) -> u64
 // ============================================================================
 
 fn compile_file(mode: u64, in_path: str, out_path: str) -> u64
-    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, A64FnCtx, Io, Out, Console }
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, FnHash, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, A64FnCtx, Io, Out, Console }
 {
     let src = load_workspace_src(in_path);
     if Str.len(src) == 0 {
@@ -4038,7 +4100,7 @@ fn compile_file(mode: u64, in_path: str, out_path: str) -> u64
 }
 
 fn main() -> u64
-    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, A64FnCtx, Io, Out, Console }
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, FnHash, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, A64FnCtx, Io, Out, Console }
 {
     let ac = Io.argc();
     if ac < 3 {

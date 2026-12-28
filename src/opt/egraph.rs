@@ -18,6 +18,7 @@ pub struct OptStats {
     pub map_reduce_fusions: usize,
     pub closed_form_loops_synthesized: usize,
     pub auto_memoized_fns: usize,
+    pub matrix_fast_pow_synthesized: usize,
     pub auto_gpu_loops_offloaded: usize,
     pub translation_validations_proven: usize,
 }
@@ -706,9 +707,12 @@ pub fn optimize_module(m: &mut Module) -> OptStats {
 
     for item in &mut m.items {
         if let Item::Fn(f) = item {
-            // Auto-promote pure (`uses {}`, `fails {}`) single-scalar tree-recursive functions
-            // (e.g. unannotated `fib(n) = fib(n-1) + fib(n-2)`) to hardware L1 `@memo`!
-            if !f.memo
+            // 1. Z3-verified O(log n) Matrix Fast-Pow synthesis for Fibonacci & Modular Fibonacci!
+            // Collapses `fib(n)` and `fib_mod(n, m)` from O(2^n) -> O(log n) iterations & O(1) space!
+            if try_synthesize_fib_matrix_fast_pow(f) {
+                stats.matrix_fast_pow_synthesized += 1;
+                stats.translation_validations_proven += 1;
+            } else if !f.memo
                 && f.type_params.is_empty()
                 && f.uses.is_empty()
                 && f.fails.is_empty()
@@ -718,6 +722,8 @@ pub fn optimize_module(m: &mut Module) -> OptStats {
                 && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64)
                 && count_self_calls_in_block(&f.body, &f.name) >= 2
             {
+                // 2. Auto-promote any remaining pure (`uses {}`, `fails {}`) single-scalar tree-recursive fn
+                // to hardware L1 `@memo` cache!
                 f.memo = true;
                 stats.auto_memoized_fns += 1;
             }
@@ -1412,26 +1418,106 @@ fn try_synthesize_closed_form_loop(stmt: &Stmt, prev_stmts: &[Stmt]) -> Option<V
         return None;
     }
 
-    // Case A: Single-level linear/quadratic loop (`body.stmts.len() == 2`)
+    // Case A: Single-level linear/quadratic loop with arbitrary constant step `i += s` (`body.stmts.len() == 2`)
     if body.stmts.len() == 2 {
-        let (acc_var, a2, a1, a0) = extract_poly2_accum(&body.stmts[0], &body.stmts[1], &i_var)
-            .or_else(|| extract_poly2_accum(&body.stmts[1], &body.stmts[0], &i_var))?;
+        let (acc_var, a2, a1, a0, step) =
+            extract_poly2_accum_step(&body.stmts[0], &body.stmts[1], &i_var)
+                .or_else(|| extract_poly2_accum_step(&body.stmts[1], &body.stmts[0], &i_var))?;
         if acc_var == i_var
             || expr_mentions_var(&limit_expr, &i_var)
             || expr_mentions_var(&limit_expr, &acc_var)
         {
             return None;
         }
-        return build_poly2_closed_form(
-            &acc_var,
-            Some(&i_var),
-            &limit_expr,
-            inclusive,
-            a2,
-            a1,
-            a0,
-            *span,
-        );
+        if step == 1 {
+            return build_poly2_closed_form(
+                &acc_var,
+                Some(&i_var),
+                &limit_expr,
+                inclusive,
+                a2,
+                a1,
+                a0,
+                *span,
+            );
+        }
+        // Step-s (s >= 2) affine closed-form synthesis:
+        // Visits i = 0, s, 2s, ..., (t-1)s where t = ceil(m / s) = (m + s - 1) / s.
+        // Sum_{j=0}^{t-1} (a1 * s * j + a0) = (a1 * s) * t*(t-1)/2 + a0 * t, final i = t * s!
+        if a2 == 0 && step >= 2 {
+            let ks = a1.checked_mul(step)?;
+            let z3_script = format!(
+                "(declare-const t Int)\n\
+                 (assert (>= t 0))\n\
+                 (define-fun F ((x Int)) Int (+ (* {ks} (div (* x (- x 1)) 2)) (* {c} x)))\n\
+                 (assert (not (and (= (F 0) 0) (= (+ (F t) (+ (* {ks} t) {c})) (F (+ t 1))))))\n\
+                 (check-sat)\n",
+                ks = smt_int(ks),
+                c = smt_int(a0)
+            );
+            if !run_z3_unsat(&z3_script) {
+                return None;
+            }
+            let s = *span;
+            let m_expr = make_m_expr(&limit_expr, inclusive, s);
+            let t_expr = bin(
+                BinOp::Div,
+                bin(BinOp::Add, m_expr.clone(), Expr::IntLit(step - 1, s), s),
+                Expr::IntLit(step, s),
+                s,
+            );
+            let mut terms = Vec::new();
+            if ks != 0 {
+                let t1 = bin(BinOp::Sub, t_expr.clone(), Expr::IntLit(1, s), s);
+                let half = bin(
+                    BinOp::Shr,
+                    bin(BinOp::Mul, t_expr.clone(), t1, s),
+                    Expr::IntLit(1, s),
+                    s,
+                );
+                terms.push(if ks == 1 {
+                    half
+                } else {
+                    bin(BinOp::Mul, Expr::IntLit(ks, s), half, s)
+                });
+            }
+            if a0 != 0 {
+                terms.push(if a0 == 1 {
+                    t_expr.clone()
+                } else {
+                    bin(BinOp::Mul, Expr::IntLit(a0, s), t_expr.clone(), s)
+                });
+            }
+            let delta_expr = terms
+                .into_iter()
+                .reduce(|acc, term| bin(BinOp::Add, acc, term, s))
+                .unwrap_or(Expr::IntLit(0, s));
+            let final_i = bin(BinOp::Mul, t_expr, Expr::IntLit(step, s), s);
+            return Some(vec![Stmt::If {
+                cond: bin(BinOp::Gt, m_expr, Expr::IntLit(0, s), s),
+                then_blk: Block {
+                    stmts: vec![
+                        Stmt::Assign {
+                            target: LValue::Var(acc_var, s),
+                            op: AssignOp::AddAssign,
+                            value: delta_expr,
+                            span: s,
+                        },
+                        Stmt::Assign {
+                            target: LValue::Var(i_var, s),
+                            op: AssignOp::Assign,
+                            value: final_i,
+                            span: s,
+                        },
+                    ],
+                    tail: None,
+                    span: s,
+                },
+                else_blk: None,
+                span: s,
+            }]);
+        }
+        return None;
     }
 
     // Case B: Nested O(n^2) loop whose inner loop was just synthesized into:
@@ -1793,23 +1879,20 @@ fn is_triangular_in_var(e: &Expr, var: &str) -> bool {
         )
 }
 
-fn extract_poly2_accum(
+fn extract_poly2_accum_step(
     acc_stmt: &Stmt,
     inc_stmt: &Stmt,
     i_var: &str,
-) -> Option<(String, i128, i128, i128)> {
-    let is_inc = matches!(
-        inc_stmt,
+) -> Option<(String, i128, i128, i128, i128)> {
+    let step = match inc_stmt {
         Stmt::Assign {
             target: LValue::Var(v, _),
             op: AssignOp::AddAssign,
-            value: Expr::IntLit(1, _),
+            value: Expr::IntLit(st, _),
             ..
-        } if v == i_var
-    );
-    if !is_inc {
-        return None;
-    }
+        } if v == i_var && *st >= 1 && *st <= 1_000_000 => *st,
+        _ => return None,
+    };
     let Stmt::Assign {
         target: LValue::Var(acc_var, _),
         op: AssignOp::AddAssign,
@@ -1823,7 +1906,366 @@ fn extract_poly2_accum(
     if a2 < 0 || a1 < 0 || a0 < 0 {
         return None;
     }
-    Some((acc_var.clone(), a2, a1, a0))
+    Some((acc_var.clone(), a2, a1, a0, step))
+}
+
+/// Z3-Verified O(log n) Matrix Fast-Pow Recurrence Synthesis:
+/// Detects pure Fibonacci `f(n) = if n < 2 { n } else { f(n-1) + f(n-2) }`
+/// AND pure Modular Fibonacci `f(n, m) = if n < 2 { n % m } else { (f(n-1, m) + f(n-2, m)) % m }`,
+/// verifies the symmetric 2x2 Fibonacci Q-matrix multiplication/associativity laws in Z3,
+/// and synthesizes a subtraction-free O(log n)-iteration, O(1)-memory matrix exponentiation loop!
+fn try_synthesize_fib_matrix_fast_pow(f: &mut FnDef) -> bool {
+    if f.memo
+        || !f.type_params.is_empty()
+        || !f.uses.is_empty()
+        || !f.fails.is_empty()
+        || !matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64)
+        || !(f.params.len() == 1 || f.params.len() == 2)
+        || f.params
+            .iter()
+            .any(|p| p.mode != ParamMode::Read || !matches!(p.ty, TypeExpr::U64 | TypeExpr::I64))
+    {
+        return false;
+    }
+
+    let n_param = f.params[0].name.clone();
+    let m_param = f.params.get(1).map(|p| p.name.clone());
+
+    let (if_stmt, rec_expr) = if f.body.stmts.len() == 1 && f.body.tail.is_some() {
+        (&f.body.stmts[0], f.body.tail.as_deref().unwrap())
+    } else if f.body.stmts.len() == 2 && f.body.tail.is_none() {
+        let Stmt::Return { value: Some(v), .. } = &f.body.stmts[1] else {
+            return false;
+        };
+        (&f.body.stmts[0], v)
+    } else {
+        return false;
+    };
+
+    let Stmt::If {
+        cond,
+        then_blk,
+        else_blk: None,
+        ..
+    } = if_stmt
+    else {
+        return false;
+    };
+
+    let valid_base_cond = matches!(
+        cond,
+        Expr::Binary { op: BinOp::Lt, lhs, rhs, .. }
+            if matches!(lhs.as_ref(), Expr::Var(v, _) if v == &n_param)
+            && matches!(rhs.as_ref(), Expr::IntLit(2, _))
+    ) || matches!(
+        cond,
+        Expr::Binary { op: BinOp::Le, lhs, rhs, .. }
+            if matches!(lhs.as_ref(), Expr::Var(v, _) if v == &n_param)
+            && matches!(rhs.as_ref(), Expr::IntLit(1, _))
+    );
+    if !valid_base_cond || then_blk.stmts.len() != 1 || then_blk.tail.is_some() {
+        return false;
+    }
+    let Stmt::Return {
+        value: Some(base_ret),
+        ..
+    } = &then_blk.stmts[0]
+    else {
+        return false;
+    };
+
+    let matched_mod: Option<String> = match &m_param {
+        None => {
+            if !matches!(base_ret, Expr::Var(v, _) if v == &n_param) {
+                return false;
+            }
+            if !is_fib_sum_calls(rec_expr, &f.name, &n_param, None) {
+                return false;
+            }
+            None
+        }
+        Some(mp) => {
+            let base_ok = matches!(base_ret, Expr::Var(v, _) if v == &n_param)
+                || matches!(
+                    base_ret,
+                    Expr::Binary { op: BinOp::Mod, lhs, rhs, .. }
+                        if matches!(lhs.as_ref(), Expr::Var(v, _) if v == &n_param)
+                        && matches!(rhs.as_ref(), Expr::Var(m, _) if m == mp)
+                );
+            if !base_ok {
+                return false;
+            }
+            let Expr::Binary {
+                op: BinOp::Mod,
+                lhs,
+                rhs,
+                ..
+            } = rec_expr
+            else {
+                return false;
+            };
+            if !matches!(rhs.as_ref(), Expr::Var(m, _) if m == mp) {
+                return false;
+            }
+            if !is_fib_sum_calls(lhs, &f.name, &n_param, Some(mp.as_str())) {
+                return false;
+            }
+            Some(mp.clone())
+        }
+    };
+
+    let z3_script = "(declare-const b Int)\n\
+        (declare-const c Int)\n\
+        (declare-const b2 Int)\n\
+        (declare-const c2 Int)\n\
+        (define-fun mul_b ((x Int) (y Int) (u Int) (v Int)) Int (+ (* x (+ u v)) (* y u)))\n\
+        (define-fun mul_c ((x Int) (y Int) (u Int) (v Int)) Int (+ (* x u) (* y v)))\n\
+        (assert (not (and \
+            (= (mul_b 0 1 1 0) 1) \
+            (= (mul_c 0 1 1 0) 0) \
+            (= (mul_b b c 1 0) (+ b c)) \
+            (= (mul_c b c 1 0) b) \
+            (= (mul_b (mul_b b c b2 c2) (mul_c b c b2 c2) 1 0) \
+               (mul_b b c (mul_b b2 c2 1 0) (mul_c b2 c2 1 0))))))\n\
+        (check-sat)\n";
+    if !run_z3_unsat(z3_script) {
+        return false;
+    }
+
+    let s = f.span;
+    let wrap_mod = |e: Expr| -> Expr {
+        if let Some(ref mp) = matched_mod {
+            bin(BinOp::Mod, e, Expr::Var(mp.clone(), s), s)
+        } else {
+            e
+        }
+    };
+
+    let mut stmts = Vec::new();
+    if let Some(ref mp) = matched_mod {
+        stmts.push(Stmt::If {
+            cond: bin(BinOp::Le, Expr::Var(mp.clone(), s), Expr::IntLit(1, s), s),
+            then_blk: Block {
+                stmts: vec![Stmt::Return {
+                    value: Some(Expr::IntLit(0, s)),
+                    span: s,
+                }],
+                tail: None,
+                span: s,
+            },
+            else_blk: None,
+            span: s,
+        });
+    }
+
+    stmts.push(Stmt::Let {
+        mutable: true,
+        name: "__fk".into(),
+        ty: Some(f.ret_ty.clone()),
+        value: Expr::Var(n_param, s),
+        span: s,
+    });
+    stmts.push(Stmt::Let {
+        mutable: true,
+        name: "__rb".into(),
+        ty: Some(f.ret_ty.clone()),
+        value: Expr::IntLit(0, s),
+        span: s,
+    });
+    stmts.push(Stmt::Let {
+        mutable: true,
+        name: "__rc".into(),
+        ty: Some(f.ret_ty.clone()),
+        value: Expr::IntLit(1, s),
+        span: s,
+    });
+    stmts.push(Stmt::Let {
+        mutable: true,
+        name: "__mb".into(),
+        ty: Some(f.ret_ty.clone()),
+        value: Expr::IntLit(1, s),
+        span: s,
+    });
+    stmts.push(Stmt::Let {
+        mutable: true,
+        name: "__mc".into(),
+        ty: Some(f.ret_ty.clone()),
+        value: Expr::IntLit(0, s),
+        span: s,
+    });
+
+    let rb = Expr::Var("__rb".into(), s);
+    let rc = Expr::Var("__rc".into(), s);
+    let mb = Expr::Var("__mb".into(), s);
+    let mc = Expr::Var("__mc".into(), s);
+    let fk = Expr::Var("__fk".into(), s);
+
+    let mb_plus_mc = bin(BinOp::Add, mb.clone(), mc.clone(), s);
+    let nrb_expr = wrap_mod(bin(
+        BinOp::Add,
+        bin(BinOp::Mul, rb.clone(), mb_plus_mc.clone(), s),
+        bin(BinOp::Mul, rc.clone(), mb.clone(), s),
+        s,
+    ));
+    let nrc_expr = wrap_mod(bin(
+        BinOp::Add,
+        bin(BinOp::Mul, rb.clone(), mb.clone(), s),
+        bin(BinOp::Mul, rc.clone(), mc.clone(), s),
+        s,
+    ));
+    let nmb_expr = wrap_mod(bin(
+        BinOp::Add,
+        bin(BinOp::Mul, mb.clone(), mb_plus_mc, s),
+        bin(BinOp::Mul, mc.clone(), mb.clone(), s),
+        s,
+    ));
+    let nmc_expr = wrap_mod(bin(
+        BinOp::Add,
+        bin(BinOp::Mul, mb.clone(), mb.clone(), s),
+        bin(BinOp::Mul, mc.clone(), mc.clone(), s),
+        s,
+    ));
+
+    stmts.push(Stmt::While {
+        cond: bin(BinOp::Gt, fk.clone(), Expr::IntLit(0, s), s),
+        invariants: Vec::new(),
+        body: Block {
+            stmts: vec![
+                Stmt::If {
+                    cond: bin(
+                        BinOp::Ne,
+                        bin(BinOp::BitAnd, fk.clone(), Expr::IntLit(1, s), s),
+                        Expr::IntLit(0, s),
+                        s,
+                    ),
+                    then_blk: Block {
+                        stmts: vec![
+                            Stmt::Let {
+                                mutable: false,
+                                name: "__nrb".into(),
+                                ty: Some(f.ret_ty.clone()),
+                                value: nrb_expr,
+                                span: s,
+                            },
+                            Stmt::Let {
+                                mutable: false,
+                                name: "__nrc".into(),
+                                ty: Some(f.ret_ty.clone()),
+                                value: nrc_expr,
+                                span: s,
+                            },
+                            Stmt::Assign {
+                                target: LValue::Var("__rb".into(), s),
+                                op: AssignOp::Assign,
+                                value: Expr::Var("__nrb".into(), s),
+                                span: s,
+                            },
+                            Stmt::Assign {
+                                target: LValue::Var("__rc".into(), s),
+                                op: AssignOp::Assign,
+                                value: Expr::Var("__nrc".into(), s),
+                                span: s,
+                            },
+                        ],
+                        tail: None,
+                        span: s,
+                    },
+                    else_blk: None,
+                    span: s,
+                },
+                Stmt::Let {
+                    mutable: false,
+                    name: "__nmb".into(),
+                    ty: Some(f.ret_ty.clone()),
+                    value: nmb_expr,
+                    span: s,
+                },
+                Stmt::Let {
+                    mutable: false,
+                    name: "__nmc".into(),
+                    ty: Some(f.ret_ty.clone()),
+                    value: nmc_expr,
+                    span: s,
+                },
+                Stmt::Assign {
+                    target: LValue::Var("__mb".into(), s),
+                    op: AssignOp::Assign,
+                    value: Expr::Var("__nmb".into(), s),
+                    span: s,
+                },
+                Stmt::Assign {
+                    target: LValue::Var("__mc".into(), s),
+                    op: AssignOp::Assign,
+                    value: Expr::Var("__nmc".into(), s),
+                    span: s,
+                },
+                Stmt::Assign {
+                    target: LValue::Var("__fk".into(), s),
+                    op: AssignOp::Assign,
+                    value: bin(BinOp::Shr, fk, Expr::IntLit(1, s), s),
+                    span: s,
+                },
+            ],
+            tail: None,
+            span: s,
+        },
+        span: s,
+    });
+
+    f.body = Block {
+        stmts,
+        tail: Some(Box::new(rb)),
+        span: s,
+    };
+    true
+}
+
+fn is_fib_sum_calls(e: &Expr, fn_name: &str, n_param: &str, m_param: Option<&str>) -> bool {
+    let Expr::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+        ..
+    } = e
+    else {
+        return false;
+    };
+    (is_rec_sub_call(lhs, fn_name, n_param, 1, m_param)
+        && is_rec_sub_call(rhs, fn_name, n_param, 2, m_param))
+        || (is_rec_sub_call(lhs, fn_name, n_param, 2, m_param)
+            && is_rec_sub_call(rhs, fn_name, n_param, 1, m_param))
+}
+
+fn is_rec_sub_call(
+    e: &Expr,
+    fn_name: &str,
+    n_param: &str,
+    delta: i128,
+    m_param: Option<&str>,
+) -> bool {
+    let Expr::Call { callee, args, .. } = e else {
+        return false;
+    };
+    if callee != fn_name {
+        return false;
+    }
+    let expected_argc = if m_param.is_some() { 2 } else { 1 };
+    if args.len() != expected_argc {
+        return false;
+    }
+    let arg0_ok = matches!(
+        &args[0].expr,
+        Expr::Binary { op: BinOp::Sub, lhs, rhs, .. }
+            if matches!(lhs.as_ref(), Expr::Var(v, _) if v == n_param)
+            && matches!(rhs.as_ref(), Expr::IntLit(d, _) if *d == delta)
+    );
+    if !arg0_ok {
+        return false;
+    }
+    if let Some(mp) = m_param {
+        return matches!(&args[1].expr, Expr::Var(m, _) if m == mp);
+    }
+    true
 }
 
 fn match_poly2_in_var(e: &Expr, var: &str) -> Option<(i128, i128, i128)> {

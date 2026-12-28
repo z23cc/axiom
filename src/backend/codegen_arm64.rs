@@ -82,9 +82,159 @@ struct CachedFnCode {
     needs_print_f64: bool,
 }
 
+fn fn_cache_disk_path() -> PathBuf {
+    std::env::temp_dir().join("axiom_v13_a64_fn_cache.bin")
+}
+
+fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
+    let mut map = HashMap::new();
+    let Ok(bytes) = fs::read(fn_cache_disk_path()) else {
+        return map;
+    };
+    if bytes.len() < 8 || &bytes[0..8] != b"AXMC13\0\0" {
+        return map;
+    }
+    let mut pos = 8usize;
+    let read_u32 = |buf: &[u8], p: &mut usize| -> Option<u32> {
+        if *p + 4 > buf.len() {
+            return None;
+        }
+        let v = u32::from_le_bytes([buf[*p], buf[*p + 1], buf[*p + 2], buf[*p + 3]]);
+        *p += 4;
+        Some(v)
+    };
+    while pos + 32 < bytes.len() && map.len() < 4096 {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes[pos..pos + 32]);
+        pos += 32;
+        let Some(flags) = bytes.get(pos).copied() else {
+            break;
+        };
+        pos += 1;
+        let Some(nw) = read_u32(&bytes, &mut pos).map(|v| v as usize) else {
+            break;
+        };
+        if pos + nw * 4 > bytes.len() {
+            break;
+        }
+        let mut words = Vec::with_capacity(nw);
+        for _ in 0..nw {
+            words.push(read_u32(&bytes, &mut pos).unwrap());
+        }
+        let Some(nc) = read_u32(&bytes, &mut pos).map(|v| v as usize) else {
+            break;
+        };
+        let mut call_patches = Vec::with_capacity(nc);
+        let mut ok = true;
+        for _ in 0..nc {
+            let (Some(rel), Some(slen)) = (read_u32(&bytes, &mut pos), read_u32(&bytes, &mut pos))
+            else {
+                ok = false;
+                break;
+            };
+            let sl = slen as usize;
+            if pos + sl > bytes.len() {
+                ok = false;
+                break;
+            }
+            let Ok(s) = std::str::from_utf8(&bytes[pos..pos + sl]) else {
+                ok = false;
+                break;
+            };
+            pos += sl;
+            call_patches.push((rel as usize, s.to_string()));
+        }
+        if !ok {
+            break;
+        }
+        let Some(na) = read_u32(&bytes, &mut pos).map(|v| v as usize) else {
+            break;
+        };
+        if pos + na * 4 > bytes.len() {
+            break;
+        }
+        let mut adrp_patches = Vec::with_capacity(na);
+        for _ in 0..na {
+            adrp_patches.push(read_u32(&bytes, &mut pos).unwrap() as usize);
+        }
+        let Some(ns) = read_u32(&bytes, &mut pos).map(|v| v as usize) else {
+            break;
+        };
+        let mut str_patches = Vec::with_capacity(ns);
+        for _ in 0..ns {
+            let (Some(rel), Some(blen)) = (read_u32(&bytes, &mut pos), read_u32(&bytes, &mut pos))
+            else {
+                ok = false;
+                break;
+            };
+            let bl = blen as usize;
+            if pos + bl > bytes.len() {
+                ok = false;
+                break;
+            }
+            str_patches.push((rel as usize, bytes[pos..pos + bl].to_vec()));
+            pos += bl;
+        }
+        if !ok {
+            break;
+        }
+        map.insert(
+            key,
+            CachedFnCode {
+                words,
+                call_patches,
+                adrp_patches,
+                str_patches,
+                needs_print_u64: (flags & 1) != 0,
+                needs_print_i64: (flags & 2) != 0,
+                needs_print_f64: (flags & 4) != 0,
+            },
+        );
+    }
+    map
+}
+
+fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
+    use std::io::Write;
+    let path = fn_cache_disk_path();
+    let needs_header = fs::metadata(&path).map(|m| m.len() < 8).unwrap_or(true);
+    let mut rec = Vec::with_capacity(64 + entry.words.len() * 4);
+    if needs_header {
+        rec.extend_from_slice(b"AXMC13\0\0");
+    }
+    rec.extend_from_slice(key);
+    let flags = u8::from(entry.needs_print_u64)
+        | (u8::from(entry.needs_print_i64) << 1)
+        | (u8::from(entry.needs_print_f64) << 2);
+    rec.push(flags);
+    put_u32le(&mut rec, entry.words.len() as u32);
+    for &w in &entry.words {
+        put_u32le(&mut rec, w);
+    }
+    put_u32le(&mut rec, entry.call_patches.len() as u32);
+    for (rel, callee) in &entry.call_patches {
+        put_u32le(&mut rec, *rel as u32);
+        put_u32le(&mut rec, callee.len() as u32);
+        rec.extend_from_slice(callee.as_bytes());
+    }
+    put_u32le(&mut rec, entry.adrp_patches.len() as u32);
+    for &rel in &entry.adrp_patches {
+        put_u32le(&mut rec, rel as u32);
+    }
+    put_u32le(&mut rec, entry.str_patches.len() as u32);
+    for (rel, raw) in &entry.str_patches {
+        put_u32le(&mut rec, *rel as u32);
+        put_u32le(&mut rec, raw.len() as u32);
+        rec.extend_from_slice(raw);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(&rec);
+    }
+}
+
 fn fn_mc_cache() -> &'static RwLock<HashMap<[u8; 32], CachedFnCode>> {
     static CACHE: OnceLock<RwLock<HashMap<[u8; 32], CachedFnCode>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    CACHE.get_or_init(|| RwLock::new(load_fn_cache_from_disk()))
 }
 
 // ============================================================================
@@ -185,6 +335,11 @@ fn enc_cmp_reg(rn: u32, rm: u32) -> u32 {
 #[inline]
 fn enc_mul(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9b00_7c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_madd(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x9b00_0000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
@@ -1183,7 +1338,7 @@ impl Arm64Emitter {
         }
     }
 
-    /// Branchless CSEL fast path for `if (a <op> b) { reg_t } else { reg_e }`!
+    /// Branchless CSEL fast path for `if (a <op> b) { reg_or_const } else { reg_or_const }`!
     fn try_emit_branchless_csel(
         &mut self,
         cond: &Expr,
@@ -1197,9 +1352,6 @@ impl Arm64Emitter {
         else {
             return Ok(false);
         };
-        let (Some(rt), Some(re)) = (self.reg_for_var(t_expr), self.reg_for_var(e_expr)) else {
-            return Ok(false);
-        };
         let Expr::Binary { op, lhs, rhs, .. } = cond else {
             return Ok(false);
         };
@@ -1209,6 +1361,34 @@ impl Arm64Emitter {
         ) {
             return Ok(false);
         }
+        let rt = match self.reg_for_var(t_expr) {
+            Some(r) => r,
+            None => match t_expr {
+                Expr::IntLit(v, _) => {
+                    self.emit_imm64_reg(9, *v as u64);
+                    9
+                }
+                Expr::BoolLit(b, _) => {
+                    self.emit_imm64_reg(9, u64::from(*b));
+                    9
+                }
+                _ => return Ok(false),
+            },
+        };
+        let re = match self.reg_for_var(e_expr) {
+            Some(r) => r,
+            None => match e_expr {
+                Expr::IntLit(v, _) => {
+                    self.emit_imm64_reg(10, *v as u64);
+                    10
+                }
+                Expr::BoolLit(b, _) => {
+                    self.emit_imm64_reg(10, u64::from(*b));
+                    10
+                }
+                _ => return Ok(false),
+            },
+        };
         let is_float = self.expr_kind(lhs).is_float() || self.expr_kind(rhs).is_float();
         let true_cond = if is_float {
             self.emit_float_cmp(lhs, rhs)?;
@@ -1326,6 +1506,61 @@ impl Arm64Emitter {
                 }
 
                 let signed = self.expr_kind(lhs).is_signed() || self.expr_kind(rhs).is_signed();
+
+                // -1. Peephole Hardware MADD / MSUB Multiply-Accumulate Fusion (1 instruction!):
+                //     `(a * b) + c`, `c + (a * b)` -> `MADD X0, X_a, X_b, X_c`
+                //     `c - (a * b)`                -> `MSUB X0, X_a, X_b, X_c`
+                if *op == BinOp::Add {
+                    if let Expr::Binary {
+                        op: BinOp::Mul,
+                        lhs: ml,
+                        rhs: mr,
+                        ..
+                    } = lhs.as_ref()
+                    {
+                        if let (Some(ra), Some(rb), Some(rc)) = (
+                            self.reg_for_var(ml),
+                            self.reg_for_var(mr),
+                            self.reg_for_var(rhs),
+                        ) {
+                            self.emit(enc_madd(0, ra, rb, rc));
+                            return Ok(());
+                        }
+                    }
+                    if let Expr::Binary {
+                        op: BinOp::Mul,
+                        lhs: ml,
+                        rhs: mr,
+                        ..
+                    } = rhs.as_ref()
+                    {
+                        if let (Some(rc), Some(ra), Some(rb)) = (
+                            self.reg_for_var(lhs),
+                            self.reg_for_var(ml),
+                            self.reg_for_var(mr),
+                        ) {
+                            self.emit(enc_madd(0, ra, rb, rc));
+                            return Ok(());
+                        }
+                    }
+                } else if *op == BinOp::Sub {
+                    if let Expr::Binary {
+                        op: BinOp::Mul,
+                        lhs: ml,
+                        rhs: mr,
+                        ..
+                    } = rhs.as_ref()
+                    {
+                        if let (Some(rc), Some(ra), Some(rb)) = (
+                            self.reg_for_var(lhs),
+                            self.reg_for_var(ml),
+                            self.reg_for_var(mr),
+                        ) {
+                            self.emit(enc_msub(0, ra, rb, rc));
+                            return Ok(());
+                        }
+                    }
+                }
 
                 // 0. Peephole immediate shift (`UBFM`/`SBFM`: 1 instruction for `x << k`, `x >> k`!)
                 if let Some(sh) = Self::shift_imm_for_expr(rhs) {
@@ -2006,7 +2241,7 @@ impl Arm64Emitter {
 
     fn compute_fn_cache_key(&self, f: &FnDef) -> [u8; 32] {
         let mut s = String::with_capacity(256);
-        s.push_str("v1.2_a64|");
+        s.push_str("v1.3_a64|");
         s.push_str(&fmt::format_module(&Module {
             name: String::new(),
             imports: Vec::new(),
@@ -2225,7 +2460,8 @@ impl Arm64Emitter {
             needs_print_f64: fn_needs_f64,
         };
         if let Ok(mut cache_w) = fn_mc_cache().write() {
-            if cache_w.len() < 4096 {
+            if cache_w.len() < 4096 && !cache_w.contains_key(&cache_key) {
+                append_fn_cache_to_disk(&cache_key, &cached);
                 cache_w.insert(cache_key, cached);
             }
         }

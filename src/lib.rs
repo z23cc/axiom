@@ -11,7 +11,7 @@ pub mod util;
 pub mod verify;
 
 // Ergonomic flat re-exports so internal modules and tests stay concise.
-pub use ai::{acp, autofix, lsp, patch, studio};
+pub use ai::{acp, autofix, lsp, oracle, patch, studio};
 pub use backend::{codegen_arm64, codegen_llvm, codegen_metal, codegen_wasm, tier_split};
 pub use bench::compare as compare_bench;
 pub use frontend::{ast, fmt, lexer, parser, workspace};

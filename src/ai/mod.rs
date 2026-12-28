@@ -1,6 +1,7 @@
-//! AI-native toolchain: Agent Compiler Protocol (ACP/MCP), native IDE LSP, transactional AST patching, auto-fix synthesizer, and Web Studio.
+//! AI-native toolchain: Agent Compiler Protocol (ACP/MCP), native IDE LSP, performance oracle & parallel tournament, transactional AST patching, auto-fix synthesizer, and Web Studio.
 pub mod acp;
 pub mod autofix;
 pub mod lsp;
+pub mod oracle;
 pub mod patch;
 pub mod studio;

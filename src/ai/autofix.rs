@@ -15,16 +15,17 @@ pub struct AutoFixReport {
     pub final_check: FullCheckReport,
 }
 
-/// Zero-Friction Auto-Repair & Contract Hole Synthesizer (`axiom fix`).
+/// Zero-Friction Auto-Repair, Anti-Hallucination Syntax Normalizer & Contract Hole Synthesizer (`axiom fix`).
 ///
 /// Iteratively repairs:
+///   0. Cross-language AI syntax hallucinations (`module x;`, `Enum::Var`, `effect { op ... }`, `-> ()`, `:=`, `elif`)
 ///   1. Missing `uses { ... }` effects & missing `fails { ... }` error declarations (Tier 0)
 ///   2. Missing `mut` / `take` call-site modifiers (Tier 0)
 ///   3. Incomplete typed holes `?hole` via Z3-verified SyGuS-lite candidate synthesis (Tier 1)
 ///   4. `u64_overflow` / `u64_underflow` failures via automatic guard / precondition synthesis (Tier 1)
+///   5. Missing inductive `while` loop invariants via postcondition generalization + Z3 proof (Tier 1)
 pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
-    let mut cur_src = src.to_string();
-    let mut applied_fixes: Vec<String> = Vec::new();
+    let (mut cur_src, mut applied_fixes) = normalize_ai_syntax(src);
 
     for _round in 0..8 {
         let mut m = parse_module(&cur_src).map_err(|e| {
@@ -202,6 +203,203 @@ pub fn render_autofix_json(rep: &AutoFixReport) -> String {
         json::esc(&rep.fixed_source),
         acp::render_check_json(&rep.final_check)
     )
+}
+
+/// Anti-Hallucination Pre-Parse Syntax Normalizer for AI Agents.
+/// Safely rewrites common Rust/Blood/Python/Go cross-language syntax slips outside strings & comments:
+///   - `module name;` -> `module name`
+///   - `Type::Variant` -> `Type.Variant`
+///   - `op name(...)` inside `effect { ... }` -> `fn name(...)`
+///   - `-> ()` -> omitted unit return
+///   - `:=` -> `=`
+///   - `elif ` -> `else if `
+pub fn normalize_ai_syntax(src: &str) -> (String, Vec<String>) {
+    let mut fixes: Vec<String> = Vec::new();
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 32);
+    let mut i = 0usize;
+    let mut in_effect_depth: i32 = 0;
+    let mut saw_effect_kw = false;
+
+    let mut fixed_mod_semi = false;
+    let mut fixed_colons = 0usize;
+    let mut fixed_op_kw = 0usize;
+    let mut fixed_unit_ret = 0usize;
+    let mut fixed_walrus = 0usize;
+    let mut fixed_elif = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Preserve line comments verbatim
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        // Preserve string literals verbatim
+        if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < len {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+
+        // Track `effect Name { ... }` brace scope for `op` -> `fn`
+        if b == b'{' {
+            if saw_effect_kw && in_effect_depth == 0 {
+                in_effect_depth = 1;
+                saw_effect_kw = false;
+            } else if in_effect_depth > 0 {
+                in_effect_depth += 1;
+            }
+            out.push('{');
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            if in_effect_depth > 0 {
+                in_effect_depth -= 1;
+            }
+            out.push('}');
+            i += 1;
+            continue;
+        }
+
+        // `Type::Variant` -> `Type.Variant`
+        if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
+            out.push('.');
+            i += 2;
+            fixed_colons += 1;
+            continue;
+        }
+
+        // `:=` -> `=`
+        if b == b':' && i + 1 < len && bytes[i + 1] == b'=' {
+            out.push('=');
+            i += 2;
+            fixed_walrus += 1;
+            continue;
+        }
+
+        // `-> ()` -> ``
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
+            let mut j = i + 2;
+            while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j + 1 < len && bytes[j] == b'(' && bytes[j + 1] == b')' {
+                i = j + 2;
+                fixed_unit_ret += 1;
+                continue;
+            }
+        }
+
+        // Word-level checks
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            if word == "effect" {
+                saw_effect_kw = true;
+                out.push_str(word);
+                continue;
+            }
+            if word == "op" && in_effect_depth == 1 {
+                out.push_str("fn");
+                fixed_op_kw += 1;
+                continue;
+            }
+            if word == "elif" {
+                out.push_str("else if");
+                fixed_elif += 1;
+                continue;
+            }
+            if word == "module" {
+                out.push_str(word);
+                // Strip trailing `;` on `module foo;` header!
+                let mut j = i;
+                while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                    j += 1;
+                }
+                let name_st = j;
+                while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > name_st {
+                    let mut k = j;
+                    while k < len && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                        k += 1;
+                    }
+                    if k < len && bytes[k] == b';' {
+                        out.push_str(&src[i..j]);
+                        i = k + 1;
+                        fixed_mod_semi = true;
+                        continue;
+                    }
+                }
+                continue;
+            }
+            out.push_str(word);
+            continue;
+        }
+
+        // Copy raw UTF-8 character safely
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if fixed_mod_semi {
+        fixes.push("[Syntax Normalizer] Removed trailing `;` after `module` declaration".into());
+    }
+    if fixed_colons > 0 {
+        fixes.push(format!(
+            "[Syntax Normalizer] Converted {} Rust-style `::` path separator(s) to Axiom `.`",
+            fixed_colons
+        ));
+    }
+    if fixed_op_kw > 0 {
+        fixes.push(format!(
+            "[Syntax Normalizer] Converted {} Blood-style `op` declaration(s) inside `effect` to `fn`",
+            fixed_op_kw
+        ));
+    }
+    if fixed_unit_ret > 0 {
+        fixes.push(format!(
+            "[Syntax Normalizer] Removed {} Rust-style `-> ()` unit return annotation(s)",
+            fixed_unit_ret
+        ));
+    }
+    if fixed_walrus > 0 {
+        fixes.push(format!(
+            "[Syntax Normalizer] Normalized {} `:=` assignment(s) to `=`",
+            fixed_walrus
+        ));
+    }
+    if fixed_elif > 0 {
+        fixes.push(format!(
+            "[Syntax Normalizer] Normalized {} `elif` branch(es) to `else if`",
+            fixed_elif
+        ));
+    }
+
+    (out, fixes)
 }
 
 fn find_fn_mut<'a>(m: &'a mut Module, name: &str) -> Option<&'a mut FnDef> {

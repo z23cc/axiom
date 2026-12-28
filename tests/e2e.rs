@@ -13,6 +13,7 @@ use axiom::fmt;
 use axiom::incremental::IncrementalDb;
 use axiom::lsp::{handle_lsp_message, LspState};
 use axiom::mono::specialize_module;
+use axiom::oracle::{build_context_pack, explain_module_perf, run_patch_tournament};
 use axiom::parser::parse_module;
 use axiom::patch::{apply_transactional_patch, PatchOp};
 use axiom::runtime::{Interpreter, Value};
@@ -1845,8 +1846,8 @@ fn f4(x: u64) -> u64 requires { x <= 1000 } ensures |r| { r == x + 4 } { x + 4 }
         stats
     );
     assert!(
-        stats.auto_memoized_fns >= 1,
-        "expected unannotated pure `fib` to be auto-memoized, got {:?}",
+        stats.auto_memoized_fns + stats.matrix_fast_pow_synthesized >= 1,
+        "expected unannotated pure `fib` to be auto-collapsed (O(log n) matrix fast-pow or @memo), got {:?}",
         stats
     );
 
@@ -1921,7 +1922,7 @@ fn v12_mach1000_fast_arm64_f64_syscall_print_inlining_csel_and_fn_cache() {
     let out_bin = std::env::temp_dir().join("axiom_v12_mach1000_fast");
     let res1 = compile_to_arm64_fast(&m, &out_bin).expect("first v12 fast compile");
     assert!(res1.opt_stats.closed_form_loops_synthesized >= 3);
-    assert!(res1.opt_stats.auto_memoized_fns >= 1);
+    assert!(res1.opt_stats.auto_memoized_fns + res1.opt_stats.matrix_fast_pow_synthesized >= 1);
     assert!(res1.inlined_calls >= 2, "expected small leaf fns inlined");
 
     // Second compile MUST hit Function-Level CSG Machine-Code Cache for all functions!
@@ -1957,6 +1958,294 @@ fn v12_mach1000_fast_arm64_f64_syscall_print_inlining_csel_and_fn_cache() {
     }
 
     let _ = std::fs::remove_file(&out_bin);
+}
+
+#[test]
+fn v13_ai_anti_hallucination_syntax_repair_and_expanded_patch_ops() {
+    // 1. AI draft mixing Rust (`module x;`, `::`, `-> ()`), Blood (`effect { op ... }`),
+    //    Go (`:=`), and Python (`elif`) syntax slips + missing `uses { Meter }`!
+    let messy_ai_draft = r#"module ai_cross_lang;
+
+effect Meter {
+    op score(x: u64) -> u64;
+}
+
+enum Level {
+    Low,
+    High,
+}
+
+fn noop(x: u64) -> () {
+    let y := x;
+    let _z = y;
+}
+
+fn classify(x: u64) -> u64 {
+    let lvl = Level::High;
+    let bonus: u64 = match lvl {
+        Level::Low => 1,
+        Level::High => 10,
+    };
+    let mut out: u64 := 0;
+    if x == 0 {
+        out = bonus;
+    } elif x == 1 {
+        out = bonus + 1;
+    } else {
+        out = Meter.score(x) + bonus;
+    }
+    out
+}
+"#;
+    let fixed = auto_fix_source(messy_ai_draft).expect("auto-fix cross-language AI draft");
+    assert!(
+        fixed.fully_proven,
+        "expected cross-language AI draft to auto-repair to fully_proven, fixes={:?}, diags={:?}",
+        fixed.applied_fixes, fixed.final_check.tier0.diagnostics
+    );
+    assert!(
+        fixed
+            .applied_fixes
+            .iter()
+            .any(|f| f.contains("Syntax Normalizer"))
+            && fixed
+                .applied_fixes
+                .iter()
+                .any(|f| f.contains("Added missing capability `Meter`")),
+        "expected both syntax normalizer & effect auto-infer fixes, got {:?}",
+        fixed.applied_fixes
+    );
+
+    // 2. Expanded atomic `PatchOp::Batch` (`AddFn` + `AddTest` + `FillHole`) with Axiom Lock!
+    let base_src = r#"module batch_demo
+fn double_safe(x: u64) -> u64
+    requires { x <= 1000 }
+    ensures |r| { r == x + x }
+{
+    ?body
+}
+"#;
+    let batch = PatchOp::Batch(vec![
+        PatchOp::FillHole {
+            fn_name: "double_safe".into(),
+            hole_id: "body".into(),
+            expr_src: "x + x".into(),
+        },
+        PatchOp::AddFn {
+            fn_src: "fn triple_safe(x: u64) -> u64 requires { x <= 1000 } ensures |r| { r == x + x + x } { x + x + x }".into(),
+        },
+        PatchOp::AddTest {
+            test_src: "test \"batch added test\" { assert_eq(double_safe(7), 14); assert_eq(triple_safe(7), 21); }".into(),
+        },
+    ]);
+    let outcome = apply_transactional_patch(base_src, &batch).expect("apply batch patch");
+    assert!(
+        outcome.committed && outcome.axioms_preserved,
+        "expected atomic batch commit, got: {}",
+        outcome.summary
+    );
+    assert!(outcome.patched_source.contains("fn triple_safe"));
+    assert!(outcome.patched_source.contains("batch added test"));
+}
+
+#[test]
+fn v13_ai_perf_oracle_parallel_tournament_and_context_pack() {
+    // 1. AI Performance Oracle (`explain_module_perf`): reports BOTH hits AND missed-opt coaching hints!
+    let oracle_src = r#"module oracle_demo
+
+fn fast_fib(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    fast_fib(n - 1) + fast_fib(n - 2)
+}
+
+fn impure_tree(n: u64) -> u64
+    uses { Console }
+{
+    if n < 2 {
+        Console.print(n);
+        return n;
+    }
+    impure_tree(n - 1) + impure_tree(n - 2)
+}
+
+fn main() -> u64 {
+    fast_fib(20)
+}
+"#;
+    let m_or = parse_module(oracle_src).expect("parse oracle_demo");
+    let perf = explain_module_perf(&m_or);
+    assert!(perf.opt_stats.matrix_fast_pow_synthesized >= 1);
+    let fast_info = perf
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "fast_fib")
+        .expect("fast_fib insight");
+    assert!(
+        fast_info
+            .optimizations_fired
+            .iter()
+            .any(|s| s.contains("Q-matrix fast-pow")),
+        "got {:?}",
+        fast_info.optimizations_fired
+    );
+    let impure_info = perf
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "impure_tree")
+        .expect("impure_tree insight");
+    assert!(
+        impure_info
+            .missed_opportunities
+            .iter()
+            .any(|s| s.contains("blocking auto-@memo")),
+        "expected actionable hint for impure_tree, got {:?}",
+        impure_info.missed_opportunities
+    );
+
+    // 2. Speculative Parallel Patch Tournament (`run_patch_tournament`):
+    //    Candidate 0: violates ensures (ROLLED BACK by Z3!)
+    //    Candidate 1: correct, verbose (more ARM64 insns)
+    //    Candidate 2: correct & minimal (fewer ARM64 insns -> WINS!)
+    let tourn_src = r#"module tourn_demo
+fn compute(x: u64) -> u64
+    requires { x <= 100000 }
+    ensures |r| { r == x * 2 + 1 }
+{
+    return 0;
+}
+fn main() -> u64 {
+    compute(42)
+}
+"#;
+    let cands = vec![
+        "{ return x * 2; }".to_string(),
+        "{ let a = x + 0; let b = a + x; let c = b + 1; let d = c + 0; return d; }".to_string(),
+        "{ return x + x + 1; }".to_string(),
+    ];
+    let trep = run_patch_tournament(tourn_src, "compute", &cands).expect("run tournament");
+    assert!(
+        !trep.candidates[0].committed,
+        "buggy candidate 0 must fail Z3"
+    );
+    assert!(trep.candidates[1].committed, "candidate 1 must prove");
+    assert!(trep.candidates[2].committed, "candidate 2 must prove");
+    assert_eq!(
+        trep.winner_index,
+        Some(2),
+        "expected minimal proven candidate 2 to win tournament, got {:?}",
+        trep.candidates
+    );
+
+    // 3. Zero-Redundancy AI Context Pack on full 4,134-LOC `bootstrap/axiomc_self.ax`!
+    let ws = load_workspace(Path::new("bootstrap/axiomc_self.ax")).expect("load axiomc_self");
+    let pack = build_context_pack(&ws.merged);
+    assert!(
+        pack.compression_ratio >= 5.0,
+        "expected >=5x token compression on 4134-LOC self-host compiler, got {:.2}x ({} -> {})",
+        pack.compression_ratio,
+        pack.raw_tokens,
+        pack.pack_tokens
+    );
+    assert!(pack.skeleton.contains("fn fn_lookup"));
+    assert!(pack.skeleton.contains("table FnHash"));
+}
+
+#[test]
+fn v13_ologn_matrix_fast_pow_step_s_madd_csel_disk_cache_and_metal_f16_relu() {
+    // 1. Showcase `examples/v13_ai_mach1000.ax` in interpreter tests + Stage-0 `--fast` ARM64!
+    let src = include_str!("../examples/v13_ai_mach1000.ax");
+    let rep = acp::analyze_source(src).expect("analyze v13_ai_mach1000");
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let m = parse_module(src).expect("parse v13_ai_mach1000");
+    for item in &m.items {
+        if let axiom::ast::Item::Test(t) = item {
+            let mut interp = Interpreter::new(&m, 42);
+            interp
+                .run_test(t)
+                .unwrap_or_else(|e| panic!("v13 test '{}' failed: {}", t.name, e.display()));
+        }
+    }
+
+    let out_bin = std::env::temp_dir().join("axiom_v13_ai_mach1000_fast");
+    let r1 = compile_to_arm64_fast(&m, &out_bin).expect("first v13 fast compile");
+    assert!(
+        r1.opt_stats.matrix_fast_pow_synthesized >= 2,
+        "expected fib + fib_mod synthesized to O(log n) matrix fast-pow, got {:?}",
+        r1.opt_stats
+    );
+    assert!(
+        r1.opt_stats.auto_memoized_fns >= 1,
+        "expected trib auto-memoized, got {:?}",
+        r1.opt_stats
+    );
+    assert!(
+        r1.opt_stats.closed_form_loops_synthesized >= 1,
+        "expected step3_sum collapsed to O(1), got {:?}",
+        r1.opt_stats
+    );
+
+    // 2nd compile MUST hit persistent CSG machine-code cache + disk cache file exists!
+    let r2 = compile_to_arm64_fast(&m, &out_bin).expect("second v13 fast compile");
+    assert!(r2.fn_cache_hits >= 5, "got {}", r2.fn_cache_hits);
+    assert!(
+        std::env::temp_dir()
+            .join("axiom_v13_a64_fn_cache.bin")
+            .exists(),
+        "expected persistent disk fn machine-code cache"
+    );
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let ex = Command::new(&out_bin)
+            .output()
+            .expect("exec v13_ai_mach1000_fast");
+        assert!(ex.status.success());
+        let out = String::from_utf8_lossy(&ex.stdout);
+        assert!(
+            out.contains("fib(80): 23416728348467685")
+                && out.contains("fib_mod(1e9, 1e9+7): 21")
+                && out.contains("trib(40): 7046319384")
+                && out.contains("step3_sum(1e6): 333334000000")
+                && out.contains("fma_csel: 1060 17")
+                && out.contains("[Axiom ARM64 Fast] 1098"),
+            "unexpected v13_ai_mach1000_fast output:\n{}",
+            out
+        );
+    }
+    let _ = std::fs::remove_file(&out_bin);
+
+    // 2. Native Metal 3 fused `Gpu.matmul_f16_relu(64)` exact verification vs `Gpu.matmul_f16(64) - 0.5*64*64`!
+    let relu_src = r#"module v13_relu_check
+fn main() -> u64
+    uses { Console, Gpu }
+{
+    let raw = Gpu.matmul_f16(64);
+    let relu = Gpu.matmul_f16_relu(64);
+    Console.print("raw:", raw, "relu:", relu);
+    // For n=64 every C[i][j] > 0.5, so raw - relu == 0.5 * 64 * 64 == 2048.0!
+    let diff = raw - relu;
+    if diff > 2047.0 && diff < 2049.0 {
+        return 2048;
+    }
+    0
+}
+"#;
+    let m_relu = parse_module(relu_src).expect("parse v13_relu_check");
+    let relu_bin = std::env::temp_dir().join("axiom_v13_relu_check_bin");
+    let built = compile_to_native(&m_relu, &BTreeSet::new(), &relu_bin, false)
+        .expect("build v13_relu_check");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("run v13_relu_check");
+    assert!(run.status.success());
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("[Axiom Native] 2048"),
+        "expected exact 2048 diff for fused matmul_f16_relu, got:\n{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
 }
 
 fn serde_esc_path(p: &Path) -> String {

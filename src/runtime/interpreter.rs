@@ -1173,6 +1173,25 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(Value::F64(sum))
             }
+            ("Gpu", "matmul_f16_relu") => {
+                let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                let mut sum = 0.0f64;
+                for i in 0..n {
+                    for j in 0..n {
+                        let mut acc = 0.0f32;
+                        for k in 0..n {
+                            let a = (((i + k) % 7) as f32) * 0.25f32;
+                            let b = (((k + 2 * j) % 5) as f32) * 0.25f32;
+                            acc += a * b;
+                        }
+                        let v = acc - 0.5f32;
+                        if v > 0.0f32 {
+                            sum += v as f64;
+                        }
+                    }
+                }
+                Ok(Value::F64(sum))
+            }
             _ => {
                 // Dynamic Algebraic Effect Handler dispatch!
                 let matched_arm = self.handlers.iter().rev().find_map(|(eff, arms)| {

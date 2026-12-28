@@ -22,6 +22,13 @@ pub enum PatchOp {
         cond_src: String,
         return_expr_src: String,
     },
+    AddFn {
+        fn_src: String,
+    },
+    AddTest {
+        test_src: String,
+    },
+    Batch(Vec<PatchOp>),
 }
 
 #[derive(Debug, Clone)]
@@ -35,7 +42,7 @@ pub struct PatchOutcome {
     pub summary: String,
 }
 
-/// Apply an atomic AST-level semantic patch with Axiom Lock & transactional verification.
+/// Apply an atomic AST-level semantic patch (or batch of patches) with Axiom Lock & transactional verification.
 /// If Tier 0 fails or Tier 1 Z3 proof fails, `committed` is false (caller must not overwrite disk).
 pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome, String> {
     let orig_mod = parse_module(src).map_err(|e| {
@@ -46,86 +53,33 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
     })?;
     let mut patched_mod = orig_mod.clone();
 
-    let (fn_name, op_kind) = match op {
-        PatchOp::FillHole { fn_name, .. } => (fn_name.clone(), "fill_hole".to_string()),
-        PatchOp::ReplaceBody { fn_name, .. } => (fn_name.clone(), "replace_body".to_string()),
-        PatchOp::AddGuard { fn_name, .. } => (fn_name.clone(), "add_guard".to_string()),
-    };
-
-    let target_fn = patched_mod
+    // Axiom Lock snapshot: ALL existing function signatures + contracts MUST remain immutable!
+    let specs_before: Vec<(String, String)> = orig_mod
         .items
-        .iter_mut()
-        .find_map(|it| match it {
-            Item::Fn(f) if f.name == fn_name => Some(f),
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) => Some((
+                f.name.clone(),
+                semantic_hash(&fmt::format_fn_signature(f), &[]),
+            )),
             _ => None,
         })
-        .ok_or_else(|| {
-            format!(
-                "function '{}' not found in module '{}'",
-                fn_name, orig_mod.name
-            )
-        })?;
+        .collect();
 
-    // Axiom Lock snapshot: signature + tier + uses + fails + requires + ensures MUST remain immutable!
-    let spec_before = semantic_hash(&fmt::format_fn_signature(target_fn), &[]);
+    let (fn_name, op_kind) = apply_patch_op_mut(&mut patched_mod, op)?;
 
-    match op {
-        PatchOp::FillHole {
-            hole_id, expr_src, ..
-        } => {
-            let replacement = parse_expr_str(expr_src).map_err(|e| {
-                format!(
-                    "patch expression parse error at {}:{}: {}",
-                    e.span.line, e.span.col, e.message
-                )
-            })?;
-            let mut counter = 0usize;
-            let replaced =
-                replace_hole_in_block(&mut target_fn.body, hole_id, &replacement, &mut counter);
-            if !replaced {
-                return Err(format!(
-                    "typed hole `?{}` not found in function '{}'",
-                    hole_id, fn_name
-                ));
-            }
-        }
-        PatchOp::ReplaceBody { body_src, .. } => {
-            let new_body = parse_block_str(body_src).map_err(|e| {
-                format!(
-                    "patch body parse error at {}:{}: {}",
-                    e.span.line, e.span.col, e.message
-                )
-            })?;
-            target_fn.body = new_body;
-        }
-        PatchOp::AddGuard {
-            cond_src,
-            return_expr_src,
-            ..
-        } => {
-            let cond = parse_expr_str(cond_src)
-                .map_err(|e| format!("guard condition parse error: {}", e.message))?;
-            let ret_expr = parse_expr_str(return_expr_src)
-                .map_err(|e| format!("guard return expr parse error: {}", e.message))?;
-            let guard_stmt = Stmt::If {
-                cond,
-                then_blk: Block {
-                    stmts: vec![Stmt::Return {
-                        value: Some(ret_expr),
-                        span: Span::default(),
-                    }],
-                    tail: None,
-                    span: Span::default(),
-                },
-                else_blk: None,
-                span: Span::default(),
-            };
-            target_fn.body.stmts.insert(0, guard_stmt);
-        }
-    }
-
-    let spec_after = semantic_hash(&fmt::format_fn_signature(target_fn), &[]);
-    let axioms_preserved = spec_before == spec_after;
+    let axioms_preserved = specs_before.iter().all(|(name, before_h)| {
+        patched_mod
+            .items
+            .iter()
+            .find_map(|it| match it {
+                Item::Fn(f) if &f.name == name => {
+                    Some(semantic_hash(&fmt::format_fn_signature(f), &[]) == *before_h)
+                }
+                _ => None,
+            })
+            .unwrap_or(false)
+    });
 
     let patched_source = fmt::format_module(&patched_mod);
     let report: FullCheckReport = acp::analyze_source(&patched_source)?;
@@ -177,6 +131,163 @@ pub fn apply_transactional_patch(src: &str, op: &PatchOp) -> Result<PatchOutcome
         check_json,
         summary,
     })
+}
+
+fn apply_patch_op_mut(patched_mod: &mut Module, op: &PatchOp) -> Result<(String, String), String> {
+    match op {
+        PatchOp::Batch(ops) => {
+            let mut last_name = patched_mod.name.clone();
+            for sub in ops {
+                let (n, _) = apply_patch_op_mut(patched_mod, sub)?;
+                last_name = n;
+            }
+            Ok((last_name, format!("batch({})", ops.len())))
+        }
+        PatchOp::AddFn { fn_src } => {
+            let wrapped = format!("module __patch_tmp\n{}\n", fn_src);
+            let tmp_mod = parse_module(&wrapped).map_err(|e| {
+                format!(
+                    "AddFn parse error at {}:{}: {}",
+                    e.span.line, e.span.col, e.message
+                )
+            })?;
+            let new_fn = tmp_mod
+                .items
+                .into_iter()
+                .find_map(|it| match it {
+                    Item::Fn(f) => Some(f),
+                    _ => None,
+                })
+                .ok_or_else(|| "AddFn expected a `fn ...` declaration".to_string())?;
+            let name = new_fn.name.clone();
+            if patched_mod
+                .items
+                .iter()
+                .any(|it| matches!(it, Item::Fn(f) if f.name == name))
+            {
+                return Err(format!(
+                    "function `{}` already exists (use ReplaceBody)",
+                    name
+                ));
+            }
+            patched_mod.items.push(Item::Fn(new_fn));
+            Ok((name, "add_fn".to_string()))
+        }
+        PatchOp::AddTest { test_src } => {
+            let wrapped = format!("module __patch_tmp\n{}\n", test_src);
+            let tmp_mod = parse_module(&wrapped).map_err(|e| {
+                format!(
+                    "AddTest parse error at {}:{}: {}",
+                    e.span.line, e.span.col, e.message
+                )
+            })?;
+            let new_test = tmp_mod
+                .items
+                .into_iter()
+                .find_map(|it| match it {
+                    Item::Test(t) => Some(t),
+                    _ => None,
+                })
+                .ok_or_else(|| "AddTest expected a `test \"...\" { ... }` block".to_string())?;
+            let name = new_test.name.clone();
+            patched_mod.items.push(Item::Test(new_test));
+            Ok((name, "add_test".to_string()))
+        }
+        PatchOp::FillHole {
+            fn_name,
+            hole_id,
+            expr_src,
+        } => {
+            let target_fn = patched_mod
+                .items
+                .iter_mut()
+                .find_map(|it| match it {
+                    Item::Fn(f) if &f.name == fn_name => Some(f),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "function '{}' not found in module '{}'",
+                        fn_name, patched_mod.name
+                    )
+                })?;
+            let replacement = parse_expr_str(expr_src).map_err(|e| {
+                format!(
+                    "patch expression parse error at {}:{}: {}",
+                    e.span.line, e.span.col, e.message
+                )
+            })?;
+            let mut counter = 0usize;
+            if !replace_hole_in_block(&mut target_fn.body, hole_id, &replacement, &mut counter) {
+                return Err(format!(
+                    "typed hole `?{}` not found in function '{}'",
+                    hole_id, fn_name
+                ));
+            }
+            Ok((fn_name.clone(), "fill_hole".to_string()))
+        }
+        PatchOp::ReplaceBody { fn_name, body_src } => {
+            let target_fn = patched_mod
+                .items
+                .iter_mut()
+                .find_map(|it| match it {
+                    Item::Fn(f) if &f.name == fn_name => Some(f),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "function '{}' not found in module '{}'",
+                        fn_name, patched_mod.name
+                    )
+                })?;
+            let new_body = parse_block_str(body_src).map_err(|e| {
+                format!(
+                    "patch body parse error at {}:{}: {}",
+                    e.span.line, e.span.col, e.message
+                )
+            })?;
+            target_fn.body = new_body;
+            Ok((fn_name.clone(), "replace_body".to_string()))
+        }
+        PatchOp::AddGuard {
+            fn_name,
+            cond_src,
+            return_expr_src,
+        } => {
+            let target_fn = patched_mod
+                .items
+                .iter_mut()
+                .find_map(|it| match it {
+                    Item::Fn(f) if &f.name == fn_name => Some(f),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "function '{}' not found in module '{}'",
+                        fn_name, patched_mod.name
+                    )
+                })?;
+            let cond = parse_expr_str(cond_src)
+                .map_err(|e| format!("guard condition parse error: {}", e.message))?;
+            let ret_expr = parse_expr_str(return_expr_src)
+                .map_err(|e| format!("guard return expr parse error: {}", e.message))?;
+            let guard_stmt = Stmt::If {
+                cond,
+                then_blk: Block {
+                    stmts: vec![Stmt::Return {
+                        value: Some(ret_expr),
+                        span: Span::default(),
+                    }],
+                    tail: None,
+                    span: Span::default(),
+                },
+                else_blk: None,
+                span: Span::default(),
+            };
+            target_fn.body.stmts.insert(0, guard_stmt);
+            Ok((fn_name.clone(), "add_guard".to_string()))
+        }
+    }
 }
 
 pub fn render_patch_json(out: &PatchOutcome) -> String {

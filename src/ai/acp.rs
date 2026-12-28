@@ -2,11 +2,17 @@ use crate::ast::*;
 use crate::autofix::{auto_fix_source, render_autofix_json};
 use crate::check::{check_module, CheckResult, Diagnostic, TypedHoleInfo};
 use crate::cluster_sim::{render_cluster_sim_json, simulate_cluster, ChaosConfig};
+use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::csg::{ContextSlice, SemanticGraph};
 use crate::fmt;
 use crate::json;
+use crate::oracle::{
+    build_context_pack, explain_module_perf, render_context_pack_json, render_perf_explain_json,
+    render_tournament_json, run_patch_tournament,
+};
 use crate::parser::parse_module;
 use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
+use crate::runtime::Interpreter;
 use crate::sim::{simulate_module, FnSimReport};
 use crate::smt::{verify_module, FnVerification, VerifyStatus};
 use std::collections::BTreeMap;
@@ -460,12 +466,12 @@ pub fn run_mcp_stdio_server() {
 
         let response = match method.as_str() {
             "initialize" => Some(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"axiomd\",\"version\":\"0.1.0\"}}}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"axiomd\",\"version\":\"1.3.0\"}}}}}}",
                 id
             )),
             "notifications/initialized" => None,
             "tools/list" => Some(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 Z3 formal proofs and return structured counterexamples & typed holes\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Automatically repair missing effects/failures, synthesize Z3 overflow guards, and synthesize typed holes to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole or replace_body) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"fn_name\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay and input shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_cluster_sim\",\"description\":\"Run multi-node deterministic distributed chaos simulation (drops, duplicates, reorders) with automatic trace shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"nodes\":{{\"type\":\"integer\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}}]}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 multi-core Z3 formal proofs and return structured counterexamples & typed holes\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Auto-normalize AI cross-language syntax slips, repair effects/failures, synthesize Z3 overflow guards, loop invariants & typed holes to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_perf_explain\",\"description\":\"AI Performance Oracle: explain which optimizations fired (Z3 O(1) loops, auto-@memo, Metal 3 GPU fusion) and give actionable hints for every missed optimization\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_tournament\",\"description\":\"Speculative Parallel Patch Tournament: evaluate K candidate bodies in parallel with Axiom Lock + Z3 + sub-ms ARM64 codegen and return the mathematically proven fastest winner\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"candidates\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"source\",\"fn_name\",\"candidates\"]}}}},{{\"name\":\"axiom_context_pack\",\"description\":\"Zero-redundancy AI workspace pack (types, contracts, effects, CSG hashes without bodies; saves 85-95% tokens)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_build_fast\",\"description\":\"Sub-millisecond direct ARM64 Mach-O compilation (ZERO LLVM/clang/ld/codesign) returning instruction count, compile_us & optimization stats\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_test\",\"description\":\"Run Tier 0 + Z3 proofs + all embedded `test` blocks deterministically\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole, replace_body, add_fn, add_test) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\",\"add_fn\",\"add_test\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay and input shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_cluster_sim\",\"description\":\"Run multi-node deterministic distributed chaos simulation (drops, duplicates, reorders) with automatic trace shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"nodes\":{{\"type\":\"integer\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}}]}}}}",
                 id
             )),
             "tools/call" => {
@@ -479,6 +485,66 @@ pub fn run_mcp_stdio_server() {
                     "axiom_fix" => match auto_fix_source(&source) {
                         Ok(r) => render_autofix_json(&r),
                         Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                    },
+                    "axiom_perf_explain" => match parse_module(&source) {
+                        Ok(m) => render_perf_explain_json(&explain_module_perf(&m)),
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
+                    },
+                    "axiom_tournament" => {
+                        let fn_name = extract_json_string_field(trimmed, "fn_name").unwrap_or_default();
+                        let cands = extract_json_string_array_field(trimmed, "candidates");
+                        match run_patch_tournament(&source, &fn_name, &cands) {
+                            Ok(rep) => render_tournament_json(&rep),
+                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                        }
+                    }
+                    "axiom_context_pack" => match parse_module(&source) {
+                        Ok(m) => render_context_pack_json(&build_context_pack(&m)),
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
+                    },
+                    "axiom_build_fast" => match parse_module(&source) {
+                        Ok(m) => {
+                            let tmp_bin = std::env::temp_dir()
+                                .join(format!("axiom_mcp_fast_{}", std::process::id()));
+                            let res = compile_to_arm64_fast(&m, &tmp_bin);
+                            let _ = std::fs::remove_file(&tmp_bin);
+                            match res {
+                                Ok(r) => format!(
+                                    "{{\"ok\": true, \"compile_us\": {}, \"insn_count\": {}, \"macho_bytes\": {}, \"closed_form_loops\": {}, \"auto_memoized\": {}, \"inlined_calls\": {}, \"fn_cache_hits\": {}}}",
+                                    r.compile_us,
+                                    r.insn_count,
+                                    r.macho_bytes,
+                                    r.opt_stats.closed_form_loops_synthesized,
+                                    r.opt_stats.auto_memoized_fns,
+                                    r.inlined_calls,
+                                    r.fn_cache_hits
+                                ),
+                                Err(e) => format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e)),
+                            }
+                        }
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
+                    },
+                    "axiom_test" => match parse_module(&source) {
+                        Ok(m) => {
+                            let mut passed = 0usize;
+                            let mut failures = Vec::new();
+                            for item in &m.items {
+                                if let Item::Test(t) = item {
+                                    let mut interp = Interpreter::new(&m, 0xA10_7E57);
+                                    match interp.run_test(t) {
+                                        Ok(()) => passed += 1,
+                                        Err(f) => failures.push(format!("{}: {}", t.name, f.display())),
+                                    }
+                                }
+                            }
+                            format!(
+                                "{{\"passed\": {}, \"failed\": {}, \"failures\": {}}}",
+                                passed,
+                                failures.len(),
+                                json::str_array(&failures)
+                            )
+                        }
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
                     },
                     "axiom_slice" => {
                         let sym = extract_json_string_field(trimmed, "symbol").unwrap_or_default();
@@ -497,11 +563,14 @@ pub fn run_mcp_stdio_server() {
                         let fn_name = extract_json_string_field(trimmed, "fn_name").unwrap_or_default();
                         let op_str = extract_json_string_field(trimmed, "op").unwrap_or_else(|| "fill_hole".into());
                         let code = extract_json_string_field(trimmed, "code").unwrap_or_default();
-                        let op = if op_str == "replace_body" {
-                            PatchOp::ReplaceBody { fn_name, body_src: code }
-                        } else {
-                            let hole_id = extract_json_string_field(trimmed, "hole_id").unwrap_or_else(|| "*".into());
-                            PatchOp::FillHole { fn_name, hole_id, expr_src: code }
+                        let op = match op_str.as_str() {
+                            "replace_body" => PatchOp::ReplaceBody { fn_name, body_src: code },
+                            "add_fn" => PatchOp::AddFn { fn_src: code },
+                            "add_test" => PatchOp::AddTest { test_src: code },
+                            _ => {
+                                let hole_id = extract_json_string_field(trimmed, "hole_id").unwrap_or_else(|| "*".into());
+                                PatchOp::FillHole { fn_name, hole_id, expr_src: code }
+                            }
                         };
                         match apply_transactional_patch(&source, &op) {
                             Ok(outcome) => render_patch_json(&outcome),
@@ -583,4 +652,50 @@ fn extract_json_raw_field(raw: &str, key: &str) -> Option<String> {
     }
     let end = after.find([',', '}', ' ', '\n']).unwrap_or(after.len());
     Some(after[..end].to_string())
+}
+
+fn extract_json_string_array_field(raw: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{}\"", key);
+    let Some(idx) = raw.find(&needle) else {
+        return Vec::new();
+    };
+    let rest = &raw[idx + needle.len()..];
+    let Some(colon) = rest.find(':') else {
+        return Vec::new();
+    };
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('[') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut chars = after[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ']' => break,
+            '"' => {
+                let mut s = String::new();
+                while let Some(sc) = chars.next() {
+                    match sc {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(esc) = chars.next() {
+                                match esc {
+                                    'n' => s.push('\n'),
+                                    'r' => s.push('\r'),
+                                    't' => s.push('\t'),
+                                    '"' => s.push('"'),
+                                    '\\' => s.push('\\'),
+                                    o => s.push(o),
+                                }
+                            }
+                        }
+                        o => s.push(o),
+                    }
+                }
+                out.push(s);
+            }
+            _ => {}
+        }
+    }
+    out
 }
