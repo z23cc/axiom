@@ -144,7 +144,7 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
     let Ok(bytes) = fs::read(fn_cache_disk_path()) else {
         return map;
     };
-    if bytes.len() < 8 || &bytes[0..8] != b"AXMC32\0\0" {
+    if bytes.len() < 8 || &bytes[0..8] != b"AXMC33\0\0" {
         return map;
     }
     let mut pos = 8usize;
@@ -278,7 +278,7 @@ fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
     let needs_header = fs::metadata(&path).map(|m| m.len() < 8).unwrap_or(true);
     let mut rec = Vec::with_capacity(64 + entry.words.len() * 4);
     if needs_header {
-        rec.extend_from_slice(b"AXMC32\0\0");
+        rec.extend_from_slice(b"AXMC33\0\0");
     }
     rec.extend_from_slice(key);
     let flags = u8::from(entry.needs_print_u64)
@@ -1083,6 +1083,7 @@ struct Arm64Emitter {
     router_vars: BTreeSet<String>,
     gguf_vars: BTreeSet<String>,
     tok_vars: BTreeSet<String>,
+    jdoc_vars: BTreeSet<String>,
     str_vars: BTreeSet<String>,
     arena_depth: usize,
     next_slot: usize,
@@ -1214,6 +1215,7 @@ impl Arm64Emitter {
             router_vars: BTreeSet::new(),
             gguf_vars: BTreeSet::new(),
             tok_vars: BTreeSet::new(),
+            jdoc_vars: BTreeSet::new(),
             str_vars: BTreeSet::new(),
             arena_depth: 0,
             next_slot: 0,
@@ -1501,6 +1503,9 @@ impl Arm64Emitter {
                 || (receiver == "Fs" && method == "write_text")
                 || (receiver == "Ctx" && method == "get_bool")
                 || (self.tensor_vars.contains(receiver) && method == "save_gguf")
+                || (self.tok_vars.contains(receiver) && method == "save")
+                || (self.jdoc_vars.contains(receiver)
+                    && matches!(method.as_str(), "is_valid" | "has" | "get_bool"))
                 || (self.gguf_vars.contains(receiver) && method == "save")
                 || ((self.map_vars.contains(receiver) || self.smap_vars.contains(receiver))
                     && matches!(method.as_str(), "has" | "remove"))
@@ -1737,13 +1742,13 @@ impl Arm64Emitter {
 
     fn emit_binop_regs(&mut self, op: BinOp, rn: u32, rm: u32, signed: bool) {
         match op {
-            BinOp::Add => {
+            BinOp::Add | BinOp::WrapAdd => {
                 self.emit(enc_add_reg(0, rn, rm));
             }
-            BinOp::Sub => {
+            BinOp::Sub | BinOp::WrapSub => {
                 self.emit(enc_sub_reg(0, rn, rm));
             }
-            BinOp::Mul => {
+            BinOp::Mul | BinOp::WrapMul => {
                 self.emit(enc_mul(0, rn, rm));
             }
             BinOp::Div => {
@@ -2127,11 +2132,11 @@ impl Arm64Emitter {
                 // 1. Register-direct LHS + imm12 RHS
                 if let (Some(rn), Some(imm)) = (self.reg_for_var(lhs), Self::imm12_for_expr(rhs)) {
                     match op {
-                        BinOp::Add => {
+                        BinOp::Add | BinOp::WrapAdd => {
                             self.emit(enc_add_imm(0, rn, imm));
                             return Ok(());
                         }
-                        BinOp::Sub => {
+                        BinOp::Sub | BinOp::WrapSub => {
                             self.emit(enc_sub_imm(0, rn, imm));
                             return Ok(());
                         }
@@ -2153,12 +2158,12 @@ impl Arm64Emitter {
                 // 3. Expr LHS + imm12 RHS
                 if let Some(imm) = Self::imm12_for_expr(rhs) {
                     match op {
-                        BinOp::Add => {
+                        BinOp::Add | BinOp::WrapAdd => {
                             self.emit_expr(lhs)?;
                             self.emit(enc_add_imm(0, 0, imm));
                             return Ok(());
                         }
-                        BinOp::Sub => {
+                        BinOp::Sub | BinOp::WrapSub => {
                             self.emit_expr(lhs)?;
                             self.emit(enc_sub_imm(0, 0, imm));
                             return Ok(());
@@ -2685,6 +2690,8 @@ impl Arm64Emitter {
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Gguf");
         let is_tok = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Tokenizer")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tokenizer");
+        let is_jdoc = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "JsonDoc")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Json" && method == "parse");
         let is_str = matches!(eff_ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
         self.emit_expr(value)?;
         let slot = if let Some(&planned_slot) = self.cur_fn_regalloc.get(name) {
@@ -2717,6 +2724,8 @@ impl Arm64Emitter {
             self.gguf_vars.insert(name.to_string());
         } else if is_tok {
             self.tok_vars.insert(name.to_string());
+        } else if is_jdoc {
+            self.jdoc_vars.insert(name.to_string());
         }
         if is_str {
             self.str_vars.insert(name.to_string());
@@ -2743,6 +2752,7 @@ impl Arm64Emitter {
                     || (self.vec_str_vars.contains(receiver)
                         && (method == "get" || method == "get_unchecked"))
                     || (self.tok_vars.contains(receiver) && method == "decode")
+                    || (self.jdoc_vars.contains(receiver) && method == "get_str")
                     || (method == "recv"
                         && self.chan_elem_types.get(receiver) == Some(&TypeExpr::Str))
                     || (method == "get" && self.map_val_types.get(receiver) == Some(&TypeExpr::Str))
@@ -2964,6 +2974,7 @@ impl Arm64Emitter {
             ("Time", "now_ns") => self.emit_jit_c_call("axiom_time_now_ns", &exprs),
             ("Fs", "read_text") => self.emit_jit_c_call("axiom_fs_read_text", &exprs),
             ("Fs", "write_text") => self.emit_jit_c_call("axiom_fs_write_text", &exprs),
+            ("Json", "parse") => self.emit_jit_c_call("axiom_json_parse", &exprs),
             ("Json", "get_u64") => self.emit_jit_c_call("axiom_json_get_u64", &exprs),
             ("Json", "get_str") => self.emit_jit_c_call("axiom_json_get_str", &exprs),
             (r, m) if self.vec_vars.contains(r) || self.vec_str_vars.contains(r) => {
@@ -3137,6 +3148,19 @@ impl Arm64Emitter {
                     "get_tensor" => "axiom_gguf_get_tensor",
                     "__drop" => "axiom_gguf_drop",
                     _ => return Err(format!("unknown Gguf method `{}.{}` in --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.jdoc_vars.contains(r) => {
+                let sym = match m {
+                    "is_valid" => "axiom_json_doc_is_valid",
+                    "len" => "axiom_json_doc_len",
+                    "has" => "axiom_json_doc_has",
+                    "get_u64" => "axiom_json_doc_get_u64",
+                    "get_str" => "axiom_json_doc_get_str",
+                    "get_bool" => "axiom_json_doc_get_bool",
+                    "__drop" => "axiom_json_doc_drop",
+                    _ => return Err(format!("unknown JsonDoc method `{}.{}` in --jit", r, m)),
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
@@ -3370,7 +3394,7 @@ impl Arm64Emitter {
             AssignOp::SubAssign => (if acc_kind.is_float() { 4 } else { 1 }, value),
             AssignOp::Assign => match value {
                 Expr::Binary {
-                    op: BinOp::Add,
+                    op: BinOp::Add | BinOp::WrapAdd,
                     lhs,
                     rhs,
                     ..
@@ -3426,7 +3450,7 @@ impl Arm64Emitter {
                     self.vec_vars.contains(receiver)
                 };
                 if vec_ok
-                    && method == "get_unchecked"
+                    && matches!(method.as_str(), "get" | "get_unchecked")
                     && receiver != acc_name
                     && args.len() == 1
                     && matches!(&args[0].expr, Expr::Var(iv, _) if iv == var)
@@ -3448,9 +3472,26 @@ impl Arm64Emitter {
                         self.emit(enc_cmp_reg(10, 11));
                         let j_done = self.emit(0);
 
-                        // X12 = ((AxVec*)v)->data + start * 8 (X12 survives emit_load/store_slot which use X9!)
+                        // X12 = AxVec* handle
                         self.emit_load_slot(v_slot);
                         self.emit(enc_mov_reg(12, 0));
+                        // If checked `v.get(i)`, emit a SINGLE pre-loop bounds check (`end <= v->len`)
+                        // instead of N per-element checks — 100% bounds-safe + full 32-byte/iter NEON!
+                        if method == "get" {
+                            if let Some((oob_addr, _)) =
+                                crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")
+                            {
+                                self.emit(0xf940_058d); // LDR X13, [X12, #8] (AxVec.len)
+                                self.emit(enc_cmp_reg(11, 13)); // CMP end, len
+                                let j_inb = self.emit(0); // B.LS .in_bounds
+                                self.emit(enc_mov_reg(0, 12));
+                                self.emit(enc_sub_imm(1, 11, 1));
+                                self.emit_imm64_reg(16, oob_addr);
+                                self.emit(0xd63f_0200); // BLR X16 (prints OOB panic & exits 102)
+                                let inb = self.words.len();
+                                self.words[j_inb] = enc_b_cond(j_inb, inb, COND_LS);
+                            }
+                        }
                         self.emit(0xf940_018c); // LDR X12, [X12]  (AxVec.data)
                         self.emit(0x8b0a_0d8c); // ADD X12, X12, X10, LSL #3
 
@@ -4101,13 +4142,15 @@ impl Arm64Emitter {
             }
         }
 
-        // v3.0 SSA-Direct 3-Operand Register ARM64 Codegen (with 4× Hardware Loop Unrolling!)
-        // Bypass AST stack-pushing completely for verified pure scalar SSA functions!
+        // v3.2 SSA-Direct 3-Operand Register ARM64 Codegen (with 4× Unrolling + Inline AxVec!)
+        // Bypass AST stack-pushing completely for verified scalar & Vec SSA functions!
         if memo_idx.is_none() && !fn_is_self_recursive(f) && !fn_has_direct_simd_loop(f) {
             if let Some(ssa_fn) = crate::opt::ssa::build_verified_ssa_fn_for_codegen(f, module) {
-                if let Some(ssa_code) =
-                    crate::backend::codegen_ssa_arm64::emit_ssa_fn_arm64(&ssa_fn)
-                {
+                if let Some(ssa_code) = crate::backend::codegen_ssa_arm64::emit_ssa_fn_arm64_with_rt(
+                    &ssa_fn,
+                    self.jit_mode,
+                ) {
+                    let used_jit_rt = ssa_code.uses_jit_rt;
                     self.words.extend_from_slice(&ssa_code.words);
                     for (rel, callee) in &ssa_code.call_patches {
                         self.call_patches.push((f_off + *rel, callee.clone()));
@@ -4118,7 +4161,7 @@ impl Arm64Emitter {
                     self.ssa_f64_ops += ssa_code.f64_ops;
                     self.regalloc_reused_regs += ssa_code.reused_regs;
                     self.stack_spills_avoided += ssa_code.spills_avoided;
-                    if use_fn_cache {
+                    if use_fn_cache && !used_jit_rt {
                         let entry = CachedFnCode {
                             words: ssa_code.words,
                             call_patches: ssa_code.call_patches,
@@ -4220,6 +4263,7 @@ impl Arm64Emitter {
         self.router_vars.clear();
         self.gguf_vars.clear();
         self.tok_vars.clear();
+        self.jdoc_vars.clear();
         self.str_vars.clear();
         self.arena_depth = 0;
         for p in &f.params {
@@ -4262,6 +4306,9 @@ impl Arm64Emitter {
                         }
                         "Tokenizer" => {
                             self.tok_vars.insert(p.name.clone());
+                        }
+                        "JsonDoc" => {
+                            self.jdoc_vars.insert(p.name.clone());
                         }
                         _ => {}
                     }
@@ -5162,25 +5209,53 @@ fn fn_is_self_recursive(f: &FnDef) -> bool {
 
 fn fn_has_direct_simd_loop(f: &FnDef) -> bool {
     f.body.stmts.iter().any(|s| {
-        if let Stmt::ForRange { body, .. } = s {
-            body.stmts.len() == 1
-                && body.tail.is_none()
-                && matches!(
-                    &body.stmts[0],
-                    Stmt::Assign {
-                        target: LValue::Var(acc, _),
-                        op: AssignOp::Assign,
-                        value: Expr::Binary {
-                            op: BinOp::BitXor | BinOp::Add,
+        if let Stmt::ForRange { var, body, .. } = s {
+            if body.stmts.len() != 1 || body.tail.is_some() {
+                return false;
+            }
+            if let Stmt::Assign {
+                target: LValue::Var(acc, _),
+                op,
+                value,
+                ..
+            } = &body.stmts[0]
+            {
+                let rhs_opt: Option<&Expr> = match op {
+                    AssignOp::AddAssign | AssignOp::SubAssign => Some(value),
+                    AssignOp::Assign => match value {
+                        Expr::Binary {
+                            op: BinOp::BitXor | BinOp::Add | BinOp::WrapAdd,
                             lhs,
                             rhs,
                             ..
-                        },
+                        } if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc) => {
+                            Some(rhs.as_ref())
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some(rhs) = rhs_opt {
+                    if expr_is_pure_simd_lane(rhs, acc) && expr_has_non_trivial_op(rhs) {
+                        return true;
+                    }
+                    if let Expr::MethodCall {
+                        receiver,
+                        method,
+                        args,
                         ..
-                    } if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc)
-                        && expr_is_pure_simd_lane(rhs, acc)
-                        && expr_has_non_trivial_op(rhs)
-                )
+                    } = rhs
+                    {
+                        if receiver != acc
+                            && matches!(method.as_str(), "get" | "get_unchecked")
+                            && args.len() == 1
+                            && matches!(&args[0].expr, Expr::Var(iv, _) if iv == var)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
         } else {
             false
         }

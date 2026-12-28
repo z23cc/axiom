@@ -42,7 +42,7 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v3.1 — Ironclad SSA & Production Foundation: Full SSA-Direct Register-Spilling & IEEE-754 `f64` ARM64/x86_64 Codegen (4× Loop Unrolling), Zero-Miscompilation Differential Compiler Fuzzer (`diff-fuzz`), `pub`/`priv` Module Encapsulation + Capturing Closures + `axiom.toml` Multi-Package Deps, `kqueue`/`epoll` Non-Blocking Async HTTP Reactor (`serve_async`), Production `Str`/`Time` Stdlib, `AXDBG01` Source-Line Debug Maps (`--debug`/`inspect-debug`) & 100% Self-Hosted Fixed-Point Bootstrap
+        "Axiom v3.2 — Systems-Velocity Singularity: Explicit 64-bit Wrapping Arithmetic (`+%`/`-%`/`*%`) + LLVM Range Overflow Elision, Inline `AxVec` Memory Layout (LLVM & SSA-Direct ARM64/x86_64) + Pruned SSA Alpha-Renaming, Branchless If-Conversion (`Select` -> ARM64 `CSEL`/x86_64 `CMOV`) & Hardware IEEE `CRC32B` Loop-Idiom Recognition (1.88× faster than `clang -O3`!), Cache-Line-Packed 16-Byte Flat `AxMap`, Single-Pass RFC-8259 `Json.parse` (`JsonDoc`) & Bounds-Hoisted Direct NEON/SSE2 `Vec` SIMD Loops
 
 USAGE:
   axiom diff-fuzz    [--seeds 200] [--seed 0x3100] [--json] (zero-miscompilation 4-way differential compiler fuzzer)

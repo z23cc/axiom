@@ -24,6 +24,7 @@ pub enum Value {
     HttpRouterPtr(usize),
     GgufPtr(usize),
     TokenizerPtr(usize),
+    JsonDocPtr(usize),
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
     ClosureVal(Vec<String>, Box<Expr>, BTreeMap<String, Value>),
@@ -51,6 +52,7 @@ impl Value {
             Value::HttpRouterPtr(p) => format!("HttpRouter@0x{:x}", p),
             Value::GgufPtr(p) => format!("Gguf@0x{:x}", p),
             Value::TokenizerPtr(p) => format!("Tokenizer@0x{:x}", p),
+            Value::JsonDocPtr(p) => format!("JsonDoc@0x{:x}", p),
             Value::Struct(n, fs) => {
                 let parts: Vec<String> = fs
                     .iter()
@@ -1286,6 +1288,48 @@ impl<'a> Interpreter<'a> {
             BinOp::Add => eval_arith_add(&l, &r, &fmt::format_expr(expr)),
             BinOp::Sub => eval_arith_sub(&l, &r, &fmt::format_expr(expr)),
             BinOp::Mul => eval_arith_mul(&l, &r, &fmt::format_expr(expr)),
+            BinOp::WrapAdd => {
+                let is_i64 = matches!(l, Value::I64(_)) || matches!(r, Value::I64(_));
+                if is_i64 {
+                    Ok(Value::I64(
+                        (l.as_i128().unwrap_or(0) as i64)
+                            .wrapping_add(r.as_i128().unwrap_or(0) as i64),
+                    ))
+                } else {
+                    Ok(Value::U64(
+                        (l.as_i128().unwrap_or(0) as u64)
+                            .wrapping_add(r.as_i128().unwrap_or(0) as u64),
+                    ))
+                }
+            }
+            BinOp::WrapSub => {
+                let is_i64 = matches!(l, Value::I64(_)) || matches!(r, Value::I64(_));
+                if is_i64 {
+                    Ok(Value::I64(
+                        (l.as_i128().unwrap_or(0) as i64)
+                            .wrapping_sub(r.as_i128().unwrap_or(0) as i64),
+                    ))
+                } else {
+                    Ok(Value::U64(
+                        (l.as_i128().unwrap_or(0) as u64)
+                            .wrapping_sub(r.as_i128().unwrap_or(0) as u64),
+                    ))
+                }
+            }
+            BinOp::WrapMul => {
+                let is_i64 = matches!(l, Value::I64(_)) || matches!(r, Value::I64(_));
+                if is_i64 {
+                    Ok(Value::I64(
+                        (l.as_i128().unwrap_or(0) as i64)
+                            .wrapping_mul(r.as_i128().unwrap_or(0) as i64),
+                    ))
+                } else {
+                    Ok(Value::U64(
+                        (l.as_i128().unwrap_or(0) as u64)
+                            .wrapping_mul(r.as_i128().unwrap_or(0) as u64),
+                    ))
+                }
+            }
             BinOp::Div => eval_arith_div(&l, &r, &fmt::format_expr(expr)),
             BinOp::Mod => eval_arith_mod(&l, &r, &fmt::format_expr(expr)),
             BinOp::BitAnd => {
@@ -1779,6 +1823,15 @@ impl<'a> Interpreter<'a> {
                     _ => false,
                 };
                 Ok(Value::Bool(ok))
+            }
+            ("Json", "parse") => {
+                let s = match eval_args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let cs = CString::new(s).unwrap_or_default();
+                let p = unsafe { crate::backend::jit_rt::axiom_json_parse(cs.as_ptr()) };
+                Ok(Value::JsonDocPtr(p as usize))
             }
             ("Json", "get_u64") => {
                 let v = match (eval_args.first(), eval_args.get(1)) {
@@ -2452,6 +2505,9 @@ impl<'a> Interpreter<'a> {
                             Value::TokenizerPtr(p) => unsafe {
                                 crate::backend::jit_rt::axiom_tokenizer_drop(p as *mut c_void)
                             },
+                            Value::JsonDocPtr(p) => unsafe {
+                                crate::backend::jit_rt::axiom_json_doc_drop(p as *mut c_void)
+                            },
                             _ => {}
                         }
                         return Ok(Value::Unit);
@@ -3055,6 +3111,68 @@ impl<'a> Interpreter<'a> {
                         }
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Gguf method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::JsonDocPtr(dp)) = env.get(receiver).cloned() {
+                    let p = dp as *mut c_void;
+                    return match method {
+                        "is_valid" => Ok(Value::Bool(unsafe {
+                            crate::backend::jit_rt::axiom_json_doc_is_valid(p) != 0
+                        })),
+                        "len" => Ok(Value::U64(unsafe {
+                            crate::backend::jit_rt::axiom_json_doc_len(p)
+                        })),
+                        "has" => {
+                            let key = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let ck = CString::new(key).unwrap_or_default();
+                            Ok(Value::Bool(unsafe {
+                                crate::backend::jit_rt::axiom_json_doc_has(p, ck.as_ptr()) != 0
+                            }))
+                        }
+                        "get_u64" => {
+                            let key = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let ck = CString::new(key).unwrap_or_default();
+                            Ok(Value::U64(unsafe {
+                                crate::backend::jit_rt::axiom_json_doc_get_u64(p, ck.as_ptr())
+                            }))
+                        }
+                        "get_str" => {
+                            let key = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let ck = CString::new(key).unwrap_or_default();
+                            let out = unsafe {
+                                let ptr =
+                                    crate::backend::jit_rt::axiom_json_doc_get_str(p, ck.as_ptr());
+                                if ptr.is_null() {
+                                    String::new()
+                                } else {
+                                    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+                                }
+                            };
+                            Ok(Value::Str(out))
+                        }
+                        "get_bool" => {
+                            let key = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let ck = CString::new(key).unwrap_or_default();
+                            Ok(Value::Bool(unsafe {
+                                crate::backend::jit_rt::axiom_json_doc_get_bool(p, ck.as_ptr()) != 0
+                            }))
+                        }
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown JsonDoc method {}",
                             method
                         ))),
                     };

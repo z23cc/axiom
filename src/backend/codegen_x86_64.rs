@@ -293,6 +293,7 @@ struct X86Emitter {
     router_vars: BTreeSet<String>,
     gguf_vars: BTreeSet<String>,
     tok_vars: BTreeSet<String>,
+    jdoc_vars: BTreeSet<String>,
     str_vars: BTreeSet<String>,
     arena_depth: usize,
     next_slot: usize,
@@ -420,6 +421,7 @@ impl X86Emitter {
             router_vars: BTreeSet::new(),
             gguf_vars: BTreeSet::new(),
             tok_vars: BTreeSet::new(),
+            jdoc_vars: BTreeSet::new(),
             str_vars: BTreeSet::new(),
             arena_depth: 0,
             next_slot: 0,
@@ -658,6 +660,7 @@ impl X86Emitter {
                     || (self.vec_str_vars.contains(receiver)
                         && (method == "get" || method == "get_unchecked"))
                     || (self.tok_vars.contains(receiver) && method == "decode")
+                    || (self.jdoc_vars.contains(receiver) && method == "get_str")
                     || (method == "recv"
                         && self.chan_elem_types.get(receiver) == Some(&TypeExpr::Str))
                     || (method == "get" && self.map_val_types.get(receiver) == Some(&TypeExpr::Str))
@@ -1357,9 +1360,9 @@ impl X86Emitter {
                 self.emit_pop_aligned_rcx();
                 // LHS in RCX, RHS in RAX!
                 match op {
-                    BinOp::Add => self.emit(&[0x48, 0x01, 0xc8]), // ADD RAX, RCX
-                    BinOp::Sub => self.emit(&[0x48, 0x29, 0xc1, 0x48, 0x89, 0xc8]), // SUB RCX, RAX; MOV RAX, RCX
-                    BinOp::Mul => self.emit(&[0x48, 0x0f, 0xaf, 0xc1]),             // IMUL RAX, RCX
+                    BinOp::Add | BinOp::WrapAdd => self.emit(&[0x48, 0x01, 0xc8]), // ADD RAX, RCX
+                    BinOp::Sub | BinOp::WrapSub => self.emit(&[0x48, 0x29, 0xc1, 0x48, 0x89, 0xc8]), // SUB RCX, RAX; MOV RAX, RCX
+                    BinOp::Mul | BinOp::WrapMul => self.emit(&[0x48, 0x0f, 0xaf, 0xc1]), // IMUL RAX, RCX
                     BinOp::Div => {
                         self.emit(&[0x49, 0x89, 0xc2, 0x48, 0x89, 0xc8]); // MOV R10, RAX; MOV RAX, RCX
                         if signed {
@@ -1861,6 +1864,8 @@ impl X86Emitter {
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Gguf");
         let is_tok = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "Tokenizer")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tokenizer");
+        let is_jdoc = matches!(eff_ty, Some(TypeExpr::Named(n)) if n == "JsonDoc")
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Json" && method == "parse");
         let is_str = matches!(eff_ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
         self.emit_expr(value)?;
         let slot = if let Some(&planned_slot) = self.cur_fn_regalloc.get(name) {
@@ -1893,6 +1898,8 @@ impl X86Emitter {
             self.gguf_vars.insert(name.to_string());
         } else if is_tok {
             self.tok_vars.insert(name.to_string());
+        } else if is_jdoc {
+            self.jdoc_vars.insert(name.to_string());
         }
         if is_str {
             self.str_vars.insert(name.to_string());
@@ -2109,7 +2116,7 @@ impl X86Emitter {
                     self.vec_vars.contains(receiver)
                 };
                 if vec_ok
-                    && method == "get_unchecked"
+                    && matches!(method.as_str(), "get" | "get_unchecked")
                     && receiver != acc_name
                     && args.len() == 1
                     && matches!(&args[0].expr, Expr::Var(iv, _) if iv == var)
@@ -2131,6 +2138,30 @@ impl X86Emitter {
                         self.emit(&[0x0f, jcc_ge]);
                         let j_done = self.code.len();
                         self.emit_i32(0);
+
+                        // If checked `v.get(i)`, single pre-loop bounds check (`end <= v->len`)!
+                        if method == "get" {
+                            if let Some((oob_addr, _)) =
+                                crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")
+                            {
+                                self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX (save end)
+                                self.emit_load_slot(v_slot); // RAX = AxVec*
+                                self.emit(&[0x4c, 0x3b, 0x40, 0x08]); // CMP R8, [RAX + 8] (end vs len)
+                                self.emit(&[0x0f, 0x86]); // JBE .in_bounds
+                                let j_inb = self.code.len();
+                                self.emit_i32(0);
+                                self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX (vec)
+                                self.emit(&[0x4c, 0x89, 0xc6]); // MOV RSI, R8
+                                self.emit(&[0x48, 0xff, 0xce]); // DEC RSI (end - 1)
+                                self.emit(&[0x48, 0x83, 0xe4, 0xf0]); // AND RSP, -16
+                                self.emit(&[0x48, 0xb8]); // MOV RAX, imm64
+                                self.emit(&oob_addr.to_le_bytes());
+                                self.emit(&[0xff, 0xd0]); // CALL RAX
+                                let inb = self.code.len();
+                                self.patch_rel32(j_inb, inb);
+                                self.emit(&[0x4c, 0x89, 0xc0]); // MOV RAX, R8 (restore end)
+                            }
+                        }
 
                         // R10 = (end - start) >> 2, R9 = (end - start) & 3
                         self.emit(&[0x48, 0x29, 0xc8]); // SUB RAX, RCX
@@ -2550,11 +2581,14 @@ impl X86Emitter {
         let f_off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), f_off);
 
-        // v3.0 SSA-Direct Register-Allocated x86_64 Machine Codegen (with 4× Loop Unrolling!)
+        // v3.2 SSA-Direct Register-Allocated x86_64 Machine Codegen (4× Unrolling + Inline AxVec!)
         if !f.memo && !x86_fn_is_self_recursive(f) && !x86_fn_has_direct_simd_loop(f) {
             if let Some(ssa_fn) = crate::opt::ssa::build_verified_ssa_fn_for_codegen(f, module) {
                 if let Some(ssa_code) =
-                    crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64(&ssa_fn)
+                    crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
+                        &ssa_fn,
+                        self.jit_mode,
+                    )
                 {
                     self.code.extend_from_slice(&ssa_code.bytes);
                     for (rel, callee) in ssa_code.call_patches {
@@ -2639,6 +2673,7 @@ impl X86Emitter {
         self.router_vars.clear();
         self.gguf_vars.clear();
         self.tok_vars.clear();
+        self.jdoc_vars.clear();
         self.str_vars.clear();
         self.arena_depth = 0;
         self.next_slot = 0;
@@ -2720,6 +2755,9 @@ impl X86Emitter {
                         }
                         "Tokenizer" => {
                             self.tok_vars.insert(p.name.clone());
+                        }
+                        "JsonDoc" => {
+                            self.jdoc_vars.insert(p.name.clone());
                         }
                         _ => {}
                     }
@@ -3050,6 +3088,7 @@ impl X86Emitter {
             ("Time", "now_ns") => self.emit_jit_c_call("axiom_time_now_ns", &exprs),
             ("Fs", "read_text") => self.emit_jit_c_call("axiom_fs_read_text", &exprs),
             ("Fs", "write_text") => self.emit_jit_c_call("axiom_fs_write_text", &exprs),
+            ("Json", "parse") => self.emit_jit_c_call("axiom_json_parse", &exprs),
             ("Json", "get_u64") => self.emit_jit_c_call("axiom_json_get_u64", &exprs),
             ("Json", "get_str") => self.emit_jit_c_call("axiom_json_get_str", &exprs),
             (r, m) if self.vec_vars.contains(r) || self.vec_str_vars.contains(r) => {
@@ -3263,6 +3302,24 @@ impl X86Emitter {
                     "get_tensor" => "axiom_gguf_get_tensor",
                     "__drop" => "axiom_gguf_drop",
                     _ => return Err(format!("unknown Gguf method `{}.{}` in x86_64 --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.jdoc_vars.contains(r) => {
+                let sym = match m {
+                    "is_valid" => "axiom_json_doc_is_valid",
+                    "len" => "axiom_json_doc_len",
+                    "has" => "axiom_json_doc_has",
+                    "get_u64" => "axiom_json_doc_get_u64",
+                    "get_str" => "axiom_json_doc_get_str",
+                    "get_bool" => "axiom_json_doc_get_bool",
+                    "__drop" => "axiom_json_doc_drop",
+                    _ => {
+                        return Err(format!(
+                            "unknown JsonDoc method `{}.{}` in x86_64 --jit",
+                            r, m
+                        ))
+                    }
                 };
                 self.emit_jit_c_handle_method(sym, r, args)
             }
@@ -3661,25 +3718,53 @@ fn x86_fn_is_self_recursive(f: &FnDef) -> bool {
 
 fn x86_fn_has_direct_simd_loop(f: &FnDef) -> bool {
     f.body.stmts.iter().any(|s| {
-        if let Stmt::ForRange { body, .. } = s {
-            body.stmts.len() == 1
-                && body.tail.is_none()
-                && matches!(
-                    &body.stmts[0],
-                    Stmt::Assign {
-                        target: LValue::Var(acc, _),
-                        op: AssignOp::Assign,
-                        value: Expr::Binary {
-                            op: BinOp::BitXor | BinOp::Add,
+        if let Stmt::ForRange { var, body, .. } = s {
+            if body.stmts.len() != 1 || body.tail.is_some() {
+                return false;
+            }
+            if let Stmt::Assign {
+                target: LValue::Var(acc, _),
+                op,
+                value,
+                ..
+            } = &body.stmts[0]
+            {
+                let rhs_opt: Option<&Expr> = match op {
+                    AssignOp::AddAssign | AssignOp::SubAssign => Some(value),
+                    AssignOp::Assign => match value {
+                        Expr::Binary {
+                            op: BinOp::BitXor | BinOp::Add | BinOp::WrapAdd,
                             lhs,
                             rhs,
                             ..
-                        },
+                        } if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc) => {
+                            Some(rhs.as_ref())
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some(rhs) = rhs_opt {
+                    if x86_expr_is_pure_simd_lane(rhs, acc) && x86_expr_has_non_trivial_op(rhs) {
+                        return true;
+                    }
+                    if let Expr::MethodCall {
+                        receiver,
+                        method,
+                        args,
                         ..
-                    } if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc)
-                        && x86_expr_is_pure_simd_lane(rhs, acc)
-                        && x86_expr_has_non_trivial_op(rhs)
-                )
+                    } = rhs
+                    {
+                        if receiver != acc
+                            && matches!(method.as_str(), "get" | "get_unchecked")
+                            && args.len() == 1
+                            && matches!(&args[0].expr, Expr::Var(iv, _) if iv == var)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
         } else {
             false
         }

@@ -1406,6 +1406,8 @@ impl Parser {
             let op = match self.peek().kind {
                 TokenKind::Plus => BinOp::Add,
                 TokenKind::Minus => BinOp::Sub,
+                TokenKind::PlusPct => BinOp::WrapAdd,
+                TokenKind::MinusPct => BinOp::WrapSub,
                 _ => break,
             };
             self.bump();
@@ -1426,6 +1428,7 @@ impl Parser {
         loop {
             let op = match self.peek().kind {
                 TokenKind::Star => BinOp::Mul,
+                TokenKind::StarPct => BinOp::WrapMul,
                 TokenKind::Slash => BinOp::Div,
                 TokenKind::Percent => BinOp::Mod,
                 _ => break,

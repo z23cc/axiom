@@ -690,6 +690,21 @@ impl<'a> SmtBuilder<'a> {
                         }
                         Some(SymVal::Int(res, num_ty))
                     }
+                    BinOp::WrapAdd => Some(SymVal::Int(
+                        format!("(mod (+ {} {}) 18446744073709551616)", ls, rs),
+                        num_ty,
+                    )),
+                    BinOp::WrapSub => Some(SymVal::Int(
+                        format!(
+                            "(mod (+ (- {} {}) 18446744073709551616) 18446744073709551616)",
+                            ls, rs
+                        ),
+                        num_ty,
+                    )),
+                    BinOp::WrapMul => Some(SymVal::Int(
+                        format!("(mod (* {} {}) 18446744073709551616)", ls, rs),
+                        num_ty,
+                    )),
                     BinOp::Div => {
                         if check_safety {
                             self.obligations.push(Obligation {

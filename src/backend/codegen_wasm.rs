@@ -472,15 +472,15 @@ impl<'a> FnWasmCompiler<'a> {
                 let signed = lt == TypeExpr::I64 || rt == TypeExpr::I64;
                 let num_ty = if signed { TypeExpr::I64 } else { TypeExpr::U64 };
                 match op {
-                    BinOp::Add => {
+                    BinOp::Add | BinOp::WrapAdd => {
                         out.push(0x7C);
                         Ok(num_ty)
                     }
-                    BinOp::Sub => {
+                    BinOp::Sub | BinOp::WrapSub => {
                         out.push(0x7D);
                         Ok(num_ty)
                     }
-                    BinOp::Mul => {
+                    BinOp::Mul | BinOp::WrapMul => {
                         out.push(0x7E);
                         Ok(num_ty)
                     }

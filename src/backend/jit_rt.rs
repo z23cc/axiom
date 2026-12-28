@@ -177,6 +177,14 @@ extern "C" {
     pub fn axiom_fs_write_text(path: *const i8, content: *const i8) -> u64;
     pub fn axiom_json_get_u64(json: *const i8, key: *const i8) -> u64;
     pub fn axiom_json_get_str(json: *const i8, key: *const i8) -> *const i8;
+    pub fn axiom_json_parse(json: *const i8) -> *mut c_void;
+    pub fn axiom_json_doc_drop(doc: *mut c_void);
+    pub fn axiom_json_doc_is_valid(doc: *mut c_void) -> u64;
+    pub fn axiom_json_doc_len(doc: *mut c_void) -> u64;
+    pub fn axiom_json_doc_has(doc: *mut c_void, key: *const i8) -> u64;
+    pub fn axiom_json_doc_get_u64(doc: *mut c_void, key: *const i8) -> u64;
+    pub fn axiom_json_doc_get_str(doc: *mut c_void, key: *const i8) -> *const i8;
+    pub fn axiom_json_doc_get_bool(doc: *mut c_void, key: *const i8) -> u64;
 }
 
 /// Resolve a native runtime symbol address for zero-LLVM in-process JIT dispatch.
@@ -347,6 +355,14 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_fs_write_text" => (axiom_fs_write_text as *const () as usize as u64, false),
         "axiom_json_get_u64" => (axiom_json_get_u64 as *const () as usize as u64, false),
         "axiom_json_get_str" => (axiom_json_get_str as *const () as usize as u64, false),
+        "axiom_json_parse" => (axiom_json_parse as *const () as usize as u64, false),
+        "axiom_json_doc_drop" => (axiom_json_doc_drop as *const () as usize as u64, false),
+        "axiom_json_doc_is_valid" => (axiom_json_doc_is_valid as *const () as usize as u64, false),
+        "axiom_json_doc_len" => (axiom_json_doc_len as *const () as usize as u64, false),
+        "axiom_json_doc_has" => (axiom_json_doc_has as *const () as usize as u64, false),
+        "axiom_json_doc_get_u64" => (axiom_json_doc_get_u64 as *const () as usize as u64, false),
+        "axiom_json_doc_get_str" => (axiom_json_doc_get_str as *const () as usize as u64, false),
+        "axiom_json_doc_get_bool" => (axiom_json_doc_get_bool as *const () as usize as u64, false),
         _ => return None,
     };
     Some(pair)

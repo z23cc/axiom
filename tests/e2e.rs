@@ -7460,3 +7460,455 @@ fn v31_axdbg01_source_line_debug_map_and_full_v31_ironclad_showcase() {
     let _ = std::fs::remove_file(&a64_bin);
     let _ = std::fs::remove_file(&x64_bin);
 }
+
+// ============================================================================
+// Axiom v3.2.0 "Systems-Velocity Singularity" E2E Test Suite
+// ============================================================================
+
+#[test]
+fn v32_wrapping_arithmetic_all_backends() {
+    let src = r#"
+module v32_wrap
+fn splitmix64(n: u64, seed: u64) -> u64 {
+    let mut h: u64 = seed;
+    let mut i: u64 = 0;
+    while i < n {
+        let mut z: u64 = h +% 11400714819323198485;
+        z = (z ^ (z >> 30)) *% 13787848793156543929;
+        z = (z ^ (z >> 27)) *% 10723151780598845931;
+        h = z ^ (z >> 31);
+        i = i + 1;
+    }
+    h
+}
+fn main() -> u64 {
+    let u: u64 = 0 -% 1;
+    let w: u64 = u +% 5; // 4
+    let sm: u64 = splitmix64(100, 42);
+    (sm & 65535) +% w
+}
+"#;
+    let m = parse_module(src).expect("parse v32_wrap");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "v32_wrap check failed: {:?}",
+        chk.diagnostics
+    );
+
+    let mut interp = Interpreter::new(&m, 42);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp v32_wrap")
+        .as_i128()
+        .unwrap() as u64;
+
+    let jit = jit_run_native(&m).expect("jit v32_wrap");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    let out_bin = std::env::temp_dir().join("axiom_v32_wrap_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm v32_wrap");
+    let out = Command::new(&built.bin_path).output().expect("exec llvm");
+    assert!(
+        out.status.success(),
+        "LLVM wrapping arithmetic must not panic! stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&exp_line),
+        "expected {} in {}",
+        exp_line,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v32_inline_vec_heapsort_and_bsearch_csel() {
+    let src = r#"
+module v32_sort_bsearch
+fn heapsort_sum(n: u64) -> u64 {
+    let mut arr = Vec.new();
+    let mut rng: u64 = 123456789;
+    let mut i: u64 = 0;
+    while i < n {
+        rng = (rng * 48271) % 2147483647;
+        arr.push(rng);
+        i = i + 1;
+    }
+    let mut start: u64 = n / 2;
+    while start > 0 {
+        start = start - 1;
+        let mut root: u64 = start;
+        let mut done: u64 = 0;
+        while done == 0 {
+            let child: u64 = root * 2 + 1;
+            if child >= n {
+                done = 1;
+            } else {
+                let mut sw: u64 = root;
+                let mut sw_val: u64 = arr.get(sw);
+                let c_val: u64 = arr.get(child);
+                if sw_val < c_val { sw = child; sw_val = c_val; }
+                let right: u64 = child + 1;
+                if right < n {
+                    let r_val: u64 = arr.get(right);
+                    if sw_val < r_val { sw = right; sw_val = r_val; }
+                }
+                if sw == root { done = 1; } else {
+                    let rv: u64 = arr.get(root);
+                    arr.set(root, sw_val);
+                    arr.set(sw, rv);
+                    root = sw;
+                }
+            }
+        }
+    }
+    let mut end: u64 = n - 1;
+    while end > 0 {
+        let top: u64 = arr.get(0);
+        let last: u64 = arr.get(end);
+        arr.set(0, last);
+        arr.set(end, top);
+        let mut root: u64 = 0;
+        let mut done: u64 = 0;
+        while done == 0 {
+            let child: u64 = root * 2 + 1;
+            if child >= end { done = 1; } else {
+                let mut sw: u64 = root;
+                let mut sw_val: u64 = arr.get(sw);
+                let c_val: u64 = arr.get(child);
+                if sw_val < c_val { sw = child; sw_val = c_val; }
+                let right: u64 = child + 1;
+                if right < end {
+                    let r_val: u64 = arr.get(right);
+                    if sw_val < r_val { sw = right; sw_val = r_val; }
+                }
+                if sw == root { done = 1; } else {
+                    let rv: u64 = arr.get(root);
+                    arr.set(root, sw_val);
+                    arr.set(sw, rv);
+                    root = sw;
+                }
+            }
+        }
+        end = end - 1;
+    }
+    // Verify sorted via binary search for median
+    let target: u64 = arr.get(n / 2);
+    let mut lo: u64 = 0;
+    let mut hi: u64 = n;
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1);
+        let mv: u64 = arr.get(mid);
+        if mv < target { lo = mid + 1; } else { hi = mid; }
+    }
+    lo + (arr.get(0) ^ arr.get(n - 1))
+}
+fn main() -> u64 {
+    heapsort_sum(48)
+}
+"#;
+    let m = parse_module(src).expect("parse heapsort");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "heapsort check failed: {:?}",
+        chk.diagnostics
+    );
+
+    // Verify Pruned SSA + Alpha-Renaming + If-Conversion (`Select`) lowered `heapsort_sum`!
+    let hs_fn = m
+        .items
+        .iter()
+        .find_map(|it| match it {
+            axiom::ast::Item::Fn(f) if f.name == "heapsort_sum" => Some(f),
+            _ => None,
+        })
+        .expect("find heapsort_sum");
+    let ssa = axiom::ssa::build_verified_ssa_fn_for_codegen(hs_fn, &m)
+        .expect("heapsort_sum must lower to verified Pruned SSA!");
+    let has_select = ssa.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.op, axiom::ssa::SsaOp::Select { .. }))
+    });
+    assert!(has_select, "expected If-Conversion to emit SsaOp::Select!");
+
+    let mut interp = Interpreter::new(&m, 42);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp heapsort")
+        .as_i128()
+        .unwrap() as u64;
+
+    let jit = jit_run_native(&m).expect("jit heapsort");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    let out_bin = std::env::temp_dir().join("axiom_v32_heapsort_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm heapsort");
+    // Verify LLVM inline AxVec IR (zero `@axiom_vec_get` calls in hot sort/search!)
+    assert!(
+        !built.llvm_ir.contains("call i64 @axiom_vec_get("),
+        "expected Vec.get to be inlined into LLVM IR!"
+    );
+    let out = Command::new(&built.bin_path).output().expect("exec llvm");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&exp_line));
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v32_hardware_crc32b_idiom_and_highbits_soundness() {
+    let src = r#"
+module v32_crc
+fn crc32_ieee(n: u64) -> u64 {
+    let mut crc: u64 = 4294967295;
+    let mut i: u64 = 0;
+    while i < n {
+        let b: u64 = ((i * 131 + 17) ^ (i >> 3)) & 255;
+        crc = crc ^ b;
+        let mut bit: u64 = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 3988292384;
+            } else {
+                crc = crc >> 1;
+            }
+            bit = bit + 1;
+        }
+        i = i + 1;
+    }
+    crc ^ 4294967295
+}
+// Soundness guard: upper 32 bits are non-zero -> MUST NOT fold to 32-bit CRC32B!
+fn crc_highbits_sound(seed: u64) -> u64 {
+    let mut crc: u64 = seed | 4294967296; // bit 32 is SET!
+    let mut bit: u64 = 0;
+    while bit < 8 {
+        if (crc & 1) != 0 {
+            crc = (crc >> 1) ^ 3988292384;
+        } else {
+            crc = crc >> 1;
+        }
+        bit = bit + 1;
+    }
+    crc
+}
+fn main() -> u64 {
+    crc32_ieee(64) ^ crc_highbits_sound(12345)
+}
+"#;
+    let m = parse_module(src).expect("parse v32_crc");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "v32_crc check failed: {:?}",
+        chk.diagnostics
+    );
+
+    // Verify `crc32_ieee` matched `SsaOp::Crc32Byte` while `crc_highbits_sound` did NOT!
+    for it in &m.items {
+        if let axiom::ast::Item::Fn(f) = it {
+            if f.name == "crc32_ieee" {
+                let ssa = axiom::ssa::build_verified_ssa_fn_for_codegen(f, &m).expect("ssa crc");
+                assert!(
+                    ssa.blocks.iter().any(|b| b
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i.op, axiom::ssa::SsaOp::Crc32Byte { .. }))),
+                    "expected crc32_ieee to recognize SsaOp::Crc32Byte!"
+                );
+            } else if f.name == "crc_highbits_sound" {
+                let ssa = axiom::ssa::build_verified_ssa_fn_for_codegen(f, &m).expect("ssa hi");
+                assert!(
+                    !ssa.blocks.iter().any(|b| b
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i.op, axiom::ssa::SsaOp::Crc32Byte { .. }))),
+                    "crc_highbits_sound has upper 32 bits set and must NOT fold to 32-bit CRC32B!"
+                );
+            }
+        }
+    }
+
+    let mut interp = Interpreter::new(&m, 42);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp crc")
+        .as_i128()
+        .unwrap() as u64;
+
+    let jit = jit_run_native(&m).expect("jit crc");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    let out_bin = std::env::temp_dir().join("axiom_v32_crc_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm crc");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("exec llvm crc");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&exp_line));
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v32_packed_flat_hashmap_sentinels_and_growth() {
+    let src = r#"
+module v32_map_sentinels
+fn main() -> u64 {
+    let mut m = Map.new();
+    let max_k: u64 = 0 -% 1;
+    // Test sentinel keys 0 and u64::MAX alongside normal keys + growth + remove + re-insert!
+    m.set(0, 100);
+    m.set(max_k, 200);
+    let mut i: u64 = 1;
+    while i <= 500 {
+        m.set(i * 17, i * 3);
+        i = i + 1;
+    }
+    let ok1: u64 = if m.has(0) && m.has(max_k) && m.get(0) == 100 && m.get(max_k) == 200 && m.len() == 502 {
+        1000
+    } else {
+        0
+    };
+    let rm0: bool = m.remove(0);
+    let rmm: bool = m.remove(max_k);
+    let rm1: bool = m.remove(17);
+    let ok2: u64 = if rm0 && rmm && rm1 && !m.has(0) && !m.has(max_k) && !m.has(17) && m.len() == 499 {
+        2000
+    } else {
+        0
+    };
+    m.set(0, 777);
+    m.set(17, 888);
+    ok1 + ok2 + m.get(0) + m.get(17) + m.get(500 * 17)
+}
+"#;
+    let m = parse_module(src).expect("parse map sentinels");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "map sentinels check failed: {:?}",
+        chk.diagnostics
+    );
+
+    let mut interp = Interpreter::new(&m, 42);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp map")
+        .as_i128()
+        .unwrap() as u64;
+    assert_eq!(expected, 1000 + 2000 + 777 + 888 + 1500);
+
+    let jit = jit_run_native(&m).expect("jit map");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    let out_bin = std::env::temp_dir().join("axiom_v32_map_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm map");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("exec llvm map");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&exp_line));
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v32_rfc8259_json_parse_and_fast_scanner() {
+    let src = r#"
+module v32_json_doc
+fn main() -> u64 {
+    let raw: str = "{\"id\":1048576,\"user\":\"alice_chen\",\"amount\":987654,\"verified\":true,\"nested\":{\"a\":[1,2,3]}}";
+    let doc = Json.parse(raw);
+    let bad = Json.parse("{\"unterminated\": [1, 2");
+    let v1: u64 = if doc.is_valid() && !bad.is_valid() && doc.len() == 5 { 100 } else { 0 };
+    let v2: u64 = if doc.has("user") && !doc.has("missing") && doc.get_bool("verified") { 200 } else { 0 };
+    let v3: u64 = if Str.eq(sanitize(doc.get_str("user")), "alice_chen")
+        && sanitize(doc.get_u64("id")) == 1048576
+        && sanitize(doc.get_u64("amount")) == 987654
+    {
+        300
+    } else {
+        0
+    };
+    let v4: u64 = if Str.eq(sanitize(Json.get_str(raw, "user")), "alice_chen")
+        && sanitize(Json.get_u64(raw, "amount")) == 987654
+    {
+        400
+    } else {
+        0
+    };
+    v1 + v2 + v3 + v4
+}
+"#;
+    let m = parse_module(src).expect("parse json_doc");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "json_doc check failed: {:?}",
+        chk.diagnostics
+    );
+
+    let mut interp = Interpreter::new(&m, 42);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp json_doc")
+        .as_i128()
+        .unwrap() as u64;
+    assert_eq!(expected, 1000);
+
+    let jit = jit_run_native(&m).expect("jit json_doc");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    let out_bin = std::env::temp_dir().join("axiom_v32_json_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm json_doc");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("exec llvm json_doc");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&exp_line));
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v32_showcase_end_to_end_and_simd_vec_checked() {
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/v32_systems_velocity.ax"),
+    )
+    .expect("read v32_systems_velocity.ax");
+    let m = parse_module(&src).expect("parse v32 showcase");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "v32 showcase check failed: {:?}",
+        chk.diagnostics
+    );
+
+    let mut interp = Interpreter::new(&m, 42);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp v32 showcase")
+        .as_i128()
+        .unwrap() as u64;
+
+    let jit = jit_run_native(&m).expect("jit v32 showcase");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+    assert!(
+        jit.simd_loops_vectorized >= 1,
+        "expected checked `for j in 0..n` Vec sum loop to vectorize via pre-loop bounds check!"
+    );
+
+    let out_bin = std::env::temp_dir().join("axiom_v32_showcase_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm v32");
+    let out = Command::new(&built.bin_path).output().expect("exec llvm");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&exp_line));
+    let _ = std::fs::remove_file(&built.bin_path);
+}

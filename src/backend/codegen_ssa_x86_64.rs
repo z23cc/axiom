@@ -24,6 +24,7 @@ pub struct SsaX86Code {
     pub spills_avoided: usize,
     pub spills_used: usize,
     pub f64_ops: usize,
+    pub uses_jit_rt: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -187,6 +188,17 @@ fn emit_setcc(code: &mut Vec<u8>, dst: u8, cc: u8) {
     code.push(0xb6);
     code.push(modrm(3, dst, dst));
 }
+fn emit_cmovcc(code: &mut Vec<u8>, dst: u8, src: u8, cc: u8) {
+    code.push(rex(true, dst, 0, src));
+    code.push(0x0f);
+    code.push(0x40 | (cc & 0xf));
+    code.push(modrm(3, dst, src));
+}
+fn emit_test_rr(code: &mut Vec<u8>, a: u8, b: u8) {
+    code.push(rex(true, b, 0, a));
+    code.push(0x85);
+    code.push(modrm(3, b, a));
+}
 
 // Frame-pointer `[RBP + disp32]` spill loads/stores (GPR & SSE2 FPR)
 fn emit_load_gpr_rbp(code: &mut Vec<u8>, dst: u8, disp: i32) {
@@ -200,6 +212,52 @@ fn emit_store_gpr_rbp(code: &mut Vec<u8>, src: u8, disp: i32) {
     code.push(0x89);
     code.push(modrm(2, src, RBP));
     code.extend_from_slice(&disp.to_le_bytes());
+}
+fn emit_load_mem_off(code: &mut Vec<u8>, dst: u8, base: u8, disp8: i8) {
+    code.push(rex(true, dst, 0, base));
+    code.push(0x8b);
+    if disp8 == 0 && (base & 7) != 5 {
+        code.push(modrm(0, dst, base & 7));
+        if (base & 7) == 4 {
+            code.push(0x24);
+        }
+    } else {
+        code.push(modrm(1, dst, base & 7));
+        if (base & 7) == 4 {
+            code.push(0x24);
+        }
+        code.push(disp8 as u8);
+    }
+}
+fn emit_store_mem_off(code: &mut Vec<u8>, base: u8, disp8: i8, src: u8) {
+    code.push(rex(true, src, 0, base));
+    code.push(0x89);
+    if disp8 == 0 && (base & 7) != 5 {
+        code.push(modrm(0, src, base & 7));
+        if (base & 7) == 4 {
+            code.push(0x24);
+        }
+    } else {
+        code.push(modrm(1, src, base & 7));
+        if (base & 7) == 4 {
+            code.push(0x24);
+        }
+        code.push(disp8 as u8);
+    }
+}
+/// `MOV dst, [RAX + RCX*8]` (safe for any dst; base=RAX(0), idx=RCX(1))
+fn emit_load_rax_rcx8(code: &mut Vec<u8>, dst: u8) {
+    code.push(rex(true, dst, 0, 0));
+    code.push(0x8b);
+    code.push(modrm(0, dst, 4));
+    code.push(0xc8);
+}
+/// `MOV [RAX + RCX*8], src` (safe for any src; base=RAX(0), idx=RCX(1))
+fn emit_store_rax_rcx8(code: &mut Vec<u8>, src: u8) {
+    code.push(rex(true, src, 0, 0));
+    code.push(0x89);
+    code.push(modrm(0, src, 4));
+    code.push(0xc8);
 }
 fn emit_load_xmm_rbp(code: &mut Vec<u8>, dst: u8, disp: i32) {
     code.push(0xf2);
@@ -351,26 +409,39 @@ fn is_scalar_ssa_ty(ty: &SsaType) -> bool {
     )
 }
 
+fn is_scalar_or_vec_ssa_ty(ty: &SsaType, allow_jit_rt: bool) -> bool {
+    is_scalar_ssa_ty(ty)
+        || (allow_jit_rt && matches!(ty, SsaType::Ptr(n) if n == "Vec" || n == "Vec<f64>"))
+}
+
 pub fn is_ssa_direct_x86_eligible(ssa: &SsaFn) -> bool {
+    is_ssa_direct_x86_eligible_with_rt(ssa, false)
+}
+
+pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bool {
     if ssa.params.len() > 6 {
         return false;
     }
-    if !is_scalar_ssa_ty(&ssa.ret_ty) && ssa.ret_ty != SsaType::Unit {
+    if !is_scalar_or_vec_ssa_ty(&ssa.ret_ty, allow_jit_rt) && ssa.ret_ty != SsaType::Unit {
         return false;
     }
-    if ssa.params.iter().any(|(_, t, _)| !is_scalar_ssa_ty(t)) {
+    if ssa
+        .params
+        .iter()
+        .any(|(_, t, _)| !is_scalar_or_vec_ssa_ty(t, allow_jit_rt))
+    {
         return false;
     }
     let rpo = ssa.compute_rpo();
     for &bid in &rpo {
         let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
-            if !is_scalar_ssa_ty(&phi.ty) {
+            if !is_scalar_or_vec_ssa_ty(&phi.ty, allow_jit_rt) {
                 return false;
             }
         }
         for inst in &bb.insts {
-            if !is_scalar_ssa_ty(&inst.ty) && inst.ty != SsaType::Unit {
+            if !is_scalar_or_vec_ssa_ty(&inst.ty, allow_jit_rt) && inst.ty != SsaType::Unit {
                 return false;
             }
             match &inst.op {
@@ -380,8 +451,29 @@ pub fn is_ssa_direct_x86_eligible(ssa: &SsaFn) -> bool {
                 | SsaOp::ConstBool(_)
                 | SsaOp::Copy(_)
                 | SsaOp::BinOp { .. }
-                | SsaOp::UnaryOp { .. } => {}
+                | SsaOp::UnaryOp { .. }
+                | SsaOp::Select { .. }
+                | SsaOp::Crc32Byte { .. } => {}
                 SsaOp::Call { args, .. } if args.len() <= 6 => {}
+                SsaOp::VecGet { .. } | SsaOp::VecSet { .. } | SsaOp::VecLen { .. }
+                    if allow_jit_rt => {}
+                SsaOp::MethodCall {
+                    receiver_val,
+                    receiver_name,
+                    method,
+                    args,
+                    ..
+                } if allow_jit_rt => match (
+                    receiver_val.is_some(),
+                    receiver_name.as_str(),
+                    method.as_str(),
+                    args.len(),
+                ) {
+                    (false, "Vec", "new" | "new_f64", 0)
+                    | (true, _, "push", 1)
+                    | (true, _, "pop" | "sum" | "__drop", 0) => {}
+                    _ => return false,
+                },
                 _ => return false,
             }
         }
@@ -390,7 +482,11 @@ pub fn is_ssa_direct_x86_eligible(ssa: &SsaFn) -> bool {
 }
 
 pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
-    if !is_ssa_direct_x86_eligible(ssa) {
+    emit_ssa_fn_x86_64_with_rt(ssa, false)
+}
+
+pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaX86Code> {
+    if !is_ssa_direct_x86_eligible_with_rt(ssa, allow_jit_rt) {
         return None;
     }
     let rpo = ssa.compute_rpo();
@@ -398,11 +494,23 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
         return None;
     }
 
+    let uses_jit_rt = allow_jit_rt
+        && rpo.iter().any(|&b| {
+            ssa.blocks[b].insts.iter().any(|i| {
+                matches!(
+                    i.op,
+                    SsaOp::VecGet { .. }
+                        | SsaOp::VecSet { .. }
+                        | SsaOp::VecLen { .. }
+                        | SsaOp::MethodCall { .. }
+                )
+            })
+        });
     let has_calls = rpo.iter().any(|&b| {
         ssa.blocks[b]
             .insts
             .iter()
-            .any(|i| matches!(i.op, SsaOp::Call { .. }))
+            .any(|i| matches!(i.op, SsaOp::Call { .. } | SsaOp::MethodCall { .. }))
     });
 
     let mut const_ints: HashMap<ValueId, i128> = HashMap::new();
@@ -1117,21 +1225,28 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
                 let rc = const_ints.get(rhs).copied();
 
                 if let Some(c) = rc {
-                    if *op == BinOp::Add && (i32::MIN as i128..=i32::MAX as i128).contains(&c) {
+                    if matches!(op, BinOp::Add | BinOp::WrapAdd)
+                        && (i32::MIN as i128..=i32::MAX as i128).contains(&c)
+                    {
                         let rn = mat_gpr(code, *lhs, RAX)?;
                         emit_mov_rr(code, rd, rn);
                         emit_alu_ri32(code, 0, rd, c as i32);
                         store_gpr(code, dst, rd);
                         return Some(());
                     }
-                    if *op == BinOp::Sub && (i32::MIN as i128..=i32::MAX as i128).contains(&c) {
+                    if matches!(op, BinOp::Sub | BinOp::WrapSub)
+                        && (i32::MIN as i128..=i32::MAX as i128).contains(&c)
+                    {
                         let rn = mat_gpr(code, *lhs, RAX)?;
                         emit_mov_rr(code, rd, rn);
                         emit_alu_ri32(code, 5, rd, c as i32);
                         store_gpr(code, dst, rd);
                         return Some(());
                     }
-                    if *op == BinOp::Mul && c > 0 && (c as u64).is_power_of_two() {
+                    if matches!(op, BinOp::Mul | BinOp::WrapMul)
+                        && c > 0
+                        && (c as u64).is_power_of_two()
+                    {
                         let rn = mat_gpr(code, *lhs, RAX)?;
                         let sh = (c as u64).trailing_zeros() as u8;
                         emit_mov_rr(code, rd, rn);
@@ -1174,8 +1289,8 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
                 let rn = mat_gpr(code, *lhs, RAX)?;
                 let rm = mat_gpr(code, *rhs, RCX)?;
                 match op {
-                    BinOp::Add => emit_lea_add(code, rd, rn, rm),
-                    BinOp::Sub => {
+                    BinOp::Add | BinOp::WrapAdd => emit_lea_add(code, rd, rn, rm),
+                    BinOp::Sub | BinOp::WrapSub => {
                         if rd == rm {
                             emit_mov_rr(code, RAX, rn);
                             emit_alu_rr(code, 0x29, RAX, rm);
@@ -1185,7 +1300,7 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
                             emit_alu_rr(code, 0x29, rd, rm);
                         }
                     }
-                    BinOp::Mul => {
+                    BinOp::Mul | BinOp::WrapMul => {
                         if rd == rm {
                             emit_mov_rr(code, RAX, rn);
                             emit_imul_rr(code, RAX, rm);
@@ -1287,6 +1402,257 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
                     } else {
                         store_gpr(code, dst, RAX);
                     }
+                }
+            }
+            SsaOp::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                if let Some(dst) = dst_opt {
+                    let rc = mat_gpr(code, *cond, RDI)?;
+                    if inst.ty == SsaType::F64 {
+                        f64_ops += 1;
+                        let xt = mat_fpr(code, *then_val, 0, RAX)?;
+                        let xe = mat_fpr(code, *else_val, 1, RCX)?;
+                        let xd = match dst {
+                            PhysLoc::Fpr(x) => x,
+                            _ => 2,
+                        };
+                        emit_test_rr(code, rc, rc);
+                        code.extend_from_slice(&[0x0f, 0x80 | CC_E, 0, 0, 0, 0]); // JZ .use_else
+                        let j_else = code.len() - 4;
+                        emit_movsd_rr(code, xd, xt);
+                        code.push(0xe9);
+                        let j_done = code.len();
+                        code.extend_from_slice(&[0, 0, 0, 0]);
+                        let else_pos = code.len();
+                        let r_e = (else_pos as isize) - ((j_else + 4) as isize);
+                        code[j_else..j_else + 4].copy_from_slice(&(r_e as i32).to_le_bytes());
+                        emit_movsd_rr(code, xd, xe);
+                        let done_pos = code.len();
+                        let r_d = (done_pos as isize) - ((j_done + 4) as isize);
+                        code[j_done..j_done + 4].copy_from_slice(&(r_d as i32).to_le_bytes());
+                        store_fpr(code, dst, xd);
+                    } else {
+                        let rt = mat_gpr(code, *then_val, RAX)?;
+                        let re = mat_gpr(code, *else_val, RCX)?;
+                        emit_mov_rr(code, RDX, re);
+                        emit_test_rr(code, rc, rc);
+                        emit_cmovcc(code, RDX, rt, CC_NE); // Branchless CMOVNE!
+                        store_gpr(code, dst, RDX);
+                    }
+                }
+            }
+            SsaOp::Crc32Byte { val } => {
+                if let Some(dst) = dst_opt {
+                    let rn = mat_gpr(code, *val, RAX)?;
+                    if rn != RAX {
+                        emit_mov_rr(code, RAX, rn);
+                    }
+                    // Branchless 8-step IEEE 802.3 CRC32 (SHR sets CF -> CMOVC!)
+                    emit_mov_ri64(code, RCX, 0xEDB8_8320u64);
+                    for _ in 0..8 {
+                        emit_sh_imm(code, 5, RAX, 1); // SHR RAX, 1 (CF = LSB)
+                        emit_mov_rr(code, RDX, RAX);
+                        emit_alu_rr(code, 0x31, RDX, RCX); // XOR RDX, 0xEDB88320
+                        emit_cmovcc(code, RAX, RDX, CC_B); // CMOVC RAX, RDX
+                    }
+                    store_gpr(code, dst, RAX);
+                }
+            }
+            SsaOp::VecLen { vec_val, .. } => {
+                if let Some(dst) = dst_opt {
+                    let rv = mat_gpr(code, *vec_val, RAX)?;
+                    let rd = match dst {
+                        PhysLoc::Gpr(r) => r,
+                        _ => RAX,
+                    };
+                    emit_load_mem_off(code, rd, rv, 8);
+                    store_gpr(code, dst, rd);
+                }
+            }
+            SsaOp::VecGet {
+                vec_val,
+                idx,
+                unchecked,
+                ..
+            } => {
+                let rv = mat_gpr(code, *vec_val, RDI)?;
+                let ri = mat_gpr(code, *idx, RCX)?;
+                if ri != RCX {
+                    emit_mov_rr(code, RCX, ri);
+                }
+                if !*unchecked {
+                    let (oob_addr, _) =
+                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")?;
+                    emit_load_mem_off(code, RAX, rv, 8);
+                    emit_cmp_rr(code, RCX, RAX);
+                    code.extend_from_slice(&[0x0f, 0x80 | CC_B, 0, 0, 0, 0]);
+                    let j_ok = code.len() - 4;
+                    code.extend_from_slice(&[0x48, 0x83, 0xe4, 0xf0]); // AND RSP, -16
+                    if rv != RDI {
+                        emit_mov_rr(code, RDI, rv);
+                    }
+                    emit_mov_rr(code, RSI, RCX);
+                    emit_mov_ri64(code, RAX, oob_addr);
+                    code.extend_from_slice(&[0xff, 0xd0]);
+                    let ok_pos = code.len();
+                    let rel = (ok_pos as isize) - ((j_ok + 4) as isize);
+                    code[j_ok..j_ok + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+                }
+                emit_load_mem_off(code, RAX, rv, 0);
+                if let Some(dst) = dst_opt {
+                    if inst.ty == SsaType::F64 {
+                        emit_load_rax_rcx8(code, RAX);
+                        match dst {
+                            PhysLoc::Fpr(xd) => emit_movq_xmm_gpr(code, xd, RAX),
+                            PhysLoc::Spill(sl) => emit_store_gpr_rbp(code, RAX, spill_disp(sl)),
+                            PhysLoc::Gpr(rd) => emit_mov_rr(code, rd, RAX),
+                        }
+                    } else {
+                        let rd = match dst {
+                            PhysLoc::Gpr(r) => r,
+                            _ => RAX,
+                        };
+                        emit_load_rax_rcx8(code, rd);
+                        store_gpr(code, dst, rd);
+                    }
+                }
+            }
+            SsaOp::VecSet {
+                vec_val,
+                idx,
+                val,
+                unchecked,
+                ..
+            } => {
+                let rv = mat_gpr(code, *vec_val, RDI)?;
+                let ri = mat_gpr(code, *idx, RCX)?;
+                if ri != RCX {
+                    emit_mov_rr(code, RCX, ri);
+                }
+                let rval = if val_types.get(val) == Some(&SsaType::F64) {
+                    let x = mat_fpr(code, *val, 0, RDX)?;
+                    emit_movq_gpr_xmm(code, RDX, x);
+                    RDX
+                } else {
+                    mat_gpr(code, *val, RDX)?
+                };
+                if !*unchecked {
+                    let (oob_addr, _) =
+                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_set")?;
+                    emit_load_mem_off(code, RAX, rv, 8);
+                    emit_cmp_rr(code, RCX, RAX);
+                    code.extend_from_slice(&[0x0f, 0x80 | CC_B, 0, 0, 0, 0]);
+                    let j_ok = code.len() - 4;
+                    code.extend_from_slice(&[0x48, 0x83, 0xe4, 0xf0]);
+                    if rval != RDX {
+                        emit_mov_rr(code, RDX, rval);
+                    }
+                    if rv != RDI {
+                        emit_mov_rr(code, RDI, rv);
+                    }
+                    emit_mov_rr(code, RSI, RCX);
+                    emit_mov_ri64(code, RAX, oob_addr);
+                    code.extend_from_slice(&[0xff, 0xd0]);
+                    let ok_pos = code.len();
+                    let rel = (ok_pos as isize) - ((j_ok + 4) as isize);
+                    code[j_ok..j_ok + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+                }
+                emit_load_mem_off(code, RAX, rv, 0);
+                emit_store_rax_rcx8(code, rval);
+            }
+            SsaOp::MethodCall {
+                receiver_val,
+                receiver_name,
+                method,
+                args,
+                ..
+            } => {
+                if receiver_val.is_none()
+                    && receiver_name == "Vec"
+                    && matches!(method.as_str(), "new" | "new_f64")
+                {
+                    let (addr, _) =
+                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_new")?;
+                    emit_mov_ri64(code, RAX, addr);
+                    code.extend_from_slice(&[0xff, 0xd0]);
+                    if let Some(dst) = dst_opt {
+                        store_gpr(code, dst, RAX);
+                    }
+                } else if let Some(v_id) = receiver_val {
+                    match method.as_str() {
+                        "push" if args.len() == 1 => {
+                            let rv = mat_gpr(code, *v_id, RDI)?;
+                            let av = args[0].1;
+                            let rval = if val_types.get(&av) == Some(&SsaType::F64) {
+                                let x = mat_fpr(code, av, 0, RSI)?;
+                                emit_movq_gpr_xmm(code, RSI, x);
+                                RSI
+                            } else {
+                                mat_gpr(code, av, RSI)?
+                            };
+                            let (push_addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
+                                "axiom_vec_push",
+                            )?;
+                            emit_load_mem_off(code, RCX, rv, 8);
+                            emit_load_mem_off(code, RAX, rv, 16);
+                            emit_cmp_rr(code, RCX, RAX);
+                            code.extend_from_slice(&[0x0f, 0x80 | CC_AE, 0, 0, 0, 0]);
+                            let j_slow = code.len() - 4;
+                            emit_load_mem_off(code, RAX, rv, 0);
+                            emit_store_rax_rcx8(code, rval);
+                            emit_alu_ri32(code, 0, RCX, 1);
+                            emit_store_mem_off(code, rv, 8, RCX);
+                            code.push(0xe9);
+                            let j_done = code.len();
+                            code.extend_from_slice(&[0, 0, 0, 0]);
+                            let slow_pos = code.len();
+                            let r_slow = (slow_pos as isize) - ((j_slow + 4) as isize);
+                            code[j_slow..j_slow + 4]
+                                .copy_from_slice(&(r_slow as i32).to_le_bytes());
+                            if rval != RSI {
+                                emit_mov_rr(code, RSI, rval);
+                            }
+                            if rv != RDI {
+                                emit_mov_rr(code, RDI, rv);
+                            }
+                            emit_mov_ri64(code, RAX, push_addr);
+                            code.extend_from_slice(&[0xff, 0xd0]);
+                            let done_pos = code.len();
+                            let r_done = (done_pos as isize) - ((j_done + 4) as isize);
+                            code[j_done..j_done + 4]
+                                .copy_from_slice(&(r_done as i32).to_le_bytes());
+                        }
+                        "pop" | "sum" | "__drop" => {
+                            let sym = match (method.as_str(), &inst.ty) {
+                                ("pop", _) => "axiom_vec_pop",
+                                ("sum", SsaType::F64) => "axiom_vec_sum_f64",
+                                ("sum", _) => "axiom_vec_sum",
+                                ("__drop", _) => "axiom_vec_drop",
+                                _ => return None,
+                            };
+                            let (addr, ret_fp) =
+                                crate::backend::jit_rt::lookup_jit_runtime_symbol(sym)?;
+                            let rv = mat_gpr(code, *v_id, RDI)?;
+                            if rv != RDI {
+                                emit_mov_rr(code, RDI, rv);
+                            }
+                            emit_mov_ri64(code, RAX, addr);
+                            code.extend_from_slice(&[0xff, 0xd0]);
+                            if let Some(dst) = dst_opt {
+                                if ret_fp {
+                                    store_fpr(code, dst, 0);
+                                } else {
+                                    store_gpr(code, dst, RAX);
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    return None;
                 }
             }
             _ => return None,
@@ -1502,6 +1868,7 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
         spills_avoided,
         spills_used: next_spill_slot,
         f64_ops,
+        uses_jit_rt,
     })
 }
 
@@ -1570,7 +1937,7 @@ fn detect_unrollable_loop_x86(
                 break;
             }
             for inst in &ssa.blocks[cur].insts {
-                if matches!(inst.op, SsaOp::Call { .. }) {
+                if matches!(inst.op, SsaOp::Call { .. } | SsaOp::MethodCall { .. }) {
                     ok = false;
                     break;
                 }
@@ -1601,7 +1968,7 @@ fn detect_unrollable_loop_x86(
                 if let Some(SsaInst {
                     op:
                         SsaOp::BinOp {
-                            op: BinOp::Add,
+                            op: BinOp::Add | BinOp::WrapAdd,
                             lhs: a,
                             rhs: b,
                         },

@@ -1338,7 +1338,14 @@ impl Checker {
                 let rhs_tp =
                     matches!(&rty, TypeExpr::Named(n) if self.active_type_params.contains(n));
                 match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::WrapAdd
+                    | BinOp::WrapSub
+                    | BinOp::WrapMul
+                    | BinOp::Div
+                    | BinOp::Mod => {
                         if (!lty.is_numeric() && !lhs_tp) || (!rty.is_numeric() && !rhs_tp) {
                             self.error(
                                 "TYPE_MISMATCH",
@@ -2136,6 +2143,7 @@ impl Checker {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
                         match method.as_str() {
+                            "parse" => TypeExpr::Named("JsonDoc".into()),
                             "get_u64" => TypeExpr::Tainted(Box::new(TypeExpr::U64)),
                             "get_str" => TypeExpr::Tainted(Box::new(TypeExpr::Str)),
                             _ => TypeExpr::Tainted(Box::new(TypeExpr::U64)),
@@ -2862,6 +2870,34 @@ impl Checker {
                                             &f.name,
                                             *span,
                                             format!("Gguf has no method '{}'", method),
+                                            vec![],
+                                        );
+                                        TypeExpr::Unit
+                                    }
+                                };
+                            }
+                            if vinfo.ty == TypeExpr::Named("JsonDoc".into()) {
+                                for a in args {
+                                    self.check_expr(
+                                        &a.expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        None,
+                                        in_contract,
+                                    );
+                                }
+                                return match method.as_str() {
+                                    "is_valid" | "has" | "get_bool" => TypeExpr::Bool,
+                                    "len" => TypeExpr::U64,
+                                    "get_u64" => TypeExpr::Tainted(Box::new(TypeExpr::U64)),
+                                    "get_str" => TypeExpr::Tainted(Box::new(TypeExpr::Str)),
+                                    _ => {
+                                        self.error(
+                                            "UNKNOWN_METHOD",
+                                            &f.name,
+                                            *span,
+                                            format!("JsonDoc has no method '{}'", method),
                                             vec![],
                                         );
                                         TypeExpr::Unit
@@ -3784,6 +3820,7 @@ impl Checker {
                         | "HttpRouter"
                         | "Gguf"
                         | "Tokenizer"
+                        | "JsonDoc"
                 ) || (receiver == "Str" && method == "concat")
                 {
                     self.arena_depth
@@ -4837,6 +4874,7 @@ fn is_owned_heap_handle_ty(ty: &TypeExpr) -> bool {
                         | "HttpRouter"
                         | "Gguf"
                         | "Tokenizer"
+                        | "JsonDoc"
                 )
         }
         _ => false,
@@ -4865,6 +4903,7 @@ fn is_heap_handle_ty(ty: &TypeExpr) -> bool {
                         | "HttpRouter"
                         | "Gguf"
                         | "Tokenizer"
+                        | "JsonDoc"
                 )
         }
         _ => false,

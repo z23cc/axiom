@@ -102,6 +102,9 @@ pub fn emit_llvm_ir_full(
         current_fn_proven: false,
         current_fn_ret: TypeExpr::Unit,
         arena_depth: 0,
+        lt_pairs: Vec::new(),
+        gt_zero_vars: BTreeSet::new(),
+        strictly_lt_max: BTreeSet::new(),
     };
 
     let mut body_ir = String::new();
@@ -320,6 +323,14 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare i64 @axiom_fs_write_text(ptr, ptr)\n");
     header.push_str("declare i64 @axiom_json_get_u64(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_json_get_str(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_json_parse(ptr)\n");
+    header.push_str("declare void @axiom_json_doc_drop(ptr)\n");
+    header.push_str("declare i8 @axiom_json_doc_is_valid(ptr)\n");
+    header.push_str("declare i64 @axiom_json_doc_len(ptr)\n");
+    header.push_str("declare i8 @axiom_json_doc_has(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_json_doc_get_u64(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_json_doc_get_str(ptr, ptr)\n");
+    header.push_str("declare i8 @axiom_json_doc_get_bool(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_vec_new()\n");
     header.push_str("declare void @axiom_vec_push(ptr, i64)\n");
     header.push_str("declare i64 @axiom_vec_get(ptr, i64)\n");
@@ -382,6 +393,7 @@ pub fn emit_llvm_ir_full(
     let (ret_esc, ret_len) = llvm_escape_cstr("[Axiom Native] %llu\n");
     let (ret_f64_esc, ret_f64_len) = llvm_escape_cstr("[Axiom Native] %.6g\n");
     let (panic_esc, panic_len) = llvm_escape_cstr("[Axiom Panic] arithmetic overflow!\n");
+    let (oob_esc, oob_len) = llvm_escape_cstr("[Axiom Panic] Vec index out of bounds!\n");
     header.push_str(&format!(
         "@.fmt_ret_u64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
         ret_len, ret_esc
@@ -394,6 +406,10 @@ pub fn emit_llvm_ir_full(
         "@.fmt_panic = private unnamed_addr constant [{} x i8] c\"{}\"\n",
         panic_len, panic_esc
     ));
+    header.push_str(&format!(
+        "@.fmt_oob = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+        oob_len, oob_esc
+    ));
     for (idx, s) in cg.str_lits.iter().enumerate() {
         let (escaped, byte_len) = llvm_escape_cstr(s);
         header.push_str(&format!(
@@ -405,10 +421,16 @@ pub fn emit_llvm_ir_full(
 
     // Runtime helpers (panic, deterministic clock, deterministic xorshift64* rng, audit receipt)
     header.push_str(
-        "define internal void @__axiom_panic_overflow() noreturn {\n\
+        "define internal void @__axiom_panic_overflow() cold noreturn {\n\
          entry:\n\
            call i32 (ptr, ...) @printf(ptr @.fmt_panic)\n\
            call void @exit(i32 101)\n\
+           unreachable\n\
+         }\n\n\
+         define internal void @__axiom_panic_oob() cold noreturn {\n\
+         entry:\n\
+           call i32 (ptr, ...) @printf(ptr @.fmt_oob)\n\
+           call void @exit(i32 102)\n\
            unreachable\n\
          }\n\n\
          define internal i64 @__axiom_clock_now() {\n\
@@ -547,9 +569,259 @@ struct LlvmCodegen {
     current_fn_proven: bool,
     current_fn_ret: TypeExpr,
     arena_depth: usize,
+    lt_pairs: Vec<(String, String)>,
+    gt_zero_vars: BTreeSet<String>,
+    strictly_lt_max: BTreeSet<String>,
 }
 
 impl LlvmCodegen {
+    fn push_cond_guards(&mut self, cond: &Expr, env: &BTreeMap<String, LocalSlot>) {
+        match cond {
+            Expr::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+                ..
+            } => {
+                self.push_cond_guards(lhs, env);
+                self.push_cond_guards(rhs, env);
+            }
+            Expr::Binary {
+                op: BinOp::Lt,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if let Expr::Var(a, _) = lhs.as_ref() {
+                    if env.get(a).is_some_and(|s| s.ty == TypeExpr::U64) {
+                        self.strictly_lt_max.insert(a.clone());
+                        if let Expr::Var(b, _) = rhs.as_ref() {
+                            if env.get(b).is_some_and(|s| s.ty == TypeExpr::U64) {
+                                self.lt_pairs.push((a.clone(), b.clone()));
+                                self.gt_zero_vars.insert(b.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Binary {
+                op: BinOp::Gt,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if let Expr::Var(a, _) = lhs.as_ref() {
+                    if env.get(a).is_some_and(|s| s.ty == TypeExpr::U64) {
+                        if let Expr::IntLit(0, _) = rhs.as_ref() {
+                            self.gt_zero_vars.insert(a.clone());
+                        } else if let Expr::Var(b, _) = rhs.as_ref() {
+                            if env.get(b).is_some_and(|s| s.ty == TypeExpr::U64) {
+                                self.lt_pairs.push((b.clone(), a.clone()));
+                                self.strictly_lt_max.insert(b.clone());
+                                self.gt_zero_vars.insert(a.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn invalidate_var_guards(&mut self, name: &str) {
+        self.lt_pairs.retain(|(a, b)| a != name && b != name);
+        self.gt_zero_vars.remove(name);
+        self.strictly_lt_max.remove(name);
+    }
+
+    fn invalidate_block_mutations(&mut self, blk: &Block) {
+        for s in &blk.stmts {
+            match s {
+                Stmt::Assign {
+                    target: LValue::Var(v, _),
+                    ..
+                } => self.invalidate_var_guards(v),
+                Stmt::If {
+                    then_blk, else_blk, ..
+                } => {
+                    self.invalidate_block_mutations(then_blk);
+                    if let Some(eb) = else_blk {
+                        self.invalidate_block_mutations(eb);
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::ForRange { body, .. }
+                | Stmt::ParFor { body, .. } => {
+                    self.invalidate_block_mutations(body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn expr_upper_bound_u64(&self, e: &Expr) -> Option<u64> {
+        match e {
+            Expr::IntLit(v, _) if *v >= 0 && *v <= u64::MAX as i128 => Some(*v as u64),
+            Expr::Binary {
+                op: BinOp::BitAnd,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let lb = self.expr_upper_bound_u64(lhs);
+                let rb = self.expr_upper_bound_u64(rhs);
+                match (lb, rb) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    _ => None,
+                }
+            }
+            Expr::Binary {
+                op: BinOp::Shr,
+                rhs,
+                ..
+            } => {
+                if let Expr::IntLit(k, _) = rhs.as_ref() {
+                    if (1..64).contains(k) {
+                        return Some(u64::MAX >> (*k as u32));
+                    }
+                }
+                None
+            }
+            Expr::Binary {
+                op: BinOp::Mod,
+                rhs,
+                ..
+            } => {
+                if let Expr::IntLit(m, _) = rhs.as_ref() {
+                    if *m > 0 && *m <= u64::MAX as i128 {
+                        return Some((*m as u64) - 1);
+                    }
+                }
+                None
+            }
+            Expr::Binary {
+                op: BinOp::Div,
+                rhs,
+                ..
+            } => {
+                if let Expr::IntLit(d, _) = rhs.as_ref() {
+                    if *d >= 2 && *d <= u64::MAX as i128 {
+                        return Some(u64::MAX / (*d as u64));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn expr_is_strictly_lt_u64_max(&self, e: &Expr) -> bool {
+        if let Some(ub) = self.expr_upper_bound_u64(e) {
+            if ub < u64::MAX {
+                return true;
+            }
+        }
+        // `lo + ((hi - lo) >> 1)` when `lo < hi` is strictly < hi <= u64::MAX!
+        if let Expr::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+            ..
+        } = e
+        {
+            if self.is_midpoint_under_lt_guard(lhs, rhs) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_midpoint_under_lt_guard(&self, lhs: &Expr, rhs: &Expr) -> bool {
+        if let (
+            Expr::Var(lo, _),
+            Expr::Binary {
+                op: BinOp::Shr,
+                lhs: diff,
+                rhs: shift,
+                ..
+            },
+        ) = (lhs, rhs)
+        {
+            if matches!(shift.as_ref(), Expr::IntLit(1, _)) {
+                if let Expr::Binary {
+                    op: BinOp::Sub,
+                    lhs: hi_e,
+                    rhs: lo_e,
+                    ..
+                } = diff.as_ref()
+                {
+                    if let (Expr::Var(hi, _), Expr::Var(lo2, _)) = (hi_e.as_ref(), lo_e.as_ref()) {
+                        if lo == lo2 && self.lt_pairs.iter().any(|(a, b)| a == lo && b == hi) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn binop_provably_no_overflow(&self, op: BinOp, lhs: &Expr, rhs: &Expr) -> bool {
+        match op {
+            BinOp::Add => {
+                if self.is_midpoint_under_lt_guard(lhs, rhs) {
+                    return true;
+                }
+                if matches!(rhs, Expr::IntLit(1, _)) {
+                    if let Expr::Var(v, _) = lhs {
+                        if self.strictly_lt_max.contains(v)
+                            || self.lt_pairs.iter().any(|(a, _)| a == v)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                if let (Some(a), Some(b)) = (
+                    self.expr_upper_bound_u64(lhs),
+                    self.expr_upper_bound_u64(rhs),
+                ) {
+                    return a.checked_add(b).is_some();
+                }
+                false
+            }
+            BinOp::Sub => {
+                if let (Expr::Var(hi, _), Expr::Var(lo, _)) = (lhs, rhs) {
+                    if self.lt_pairs.iter().any(|(a, b)| a == lo && b == hi) {
+                        return true;
+                    }
+                }
+                if matches!(rhs, Expr::IntLit(1, _)) {
+                    if let Expr::Var(v, _) = lhs {
+                        if self.gt_zero_vars.contains(v) {
+                            return true;
+                        }
+                    }
+                }
+                if let (Expr::IntLit(a, _), Expr::IntLit(b, _)) = (lhs, rhs) {
+                    return *a >= *b && *b >= 0;
+                }
+                false
+            }
+            BinOp::Mul => {
+                if let (Some(a), Some(b)) = (
+                    self.expr_upper_bound_u64(lhs),
+                    self.expr_upper_bound_u64(rhs),
+                ) {
+                    return a.checked_mul(b).is_some();
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn tmp(&mut self) -> String {
         self.tmp_counter += 1;
         format!("%t{}", self.tmp_counter)
@@ -593,6 +865,7 @@ impl LlvmCodegen {
                             | "HttpRouter"
                             | "Gguf"
                             | "Tokenizer"
+                            | "JsonDoc"
                             | "Ctx"
                     )
                 {
@@ -742,6 +1015,9 @@ impl LlvmCodegen {
     fn emit_fn(&mut self, f: &FnDef) -> Result<String, String> {
         self.current_fn_proven = self.proven_fns.contains(&f.name);
         self.current_fn_ret = f.ret_ty.clone();
+        self.lt_pairs.clear();
+        self.gt_zero_vars.clear();
+        self.strictly_lt_max.clear();
 
         let ret_ty = self.llvm_ty(&f.ret_ty);
         let mut param_sigs = Vec::new();
@@ -894,6 +1170,11 @@ impl LlvmCodegen {
                 let slot = self.tmp();
                 ir.push_str(&format!("  {} = alloca {}\n", slot, lty));
                 ir.push_str(&format!("  store {} {}, ptr {}\n", lty, v.reg, slot));
+                if v.ty == TypeExpr::U64 && self.expr_is_strictly_lt_u64_max(value) {
+                    self.strictly_lt_max.insert(name.clone());
+                } else {
+                    self.strictly_lt_max.remove(name);
+                }
                 env.insert(
                     name.clone(),
                     LocalSlot {
@@ -928,6 +1209,13 @@ impl LlvmCodegen {
                             "  store {} {}, ptr {}\n",
                             lty, new_reg, slot.ptr_reg
                         ));
+                        self.invalidate_var_guards(vname);
+                        if *op == AssignOp::Assign
+                            && slot.ty == TypeExpr::U64
+                            && self.expr_is_strictly_lt_u64_max(value)
+                        {
+                            self.strictly_lt_max.insert(vname.clone());
+                        }
                     }
                     LValue::Field { base, field, .. } => {
                         let slot = env
@@ -1038,11 +1326,20 @@ impl LlvmCodegen {
                         "  br i1 {}, label %{}, label %{}\n\n{}:\n",
                         c.reg, l_then, l_else, l_then
                     ));
+                    let saved_guards = (
+                        self.lt_pairs.clone(),
+                        self.gt_zero_vars.clone(),
+                        self.strictly_lt_max.clone(),
+                    );
+                    self.push_cond_guards(cond, env);
                     let mut then_env = env.clone();
                     let (t_term, _) = self.emit_block(then_blk, &mut then_env, ir)?;
                     if !t_term {
                         ir.push_str(&format!("  br label %{}\n", l_end));
                     }
+                    self.lt_pairs = saved_guards.0.clone();
+                    self.gt_zero_vars = saved_guards.1.clone();
+                    self.strictly_lt_max = saved_guards.2.clone();
                     ir.push_str(&format!("\n{}:\n", l_else));
                     let mut else_env = env.clone();
                     let (e_term, _) =
@@ -1050,6 +1347,11 @@ impl LlvmCodegen {
                     if !e_term {
                         ir.push_str(&format!("  br label %{}\n", l_end));
                     }
+                    self.lt_pairs = saved_guards.0;
+                    self.gt_zero_vars = saved_guards.1;
+                    self.strictly_lt_max = saved_guards.2;
+                    self.invalidate_block_mutations(then_blk);
+                    self.invalidate_block_mutations(else_blk.as_ref().unwrap());
                     if t_term && e_term {
                         return Ok(true);
                     }
@@ -1059,16 +1361,28 @@ impl LlvmCodegen {
                         "  br i1 {}, label %{}, label %{}\n\n{}:\n",
                         c.reg, l_then, l_end, l_then
                     ));
+                    let saved_guards = (
+                        self.lt_pairs.clone(),
+                        self.gt_zero_vars.clone(),
+                        self.strictly_lt_max.clone(),
+                    );
+                    self.push_cond_guards(cond, env);
                     let mut then_env = env.clone();
                     let (t_term, _) = self.emit_block(then_blk, &mut then_env, ir)?;
                     if !t_term {
                         ir.push_str(&format!("  br label %{}\n", l_end));
                     }
+                    self.lt_pairs = saved_guards.0;
+                    self.gt_zero_vars = saved_guards.1;
+                    self.strictly_lt_max = saved_guards.2;
+                    self.invalidate_block_mutations(then_blk);
                     ir.push_str(&format!("\n{}:\n", l_end));
                 }
                 Ok(false)
             }
             Stmt::While { cond, body, .. } => {
+                // Any var mutated inside the loop cannot keep pre-loop guards across iterations.
+                self.invalidate_block_mutations(body);
                 let l_cond = self.lbl("while_cond");
                 let l_body = self.lbl("while_body");
                 let l_end = self.lbl("while_end");
@@ -1078,11 +1392,20 @@ impl LlvmCodegen {
                     "  br i1 {}, label %{}, label %{}\n\n{}:\n",
                     c.reg, l_body, l_end, l_body
                 ));
+                let saved_guards = (
+                    self.lt_pairs.clone(),
+                    self.gt_zero_vars.clone(),
+                    self.strictly_lt_max.clone(),
+                );
+                self.push_cond_guards(cond, env);
                 let mut body_env = env.clone();
                 let (b_term, _) = self.emit_block(body, &mut body_env, ir)?;
                 if !b_term {
                     ir.push_str(&format!("  br label %{}\n", l_cond));
                 }
+                self.lt_pairs = saved_guards.0;
+                self.gt_zero_vars = saved_guards.1;
+                self.strictly_lt_max = saved_guards.2;
                 ir.push_str(&format!("\n{}:\n", l_end));
                 Ok(false)
             }
@@ -1607,7 +1930,40 @@ impl LlvmCodegen {
                     TypeExpr::U64
                 };
                 match op {
+                    BinOp::WrapAdd => {
+                        let out = self.tmp();
+                        ir.push_str(&format!("  {} = add i64 {}, {}\n", out, l.reg, r.reg));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: res_ty,
+                        })
+                    }
+                    BinOp::WrapSub => {
+                        let out = self.tmp();
+                        ir.push_str(&format!("  {} = sub i64 {}, {}\n", out, l.reg, r.reg));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: res_ty,
+                        })
+                    }
+                    BinOp::WrapMul => {
+                        let out = self.tmp();
+                        ir.push_str(&format!("  {} = mul i64 {}, {}\n", out, l.reg, r.reg));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: res_ty,
+                        })
+                    }
                     BinOp::Add => {
+                        if !is_signed && self.binop_provably_no_overflow(BinOp::Add, lhs, rhs) {
+                            self.elided_checks += 1;
+                            let out = self.tmp();
+                            ir.push_str(&format!("  {} = add nuw i64 {}, {}\n", out, l.reg, r.reg));
+                            return Ok(LlvmVal {
+                                reg: out,
+                                ty: res_ty,
+                            });
+                        }
                         let reg = self.emit_checked_or_proven_arith(
                             AssignOp::AddAssign,
                             &l.reg,
@@ -1618,6 +1974,15 @@ impl LlvmCodegen {
                         Ok(LlvmVal { reg, ty: res_ty })
                     }
                     BinOp::Sub => {
+                        if !is_signed && self.binop_provably_no_overflow(BinOp::Sub, lhs, rhs) {
+                            self.elided_checks += 1;
+                            let out = self.tmp();
+                            ir.push_str(&format!("  {} = sub nuw i64 {}, {}\n", out, l.reg, r.reg));
+                            return Ok(LlvmVal {
+                                reg: out,
+                                ty: res_ty,
+                            });
+                        }
                         let reg = self.emit_checked_or_proven_arith(
                             AssignOp::SubAssign,
                             &l.reg,
@@ -1628,6 +1993,15 @@ impl LlvmCodegen {
                         Ok(LlvmVal { reg, ty: res_ty })
                     }
                     BinOp::Mul => {
+                        if !is_signed && self.binop_provably_no_overflow(BinOp::Mul, lhs, rhs) {
+                            self.elided_checks += 1;
+                            let out = self.tmp();
+                            ir.push_str(&format!("  {} = mul nuw i64 {}, {}\n", out, l.reg, r.reg));
+                            return Ok(LlvmVal {
+                                reg: out,
+                                ty: res_ty,
+                            });
+                        }
                         let reg = self.emit_checked_or_proven_mul(&l.reg, &r.reg, &res_ty, ir);
                         Ok(LlvmVal { reg, ty: res_ty })
                     }
@@ -2147,6 +2521,18 @@ impl LlvmCodegen {
                     Ok(LlvmVal {
                         reg: out,
                         ty: TypeExpr::Bool,
+                    })
+                }
+                ("Json", "parse") => {
+                    let j = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_json_parse(ptr {})\n",
+                        out, j.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("JsonDoc".into()),
                     })
                 }
                 ("Json", "get_u64") => {
@@ -3130,6 +3516,7 @@ impl LlvmCodegen {
                             "Gguf" => Some("axiom_gguf_drop"),
                             "HttpRouter" => Some("axiom_http_router_drop"),
                             "Tokenizer" => Some("axiom_tokenizer_drop"),
+                            "JsonDoc" => Some("axiom_json_doc_drop"),
                             _ => None,
                         },
                         _ => None,
@@ -3156,10 +3543,7 @@ impl LlvmCodegen {
                     match method.as_str() {
                         "push" => {
                             let v = self.emit_expr(&args[0].expr, env, ir)?;
-                            ir.push_str(&format!(
-                                "  call void @axiom_vec_push(ptr {}, i64 {})\n",
-                                h, v.reg
-                            ));
+                            self.emit_inline_vec_push(&h, &v.reg, ir);
                             Ok(LlvmVal {
                                 reg: "0".into(),
                                 ty: TypeExpr::Unit,
@@ -3167,16 +3551,12 @@ impl LlvmCodegen {
                         }
                         "get" | "get_unchecked" => {
                             let idx = self.emit_expr(&args[0].expr, env, ir)?;
-                            let out = self.tmp();
-                            let sym = if method == "get_unchecked" {
-                                "axiom_vec_get_unchecked"
-                            } else {
-                                "axiom_vec_get"
-                            };
-                            ir.push_str(&format!(
-                                "  {} = call i64 @{}(ptr {}, i64 {})\n",
-                                out, sym, h, idx.reg
-                            ));
+                            let out = self.emit_inline_vec_get(
+                                &h,
+                                &idx.reg,
+                                method == "get_unchecked",
+                                ir,
+                            );
                             Ok(LlvmVal {
                                 reg: out,
                                 ty: TypeExpr::U64,
@@ -3185,26 +3565,20 @@ impl LlvmCodegen {
                         "set" | "set_unchecked" => {
                             let idx = self.emit_expr(&args[0].expr, env, ir)?;
                             let val = self.emit_expr(&args[1].expr, env, ir)?;
-                            let sym = if method == "set_unchecked" {
-                                "axiom_vec_set_unchecked"
-                            } else {
-                                "axiom_vec_set"
-                            };
-                            ir.push_str(&format!(
-                                "  call void @{}(ptr {}, i64 {}, i64 {})\n",
-                                sym, h, idx.reg, val.reg
-                            ));
+                            self.emit_inline_vec_set(
+                                &h,
+                                &idx.reg,
+                                &val.reg,
+                                method == "set_unchecked",
+                                ir,
+                            );
                             Ok(LlvmVal {
                                 reg: "0".into(),
                                 ty: TypeExpr::Unit,
                             })
                         }
                         "len" => {
-                            let out = self.tmp();
-                            ir.push_str(&format!(
-                                "  {} = call i64 @axiom_vec_len(ptr {})\n",
-                                out, h
-                            ));
+                            let out = self.emit_inline_vec_len(&h, ir);
                             Ok(LlvmVal {
                                 reg: out,
                                 ty: TypeExpr::U64,
@@ -3318,10 +3692,7 @@ impl LlvmCodegen {
                         "push" => {
                             let v = self.emit_expr(&args[0].expr, env, ir)?;
                             let bits = self.box_ty_to_i64(&v.reg, &TypeExpr::F64, ir);
-                            ir.push_str(&format!(
-                                "  call void @axiom_vec_push(ptr {}, i64 {})\n",
-                                h, bits
-                            ));
+                            self.emit_inline_vec_push(&h, &bits, ir);
                             Ok(LlvmVal {
                                 reg: "0".into(),
                                 ty: TypeExpr::Unit,
@@ -3329,17 +3700,14 @@ impl LlvmCodegen {
                         }
                         "get" | "get_unchecked" => {
                             let idx = self.emit_expr(&args[0].expr, env, ir)?;
-                            let raw = self.tmp();
+                            let raw = self.emit_inline_vec_get(
+                                &h,
+                                &idx.reg,
+                                method == "get_unchecked",
+                                ir,
+                            );
                             let out = self.tmp();
-                            let sym = if method == "get_unchecked" {
-                                "axiom_vec_get_unchecked"
-                            } else {
-                                "axiom_vec_get"
-                            };
-                            ir.push_str(&format!(
-                                "  {} = call i64 @{}(ptr {}, i64 {})\n  {} = bitcast i64 {} to double\n",
-                                raw, sym, h, idx.reg, out, raw
-                            ));
+                            ir.push_str(&format!("  {} = bitcast i64 {} to double\n", out, raw));
                             Ok(LlvmVal {
                                 reg: out,
                                 ty: TypeExpr::F64,
@@ -3349,26 +3717,20 @@ impl LlvmCodegen {
                             let idx = self.emit_expr(&args[0].expr, env, ir)?;
                             let v = self.emit_expr(&args[1].expr, env, ir)?;
                             let bits = self.box_ty_to_i64(&v.reg, &TypeExpr::F64, ir);
-                            let sym = if method == "set_unchecked" {
-                                "axiom_vec_set_unchecked"
-                            } else {
-                                "axiom_vec_set"
-                            };
-                            ir.push_str(&format!(
-                                "  call void @{}(ptr {}, i64 {}, i64 {})\n",
-                                sym, h, idx.reg, bits
-                            ));
+                            self.emit_inline_vec_set(
+                                &h,
+                                &idx.reg,
+                                &bits,
+                                method == "set_unchecked",
+                                ir,
+                            );
                             Ok(LlvmVal {
                                 reg: "0".into(),
                                 ty: TypeExpr::Unit,
                             })
                         }
                         "len" => {
-                            let out = self.tmp();
-                            ir.push_str(&format!(
-                                "  {} = call i64 @axiom_vec_len(ptr {})\n",
-                                out, h
-                            ));
+                            let out = self.emit_inline_vec_len(&h, ir);
                             Ok(LlvmVal {
                                 reg: out,
                                 ty: TypeExpr::U64,
@@ -3399,10 +3761,7 @@ impl LlvmCodegen {
                         "push" => {
                             let v = self.emit_expr(&args[0].expr, env, ir)?;
                             let bits = self.box_ty_to_i64(&v.reg, &TypeExpr::Str, ir);
-                            ir.push_str(&format!(
-                                "  call void @axiom_vec_push(ptr {}, i64 {})\n",
-                                h, bits
-                            ));
+                            self.emit_inline_vec_push(&h, &bits, ir);
                             Ok(LlvmVal {
                                 reg: "0".into(),
                                 ty: TypeExpr::Unit,
@@ -3410,17 +3769,14 @@ impl LlvmCodegen {
                         }
                         "get" | "get_unchecked" => {
                             let idx = self.emit_expr(&args[0].expr, env, ir)?;
-                            let raw = self.tmp();
+                            let raw = self.emit_inline_vec_get(
+                                &h,
+                                &idx.reg,
+                                method == "get_unchecked",
+                                ir,
+                            );
                             let out = self.tmp();
-                            let sym = if method == "get_unchecked" {
-                                "axiom_vec_get_unchecked"
-                            } else {
-                                "axiom_vec_get"
-                            };
-                            ir.push_str(&format!(
-                                "  {} = call i64 @{}(ptr {}, i64 {})\n  {} = inttoptr i64 {} to ptr\n",
-                                raw, sym, h, idx.reg, out, raw
-                            ));
+                            ir.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", out, raw));
                             Ok(LlvmVal {
                                 reg: out,
                                 ty: TypeExpr::Str,
@@ -3430,26 +3786,20 @@ impl LlvmCodegen {
                             let idx = self.emit_expr(&args[0].expr, env, ir)?;
                             let v = self.emit_expr(&args[1].expr, env, ir)?;
                             let bits = self.box_ty_to_i64(&v.reg, &TypeExpr::Str, ir);
-                            let sym = if method == "set_unchecked" {
-                                "axiom_vec_set_unchecked"
-                            } else {
-                                "axiom_vec_set"
-                            };
-                            ir.push_str(&format!(
-                                "  call void @{}(ptr {}, i64 {}, i64 {})\n",
-                                sym, h, idx.reg, bits
-                            ));
+                            self.emit_inline_vec_set(
+                                &h,
+                                &idx.reg,
+                                &bits,
+                                method == "set_unchecked",
+                                ir,
+                            );
                             Ok(LlvmVal {
                                 reg: "0".into(),
                                 ty: TypeExpr::Unit,
                             })
                         }
                         "len" => {
-                            let out = self.tmp();
-                            ir.push_str(&format!(
-                                "  {} = call i64 @axiom_vec_len(ptr {})\n",
-                                out, h
-                            ));
+                            let out = self.emit_inline_vec_len(&h, ir);
                             Ok(LlvmVal {
                                 reg: out,
                                 ty: TypeExpr::U64,
@@ -4105,6 +4455,90 @@ impl LlvmCodegen {
                 }
                 _ if env
                     .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("JsonDoc".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "is_valid" => {
+                            let b8 = self.tmp();
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i8 @axiom_json_doc_is_valid(ptr {})\n  {} = icmp ne i8 {}, 0\n",
+                                b8, h, out, b8
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Bool,
+                            })
+                        }
+                        "len" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_json_doc_len(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "has" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let b8 = self.tmp();
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i8 @axiom_json_doc_has(ptr {}, ptr {})\n  {} = icmp ne i8 {}, 0\n",
+                                b8, h, k.reg, out, b8
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Bool,
+                            })
+                        }
+                        "get_u64" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_json_doc_get_u64(ptr {}, ptr {})\n",
+                                out, h, k.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Tainted(Box::new(TypeExpr::U64)),
+                            })
+                        }
+                        "get_str" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_json_doc_get_str(ptr {}, ptr {})\n",
+                                out, h, k.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Tainted(Box::new(TypeExpr::Str)),
+                            })
+                        }
+                        "get_bool" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let b8 = self.tmp();
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i8 @axiom_json_doc_get_bool(ptr {}, ptr {})\n  {} = icmp ne i8 {}, 0\n",
+                                b8, h, k.reg, out, b8
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Bool,
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown JsonDoc method '{}'", method)),
+                    }
+                }
+                _ if env
+                    .get(receiver)
                     .is_some_and(|s| s.ty == TypeExpr::Named("Tokenizer".into())) =>
                 {
                     let slot_ptr = env[receiver].ptr_reg.clone();
@@ -4513,6 +4947,158 @@ impl LlvmCodegen {
             pair, lhs, rhs, out, pair, ovf, pair, ovf, l_trap, l_ok, l_trap, l_ok
         ));
         out
+    }
+
+    /// Inline `AxVec { uint64_t* data; uint64_t len; uint64_t cap; uint8_t is_arena; }`
+    /// memory operations directly into LLVM IR so LLVM hoists `data`/`len` out of loops,
+    /// vectorizes `Vec` reductions into NEON/SSE2, and lowers binary search into `CSEL`!
+    fn emit_inline_vec_len(&mut self, h: &str, ir: &mut String) -> String {
+        let len_p = self.tmp();
+        let out = self.tmp();
+        ir.push_str(&format!(
+            "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
+               {} = load i64, ptr {}\n",
+            len_p, h, out, len_p
+        ));
+        out
+    }
+
+    fn emit_inline_vec_get(
+        &mut self,
+        h: &str,
+        idx: &str,
+        unchecked: bool,
+        ir: &mut String,
+    ) -> String {
+        if !unchecked {
+            let len_p = self.tmp();
+            let len = self.tmp();
+            let ok = self.tmp();
+            let l_ok = self.lbl("vget_ok");
+            let l_oob = self.lbl("vget_oob");
+            ir.push_str(&format!(
+                "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
+                   {} = load i64, ptr {}\n\
+                   {} = icmp ult i64 {}, {}\n\
+                   br i1 {}, label %{}, label %{}\n\n\
+                 {}:\n\
+                   call void @__axiom_panic_oob()\n\
+                   unreachable\n\n\
+                 {}:\n",
+                len_p, h, len, len_p, ok, idx, len, ok, l_ok, l_oob, l_oob, l_ok
+            ));
+        }
+        let data = self.tmp();
+        let ep = self.tmp();
+        let out = self.tmp();
+        ir.push_str(&format!(
+            "  {} = load ptr, ptr {}\n\
+               {} = getelementptr inbounds i64, ptr {}, i64 {}\n\
+               {} = load i64, ptr {}\n",
+            data, h, ep, data, idx, out, ep
+        ));
+        out
+    }
+
+    fn emit_inline_vec_set(
+        &mut self,
+        h: &str,
+        idx: &str,
+        val: &str,
+        unchecked: bool,
+        ir: &mut String,
+    ) {
+        if !unchecked {
+            let len_p = self.tmp();
+            let len = self.tmp();
+            let ok = self.tmp();
+            let l_ok = self.lbl("vset_ok");
+            let l_oob = self.lbl("vset_oob");
+            ir.push_str(&format!(
+                "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
+                   {} = load i64, ptr {}\n\
+                   {} = icmp ult i64 {}, {}\n\
+                   br i1 {}, label %{}, label %{}\n\n\
+                 {}:\n\
+                   call void @__axiom_panic_oob()\n\
+                   unreachable\n\n\
+                 {}:\n",
+                len_p, h, len, len_p, ok, idx, len, ok, l_ok, l_oob, l_oob, l_ok
+            ));
+        }
+        let data = self.tmp();
+        let ep = self.tmp();
+        ir.push_str(&format!(
+            "  {} = load ptr, ptr {}\n\
+               {} = getelementptr inbounds i64, ptr {}, i64 {}\n\
+               store i64 {}, ptr {}\n",
+            data, h, ep, data, idx, val, ep
+        ));
+    }
+
+    fn emit_inline_vec_push(&mut self, h: &str, val: &str, ir: &mut String) {
+        let len_p = self.tmp();
+        let len = self.tmp();
+        let cap_p = self.tmp();
+        let cap = self.tmp();
+        let ok = self.tmp();
+        let l_fast = self.lbl("vpush_fast");
+        let l_grow = self.lbl("vpush_grow");
+        let l_done = self.lbl("vpush_done");
+        let data = self.tmp();
+        let ep = self.tmp();
+        let nlen = self.tmp();
+        ir.push_str(&format!(
+            "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
+               {} = load i64, ptr {}\n\
+               {} = getelementptr inbounds i8, ptr {}, i64 16\n\
+               {} = load i64, ptr {}\n\
+               {} = icmp ult i64 {}, {}\n\
+               br i1 {}, label %{}, label %{}\n\n\
+             {}:\n\
+               {} = load ptr, ptr {}\n\
+               {} = getelementptr inbounds i64, ptr {}, i64 {}\n\
+               store i64 {}, ptr {}\n\
+               {} = add nuw i64 {}, 1\n\
+               store i64 {}, ptr {}\n\
+               br label %{}\n\n\
+             {}:\n\
+               call void @axiom_vec_push(ptr {}, i64 {})\n\
+               br label %{}\n\n\
+             {}:\n",
+            len_p,
+            h,
+            len,
+            len_p,
+            cap_p,
+            h,
+            cap,
+            cap_p,
+            ok,
+            len,
+            cap,
+            ok,
+            l_fast,
+            l_grow,
+            l_fast,
+            data,
+            h,
+            ep,
+            data,
+            len,
+            val,
+            ep,
+            nlen,
+            len,
+            nlen,
+            len_p,
+            l_done,
+            l_grow,
+            h,
+            val,
+            l_done,
+            l_done
+        ));
     }
 
     fn box_ty_to_i64(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
