@@ -4,7 +4,7 @@ use crate::bench;
 use crate::cluster_sim::{
     render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
 };
-use crate::codegen_llvm::compile_to_native;
+use crate::codegen_llvm::{compile_to_native, link_llvm_ir_with_runtime};
 use crate::codegen_wasm::emit_wasm_module;
 use crate::compare_bench;
 use crate::csg::SemanticGraph;
@@ -15,6 +15,7 @@ use crate::parser::parse_module;
 use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
 use crate::runtime::Interpreter;
 use crate::server;
+use crate::sha256::sha256_hex;
 use crate::sim::simulate_module;
 use crate::smt::VerifyStatus;
 use crate::studio;
@@ -28,26 +29,27 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v0.4 — AI-Native, Proof-Carrying, Apple Metal GPU + LLVM + Wasm + SQLite Language
+        "Axiom v0.8 — AI-Native, Proof-Carrying, Fixed-Point Self-Hosting Language
 
 USAGE:
-  axiom check   <file.ax|dir> [--json] [--incremental]
-  axiom fix     <file.ax> [--write] [--json]  (auto-infer uses/fails, synthesize overflow guards & ?holes)
-  axiom build   <file.ax|dir> [--target native|wasm] [-o out] [--emit-llvm] [--run]
-  axiom split   <file.ax|dir> [-o dist_dir]
-  axiom serve   <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
-  axiom studio  [--port 8080]                 (launch interactive zero-config Axiom Web Studio)
-  axiom patch   <file.ax> --fn <name> (--hole <id> --expr <e> | --body <blk> | --guard <cond> --ret <e>) [--write] [--json]
-  axiom run     <file.ax|dir> [--fn main] [--seed 0x1234] [--db ./durable.db]
+  axiom check     <file.ax|dir> [--json] [--incremental]
+  axiom fix       <file.ax> [--write] [--json]  (auto-infer uses/fails, guards, ?holes & loop invariants)
+  axiom build     <file.ax|dir> [--target native|wasm] [-o out] [--emit-llvm] [--run]
+  axiom bootstrap [bootstrap/axiomc_self.ax]   (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
+  axiom split     <file.ax|dir> [-o dist_dir]
+  axiom serve     <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
+  axiom studio    [--port 8080]                 (launch interactive zero-config Axiom Web Studio)
+  axiom patch     <file.ax> --fn <name> (--hole <id> --expr <e> | --body <blk> | --guard <cond> --ret <e>) [--write] [--json]
+  axiom run       <file.ax|dir> [--fn main] [--seed 0x1234] [--db ./durable.db]
   axiom sim         <file.ax|dir> [--seeds 300] [--seed 0x1234] [--json]
   axiom cluster-sim <file.ax|dir> [--nodes 3] [--seeds 150] [--drop-pct 15] [--dup-pct 20] [--seed 0x...] [--json]
   axiom slice       <file.ax|dir> <symbol> [--budget 500] [--json]
-  axiom holes   <file.ax|dir> [--json]
-  axiom audit   <file.ax|dir> [--json]
-  axiom fmt     <file.ax>
-  axiom bench   (run AI closed-loop, early-cutoff, 1M LLVM SoA & 10M Apple Metal GPU benchmarks)
-  axiom compare (run objective Axiom vs Rust+SQL+TS vs TypeScript full-stack comparison)
-  axiom mcp     (start native MCP JSON-RPC 2.0 server over stdio)"
+  axiom holes     <file.ax|dir> [--json]
+  axiom audit     <file.ax|dir> [--json]
+  axiom fmt       <file.ax>
+  axiom bench     (run AI closed-loop, early-cutoff, 1M LLVM SoA & 10M Apple Metal GPU benchmarks)
+  axiom compare   (run objective Axiom vs Rust+SQL+TS vs TypeScript full-stack comparison)
+  axiom mcp       (start native MCP JSON-RPC 2.0 server over stdio)"
     );
 }
 
@@ -110,6 +112,18 @@ pub fn run() {
             .unwrap_or(8080);
         if let Err(e) = studio::serve_studio_blocking(port) {
             eprintln!("studio error: {}", e);
+            process::exit(1);
+        }
+        return;
+    }
+
+    if cmd == "bootstrap" {
+        let self_path = args
+            .get(2)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("bootstrap/axiomc_self.ax"));
+        if let Err(e) = run_fixed_point_bootstrap(&self_path) {
+            eprintln!("bootstrap error: {}", e);
             process::exit(1);
         }
         return;
@@ -679,4 +693,108 @@ pub fn run() {
             process::exit(1);
         }
     }
+}
+
+fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> {
+    use std::time::Instant;
+    let t_total = Instant::now();
+    println!("=== Axiom Fixed-Point Self-Hosting Bootstrap ===");
+    println!("Source: {}", self_path.display());
+
+    let ws = load_workspace(self_path)?;
+    let rep = acp::analyze_module(&ws.merged);
+    if rep.tier0.has_errors() {
+        return Err(format!("Tier 0 errors: {:?}", rep.tier0.diagnostics));
+    }
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+    println!(
+        "  [Stage-0] Tier 0 PASSED | Z3 proven: {} fns {:?}",
+        proven.len(),
+        proven
+    );
+
+    let tmp = env::temp_dir();
+    let stage1_bin = tmp.join("axiom_cli_stage1");
+    let stage2_ll = tmp.join("axiom_cli_stage2.ll");
+    let stage2_bin = tmp.join("axiom_cli_stage2");
+    let stage3_ll = tmp.join("axiom_cli_stage3.ll");
+
+    let built = compile_to_native(&ws.merged, &proven, &stage1_bin, false)?;
+    println!(
+        "  [Stage-0 -> Stage-1] Built native compiler ({} SoA tables) in {} ms",
+        built.soa_tables.len(),
+        built.compile_ms
+    );
+
+    let t1 = Instant::now();
+    let s1 = Command::new(&stage1_bin)
+        .args([self_path.to_str().unwrap(), stage2_ll.to_str().unwrap()])
+        .output()
+        .map_err(|e| format!("failed running Stage-1: {}", e))?;
+    if !s1.status.success() {
+        return Err(format!(
+            "Stage-1 failed:\n{}",
+            String::from_utf8_lossy(&s1.stdout)
+        ));
+    }
+    let s1_ms = t1.elapsed().as_millis();
+    let s1_summary = String::from_utf8_lossy(&s1.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    println!("  [Stage-1 -> Stage-2 IR] {} ({} ms)", s1_summary, s1_ms);
+
+    let t_link = Instant::now();
+    link_llvm_ir_with_runtime(&stage2_ll, &stage2_bin)?;
+    println!(
+        "  [Stage-2 Link] Linked native axiomc_stage2 in {} ms",
+        t_link.elapsed().as_millis()
+    );
+
+    let t2 = Instant::now();
+    let s2 = Command::new(&stage2_bin)
+        .args([self_path.to_str().unwrap(), stage3_ll.to_str().unwrap()])
+        .output()
+        .map_err(|e| format!("failed running Stage-2: {}", e))?;
+    if !s2.status.success() {
+        return Err(format!(
+            "Stage-2 failed:\n{}",
+            String::from_utf8_lossy(&s2.stdout)
+        ));
+    }
+    let s2_ms = t2.elapsed().as_millis();
+    let s2_summary = String::from_utf8_lossy(&s2.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    println!("  [Stage-2 -> Stage-3 IR] {} ({} ms)", s2_summary, s2_ms);
+
+    let bytes2 = fs::read(&stage2_ll).map_err(|e| format!("read stage2.ll: {}", e))?;
+    let bytes3 = fs::read(&stage3_ll).map_err(|e| format!("read stage3.ll: {}", e))?;
+    let hash2 = sha256_hex(&bytes2);
+    let hash3 = sha256_hex(&bytes3);
+
+    println!("  SHA-256(stage2.ll): {} ({} bytes)", hash2, bytes2.len());
+    println!("  SHA-256(stage3.ll): {} ({} bytes)", hash3, bytes3.len());
+
+    let converged = bytes2 == bytes3 && hash2 == hash3;
+    for p in [&stage1_bin, &stage2_ll, &stage2_bin, &stage3_ll] {
+        let _ = fs::remove_file(p);
+    }
+
+    if !converged {
+        return Err("FIXED-POINT MISMATCH: stage2.ll != stage3.ll".into());
+    }
+    println!(
+        "  ✓ FIXED-POINT CONVERGED (100% bit-for-bit identical in {} ms)",
+        t_total.elapsed().as_millis()
+    );
+    Ok(())
 }

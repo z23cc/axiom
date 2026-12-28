@@ -288,22 +288,12 @@ pub fn emit_llvm_ir_full(
     ))
 }
 
-pub fn compile_to_native(
-    m: &Module,
-    proven_fns: &BTreeSet<String>,
-    out_bin: &Path,
-    keep_ll: bool,
-) -> Result<NativeBuildResult, String> {
-    let t0 = Instant::now();
-    let (llvm_ir, elided, guarded, soa_tables, opt_stats, metal_kernels) =
-        emit_llvm_ir_full(m, proven_fns)?;
-    let ll_path = out_bin.with_extension("ll");
+pub fn link_llvm_ir_with_runtime(ll_path: &Path, out_bin: &Path) -> Result<(), String> {
     if let Some(parent) = out_bin.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
         }
     }
-    fs::write(&ll_path, &llvm_ir).map_err(|e| format!("failed writing LLVM IR: {}", e))?;
 
     let clang_bin = if Path::new("/opt/homebrew/opt/llvm/bin/clang").exists() {
         "/opt/homebrew/opt/llvm/bin/clang"
@@ -335,6 +325,27 @@ pub fn compile_to_native(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("LLVM clang compilation failed:\n{}", stderr));
     }
+    Ok(())
+}
+
+pub fn compile_to_native(
+    m: &Module,
+    proven_fns: &BTreeSet<String>,
+    out_bin: &Path,
+    keep_ll: bool,
+) -> Result<NativeBuildResult, String> {
+    let t0 = Instant::now();
+    let (llvm_ir, elided, guarded, soa_tables, opt_stats, metal_kernels) =
+        emit_llvm_ir_full(m, proven_fns)?;
+    let ll_path = out_bin.with_extension("ll");
+    if let Some(parent) = out_bin.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
+        }
+    }
+    fs::write(&ll_path, &llvm_ir).map_err(|e| format!("failed writing LLVM IR: {}", e))?;
+
+    link_llvm_ir_with_runtime(&ll_path, out_bin)?;
 
     if !keep_ll {
         let _ = fs::remove_file(&ll_path);
@@ -952,6 +963,36 @@ impl LlvmCodegen {
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
+                if *op == BinOp::And || *op == BinOp::Or {
+                    let l = self.emit_expr(lhs, env, ir)?;
+                    let slot = self.tmp();
+                    let l_rhs = self.lbl("sc_rhs");
+                    let l_end = self.lbl("sc_end");
+                    ir.push_str(&format!("  {} = alloca i1\n", slot));
+                    ir.push_str(&format!("  store i1 {}, ptr {}\n", l.reg, slot));
+                    if *op == BinOp::And {
+                        ir.push_str(&format!(
+                            "  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                            l.reg, l_rhs, l_end, l_rhs
+                        ));
+                    } else {
+                        ir.push_str(&format!(
+                            "  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                            l.reg, l_end, l_rhs, l_rhs
+                        ));
+                    }
+                    let r = self.emit_expr(rhs, env, ir)?;
+                    ir.push_str(&format!(
+                        "  store i1 {}, ptr {}\n  br label %{}\n\n{}:\n",
+                        r.reg, slot, l_end, l_end
+                    ));
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = load i1, ptr {}\n", out, slot));
+                    return Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Bool,
+                    });
+                }
                 let l = self.emit_expr(lhs, env, ir)?;
                 let r = self.emit_expr(rhs, env, ir)?;
                 let is_signed = l.ty == TypeExpr::I64 || r.ty == TypeExpr::I64;

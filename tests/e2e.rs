@@ -2,7 +2,7 @@ use axiom::acp;
 use axiom::autofix::auto_fix_source;
 use axiom::bench;
 use axiom::cluster_sim::{simulate_cluster, ChaosConfig};
-use axiom::codegen_llvm::{compile_to_native, emit_llvm_ir};
+use axiom::codegen_llvm::{compile_to_native, emit_llvm_ir, link_llvm_ir_with_runtime};
 use axiom::codegen_wasm::emit_wasm_module;
 use axiom::compare_bench;
 use axiom::csg::SemanticGraph;
@@ -14,6 +14,7 @@ use axiom::parser::parse_module;
 use axiom::patch::{apply_transactional_patch, PatchOp};
 use axiom::runtime::{Interpreter, Value};
 use axiom::server::start_server_background;
+use axiom::sha256::sha256_hex;
 use axiom::sim::simulate_module;
 use axiom::smt::VerifyStatus;
 use axiom::studio::start_studio_background;
@@ -991,6 +992,161 @@ fn stage1_self_hosted_compiler_bootstraps_and_compiles_native_binary() {
     let _ = std::fs::remove_file(&prog_bin);
     let _ = std::fs::remove_file(&bad_ax);
     let _ = std::fs::remove_file(&bad_ll);
+}
+
+#[test]
+fn stage2_fixed_point_self_hosting_bootstrap_converges_bit_for_bit() {
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(
+        !rep.tier0.has_errors(),
+        "axiomc_self.ax Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+    assert!(proven.contains("is_digit"));
+    assert!(proven.contains("is_ident_start"));
+    assert!(proven.contains("is_ident_cont"));
+    assert!(proven.contains("is_space"));
+
+    let tmp = std::env::temp_dir();
+    let stage1_bin = tmp.join("axiom_fp_stage1_bin");
+    let stage2_ll = tmp.join("axiom_fp_stage2.ll");
+    let stage2_bin = tmp.join("axiom_fp_stage2_bin");
+    let stage3_ll = tmp.join("axiom_fp_stage3.ll");
+    let target_ll = tmp.join("axiom_fp_target.ll");
+    let target_bin = tmp.join("axiom_fp_target_bin");
+    let shadow_ax = tmp.join("axiom_fp_shadow.ax");
+    let shadow_ll = tmp.join("axiom_fp_shadow.ll");
+    let shadow_bin = tmp.join("axiom_fp_shadow_bin");
+    let bad_ax = tmp.join("axiom_fp_bad_mvs.ax");
+    let bad_ll = tmp.join("axiom_fp_bad_mvs.ll");
+
+    // Stage-0 (Rust) compiles `bootstrap/axiomc_self.ax` -> native `axiomc_stage1`
+    let built = compile_to_native(&ws.merged, &proven, &stage1_bin, false)
+        .expect("Stage-0 build axiomc_stage1");
+    assert!(built.soa_tables.len() >= 13);
+
+    // Stage-1 (written 100% in Axiom!) compiles `bootstrap/axiomc_self.ax` -> `stage2.ll`
+    let s1 = Command::new(&stage1_bin)
+        .args([self_path.to_str().unwrap(), stage2_ll.to_str().unwrap()])
+        .output()
+        .expect("run axiomc_stage1 on itself");
+    assert!(
+        s1.status.success(),
+        "Stage-1 self-compile failed:\n{}{}",
+        String::from_utf8_lossy(&s1.stdout),
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&s1.stdout).contains("[axiomc-self] OK"),
+        "Stage-1 stdout: {}",
+        String::from_utf8_lossy(&s1.stdout)
+    );
+
+    // Link `stage2.ll` + Axiom native runtime -> `axiomc_stage2` (built purely by Axiom!)
+    link_llvm_ir_with_runtime(&stage2_ll, &stage2_bin).expect("link stage2.ll -> axiomc_stage2");
+
+    // Stage-2 (compiled purely by Axiom!) compiles `bootstrap/axiomc_self.ax` -> `stage3.ll`
+    let s2 = Command::new(&stage2_bin)
+        .args([self_path.to_str().unwrap(), stage3_ll.to_str().unwrap()])
+        .output()
+        .expect("run axiomc_stage2 on itself");
+    assert!(
+        s2.status.success(),
+        "Stage-2 self-compile failed:\n{}{}",
+        String::from_utf8_lossy(&s2.stdout),
+        String::from_utf8_lossy(&s2.stderr)
+    );
+
+    // BIT-FOR-BIT FIXED-POINT CONVERGENCE: sha256(stage2.ll) == sha256(stage3.ll)
+    let bytes2 = std::fs::read(&stage2_ll).expect("read stage2.ll");
+    let bytes3 = std::fs::read(&stage3_ll).expect("read stage3.ll");
+    assert!(bytes2.len() > 250_000, "unexpectedly small stage2.ll");
+    let hash2 = sha256_hex(&bytes2);
+    let hash3 = sha256_hex(&bytes3);
+    assert_eq!(
+        hash2, hash3,
+        "fixed-point SHA-256 mismatch: stage2={} vs stage3={}",
+        hash2, hash3
+    );
+    assert_eq!(
+        bytes2, bytes3,
+        "stage2.ll and stage3.ll must be 100% byte-identical!"
+    );
+
+    // Stage-2 compiles `examples/bootstrap_target.ax` -> native binary -> outputs 3635586!
+    let t_out = Command::new(&stage2_bin)
+        .args(["examples/bootstrap_target.ax", target_ll.to_str().unwrap()])
+        .output()
+        .expect("Stage-2 compile bootstrap_target.ax");
+    assert!(t_out.status.success());
+    link_llvm_ir_with_runtime(&target_ll, &target_bin).expect("link Stage-2 target binary");
+    let t_run = Command::new(&target_bin).output().expect("run target");
+    assert!(t_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&t_run.stdout).contains("[Axiom Stage-1 Native] 3635586"),
+        "expected 3635586 from Stage-2 compiled binary, got: {}",
+        String::from_utf8_lossy(&t_run.stdout)
+    );
+
+    // Stage-2 lexical block shadowing check
+    std::fs::write(
+        &shadow_ax,
+        "module sh\nfn main() -> u64 {\n  let x: u64 = 10;\n  if 1 == 1 {\n    let x: u64 = 99;\n  }\n  return x;\n}\n",
+    )
+    .unwrap();
+    let sh_c = Command::new(&stage2_bin)
+        .args([shadow_ax.to_str().unwrap(), shadow_ll.to_str().unwrap()])
+        .output()
+        .expect("Stage-2 compile shadow_test");
+    assert!(sh_c.status.success());
+    link_llvm_ir_with_runtime(&shadow_ll, &shadow_bin).expect("link shadow_test");
+    let sh_r = Command::new(&shadow_bin).output().expect("run shadow_test");
+    assert!(
+        String::from_utf8_lossy(&sh_r.stdout).contains("[Axiom Stage-1 Native] 10"),
+        "expected outer x=10 after inner shadow, got: {}",
+        String::from_utf8_lossy(&sh_r.stdout)
+    );
+
+    // Stage-2 MVS immutability enforcement
+    std::fs::write(
+        &bad_ax,
+        "module bad\nfn main() -> u64 {\n  let x: u64 = 1;\n  x = 2;\n  return x;\n}\n",
+    )
+    .unwrap();
+    let b_run = Command::new(&stage2_bin)
+        .args([bad_ax.to_str().unwrap(), bad_ll.to_str().unwrap()])
+        .output()
+        .expect("Stage-2 reject bad MVS");
+    let b_out = String::from_utf8_lossy(&b_run.stdout);
+    assert!(
+        b_out.contains("Stage-1 MVS Error") && b_out.contains("[Axiom Stage-1 Native] 3"),
+        "expected Stage-2 MVS rejection, got: {}",
+        b_out
+    );
+
+    for p in [
+        &stage1_bin,
+        &stage2_ll,
+        &stage2_bin,
+        &stage3_ll,
+        &target_ll,
+        &target_bin,
+        &shadow_ax,
+        &shadow_ll,
+        &shadow_bin,
+        &bad_ax,
+        &bad_ll,
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 fn serde_esc_path(p: &Path) -> String {

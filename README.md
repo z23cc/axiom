@@ -5,7 +5,7 @@
 
 > **Human writes the Axioms (Intent, Boundaries, Policies). AI writes the Implementation. The Compiler Proves, Repairs, Splits & Accelerates the Rest.**
 
-**Axiom** is an experimental **AI-native, proof-carrying, self-hosting, multi-target programming language** (v0.7) designed to eliminate the structural bottlenecks of text-based systems and full-stack programming. Zero external Rust crate dependencies — built on pure Rust stdlib + native Z3, LLVM/Clang, Apple Metal, WebAssembly 1.0, and `libsqlite3`.
+**Axiom** is an experimental **AI-native, proof-carrying, fixed-point self-hosting, multi-target programming language** (v0.8) designed to eliminate the structural bottlenecks of text-based systems and full-stack programming. Zero external Rust crate dependencies — built on pure Rust stdlib + native Z3, LLVM/Clang, Apple Metal, WebAssembly 1.0, and `libsqlite3`.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
@@ -13,7 +13,12 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
 ## Core Capabilities
 
-- **Stage-1 Self-Hosting Bootstrap (`bootstrap/axiomc.ax`)**: A complete 5-module compiler (`lexer.ax`, `parser.ax`, `verify.ax`, `codegen.ax`, `axiomc.ax`) written **100% in Axiom itself** using 10 zero-lifetime SoA columnar tables and Z3-proven lexer classifiers. Stage-0 compiles `bootstrap/axiomc.ax` to a native ARM64 binary `axiomc_stage1`, which lexes, parses, MVS-verifies, and compiles `.ax` programs into standalone LLVM 23 native executables!
+- **True Fixed-Point Self-Hosting Bootstrap (`bootstrap/axiomc_self.ax`, `axiom bootstrap`)**: A complete self-hosting Axiom compiler (2,074 LOC, 47 functions, 13 zero-lifetime SoA columnar tables, Z3-proven character classifiers, lexical MVS verifier, full LLVM 23 IR codegen) written **100% in Axiom itself**!
+  - **Stage-0 (Rust)** compiles `bootstrap/axiomc_self.ax` → `axiomc_stage1`
+  - **`axiomc_stage1` (100% Axiom)** compiles `bootstrap/axiomc_self.ax` → `stage2.ll` → `axiomc_stage2`
+  - **`axiomc_stage2` (compiled purely by Axiom!)** compiles `bootstrap/axiomc_self.ax` → `stage3.ll`
+  - **`SHA-256(stage2.ll) == SHA-256(stage3.ll)`** (298,488 bytes **100% bit-for-bit identical** — including compiled ARM64 `.o` machine code — compiling itself in **`3.82 ms`** warm, **543,587 LOC/sec**!).
+  - Also includes the modular 5-file Stage-1 educational bootstrap compiler (`bootstrap/{lexer,parser,verify,codegen,axiomc}.ax`).
 - **Zero-Lifetime Memory & Security Safety (Tier 0)**: Mutable Value Semantics (`x: T`, `mut x: T`, `take x: T`), compile-time aliasing rejection, affine/linear `typestate` state machines (preventing double-spend), explicit typed effects (`uses`/`fails`), static Information-Flow Security (`Secret<owner, T>`, `Tainted<T>`, `audit declassify`), and `@server`/`@client` tier boundary verification.
 - **Modular Interprocedural & Inductive Loop Z3 Proofs (Tier 1)**: Path-sensitive symbolic execution + SMT Array theory for `table` columns + **Hoare Inductive Loop Invariants** (`while cond invariant { ... }`). Automatically proves `u64` overflow/underflow safety, call-site preconditions, loops for all inputs, and `requires`/`ensures` postconditions (`old(...)`), returning structured minimal counterexamples on failure.
 - **Self-Verifying E-Graph Optimizer + GPU Kernel Fusion (`src/opt/egraph.rs`)**: Globally optimal algebraic simplification and multi-stage GPU pipeline fusion (`add_all` + `map_gpu` + `sum` → single-pass zero-copy `map_reduce_sum_gpu`), where **every rewrite is mathematically verified via Z3 Translation Validation** to eliminate compiler miscompilations.
@@ -21,7 +26,6 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 - **Deterministic Distributed Cluster Chaos Simulator (`axiom cluster-sim` / MCP `axiom_cluster_sim`)**: FoundationDB/Antithesis-grade multi-node simulation injecting packet reordering, drops, and duplicates under `sim://cluster:0x...` seeds, checking global cluster invariants after every message delivery and delta-shrinking failing schedules down to the minimal 2-step causal trace.
 - **Custom `@gpu fn` → Apple Metal Shading Language (MSL) Compiler (`src/backend/codegen_metal.rs`)**: Write ordinary memory-safe, Z3-proven `@gpu fn` functions and execute them zero-copy over 16KB page-aligned Unified Memory SoA tables directly on **Apple Silicon Metal GPU** via `Table.gpu_apply`.
 - **Zero-Trust Safe FFI (`extern fn`)**: Call native C/Rust symbols directly via LLVM with zero runtime overhead, while Tier 0 automatically requires `uses { Ffi }` and wraps every foreign return value in `Tainted<T>` until explicitly validated by `sanitize(...)`.
-- **1-Command Auto-Repair & SyGuS Hole Synthesis (`axiom fix`)**: Automatically infers missing `uses`/`fails`, inserts missing `mut`/`take`, synthesizes Z3 overflow guards, and synthesizes `?hole` expressions until `✓ Proven (SMT_T1)`.
 - **Peak Hardware Performance (LLVM + SoA + Apple Metal GPU)**:
   - Compiles `.ax` to standalone `-O3 -mcpu=native` native binaries (`axiom build`) with **16KB page-aligned True SoA columnar tables**, LLVM `noalias` on `mut` params, and **Proof-Guided Optimization** (`add nuw` / `sub nuw` overflow-check elision on Z3-proven functions).
   - Declarative `Table.map_gpu` dispatches zero-copy directly onto **Apple Silicon Metal GPU** via Unified Memory (`newBufferWithBytesNoCopy`), paired with 16-way parallel NEON SIMD reductions (`Table.sum`, `Table.fill_seq`).
@@ -49,11 +53,11 @@ src/
 ├── runtime/                   # Deterministic Virtual World interpreter, Tier 2 simulator, SQLite store, HTTP/RPC server
 ├── ai/                        # Agent Compiler Protocol (ACP/MCP), transactional AST patcher, auto-fix synthesizer, Web Studio
 ├── bench/                     # 5-part performance suite & objective Axiom vs Rust+SQL+TS vs TypeScript comparison
-└── util/                      # Zero-dependency JSON encoding helpers
+└── util/                      # Zero-dependency JSON & FIPS 180-4 SHA-256 helpers
 runtime/
 ├── axiom_silicon.m            # Apple Silicon Metal GPU zero-copy Unified Memory + 16-way GCD SIMD runtime
 └── axiom_portable.c           # Portable C fallback runtime for Linux / non-macOS targets
-bootstrap/                 # Stage-1 self-hosted Axiom compiler written 100% in Axiom (lexer, parser, verify, codegen, axiomc)
+bootstrap/                     # Fixed-point self-hosting compiler (`axiomc_self.ax`) + modular 5-file Stage-1 (`axiomc.ax`)
 examples/                  # Proven billing, overflow counterexample, security demo, multi-file escrow, 10M-row GPU, bootstrap target
 bench/                         # Idiomatic Rust+SQL+TS and TypeScript reference stacks for objective comparison
 docs/DESIGN.md                 # Full Axiom language architecture specification
@@ -72,6 +76,7 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 | **Apple M5 Max Metal GPU + SIMD (10M rows, cold start)** | Compile `150 ms`, cold total **`311.6 ms`** (incl. process spawn + 80MB alloc + online MSL compile) |
 | **E-Graph Fused 3-Stage Pipeline + `map_reduce_sum` (10M rows, warm GPU)** | 4 ops fused into **1 single Metal GPU pass**: **`2.44 ms`** (`0.244 ns/row`, **246,000×** faster than interpreter!) |
 | **Custom Z3-Proven `@gpu fn` → Metal Shader (10M rows, warm GPU)** | `risk_boost` compiled to MSL on Apple M5 Max: **`1.55 ms`** (`0.155 ns/row`, **>103 GB/s**, **387,000×** vs interpreter!) |
+| **Fixed-Point Self-Hosting Compiler (`axiom bootstrap`)** | `stage2.ll == stage3.ll` **100% bit-for-bit identical** (298 KB LLVM IR + `.o`), warm self-compile **`3.82 ms`** (**543K LOC/sec**) |
 | **Full-Stack Billing Audit Surface (`axiom compare`)** | Rust+SQL+TS `107 LOC` / TS+SQL `76 LOC` → Axiom **`29 LOC` Spec-Only** + **187B `client.wasm`** |
 
 ---
@@ -88,10 +93,13 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 ### Commands
 
 ```bash
-# Run all 27 end-to-end tests (including full Stage-0 -> Stage-1 self-hosting bootstrap!)
+# Run all 28 end-to-end tests + unit tests (including bit-for-bit Stage-2 == Stage-3 fixed-point bootstrap!)
 cargo test -- --nocapture
 
-# Build Stage-1 self-hosted compiler (written in Axiom!) and use it to compile an Axiom program -> native binary
+# Run 1-command Stage-0 -> Stage-1 -> Stage-2 == Stage-3 bit-for-bit fixed-point bootstrap verification!
+cargo run --release -- bootstrap
+
+# Build modular Stage-1 compiler (5-file Axiom workspace) and compile a target program -> native binary
 cargo run --release -- build bootstrap/axiomc.ax -o /tmp/axiomc_stage1
 /tmp/axiomc_stage1 examples/bootstrap_target.ax /tmp/stage1_target.ll
 clang -O3 -Wno-override-module /tmp/stage1_target.ll -o /tmp/stage1_prog && /tmp/stage1_prog

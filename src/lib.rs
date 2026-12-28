@@ -17,5 +17,5 @@ pub use bench::compare as compare_bench;
 pub use frontend::{ast, fmt, lexer, parser, workspace};
 pub use opt::egraph;
 pub use runtime::{cluster_sim, durable_sqlite, server, sim};
-pub use util::json;
+pub use util::{json, sha256};
 pub use verify::{check, csg, incremental, smt};
