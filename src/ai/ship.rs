@@ -238,11 +238,7 @@ pub fn ship_project(
             0,
         ));
     }
-    if report
-        .tier1
-        .iter()
-        .any(|v| v.status == VerifyStatus::ProofFailed)
-    {
+    if report.tier1.iter().any(|v| v.status.blocks_codegen()) {
         stages.push("z3: initial proof failed -> entering autonomous fuzz-heal loop".into());
     } else {
         stages.push(format!(
@@ -335,13 +331,8 @@ pub fn ship_project(
 
     // Stage 4: Final Tier 0 + Z3 + Embedded Tests check
     report = acp::analyze_module(&cur_mod);
-    if report.tier0.has_errors()
-        || report
-            .tier1
-            .iter()
-            .any(|v| v.status == VerifyStatus::ProofFailed)
-    {
-        stages.push("z3: PROOF_FAILED".into());
+    if !report.allows_codegen() {
+        stages.push("z3: verification incomplete or failed".into());
         return Ok(failed_early(
             "Tier 1 Z3 safety/termination proof failed after heal attempts".into(),
             &cur_mod,
@@ -381,14 +372,14 @@ pub fn ship_project(
 
     let cert = embed_proof_certificate(out_bin, &cur_mod, &report, &target)?;
     let verify = verify_proof_binary(out_bin)?;
-    if !verify.valid {
+    if verify.status != "INTEGRITY_ONLY" {
         return Err(format!(
             "proof certificate self-verification failed: {}",
             verify.status
         ));
     }
     stages.push(format!(
-        "cert: AXCERT01 VALID ({} µs, sha256={}..)",
+        "cert: AXCERT01 INTEGRITY_ONLY (unsigned) ({} µs, sha256={}..)",
         verify.verify_us,
         &cert.cert_sha256[..12.min(cert.cert_sha256.len())]
     ));
@@ -461,7 +452,7 @@ pub fn render_ship_human(r: &ShipReport) -> String {
     }
     if r.shipped {
         out.push_str(&format!(
-            "  Binary: {} ({})\n  Cert  : AXCERT01 ✓ VALID (cert_sha256={})\n",
+            "  Binary: {} ({})\n  Cert  : AXCERT01 INTEGRITY_ONLY (unsigned) (cert_sha256={})\n",
             r.binary_path, r.target, r.cert_sha256
         ));
     } else if let Some(ref e) = r.error {

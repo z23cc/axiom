@@ -54,7 +54,7 @@ USAGE:
   axiom impact       <file.ax|dir> <symbol> [--json] (whole-repo semantic blast-radius, affected Z3 theorems, tests & token savings)
   axiom check        <file.ax|dir> [--json] [--incremental]
   axiom verify-loop  <file.ax> [--iters 50000] [--write] [--json] (single-call Autonomous AI Verification Loop)
-  axiom verify-bin   <binary> [--json]             (verify embedded SHA-256 Proof Certificate offline in <1ms)
+  axiom verify-bin   <binary> (--trusted-key public.bin | --integrity-only) [--json]
   axiom test         <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
   axiom fuzz         <file.ax> [--fn <name>] [--iters 100000] [--json] (in-process --jit million-exec/s concolic fuzzer)
   axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]  (zero-trust C header -> Tainted extern fn bindgen)
@@ -64,7 +64,7 @@ USAGE:
   axiom trace        <file.ax|dir> [--json]        (AI time-travel counterexample & test-failure trace debugger)
   axiom explain      <file.ax|dir> [--json]        (AI Performance Oracle: optimization hits + actionable rewrite hints)
   axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--json] (blast-radius workspace skeleton; saves 90-99% tokens)
-  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|x86_64-fast|wasm] [--cert] [-o out] [--emit-ssa] [--emit-llvm] [--run]
+  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|x86_64-fast|wasm] [--cert [--sign-key seed.bin]] [-o out] [--emit-ssa] [--emit-llvm] [--run]
   axiom run          <file.ax|dir> [--jit] [--fn main] [--seed 0x1234] [--db ./durable.db]
   axiom bootstrap [bootstrap/axiomc_self.ax]    (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
   axiom split     <file.ax|dir> [-o dist_dir]
@@ -100,6 +100,32 @@ fn parse_seed(s: &str) -> u64 {
 
 fn flag_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn cert_error(message: impl std::fmt::Display) -> ! {
+    eprintln!("certificate error: {message}");
+    process::exit(1)
+}
+
+fn key_arg(args: &[String], flag: &str) -> Option<[u8; 32]> {
+    let mut indices = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| arg.as_str() == flag);
+    let (index, _) = indices.next()?;
+    if indices.next().is_some() {
+        cert_error(format!("duplicate {flag}"));
+    }
+    let path = args
+        .get(index + 1)
+        .filter(|p| !p.starts_with('-'))
+        .unwrap_or_else(|| cert_error(format!("{flag} requires a file")));
+    Some(
+        fs::read(path)
+            .unwrap_or_else(|e| cert_error(format!("{flag}: {e}")))
+            .try_into()
+            .unwrap_or_else(|_| cert_error(format!("{flag} requires exactly 32 raw bytes"))),
+    )
 }
 
 pub fn run() {
@@ -212,22 +238,31 @@ pub fn run() {
     let path = Path::new(&args[2]);
 
     match cmd {
-        "verify-bin" => match crate::ai::cert::verify_proof_binary(path) {
-            Ok(rep) => {
-                if json_flag {
-                    println!("{}", crate::ai::cert::render_cert_verify_json(&rep));
-                } else {
-                    print!("{}", crate::ai::cert::render_cert_verify_human(&rep));
+        "verify-bin" => {
+            let integrity = args.iter().any(|arg| arg == "--integrity-only");
+            let key = key_arg(&args, "--trusted-key").map(|bytes| {
+                ed25519_dalek::VerifyingKey::from_bytes(&bytes).unwrap_or_else(|e| cert_error(e))
+            });
+            if integrity && key.is_some() {
+                cert_error("choose --trusted-key or --integrity-only");
+            }
+            match crate::ai::cert::verify_with_key(path, key.as_ref()) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::ai::cert::render_cert_verify_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::cert::render_cert_verify_human(&rep));
+                    }
+                    if !(rep.valid || integrity && rep.status == "INTEGRITY_ONLY") {
+                        process::exit(2);
+                    }
                 }
-                if !rep.valid {
-                    process::exit(2);
+                Err(e) => {
+                    eprintln!("verify-bin error: {}", e);
+                    process::exit(1);
                 }
             }
-            Err(e) => {
-                eprintln!("verify-bin error: {}", e);
-                process::exit(1);
-            }
-        },
+        }
         "inspect-debug" => match crate::ai::debug_map::inspect_debug_binary(path) {
             Ok(dmap) => {
                 let query_pc = flag_val(&args, "--pc").map(|s| parse_seed(&s));
@@ -570,7 +605,7 @@ pub fn run() {
                         v.obligations_checked,
                         v.note.as_deref().unwrap_or("")
                     );
-                    if v.status == VerifyStatus::ProofFailed {
+                    if v.status.blocks_codegen() {
                         failed = true;
                     }
                 }
@@ -589,11 +624,7 @@ pub fn run() {
                 }
                 print!("{}", acp::render_check_human(&report));
             }
-            let failed = report.tier0.has_errors()
-                || report
-                    .tier1
-                    .iter()
-                    .any(|v| v.status == VerifyStatus::ProofFailed);
+            let failed = !report.allows_codegen();
             if failed {
                 process::exit(2);
             }
@@ -607,14 +638,9 @@ pub fn run() {
                 }
             };
             let report = acp::analyze_module(&ws.merged);
-            if report.tier0.has_errors()
-                || report
-                    .tier1
-                    .iter()
-                    .any(|v| v.status == VerifyStatus::ProofFailed)
-            {
+            if !report.allows_codegen() {
                 print!("{}", acp::render_check_human(&report));
-                eprintln!("Build aborted: fix Tier 0 / Tier 1 verification errors first.");
+                eprintln!("Build aborted: resolve verification errors or run unsupported contracts in the interpreter.");
                 process::exit(2);
             }
 
@@ -624,6 +650,36 @@ pub fn run() {
                 "arm64-fast".into()
             } else {
                 flag_val(&args, "--target").unwrap_or_else(|| "native".into())
+            };
+            let signing_key = key_arg(&args, "--sign-key")
+                .map(|bytes| ed25519_dalek::SigningKey::from_bytes(&bytes));
+            if signing_key.is_some() && !cert_flag {
+                cert_error("--sign-key requires --cert");
+            }
+            if cert_flag && !matches!(target.as_str(), "x86_64-fast" | "arm64-fast" | "native") {
+                cert_error("unsupported certificate target");
+            }
+            let certify = |binary: &Path| {
+                if cert_flag {
+                    let c = crate::ai::cert::embed_with_key(
+                        binary,
+                        &ws.merged,
+                        &report,
+                        &target,
+                        signing_key.as_ref(),
+                    )
+                    .unwrap_or_else(|e| cert_error(e));
+                    println!(
+                        "  Embedded {} certificate (Z3 proven={} | caps=[{}])",
+                        if signing_key.is_some() {
+                            "Ed25519 signed"
+                        } else {
+                            "unsigned integrity-only"
+                        },
+                        c.z3_proven_fns.len(),
+                        c.capabilities_allowed.join(", ")
+                    );
+                }
             };
             if target == "x86_64-fast" {
                 let out_bin = flag_val(&args, "-o")
@@ -658,21 +714,7 @@ pub fn run() {
                             res.opt_stats.matrix_fast_pow_synthesized,
                             res.simd_loops_vectorized
                         );
-                        if cert_flag {
-                            if let Ok(c) = crate::ai::cert::embed_proof_certificate(
-                                &res.bin_path,
-                                &ws.merged,
-                                &report,
-                                "x86_64-fast",
-                            ) {
-                                println!(
-                                    "  🔏 Embedded Proof Certificate (seal={} | Z3 proven={} | caps=[{}])",
-                                    &c.cert_sha256[..16],
-                                    c.z3_proven_fns.len(),
-                                    c.capabilities_allowed.join(", ")
-                                );
-                            }
-                        }
+                        certify(&res.bin_path);
                         if run_after {
                             let status = Command::new(&res.bin_path).status();
                             if let Ok(st) = status {
@@ -725,21 +767,7 @@ pub fn run() {
                             res.simd_loops_vectorized,
                             res.fn_cache_hits
                         );
-                        if cert_flag {
-                            if let Ok(c) = crate::ai::cert::embed_proof_certificate(
-                                &res.bin_path,
-                                &ws.merged,
-                                &report,
-                                "arm64-fast",
-                            ) {
-                                println!(
-                                    "  🔏 Embedded Proof Certificate (seal={} | Z3 proven={} | caps=[{}])",
-                                    &c.cert_sha256[..16],
-                                    c.z3_proven_fns.len(),
-                                    c.capabilities_allowed.join(", ")
-                                );
-                            }
-                        }
+                        certify(&res.bin_path);
                         if run_after {
                             println!("--- Running direct ARM64 binary ---");
                             let status = Command::new(&res.bin_path).status();
@@ -831,21 +859,7 @@ pub fn run() {
                     if emit_ll {
                         println!("  LLVM IR written to: {}", res.ll_path.display());
                     }
-                    if cert_flag {
-                        if let Ok(c) = crate::ai::cert::embed_proof_certificate(
-                            &res.bin_path,
-                            &ws.merged,
-                            &report,
-                            "native",
-                        ) {
-                            println!(
-                                "  🔏 Embedded Proof Certificate (seal={} | Z3 proven={} | caps=[{}])",
-                                &c.cert_sha256[..16],
-                                c.z3_proven_fns.len(),
-                                c.capabilities_allowed.join(", ")
-                            );
-                        }
-                    }
+                    certify(&res.bin_path);
                     if run_after {
                         println!("--- Running native binary ---");
                         let status = Command::new(&res.bin_path).status();
@@ -1093,9 +1107,22 @@ pub fn run() {
                 process::exit(1);
             });
             let report = acp::analyze_module(&ws.merged);
-            if report.tier0.has_errors() {
+            let rejected = if jit_flag {
+                !report.allows_codegen()
+            } else {
+                report.tier0.has_errors()
+                    || report
+                        .tier1
+                        .iter()
+                        .any(|v| v.status == VerifyStatus::ProofFailed)
+            };
+            if rejected {
                 print!("{}", acp::render_check_human(&report));
                 process::exit(2);
+            }
+            if jit_flag && db_opt.is_some() {
+                eprintln!("--db requires the interpreter. Remove --jit to persist changes.");
+                process::exit(1);
             }
             if jit_flag {
                 match jit_run_native(&ws.merged) {
@@ -1124,8 +1151,12 @@ pub fn run() {
                     eprintln!("sqlite open error: {}", e);
                     process::exit(1);
                 });
-                let _ = s.ensure_schema(&ws.merged);
-                let _ = s.load_into_world(&ws.merged, &mut interp.world);
+                s.ensure_schema(&ws.merged)
+                    .and_then(|_| s.load_into_world(&ws.merged, &mut interp.world))
+                    .unwrap_or_else(|e| {
+                        eprintln!("sqlite initialization failed: {e}");
+                        process::exit(1);
+                    });
                 Some(s)
             } else {
                 None
@@ -1134,7 +1165,10 @@ pub fn run() {
             match interp.call_fn(&fn_name, &mut []) {
                 Ok(val) => {
                     if let Some(ref s) = store_opt {
-                        let _ = s.sync_from_world(&ws.merged, &interp.world);
+                        if let Err(e) = s.sync_from_world(&ws.merged, &interp.world) {
+                            eprintln!("sqlite persistence failed: {e}");
+                            process::exit(1);
+                        }
                     }
                     for line in &interp.world.console_out {
                         println!("{}", line);
@@ -1394,6 +1428,9 @@ fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> {
     if rep.tier0.has_errors() {
         return Err(format!("Tier 0 errors: {:?}", rep.tier0.diagnostics));
     }
+    if let Some(v) = rep.tier1.iter().find(|v| v.status.blocks_codegen()) {
+        return Err(format!("{}: {}", v.fn_name, v.status.as_str()));
+    }
     let proven: BTreeSet<String> = rep
         .tier1
         .iter()
@@ -1501,7 +1538,7 @@ fn run_axiom_tests(path: &Path) -> Result<(), String> {
     let failed_z3: Vec<_> = rep
         .tier1
         .iter()
-        .filter(|v| v.status == VerifyStatus::ProofFailed)
+        .filter(|v| v.status.blocks_codegen())
         .collect();
     if !failed_z3.is_empty() {
         return Err(format!(

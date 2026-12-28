@@ -1,0 +1,633 @@
+use super::*;
+
+#[test]
+fn stage1_self_hosted_compiler_bootstraps_and_compiles_native_binary() {
+    // 1. Stage-0 loads, Tier-0 verifies, and Z3-proves the 5-file self-hosted Axiom compiler!
+    let ws = load_workspace(Path::new("bootstrap/axiomc.ax")).expect("load bootstrap workspace");
+    assert_eq!(ws.files.len(), 5);
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(
+        !rep.tier0.has_errors(),
+        "bootstrap compiler Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+    assert!(proven.contains("is_digit"));
+    assert!(proven.contains("is_ident_cont"));
+
+    // 2. Stage-0 compiles `bootstrap/axiomc.ax` -> standalone native binary `axiomc_stage1`!
+    let stage1_bin = std::env::temp_dir().join("axiom_test_stage1_compiler");
+    let built = compile_to_native(&ws.merged, &proven, &stage1_bin, false)
+        .expect("Stage-0 compile axiomc_stage1");
+    assert!(built.soa_tables.contains(&"Tokens".to_string()));
+    assert!(built.soa_tables.contains(&"AstNodes".to_string()));
+
+    // 3. Stage-1 (written 100% in Axiom!) compiles `examples/bootstrap_target.ax` -> LLVM IR!
+    let stage1_ll = std::env::temp_dir().join("axiom_test_stage1_out.ll");
+    let s1_run = Command::new(&built.bin_path)
+        .args(["examples/bootstrap_target.ax", stage1_ll.to_str().unwrap()])
+        .output()
+        .expect("run axiomc_stage1");
+    assert!(
+        s1_run.status.success(),
+        "axiomc_stage1 failed: {}",
+        String::from_utf8_lossy(&s1_run.stdout)
+    );
+    let s1_out = String::from_utf8_lossy(&s1_run.stdout);
+    assert!(s1_out.contains("[axiomc stage-1] OK"), "got: {}", s1_out);
+
+    // 4. Compile Stage-1's emitted LLVM IR -> native executable and run!
+    let clang_bin = if Path::new("/opt/homebrew/opt/llvm/bin/clang").exists() {
+        "/opt/homebrew/opt/llvm/bin/clang"
+    } else {
+        "clang"
+    };
+    let prog_bin = std::env::temp_dir().join("axiom_test_stage1_prog");
+    let cc = Command::new(clang_bin)
+        .args([
+            "-O3",
+            "-Wno-override-module",
+            stage1_ll.to_str().unwrap(),
+            "-o",
+            prog_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile stage-1 emitted LLVM IR");
+    assert!(
+        cc.status.success(),
+        "clang failed on Stage-1 LLVM IR:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let prog_run = Command::new(&prog_bin)
+        .output()
+        .expect("run stage-1 compiled binary");
+    assert!(prog_run.status.success());
+    let prog_stdout = String::from_utf8_lossy(&prog_run.stdout);
+    // fib(20)=6765 + fact(10)=3628800 + gcd(1071,462)=21 == 3635586
+    assert!(
+        prog_stdout.contains("[Axiom Stage-1 Native] 3635586"),
+        "expected exact 3635586 from Stage-1 compiled binary, got: {}",
+        prog_stdout
+    );
+
+    // 5. Stage-1's own MVS checker rejects mutating an immutable `let` binding!
+    let bad_ax = std::env::temp_dir().join("axiom_test_stage1_bad_mvs.ax");
+    let bad_ll = std::env::temp_dir().join("axiom_test_stage1_bad_mvs.ll");
+    std::fs::write(
+        &bad_ax,
+        "module bad_mvs\nfn main() -> u64 {\n    let x: u64 = 1;\n    x = 2;\n    x\n}\n",
+    )
+    .unwrap();
+    let bad_run = Command::new(&built.bin_path)
+        .args([bad_ax.to_str().unwrap(), bad_ll.to_str().unwrap()])
+        .output()
+        .expect("run stage-1 on bad MVS");
+    let bad_out = String::from_utf8_lossy(&bad_run.stdout);
+    assert!(
+        bad_out.contains("Stage-1 MVS Error") && bad_out.contains("[Axiom Native] 3"),
+        "expected Stage-1 MVS rejection (code 3), got: {}",
+        bad_out
+    );
+
+    let _ = std::fs::remove_file(&built.bin_path);
+    let _ = std::fs::remove_file(&stage1_ll);
+    let _ = std::fs::remove_file(&prog_bin);
+    let _ = std::fs::remove_file(&bad_ax);
+    let _ = std::fs::remove_file(&bad_ll);
+}
+
+#[test]
+fn stage2_fixed_point_self_hosting_bootstrap_converges_bit_for_bit() {
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(
+        !rep.tier0.has_errors(),
+        "axiomc_self.ax Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+    assert!(proven.contains("is_digit"));
+    assert!(proven.contains("is_ident_start"));
+    assert!(proven.contains("is_ident_cont"));
+    assert!(proven.contains("is_space"));
+
+    let tmp = std::env::temp_dir();
+    let stage1_bin = tmp.join("axiom_fp_stage1_bin");
+    let stage2_ll = tmp.join("axiom_fp_stage2.ll");
+    let stage2_bin = tmp.join("axiom_fp_stage2_bin");
+    let stage3_ll = tmp.join("axiom_fp_stage3.ll");
+    let target_ll = tmp.join("axiom_fp_target.ll");
+    let target_bin = tmp.join("axiom_fp_target_bin");
+    let shadow_ax = tmp.join("axiom_fp_shadow.ax");
+    let shadow_ll = tmp.join("axiom_fp_shadow.ll");
+    let shadow_bin = tmp.join("axiom_fp_shadow_bin");
+    let bad_ax = tmp.join("axiom_fp_bad_mvs.ax");
+    let bad_ll = tmp.join("axiom_fp_bad_mvs.ll");
+
+    // Stage-0 (Rust) compiles `bootstrap/axiomc_self.ax` -> native `axiomc_stage1`
+    let built = compile_to_native(&ws.merged, &proven, &stage1_bin, false)
+        .expect("Stage-0 build axiomc_stage1");
+    assert!(built.soa_tables.len() >= 13);
+
+    // Stage-1 (written 100% in Axiom!) compiles `bootstrap/axiomc_self.ax` -> `stage2.ll`
+    let s1 = Command::new(&stage1_bin)
+        .args([self_path.to_str().unwrap(), stage2_ll.to_str().unwrap()])
+        .output()
+        .expect("run axiomc_stage1 on itself");
+    assert!(
+        s1.status.success(),
+        "Stage-1 self-compile failed:\n{}{}",
+        String::from_utf8_lossy(&s1.stdout),
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&s1.stdout).contains("[axiomc-self] OK"),
+        "Stage-1 stdout: {}",
+        String::from_utf8_lossy(&s1.stdout)
+    );
+
+    // Link `stage2.ll` + Axiom native runtime -> `axiomc_stage2` (built purely by Axiom!)
+    link_llvm_ir_with_runtime(&stage2_ll, &stage2_bin).expect("link stage2.ll -> axiomc_stage2");
+
+    // Stage-2 (compiled purely by Axiom!) compiles `bootstrap/axiomc_self.ax` -> `stage3.ll`
+    let s2 = Command::new(&stage2_bin)
+        .args([self_path.to_str().unwrap(), stage3_ll.to_str().unwrap()])
+        .output()
+        .expect("run axiomc_stage2 on itself");
+    assert!(
+        s2.status.success(),
+        "Stage-2 self-compile failed:\n{}{}",
+        String::from_utf8_lossy(&s2.stdout),
+        String::from_utf8_lossy(&s2.stderr)
+    );
+
+    // BIT-FOR-BIT FIXED-POINT CONVERGENCE: sha256(stage2.ll) == sha256(stage3.ll)
+    let bytes2 = std::fs::read(&stage2_ll).expect("read stage2.ll");
+    let bytes3 = std::fs::read(&stage3_ll).expect("read stage3.ll");
+    assert!(bytes2.len() > 250_000, "unexpectedly small stage2.ll");
+    let hash2 = sha256_hex(&bytes2);
+    let hash3 = sha256_hex(&bytes3);
+    assert_eq!(
+        hash2, hash3,
+        "fixed-point SHA-256 mismatch: stage2={} vs stage3={}",
+        hash2, hash3
+    );
+    assert_eq!(
+        bytes2, bytes3,
+        "stage2.ll and stage3.ll must be 100% byte-identical!"
+    );
+
+    // Stage-2 compiles `examples/bootstrap_target.ax` -> native binary -> outputs 3635586!
+    let t_out = Command::new(&stage2_bin)
+        .args(["examples/bootstrap_target.ax", target_ll.to_str().unwrap()])
+        .output()
+        .expect("Stage-2 compile bootstrap_target.ax");
+    assert!(t_out.status.success());
+    link_llvm_ir_with_runtime(&target_ll, &target_bin).expect("link Stage-2 target binary");
+    let t_run = Command::new(&target_bin).output().expect("run target");
+    assert!(t_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&t_run.stdout).contains("[Axiom Stage-1 Native] 3635586"),
+        "expected 3635586 from Stage-2 compiled binary, got: {}",
+        String::from_utf8_lossy(&t_run.stdout)
+    );
+
+    // Stage-2 lexical block shadowing check
+    std::fs::write(
+        &shadow_ax,
+        "module sh\nfn main() -> u64 {\n  let x: u64 = 10;\n  if 1 == 1 {\n    let x: u64 = 99;\n  }\n  return x;\n}\n",
+    )
+    .unwrap();
+    let sh_c = Command::new(&stage2_bin)
+        .args([shadow_ax.to_str().unwrap(), shadow_ll.to_str().unwrap()])
+        .output()
+        .expect("Stage-2 compile shadow_test");
+    assert!(sh_c.status.success());
+    link_llvm_ir_with_runtime(&shadow_ll, &shadow_bin).expect("link shadow_test");
+    let sh_r = Command::new(&shadow_bin).output().expect("run shadow_test");
+    assert!(
+        String::from_utf8_lossy(&sh_r.stdout).contains("[Axiom Stage-1 Native] 10"),
+        "expected outer x=10 after inner shadow, got: {}",
+        String::from_utf8_lossy(&sh_r.stdout)
+    );
+
+    // Stage-2 MVS immutability enforcement
+    std::fs::write(
+        &bad_ax,
+        "module bad\nfn main() -> u64 {\n  let x: u64 = 1;\n  x = 2;\n  return x;\n}\n",
+    )
+    .unwrap();
+    let b_run = Command::new(&stage2_bin)
+        .args([bad_ax.to_str().unwrap(), bad_ll.to_str().unwrap()])
+        .output()
+        .expect("Stage-2 reject bad MVS");
+    let b_out = String::from_utf8_lossy(&b_run.stdout);
+    assert!(
+        b_out.contains("Stage-1 MVS Error") && b_out.contains("[Axiom Stage-1 Native] 3"),
+        "expected Stage-2 MVS rejection, got: {}",
+        b_out
+    );
+
+    for p in [
+        &stage1_bin,
+        &stage2_ll,
+        &stage2_bin,
+        &stage3_ll,
+        &target_ll,
+        &target_bin,
+        &shadow_ax,
+        &shadow_ll,
+        &shadow_bin,
+        &bad_ax,
+        &bad_ll,
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn stage2_self_hosted_z3_multifile_wasm_and_arm64_direct_backends() {
+    // 1. Build Stage-1 from Stage-0, then build Stage-2 purely using Stage-1 (100% Axiom!)
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+
+    let tmp = std::env::temp_dir();
+    let s1_bin = tmp.join("axiom_v09_s1");
+    let s2_ll = tmp.join("axiom_v09_s2.ll");
+    let s2_bin = tmp.join("axiom_v09_s2");
+    let target_wasm = tmp.join("axiom_v09_target.wasm");
+    let target_a64 = tmp.join("axiom_v09_target_arm64");
+    let mf_wasm = tmp.join("axiom_v09_mf.wasm");
+    let mf_a64 = tmp.join("axiom_v09_mf_arm64");
+    let bad_z3_ax = tmp.join("axiom_v09_bad_z3.ax");
+
+    compile_to_native(&ws.merged, &proven, &s1_bin, false).expect("build stage1");
+    let s1_out = Command::new(&s1_bin)
+        .args([self_path.to_str().unwrap(), s2_ll.to_str().unwrap()])
+        .output()
+        .expect("run stage1");
+    assert!(s1_out.status.success());
+    let s1_txt = String::from_utf8_lossy(&s1_out.stdout);
+    // Stage-1 proves its OWN 4 lexer contracts via built-in Z3 during self-compilation!
+    assert!(
+        s1_txt.contains("Z3 Formal Verification: PROVEN functions: 4"),
+        "expected self-hosted Z3 to prove 4 lexer contracts, got:\n{}",
+        s1_txt
+    );
+    link_llvm_ir_with_runtime(&s2_ll, &s2_bin).expect("link stage2");
+
+    // 2. Stage-2 built-in Z3 catches & rejects a broken `ensures` contract (exit code 5)!
+    std::fs::write(
+        &bad_z3_ax,
+        "module bad_z3\nfn broken(a: u64, b: u64) -> u64\n  requires { a <= 100, b <= 100 }\n  ensures |r| { r == a + b }\n{\n  a + b + 1\n}\nfn main() -> u64 { broken(1, 2) }\n",
+    )
+    .unwrap();
+    let bad_run = Command::new(&s2_bin)
+        .args(["--verify-only", bad_z3_ax.to_str().unwrap()])
+        .output()
+        .expect("run stage2 --verify-only on broken contract");
+    let bad_txt = String::from_utf8_lossy(&bad_run.stdout);
+    assert!(
+        bad_txt.contains("Stage-2 Z3 Proof FAILED") && bad_txt.contains("[Axiom Stage-1 Native] 5"),
+        "expected Stage-2 Z3 rejection, got:\n{}",
+        bad_txt
+    );
+
+    // 3. Stage-2 Direct WebAssembly 1.0 Binary (`--wasm`, ZERO clang / ZERO LLVM!)
+    let w_run = Command::new(&s2_bin)
+        .args([
+            "--wasm",
+            "examples/bootstrap_target.ax",
+            target_wasm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("stage2 --wasm target");
+    assert!(w_run.status.success());
+    let w_txt = String::from_utf8_lossy(&w_run.stdout);
+    assert!(w_txt.contains("[axiomc-self] WASM OK"), "got: {}", w_txt);
+
+    let js = format!(
+        "const fs = require('fs');\n\
+         WebAssembly.instantiate(fs.readFileSync({})).then(({{instance}}) => {{\n\
+           process.stdout.write(instance.exports.main().toString());\n\
+         }});",
+        serde_esc_path(&target_wasm)
+    );
+    let node_out = Command::new("node")
+        .args(["-e", &js])
+        .output()
+        .expect("node wasm");
+    assert!(
+        node_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&node_out.stdout).trim(), "3635586");
+
+    // 4. Stage-2 Multi-File Diamond Import + Cross-File Interprocedural Z3 + Direct Wasm!
+    let mf_w = Command::new(&s2_bin)
+        .args([
+            "--wasm",
+            "examples/bootstrap_multifile/app_main.ax",
+            mf_wasm.to_str().unwrap(),
+        ])
+        .output()
+        .expect("stage2 --wasm multifile");
+    assert!(mf_w.status.success());
+    let mf_w_txt = String::from_utf8_lossy(&mf_w.stdout);
+    assert!(
+        mf_w_txt.contains("Z3 Formal Verification: PROVEN functions: 2")
+            && mf_w_txt.contains("modules: 3"),
+        "expected 3 modules + 2 cross-file Z3 proofs, got:\n{}",
+        mf_w_txt
+    );
+    let js_mf = format!(
+        "const fs = require('fs');\n\
+         WebAssembly.instantiate(fs.readFileSync({})).then(({{instance}}) => {{\n\
+           process.stdout.write(instance.exports.main().toString());\n\
+         }});",
+        serde_esc_path(&mf_wasm)
+    );
+    let node_mf = Command::new("node")
+        .args(["-e", &js_mf])
+        .output()
+        .expect("node mf wasm");
+    assert!(node_mf.status.success());
+    assert_eq!(String::from_utf8_lossy(&node_mf.stdout).trim(), "400");
+
+    // 5. Stage-2 Direct Native ARM64 Mach-O Machine Code (`--arm64`, ZERO clang/ld/codesign/LLVM!)
+    for (ax_in, bin_out, expected_num) in [
+        ("examples/bootstrap_target.ax", &target_a64, "3635586"),
+        ("examples/bootstrap_multifile/app_main.ax", &mf_a64, "400"),
+    ] {
+        let a_run = Command::new(&s2_bin)
+            .args(["--arm64", ax_in, bin_out.to_str().unwrap()])
+            .output()
+            .expect("stage2 --arm64");
+        assert!(a_run.status.success());
+        let a_txt = String::from_utf8_lossy(&a_run.stdout);
+        assert!(a_txt.contains("ARM64 DIRECT OK"), "got: {}", a_txt);
+
+        // Verify valid 64-bit ARM64 Mach-O header + embedded SHA-256 SuperBlob on ALL platforms!
+        let bytes = std::fs::read(bin_out).expect("read arm64 macho");
+        assert!(bytes.len() > 16384);
+        assert_eq!(&bytes[0..4], &[0xCF, 0xFA, 0xED, 0xFE]); // MH_MAGIC_64
+        assert_eq!(&bytes[4..8], &[0x0C, 0x00, 0x00, 0x01]); // CPU_TYPE_ARM64
+        assert_eq!(&bytes[16384..16388], &[0xFA, 0xDE, 0x0C, 0xC0]); // CSMAGIC_EMBEDDED_SIGNATURE
+
+        // On Apple Silicon macOS, execute the raw self-emitted ARM64 binary directly on hardware!
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let exec_out = Command::new(bin_out).output().expect("exec direct arm64");
+            assert!(
+                exec_out.status.success(),
+                "direct ARM64 Mach-O execution failed: {:?}",
+                exec_out
+            );
+            let expected = format!("[Axiom ARM64 Direct] {}", expected_num);
+            assert!(
+                String::from_utf8_lossy(&exec_out.stdout).contains(&expected),
+                "expected '{}', got: {}",
+                expected,
+                String::from_utf8_lossy(&exec_out.stdout)
+            );
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _ = expected_num;
+    }
+
+    for p in [
+        &s1_bin,
+        &s2_ll,
+        &s2_bin,
+        &target_wasm,
+        &target_a64,
+        &mf_wasm,
+        &mf_a64,
+        &bad_z3_ax,
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn v10_self_hosted_arm64_regalloc_tco_and_constant_folding() {
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(!rep.tier0.has_errors());
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+
+    let tmp = std::env::temp_dir();
+    let s1_bin = tmp.join("axiom_v10_tco_s1");
+    let tco_ax = tmp.join("axiom_v10_tco.ax");
+    let tco_bin = tmp.join("axiom_v10_tco_arm64");
+
+    compile_to_native(&ws.merged, &proven, &s1_bin, false).expect("build s1");
+    // 100,000 recursive tail calls (verifies O(1) stack TCO!) + register loop + constant folding!
+    std::fs::write(
+        &tco_ax,
+        "module tco_test\n\
+         fn tail_sum(n: u64, acc: u64) -> u64 {\n\
+           if n == 0 { return acc; }\n\
+           return tail_sum(n - 1, acc + n);\n\
+         }\n\
+         fn main() -> u64 {\n\
+           let c = 100 + 200 * 3;\n\
+           tail_sum(100000, c)\n\
+         }\n",
+    )
+    .unwrap();
+    let run_c = Command::new(&s1_bin)
+        .args([
+            "--arm64",
+            tco_ax.to_str().unwrap(),
+            tco_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile tco with --arm64");
+    assert!(run_c.status.success());
+    let c_txt = String::from_utf8_lossy(&run_c.stdout);
+    assert!(c_txt.contains("ARM64 DIRECT OK"), "got {}", c_txt);
+
+    let bytes = std::fs::read(&tco_bin).expect("read tco arm64");
+    assert_eq!(&bytes[0..4], &[0xCF, 0xFA, 0xED, 0xFE]);
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let ex = Command::new(&tco_bin).output().expect("exec tco arm64");
+        assert!(ex.status.success());
+        // sum(1..=100000) + 700 = 5000050000 + 700 = 5000050700
+        assert!(
+            String::from_utf8_lossy(&ex.stdout).contains("[Axiom ARM64 Direct] 5000050700"),
+            "got: {}",
+            String::from_utf8_lossy(&ex.stdout)
+        );
+    }
+
+    let _ = std::fs::remove_file(&s1_bin);
+    let _ = std::fs::remove_file(&tco_ax);
+    let _ = std::fs::remove_file(&tco_bin);
+}
+
+#[test]
+fn v16_self_hosted_compiler_direct_linux_x86_64_elf64_backend() {
+    let self_src = include_str!("../../bootstrap/axiomc_self.ax");
+    let m = parse_module(self_src).expect("parse axiomc_self.ax");
+    let stage1_bin = std::env::temp_dir().join("axiom_v16_self_stage1");
+    let built = compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false)
+        .expect("build self-hosted axiomc_self");
+
+    let target_ax = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bootstrap_target.ax");
+    let out_elf = std::env::temp_dir().join("axiom_v16_self_target_x64.elf");
+    let comp = Command::new(&built.bin_path)
+        .args([
+            "--x86_64",
+            target_ax.to_str().unwrap(),
+            out_elf.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run axiomc_self --x86_64");
+    assert!(
+        comp.status.success(),
+        "axiomc_self --x86_64 failed:\n{}",
+        String::from_utf8_lossy(&comp.stdout)
+    );
+    let comp_out = String::from_utf8_lossy(&comp.stdout);
+    assert!(
+        comp_out.contains("[axiomc-self] X86_64 DIRECT OK"),
+        "expected self-hosted X86_64 DIRECT OK:\n{}",
+        comp_out
+    );
+
+    let elf = std::fs::read(&out_elf).expect("read self-hosted x86_64 ELF64");
+    assert!(elf.len() > 256 && &elf[0..4] == b"\x7fELF" && elf[4] == 2 && elf[18] == 62);
+
+    // On Linux x86_64 (live on GitHub Actions ubuntu-latest!), EXECUTE the self-hosted 869-byte ELF64!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let ex = Command::new(&out_elf)
+            .output()
+            .expect("exec self-hosted x86_64 ELF64");
+        assert!(
+            ex.status.success(),
+            "self-hosted x86_64 ELF64 failed: {:?}",
+            ex.status
+        );
+        let stdout = String::from_utf8_lossy(&ex.stdout);
+        assert!(
+            stdout.contains("[Axiom x86_64 Self] 3635586"),
+            "unexpected self-hosted x86_64 ELF64 stdout:\n{}",
+            stdout
+        );
+    }
+
+    let _ = std::fs::remove_file(&built.bin_path);
+    let _ = std::fs::remove_file(&out_elf);
+}
+
+#[test]
+fn v18_self_hosted_compiler_compiles_comptime_traits_and_vec_natively() {
+    let self_src = include_str!("../../bootstrap/axiomc_self.ax");
+    let m = parse_module(self_src).expect("parse modernized axiomc_self.ax");
+    let stage1_bin = std::env::temp_dir().join("axiom_v18_self_stage1");
+    let built = compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false)
+        .expect("build modernized axiomc_self");
+
+    let prog_src = r#"module v18_self_modern
+
+trait Scorer {
+    fn boost(self, extra: u64) -> u64;
+}
+
+impl Scorer for u64 {
+    fn boost(self, extra: u64) -> u64 {
+        self * 2 + extra
+    }
+}
+
+fn main() -> u64 {
+    let ct: u64 = comptime(100 * 6 + 42);
+    let base: u64 = 15;
+    let tr = base.boost(7);
+    let v = Vec.new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    let vs = v.sum() + v.len();
+    let mp = Map.new();
+    mp.set(7, 500);
+    let mv = mp.get(7) + mp.len();
+    ct + tr + vs + mv
+}
+"#;
+    let prog_ax = std::env::temp_dir().join("axiom_v18_self_modern.ax");
+    let out_ll = std::env::temp_dir().join("axiom_v18_self_modern.ll");
+    let out_bin = std::env::temp_dir().join("axiom_v18_self_modern_bin");
+    std::fs::write(&prog_ax, prog_src).expect("write modern prog");
+
+    let comp = Command::new(&built.bin_path)
+        .args([prog_ax.to_str().unwrap(), out_ll.to_str().unwrap()])
+        .output()
+        .expect("run modernized axiomc_self");
+    assert!(
+        comp.status.success(),
+        "modernized axiomc_self failed:\n{}",
+        String::from_utf8_lossy(&comp.stdout)
+    );
+
+    // Verify `comptime(100 * 6 + 42)` was folded directly to constant `642` in the LLVM IR!
+    let ir = std::fs::read_to_string(&out_ll).expect("read self-compiled IR");
+    assert!(
+        ir.contains("add i64 0, 642"),
+        "expected self-hosted comptime constant 642 in IR:\n{}",
+        ir
+    );
+    assert!(
+        ir.contains("@s1_impl_u64_boost"),
+        "expected self-hosted static trait dispatch @s1_impl_u64_boost in IR:\n{}",
+        ir
+    );
+
+    link_llvm_ir_with_runtime(&out_ll, &out_bin).expect("link self-compiled modern binary");
+    let ex = Command::new(&out_bin)
+        .output()
+        .expect("exec self-compiled modern binary");
+    assert!(ex.status.success());
+    let stdout = String::from_utf8_lossy(&ex.stdout);
+    // 642 + (15*2+7=37) + (60+3=63) + (500+1=501) = 1243!
+    assert!(
+        stdout.contains("[Axiom Stage-1 Native] 1243"),
+        "expected [Axiom Stage-1 Native] 1243 from self-hosted comptime+trait+Vec+Map:\n{}",
+        stdout
+    );
+
+    for p in [&built.bin_path, &prog_ax, &out_ll, &out_bin] {
+        let _ = std::fs::remove_file(p);
+    }
+}

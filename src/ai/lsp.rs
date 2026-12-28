@@ -8,7 +8,7 @@ use crate::acp;
 use crate::ast::Item;
 use crate::autofix::auto_fix_source;
 use crate::fmt;
-use crate::json::esc;
+use crate::json::{self, esc, Value};
 use crate::oracle::explain_module_perf;
 use crate::parser::parse_module;
 use crate::smt::VerifyStatus;
@@ -30,7 +30,10 @@ pub fn run_lsp_stdio_server() {
     let mut state = LspState::default();
 
     while let Some(body) = read_lsp_frame(&mut reader) {
-        let replies = handle_lsp_message(&mut state, &body);
+        let Some(message) = json::parse(&body) else {
+            continue;
+        };
+        let replies = dispatch(&mut state, &message);
         for reply in replies {
             let header = format!("Content-Length: {}\r\n\r\n", reply.len());
             if out.write_all(header.as_bytes()).is_err()
@@ -40,7 +43,7 @@ pub fn run_lsp_stdio_server() {
                 return;
             }
         }
-        if state.shutdown_requested && body.contains("\"method\":\"exit\"") {
+        if message.get("method").and_then(Value::as_str) == Some("exit") {
             break;
         }
     }
@@ -70,10 +73,22 @@ fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Option<String> {
 
 /// Process a single JSON-RPC 2.0 LSP message and return 0..N outgoing JSON-RPC payloads.
 pub fn handle_lsp_message(state: &mut LspState, msg: &str) -> Vec<String> {
-    let method = extract_json_str(msg, "method").unwrap_or_default();
-    let id = extract_json_raw_id(msg);
+    let Some(message) = json::parse(msg) else {
+        return Vec::new();
+    };
+    dispatch(state, &message)
+}
 
-    match method.as_str() {
+fn dispatch(state: &mut LspState, message: &Value) -> Vec<String> {
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let id = message.rpc_id();
+    let params = message.get("params").unwrap_or(&Value::Null);
+    let doc = params.get("textDocument").unwrap_or(&Value::Null);
+    let uri = doc.get("uri").and_then(Value::as_str).unwrap_or_default();
+
+    match method {
         "initialize" => {
             let rid = id.unwrap_or_else(|| "null".into());
             vec![format!(
@@ -95,19 +110,32 @@ pub fn handle_lsp_message(state: &mut LspState, msg: &str) -> Vec<String> {
             Vec::new()
         }
         "textDocument/didOpen" | "textDocument/didChange" => {
-            let uri = extract_json_str(msg, "uri").unwrap_or_default();
-            let text = extract_json_str(msg, "text").unwrap_or_default();
+            let change = if method == "textDocument/didOpen" {
+                doc
+            } else {
+                // Full sync sends complete snapshots. Only the last one remains current.
+                let Some(last) = params
+                    .get("contentChanges")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.last())
+                else {
+                    return Vec::new();
+                };
+                last
+            };
+            let Some(text) = change.get("text").and_then(Value::as_str) else {
+                return Vec::new();
+            };
             if !uri.is_empty() {
-                state.docs.insert(uri.clone(), text.clone());
-                vec![build_publish_diagnostics(&uri, &text)]
+                state.docs.insert(uri.to_owned(), text.to_owned());
+                vec![build_publish_diagnostics(uri, text)]
             } else {
                 Vec::new()
             }
         }
         "textDocument/codeLens" => {
             let rid = id.unwrap_or_else(|| "null".into());
-            let uri = extract_json_str(msg, "uri").unwrap_or_default();
-            let text = state.docs.get(&uri).cloned().unwrap_or_default();
+            let text = state.docs.get(uri).cloned().unwrap_or_default();
             let lenses = build_code_lenses(&text);
             vec![format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{}]}}",
@@ -117,9 +145,13 @@ pub fn handle_lsp_message(state: &mut LspState, msg: &str) -> Vec<String> {
         }
         "textDocument/hover" => {
             let rid = id.unwrap_or_else(|| "null".into());
-            let uri = extract_json_str(msg, "uri").unwrap_or_default();
-            let line = extract_json_uint(msg, "line").unwrap_or(0) as usize;
-            let text = state.docs.get(&uri).cloned().unwrap_or_default();
+            let line = params
+                .get("position")
+                .and_then(|p| p.get("line"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0) as usize;
+            let text = state.docs.get(uri).cloned().unwrap_or_default();
             if let Some(md) = build_hover_markdown(&text, line + 1) {
                 vec![format!(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}}}",
@@ -135,9 +167,8 @@ pub fn handle_lsp_message(state: &mut LspState, msg: &str) -> Vec<String> {
         }
         "textDocument/codeAction" => {
             let rid = id.unwrap_or_else(|| "null".into());
-            let uri = extract_json_str(msg, "uri").unwrap_or_default();
-            let text = state.docs.get(&uri).cloned().unwrap_or_default();
-            let actions = build_code_actions(&uri, &text);
+            let text = state.docs.get(uri).cloned().unwrap_or_default();
+            let actions = build_code_actions(uri, &text);
             vec![format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{}]}}",
                 rid,
@@ -386,66 +417,4 @@ fn collect_fn_lines(src: &str) -> BTreeMap<String, usize> {
         }
     }
     map
-}
-
-fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{}\"", key);
-    let pos = json.find(&pat)?;
-    let rest = &json[pos + pat.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = after[1..].chars();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            return Some(out);
-        }
-        if c == '\\' {
-            match chars.next()? {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                other => out.push(other),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    None
-}
-
-fn extract_json_raw_id(json: &str) -> Option<String> {
-    let pat = "\"id\"";
-    let pos = json.find(pat)?;
-    let rest = &json[pos + pat.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if after.starts_with('"') {
-        let s = extract_json_str(&json[pos..], "id")?;
-        return Some(esc(&s));
-    }
-    let num: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-')
-        .collect();
-    if num.is_empty() {
-        None
-    } else {
-        Some(num)
-    }
-}
-
-fn extract_json_uint(json: &str, key: &str) -> Option<u64> {
-    let pat = format!("\"{}\"", key);
-    let pos = json.find(&pat)?;
-    let rest = &json[pos + pat.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().ok()
 }

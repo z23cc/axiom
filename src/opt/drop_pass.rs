@@ -1,17 +1,9 @@
-//! Axiom v2.1 Interprocedural Compile-Time Deterministic MVS Auto-Drop & Ownership Transfer Pass (`drop_pass.rs`).
-//!
-//! Because Axiom enforces Mutable Value Semantics (exclusive `mut`, explicit `take` move semantics,
-//! compile-time `AFFINE_USE_AFTER_MOVE`, `MVS_MOVE_FROM_BORROW`, `MVS_BORROW_ESCAPE_RETURN`, and
-//! escape-proven `arena { ... }`), the compiler deterministically manages EVERY owned heap handle
-//! (`Vec`, `Vec<f64>`, `Vec<str>`, `Map`, `Map<str,u64>`, `Tensor`, `KvCache`, `Gguf`, `Channel`,
-//! `HttpRouter`, `Tokenizer`) across arbitrary multi-function call graphs with:
-//!   - **ZERO garbage collection**
-//!   - **ZERO lifetime annotations (`'a`)**
-//!   - **ZERO memory leaks** (both producer-created AND `take`-received AND callee-returned handles auto-drop!)
-//!   - **ZERO double-frees** (`take x` at a call site immediately disarms `x` in the caller!)
-//!   - **ZERO unnecessary copies** (`take x` transfers the raw pointer across function boundaries!)
+//! Insert reverse-order cleanup for native handles and user-defined Drop implementations.
+//! Direct moves disarm the caller's cleanup. Conditional escapes are conservative
+//! until ownership can be tracked separately on each control-flow edge.
 
 use crate::ast::*;
+use crate::stdlib::Resource;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,10 +13,8 @@ enum OwnedKind {
     StrMap,
     Channel,
     Tensor,
-    KvCache,
-    Gguf,
-    HttpRouter,
-    Tokenizer,
+    Native(Resource),
+    Custom(usize),
 }
 
 fn kind_from_type_name(n: &str) -> Option<OwnedKind> {
@@ -43,11 +33,7 @@ fn kind_from_type_name(n: &str) -> Option<OwnedKind> {
         "Map<str,u64>" | "Map<str, u64>" | "StrMap" => Some(OwnedKind::StrMap),
         "Channel" => Some(OwnedKind::Channel),
         "Tensor" => Some(OwnedKind::Tensor),
-        "KvCache" => Some(OwnedKind::KvCache),
-        "Gguf" => Some(OwnedKind::Gguf),
-        "HttpRouter" => Some(OwnedKind::HttpRouter),
-        "Tokenizer" => Some(OwnedKind::Tokenizer),
-        _ => None,
+        _ => Resource::named(n).map(OwnedKind::Native),
     }
 }
 
@@ -68,9 +54,24 @@ fn kind_from_type_expr(ty: &TypeExpr) -> Option<OwnedKind> {
 }
 
 struct InterprocInfo {
+    custom: Vec<String>,
+    interpreter: bool,
     fn_ret_owned: BTreeMap<String, OwnedKind>,
     fn_take_params: BTreeMap<String, Vec<bool>>,
     soa_ret_fns: BTreeSet<String>,
+}
+
+impl InterprocInfo {
+    fn custom_kind(&self, name: &str) -> Option<OwnedKind> {
+        self.custom
+            .iter()
+            .position(|n| n == name)
+            .map(OwnedKind::Custom)
+    }
+
+    fn owns(&self, kind: OwnedKind) -> bool {
+        !self.interpreter || matches!(kind, OwnedKind::Custom(_) | OwnedKind::Native(_))
+    }
 }
 
 fn infer_owned_ctor(
@@ -81,6 +82,9 @@ fn infer_owned_ctor(
     soa_ret_vars: &BTreeSet<String>,
     ip: &InterprocInfo,
 ) -> Option<OwnedKind> {
+    if let Expr::StructLit { name, .. } = val {
+        return ip.custom_kind(name);
+    }
     if let Expr::MethodCall {
         receiver, method, ..
     } = val
@@ -119,25 +123,17 @@ fn infer_owned_ctor(
             ("Map", "new_str") | ("StrMap", "new") => Some(OwnedKind::StrMap),
             ("Channel", "new") => Some(OwnedKind::Channel),
             ("Tensor", "zeros" | "fill" | "arange" | "load_gguf") => Some(OwnedKind::Tensor),
-            ("KvCache", "new") => Some(OwnedKind::KvCache),
-            ("Gguf", "new" | "open") => Some(OwnedKind::Gguf),
-            ("HttpRouter", "new") => Some(OwnedKind::HttpRouter),
-            ("Tokenizer", "new") => Some(OwnedKind::Tokenizer),
             (
                 r,
                 "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse"
                 | "linear_backward_w" | "quantize_q4" | "matmul_q4" | "transpose" | "silu" | "rope",
             ) if var_kinds.get(r) == Some(&OwnedKind::Tensor) => Some(OwnedKind::Tensor),
-            (r, "attend") if var_kinds.get(r) == Some(&OwnedKind::KvCache) => {
-                Some(OwnedKind::Tensor)
-            }
-            (r, "get_tensor") if var_kinds.get(r) == Some(&OwnedKind::Gguf) => {
-                Some(OwnedKind::Tensor)
-            }
-            (r, "encode") if var_kinds.get(r) == Some(&OwnedKind::Tokenizer) => {
-                Some(OwnedKind::Vec)
-            }
-            _ => None,
+            (r, method) => match var_kinds.get(r) {
+                Some(OwnedKind::Native(kind)) => {
+                    kind.owned_result(method).and_then(kind_from_type_name)
+                }
+                _ => Resource::constructor(r, method).map(OwnedKind::Native),
+            },
         };
     }
     if let Expr::Call { callee, .. } = val {
@@ -168,13 +164,32 @@ fn infer_owned_ctor(
 /// tracking interprocedural `take` ownership moves and returned heap handles.
 /// Returns `(auto_drops_inserted, ownership_moves_tracked)`.
 pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
+    lower_drops(m, false)
+}
+
+pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
+    let custom: Vec<_> = m
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Impl(im) if im.trait_name == "Drop" && im.type_params.is_empty() => {
+                Some(im.target_ty.clone())
+            }
+            _ => None,
+        })
+        .collect();
     let mut fn_ret_owned = BTreeMap::new();
     let mut fn_take_params = BTreeMap::new();
     let mut soa_ret_fns = BTreeSet::new();
 
     for item in &m.items {
         if let Item::Fn(f) = item {
-            if let Some(k) = kind_from_type_expr(&f.ret_ty) {
+            if let Some(k) = kind_from_type_expr(&f.ret_ty).or_else(|| {
+                custom
+                    .iter()
+                    .position(|n| matches!(&f.ret_ty, TypeExpr::Named(t) if t == n))
+                    .map(OwnedKind::Custom)
+            }) {
                 fn_ret_owned.insert(f.name.clone(), k);
             }
             if let TypeExpr::Named(n) = &f.ret_ty {
@@ -190,6 +205,8 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
     }
 
     let ip = InterprocInfo {
+        custom,
+        interpreter,
         fn_ret_owned,
         fn_take_params,
         soa_ret_fns,
@@ -203,6 +220,21 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
         match item {
             Item::Fn(f) if f.type_params.is_empty() => {
                 run_drop_pass_on_fn(f, &ip, &mut counter, &mut inserted, &mut moves_tracked);
+            }
+            Item::Test(t) => {
+                process_block(
+                    &mut t.body,
+                    false,
+                    &ip,
+                    &mut BTreeMap::new(),
+                    &mut BTreeMap::new(),
+                    &mut BTreeSet::new(),
+                    vec![],
+                    &[],
+                    &mut counter,
+                    &mut inserted,
+                    &mut moves_tracked,
+                );
             }
             Item::Impl(im) if im.type_params.is_empty() => {
                 for mf in &mut im.methods {
@@ -222,11 +254,14 @@ fn run_drop_pass_on_fn(
     inserted: &mut usize,
     moves_tracked: &mut usize,
 ) {
+    if ip.custom_kind(&f.ret_ty.display()).is_some() {
+        f.body.split_owner_returns(true);
+    }
     let mut var_kinds = BTreeMap::new();
     let mut chan_elem_kinds = BTreeMap::new();
     let mut initial_owned: Vec<(String, Span)> = Vec::new();
     for p in &f.params {
-        if let Some(k) = kind_from_type_expr(&p.ty) {
+        if let Some(k) = kind_from_type_expr(&p.ty).or_else(|| ip.custom_kind(&p.ty.display())) {
             var_kinds.insert(p.name.clone(), k);
             if let TypeExpr::Named(n) = &p.ty {
                 if let Some(ek) = chan_elem_owned_from_type_name(n) {
@@ -235,7 +270,7 @@ fn run_drop_pass_on_fn(
             }
             // `take` parameters transfer ownership into this function: callee MUST auto-drop them
             // unless callee moves them onward via `take` or returns them!
-            if p.mode == ParamMode::Take {
+            if p.mode == ParamMode::Take && ip.owns(k) {
                 initial_owned.push((p.name.clone(), p.span));
             }
         }
@@ -258,13 +293,15 @@ fn run_drop_pass_on_fn(
 }
 
 /// Collects variables that escape a block via aliasing, reassignment, `return`, tail value,
-/// struct/variant packing, `router.serve`, `spawn`/`parallel`, or conditional `take` inside sub-blocks.
+/// struct/variant packing, `spawn`/`parallel`, or conditional `take` inside sub-blocks.
 fn collect_escaped_in_block(
     blk: &Block,
     ip: &InterprocInfo,
     top_level: bool,
     escaped: &mut BTreeSet<String>,
 ) {
+    // A transfer on an exiting path cannot affect the live set after a join.
+    let top_level = top_level || block_always_terminates(blk);
     for s in &blk.stmts {
         match s {
             Stmt::Let { value, .. } => {
@@ -283,10 +320,9 @@ fn collect_escaped_in_block(
                 collect_escaped_in_expr(value, ip, !top_level, escaped);
             }
             Stmt::Return { value: Some(v), .. } => {
-                if let Expr::Var(vn, _) = v {
-                    escaped.insert(vn.clone());
-                }
-                collect_escaped_in_expr(v, ip, !top_level, escaped);
+                // A return transfers only on that path. process_block excludes the
+                // returned variable while keeping it live for other exits.
+                collect_escaped_in_expr(v, ip, false, escaped);
             }
             Stmt::ExprStmt { expr, .. } => {
                 collect_escaped_in_expr(expr, ip, !top_level, escaped);
@@ -335,8 +371,10 @@ fn collect_escaped_in_block(
         }
     }
     if let Some(t) = &blk.tail {
-        if let Expr::Var(vn, _) = t.as_ref() {
-            escaped.insert(vn.clone());
+        if !top_level {
+            if let Expr::Var(vn, _) = t.as_ref() {
+                escaped.insert(vn.clone());
+            }
         }
         collect_escaped_in_expr(t, ip, !top_level, escaped);
     }
@@ -355,7 +393,7 @@ fn collect_escaped_in_expr(
             args,
             ..
         } => {
-            if method == "serve" {
+            if method == "__drop" {
                 escaped.insert(receiver.clone());
             }
             for a in args {
@@ -363,6 +401,15 @@ fn collect_escaped_in_expr(
             }
         }
         Expr::Call { callee, args, .. } => {
+            if callee.ends_with("__drop") {
+                if let Some(CallArg {
+                    expr: Expr::Var(n, _),
+                    ..
+                }) = args.first()
+                {
+                    escaped.insert(n.clone());
+                }
+            }
             let takes = ip.fn_take_params.get(callee);
             for (idx, a) in args.iter().enumerate() {
                 let is_take = a.mode == ParamMode::Take
@@ -616,7 +663,26 @@ fn make_retain_stmt(var: &str, span: Span) -> Stmt {
     }
 }
 
-fn make_drop_stmt(var: &str, span: Span) -> Stmt {
+fn make_drop_stmt(
+    var: &str,
+    span: Span,
+    kinds: &BTreeMap<String, OwnedKind>,
+    ip: &InterprocInfo,
+) -> Stmt {
+    if let Some(OwnedKind::Custom(idx)) = kinds.get(var) {
+        return Stmt::ExprStmt {
+            expr: Expr::Call {
+                callee: format!("{}__drop", ip.custom[*idx]),
+                args: vec![CallArg {
+                    mode: ParamMode::Read,
+                    expr: Expr::Var(var.into(), span),
+                    span,
+                }],
+                span,
+            },
+            span,
+        };
+    }
     Stmt::ExprStmt {
         expr: Expr::MethodCall {
             receiver: var.to_string(),
@@ -637,6 +703,73 @@ fn expr_mentions_any(e: &Expr, names: &[(String, Span)]) -> bool {
     names.iter().any(|(n, _)| used.contains(n))
 }
 
+// Only descend into expressions here. The callback owns traversal of a block
+// and gets a fresh scope so that branch-local bindings never escape.
+fn visit_expr_blocks(expr: &mut Expr, visit: &mut impl FnMut(&mut Block)) {
+    match expr {
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            visit_expr_blocks(cond, visit);
+            visit(then_blk);
+            visit(else_blk);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            visit_expr_blocks(lhs, visit);
+            visit_expr_blocks(rhs, visit);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::TableIndex { key: expr, .. } => visit_expr_blocks(expr, visit),
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+            for a in args {
+                visit_expr_blocks(&mut a.expr, visit);
+            }
+        }
+        Expr::FormatStr { parts, .. } => {
+            for part in parts {
+                if let FormatPart::Expr(e) = part {
+                    visit_expr_blocks(e, visit);
+                }
+            }
+        }
+        Expr::VecLit { elems, .. } => {
+            for e in elems {
+                visit_expr_blocks(e, visit);
+            }
+        }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            for (_, e) in fields {
+                visit_expr_blocks(e, visit);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            visit_expr_blocks(scrutinee, visit);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    visit_expr_blocks(g, visit);
+                }
+                visit_expr_blocks(&mut arm.body, visit);
+            }
+        }
+        Expr::Handle { body, arms, .. } => {
+            visit_expr_blocks(body, visit);
+            for arm in arms {
+                visit_expr_blocks(&mut arm.body, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_block(
     blk: &mut Block,
@@ -654,6 +787,8 @@ fn process_block(
     let mut escaped = BTreeSet::new();
     collect_escaped_in_block(blk, ip, true, &mut escaped);
 
+    let ends_with_return = block_always_terminates(blk);
+    let mut outer_live = outer_live.to_vec();
     let orig = std::mem::take(&mut blk.stmts);
     let mut out = Vec::with_capacity(orig.len() + 4);
     let mut local_owned: Vec<(String, Span)> = Vec::new();
@@ -664,18 +799,93 @@ fn process_block(
         }
     }
 
-    let disarm_moved =
-        |e: &Expr, local_owned: &mut Vec<(String, Span)>, moves_tracked: &mut usize| {
-            let mut moved_now = BTreeSet::new();
-            collect_moved_in_expr(e, ip, &mut moved_now);
-            if !moved_now.is_empty() {
-                let before = local_owned.len();
-                local_owned.retain(|(vn, _)| !moved_now.contains(vn));
-                *moves_tracked += before - local_owned.len();
+    let disarm_moved = |e: &Expr,
+                        local_owned: &mut Vec<(String, Span)>,
+                        inherited: &mut Vec<(String, Span)>,
+                        moves_tracked: &mut usize| {
+        let mut moved_now = BTreeSet::new();
+        collect_moved_in_expr(e, ip, &mut moved_now);
+        if !moved_now.is_empty() {
+            for live in [local_owned, inherited] {
+                let before = live.len();
+                live.retain(|(vn, _)| !moved_now.contains(vn));
+                *moves_tracked += before - live.len();
             }
-        };
+        }
+    };
 
-    for mut stmt in orig {
+    let mut pending = orig.into_iter();
+    loop {
+        let mut nested = |body: &mut Block| {
+            let mut live = outer_live.to_vec();
+            live.extend(local_owned.iter().cloned());
+            process_block(
+                body,
+                in_arena,
+                ip,
+                &mut var_kinds.clone(),
+                &mut chan_elem_kinds.clone(),
+                &mut soa_ret_vars.clone(),
+                Vec::new(),
+                &live,
+                counter,
+                inserted,
+                moves_tracked,
+            );
+        };
+        let Some(mut stmt) = pending.next() else {
+            if let Some(tail) = &mut blk.tail {
+                visit_expr_blocks(tail, &mut nested);
+            }
+            break;
+        };
+        match &mut stmt {
+            Stmt::Let { value, .. }
+            | Stmt::ExprStmt { expr: value, .. }
+            | Stmt::Return {
+                value: Some(value), ..
+            }
+            | Stmt::Fail {
+                message: Some(value),
+                ..
+            } => visit_expr_blocks(value, &mut nested),
+            Stmt::Assign { target, value, .. } => {
+                if let LValue::TableField { key, .. } | LValue::Index { index: key, .. } = target {
+                    visit_expr_blocks(key, &mut nested);
+                }
+                visit_expr_blocks(value, &mut nested);
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                visit_expr_blocks(cond, &mut nested);
+                nested(then_blk);
+                if let Some(eb) = else_blk {
+                    nested(eb);
+                }
+            }
+            Stmt::While { cond, body, .. }
+            | Stmt::ForIn {
+                iter: cond, body, ..
+            } => {
+                visit_expr_blocks(cond, &mut nested);
+                nested(body);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            }
+            | Stmt::ParFor {
+                start, end, body, ..
+            } => {
+                visit_expr_blocks(start, &mut nested);
+                visit_expr_blocks(end, &mut nested);
+                nested(body);
+            }
+            _ => {}
+        }
         match &mut stmt {
             Stmt::Let {
                 name,
@@ -685,7 +895,7 @@ fn process_block(
                 ..
             } => {
                 // Disarm any handles moved via `take` while evaluating RHS before binding `name`!
-                disarm_moved(value, &mut local_owned, moves_tracked);
+                disarm_moved(value, &mut local_owned, &mut outer_live, moves_tracked);
                 if let Expr::Call { callee, .. } = value {
                     if ip.soa_ret_fns.contains(callee) {
                         soa_ret_vars.insert(name.clone());
@@ -715,23 +925,32 @@ fn process_block(
                     ip,
                 ) {
                     var_kinds.insert(name.clone(), kind);
-                    if !in_arena && !escaped.contains(name) && seen_names.insert(name.clone()) {
+                    if ip.owns(kind)
+                        && (!in_arena || matches!(kind, OwnedKind::Custom(_)))
+                        && !escaped.contains(name)
+                        && seen_names.insert(name.clone())
+                    {
                         local_owned.push((name.clone(), *span));
                     }
                 }
                 out.push(stmt);
             }
             Stmt::ExprStmt { expr, .. } => {
-                disarm_moved(expr, &mut local_owned, moves_tracked);
+                disarm_moved(expr, &mut local_owned, &mut outer_live, moves_tracked);
                 out.push(stmt);
             }
             Stmt::Assign { value, .. } => {
-                disarm_moved(value, &mut local_owned, moves_tracked);
+                disarm_moved(value, &mut local_owned, &mut outer_live, moves_tracked);
                 out.push(stmt);
             }
-            Stmt::Return { value, span } => {
+            Stmt::Return { value, span }
+            | Stmt::Fail {
+                message: value,
+                span,
+                ..
+            } => {
                 if let Some(rv) = value.as_ref() {
-                    disarm_moved(rv, &mut local_owned, moves_tracked);
+                    disarm_moved(rv, &mut local_owned, &mut outer_live, moves_tracked);
                 }
                 let ret_var = match value.as_ref() {
                     Some(Expr::Var(vn, _)) => Some(vn.clone()),
@@ -751,7 +970,11 @@ fn process_block(
                 }
                 if !to_drop.is_empty() {
                     if let Some(rv) = value.as_ref() {
-                        if expr_mentions_any(rv, &to_drop) {
+                        if expr_mentions_any(rv, &to_drop)
+                            || to_drop.iter().any(|(v, _)| {
+                                matches!(var_kinds.get(v), Some(OwnedKind::Custom(_)))
+                            })
+                        {
                             *counter += 1;
                             let tmp = format!("__ax_drop_ret_{}", *counter);
                             let s = *span;
@@ -764,7 +987,7 @@ fn process_block(
                                 span: s,
                             });
                             for (vn, sp) in &to_drop {
-                                out.push(make_drop_stmt(vn, *sp));
+                                out.push(make_drop_stmt(vn, *sp, var_kinds, ip));
                                 *inserted += 1;
                             }
                             *value = Some(Expr::Var(tmp, s));
@@ -773,75 +996,10 @@ fn process_block(
                         }
                     }
                     for (vn, sp) in &to_drop {
-                        out.push(make_drop_stmt(vn, *sp));
+                        out.push(make_drop_stmt(vn, *sp, var_kinds, ip));
                         *inserted += 1;
                     }
                 }
-                out.push(stmt);
-            }
-            Stmt::If {
-                then_blk, else_blk, ..
-            } => {
-                let mut combined = outer_live.to_vec();
-                combined.extend(local_owned.iter().cloned());
-                let mut vk1 = var_kinds.clone();
-                let mut ck1 = chan_elem_kinds.clone();
-                let mut sr1 = soa_ret_vars.clone();
-                process_block(
-                    then_blk,
-                    in_arena,
-                    ip,
-                    &mut vk1,
-                    &mut ck1,
-                    &mut sr1,
-                    Vec::new(),
-                    &combined,
-                    counter,
-                    inserted,
-                    moves_tracked,
-                );
-                if let Some(eb) = else_blk {
-                    let mut vk2 = var_kinds.clone();
-                    let mut ck2 = chan_elem_kinds.clone();
-                    let mut sr2 = soa_ret_vars.clone();
-                    process_block(
-                        eb,
-                        in_arena,
-                        ip,
-                        &mut vk2,
-                        &mut ck2,
-                        &mut sr2,
-                        Vec::new(),
-                        &combined,
-                        counter,
-                        inserted,
-                        moves_tracked,
-                    );
-                }
-                out.push(stmt);
-            }
-            Stmt::While { body, .. }
-            | Stmt::ForRange { body, .. }
-            | Stmt::ForIn { body, .. }
-            | Stmt::ParFor { body, .. } => {
-                let mut combined = outer_live.to_vec();
-                combined.extend(local_owned.iter().cloned());
-                let mut vkb = var_kinds.clone();
-                let mut ckb = chan_elem_kinds.clone();
-                let mut srb = soa_ret_vars.clone();
-                process_block(
-                    body,
-                    in_arena,
-                    ip,
-                    &mut vkb,
-                    &mut ckb,
-                    &mut srb,
-                    Vec::new(),
-                    &combined,
-                    counter,
-                    inserted,
-                    moves_tracked,
-                );
                 out.push(stmt);
             }
             Stmt::Spawn { body, span } => {
@@ -858,7 +1016,7 @@ fn process_block(
                 collect_all_vars_in_block(body, &mut used_in_spawn);
                 let mut spawn_initial_owned: Vec<(String, Span)> = Vec::new();
                 for vn in &used_in_spawn {
-                    if var_kinds.get(vn) == Some(&OwnedKind::Channel) {
+                    if !ip.interpreter && var_kinds.get(vn) == Some(&OwnedKind::Channel) {
                         out.push(make_retain_stmt(vn, *span));
                         spawn_initial_owned.push((vn.clone(), *span));
                     }
@@ -909,10 +1067,10 @@ fn process_block(
 
     // Normal scope exit: disarm any handle moved via `take` in the tail expression,
     // then drop remaining live `local_owned` in reverse LIFO order!
-    let ends_with_return = matches!(out.last(), Some(Stmt::Return { .. } | Stmt::Fail { .. }));
+
     if !local_owned.is_empty() && !ends_with_return {
         if let Some(tail_expr) = blk.tail.as_ref() {
-            disarm_moved(tail_expr, &mut local_owned, moves_tracked);
+            disarm_moved(tail_expr, &mut local_owned, &mut outer_live, moves_tracked);
             // If tail directly returns a handle variable, do not drop it (ownership transfers to caller)
             if let Expr::Var(vn, _) = tail_expr.as_ref() {
                 local_owned.retain(|(n, _)| n != vn);
@@ -920,7 +1078,11 @@ fn process_block(
         }
         if !local_owned.is_empty() {
             if let Some(tail_expr) = blk.tail.as_ref() {
-                if expr_mentions_any(tail_expr, &local_owned) {
+                if expr_mentions_any(tail_expr, &local_owned)
+                    || local_owned
+                        .iter()
+                        .any(|(v, _)| matches!(var_kinds.get(v), Some(OwnedKind::Custom(_))))
+                {
                     *counter += 1;
                     let tmp = format!("__ax_drop_tail_{}", *counter);
                     let s = blk.span;
@@ -933,19 +1095,19 @@ fn process_block(
                         span: s,
                     });
                     for (vn, sp) in local_owned.iter().rev() {
-                        out.push(make_drop_stmt(vn, *sp));
+                        out.push(make_drop_stmt(vn, *sp, var_kinds, ip));
                         *inserted += 1;
                     }
                     blk.tail = Some(Box::new(Expr::Var(tmp, s)));
                 } else {
                     for (vn, sp) in local_owned.iter().rev() {
-                        out.push(make_drop_stmt(vn, *sp));
+                        out.push(make_drop_stmt(vn, *sp, var_kinds, ip));
                         *inserted += 1;
                     }
                 }
             } else {
                 for (vn, sp) in local_owned.iter().rev() {
-                    out.push(make_drop_stmt(vn, *sp));
+                    out.push(make_drop_stmt(vn, *sp, var_kinds, ip));
                     *inserted += 1;
                 }
             }

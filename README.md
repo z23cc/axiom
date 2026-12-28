@@ -5,11 +5,41 @@
 
 > **Human writes the Axioms (Intent, Boundaries, Policies). AI writes the Implementation. The Compiler Proves, Repairs, Splits & Accelerates the Rest.**
 
-**Axiom** is an **AI-native, proof-carrying, Systems-Velocity Full SSA-Direct ARM64/x86_64 Machine Codegen (Explicit Wrapping Arithmetic `+%`/`-%`/`*%` + LLVM Range Overflow Elision, Inline `AxVec` Memory Layout on LLVM & SSA-Direct + Pruned SSA Alpha-Renaming, Branchless If-Conversion `Select` → ARM64 `CSEL`/x86_64 `CMOV`, Hardware IEEE 802.3 `CRC32B` Loop-Idiom Recognition [`0.94 ms` vs `clang -O3` `1.77 ms` = `1.88×` faster!], Bounds-Hoisted Direct NEON/SSE2 `Vec` SIMD Loops, Cache-Line-Packed 16-Byte Flat `AxMap`, Single-Pass RFC-8259 `Json.parse` Document Parser + Zero-Malloc Fast Scanner, Poletto–Sarkar Register Spilling & IEEE-754 `f64` Codegen, Zero-Miscompilation 4-Way Differential Compiler Fuzzer `axiom diff-fuzz`, `pub`/`priv` Module Encapsulation + Zero-Cost Capturing Closures + Multi-Package `axiom.toml` `[dependencies]`, `kqueue`/`epoll` Non-Blocking Async HTTP Event-Loop Reactor `serve_async`, `AXDBG01` Source-Line Debug Maps, Function-Level CSG Incremental Multi-Core JIT `155 µs` + Resident `axiomd`, Compiler-Emitted Executable `AutoPatch`es, Spec-First `axiom repo-map`, Z3-Verified `axiom superopt`, Real OS Pthread Concurrent Ownership, Native Q4_0 GGUF KV + BPE `Tokenizer`, and Self-Certifying Fixed-Point Self-Hosting) programming language** (v3.2.0 "Systems-Velocity Singularity") designed for **1,000× faster compilation, 1,000× faster execution, and 1,000× higher AI-agent productivity**. Zero external Rust crate dependencies — built on pure Rust stdlib + multi-core concurrent Z3 daemon pool with disk theorem cache, **reaching `~1.19×` geomean of `clang -O3` across 9 general-purpose systems microbenchmarks (Hashing, Bitwise & Table CRC32, HeapSort, HashMap, JSON, Binary Search, Vec SIMD) in BOTH LLVM AOT and Zero-LLVM `--jit` while compiling `62×–88×` faster than `clang -O3` / `rustc -O`**, and verified by a **self-certifying 3-target fixed-point self-hosted compiler** (`SHA-256(stage2.ll) == SHA-256(stage3.ll)`, **102/102 tests passing**).
+**Axiom** is an **AI-native, proof-carrying, Systems-Velocity SSA-Direct ARM64/x86_64 Machine Codegen (Explicit Wrapping Arithmetic `+%`/`-%`/`*%` + LLVM Range Overflow Elision, Inline `AxVec` Memory Layout on LLVM & SSA-Direct + Pruned SSA Alpha-Renaming, Branchless If-Conversion `Select` → ARM64 `CSEL`/x86_64 `CMOV`, Hardware IEEE 802.3 `CRC32B` Loop-Idiom Recognition [`0.94 ms` vs `clang -O3` `1.77 ms` = `1.88×` faster!], Bounds-Hoisted Direct NEON/SSE2 `Vec` SIMD Loops, Cache-Line-Packed 16-Byte Flat `AxMap`, Single-Pass RFC-8259 `Json.parse` Document Parser + Zero-Malloc Fast Scanner, Poletto–Sarkar Register Spilling & IEEE-754 `f64` Codegen, Zero-Miscompilation 4-Way Differential Compiler Fuzzer `axiom diff-fuzz`, `pub`/`priv` Module Encapsulation + Zero-Cost Capturing Closures + Multi-Package `axiom.toml` `[dependencies]`, `kqueue`/`epoll` Non-Blocking Async HTTP Event-Loop Reactor `serve_async`, `AXDBG01` Source-Line Debug Maps, Function-Level CSG Incremental Multi-Core JIT `155 µs` + Resident `axiomd`, Compiler-Emitted Executable `AutoPatch`es, Spec-First `axiom repo-map`, Z3-Verified `axiom superopt`, Real OS Pthread Concurrent Ownership, Native Q4_0 GGUF KV + BPE `Tokenizer`, and Self-Certifying Fixed-Point Self-Hosting) programming language** (v3.2.0 "Systems-Velocity Singularity") designed for **1,000× faster compilation, 1,000× faster execution, and 1,000× higher AI-agent productivity**. Built with Rust, ed25519-dalek for signed certificates, Serde for certificate JSON and a concurrent Z3 daemon pool with disk theorem cache, **reaching `~1.19×` geomean of `clang -O3` across 9 general-purpose systems microbenchmarks (Hashing, Bitwise & Table CRC32, HeapSort, HashMap, JSON, Binary Search, Vec SIMD) in BOTH LLVM AOT and Zero-LLVM `--jit` while compiling `62×–88×` faster than `clang -O3` / `rustc -O`**, and verified by a **self-certifying 3-target fixed-point self-hosted compiler** (`SHA-256(stage2.ll) == SHA-256(stage3.ll)`).
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
 ---
+
+## Verification policy
+
+`check` and `check --incremental` report unsupported proofs as `FALLBACK_SIM` and exit with code 2. The interpreter can run such programs and enforce runtime contracts. Native builds, JIT execution and shipping require resolved verification obligations. Functions without obligations are listed as `UNCHECKED`. A failed proof stops execution.
+
+`run --db` requires the interpreter and reports database initialization and write errors before printing a successful result.
+
+## Ownership and native execution
+
+A concrete struct can implement `Drop`. The compiler checks the destructor signature and effects, evaluates the return value, and inserts cleanup in reverse order for owned locals and `take` parameters. Moving a value with `take` transfers cleanup to the receiver. A conditional branch that moves an outer Drop owner must exit explicitly. When a function returns one of two owners through a tail `if`, each branch releases the unused owner. The checker rejects Drop owners stored inside struct fields (`DROP_FIELD`) and conditional transfers that would require cleanup after a join (`DROP_CONDITIONAL_MOVE`).
+
+```axiom
+module resources
+import std_ffi;
+
+struct Guard { id: u64 }
+impl Drop for Guard {
+    fn drop(self) uses { Console } { Console.print("released", self.id); }
+}
+fn consume(take b: OwnedBuffer) -> u64 uses { Ffi } { b.size }
+fn main() -> u64 uses { Console, Ffi } {
+    let g = Guard { id: 20 };
+    let b = alloc_buffer(41);
+    consume(take b)
+}
+```
+
+`std_ffi` wraps `malloc` and `free` in `OwnedBuffer`. Its `Ptr` is opaque. Foreign code must honor the declared C ABI and pointer lifetime. Use the interpreter or LLVM native builds for this example. Direct JIT does not resolve these extern declarations.
+
+LLVM, ARM64 and x86_64 consume verified `SsaFn` graphs for eligible functions. Scalar replacement covers read-only arguments and local structs with one to four scalar fields, variants with zero or one `u64` payload, and unguarded matches. Runtime calls include operations on `Map<u64,u64>` and `Time`. The AST emitters still handle unsupported functions, including nested aggregates, multi-register aggregate returns and guarded matches.
 
 ## Core Capabilities
 
@@ -58,10 +88,10 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
   - **Statically Checked Trait Bounds (`fn score<T: Area + Scale>(x: T, k: u64) -> u64`)**: Tier 0 verifies every method call inside a generic body against declared trait bounds (`TRAIT_BOUND_MISSING_METHOD`) and validates every monomorphized call site (`TRAIT_BOUND_NOT_SATISFIED`) with zero runtime vtables or heap boxing across Interpreter, LLVM, ARM64 JIT, and x86_64 JIT.
   - **Generic `impl<T>` Blocks & Generic Functions Over Generic ADTs**: Write `impl<T> Option<T> { fn is_some(self) -> bool ... fn unwrap_or(self, fallback: T) -> T ... }`, `impl<T, E> Result<T, E>`, `impl<T> Area for Box<T>`, and generic functions over parameterized ADTs (`fn unwrap_generic<T>(o: Option<T>, fallback: T) -> T`), automatically monomorphized at every concrete instantiation.
 - **Zero-Copy Interprocedural MVS `take` Ownership Moves & Nested-Struct Cross-Function SoA `Vec<Struct>` (`src/opt/drop_pass.rs`, `src/opt/soa_vec.rs`, `src/verify/check.rs`)**:
-  - **Interprocedural Move Semantics (ZERO Lifetimes, ZERO GC, ZERO Copies, ZERO Leaks)**: Pass heap handles (`Vec`, `Map`, `Tensor`, `KvCache`, `Gguf`, `Tokenizer`, `Vec<Struct>`) by read borrow (`v: Vec`), exclusive mutable borrow (`mut v: Vec`), or zero-copy ownership move (`take v: Vec`), and return owned handles across functions (`-> Vec`, `-> Tensor`). Tier 0 statically enforces `AFFINE_USE_AFTER_MOVE` (including method calls & indexing after `take`), `MVS_MOVE_FROM_BORROW`, and `MVS_BORROW_ESCAPE_RETURN`, while `drop_pass.rs` automatically disarms moved locals and drops owned parameters/returns (**10,000 cross-fn moved `Vec`+`Tensor` handles in `1.90 ms`, `Mem.live_allocs()` delta == `0`**!).
+  - **Interprocedural Move Semantics**: Pass heap handles (`Vec`, `Map`, `Tensor`, `KvCache`, `Gguf`, `Tokenizer`, `Vec<Struct>`) by read borrow (`v: Vec`), exclusive mutable borrow (`mut v: Vec`), or zero-copy ownership move (`take v: Vec`), and return owned handles across functions (`-> Vec`, `-> Tensor`). Tier 0 statically enforces `AFFINE_USE_AFTER_MOVE` (including method calls & indexing after `take`), `MVS_MOVE_FROM_BORROW`, and `MVS_BORROW_ESCAPE_RETURN`, while `drop_pass.rs` automatically disarms moved locals and drops owned parameters/returns (**10,000 cross-fn moved `Vec`+`Tensor` handles in `1.90 ms`, `Mem.live_allocs()` delta == `0`**!).
   - **Nested-Struct Cross-Function Data-Oriented SoA `Vec<Struct>` (`src/opt/soa_vec.rs`)**: Recursively flattens nested structs (`struct Vec2 { x: f64, y: f64 }; struct Particle { id: u64, pos: Vec2, mass: f64 }`) into contiguous per-leaf column vectors (`id`, `pos__x`, `pos__y`, `mass`), eliminates struct materialization in `for p in ps` (unlocking automatic ARM64 NEON / x86_64 SSE2 vectorization!), supports nested column projection (`ps[0].pos.y`), and passes/returns `Vec<Particle>` across functions via read-borrow, `mut`, `take`, and synthesized `__SoaVec_Particle` returns (**4,000 column Vecs across 1,000 cross-fn round-trips in `205.5 µs`, `0` leaks**!).
-- **Zero-Leak Compile-Time Deterministic MVS Auto-Drop & TLS Allocator Telemetry (`src/opt/drop_pass.rs`, `runtime/axiom_silicon.m`, `axiom_portable.c`)**:
-  - **Deterministic LIFO Auto-Drop (ZERO GC, ZERO Lifetimes, ZERO Memory Leaks)**: Compile-time escape analysis inserts exact LIFO destructors (`__drop()`) for every heap-allocated `Vec`, `Vec<f64>`, `Vec<str>`, `Map`, `StrMap`, `Channel`, `Tensor`, `KvCache`, `Gguf`, `HttpRouter`, and `Tokenizer` across scopes, loop iterations, and early returns — verified via zero-contention thread-local `Mem.live_allocs()` / `Mem.freed_allocs()` (**30,000 heap objects across 10,000 iterations in `4.368 ms`, `Mem.live_allocs()` delta == `0`** across BOTH LLVM Native AND Zero-LLVM `--jit`!).
+- **MVS Auto-Drop & TLS Allocator Telemetry (`src/opt/drop_pass.rs`, `runtime/axiom_core.c`)**:
+  - **LIFO Auto-Drop**: Compile-time escape analysis inserts destructors for owned `Vec`, `Vec<f64>`, `Vec<str>`, `Map`, `StrMap`, `Channel`, `Tensor`, `KvCache`, `Gguf`, `HttpRouter`, and `Tokenizer` across scopes, loop iterations, and early returns — verified via zero-contention thread-local `Mem.live_allocs()` / `Mem.freed_allocs()` (**30,000 heap objects across 10,000 iterations in `4.368 ms`, `Mem.live_allocs()` delta == `0`** across BOTH LLVM Native AND Zero-LLVM `--jit`!).
   - **MVS-Safe GGUF Ownership & Thread-Safe Metal 3 Caching**: `Gguf` clones owned tensors on `add_tensor`/`add_q4_tensor`/`get_tensor` for 100% double-free safety, and Metal 3 PSO/Q4 caches are mutex-protected for race-free multi-threaded execution.
 - **True Generic Data Types (`Pair<A,B>`, `Option<T>`, `Result<T,E>`), Data-Oriented SoA `Vec<Struct>` & Collision-Free `mod::sym` Namespaces (`src/opt/generic_types.rs`, `src/frontend/namespaces.rs`)**:
   - **Zero-Cost Monomorphized Generic Structs & Enums**: Define `struct Pair<A, B>`, `enum Option<T>`, `enum Result<T, E>` (including nested generics `Box<Option<u64>>`), with full Tier 0 exhaustive `match` checking (`MATCH_NON_EXHAUSTIVE`), Z3 formal verification, and zero-overhead monomorphization across Interpreter, LLVM, ARM64 JIT, and x86_64 JIT.
@@ -88,7 +118,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
   - **Autonomous `axiom ship <spec.ax> -o <bin>` (MCP `axiom_ship`)**: Runs Auto-Fix → Spec Synth → Tier 0 + Z3 Safety & Termination → In-Process `--jit` Concolic Fuzzing (`108M exec/s`) + **Automatic Fuzz-Heal Guard Repair** (heals hidden `x == 1337` bugs under Axiom Lock!) → Tests → Native Build → SHA-256 `AXCERT01` Proof Certificate + Offline Self-Check in **`12.09 ms`**!
   - **Whole-Repo `axiom impact <dir> <symbol>` (MCP `axiom_impact`)**: Scans all `.ax` files to compute direct & transitive callers, affected files, affected Z3 theorems, affected `test` blocks, and capability blast radius — cutting AI context by **`99.6%`** (`~44 / 11,562` tokens across 31 files)!
 - **Self-Certifying Fixed-Point Self-Hosted Compiler (`bootstrap/axiomc_self.ax`)**:
-  - Emits **self-certified Proof-Carrying Mach-O & ELF64 binaries (`--arm64-cert` / `--x86_64-cert`, ZERO Rust, ZERO LLVM!)** carrying genuine SHA-256 `AXCERT01` certificates verified as `✓ VALID` by `axiom verify-bin`, plus compiles `[a, b, c]` Vec literals, `v[i]` indexing, and `arena { ... }` natively — preserving **100% bit-for-bit fixed-point convergence** across 22 SoA tables, 113 functions, 32,965 tokens, and 772,968 bytes of LLVM IR (`SHA-256(stage2.ll) == SHA-256(stage3.ll)` in **`1,513 ms`**)!
+  - Self-hosted `--arm64-cert` and `--x86_64-cert` emit unsigned `AXCERT01` records. Use `axiom verify-bin <binary> --integrity-only` to check their checksums.
 - **Zero-Copy Metal 3 GPU `Tensor`, Native GGUF v3 & Autoregressive `KvCache` (`runtime/axiom_silicon.m`, `axiom_portable.c`)**:
   - **Zero-Copy Metal 3 `simdgroup_float8x8` `Tensor.matmul` & GPU `add`/`gelu`**: Programmable 16KB page-aligned `Tensor` operations automatically dispatch zero-copy (`newBufferWithBytesNoCopy`) onto Apple Silicon Metal 3 GPU — **`Tensor.matmul(2048×2048)` FP32 in `4.071 ms` (`4.22 TFLOPS` end-to-end)**, **`256×256` in `0.233 ms`**, **20-step Autograd SGD in `0.263 ms`**, running identically across Interpreter, LLVM Native, and Zero-LLVM `--jit`!
   - **16-Row Vectorized `half4` Metal 3 Q4_0 4-Bit LLM Decode (`Gpu.gemv_q4_f16`)**: 4 rows/simdgroup sharing `8× half4` X loads in registers — **`16384×16384` (151 MB) in `0.449 ms` (`336.4 GB/s`, 2.71× faster than v1.7!)**, **`16384×8192` (75.5 MB = 70B FFN) in `0.291 ms` (`259.0 GB/s`)**!
@@ -98,7 +128,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
   - **Multi-Route Native POSIX `HttpRouter` (`HttpRouter.new`/`route`/`serve`)**: Zero-dependency `AF_INET` multi-route HTTP/1.1 server with ephemeral port `0`, exact path dispatch, `200 OK`/`404 Not Found`, and Zero-Trust `Tainted<str>` client reads.
   - **Zero-Cost String Interpolation (`f"tier={x}, ok={flag}"`) & `match` Variable Binding + `if` Guards**: Type-safe `f"..."` interpolation enforcing `INFO_FLOW_SECRET_LEAK` and `Tainted` propagation, plus `match x { v if v >= 90 => ... }` across Interpreter, LLVM, ARM64 JIT, and x86_64 JIT!
 - **Proof-Carrying Native Binaries (`--cert` / `axiom verify-bin`) & Autonomous AI Verification Loop (`axiom verify-loop` / MCP `axiom_verify_loop`) (`src/ai/cert.rs`)**:
-  - **Tamper-Evident Proof-Carrying Executables**: `axiom build <file.ax> --cert` embeds a SHA-256-sealed Proof Certificate (`AXCERT01`) at the tail of Mach-O or ELF64 executables without breaking Apple Silicon `LC_CODE_SIGNATURE` or Linux `PT_LOAD`. `axiom verify-bin <binary>` verifies binary integrity, CSG Merkle root, capability whitelist, and Z3 proofs offline in **`0.436 ms`** (catching 1-bit tampering as `BINARY_TAMPERED` or `CERT_TAMPERED`!).
+  - **Signed native binaries** use `axiom build <file.ax> --cert --sign-key seed.bin` and `axiom verify-bin <binary> --trusted-key public.bin`. The Ed25519 signature authenticates the binary digest and the compiler’s report. Check the per-function Tier 1 results separately. [Certificate format and trust policy](docs/certificates.md).
   - **Single-Call Autonomous AI Verification Loop (`axiom verify-loop` / MCP `axiom_verify_loop`)**: Runs Auto-Fix → Spec Synth (`?synth`) → Tier 0 → Multi-Core Z3 → Embedded Tests → `--jit` Concolic Fuzzing (100K+ execs) → AI Performance Oracle → Proof Certificate Metadata in **one call (`53 ms`)**!
 - **Full Cross-Platform Linux x86_64 `--jit` Parity (`src/backend/codegen_x86_64.rs`)**:
   - Register-flattened `struct` (`RAX`/`RDX`/`RCX`/`R8`), payload `enum`/`match` with `Pattern::Bind` & `if` guards, direct-mapped 2048-slot L1 `@memo` hardware cache, `arena`, `f"..."`, `GGUF`/`KvCache`/`HttpRouter`, and SSE2 `f64` — verified live on **Linux x86_64 `ubuntu-latest` CI** alongside Apple Silicon `macos-latest`!
@@ -190,11 +220,14 @@ src/
 ├── verify/                    # Tier 0 static safety checker, persistent Z3 daemon pool (`z3_pool.rs`), Tier 1 Z3 SMT verifier, CSG, incremental cache
 ├── opt/                       # True SSA Middle-End IR (`ssa.rs`), concurrent pthread & `Channel<Struct>` lowering (`concurrent.rs`), generic ADT & `impl<T>` monomorphization (`generic_types.rs`), nested-struct cross-fn SoA `Vec<Struct>` (`soa_vec.rs`), interprocedural MVS `take` & auto-drop (`drop_pass.rs`), trait-bounded specialization (`mono.rs`), E-Graph + Z3 closed-form synthesis (`egraph.rs`)
 ├── backend/                   # SSA-Direct 3-op ARM64 (`codegen_ssa_arm64.rs`) & x86_64 (`codegen_ssa_x86_64.rs`) + 4× unrolling, CSG incremental multi-core JIT + `axiomd` daemon (`inc_jit.rs`), shared Linear-Scan regalloc (`regalloc.rs`), direct ARM64 Mach-O (`codegen_arm64.rs`) & Linux x86_64 ELF64/JIT (`codegen_x86_64.rs`), LLVM native SoA, `@gpu fn` -> Metal MSL, Wasm 1.0, multi-tier splitter
+├── stdlib/                    # Opaque resource types, interpreter dispatch and std_ffi.ax
 ├── runtime/                   # Deterministic Virtual World interpreter, Tier 2 simulator, SQLite store, HTTP/RPC server
 ├── ai/                        # Agent Compiler Protocol (ACP/MCP), Zero-Miscompilation Differential Fuzzer (`diff_fuzz.rs`), `AXDBG01` Debug Maps (`debug_map.rs`), AI v3.0 AutoPatch + Spec-First `repo-map` + Z3 `superopt` (`superopt.rs`), transactional AST patcher, CEGIS auto-fix, perf oracle, cross-language migrator & package sandbox (`migrate.rs`), Web Studio
 ├── bench/                     # 5-part performance suite & objective Axiom vs Rust+SQL+TS vs TypeScript comparison
 └── util/                      # Zero-dependency JSON & FIPS 180-4 SHA-256 helpers
 runtime/
+├── axiom_core.c / .h          # Shared runtime, CPU implementations and platform ABI
+├── axiom_events.h             # kqueue / epoll event adapters
 ├── axiom_silicon.m            # Apple Silicon Metal GPU zero-copy Unified Memory + 16-way GCD SIMD runtime
 └── axiom_portable.c           # Portable C fallback runtime for Linux / non-macOS targets
 bootstrap/                     # Fixed-point self-hosting compiler (`axiomc_self.ax`) + modular 5-file Stage-1 (`axiomc.ax`)
@@ -235,13 +268,13 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 | **Apple M5 Max 8-Row/TG `half4` Metal 3 Q4_0 LLM Decode & User `Tensor.matmul_q4`** | `16384×16384` (151 MB): **`0.425 ms`** (**355.7 GB/s** peak kernel!) \| Programmable User `Tensor.matmul_q4(4096×4096)`: **`0.229 ms`** end-to-end! |
 | **Full `v19_apex_singularity.ax` in Zero-LLVM `MAP_JIT`** | **`0.723 ms` compile** + **`574 µs` exec** (**`1.370 ms` total**, 762 insns, `simd-loops=1`): Multi-Tensor GGUF + Q4_0 `matmul_q4` + `rope`/`silu`/`argmax` + `[a,b,c]` + NEON SIMD + Z3 `decreases` + Parameterized HTTP `GET`/`POST`! |
 | **Zero-LLVM `--jit` ARM64 NEON `LDP Q2, Q3` 10M-Elem `Vec` Streaming** | **`0.085 ms` (`85 µs`) JIT compile** \| 2M push + 10M NEON sums: **`4.92 ms`** vs `13.71 ms` scalar `v.get(i)` (**~7.3× faster sum loop**, ZERO FFI calls!) \| 10M XOR 4× NEON: **`9.63 ms`** (`0.96 ns/iter`, `0.207 ms` compile) |
-| **One-Command `axiom ship --fast` (Auto-Heal Bug → Certified Native Binary)** | Buggy `x == 1337` spec → Z3 catch → Autonomous Fuzz-Heal → 50K-iter `--jit` fuzz (`108M exec/s`) → Direct ARM64 Mach-O → `AXCERT01` Verified (`66 µs`): **`12.09 ms` total!** |
+| **One-Command `axiom ship --fast` (Auto-Heal Bug → Native Binary)** | Buggy `x == 1337` spec → Z3 catch → Autonomous Fuzz-Heal → 50K-iter `--jit` fuzz (`108M exec/s`) → Direct ARM64 Mach-O → `AXCERT01` checksum (`66 µs`): **`12.09 ms` total!** |
 | **Whole-Repo Semantic Impact Analyzer (`axiom impact examples/ countdown_sum`)** | Scanned **31 files / 111 symbols** → exact callers, affected Z3 theorems, tests & effects in **`~44 / 11,562` tokens (`99.6%` saved!)** |
-| **Self-Certifying Fixed-Point Bootstrap (`axiom bootstrap`, v1.9)** | `stage2.ll == stage3.ll` **100% bit-for-bit identical** (22 SoA tables, 113 fns, 32,965 tokens, 772.9 KB IR in **`1,513 ms`**) + `--arm64-cert` / `--x86_64-cert` verified `✓ VALID` by `axiom verify-bin`! |
+| **Self-Certifying Fixed-Point Bootstrap (`axiom bootstrap`, v1.9)** | `stage2.ll == stage3.ll` **100% bit-for-bit identical** (22 SoA tables, 113 fns, 32,965 tokens, 772.9 KB IR in **`1,513 ms`**) + `--arm64-cert` / `--x86_64-cert` checked with `axiom verify-bin --integrity-only`. |
 | **Multi-Core Z3 Daemon Pool + Full Test Suite** | Parallel `std::thread::scope` + `RwLock` SHA-256 + disk theorem cache: all **69 tests in `2.61 s`**! |
 | **Zero-Copy Metal 3 `simdgroup_float8x8` Programmable `Tensor.matmul`** | `2048×2048` FP32: **`4.071 ms`** (**4.22 TFLOPS** end-to-end on user `Tensor`!) \| `256×256`: **`0.233 ms`** \| 20-step Autograd SGD: **`0.263 ms`** |
 | **Escape-Proven O(1) Bump `arena { ... }` (1,000 iterations, 32.77 MB reclaimed)** | **`0.061 ms` JIT compile** + **`216.9 µs` total execution (`0.217 µs/iter`)**, ZERO GC, ZERO lifetimes, compile-time `ARENA_ESCAPE_VIOLATION` proof! |
-| **Proof-Carrying Native Binary Verification (`axiom verify-bin <bin>`)** | **`0.436 ms`** offline verification of `163,952 B` Mach-O binary SHA-256 + CSG Merkle root + Z3 proofs + capability whitelist (ZERO source files!) |
+| **Legacy binary integrity check** | Historical `AXCERT01` checksum time of `0.436 ms` for a 163,952-byte binary. Ed25519 verification was not measured here. |
 | **Autonomous AI Verification Loop (`axiom verify-loop`, 100K JIT fuzz + Z3 + tests)** | Full closed-loop verification on `v18_transcendence.ax` (Auto-Fix + Tier 0 + Z3 + Tests + 100,019 JIT fuzz execs + Oracle): **`53 ms`** |
 | **Full `v18_transcendence.ax` Showcase in Zero-LLVM `MAP_JIT`** | **`0.535 ms` compile** (3.44× faster in v1.9! 861 insns, ZERO LLVM/clang/ld!) running `comptime`, `trait`/`impl`, `match` guards, O(1) `arena`, Metal 3 `Tensor.matmul`, GGUF v3, `KvCache`, `half4` Q4_0 & `f"..."` |
 | **In-Process `--jit` Concolic Fuzzer (`axiom fuzz --iters 5000000`)** | **5,000,144 iterations in `21.43 ms`** = **`233.3 MILLION execs/sec`** (zero-disk ARM64 `MAP_JIT`, auto delta-shrinking + regression test gen!) |
@@ -320,19 +353,19 @@ cargo run --release -- build examples/v20_foundation_singularity.ax -o /tmp/v20_
 cargo run --release -- test examples/v19_apex_singularity.ax
 cargo run --release -- run examples/v19_apex_singularity.ax --jit
 cargo run --release -- ship examples/v19_apex_singularity.ax -o /tmp/v19_apex_certified
-cargo run --release -- verify-bin /tmp/v19_apex_certified
+cargo run --release -- verify-bin /tmp/v19_apex_certified --integrity-only
 cargo run --release -- impact examples/ countdown_sum
 
 # Self-certified Proof-Carrying binary emitted directly by the self-hosted compiler (ZERO Rust, ZERO LLVM!)
 cargo run --release -- build bootstrap/axiomc_self.ax -o /tmp/axiomc_self
 /tmp/axiomc_self --arm64-cert examples/bootstrap_target.ax /tmp/self_cert_bin
-cargo run --release -- verify-bin /tmp/self_cert_bin
+cargo run --release -- verify-bin /tmp/self_cert_bin --integrity-only
 
 # Run v1.8 Transcendence showcase (comptime + traits + match guards + O(1) arena + Metal 3 Tensor.matmul + GGUF v3 + KvCache + 355 GB/s half4 Q4_0 + f"...")
 cargo run --release -- test examples/v18_transcendence.ax
 cargo run --release -- run examples/v18_transcendence.ax --jit
 cargo run --release -- build examples/v18_transcendence.ax --cert -o /tmp/v18_transcendence --run
-cargo run --release -- verify-bin /tmp/v18_transcendence
+cargo run --release -- verify-bin /tmp/v18_transcendence --integrity-only
 cargo run --release -- verify-loop examples/v18_transcendence.ax --iters 100000
 
 # Run v1.7 Omnipotence full showcase (comptime + trait/impl + Vec<f64>/Map<str,u64> + Channel/spawn + POSIX Http + Tensor Autograd + Metal 3 Q4_0!)
@@ -345,8 +378,8 @@ cargo run --release -- fuzz path/to/module.ax --iters 1000000
 cargo run --release -- bindgen path/to/header.h -o bindings.ax
 
 # Run v1.6 Singularity showcase directly via ZERO-LLVM in-process JIT (`0.236 ms` compile with Vec + Closures + Json + Metal 3 GPU!)
-cargo run --release -- test examples/v16_singularity.ax
-cargo run --release -- run examples/v16_singularity.ax --jit
+# This example needs the interpreter for a multi-path refinement call.
+cargo run --release -- run examples/v16_singularity.ax
 
 # Z3 Mathematical Equivalence Diff Verification (proves ∀x: old(x) == new(x)) & Spec-Driven Synthesis (`axiom synth`)
 cargo run --release -- diff-verify old.ax new.ax

@@ -411,7 +411,8 @@ fn is_scalar_ssa_ty(ty: &SsaType) -> bool {
 
 fn is_scalar_or_vec_ssa_ty(ty: &SsaType, allow_jit_rt: bool) -> bool {
     is_scalar_ssa_ty(ty)
-        || (allow_jit_rt && matches!(ty, SsaType::Ptr(n) if n == "Vec" || n == "Vec<f64>"))
+        || (allow_jit_rt
+            && matches!(ty, SsaType::Ptr(n) if n == "Vec" || n == "Vec<f64>" || n=="Map" || n=="Map<u64,u64>"))
 }
 
 pub fn is_ssa_direct_x86_eligible(ssa: &SsaFn) -> bool {
@@ -454,6 +455,7 @@ pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bo
                 | SsaOp::UnaryOp { .. }
                 | SsaOp::Select { .. }
                 | SsaOp::Crc32Byte { .. } => {}
+                SsaOp::RuntimeCall { args, .. } if allow_jit_rt && args.len() <= 3 => {}
                 SsaOp::Call { args, .. } if args.len() <= 6 => {}
                 SsaOp::VecGet { .. } | SsaOp::VecSet { .. } | SsaOp::VecLen { .. }
                     if allow_jit_rt => {}
@@ -499,7 +501,8 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
             ssa.blocks[b].insts.iter().any(|i| {
                 matches!(
                     i.op,
-                    SsaOp::VecGet { .. }
+                    SsaOp::RuntimeCall { .. }
+                        | SsaOp::VecGet { .. }
                         | SsaOp::VecSet { .. }
                         | SsaOp::VecLen { .. }
                         | SsaOp::MethodCall { .. }
@@ -507,10 +510,12 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
             })
         });
     let has_calls = rpo.iter().any(|&b| {
-        ssa.blocks[b]
-            .insts
-            .iter()
-            .any(|i| matches!(i.op, SsaOp::Call { .. } | SsaOp::MethodCall { .. }))
+        ssa.blocks[b].insts.iter().any(|i| {
+            matches!(
+                i.op,
+                SsaOp::RuntimeCall { .. } | SsaOp::Call { .. } | SsaOp::MethodCall { .. }
+            )
+        })
     });
 
     let mut const_ints: HashMap<ValueId, i128> = HashMap::new();
@@ -1372,7 +1377,7 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                 }
                 store_gpr(code, dst, rd);
             }
-            SsaOp::Call { callee, args, .. } => {
+            SsaOp::RuntimeCall { callee, args } | SsaOp::Call { callee, args, .. } => {
                 for (_, av) in args {
                     let r = if val_types.get(av) == Some(&SsaType::F64) {
                         let x = mat_fpr(code, *av, 0, RAX)?;
@@ -1388,10 +1393,19 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                     emit_pop(code, abi_regs[ai]);
                     code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
                 }
-                code.push(0xe8); // CALL rel32
-                let rel_pos = code.len();
-                code.extend_from_slice(&[0, 0, 0, 0]);
-                call_patches.push((rel_pos, callee.clone()));
+                if matches!(inst.op, SsaOp::RuntimeCall { .. }) {
+                    let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)?;
+                    emit_mov_ri64(code, RAX, addr);
+                    code.extend_from_slice(&[0xff, 0xd0]);
+                    if inst.ty == SsaType::Bool {
+                        code.extend_from_slice(&[0x0f, 0xb6, 0xc0]);
+                    } // MOVZX EAX, AL
+                } else {
+                    code.push(0xe8); // CALL rel32
+                    let rel_pos = code.len();
+                    code.extend_from_slice(&[0, 0, 0, 0]);
+                    call_patches.push((rel_pos, callee.clone()));
+                }
                 if let Some(dst) = dst_opt {
                     if inst.ty == SsaType::F64 {
                         match dst {
@@ -1939,7 +1953,10 @@ fn detect_unrollable_loop_x86(
                 break;
             }
             for inst in &ssa.blocks[cur].insts {
-                if matches!(inst.op, SsaOp::Call { .. } | SsaOp::MethodCall { .. }) {
+                if matches!(
+                    inst.op,
+                    SsaOp::RuntimeCall { .. } | SsaOp::Call { .. } | SsaOp::MethodCall { .. }
+                ) {
                     ok = false;
                     break;
                 }

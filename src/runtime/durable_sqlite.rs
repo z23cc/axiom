@@ -171,7 +171,7 @@ impl SqliteStore {
     /// Atomically flush all `durable table` rows from `VirtualWorld` into SQLite in a single ACID transaction.
     pub fn sync_from_world(&self, m: &Module, world: &VirtualWorld) -> Result<usize, String> {
         let mut written = 0usize;
-        let mut tx = String::from("BEGIN IMMEDIATE;\n");
+        let mut tx = String::new();
         for item in &m.items {
             if let Item::Table(t) = item {
                 if !t.durable {
@@ -203,7 +203,11 @@ impl SqliteStore {
             }
         }
         tx.push_str("COMMIT;\n");
-        self.exec(&tx)?;
+        self.exec("BEGIN IMMEDIATE;")?;
+        if let Err(e) = self.exec(&tx) {
+            let _ = self.exec("ROLLBACK;");
+            return Err(e);
+        }
         Ok(written)
     }
 }

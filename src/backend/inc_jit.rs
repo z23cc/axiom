@@ -799,6 +799,17 @@ impl AxiomDaemonEngine {
 
     pub fn run_source(&mut self, source: &str) -> Result<IncrementalRunResult, String> {
         let m = crate::frontend::parser::parse_module(source).map_err(|e| e.message)?;
+        let report = self.verify_db.check_incremental(&m);
+        if report.tier0.has_errors() {
+            return Err(format!("Tier 0 errors: {:?}", report.tier0.diagnostics));
+        }
+        if let Some(v) = report
+            .verifications
+            .iter()
+            .find(|v| v.status.blocks_codegen())
+        {
+            return Err(format!("{}: {}", v.fn_name, v.status.as_str()));
+        }
         self.jit.run_incremental(&m)
     }
 

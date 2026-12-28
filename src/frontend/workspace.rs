@@ -88,6 +88,20 @@ fn load_file_recursive(
             load_file_recursive(&candidate, visited, files)?;
         } else if let Some(dep_entry) = manifest_deps.get(imp) {
             load_file_recursive(dep_entry, visited, files)?;
+        } else if let Some(src) = crate::stdlib::module_source(imp) {
+            if !files.contains_key(imp) {
+                let module = parse_module(src).map_err(|e| {
+                    format!("invalid standard library module {}: {}", imp, e.message)
+                })?;
+                files.insert(
+                    imp.clone(),
+                    (
+                        PathBuf::from(format!("<stdlib>/{}.ax", imp)),
+                        src.into(),
+                        module,
+                    ),
+                );
+            }
         } else {
             return Err(format!(
                 "module '{}' imports '{}', but neither '{}' nor an `axiom.toml` [dependencies] entry was found",

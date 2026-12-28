@@ -155,54 +155,39 @@ pub fn resolve_pc_to_source(map: &BinaryDebugMap, pc: u64) -> Option<(&DebugFnEn
 }
 
 fn parse_debug_map_json(text: &str) -> Result<BinaryDebugMap, String> {
-    let module_name = json::get_str(text, "module").unwrap_or_default();
-    let source_file = json::get_str(text, "source_file").unwrap_or_default();
-    let arch = json::get_str(text, "arch").unwrap_or_default();
-    let mut functions = Vec::new();
-    if let Some(arr_idx) = text.find("\"functions\"") {
-        let rest = &text[arr_idx..];
-        let mut cursor = 0usize;
-        while let Some(open) = rest[cursor..].find('{') {
-            let start = cursor + open;
-            let Some(close) = rest[start..].find('}') else {
-                break;
-            };
-            let obj = &rest[start..start + close + 1];
-            if let Some(fn_name) = json::get_str(obj, "fn") {
-                functions.push(DebugFnEntry {
-                    fn_name,
-                    start_line: extract_u64_field(obj, "start_line") as usize,
-                    end_line: extract_u64_field(obj, "end_line") as usize,
-                    pc_start: extract_u64_field(obj, "pc_start"),
-                    pc_end: extract_u64_field(obj, "pc_end"),
-                });
-            }
-            cursor = start + close + 1;
-        }
+    let root = json::parse(text).ok_or("invalid debug map JSON")?;
+    let string = |obj: &json::Value, key: &str| {
+        obj.get(key)
+            .and_then(json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("invalid debug map field {key}"))
+    };
+    let entries = root
+        .get("functions")
+        .and_then(json::Value::as_array)
+        .ok_or("invalid debug map functions")?;
+    let mut functions = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let number = |key: &str| {
+            entry
+                .get(key)
+                .and_then(json::Value::as_u64)
+                .ok_or_else(|| format!("invalid debug map field {key}"))
+        };
+        functions.push(DebugFnEntry {
+            fn_name: string(entry, "fn")?,
+            start_line: number("start_line")? as usize,
+            end_line: number("end_line")? as usize,
+            pc_start: number("pc_start")?,
+            pc_end: number("pc_end")?,
+        });
     }
     Ok(BinaryDebugMap {
-        module_name,
-        source_file,
-        arch,
+        module_name: string(&root, "module")?,
+        source_file: string(&root, "source_file")?,
+        arch: string(&root, "arch")?,
         functions,
     })
-}
-
-fn extract_u64_field(obj: &str, key: &str) -> u64 {
-    let needle = format!("\"{}\"", key);
-    let Some(idx) = obj.find(&needle) else {
-        return 0;
-    };
-    let rest = &obj[idx + needle.len()..];
-    let Some(colon) = rest.find(':') else {
-        return 0;
-    };
-    let digits: String = rest[colon + 1..]
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().unwrap_or(0)
 }
 
 pub fn render_debug_map_json(map: &BinaryDebugMap) -> String {

@@ -502,6 +502,11 @@ impl Parser {
             } else {
                 TypeExpr::Unit
             };
+            let uses = if self.eat(&TokenKind::Uses) {
+                self.parse_ident_brace_list()?
+            } else {
+                Vec::new()
+            };
             let body = self.parse_block()?;
             methods.push(FnDef {
                 tier: Tier::Shared,
@@ -512,7 +517,7 @@ impl Parser {
                 type_bounds: Vec::new(),
                 params,
                 ret_ty,
-                uses: Vec::new(),
+                uses,
                 fails: Vec::new(),
                 requires: Vec::new(),
                 ensures_bind: None,
@@ -2056,3 +2061,6 @@ fn item_top_symbol_name(it: &Item) -> Option<String> {
         Item::Test(_) | Item::Impl(_) => None,
     }
 }
+
+#[cfg(test)]
+mod tests;

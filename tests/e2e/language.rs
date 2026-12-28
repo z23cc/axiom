@@ -1,0 +1,1124 @@
+use super::*;
+
+#[test]
+fn v10_zero_cost_effects_generics_enum_f64_bitwise_and_metal_simdgroup_matmul() {
+    // 1. Showcase passes Tier 0 + Z3 verification cleanly
+    let src = include_str!("../../examples/v10_showcase.ax");
+    let rep = acp::analyze_source(src).expect("analyze v10_showcase");
+    assert!(
+        !rep.tier0.has_errors(),
+        "unexpected Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+
+    // 2. Verify Tier 0 rejects non-exhaustive `effect` handler AND non-exhaustive `enum` match!
+    let bad_eff = r#"module bad_eff
+effect E { fn a(x: u64) -> u64; fn b(x: u64) -> u64; }
+fn run() -> u64 { handle E.a(1) with E { a(x) => x } }
+"#;
+    let be = acp::analyze_source(bad_eff).unwrap();
+    assert!(
+        be.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "EFFECT_HANDLER_NON_EXHAUSTIVE"),
+        "expected EFFECT_HANDLER_NON_EXHAUSTIVE, got {:?}",
+        be.tier0.diagnostics
+    );
+
+    let bad_enum = r#"module bad_enum
+enum Color { Red, Green, Blue }
+fn score(c: Color) -> u64 { match c { Color.Red => 1, Color.Green => 2 } }
+"#;
+    let bm = acp::analyze_source(bad_enum).unwrap();
+    assert!(
+        bm.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MATCH_NON_EXHAUSTIVE"),
+        "expected MATCH_NON_EXHAUSTIVE, got {:?}",
+        bm.tier0.diagnostics
+    );
+
+    // 3. Verify zero-cost compile-time specialization stats (effects + generics!)
+    let mut m_spec = parse_module(src).unwrap();
+    let mstats = specialize_module(&mut m_spec);
+    assert!(
+        mstats.effect_handlers_inlined >= 2,
+        "expected static effect handler inlining, got {:?}",
+        mstats
+    );
+    assert!(
+        mstats.generic_instances_created >= 2,
+        "expected generic monomorphization for u64 + f64, got {:?}",
+        mstats
+    );
+
+    // 4. Verify Z3-validated E-Graph bitwise strength reduction (`* 8` -> `<< 3`, `/ 4` -> `>> 2`, `% 16` -> `& 15`)
+    let sr_expr = axiom::parser::parse_expr_str("(x * 8) + (x / 4) + (x % 16)").unwrap();
+    let (opt, before, after) = optimize_expr_egraph(&sr_expr).expect("strength reduction");
+    assert!(
+        after < before,
+        "expected lower cost: {} -> {}",
+        before,
+        after
+    );
+    let opt_s = fmt::format_expr(&opt);
+    assert!(
+        opt_s.contains("<<") && opt_s.contains(">>") && opt_s.contains('&'),
+        "expected bitwise strength reduction, got: {}",
+        opt_s
+    );
+
+    // 5. Execute all `test "..." { ... }` blocks via built-in Interpreter test runner!
+    let m = parse_module(src).unwrap();
+    let mut test_cnt = 0usize;
+    for item in &m.items {
+        if let axiom::ast::Item::Test(t) = item {
+            let mut interp = Interpreter::new(&m, 42);
+            interp
+                .run_test(t)
+                .unwrap_or_else(|e| panic!("test '{}' failed: {}", t.name, e.display()));
+            test_cnt += 1;
+        }
+    }
+    assert_eq!(test_cnt, 3);
+
+    // 6. Compile to native ARM64/x86_64 binary (with Metal simdgroup_float8x8 on Apple Silicon!) and run!
+    let bin = std::env::temp_dir().join("axiom_v10_showcase_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v10_showcase");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("run v10_showcase");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("eff: 72")
+            && stdout.contains("area: 48 30")
+            && stdout.contains("max_u: 45")
+            && stdout.contains("max_f: 9.25")
+            && stdout.contains("hash: 269")
+            && stdout.contains("[Axiom Native] 464"),
+        "unexpected v10_showcase output:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v17_comptime_folding_zero_cost_trait_impl_and_try_propagation() {
+    // 1. Impure `comptime(...)` MUST be rejected at Tier 0 with `COMPTIME_IMPURE`!
+    let impure_ct = r#"module impure_ct
+fn bad() -> u64 uses { Clock } {
+    comptime(Clock.now())
+}
+"#;
+    let imp_rep = acp::analyze_source(impure_ct).expect("analyze impure_ct");
+    assert!(
+        imp_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "COMPTIME_IMPURE"),
+        "impure comptime must trigger COMPTIME_IMPURE: {:?}",
+        imp_rep.tier0.diagnostics
+    );
+
+    // 2. Missing trait method MUST be caught with `TRAIT_MISSING_METHOD`!
+    let bad_trait = r#"module bad_trait
+struct Box2 { w: u64, h: u64 }
+trait Area { fn area(self) -> u64; fn perim(self) -> u64; }
+impl Area for Box2 {
+    fn area(self) -> u64 { self.w * self.h }
+}
+"#;
+    let bt_rep = acp::analyze_source(bad_trait).expect("analyze bad_trait");
+    assert!(
+        bt_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TRAIT_MISSING_METHOD"),
+        "incomplete trait impl must trigger TRAIT_MISSING_METHOD: {:?}",
+        bt_rep.tier0.diagnostics
+    );
+
+    // 3. Full `examples/v17_omnipotence.ax` showcase: comptime fold + static trait impl + ? propagation!
+    let showcase = include_str!("../../examples/v17_omnipotence.ax");
+    let show_rep = acp::analyze_source(showcase).expect("analyze v17_omnipotence");
+    assert!(
+        !show_rep.tier0.has_errors(),
+        "v17_omnipotence Tier 0 errors: {:?}",
+        show_rep.tier0.diagnostics
+    );
+    let m_show = parse_module(showcase).expect("parse v17_omnipotence");
+    let mut m_mono = m_show.clone();
+    let mstats = specialize_module(&mut m_mono);
+    assert!(
+        mstats.comptime_exprs_folded >= 1 && mstats.trait_methods_monomorphized >= 1,
+        "expected comptime folded & trait monomorphized: {:?}",
+        mstats
+    );
+
+    // Run showcase embedded test & LLVM native binary
+    for it in &m_show.items {
+        if let axiom::ast::Item::Test(t) = it {
+            let mut interp = Interpreter::new(&m_show, 7);
+            interp.run_test(t).unwrap_or_else(|e| {
+                panic!("v17 showcase test `{}` failed: {}", t.name, e.display())
+            });
+        }
+    }
+    let bin = std::env::temp_dir().join("axiom_v17_showcase_bin");
+    let built =
+        compile_to_native(&m_show, &BTreeSet::new(), &bin, false).expect("build v17 showcase");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v17 showcase");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 7412"),
+        "unexpected v17 showcase native stdout:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 4. Test `?` error propagation operator in interpreter!
+    let try_src = r#"module v17_try
+fn checked_div(a: u64, b: u64) -> u64
+    fails { DivZero }
+{
+    if b == 0 {
+        fail DivZero("zero denominator");
+    }
+    a / b
+}
+
+fn pipeline(x: u64, d: u64) -> u64
+    fails { DivZero }
+{
+    let q: u64 = checked_div(x, d)?;
+    q + 10
+}
+"#;
+    let try_rep = acp::analyze_source(try_src).expect("analyze v17_try");
+    assert!(
+        !try_rep.tier0.has_errors(),
+        "{:?}",
+        try_rep.tier0.diagnostics
+    );
+    let m_try = parse_module(try_src).expect("parse v17_try");
+    let mut interp = Interpreter::new(&m_try, 1);
+    let ok_val = interp
+        .call_fn("pipeline", &mut [Value::U64(40), Value::U64(4)])
+        .expect("pipeline ok");
+    assert_eq!(ok_val.as_i128(), Some(20));
+    let err_res = interp.call_fn("pipeline", &mut [Value::U64(40), Value::U64(0)]);
+    assert!(
+        matches!(err_res, Err(axiom::runtime::RuntimeFault::DeclaredFail(ref e, _)) if e == "DivZero"),
+        "expected ? operator to propagate DeclaredFail(DivZero), got {:?}",
+        err_res
+    );
+}
+
+#[test]
+fn v19_ergonomic_vec_literals_indexing_for_in_and_z3_bounds_elision() {
+    // 1. Tier 0 MUST reject mutating an immutable Vec via `v[0] = ...` (`IMMUTABLE_MUTATION`)!
+    let immut_src = r#"module v19_immut_vec
+fn bad() -> u64 {
+    let v = [10, 20, 30];
+    v[0] = 99;
+    v[0]
+}
+"#;
+    let bad_rep = acp::analyze_source(immut_src).expect("analyze immut_src");
+    assert!(
+        bad_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "IMMUTABLE_MUTATION"),
+        "expected IMMUTABLE_MUTATION on immutable v[0] = 99, got {:?}",
+        bad_rep.tier0.diagnostics
+    );
+
+    // 2. Full ergonomic Vec<u64>, Vec<f64>, Vec<str> literals + indexing + `for x in vec` + bounds elision!
+    let src = r#"module v19_ergo_all
+fn main() -> u64 {
+    let mut nums = [10, 20, 30, 40, 50];
+    nums[1] = 25;
+    nums[3] += 10; // [10, 25, 30, 50, 50] -> sum = 165
+
+    let mut total_for_in: u64 = 0;
+    for x in nums {
+        total_for_in += x;
+    }
+
+    // Bounds-elided read & write loops!
+    for i in 0..nums.len() {
+        nums[i] += 1;
+    }
+    let mut total_elided: u64 = 0;
+    for i in 0..nums.len() {
+        total_elided += nums[i]; // 170
+    }
+
+    let weights = [1.5, 2.5, 4.0];
+    let mut wsum: f64 = 0.0;
+    for w in weights {
+        wsum += w;
+    }
+    let mut f_ok: u64 = 0;
+    if wsum > 7.99 && wsum < 8.01 && weights[2] > 3.99 {
+        f_ok = 100;
+    }
+
+    let tags = ["alpha", "beta", "gamma"];
+    let mut s_ok: u64 = 0;
+    if Str.eq(tags[1], "beta") {
+        s_ok = 200;
+    }
+
+    total_for_in + total_elided + f_ok + s_ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v19_ergo_all");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v19_ergo_all Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+
+    let m = parse_module(src).expect("parse v19_ergo_all");
+    // Verify `mono::specialize_module` elides bounds checks across `for x in`, `nums[i] += 1`, and `nums[i]`!
+    let mut m_mono = m.clone();
+    let mstats = specialize_module(&mut m_mono);
+    assert!(
+        mstats.bounds_checks_elided >= 4,
+        "expected >=4 bounds checks elided, got {:?}",
+        mstats
+    );
+
+    // Interpreter
+    let mut interp = Interpreter::new(&m, 0x1902);
+    assert_eq!(interp.call_fn("main", &mut []).unwrap(), Value::U64(635));
+
+    // LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v19_ergo_native");
+    compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("compile v19_ergo_all");
+    let out = Command::new(&bin).output().expect("run v19_ergo_all");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("[Axiom Native] 635"),
+        "native v19_ergo_all failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Zero-LLVM Native JIT + cross-platform x86_64 bytecode check
+    let jres = jit_run_native(&m).expect("JIT v19_ergo_all");
+    assert_eq!(jres.value, axiom::codegen_arm64::JitValue::U64(635));
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT compile v19_ergo_all");
+    assert!(x64_jit.simd_loops_vectorized >= 1);
+
+    let _ = std::fs::remove_file(&bin);
+}
+
+#[test]
+fn v20_generic_struct_enum_option_result_and_soa_vec_struct_zero_cost() {
+    // 1. Exhaustiveness check MUST catch missing variant on generic `enum Option<T>`!
+    let bad_src = r#"module v20_bad_opt
+enum Option<T> {
+    Some { val: T },
+    None,
+}
+fn bad(o: Option<u64>) -> u64 {
+    match o {
+        Option<u64>.Some(s) => s.val,
+    }
+}
+"#;
+    let bad_rep = acp::analyze_source(bad_src).expect("analyze bad_opt");
+    assert!(
+        bad_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MATCH_NON_EXHAUSTIVE"),
+        "expected MATCH_NON_EXHAUSTIVE on generic Option<u64>: {:?}",
+        bad_rep.tier0.diagnostics
+    );
+
+    // 2. Full generic ADTs (`Pair<A,B>`, `Option<T>`, `Result<T,E>`) + SoA `Vec<Point>`
+    let src = r#"module v20_generics_soa
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+enum Option<T> {
+    Some { val: T },
+    None,
+}
+
+enum Result<T, E> {
+    Ok { val: T },
+    Err { err: E },
+}
+
+struct Point {
+    x: u64,
+    y: f64,
+    active: bool,
+}
+
+fn eval_opt(o: Option<u64>) -> u64 {
+    match o {
+        Option<u64>.Some(s) => s.val,
+        Option<u64>.None => 100,
+    }
+}
+
+fn eval_res(r: Result<u64, u64>) -> u64 {
+    match r {
+        Result<u64, u64>.Ok(ok) => ok.val,
+        Result<u64, u64>.Err(e) => e.err,
+    }
+}
+
+fn main() -> u64 {
+    let p: Pair<u64, f64> = Pair<u64, f64> { first: 30, second: 4.5 };
+    let o1: Option<u64> = Option<u64>.Some { val: p.first + 12 };
+    let o2: Option<u64> = Option<u64>.None;
+    let r1: Result<u64, u64> = Result<u64, u64>.Ok { val: eval_opt(o1) + eval_opt(o2) };
+    let r2: Result<u64, u64> = Result<u64, u64>.Err { err: 7 };
+    let adt_sum: u64 = eval_res(r1) + eval_res(r2); // 142 + 7 = 149
+
+    let mut pts: Vec<Point> = Vec<Point>.new();
+    pts.push(Point { x: 10, y: 1.5, active: true });
+    pts.push(Point { x: 20, y: 2.5, active: false });
+    pts.push(Point { x: 30, y: 3.5, active: true });
+    pts[1] = Point { x: 25, y: 2.0, active: true };
+
+    let mut active_x: u64 = 0;
+    let mut y_acc: f64 = 0.0;
+    for pt in pts {
+        if pt.active {
+            active_x = active_x + pt.x;
+        }
+        y_acc = y_acc + pt.y;
+    }
+    let col_proj: u64 = pts[2].x; // SoA column projection!
+    let y_ok: u64 = if y_acc > 6.9 && y_acc < 7.1 && p.second > 4.4 { 1000 } else { 0 };
+    // 149 + 65 + 30 + 1000 = 1244
+    adt_sum + active_x + col_proj + y_ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v20_generics_soa");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v20_generics_soa Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v20_generics_soa");
+    let mut m_spec = m.clone();
+    let mstats = specialize_module(&mut m_spec);
+    assert!(
+        mstats.generic_types_monomorphized >= 3 && mstats.soa_vecs_lowered >= 1,
+        "expected generic types monomorphized & SoA Vec lowered: {:?}",
+        mstats
+    );
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(1244)
+    );
+
+    // 2. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v20_generics_soa_bin");
+    let built =
+        compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v20_generics_soa");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v20_generics_soa");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 1244"),
+        "unexpected v20_generics_soa LLVM stdout:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM JIT (ARM64 + x86_64)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v20_generics_soa");
+    assert!(x64_jit.bytes.len() > 128);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v20_generics_soa");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(1244));
+}
+
+#[test]
+fn v20_multifile_module_namespaces_collision_free_mod_colon_sym() {
+    let dir = std::env::temp_dir().join("axiom_v20_namespaces_ws");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp ws dir");
+
+    std::fs::write(
+        dir.join("billing.ax"),
+        r#"module billing
+struct Record {
+    amount: u64,
+}
+fn compute(x: u64) -> u64
+    requires { x < 10000 }
+{
+    let r: Record = Record { amount: x * 2 };
+    r.amount
+}
+"#,
+    )
+    .expect("write billing.ax");
+
+    std::fs::write(
+        dir.join("analytics.ax"),
+        r#"module analytics
+struct Record {
+    score: u64,
+}
+fn compute(x: u64) -> u64
+    requires { x < 10000 }
+{
+    let r: Record = Record { score: x + 100 };
+    r.score
+}
+"#,
+    )
+    .expect("write analytics.ax");
+
+    std::fs::write(
+        dir.join("main.ax"),
+        r#"module main
+import billing;
+import analytics;
+
+fn main() -> u64 {
+    let a: u64 = billing::compute(21);
+    let b: u64 = analytics::compute(21);
+    let br: billing::Record = billing::Record { amount: a };
+    let ar: analytics::Record = analytics::Record { score: b };
+    br.amount + ar.score
+}
+"#,
+    )
+    .expect("write main.ax");
+
+    let ws = axiom::workspace::load_workspace(&dir.join("main.ax")).expect("load namespaced ws");
+    let chk = axiom::check::check_module(&ws.merged);
+    assert!(
+        !chk.has_errors(),
+        "namespaced workspace Tier 0 errors: {:?}",
+        chk.diagnostics
+    );
+
+    // Z3 formal proof across colliding modules!
+    let verifs = axiom::smt::verify_module(&ws.merged);
+    assert!(
+        verifs
+            .iter()
+            .all(|v| v.status != axiom::smt::VerifyStatus::ProofFailed),
+        "unexpected Z3 failure on namespaced ws: {:?}",
+        verifs
+    );
+
+    // 1. Interpreter -> 42 + 121 = 163
+    let mut interp = Interpreter::new(&ws.merged, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(163)
+    );
+
+    // 2. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v20_namespaces_bin");
+    let built =
+        compile_to_native(&ws.merged, &BTreeSet::new(), &bin, false).expect("build v20_namespaces");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v20_namespaces");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("[Axiom Native] 163"));
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM JIT (ARM64 + x86_64)
+    let x64_jit = compile_to_x86_64_jit_bytes(&ws.merged).expect("x86_64 JIT v20_namespaces");
+    assert!(x64_jit.bytes.len() > 64);
+    let jit_res = jit_run_native(&ws.merged).expect("jit_run_native v20_namespaces");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(163));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v21_trait_bounded_generics_and_compile_time_bound_rejection() {
+    // 1. Unsatisfied trait bound MUST be rejected with `TRAIT_BOUND_NOT_SATISFIED`!
+    let bad_bound = r#"module v21_bad_bound
+trait Area { fn area(self) -> u64; }
+struct Point { x: u64, y: u64 }
+fn double_area<T: Area>(x: T) -> u64 {
+    x.area() * 2
+}
+fn main() -> u64 {
+    let p = Point { x: 3, y: 4 };
+    double_area(p)
+}
+"#;
+    let bad_rep = acp::analyze_source(bad_bound).expect("analyze bad_bound");
+    assert!(
+        bad_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TRAIT_BOUND_NOT_SATISFIED"),
+        "expected TRAIT_BOUND_NOT_SATISFIED: {:?}",
+        bad_rep.tier0.diagnostics
+    );
+
+    // 2. Calling a method not in any bound on `T` MUST be rejected with `TRAIT_BOUND_MISSING_METHOD`!
+    let bad_meth = r#"module v21_bad_meth
+trait Area { fn area(self) -> u64; }
+fn bad<T: Area>(x: T) -> u64 {
+    x.perimeter()
+}
+"#;
+    let bad_m_rep = acp::analyze_source(bad_meth).expect("analyze bad_meth");
+    assert!(
+        bad_m_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TRAIT_BOUND_MISSING_METHOD"),
+        "expected TRAIT_BOUND_MISSING_METHOD: {:?}",
+        bad_m_rep.tier0.diagnostics
+    );
+
+    // 3. Valid multi-bound generic function (`T: Area + Scale`) compiles to 0-cost static calls!
+    let src = r#"module v21_trait_bounds
+trait Area { fn area(self) -> u64; }
+trait Scale { fn scaled(self, k: u64) -> u64; }
+
+struct Rect { w: u64, h: u64 }
+impl Area for Rect { fn area(self) -> u64 { self.w * self.h } }
+impl Scale for Rect { fn scaled(self, k: u64) -> u64 { (self.w + self.h) * k } }
+
+struct Square { s: u64 }
+impl Area for Square { fn area(self) -> u64 { self.s * self.s } }
+impl Scale for Square { fn scaled(self, k: u64) -> u64 { self.s * k } }
+
+fn score<T: Area + Scale>(x: T, k: u64) -> u64 {
+    x.area() + x.scaled(k)
+}
+
+fn main() -> u64 {
+    let r = Rect { w: 10, h: 5 };   // 50 + 15*4 = 110
+    let sq = Square { s: 7 };       // 49 + 7*4 = 77
+    score(r, 4) + score(sq, 4)      // 187
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v21_trait_bounds");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v21_trait_bounds Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v21_trait_bounds");
+
+    // Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(187)
+    );
+
+    // LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v21_trait_bounds_bin");
+    let built =
+        compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21_trait_bounds");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v21_trait_bounds");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("[Axiom Native] 187"));
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // Zero-LLVM JIT (ARM64 + x86_64)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v21_trait_bounds");
+    assert!(x64_jit.bytes.len() > 64);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v21_trait_bounds");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(187));
+}
+
+#[test]
+fn v21_generic_impl_methods_on_option_result_pair_and_generic_fn_over_adts() {
+    // 1. Generic struct NOT implementing Area MUST fail `TRAIT_BOUND_NOT_SATISFIED`!
+    let bad_gen_bound = r#"module v21_bad_gen_bound
+trait Area { fn area(self) -> u64; }
+struct Pair<A, B> { first: A, second: B }
+fn double_area<T: Area>(x: T) -> u64 { x.area() * 2 }
+fn main() -> u64 {
+    let p: Pair<u64, u64> = Pair<u64, u64> { first: 1, second: 2 };
+    double_area(p)
+}
+"#;
+    let bad_rep = acp::analyze_source(bad_gen_bound).expect("analyze bad_gen_bound");
+    assert!(
+        bad_rep
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TRAIT_BOUND_NOT_SATISFIED"),
+        "expected TRAIT_BOUND_NOT_SATISFIED on Pair<u64, u64>: {:?}",
+        bad_rep.tier0.diagnostics
+    );
+
+    // 2. Generic `impl<T> Option<T>`, `impl<T, E> Result<T, E>`, `impl<T> Area for Box<T>`,
+    //    AND generic function `fn unwrap_or_fn<T>(o: Option<T>, def: T) -> T`!
+    let src = r#"module v21_generic_impls
+trait Area { fn area(self) -> u64; }
+
+struct Box<T> { val: T }
+impl<T> Area for Box<T> {
+    fn area(self) -> u64 { 100 }
+}
+
+enum Option<T> {
+    Some { val: T },
+    None,
+}
+
+impl<T> Option<T> {
+    fn unwrap_or(self, def: T) -> T {
+        match self {
+            Option<T>.Some(s) => s.val,
+            Option<T>.None => def,
+        }
+    }
+
+    fn is_some(self) -> bool {
+        match self {
+            Option<T>.Some(_s) => true,
+            Option<T>.None => false,
+        }
+    }
+}
+
+enum Result<T, E> {
+    Ok { val: T },
+    Err { err: E },
+}
+
+impl<T, E> Result<T, E> {
+    fn unwrap_or(self, def: T) -> T {
+        match self {
+            Result<T, E>.Ok(ok) => ok.val,
+            Result<T, E>.Err(_e) => def,
+        }
+    }
+}
+
+fn unwrap_generic<T>(o: Option<T>, fallback: T) -> T {
+    o.unwrap_or(fallback)
+}
+
+fn double_area<T: Area>(x: T) -> u64 {
+    x.area() * 2
+}
+
+fn main() -> u64 {
+    let b: Box<u64> = Box<u64> { val: 7 };
+    let ba: u64 = double_area(b); // 200
+    let o1: Option<u64> = Option<u64>.Some { val: 42 };
+    let o2: Option<u64> = Option<u64>.None;
+    let r1: Result<u64, u64> = Result<u64, u64>.Ok { val: 58 };
+    let r2: Result<u64, u64> = Result<u64, u64>.Err { err: 99 };
+    let flag: u64 = if o1.is_some() && !o2.is_some() { 10 } else { 0 };
+    // 200 + 42 + 13 + 58 + 7 + 10 = 330
+    ba + unwrap_generic(o1, 0) + unwrap_generic(o2, 13) + r1.unwrap_or(0) + r2.unwrap_or(7) + flag
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v21_generic_impls");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v21_generic_impls Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v21_generic_impls");
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(330)
+    );
+
+    // 2. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v21_generic_impls_bin");
+    let built =
+        compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21_generic_impls");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v21_generic_impls");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("[Axiom Native] 330"));
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM JIT (ARM64 + x86_64)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v21_generic_impls");
+    assert!(x64_jit.bytes.len() > 64);
+    let jit_res = jit_run_native(&m).expect("jit_run_native v21_generic_impls");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(330));
+}
+
+#[test]
+fn v31_module_pub_priv_visibility_enforcement_and_multi_package_axiom_toml_deps() {
+    let base = std::env::temp_dir().join(format!("axiom_v31_pkg_ws_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let math_dir = base.join("mathpkg").join("src");
+    let app_dir = base.join("app");
+    std::fs::create_dir_all(&math_dir).expect("mkdir mathpkg/src");
+    std::fs::create_dir_all(&app_dir).expect("mkdir app");
+
+    // External dependency package `mathpkg` with explicit `pub` and `priv` encapsulation!
+    std::fs::write(
+        math_dir.join("lib.ax"),
+        r#"module mathpkg
+
+priv fn secret_bias(x: u64) -> u64 {
+    x + 17
+}
+
+fn unexported_helper(x: u64) -> u64 {
+    x * 2
+}
+
+pub fn public_score(x: u64) -> u64 {
+    secret_bias(unexported_helper(x))
+}
+"#,
+    )
+    .expect("write mathpkg/src/lib.ax");
+
+    // Consumer `app/axiom.toml` declares `[dependencies]` pointing to `../mathpkg`!
+    std::fs::write(
+        app_dir.join("axiom.toml"),
+        "[package]\nname = \"app\"\nversion = \"3.1.0\"\n\n[dependencies]\nmathpkg = { path = \"../mathpkg\" }\n",
+    )
+    .expect("write app/axiom.toml");
+
+    // 1. Valid consumer calling `pub fn mathpkg::public_score` -> compiles & runs cleanly!
+    let ok_app = app_dir.join("main.ax");
+    std::fs::write(
+        &ok_app,
+        "module app\nimport mathpkg;\n\npub fn main() -> u64 {\n    mathpkg::public_score(25)\n}\n",
+    )
+    .expect("write app/main.ax");
+
+    let ws_ok = axiom::workspace::load_workspace(&ok_app).expect("load multi-package workspace");
+    let rep_ok = acp::analyze_module(&ws_ok.merged);
+    assert!(
+        !rep_ok.tier0.has_errors(),
+        "valid pub dep call had Tier 0 errors: {:?}",
+        rep_ok.tier0.diagnostics
+    );
+    let mut interp = Interpreter::new(&ws_ok.merged, 31);
+    assert_eq!(
+        interp
+            .call_fn("main", &mut [])
+            .expect("interp ok")
+            .as_i128(),
+        Some(67) // 25 * 2 + 17
+    );
+    let jit_ok = jit_run_native(&ws_ok.merged).expect("jit multi-package app");
+    assert_eq!(jit_ok.value, axiom::codegen_arm64::JitValue::U64(67));
+
+    // 2. Illegal consumer accessing `priv fn secret_bias` AND unexported `unexported_helper` -> REJECTED!
+    let bad_app = app_dir.join("bad_main.ax");
+    std::fs::write(
+        &bad_app,
+        "module bad_app\nimport mathpkg;\n\nfn main() -> u64 {\n    mathpkg::secret_bias(1) + mathpkg::unexported_helper(2)\n}\n",
+    )
+    .expect("write bad_main.ax");
+
+    let ws_bad = axiom::workspace::load_workspace(&bad_app).expect("load bad workspace");
+    let rep_bad = acp::analyze_module(&ws_bad.merged);
+    let priv_errs: Vec<_> = rep_bad
+        .tier0
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "PRIVATE_SYMBOL_ACCESS")
+        .collect();
+    assert_eq!(
+        priv_errs.len(),
+        2,
+        "expected 2 PRIVATE_SYMBOL_ACCESS errors (secret_bias + unexported_helper), got {:?}",
+        rep_bad.tier0.diagnostics
+    );
+    assert!(
+        priv_errs.iter().all(|d| !d.auto_patches.is_empty()),
+        "expected executable AutoPatch on PRIVATE_SYMBOL_ACCESS diagnostics"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v31_first_class_capturing_closures_zero_cost_monomorphized_across_all_backends() {
+    let src = r#"module v31_closures_test
+
+fn run_closures(scale: u64, bias: u64, x: u64) -> u64 {
+    let linear = |v| v * scale + bias;
+    let combine = |a, b| linear(a) + b * 3;
+    let zero_arg = || scale + bias;
+    combine(x, 4) + zero_arg()
+}
+
+fn run_f64_closure(gain: f64, x: f64) -> f64 {
+    let amp = |v| v * gain + 0.5;
+    amp(x)
+}
+
+fn main() -> u64 {
+    let r1: u64 = run_closures(7, 5, 10); // (10*7+5) + 12 + (7+5) = 99
+    let f1: f64 = run_f64_closure(2.5, 4.0); // 10.5
+    let ok: u64 = if f1 > 10.49 && f1 < 10.51 { 1000 } else { 0 };
+    r1 + ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v31_closures_test");
+    assert!(
+        !rep.tier0.has_errors(),
+        "capturing closures Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v31_closures_test");
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 31);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(1099)
+    );
+
+    // 2. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v31_closures_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("LLVM v31_closures");
+    let out = Command::new(&built.bin_path).output().expect("exec LLVM");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("[Axiom Native] 1099"));
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Both x86_64 and Native JIT (zero-cost monomorphized + SSA inlined!)
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v31_closures");
+    assert!(x64.ssa_direct_fns >= 2);
+    let jit = jit_run_native(&m).expect("jit_run_native v31_closures");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(1099));
+}
+
+#[test]
+fn v32_inline_vec_heapsort_and_bsearch_csel() {
+    let src = r#"
+module v32_sort_bsearch
+fn heapsort_sum(n: u64) -> u64 {
+    let mut arr = Vec.new();
+    let mut rng: u64 = 123456789;
+    let mut i: u64 = 0;
+    while i < n {
+        rng = (rng * 48271) % 2147483647;
+        arr.push(rng);
+        i = i + 1;
+    }
+    let mut start: u64 = n / 2;
+    while start > 0 {
+        start = start - 1;
+        let mut root: u64 = start;
+        let mut done: u64 = 0;
+        while done == 0 {
+            let child: u64 = root * 2 + 1;
+            if child >= n {
+                done = 1;
+            } else {
+                let mut sw: u64 = root;
+                let mut sw_val: u64 = arr.get(sw);
+                let c_val: u64 = arr.get(child);
+                if sw_val < c_val { sw = child; sw_val = c_val; }
+                let right: u64 = child + 1;
+                if right < n {
+                    let r_val: u64 = arr.get(right);
+                    if sw_val < r_val { sw = right; sw_val = r_val; }
+                }
+                if sw == root { done = 1; } else {
+                    let rv: u64 = arr.get(root);
+                    arr.set(root, sw_val);
+                    arr.set(sw, rv);
+                    root = sw;
+                }
+            }
+        }
+    }
+    let mut end: u64 = n - 1;
+    while end > 0 {
+        let top: u64 = arr.get(0);
+        let last: u64 = arr.get(end);
+        arr.set(0, last);
+        arr.set(end, top);
+        let mut root: u64 = 0;
+        let mut done: u64 = 0;
+        while done == 0 {
+            let child: u64 = root * 2 + 1;
+            if child >= end { done = 1; } else {
+                let mut sw: u64 = root;
+                let mut sw_val: u64 = arr.get(sw);
+                let c_val: u64 = arr.get(child);
+                if sw_val < c_val { sw = child; sw_val = c_val; }
+                let right: u64 = child + 1;
+                if right < end {
+                    let r_val: u64 = arr.get(right);
+                    if sw_val < r_val { sw = right; sw_val = r_val; }
+                }
+                if sw == root { done = 1; } else {
+                    let rv: u64 = arr.get(root);
+                    arr.set(root, sw_val);
+                    arr.set(sw, rv);
+                    root = sw;
+                }
+            }
+        }
+        end = end - 1;
+    }
+    // Verify sorted via binary search for median
+    let target: u64 = arr.get(n / 2);
+    let mut lo: u64 = 0;
+    let mut hi: u64 = n;
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1);
+        let mv: u64 = arr.get(mid);
+        if mv < target { lo = mid + 1; } else { hi = mid; }
+    }
+    lo + (arr.get(0) ^ arr.get(n - 1))
+}
+fn main() -> u64 {
+    heapsort_sum(48)
+}
+"#;
+    let m = parse_module(src).expect("parse heapsort");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "heapsort check failed: {:?}",
+        chk.diagnostics
+    );
+
+    // Verify Pruned SSA + Alpha-Renaming + If-Conversion (`Select`) lowered `heapsort_sum`!
+    let hs_fn = m
+        .items
+        .iter()
+        .find_map(|it| match it {
+            axiom::ast::Item::Fn(f) if f.name == "heapsort_sum" => Some(f),
+            _ => None,
+        })
+        .expect("find heapsort_sum");
+    let ssa = axiom::ssa::build_verified_ssa_fn_for_codegen(hs_fn, &m)
+        .expect("heapsort_sum must lower to verified Pruned SSA!");
+    let has_select = ssa.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.op, axiom::ssa::SsaOp::Select { .. }))
+    });
+    assert!(has_select, "expected If-Conversion to emit SsaOp::Select!");
+
+    let mut interp = Interpreter::new(&m, 42);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp heapsort")
+        .as_i128()
+        .unwrap() as u64;
+
+    let jit = jit_run_native(&m).expect("jit heapsort");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    let out_bin = std::env::temp_dir().join("axiom_v32_heapsort_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm heapsort");
+    // Verify LLVM inline AxVec IR (zero `@axiom_vec_get` calls in hot sort/search!)
+    assert!(
+        !built.llvm_ir.contains("call i64 @axiom_vec_get("),
+        "expected Vec.get to be inlined into LLVM IR!"
+    );
+    let out = Command::new(&built.bin_path).output().expect("exec llvm");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&exp_line));
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v32_packed_flat_hashmap_sentinels_and_growth() {
+    let src = r#"
+module v32_map_sentinels
+fn main() -> u64 {
+    let mut m = Map.new();
+    let max_k: u64 = 0 -% 1;
+    // Test sentinel keys 0 and u64::MAX alongside normal keys + growth + remove + re-insert!
+    m.set(0, 100);
+    m.set(max_k, 200);
+    let mut i: u64 = 1;
+    while i <= 500 {
+        m.set(i * 17, i * 3);
+        i = i + 1;
+    }
+    let ok1: u64 = if m.has(0) && m.has(max_k) && m.get(0) == 100 && m.get(max_k) == 200 && m.len() == 502 {
+        1000
+    } else {
+        0
+    };
+    let rm0: bool = m.remove(0);
+    let rmm: bool = m.remove(max_k);
+    let rm1: bool = m.remove(17);
+    let ok2: u64 = if rm0 && rmm && rm1 && !m.has(0) && !m.has(max_k) && !m.has(17) && m.len() == 499 {
+        2000
+    } else {
+        0
+    };
+    m.set(0, 777);
+    m.set(17, 888);
+    ok1 + ok2 + m.get(0) + m.get(17) + m.get(500 * 17)
+}
+"#;
+    let m = parse_module(src).expect("parse map sentinels");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "map sentinels check failed: {:?}",
+        chk.diagnostics
+    );
+
+    let mut interp = Interpreter::new(&m, 42);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp map")
+        .as_i128()
+        .unwrap() as u64;
+    assert_eq!(expected, 1000 + 2000 + 777 + 888 + 1500);
+
+    let jit = jit_run_native(&m).expect("jit map");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    let out_bin = std::env::temp_dir().join("axiom_v32_map_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm map");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("exec llvm map");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&exp_line));
+    let _ = std::fs::remove_file(&built.bin_path);
+}

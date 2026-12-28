@@ -1,9 +1,8 @@
 //! Axiom v1.8 Proof-Carrying Native Binaries (`--cert` / `axiom verify-bin`)
 //! and Autonomous AI Verification Loop (`axiom verify-loop` / MCP `axiom_verify_loop`).
 //!
-//! Proof-Carrying Native Binaries embed a tamper-evident, SHA-256-sealed Proof Certificate at the
-//! tail of any Mach-O or ELF64 executable (`[bin][cert_json][cert_len: u64 LE]["AXCERT01"]`)
-//! without invalidating Apple Silicon `LC_CODE_SIGNATURE` or Linux `PT_LOAD` segments.
+//! AXCERT02 authenticates signed claims with a caller-pinned Ed25519 public key.
+//! Legacy AXCERT01 carries an unsigned checksum only. See docs/certificates.md.
 //!
 //! Autonomous AI Verification Loop runs Auto-Fix, Spec Synth, Tier 0 Safety, Multi-Core Z3 Proofs,
 //! Embedded Tests, In-Process `--jit` Concolic Fuzzing, AI Performance Oracle, and Proof
@@ -20,10 +19,17 @@ use crate::runtime::Interpreter;
 use crate::sha256::sha256_hex;
 use crate::smt::VerifyStatus;
 use crate::synth::synth_from_spec;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
+
+const SIGNED_MAGIC: &[u8; 8] = b"AXCERT02";
+
+fn signature_message(json: &[u8]) -> Vec<u8> {
+    [b"Axiom AXCERT02\0".as_slice(), json].concat()
+}
 
 pub const AXIOM_CERT_MAGIC: &[u8; 8] = b"AXCERT01";
 
@@ -31,7 +37,8 @@ pub const AXIOM_CERT_MAGIC: &[u8; 8] = b"AXCERT01";
 // 1. Proof-Carrying Native Binary Certificate
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProofCertificate {
     pub version: String,
     pub module: String,
@@ -46,6 +53,8 @@ pub struct ProofCertificate {
     pub z3_proven_fns: Vec<String>,
     pub obligations_proven: usize,
     pub obligations_checked: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier1_results: Option<Vec<(String, String)>>,
     pub cert_sha256: String,
 }
 
@@ -86,6 +95,12 @@ pub fn collect_module_capabilities(module: &Module) -> Vec<String> {
 }
 
 fn canonical_cert_signing_payload(c: &ProofCertificate) -> String {
+    if c.tier1_results.is_some() {
+        let mut payload = c.clone();
+        payload.cert_sha256.clear();
+        return cert_to_json(&payload);
+    }
+    // Legacy AXCERT01 checksums used this field order.
     format!(
         "v={}|mod={}|tgt={}|bin={}|len={}|merkle={}|t0={}|zdr={}|zae={}|caps={}|z3={}|op={}|oc={}",
         c.version,
@@ -137,6 +152,13 @@ pub fn build_proof_certificate(
         z3_proven_fns,
         obligations_proven,
         obligations_checked,
+        tier1_results: Some(
+            report
+                .tier1
+                .iter()
+                .map(|v| (v.fn_name.clone(), v.status.as_str().into()))
+                .collect(),
+        ),
         cert_sha256: String::new(),
     };
     cert.cert_sha256 = sha256_hex(canonical_cert_signing_payload(&cert).as_bytes());
@@ -144,31 +166,15 @@ pub fn build_proof_certificate(
 }
 
 pub fn cert_to_json(c: &ProofCertificate) -> String {
-    format!(
-        "{{\"version\":{},\"module\":{},\"target\":{},\"binary_sha256\":{},\"binary_bytes\":{},\"csg_merkle_root\":{},\"tier0_clean\":{},\"zero_data_race\":{},\"zero_arena_escape\":{},\"capabilities_allowed\":{},\"z3_proven_fns\":{},\"obligations_proven\":{},\"obligations_checked\":{},\"cert_sha256\":{}}}",
-        json::esc(&c.version),
-        json::esc(&c.module),
-        json::esc(&c.target),
-        json::esc(&c.binary_sha256),
-        c.binary_bytes,
-        json::esc(&c.csg_merkle_root),
-        c.tier0_clean,
-        c.zero_data_race,
-        c.zero_arena_escape,
-        json::str_array(&c.capabilities_allowed),
-        json::str_array(&c.z3_proven_fns),
-        c.obligations_proven,
-        c.obligations_checked,
-        json::esc(&c.cert_sha256)
-    )
+    serde_json::to_string(c).expect("certificate contains only JSON-compatible fields")
 }
 
 fn strip_existing_cert_prefix(bytes: &[u8]) -> &[u8] {
-    if bytes.len() >= 16 && &bytes[bytes.len() - 8..] == AXIOM_CERT_MAGIC {
+    if bytes.len() >= 16 && (bytes.ends_with(AXIOM_CERT_MAGIC) || bytes.ends_with(SIGNED_MAGIC)) {
         let len_bytes: [u8; 8] = bytes[bytes.len() - 16..bytes.len() - 8]
             .try_into()
             .unwrap_or([0; 8]);
-        let clen = u64::from_le_bytes(len_bytes) as usize;
+        let clen = usize::try_from(u64::from_le_bytes(len_bytes)).unwrap_or(usize::MAX);
         if clen <= bytes.len().saturating_sub(16) {
             return &bytes[..bytes.len() - 16 - clen];
         }
@@ -176,25 +182,46 @@ fn strip_existing_cert_prefix(bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// Embed a tamper-evident SHA-256 Proof Certificate into a compiled native binary.
+/// Embed an unsigned AXCERT01 integrity record into a compiled native binary.
 pub fn embed_proof_certificate(
     bin_path: &Path,
     module: &Module,
     report: &FullCheckReport,
     target: &str,
 ) -> Result<ProofCertificate, String> {
+    embed_with_key(bin_path, module, report, target, None)
+}
+
+pub fn embed_with_key(
+    bin_path: &Path,
+    module: &Module,
+    report: &FullCheckReport,
+    target: &str,
+    key: Option<&SigningKey>,
+) -> Result<ProofCertificate, String> {
     let existing = fs::read(bin_path)
         .map_err(|e| format!("failed reading binary `{}`: {}", bin_path.display(), e))?;
     let raw_bin = strip_existing_cert_prefix(&existing);
-    let cert = build_proof_certificate(module, report, target, raw_bin);
+    let mut cert = build_proof_certificate(module, report, target, raw_bin);
+    if key.is_none() {
+        // AXCERT01 readers expect the original field set and checksum order.
+        cert.tier1_results = None;
+        cert.cert_sha256 = sha256_hex(canonical_cert_signing_payload(&cert).as_bytes());
+    }
     let cert_json = cert_to_json(&cert);
     let cert_bytes = cert_json.as_bytes();
 
     let mut out = Vec::with_capacity(raw_bin.len() + cert_bytes.len() + 16);
     out.extend_from_slice(raw_bin);
     out.extend_from_slice(cert_bytes);
-    out.extend_from_slice(&(cert_bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(AXIOM_CERT_MAGIC);
+    let magic = if let Some(key) = key {
+        out.extend_from_slice(&key.sign(&signature_message(cert_bytes)).to_bytes());
+        SIGNED_MAGIC
+    } else {
+        AXIOM_CERT_MAGIC
+    };
+    out.extend_from_slice(&((out.len() - raw_bin.len()) as u64).to_le_bytes());
+    out.extend_from_slice(magic);
 
     fs::write(bin_path, &out).map_err(|e| {
         format!(
@@ -203,22 +230,25 @@ pub fn embed_proof_certificate(
             e
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(bin_path, fs::Permissions::from_mode(0o755));
-    }
     Ok(cert)
 }
 
-/// Verify a Proof-Carrying Native Binary offline in < 1 ms (zero source files required!).
+/// Only checks consistency. A keyless report can never be valid.
 pub fn verify_proof_binary(bin_path: &Path) -> Result<CertVerifyReport, String> {
+    verify_with_key(bin_path, None)
+}
+
+pub fn verify_with_key(
+    bin_path: &Path,
+    key: Option<&VerifyingKey>,
+) -> Result<CertVerifyReport, String> {
     let t0 = Instant::now();
     let bytes = fs::read(bin_path)
         .map_err(|e| format!("failed reading binary `{}`: {}", bin_path.display(), e))?;
     let path_str = bin_path.display().to_string();
 
-    if bytes.len() < 16 || &bytes[bytes.len() - 8..] != AXIOM_CERT_MAGIC {
+    let signed = bytes.ends_with(SIGNED_MAGIC);
+    if bytes.len() < 16 || (!signed && !bytes.ends_with(AXIOM_CERT_MAGIC)) {
         return Ok(CertVerifyReport {
             valid: false,
             status: "NO_CERTIFICATE".into(),
@@ -236,8 +266,9 @@ pub fn verify_proof_binary(bin_path: &Path) -> Result<CertVerifyReport, String> 
     let len_bytes: [u8; 8] = bytes[bytes.len() - 16..bytes.len() - 8]
         .try_into()
         .unwrap_or([0; 8]);
-    let clen = u64::from_le_bytes(len_bytes) as usize;
-    if clen == 0 || clen > bytes.len() - 16 {
+    let clen = usize::try_from(u64::from_le_bytes(len_bytes)).unwrap_or(usize::MAX);
+    let sig_len = if signed { 64 } else { 0 };
+    if clen <= sig_len || clen > bytes.len() - 16 {
         return Ok(CertVerifyReport {
             valid: false,
             status: "CORRUPT_TRAILER".into(),
@@ -254,22 +285,10 @@ pub fn verify_proof_binary(bin_path: &Path) -> Result<CertVerifyReport, String> 
 
     let prefix_len = bytes.len() - 16 - clen;
     let raw_prefix = &bytes[..prefix_len];
-    let cert_slice = &bytes[prefix_len..bytes.len() - 16];
+    let (cert_slice, sig) = bytes[prefix_len..bytes.len() - 16].split_at(clen - sig_len);
     let actual_bin_sha = sha256_hex(raw_prefix);
 
-    let Ok(cert_text) = std::str::from_utf8(cert_slice) else {
-        return Ok(CertVerifyReport {
-            valid: false,
-            status: "CORRUPT_TRAILER".into(),
-            binary_path: path_str,
-            verify_us: t0.elapsed().as_micros(),
-            actual_binary_sha256: actual_bin_sha,
-            certificate: None,
-            error: Some("certificate payload is not valid UTF-8".into()),
-        });
-    };
-
-    let Some(cert) = parse_cert_json(cert_text) else {
+    let Ok(cert) = serde_json::from_slice::<ProofCertificate>(cert_slice) else {
         return Ok(CertVerifyReport {
             valid: false,
             status: "CORRUPT_TRAILER".into(),
@@ -324,14 +343,35 @@ pub fn verify_proof_binary(bin_path: &Path) -> Result<CertVerifyReport, String> 
         });
     }
 
+    let (status, error) = match key {
+        None => (
+            "INTEGRITY_ONLY",
+            Some("untrusted: no trusted public key supplied"),
+        ),
+        Some(_) if !signed => ("UNSIGNED", Some("AXCERT01 has no Ed25519 signature")),
+        Some(key) => {
+            let signature = Signature::from_bytes(sig.try_into().expect("64-byte signature"));
+            if key
+                .verify_strict(&signature_message(cert_slice), &signature)
+                .is_ok()
+            {
+                ("VALID", None)
+            } else {
+                (
+                    "INVALID_SIGNATURE",
+                    Some("Ed25519 signature did not verify with the trusted key"),
+                )
+            }
+        }
+    };
     Ok(CertVerifyReport {
-        valid: true,
-        status: "VALID".into(),
+        valid: error.is_none(),
+        status: status.into(),
         binary_path: path_str,
         verify_us: t0.elapsed().as_micros(),
         actual_binary_sha256: actual_bin_sha,
         certificate: Some(cert),
-        error: None,
+        error: error.map(String::from),
     })
 }
 
@@ -363,10 +403,15 @@ pub fn render_cert_verify_human(rep: &CertVerifyReport) -> String {
         "=== Axiom Proof-Carrying Binary Verification (`{}`) ===\n",
         rep.binary_path
     );
-    if rep.valid {
+    if rep.valid || rep.status == "INTEGRITY_ONLY" {
         let c = rep.certificate.as_ref().unwrap();
         out.push_str(&format!(
-            "  ✓ VALID (verified in {:.3} ms | target=`{}` | module=`{}` | Axiom v{})\n",
+            "  {} (checked in {:.3} ms | target=`{}` | module=`{}` | Axiom v{})\n",
+            if rep.valid {
+                "VALID Ed25519 signature"
+            } else {
+                "INTEGRITY_ONLY (untrusted claims)"
+            },
             rep.verify_us as f64 / 1000.0,
             c.target,
             c.module,
@@ -379,7 +424,7 @@ pub fn render_cert_verify_human(rep: &CertVerifyReport) -> String {
         out.push_str(&format!("  CSG Merkle Root:  {}\n", c.csg_merkle_root));
         out.push_str(&format!("  Cert Seal SHA256: {}\n", c.cert_sha256));
         out.push_str(&format!(
-            "  Safety Proofs:    Tier0={} | ZeroDataRace={} | ZeroArenaEscape={}\n",
+            "  Tier 0 claims:    Tier0={} | ZeroDataRace={} | ZeroArenaEscape={}\n",
             c.tier0_clean, c.zero_data_race, c.zero_arena_escape
         ));
         out.push_str(&format!(
@@ -392,6 +437,17 @@ pub fn render_cert_verify_human(rep: &CertVerifyReport) -> String {
             c.obligations_proven,
             c.obligations_checked
         ));
+        out.push_str("  Tier 1 coverage (signature authenticates claims only):\n");
+        if let Some(results) = &c.tier1_results {
+            if results.is_empty() {
+                out.push_str("    no Tier 1 results\n");
+            }
+            for (name, status) in results {
+                out.push_str(&format!("    {name}: {status}\n"));
+            }
+        } else {
+            out.push_str("    unavailable (legacy certificate)\n");
+        }
     } else {
         out.push_str(&format!(
             "  ✗ INVALID [{}] (checked in {:.3} ms)\n",
@@ -502,7 +558,7 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
     let z3_failed_fns: Vec<String> = report
         .tier1
         .iter()
-        .filter(|v| v.status == VerifyStatus::ProofFailed)
+        .filter(|v| v.status.blocks_codegen())
         .map(|v| v.fn_name.clone())
         .collect();
     phases.push(format!(
@@ -636,109 +692,4 @@ pub fn render_verify_loop_human(rep: &VerifyLoopReport) -> String {
         rep.capabilities_allowed.join(", ")
     ));
     out
-}
-
-// ============================================================================
-// Zero-dependency Canonical JSON Parsing Helpers for ProofCertificate
-// ============================================================================
-
-fn json_str_field(raw: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\":", key);
-    let idx = raw.find(&needle)?;
-    let after = raw[idx + needle.len()..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = after[1..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                o => out.push(o),
-            },
-            o => out.push(o),
-        }
-    }
-    None
-}
-
-fn json_bool_field(raw: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{}\":", key);
-    let idx = raw.find(&needle)?;
-    let after = raw[idx + needle.len()..].trim_start();
-    if after.starts_with("true") {
-        Some(true)
-    } else if after.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn json_usize_field(raw: &str, key: &str) -> Option<usize> {
-    let needle = format!("\"{}\":", key);
-    let idx = raw.find(&needle)?;
-    let after = raw[idx + needle.len()..].trim_start();
-    let end = after
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(after.len());
-    after[..end].parse::<usize>().ok()
-}
-
-fn json_str_array_field(raw: &str, key: &str) -> Option<Vec<String>> {
-    let needle = format!("\"{}\":", key);
-    let idx = raw.find(&needle)?;
-    let after = raw[idx + needle.len()..].trim_start();
-    if !after.starts_with('[') {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut chars = after[1..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            ']' => return Some(out),
-            '"' => {
-                let mut s = String::new();
-                while let Some(sc) = chars.next() {
-                    match sc {
-                        '"' => break,
-                        '\\' => {
-                            if let Some(e) = chars.next() {
-                                s.push(e);
-                            }
-                        }
-                        o => s.push(o),
-                    }
-                }
-                out.push(s);
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn parse_cert_json(raw: &str) -> Option<ProofCertificate> {
-    Some(ProofCertificate {
-        version: json_str_field(raw, "version")?,
-        module: json_str_field(raw, "module")?,
-        target: json_str_field(raw, "target")?,
-        binary_sha256: json_str_field(raw, "binary_sha256")?,
-        binary_bytes: json_usize_field(raw, "binary_bytes")?,
-        csg_merkle_root: json_str_field(raw, "csg_merkle_root")?,
-        tier0_clean: json_bool_field(raw, "tier0_clean")?,
-        zero_data_race: json_bool_field(raw, "zero_data_race")?,
-        zero_arena_escape: json_bool_field(raw, "zero_arena_escape")?,
-        capabilities_allowed: json_str_array_field(raw, "capabilities_allowed")?,
-        z3_proven_fns: json_str_array_field(raw, "z3_proven_fns")?,
-        obligations_proven: json_usize_field(raw, "obligations_proven")?,
-        obligations_checked: json_usize_field(raw, "obligations_checked")?,
-        cert_sha256: json_str_field(raw, "cert_sha256")?,
-    })
 }

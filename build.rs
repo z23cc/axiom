@@ -3,57 +3,58 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=runtime/axiom_core.c");
+    println!("cargo:rerun-if-changed=runtime/axiom_core.h");
+    println!("cargo:rerun-if-changed=runtime/axiom_events.h");
     println!("cargo:rerun-if-changed=runtime/axiom_silicon.m");
     println!("cargo:rerun-if-changed=runtime/axiom_portable.c");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let obj_path = out_dir.join("axiom_rt.o");
+    let core = out_dir.join("axiom_core.o");
+    let adapter = out_dir.join("axiom_rt.o");
     let lib_path = out_dir.join("libaxiom_rt.a");
-
-    let status = if target_os == "macos" {
-        Command::new("clang")
-            .args([
-                "-O3",
-                "-fobjc-arc",
-                "-mmacosx-version-min=11.0",
-                "-c",
-                "runtime/axiom_silicon.m",
-                "-o",
-            ])
-            .arg(&obj_path)
-            .status()
-            .expect("failed to invoke clang on runtime/axiom_silicon.m")
+    let mac = target_os == "macos";
+    let compiler = if mac || Command::new("clang").arg("--version").output().is_ok() {
+        "clang"
     } else {
-        let compiler = if Command::new("clang").arg("--version").output().is_ok() {
-            "clang"
-        } else {
-            "cc"
-        };
-        Command::new(compiler)
-            .args(["-O3", "-c", "runtime/axiom_portable.c", "-o"])
-            .arg(&obj_path)
-            .status()
-            .expect("failed to invoke C compiler on runtime/axiom_portable.c")
+        "cc"
     };
-    assert!(
-        status.success(),
-        "compiling native Axiom JIT runtime failed with {:?}",
-        status
-    );
+    let platform = if mac {
+        "runtime/axiom_silicon.m"
+    } else {
+        "runtime/axiom_portable.c"
+    };
+    for (source, object) in [("runtime/axiom_core.c", &core), (platform, &adapter)] {
+        let mut cmd = Command::new(compiler);
+        if mac {
+            cmd.args(["-DAXIOM_METAL", "-mmacosx-version-min=11.0"]);
+            if source == platform {
+                cmd.arg("-fobjc-arc");
+            }
+        }
+        let status = cmd
+            .args(["-O3", "-c", source, "-o"])
+            .arg(object)
+            .status()
+            .expect("failed to invoke runtime compiler");
+        assert!(status.success(), "compiling {source} failed with {status}");
+    }
 
     let ar_status = if target_os == "macos" {
         Command::new("libtool")
             .args(["-static", "-o"])
             .arg(&lib_path)
-            .arg(&obj_path)
+            .arg(&core)
+            .arg(&adapter)
             .status()
             .expect("failed to invoke libtool for libaxiom_rt.a")
     } else {
         Command::new("ar")
             .arg("rcs")
             .arg(&lib_path)
-            .arg(&obj_path)
+            .arg(&core)
+            .arg(&adapter)
             .status()
             .expect("failed to invoke ar for libaxiom_rt.a")
     };

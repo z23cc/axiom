@@ -7,6 +7,7 @@ pub mod cli;
 pub mod frontend;
 pub mod opt;
 pub mod runtime;
+pub mod stdlib;
 pub mod util;
 pub mod verify;
 

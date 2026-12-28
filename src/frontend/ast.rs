@@ -285,6 +285,77 @@ pub struct Block {
     pub span: Span,
 }
 
+pub(crate) fn block_always_terminates(b: &Block) -> bool {
+    for s in &b.stmts {
+        match s {
+            Stmt::Return { .. } | Stmt::Fail { .. } => return true,
+            Stmt::If {
+                then_blk,
+                else_blk: Some(eb),
+                ..
+            } if block_always_terminates(then_blk) && block_always_terminates(eb) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+impl Block {
+    // Lower an owner-valued conditional to separate return edges. On each edge
+    // only the selected value leaves the scope, and the other owners stay live.
+    pub(crate) fn split_owner_returns(&mut self, returns_tail: bool) {
+        if returns_tail {
+            if let Some(tail) = self.tail.take() {
+                self.stmts.push(Stmt::Return {
+                    span: tail.span(),
+                    value: Some(*tail),
+                });
+            }
+        }
+        for stmt in &mut self.stmts {
+            match stmt {
+                Stmt::Return {
+                    value: value @ Some(Expr::IfExpr { .. }),
+                    ..
+                } => {
+                    let Some(Expr::IfExpr {
+                        cond,
+                        mut then_blk,
+                        mut else_blk,
+                        span,
+                    }) = value.take()
+                    else {
+                        unreachable!()
+                    };
+                    then_blk.split_owner_returns(true);
+                    else_blk.split_owner_returns(true);
+                    *stmt = Stmt::If {
+                        cond: *cond,
+                        then_blk,
+                        else_blk: Some(else_blk),
+                        span,
+                    };
+                }
+                Stmt::If {
+                    then_blk, else_blk, ..
+                } => {
+                    then_blk.split_owner_returns(false);
+                    if let Some(other) = else_blk {
+                        other.split_owner_returns(false);
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::ForIn { body, .. }
+                | Stmt::ForRange { body, .. }
+                | Stmt::Arena { body, .. } => body.split_owner_returns(false),
+                _ => {}
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssignOp {
     Assign,

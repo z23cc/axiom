@@ -697,3 +697,6 @@ fn write_i64_sleb(out: &mut Vec<u8>, mut val: i64) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

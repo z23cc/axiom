@@ -315,7 +315,8 @@ fn is_scalar_ssa_ty(ty: &SsaType) -> bool {
 
 fn is_scalar_or_vec_ssa_ty(ty: &SsaType, allow_jit_rt: bool) -> bool {
     is_scalar_ssa_ty(ty)
-        || (allow_jit_rt && matches!(ty, SsaType::Ptr(n) if n == "Vec" || n == "Vec<f64>"))
+        || (allow_jit_rt
+            && matches!(ty, SsaType::Ptr(n) if n == "Vec" || n == "Vec<f64>" || n=="Map" || n=="Map<u64,u64>"))
 }
 
 /// Check if an `SsaFn` is eligible for SSA-Direct ARM64 emission (supports u64, i64, f64, bool, calls, & spilling!).
@@ -359,6 +360,7 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
                 | SsaOp::UnaryOp { .. }
                 | SsaOp::Select { .. }
                 | SsaOp::Crc32Byte { .. } => {}
+                SsaOp::RuntimeCall { args, .. } if allow_jit_rt && args.len() <= 3 => {}
                 SsaOp::Call { args, .. } if args.len() <= 8 => {}
                 SsaOp::VecGet { .. } | SsaOp::VecSet { .. } | SsaOp::VecLen { .. }
                     if allow_jit_rt => {}
@@ -407,7 +409,8 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
             ssa.blocks[b].insts.iter().any(|i| {
                 matches!(
                     i.op,
-                    SsaOp::VecGet { .. }
+                    SsaOp::RuntimeCall { .. }
+                        | SsaOp::VecGet { .. }
                         | SsaOp::VecSet { .. }
                         | SsaOp::VecLen { .. }
                         | SsaOp::MethodCall { .. }
@@ -415,10 +418,12 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
             })
         });
     let has_calls = rpo.iter().any(|&b| {
-        ssa.blocks[b]
-            .insts
-            .iter()
-            .any(|i| matches!(i.op, SsaOp::Call { .. } | SsaOp::MethodCall { .. }))
+        ssa.blocks[b].insts.iter().any(|i| {
+            matches!(
+                i.op,
+                SsaOp::RuntimeCall { .. } | SsaOp::Call { .. } | SsaOp::MethodCall { .. }
+            )
+        })
     });
 
     // Collect constants & types & use counts
@@ -1233,7 +1238,7 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                 }
                 store_gpr(words, dst, rd);
             }
-            SsaOp::Call { callee, args, .. } => {
+            SsaOp::RuntimeCall { callee, args } | SsaOp::Call { callee, args, .. } => {
                 // Stage all args (u64/i64/bool & f64 raw bits) via stack push/pop into X0..X7!
                 for (_, av) in args {
                     let r = if val_types.get(av) == Some(&SsaType::F64) {
@@ -1248,9 +1253,18 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                 for ai in (0..args.len()).rev() {
                     words.push(0xf841_07e0 | (ai as u32)); // LDR X_ai, [SP], #16
                 }
-                let bl_site = words.len();
-                call_patches.push((bl_site, callee.clone()));
-                words.push(0x9400_0000); // BL placeholder
+                if matches!(inst.op, SsaOp::RuntimeCall { .. }) {
+                    let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)?;
+                    emit_imm64_reg(words, 16, addr);
+                    words.push(enc_blr(16));
+                    if inst.ty == SsaType::Bool {
+                        words.push(0x9240_0000);
+                    } // AND X0, X0, #1 (C int8_t)
+                } else {
+                    let bl_site = words.len();
+                    call_patches.push((bl_site, callee.clone()));
+                    words.push(0x9400_0000); // BL placeholder
+                }
                 if let Some(dst) = dst_opt {
                     if inst.ty == SsaType::F64 {
                         match dst {
@@ -1788,7 +1802,10 @@ fn detect_unrollable_loop(
                 break;
             }
             for inst in &ssa.blocks[cur].insts {
-                if matches!(inst.op, SsaOp::Call { .. } | SsaOp::MethodCall { .. }) {
+                if matches!(
+                    inst.op,
+                    SsaOp::RuntimeCall { .. } | SsaOp::Call { .. } | SsaOp::MethodCall { .. }
+                ) {
                     ok = false;
                     break;
                 }

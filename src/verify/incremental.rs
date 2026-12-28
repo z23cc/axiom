@@ -7,6 +7,9 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+// Older entries may omit unsupported contract clauses.
+const PROOF_CACHE_FILE: &str = "proof_cache_v2.tsv";
+
 /// Salsa-style Incremental Query Engine with Spec/Body Early Cutoff.
 ///
 /// Key property:
@@ -55,7 +58,7 @@ impl IncrementalDb {
 
     pub fn load_from_dir(root_dir: &Path) -> Self {
         let mut db = Self::new();
-        let cache_file = root_dir.join(".axiom").join("proof_cache.tsv");
+        let cache_file = root_dir.join(".axiom").join(PROOF_CACHE_FILE);
         if let Ok(text) = fs::read_to_string(cache_file) {
             for line in text.lines() {
                 let parts: Vec<&str> = line.split('\t').collect();
@@ -107,7 +110,7 @@ impl IncrementalDb {
                 entry.obligations_proven
             ));
         }
-        fs::write(dir.join("proof_cache.tsv"), out).map_err(|e| e.to_string())
+        fs::write(dir.join(PROOF_CACHE_FILE), out).map_err(|e| e.to_string())
     }
 
     pub fn check_incremental(&mut self, m: &Module) -> IncrementalCheckReport {
@@ -255,9 +258,7 @@ impl IncrementalDb {
                             }));
                         }
                         for h in handles {
-                            if let Ok(part) = h.join() {
-                                out.extend(part);
-                            }
+                            out.extend(h.join().expect("incremental verification worker failed"));
                         }
                     });
                     out

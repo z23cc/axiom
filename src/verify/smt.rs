@@ -16,6 +16,10 @@ pub enum VerifyStatus {
 }
 
 impl VerifyStatus {
+    pub fn blocks_codegen(&self) -> bool {
+        matches!(self, Self::ProofFailed | Self::FallbackSim)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             VerifyStatus::Proven => "PROVEN",
@@ -299,30 +303,29 @@ impl<'a> SmtBuilder<'a> {
                         let mut rstate = state.clone();
                         rstate.vars.insert("self".into(), v.clone());
                         let rsnap = rstate.clone();
-                        if let Some(rv) = self.eval_expr(&td.predicate, &mut rstate, &rsnap, false)
+                        if let Some(rsmt) =
+                            self.eval_scalar(&td.predicate, &mut rstate, &rsnap, false)
                         {
-                            if let Some(rsmt) = rv.smt_expr() {
-                                self.obligations.push(Obligation {
-                                    clause_label: format!(
-                                        "refinement `{}` on `{}({})`: {}",
-                                        aname,
-                                        callee,
-                                        p.name,
-                                        fmt::format_expr(&td.predicate)
-                                    ),
-                                    fault_kind: format!("refinement_violated({})", aname),
-                                    path_conds: state.path_conds.clone(),
-                                    assertion: rsmt,
-                                    extra_assumptions: state.assumptions.clone(),
-                                    suggestions: vec![format!(
-                                        "ensure `{}` satisfies `{}` before calling `{}`",
-                                        p.name,
-                                        fmt::format_expr(&td.predicate),
-                                        callee
-                                    )],
-                                    inspect_exprs: state.inspect_exprs.clone(),
-                                });
-                            }
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "refinement `{}` on `{}({})`: {}",
+                                    aname,
+                                    callee,
+                                    p.name,
+                                    fmt::format_expr(&td.predicate)
+                                ),
+                                fault_kind: format!("refinement_violated({})", aname),
+                                path_conds: state.path_conds.clone(),
+                                assertion: rsmt,
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![format!(
+                                    "ensure `{}` satisfies `{}` before calling `{}`",
+                                    p.name,
+                                    fmt::format_expr(&td.predicate),
+                                    callee
+                                )],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
                         }
                     }
                 }
@@ -340,9 +343,8 @@ impl<'a> SmtBuilder<'a> {
                     rec_state.vars.insert(p.name.clone(), v.clone());
                 }
                 let rec_snap = rec_state.clone();
-                if let Some(dv) = self.eval_expr(&dec_expr, &mut rec_state, &rec_snap, false) {
-                    if let Some(dsmt) = dv.smt_expr() {
-                        self.obligations.push(Obligation {
+                if let Some(dsmt) = self.eval_scalar(&dec_expr, &mut rec_state, &rec_snap, false) {
+                    self.obligations.push(Obligation {
                             clause_label: format!(
                                 "termination `decreases {}` at recursive call `{}`",
                                 fmt::format_expr(&dec_expr),
@@ -362,7 +364,6 @@ impl<'a> SmtBuilder<'a> {
                             )],
                             inspect_exprs: state.inspect_exprs.clone(),
                         });
-                    }
                 }
                 if callee_fn.requires.is_empty() && callee_fn.ensures.is_empty() {
                     return Some(self.fresh_val_for_type(
@@ -395,27 +396,25 @@ impl<'a> SmtBuilder<'a> {
             if check_safety {
                 let pre_snap = pre_state.clone();
                 for (ridx, req) in callee_fn.requires.iter().enumerate() {
-                    if let Some(rv) = self.eval_expr(req, &mut pre_state, &pre_snap, false) {
-                        if let Some(rsmt) = rv.smt_expr() {
-                            self.obligations.push(Obligation {
-                                clause_label: format!(
-                                    "call precondition `{}::requires[{}]`: {}",
-                                    callee,
-                                    ridx,
-                                    fmt::format_expr(req)
-                                ),
-                                fault_kind: format!("callee_precondition_violated({})", callee),
-                                path_conds: pre_state.path_conds.clone(),
-                                assertion: rsmt,
-                                extra_assumptions: pre_state.assumptions.clone(),
-                                suggestions: vec![format!(
-                                    "ensure `{}` holds before calling `{}`",
-                                    fmt::format_expr(req),
-                                    callee
-                                )],
-                                inspect_exprs: pre_state.inspect_exprs.clone(),
-                            });
-                        }
+                    if let Some(rsmt) = self.eval_scalar(req, &mut pre_state, &pre_snap, false) {
+                        self.obligations.push(Obligation {
+                            clause_label: format!(
+                                "call precondition `{}::requires[{}]`: {}",
+                                callee,
+                                ridx,
+                                fmt::format_expr(req)
+                            ),
+                            fault_kind: format!("callee_precondition_violated({})", callee),
+                            path_conds: pre_state.path_conds.clone(),
+                            assertion: rsmt,
+                            extra_assumptions: pre_state.assumptions.clone(),
+                            suggestions: vec![format!(
+                                "ensure `{}` holds before calling `{}`",
+                                fmt::format_expr(req),
+                                callee
+                            )],
+                            inspect_exprs: pre_state.inspect_exprs.clone(),
+                        });
                     }
                 }
             }
@@ -474,10 +473,8 @@ impl<'a> SmtBuilder<'a> {
             }
 
             for ens in &callee_fn.ensures {
-                if let Some(ev) = self.eval_expr(ens, &mut post_state, &pre_snap, false) {
-                    if let Some(esmt) = ev.smt_expr() {
-                        post_state.assumptions.push(esmt);
-                    }
+                if let Some(esmt) = self.eval_scalar(ens, &mut post_state, &pre_snap, false) {
+                    post_state.assumptions.push(esmt);
                 }
             }
 
@@ -546,7 +543,45 @@ impl<'a> SmtBuilder<'a> {
         None
     }
 
+    // A missing translation must invalidate the whole proof, even if other
+    // clauses on the same path generated valid obligations.
+    fn eval_scalar(
+        &mut self,
+        expr: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<String> {
+        let term = self
+            .eval_expr(expr, state, initial, check_safety)?
+            .smt_expr();
+        if term.is_none() {
+            self.unsupported_reason = Some(format!(
+                "expected an SMT scalar for `{}`",
+                fmt::format_expr(expr)
+            ));
+        }
+        term
+    }
+
     fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<SymVal> {
+        let value = self.try_eval_expr(expr, state, initial, check_safety);
+        if value.is_none() && self.unsupported_reason.is_none() {
+            self.unsupported_reason = Some(format!(
+                "cannot translate `{}` to SMT",
+                fmt::format_expr(expr)
+            ));
+        }
+        value
+    }
+
+    fn try_eval_expr(
         &mut self,
         expr: &Expr,
         state: &mut SymState,
@@ -774,6 +809,13 @@ impl<'a> SmtBuilder<'a> {
                         }
                         None
                     }
+                    BinOp::BitOr | BinOp::BitXor if num_ty == TypeExpr::U64 => {
+                        let op = if *op == BinOp::BitOr { "bvor" } else { "bvxor" };
+                        Some(SymVal::Int(
+                            format!("(bv2int ({op} ((_ int2bv 64) {ls}) ((_ int2bv 64) {rs})))"),
+                            num_ty,
+                        ))
+                    }
                     BinOp::BitOr | BinOp::BitXor => None,
                     BinOp::Eq => Some(SymVal::Bool(format!("(= {} {})", ls, rs))),
                     BinOp::Ne => Some(SymVal::Bool(format!("(not (= {} {}))", ls, rs))),
@@ -1000,29 +1042,27 @@ impl<'a> SmtBuilder<'a> {
                             let mut rstate = cur.clone();
                             rstate.vars.insert("self".into(), v.clone());
                             let rsnap = rstate.clone();
-                            if let Some(rv) =
-                                self.eval_expr(&td.predicate, &mut rstate, &rsnap, false)
+                            if let Some(rsmt) =
+                                self.eval_scalar(&td.predicate, &mut rstate, &rsnap, false)
                             {
-                                if let Some(rsmt) = rv.smt_expr() {
-                                    self.obligations.push(Obligation {
-                                        clause_label: format!(
-                                            "let refinement `{}: {}`: {}",
-                                            name,
-                                            aname,
-                                            fmt::format_expr(&td.predicate)
-                                        ),
-                                        fault_kind: format!("refinement_violated({})", aname),
-                                        path_conds: cur.path_conds.clone(),
-                                        assertion: rsmt,
-                                        extra_assumptions: cur.assumptions.clone(),
-                                        suggestions: vec![format!(
-                                            "ensure value assigned to `{}` satisfies `{}`",
-                                            name,
-                                            fmt::format_expr(&td.predicate)
-                                        )],
-                                        inspect_exprs: cur.inspect_exprs.clone(),
-                                    });
-                                }
+                                self.obligations.push(Obligation {
+                                    clause_label: format!(
+                                        "let refinement `{}: {}`: {}",
+                                        name,
+                                        aname,
+                                        fmt::format_expr(&td.predicate)
+                                    ),
+                                    fault_kind: format!("refinement_violated({})", aname),
+                                    path_conds: cur.path_conds.clone(),
+                                    assertion: rsmt,
+                                    extra_assumptions: cur.assumptions.clone(),
+                                    suggestions: vec![format!(
+                                        "ensure value assigned to `{}` satisfies `{}`",
+                                        name,
+                                        fmt::format_expr(&td.predicate)
+                                    )],
+                                    inspect_exprs: cur.inspect_exprs.clone(),
+                                });
                             }
                         }
                     }
@@ -1149,10 +1189,9 @@ impl<'a> SmtBuilder<'a> {
                 else_blk,
                 ..
             } => {
-                let Some(cval) = self.eval_expr(cond, &mut cur, initial, true) else {
+                let Some(csmt) = self.eval_scalar(cond, &mut cur, initial, true) else {
                     return;
                 };
-                let Some(csmt) = cval.smt_expr() else { return };
 
                 // Then branch
                 let mut then_state = cur.clone();
@@ -1204,24 +1243,22 @@ impl<'a> SmtBuilder<'a> {
                 }
                 // Inductive Hoare Logic Loop Verification + Z3 Termination Proof (`decreases`)!
                 for (iidx, inv) in invariants.iter().enumerate() {
-                    if let Some(iv) = self.eval_expr(inv, &mut cur, initial, false) {
-                        if let Some(ismt) = iv.smt_expr() {
-                            self.obligations.push(Obligation {
-                                clause_label: format!(
-                                    "loop invariant base[{}]: {}",
-                                    iidx,
-                                    fmt::format_expr(inv)
-                                ),
-                                fault_kind: "loop_invariant_entry_violated".into(),
-                                path_conds: cur.path_conds.clone(),
-                                assertion: ismt,
-                                extra_assumptions: cur.assumptions.clone(),
-                                suggestions: vec![
-                                    "ensure loop invariant holds before entering the loop".into(),
-                                ],
-                                inspect_exprs: cur.inspect_exprs.clone(),
-                            });
-                        }
+                    if let Some(ismt) = self.eval_scalar(inv, &mut cur, initial, false) {
+                        self.obligations.push(Obligation {
+                            clause_label: format!(
+                                "loop invariant base[{}]: {}",
+                                iidx,
+                                fmt::format_expr(inv)
+                            ),
+                            fault_kind: "loop_invariant_entry_violated".into(),
+                            path_conds: cur.path_conds.clone(),
+                            assertion: ismt,
+                            extra_assumptions: cur.assumptions.clone(),
+                            suggestions: vec![
+                                "ensure loop invariant holds before entering the loop".into(),
+                            ],
+                            inspect_exprs: cur.inspect_exprs.clone(),
+                        });
                     }
                 }
 
@@ -1240,24 +1277,19 @@ impl<'a> SmtBuilder<'a> {
                     }
                 }
                 for inv in invariants {
-                    if let Some(iv) = self.eval_expr(inv, &mut ind_state, initial, false) {
-                        if let Some(ismt) = iv.smt_expr() {
-                            ind_state.assumptions.push(ismt);
-                        }
+                    if let Some(ismt) = self.eval_scalar(inv, &mut ind_state, initial, false) {
+                        ind_state.assumptions.push(ismt);
                     }
                 }
-                if let Some(cv) = self.eval_expr(cond, &mut ind_state, initial, true) {
-                    if let Some(csmt) = cv.smt_expr() {
-                        ind_state.path_conds.push(csmt);
-                    }
+                if let Some(csmt) = self.eval_scalar(cond, &mut ind_state, initial, true) {
+                    ind_state.path_conds.push(csmt);
                 }
 
                 // Evaluate loop termination measure BEFORE body execution!
                 let dec_before_smt = decreases.as_ref().and_then(|dec| {
                     let mut ds = ind_state.clone();
                     let snap = ds.clone();
-                    self.eval_expr(dec, &mut ds, &snap, false)
-                        .and_then(|v| v.smt_expr())
+                    self.eval_scalar(dec, &mut ds, &snap, false)
                 });
 
                 let mut step_paths = Vec::new();
@@ -1269,10 +1301,7 @@ impl<'a> SmtBuilder<'a> {
                     }
                     if let (Some(dec), Some(ref before_smt)) = (decreases.as_ref(), &dec_before_smt)
                     {
-                        if let Some(after_smt) = self
-                            .eval_expr(dec, &mut sp, initial, false)
-                            .and_then(|v| v.smt_expr())
-                        {
+                        if let Some(after_smt) = self.eval_scalar(dec, &mut sp, initial, false) {
                             self.obligations.push(Obligation {
                                 clause_label: format!(
                                     "loop termination `decreases {}`",
@@ -1294,9 +1323,8 @@ impl<'a> SmtBuilder<'a> {
                         }
                     }
                     for (iidx, inv) in invariants.iter().enumerate() {
-                        if let Some(iv) = self.eval_expr(inv, &mut sp, initial, false) {
-                            if let Some(ismt) = iv.smt_expr() {
-                                self.obligations.push(Obligation {
+                        if let Some(ismt) = self.eval_scalar(inv, &mut sp, initial, false) {
+                            self.obligations.push(Obligation {
                                     clause_label: format!(
                                         "loop invariant step[{}]: {}",
                                         iidx,
@@ -1311,7 +1339,6 @@ impl<'a> SmtBuilder<'a> {
                                     ],
                                     inspect_exprs: sp.inspect_exprs.clone(),
                                 });
-                            }
                         }
                     }
                 }
@@ -1328,16 +1355,12 @@ impl<'a> SmtBuilder<'a> {
                     }
                 }
                 for inv in invariants {
-                    if let Some(iv) = self.eval_expr(inv, &mut post_loop, initial, false) {
-                        if let Some(ismt) = iv.smt_expr() {
-                            post_loop.assumptions.push(ismt);
-                        }
+                    if let Some(ismt) = self.eval_scalar(inv, &mut post_loop, initial, false) {
+                        post_loop.assumptions.push(ismt);
                     }
                 }
-                if let Some(cv) = self.eval_expr(cond, &mut post_loop, initial, false) {
-                    if let Some(csmt) = cv.smt_expr() {
-                        post_loop.path_conds.push(format!("(not {})", csmt));
-                    }
+                if let Some(csmt) = self.eval_scalar(cond, &mut post_loop, initial, false) {
+                    post_loop.path_conds.push(format!("(not {})", csmt));
                 }
                 self.exec_stmts(rest, tail, post_loop, initial, out_paths);
             }
@@ -1520,23 +1543,26 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
             }));
         }
         for h in handles {
-            if let Ok(pairs) = h.join() {
-                for (idx, v) in pairs {
-                    results[idx] = Some(v);
-                }
+            for (idx, v) in h.join().expect("verification worker failed") {
+                results[idx] = Some(v);
             }
         }
     });
 
-    results.into_iter().flatten().collect()
+    results
+        .into_iter()
+        .map(|v| v.expect("missing verification result"))
+        .collect()
 }
 
-fn block_has_decreases(blk: &Block) -> bool {
+fn block_has_loop_contract(blk: &Block) -> bool {
     for s in &blk.stmts {
         match s {
             Stmt::While {
-                decreases: Some(_), ..
-            } => return true,
+                invariants,
+                decreases,
+                ..
+            } if !invariants.is_empty() || decreases.is_some() => return true,
             Stmt::While { body, .. }
             | Stmt::ForRange { body, .. }
             | Stmt::ForIn { body, .. }
@@ -1544,14 +1570,14 @@ fn block_has_decreases(blk: &Block) -> bool {
             | Stmt::Parallel { body, .. }
             | Stmt::Spawn { body, .. }
             | Stmt::Arena { body, .. }
-                if block_has_decreases(body) =>
+                if block_has_loop_contract(body) =>
             {
                 return true;
             }
             Stmt::If {
                 then_blk, else_blk, ..
-            } if block_has_decreases(then_blk)
-                || else_blk.as_ref().is_some_and(block_has_decreases) =>
+            } if block_has_loop_contract(then_blk)
+                || else_blk.as_ref().is_some_and(block_has_loop_contract) =>
             {
                 return true;
             }
@@ -1569,7 +1595,7 @@ fn fn_has_smt_obligations(
     if !f.requires.is_empty()
         || !f.ensures.is_empty()
         || f.decreases.is_some()
-        || block_has_decreases(&f.body)
+        || block_has_loop_contract(&f.body)
     {
         return true;
     }
@@ -1757,10 +1783,8 @@ fn verify_fn(
                 let mut rstate = init_state.clone();
                 rstate.vars.insert("self".into(), v);
                 let rsnap = rstate.clone();
-                if let Some(rv) = builder.eval_expr(&td.predicate, &mut rstate, &rsnap, false) {
-                    if let Some(s) = rv.smt_expr() {
-                        init_state.assumptions.push(s);
-                    }
+                if let Some(s) = builder.eval_scalar(&td.predicate, &mut rstate, &rsnap, false) {
+                    init_state.assumptions.push(s);
                 }
             }
         }
@@ -1769,35 +1793,31 @@ fn verify_fn(
     // Encode `requires` as assumptions
     let req_snap = init_state.clone();
     for req in &f.requires {
-        if let Some(rv) = builder.eval_expr(req, &mut init_state, &req_snap, false) {
-            if let Some(s) = rv.smt_expr() {
-                init_state.assumptions.push(s);
-            }
+        if let Some(s) = builder.eval_scalar(req, &mut init_state, &req_snap, false) {
+            init_state.assumptions.push(s);
         }
     }
 
     // Encode `decreases` entry measure & non-negativity proof obligation!
     if let Some(ref dec) = f.decreases {
         let dec_snap = init_state.clone();
-        if let Some(dv) = builder.eval_expr(dec, &mut init_state, &dec_snap, false) {
-            if let Some(dsmt) = dv.smt_expr() {
-                builder.obligations.push(Obligation {
-                    clause_label: format!(
-                        "termination entry `decreases {} >= 0`",
-                        fmt::format_expr(dec)
-                    ),
-                    fault_kind: "termination_measure_negative".into(),
-                    path_conds: Vec::new(),
-                    assertion: format!("(>= {} 0)", dsmt),
-                    extra_assumptions: init_state.assumptions.clone(),
-                    suggestions: vec![format!(
-                        "ensure `{}` is non-negative on entry",
-                        fmt::format_expr(dec)
-                    )],
-                    inspect_exprs: init_state.inspect_exprs.clone(),
-                });
-                builder.entry_decreases_smt = Some(dsmt);
-            }
+        if let Some(dsmt) = builder.eval_scalar(dec, &mut init_state, &dec_snap, false) {
+            builder.obligations.push(Obligation {
+                clause_label: format!(
+                    "termination entry `decreases {} >= 0`",
+                    fmt::format_expr(dec)
+                ),
+                fault_kind: "termination_measure_negative".into(),
+                path_conds: Vec::new(),
+                assertion: format!("(>= {} 0)", dsmt),
+                extra_assumptions: init_state.assumptions.clone(),
+                suggestions: vec![format!(
+                    "ensure `{}` is non-negative on entry",
+                    fmt::format_expr(dec)
+                )],
+                inspect_exprs: init_state.inspect_exprs.clone(),
+            });
+            builder.entry_decreases_smt = Some(dsmt);
         }
     }
 
@@ -1811,15 +1831,16 @@ fn verify_fn(
         &mut completed_paths,
     );
 
+    let fallback = |reason| FnVerification {
+        fn_name: f.name.clone(),
+        status: VerifyStatus::FallbackSim,
+        obligations_checked: 0,
+        obligations_proven: 0,
+        counterexample: None,
+        note: Some(reason),
+    };
     if let Some(reason) = builder.unsupported_reason {
-        return FnVerification {
-            fn_name: f.name.clone(),
-            status: VerifyStatus::FallbackSim,
-            obligations_checked: 0,
-            obligations_proven: 0,
-            counterexample: None,
-            note: Some(reason),
-        };
+        return fallback(reason);
     }
 
     // Add postcondition (`ensures`) obligations for every normal completed path
@@ -1832,9 +1853,9 @@ fn verify_fn(
             post_state.vars.insert(bind.clone(), rv.clone());
         }
         for (idx, ens) in f.ensures.iter().enumerate() {
-            if let Some(ev) = builder.eval_expr(ens, &mut post_state, &initial_snapshot, false) {
-                if let Some(esmt) = ev.smt_expr() {
-                    builder.obligations.push(Obligation {
+            if let Some(esmt) = builder.eval_scalar(ens, &mut post_state, &initial_snapshot, false)
+            {
+                builder.obligations.push(Obligation {
                         clause_label: format!("ensures[{}]: {}", idx, fmt::format_expr(ens)),
                         fault_kind: "postcondition_violated".into(),
                         path_conds: post_state.path_conds.clone(),
@@ -1846,7 +1867,6 @@ fn verify_fn(
                         ],
                         inspect_exprs: post_state.inspect_exprs.clone(),
                     });
-                }
             }
         }
         // Automatically verify return refinement type predicate on every normal return path!
@@ -1854,33 +1874,48 @@ fn verify_fn(
             if let Some(td) = refinements.get(aname) {
                 let mut rstate = post_state.clone();
                 rstate.vars.insert("self".into(), rv.clone());
-                if let Some(ev) =
-                    builder.eval_expr(&td.predicate, &mut rstate, &initial_snapshot, false)
+                if let Some(esmt) =
+                    builder.eval_scalar(&td.predicate, &mut rstate, &initial_snapshot, false)
                 {
-                    if let Some(esmt) = ev.smt_expr() {
-                        builder.obligations.push(Obligation {
-                            clause_label: format!(
-                                "return refinement `{}`: {}",
-                                aname,
-                                fmt::format_expr(&td.predicate)
-                            ),
-                            fault_kind: format!("refinement_violated({})", aname),
-                            path_conds: post_state.path_conds.clone(),
-                            assertion: esmt,
-                            extra_assumptions: post_state.assumptions.clone(),
-                            suggestions: vec![format!(
-                                "ensure returned value always satisfies `{}`",
-                                fmt::format_expr(&td.predicate)
-                            )],
-                            inspect_exprs: post_state.inspect_exprs.clone(),
-                        });
-                    }
+                    builder.obligations.push(Obligation {
+                        clause_label: format!(
+                            "return refinement `{}`: {}",
+                            aname,
+                            fmt::format_expr(&td.predicate)
+                        ),
+                        fault_kind: format!("refinement_violated({})", aname),
+                        path_conds: post_state.path_conds.clone(),
+                        assertion: esmt,
+                        extra_assumptions: post_state.assumptions.clone(),
+                        suggestions: vec![format!(
+                            "ensure returned value always satisfies `{}`",
+                            fmt::format_expr(&td.predicate)
+                        )],
+                        inspect_exprs: post_state.inspect_exprs.clone(),
+                    });
                 }
             }
         }
     }
 
+    if let Some(reason) = builder.unsupported_reason {
+        return fallback(reason);
+    }
     let total = builder.obligations.len();
+    if completed_paths.is_empty() {
+        return fallback("no complete symbolic paths".into());
+    }
+    // Parameter refinements and requires are assumptions here, obligations at the caller.
+    if total == 0 {
+        return FnVerification {
+            fn_name: f.name.clone(),
+            status: VerifyStatus::Unchecked,
+            obligations_checked: 0,
+            obligations_proven: 0,
+            counterexample: None,
+            note: Some("no local proof obligations".into()),
+        };
+    }
     let mut proven = 0usize;
 
     for ob in &builder.obligations {

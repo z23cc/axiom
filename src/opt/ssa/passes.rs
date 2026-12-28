@@ -1,0 +1,1471 @@
+use super::*;
+
+impl SsaFn {
+    // ========================================================================
+    // UNIFIED SSA OPTIMIZATION PIPELINE
+    // ========================================================================
+
+    pub fn run_pipeline(&mut self) {
+        for _round in 0..2 {
+            let before = (
+                self.stats.constants_folded,
+                self.stats.branches_pruned,
+                self.stats.gvn_eliminated,
+                self.stats.licm_hoisted,
+                self.stats.bounds_elided,
+                self.stats.dce_removed,
+            );
+            self.run_sccp();
+            self.run_gvn();
+            self.run_licm();
+            self.run_ssa_bounds_elision();
+            self.run_copy_prop_and_dce();
+            let after = (
+                self.stats.constants_folded,
+                self.stats.branches_pruned,
+                self.stats.gvn_eliminated,
+                self.stats.licm_hoisted,
+                self.stats.bounds_elided,
+                self.stats.dce_removed,
+            );
+            if after == before {
+                break;
+            }
+            self.modified = true;
+        }
+    }
+
+    // ========================================================================
+    // PASS 1: SPARSE CONDITIONAL CONSTANT PROPAGATION (SCCP — WEGMAN & ZADECK)
+    // ========================================================================
+
+    fn run_sccp(&mut self) {
+        #[derive(Debug, Clone, PartialEq)]
+        enum Lat {
+            Top,
+            Int(i128),
+            Float(f64),
+            Bool(bool),
+            Overdefined,
+        }
+
+        let meet = |a: &Lat, b: &Lat| -> Lat {
+            match (a, b) {
+                (Lat::Top, x) | (x, Lat::Top) => x.clone(),
+                (Lat::Int(x), Lat::Int(y)) if x == y => Lat::Int(*x),
+                (Lat::Float(x), Lat::Float(y)) if x.to_bits() == y.to_bits() => Lat::Float(*x),
+                (Lat::Bool(x), Lat::Bool(y)) if x == y => Lat::Bool(*x),
+                _ => Lat::Overdefined,
+            }
+        };
+
+        let mut lat: HashMap<ValueId, Lat> = HashMap::new();
+        let mut exec_edges: BTreeSet<(BlockId, BlockId)> = BTreeSet::new();
+        let mut exec_blocks: BTreeSet<BlockId> = BTreeSet::new();
+        let mut cfg_wl: VecDeque<BlockId> = VecDeque::new();
+        let mut ssa_wl: VecDeque<ValueId> = VecDeque::new();
+
+        // Build def-use map
+        let mut uses: HashMap<ValueId, Vec<BlockId>> = HashMap::new();
+        for bb in &self.blocks {
+            for phi in &bb.phis {
+                for &(_, v) in &phi.incoming {
+                    uses.entry(v).or_default().push(bb.id);
+                }
+            }
+            for inst in &bb.insts {
+                for opv in inst.op.operands() {
+                    uses.entry(opv).or_default().push(bb.id);
+                }
+            }
+            if let Terminator::Branch { cond, .. } = bb.term {
+                uses.entry(cond).or_default().push(bb.id);
+            }
+        }
+
+        exec_blocks.insert(self.entry);
+        cfg_wl.push_back(self.entry);
+
+        let eval_inst = |inst: &SsaInst, lat: &HashMap<ValueId, Lat>| -> Lat {
+            let get = |v: ValueId| lat.get(&v).cloned().unwrap_or(Lat::Top);
+            match &inst.op {
+                SsaOp::ConstInt(c) => Lat::Int(*c),
+                SsaOp::ConstFloat(f) => Lat::Float(*f),
+                SsaOp::ConstBool(b) => Lat::Bool(*b),
+                SsaOp::Copy(v) => get(*v),
+                SsaOp::UnaryOp { op, val } => match (op, get(*val)) {
+                    (UnaryOp::Neg, Lat::Int(x)) => Lat::Int(x.wrapping_neg()),
+                    (UnaryOp::Neg, Lat::Float(x)) => Lat::Float(-x),
+                    (UnaryOp::Not, Lat::Bool(b)) => Lat::Bool(!b),
+                    (_, Lat::Top) => Lat::Top,
+                    _ => Lat::Overdefined,
+                },
+                SsaOp::BinOp { op, lhs, rhs } => {
+                    let (a, b) = (get(*lhs), get(*rhs));
+                    if matches!(a, Lat::Overdefined) || matches!(b, Lat::Overdefined) {
+                        return Lat::Overdefined;
+                    }
+                    match (a, b) {
+                        (Lat::Int(x), Lat::Int(y)) => {
+                            let is_u64 = inst.ty == SsaType::U64;
+                            match op {
+                                BinOp::Add => x
+                                    .checked_add(y)
+                                    .filter(|r| !is_u64 || (*r >= 0 && *r <= u64::MAX as i128))
+                                    .map(Lat::Int)
+                                    .unwrap_or(Lat::Overdefined),
+                                BinOp::Sub => x
+                                    .checked_sub(y)
+                                    .filter(|r| !is_u64 || (*r >= 0 && *r <= u64::MAX as i128))
+                                    .map(Lat::Int)
+                                    .unwrap_or(Lat::Overdefined),
+                                BinOp::Mul => x
+                                    .checked_mul(y)
+                                    .filter(|r| !is_u64 || (*r >= 0 && *r <= u64::MAX as i128))
+                                    .map(Lat::Int)
+                                    .unwrap_or(Lat::Overdefined),
+                                BinOp::WrapAdd => {
+                                    if is_u64 {
+                                        Lat::Int((x as u64).wrapping_add(y as u64) as i128)
+                                    } else {
+                                        Lat::Int((x as i64).wrapping_add(y as i64) as i128)
+                                    }
+                                }
+                                BinOp::WrapSub => {
+                                    if is_u64 {
+                                        Lat::Int((x as u64).wrapping_sub(y as u64) as i128)
+                                    } else {
+                                        Lat::Int((x as i64).wrapping_sub(y as i64) as i128)
+                                    }
+                                }
+                                BinOp::WrapMul => {
+                                    if is_u64 {
+                                        Lat::Int((x as u64).wrapping_mul(y as u64) as i128)
+                                    } else {
+                                        Lat::Int((x as i64).wrapping_mul(y as i64) as i128)
+                                    }
+                                }
+                                BinOp::Div if y != 0 => Lat::Int(x / y),
+                                BinOp::Mod if y != 0 => Lat::Int(x % y),
+                                BinOp::BitAnd => Lat::Int(x & y),
+                                BinOp::BitOr => Lat::Int(x | y),
+                                BinOp::BitXor => Lat::Int(x ^ y),
+                                BinOp::Shl if (0..64).contains(&y) => {
+                                    Lat::Int(((x as u64).wrapping_shl(y as u32)) as i128)
+                                }
+                                BinOp::Shr if (0..64).contains(&y) => {
+                                    Lat::Int(((x as u64).wrapping_shr(y as u32)) as i128)
+                                }
+                                BinOp::Eq => Lat::Bool(x == y),
+                                BinOp::Ne => Lat::Bool(x != y),
+                                BinOp::Lt => Lat::Bool(x < y),
+                                BinOp::Le => Lat::Bool(x <= y),
+                                BinOp::Gt => Lat::Bool(x > y),
+                                BinOp::Ge => Lat::Bool(x >= y),
+                                _ => Lat::Overdefined,
+                            }
+                        }
+                        (Lat::Float(x), Lat::Float(y)) => match op {
+                            BinOp::Add => Lat::Float(x + y),
+                            BinOp::Sub => Lat::Float(x - y),
+                            BinOp::Mul => Lat::Float(x * y),
+                            BinOp::Div if y != 0.0 => Lat::Float(x / y),
+                            BinOp::Lt => Lat::Bool(x < y),
+                            BinOp::Le => Lat::Bool(x <= y),
+                            BinOp::Gt => Lat::Bool(x > y),
+                            BinOp::Ge => Lat::Bool(x >= y),
+                            _ => Lat::Overdefined,
+                        },
+                        (Lat::Bool(x), Lat::Bool(y)) => match op {
+                            BinOp::And => Lat::Bool(x && y),
+                            BinOp::Or => Lat::Bool(x || y),
+                            BinOp::Eq => Lat::Bool(x == y),
+                            BinOp::Ne => Lat::Bool(x != y),
+                            _ => Lat::Overdefined,
+                        },
+                        (Lat::Top, _) | (_, Lat::Top) => Lat::Top,
+                        _ => Lat::Overdefined,
+                    }
+                }
+                _ => Lat::Overdefined,
+            }
+        };
+
+        let mut iter_guard = 0usize;
+        while (!cfg_wl.is_empty() || !ssa_wl.is_empty()) && iter_guard < 10_000 {
+            iter_guard += 1;
+            let b_id = if let Some(b) = cfg_wl.pop_front() {
+                b
+            } else if let Some(v) = ssa_wl.pop_front() {
+                if let Some(ubbs) = uses.get(&v) {
+                    for &ub in ubbs {
+                        if exec_blocks.contains(&ub) {
+                            cfg_wl.push_back(ub);
+                        }
+                    }
+                }
+                continue;
+            } else {
+                break;
+            };
+
+            // Evaluate Phis (ONLY from executable incoming edges!)
+            for phi in &self.blocks[b_id].phis {
+                let mut acc = Lat::Top;
+                for &(pred, v) in &phi.incoming {
+                    if exec_edges.contains(&(pred, b_id)) {
+                        let vl = lat.get(&v).cloned().unwrap_or(Lat::Top);
+                        acc = meet(&acc, &vl);
+                    }
+                }
+                let prev = lat.get(&phi.id).cloned().unwrap_or(Lat::Top);
+                if acc != prev {
+                    lat.insert(phi.id, acc);
+                    ssa_wl.push_back(phi.id);
+                }
+            }
+
+            // Evaluate instructions
+            for inst in &self.blocks[b_id].insts {
+                let nv = eval_inst(inst, &lat);
+                let prev = lat.get(&inst.id).cloned().unwrap_or(Lat::Top);
+                if nv != prev {
+                    lat.insert(inst.id, nv);
+                    ssa_wl.push_back(inst.id);
+                }
+            }
+
+            // Evaluate terminator
+            match self.blocks[b_id].term {
+                Terminator::Jump(t) => {
+                    if exec_edges.insert((b_id, t)) {
+                        exec_blocks.insert(t);
+                        cfg_wl.push_back(t);
+                    }
+                }
+                Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => match lat.get(&cond).cloned().unwrap_or(Lat::Top) {
+                    Lat::Bool(true) => {
+                        if exec_edges.insert((b_id, then_bb)) {
+                            exec_blocks.insert(then_bb);
+                            cfg_wl.push_back(then_bb);
+                        }
+                    }
+                    Lat::Bool(false) => {
+                        if exec_edges.insert((b_id, else_bb)) {
+                            exec_blocks.insert(else_bb);
+                            cfg_wl.push_back(else_bb);
+                        }
+                    }
+                    Lat::Overdefined => {
+                        if exec_edges.insert((b_id, then_bb)) {
+                            exec_blocks.insert(then_bb);
+                            cfg_wl.push_back(then_bb);
+                        }
+                        if exec_edges.insert((b_id, else_bb)) {
+                            exec_blocks.insert(else_bb);
+                            cfg_wl.push_back(else_bb);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        // Materialize folded constants & prune constant branches!
+        let mut cfg_changed = false;
+        for bb in &mut self.blocks {
+            if !exec_blocks.contains(&bb.id) {
+                continue;
+            }
+            for inst in &mut bb.insts {
+                if !matches!(
+                    inst.op,
+                    SsaOp::ConstInt(_)
+                        | SsaOp::ConstFloat(_)
+                        | SsaOp::ConstBool(_)
+                        | SsaOp::ConstStr(_)
+                        | SsaOp::Param(_, _)
+                ) && inst.op.is_pure()
+                {
+                    match lat.get(&inst.id) {
+                        Some(Lat::Int(c)) => {
+                            inst.op = SsaOp::ConstInt(*c);
+                            self.stats.constants_folded += 1;
+                        }
+                        Some(Lat::Float(f)) => {
+                            inst.op = SsaOp::ConstFloat(*f);
+                            self.stats.constants_folded += 1;
+                        }
+                        Some(Lat::Bool(b)) => {
+                            inst.op = SsaOp::ConstBool(*b);
+                            self.stats.constants_folded += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = bb.term
+            {
+                if let Some(Lat::Bool(b)) = lat.get(&cond) {
+                    bb.term = Terminator::Jump(if *b { then_bb } else { else_bb });
+                    self.stats.branches_pruned += 1;
+                    cfg_changed = true;
+                }
+            }
+        }
+
+        if cfg_changed {
+            self.rebuild_cfg_edges();
+            // Prune dead incoming phi entries from newly unreachable predecessors
+            for bb in &mut self.blocks {
+                let live_preds: BTreeSet<BlockId> = bb.preds.iter().copied().collect();
+                for phi in &mut bb.phis {
+                    phi.incoming.retain(|(p, _)| live_preds.contains(p));
+                }
+            }
+            self.compute_dominators();
+            self.compute_dominance_frontiers();
+        }
+    }
+
+    // ========================================================================
+    // PASS 2: DOMINATOR-SCOPED GLOBAL VALUE NUMBERING / CSE (GVN)
+    // ========================================================================
+
+    fn run_gvn(&mut self) {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        enum GvnKey {
+            Int(i128, SsaType),
+            Float(u64),
+            Bool(bool),
+            Bin(BinOp, ValueId, ValueId, SsaType),
+            Un(UnaryOp, ValueId, SsaType),
+            VecLen(ValueId),
+        }
+
+        // Precompute constant integers for algebraic identities (`x + 0`, `x * 1`, etc.)
+        let mut const_ints: HashMap<ValueId, i128> = HashMap::new();
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                if let SsaOp::ConstInt(c) = inst.op {
+                    const_ints.insert(inst.id, c);
+                }
+            }
+        }
+
+        let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut gvn_hits = 0usize;
+
+        fn dfs_gvn(
+            ssa: &mut SsaFn,
+            bb: BlockId,
+            table: &mut HashMap<GvnKey, ValueId>,
+            const_ints: &HashMap<ValueId, i128>,
+            remap: &mut HashMap<ValueId, ValueId>,
+            gvn_hits: &mut usize,
+        ) {
+            let mut inserted_keys: Vec<GvnKey> = Vec::new();
+
+            // Simplify single-incoming or identical-operand phis
+            let mut phi_keep = Vec::with_capacity(ssa.blocks[bb].phis.len());
+            let old_phis = std::mem::take(&mut ssa.blocks[bb].phis);
+            for mut phi in old_phis {
+                for (_, v) in &mut phi.incoming {
+                    *v = resolve_remap(*v, remap);
+                }
+                if phi.incoming.len() == 1 {
+                    let only = phi.incoming[0].1;
+                    if only != phi.id {
+                        remap.insert(phi.id, only);
+                        continue;
+                    }
+                } else if !phi.incoming.is_empty() {
+                    let first = phi.incoming[0].1;
+                    if phi.incoming.iter().all(|(_, v)| *v == first) && first != phi.id {
+                        remap.insert(phi.id, first);
+                        continue;
+                    }
+                }
+                phi_keep.push(phi);
+            }
+            ssa.blocks[bb].phis = phi_keep;
+
+            for inst in &mut ssa.blocks[bb].insts {
+                inst.op.remap_operands(remap);
+
+                // Algebraic identity simplification before value numbering
+                if let SsaOp::BinOp { op, lhs, rhs } = inst.op {
+                    let lc = const_ints.get(&lhs).copied();
+                    let rc = const_ints.get(&rhs).copied();
+                    let simplified = match (op, lc, rc) {
+                        (BinOp::Add | BinOp::WrapAdd, _, Some(0))
+                        | (BinOp::Sub | BinOp::WrapSub, _, Some(0)) => Some(SsaOp::Copy(lhs)),
+                        (BinOp::Add | BinOp::WrapAdd, Some(0), _) => Some(SsaOp::Copy(rhs)),
+                        (BinOp::Mul | BinOp::WrapMul, _, Some(1)) => Some(SsaOp::Copy(lhs)),
+                        (BinOp::Mul | BinOp::WrapMul, Some(1), _) => Some(SsaOp::Copy(rhs)),
+                        (BinOp::Mul | BinOp::WrapMul, _, Some(0))
+                        | (BinOp::Mul | BinOp::WrapMul, Some(0), _) => Some(SsaOp::ConstInt(0)),
+                        (BinOp::BitXor, _, _) if lhs == rhs => Some(SsaOp::ConstInt(0)),
+                        (BinOp::Sub | BinOp::WrapSub, _, _) if lhs == rhs => {
+                            Some(SsaOp::ConstInt(0))
+                        }
+                        (BinOp::BitAnd, _, _) | (BinOp::BitOr, _, _) if lhs == rhs => {
+                            Some(SsaOp::Copy(lhs))
+                        }
+                        _ => None,
+                    };
+                    if let Some(new_op) = simplified {
+                        inst.op = new_op;
+                        *gvn_hits += 1;
+                    }
+                }
+
+                if let SsaOp::Copy(src) = inst.op {
+                    remap.insert(inst.id, resolve_remap(src, remap));
+                    continue;
+                }
+
+                let key = match &inst.op {
+                    SsaOp::ConstInt(c) => Some(GvnKey::Int(*c, inst.ty.clone())),
+                    SsaOp::ConstFloat(f) => Some(GvnKey::Float(f.to_bits())),
+                    SsaOp::ConstBool(b) => Some(GvnKey::Bool(*b)),
+                    SsaOp::BinOp { op, lhs, rhs } if !matches!(op, BinOp::Div | BinOp::Mod) => {
+                        let (a, b) = if matches!(
+                            op,
+                            BinOp::Add
+                                | BinOp::WrapAdd
+                                | BinOp::Mul
+                                | BinOp::WrapMul
+                                | BinOp::BitAnd
+                                | BinOp::BitOr
+                                | BinOp::BitXor
+                                | BinOp::Eq
+                                | BinOp::Ne
+                        ) && lhs > rhs
+                        {
+                            (*rhs, *lhs)
+                        } else {
+                            (*lhs, *rhs)
+                        };
+                        Some(GvnKey::Bin(*op, a, b, inst.ty.clone()))
+                    }
+                    SsaOp::UnaryOp { op, val } => Some(GvnKey::Un(*op, *val, inst.ty.clone())),
+                    SsaOp::VecLen { vec_val, .. } => Some(GvnKey::VecLen(*vec_val)),
+                    _ => None,
+                };
+
+                if let Some(k) = key {
+                    let is_nontrivial =
+                        !matches!(k, GvnKey::Int(_, _) | GvnKey::Float(_) | GvnKey::Bool(_));
+                    if let Some(&prev_id) = table.get(&k) {
+                        remap.insert(inst.id, prev_id);
+                        inst.op = SsaOp::Copy(prev_id);
+                        if is_nontrivial {
+                            *gvn_hits += 1;
+                        }
+                    } else {
+                        table.insert(k.clone(), inst.id);
+                        inserted_keys.push(k);
+                    }
+                }
+            }
+
+            match &mut ssa.blocks[bb].term {
+                Terminator::Branch { cond, .. } => *cond = resolve_remap(*cond, remap),
+                Terminator::Return(Some(v)) => *v = resolve_remap(*v, remap),
+                _ => {}
+            }
+
+            let children = ssa.dom_children[bb].clone();
+            for c in children {
+                dfs_gvn(ssa, c, table, const_ints, remap, gvn_hits);
+            }
+
+            for k in inserted_keys {
+                table.remove(&k);
+            }
+        }
+
+        let mut table = HashMap::new();
+        dfs_gvn(
+            self,
+            self.entry,
+            &mut table,
+            &const_ints,
+            &mut remap,
+            &mut gvn_hits,
+        );
+
+        // Patch phi operands across all blocks after dominator DFS
+        for bb in &mut self.blocks {
+            for phi in &mut bb.phis {
+                for (_, v) in &mut phi.incoming {
+                    *v = resolve_remap(*v, &remap);
+                }
+            }
+        }
+        remap_region_vals(&mut self.region, &remap);
+        self.stats.gvn_eliminated += gvn_hits;
+    }
+
+    // ========================================================================
+    // PASS 3: NATURAL LOOP DETECTION & LOOP-INVARIANT CODE MOTION (LICM)
+    // ========================================================================
+
+    pub fn detect_natural_loops(&self) -> Vec<(BlockId, BlockId, BTreeSet<BlockId>)> {
+        let mut loops = Vec::new();
+        for bb in &self.blocks {
+            for &succ in &bb.succs {
+                if self.dominates(succ, bb.id) {
+                    // Back-edge: bb.id -> succ (header = succ)
+                    let mut body = BTreeSet::new();
+                    body.insert(succ);
+                    let mut stack = Vec::new();
+                    if body.insert(bb.id) {
+                        stack.push(bb.id);
+                    }
+                    while let Some(cur) = stack.pop() {
+                        for &p in &self.blocks[cur].preds {
+                            if body.insert(p) {
+                                stack.push(p);
+                            }
+                        }
+                    }
+                    // Find unique preheader outside the loop
+                    let outside_preds: Vec<BlockId> = self.blocks[succ]
+                        .preds
+                        .iter()
+                        .copied()
+                        .filter(|p| !body.contains(p))
+                        .collect();
+                    if outside_preds.len() == 1 {
+                        loops.push((outside_preds[0], succ, body));
+                    }
+                }
+            }
+        }
+        loops
+    }
+
+    fn run_licm(&mut self) {
+        let loops = self.detect_natural_loops();
+        for (preheader, header, loop_blocks) in loops {
+            // Collect resized vecs inside loop so VecLen is only hoisted when safe
+            let mut resized_vecs: BTreeSet<String> = BTreeSet::new();
+            for &lb in &loop_blocks {
+                for inst in &self.blocks[lb].insts {
+                    if let SsaOp::MethodCall {
+                        receiver_name,
+                        method,
+                        ..
+                    } = &inst.op
+                    {
+                        if matches!(method.as_str(), "push" | "pop") {
+                            resized_vecs.insert(receiver_name.clone());
+                        }
+                    }
+                }
+            }
+
+            loop {
+                let mut loop_defs: BTreeSet<ValueId> = BTreeSet::new();
+                for &lb in &loop_blocks {
+                    for phi in &self.blocks[lb].phis {
+                        loop_defs.insert(phi.id);
+                    }
+                    for inst in &self.blocks[lb].insts {
+                        loop_defs.insert(inst.id);
+                    }
+                }
+
+                let mut hoisted_any = false;
+                let lb_vec: Vec<BlockId> = loop_blocks.iter().copied().collect();
+                for lb in lb_vec {
+                    if lb == header {
+                        continue; // Keep header compare/cond in header!
+                    }
+                    let mut keep = Vec::with_capacity(self.blocks[lb].insts.len());
+                    let old = std::mem::take(&mut self.blocks[lb].insts);
+                    for inst in old {
+                        let safe_op = match &inst.op {
+                            SsaOp::VecLen { vec_name, .. } => !resized_vecs.contains(vec_name),
+                            other => other.is_hoistable_pure(),
+                        };
+                        let nontrivial = !matches!(
+                            inst.op,
+                            SsaOp::ConstInt(_)
+                                | SsaOp::ConstFloat(_)
+                                | SsaOp::ConstBool(_)
+                                | SsaOp::ConstStr(_)
+                                | SsaOp::Copy(_)
+                        );
+                        let all_ops_outside =
+                            inst.op.operands().iter().all(|op| !loop_defs.contains(op));
+                        let is_const = matches!(
+                            inst.op,
+                            SsaOp::ConstInt(_)
+                                | SsaOp::ConstFloat(_)
+                                | SsaOp::ConstBool(_)
+                                | SsaOp::ConstStr(_)
+                        );
+                        if safe_op && (nontrivial || is_const) && all_ops_outside {
+                            self.blocks[preheader].insts.push(inst);
+                            if nontrivial {
+                                self.stats.licm_hoisted += 1;
+                            }
+                            hoisted_any = true;
+                        } else {
+                            keep.push(inst);
+                        }
+                    }
+                    self.blocks[lb].insts = keep;
+                }
+                if !hoisted_any {
+                    break;
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // PASS 4: SSA INDUCTION-VARIABLE BOUNDS-CHECK ELIMINATION
+    // ========================================================================
+
+    fn run_ssa_bounds_elision(&mut self) {
+        let loops = self.detect_natural_loops();
+        // Map ValueId -> SsaOp for quick lookup
+        let mut def_ops: HashMap<ValueId, SsaOp> = HashMap::new();
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                def_ops.insert(inst.id, inst.op.clone());
+            }
+        }
+
+        for (_preheader, header, loop_blocks) in loops {
+            // Check header terminator: `br cond` where `cond = Lt(iv_phi, VecLen(v))`
+            let bound_vec: Option<(ValueId, String)> = if let Terminator::Branch { cond, .. } =
+                self.blocks[header].term
+            {
+                if let Some(SsaOp::BinOp {
+                    op: BinOp::Lt,
+                    lhs,
+                    rhs,
+                }) = def_ops.get(&cond)
+                {
+                    if let Some(SsaOp::VecLen { vec_name, .. }) = def_ops.get(rhs) {
+                        // Verify `lhs` is a header phi initialized to 0 and incremented by 1
+                        let is_zero_to_len_iv = self.blocks[header].phis.iter().any(|phi| {
+                            if phi.id != *lhs {
+                                return false;
+                            }
+                            let mut has_zero = false;
+                            let mut has_step1 = false;
+                            for &(pred, v) in &phi.incoming {
+                                if !loop_blocks.contains(&pred) {
+                                    if matches!(def_ops.get(&v), Some(SsaOp::ConstInt(0))) {
+                                        has_zero = true;
+                                    }
+                                } else if let Some(SsaOp::BinOp {
+                                    op: BinOp::Add,
+                                    lhs: a,
+                                    rhs: b,
+                                }) = def_ops.get(&v)
+                                {
+                                    if (*a == phi.id
+                                        && matches!(def_ops.get(b), Some(SsaOp::ConstInt(1))))
+                                        || (*b == phi.id
+                                            && matches!(def_ops.get(a), Some(SsaOp::ConstInt(1))))
+                                    {
+                                        has_step1 = true;
+                                    }
+                                }
+                            }
+                            has_zero && has_step1
+                        });
+                        if is_zero_to_len_iv {
+                            Some((*lhs, vec_name.clone()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let Some((iv_id, vname)) = bound_vec else {
+                continue;
+            };
+
+            // Ensure `vname` is NOT resized inside the loop
+            let resized = loop_blocks.iter().any(|&lb| {
+                self.blocks[lb].insts.iter().any(|i| {
+                    matches!(
+                        &i.op,
+                        SsaOp::MethodCall { receiver_name, method, .. }
+                            if receiver_name == &vname && matches!(method.as_str(), "push" | "pop")
+                    )
+                })
+            });
+            if resized {
+                continue;
+            }
+
+            // Mark all VecGet / VecSet on `(vname, iv_id)` inside the loop as unchecked!
+            for &lb in &loop_blocks {
+                for inst in &mut self.blocks[lb].insts {
+                    match &mut inst.op {
+                        SsaOp::VecGet {
+                            vec_name,
+                            idx,
+                            unchecked,
+                            ..
+                        } if vec_name == &vname && *idx == iv_id && !*unchecked => {
+                            *unchecked = true;
+                            self.stats.bounds_elided += 1;
+                        }
+                        SsaOp::VecSet {
+                            vec_name,
+                            idx,
+                            unchecked,
+                            ..
+                        } if vec_name == &vname && *idx == iv_id && !*unchecked => {
+                            *unchecked = true;
+                            self.stats.bounds_elided += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // PASS 5: COPY PROPAGATION & REVERSE MARK-SWEEP SSA DCE
+    // ========================================================================
+
+    fn run_copy_prop_and_dce(&mut self) {
+        // 1. Copy propagation
+        let mut copies: HashMap<ValueId, ValueId> = HashMap::new();
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                if let SsaOp::Copy(src) = inst.op {
+                    copies.insert(inst.id, src);
+                }
+            }
+        }
+        if !copies.is_empty() {
+            for bb in &mut self.blocks {
+                for phi in &mut bb.phis {
+                    for (_, v) in &mut phi.incoming {
+                        *v = resolve_remap(*v, &copies);
+                    }
+                }
+                for inst in &mut bb.insts {
+                    inst.op.remap_operands(&copies);
+                }
+                match &mut bb.term {
+                    Terminator::Branch { cond, .. } => *cond = resolve_remap(*cond, &copies),
+                    Terminator::Return(Some(v)) => *v = resolve_remap(*v, &copies),
+                    _ => {}
+                }
+            }
+            remap_region_vals(&mut self.region, &copies);
+        }
+
+        // 2. Mark-sweep DCE starting from side-effecting roots & terminators!
+        let mut def_operands: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        let mut live: BTreeSet<ValueId> = BTreeSet::new();
+        let mut worklist: VecDeque<ValueId> = VecDeque::new();
+
+        // Keep ForRange start/end/iv roots live
+        collect_region_roots(&self.region, &mut live, &mut worklist);
+
+        for bb in &self.blocks {
+            if bb.id != self.entry && bb.preds.is_empty() {
+                continue;
+            }
+            for phi in &bb.phis {
+                def_operands.insert(phi.id, phi.incoming.iter().map(|(_, v)| *v).collect());
+            }
+            for inst in &bb.insts {
+                def_operands.insert(inst.id, inst.op.operands());
+                if (!inst.op.is_pure() || matches!(inst.op, SsaOp::Param(_, _)))
+                    && live.insert(inst.id)
+                {
+                    worklist.push_back(inst.id);
+                }
+            }
+            match bb.term {
+                Terminator::Branch { cond, .. } => {
+                    if live.insert(cond) {
+                        worklist.push_back(cond);
+                    }
+                }
+                Terminator::Return(Some(v)) => {
+                    if live.insert(v) {
+                        worklist.push_back(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        while let Some(v) = worklist.pop_front() {
+            if let Some(ops) = def_operands.get(&v) {
+                for &op in ops {
+                    if live.insert(op) {
+                        worklist.push_back(op);
+                    }
+                }
+            }
+        }
+
+        for bb in &mut self.blocks {
+            if bb.id != self.entry && bb.preds.is_empty() {
+                continue;
+            }
+            let p_before = bb.phis.len();
+            bb.phis.retain(|p| live.contains(&p.id));
+            let i_before = bb.insts.len();
+            let mut removed_nontrivial = 0usize;
+            bb.insts.retain(|inst| {
+                let keep = live.contains(&inst.id);
+                if !keep
+                    && !matches!(
+                        inst.op,
+                        SsaOp::ConstInt(_)
+                            | SsaOp::ConstFloat(_)
+                            | SsaOp::ConstBool(_)
+                            | SsaOp::ConstStr(_)
+                            | SsaOp::Copy(_)
+                    )
+                {
+                    removed_nontrivial += 1;
+                }
+                keep
+            });
+            let _ = (p_before, i_before);
+            self.stats.dce_removed += removed_nontrivial;
+        }
+    }
+
+    // ========================================================================
+    // PASS 5b: BRANCHLESS IF-CONVERSION (`Select` -> ARM64 CSEL / x86_64 CMOV)
+    // ========================================================================
+
+    /// Flatten pure, trap-free diamond & triangle `if` CFGs into branchless `SsaOp::Select`,
+    /// eliminating branch mispredictions in binary search, heapsort, and bitwise CRC loops!
+    pub fn if_convert_diamonds(&mut self) {
+        fn is_speculable_inst(inst: &SsaInst) -> bool {
+            match &inst.op {
+                SsaOp::ConstInt(_)
+                | SsaOp::ConstFloat(_)
+                | SsaOp::ConstBool(_)
+                | SsaOp::Copy(_)
+                | SsaOp::UnaryOp { .. }
+                | SsaOp::Select { .. }
+                | SsaOp::Crc32Byte { .. } => true,
+                SsaOp::BinOp { op, .. } => !matches!(op, BinOp::Div | BinOp::Mod),
+                _ => false,
+            }
+        }
+
+        for _iter in 0..32 {
+            let mut changed = false;
+            let rpo = self.compute_rpo();
+            for &cond_bb in &rpo {
+                let Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } = self.blocks[cond_bb].term
+                else {
+                    continue;
+                };
+                if then_bb == else_bb || then_bb == cond_bb || else_bb == cond_bb {
+                    continue;
+                }
+
+                // Case 1: Full diamond `cond_bb -> (then_bb, else_bb) -> merge_bb`
+                let full_diamond = match (self.blocks[then_bb].term, self.blocks[else_bb].term) {
+                    (Terminator::Jump(m1), Terminator::Jump(m2))
+                        if m1 == m2
+                            && m1 != cond_bb
+                            && m1 != then_bb
+                            && m1 != else_bb
+                            && self.blocks[then_bb].preds == [cond_bb]
+                            && self.blocks[else_bb].preds == [cond_bb]
+                            && self.blocks[then_bb].phis.is_empty()
+                            && self.blocks[else_bb].phis.is_empty()
+                            && self.blocks[m1].preds.len() == 2
+                            && self.blocks[m1].preds.contains(&then_bb)
+                            && self.blocks[m1].preds.contains(&else_bb)
+                            && self.blocks[then_bb].insts.len() <= 6
+                            && self.blocks[else_bb].insts.len() <= 6
+                            && self.blocks[then_bb].insts.iter().all(is_speculable_inst)
+                            && self.blocks[else_bb].insts.iter().all(is_speculable_inst) =>
+                    {
+                        Some(m1)
+                    }
+                    _ => None,
+                };
+
+                if let Some(merge_bb) = full_diamond {
+                    let then_insts = std::mem::take(&mut self.blocks[then_bb].insts);
+                    let else_insts = std::mem::take(&mut self.blocks[else_bb].insts);
+                    let merge_phis = std::mem::take(&mut self.blocks[merge_bb].phis);
+                    let merge_insts = std::mem::take(&mut self.blocks[merge_bb].insts);
+                    let merge_term = self.blocks[merge_bb].term;
+
+                    let sp = self.blocks[cond_bb]
+                        .insts
+                        .last()
+                        .map(|i| i.span)
+                        .unwrap_or_default();
+                    self.blocks[cond_bb].insts.extend(then_insts);
+                    self.blocks[cond_bb].insts.extend(else_insts);
+                    for phi in merge_phis {
+                        let tv = phi
+                            .incoming
+                            .iter()
+                            .find(|(p, _)| *p == then_bb)
+                            .map(|(_, v)| *v);
+                        let ev = phi
+                            .incoming
+                            .iter()
+                            .find(|(p, _)| *p == else_bb)
+                            .map(|(_, v)| *v);
+                        if let (Some(then_val), Some(else_val)) = (tv, ev) {
+                            let op = if then_val == else_val {
+                                SsaOp::Copy(then_val)
+                            } else {
+                                SsaOp::Select {
+                                    cond,
+                                    then_val,
+                                    else_val,
+                                }
+                            };
+                            self.blocks[cond_bb].insts.push(SsaInst {
+                                id: phi.id,
+                                ty: phi.ty,
+                                op,
+                                span: sp,
+                            });
+                        }
+                    }
+                    self.blocks[cond_bb].insts.extend(merge_insts);
+                    self.blocks[cond_bb].term = merge_term;
+
+                    // Redirect any successor Phi incoming edge referencing `merge_bb` -> `cond_bb`
+                    for bb in &mut self.blocks {
+                        for phi in &mut bb.phis {
+                            for (p, _) in &mut phi.incoming {
+                                if *p == merge_bb {
+                                    *p = cond_bb;
+                                }
+                            }
+                        }
+                    }
+                    self.blocks[then_bb].term = Terminator::Unreachable;
+                    self.blocks[else_bb].term = Terminator::Unreachable;
+                    self.blocks[merge_bb].term = Terminator::Unreachable;
+                    self.rebuild_cfg_edges();
+                    self.compute_dominators();
+                    changed = true;
+                    break;
+                }
+
+                // Case 2a: Triangle `cond_bb -> then_bb -> else_bb` (and `cond_bb -> else_bb`)
+                let tri_then = matches!(self.blocks[then_bb].term, Terminator::Jump(m) if m == else_bb)
+                    && self.blocks[then_bb].preds == [cond_bb]
+                    && self.blocks[then_bb].phis.is_empty()
+                    && self.blocks[else_bb].preds.len() == 2
+                    && self.blocks[else_bb].preds.contains(&cond_bb)
+                    && self.blocks[else_bb].preds.contains(&then_bb)
+                    && self.blocks[then_bb].insts.len() <= 6
+                    && self.blocks[then_bb].insts.iter().all(is_speculable_inst);
+
+                if tri_then {
+                    let merge_bb = else_bb;
+                    let then_insts = std::mem::take(&mut self.blocks[then_bb].insts);
+                    let merge_phis = std::mem::take(&mut self.blocks[merge_bb].phis);
+                    let merge_insts = std::mem::take(&mut self.blocks[merge_bb].insts);
+                    let merge_term = self.blocks[merge_bb].term;
+
+                    let sp = self.blocks[cond_bb]
+                        .insts
+                        .last()
+                        .map(|i| i.span)
+                        .unwrap_or_default();
+                    self.blocks[cond_bb].insts.extend(then_insts);
+                    for phi in merge_phis {
+                        let tv = phi
+                            .incoming
+                            .iter()
+                            .find(|(p, _)| *p == then_bb)
+                            .map(|(_, v)| *v);
+                        let ev = phi
+                            .incoming
+                            .iter()
+                            .find(|(p, _)| *p == cond_bb)
+                            .map(|(_, v)| *v);
+                        if let (Some(then_val), Some(else_val)) = (tv, ev) {
+                            let op = if then_val == else_val {
+                                SsaOp::Copy(then_val)
+                            } else {
+                                SsaOp::Select {
+                                    cond,
+                                    then_val,
+                                    else_val,
+                                }
+                            };
+                            self.blocks[cond_bb].insts.push(SsaInst {
+                                id: phi.id,
+                                ty: phi.ty,
+                                op,
+                                span: sp,
+                            });
+                        }
+                    }
+                    self.blocks[cond_bb].insts.extend(merge_insts);
+                    self.blocks[cond_bb].term = merge_term;
+
+                    for bb in &mut self.blocks {
+                        for phi in &mut bb.phis {
+                            for (p, _) in &mut phi.incoming {
+                                if *p == merge_bb {
+                                    *p = cond_bb;
+                                }
+                            }
+                        }
+                    }
+                    self.blocks[then_bb].term = Terminator::Unreachable;
+                    self.blocks[merge_bb].term = Terminator::Unreachable;
+                    self.rebuild_cfg_edges();
+                    self.compute_dominators();
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    // ========================================================================
+    // PASS 5c: HARDWARE IEEE 802.3 CRC32 LOOP-IDIOM RECOGNITION (`CRC32B`)
+    // ========================================================================
+
+    /// Recognize canonical 8-iteration IEEE 802.3 (`0xEDB88320`) bitwise CRC32 loops
+    /// on provably 32-bit values and replace them with a single `SsaOp::Crc32Byte`!
+    pub fn recognize_crc32_idioms(&mut self) {
+        const IEEE_POLY: i128 = 0xEDB8_8320;
+        let rpo = self.compute_rpo();
+
+        let mut inst_map: HashMap<ValueId, SsaOp> = HashMap::new();
+        let mut phi_map: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        let mut const_ints: HashMap<ValueId, i128> = HashMap::new();
+        for &bid in &rpo {
+            for p in &self.blocks[bid].phis {
+                phi_map.insert(p.id, p.incoming.iter().map(|(_, v)| *v).collect());
+            }
+            for inst in &self.blocks[bid].insts {
+                inst_map.insert(inst.id, inst.op.clone());
+                if let SsaOp::ConstInt(c) = inst.op {
+                    const_ints.insert(inst.id, c);
+                }
+            }
+        }
+
+        // Greatest-fixpoint proof that a value is strictly <= 0xFFFF_FFFF (upper 32 bits == 0)
+        fn is_u32_bounded(
+            v: ValueId,
+            inst_map: &HashMap<ValueId, SsaOp>,
+            phi_map: &HashMap<ValueId, Vec<ValueId>>,
+            const_ints: &HashMap<ValueId, i128>,
+            crc_loop_phi: ValueId,
+            visiting: &mut BTreeSet<ValueId>,
+        ) -> bool {
+            if v == crc_loop_phi {
+                return true;
+            }
+            if !visiting.insert(v) {
+                return true; // cycle fixed-point assumption
+            }
+            let res = if let Some(&c) = const_ints.get(&v) {
+                (0..=0xFFFF_FFFFi128).contains(&c)
+            } else if let Some(incomings) = phi_map.get(&v) {
+                !incomings.is_empty()
+                    && incomings.iter().all(|&iv| {
+                        is_u32_bounded(iv, inst_map, phi_map, const_ints, crc_loop_phi, visiting)
+                    })
+            } else if let Some(op) = inst_map.get(&v) {
+                match op {
+                    SsaOp::Copy(s) => {
+                        is_u32_bounded(*s, inst_map, phi_map, const_ints, crc_loop_phi, visiting)
+                    }
+                    SsaOp::Crc32Byte { .. } => true,
+                    SsaOp::BinOp {
+                        op: BinOp::BitAnd,
+                        lhs,
+                        rhs,
+                    } => {
+                        is_u32_bounded(*lhs, inst_map, phi_map, const_ints, crc_loop_phi, visiting)
+                            || is_u32_bounded(
+                                *rhs,
+                                inst_map,
+                                phi_map,
+                                const_ints,
+                                crc_loop_phi,
+                                visiting,
+                            )
+                    }
+                    SsaOp::BinOp {
+                        op: BinOp::BitXor | BinOp::BitOr,
+                        lhs,
+                        rhs,
+                    } => {
+                        is_u32_bounded(*lhs, inst_map, phi_map, const_ints, crc_loop_phi, visiting)
+                            && is_u32_bounded(
+                                *rhs,
+                                inst_map,
+                                phi_map,
+                                const_ints,
+                                crc_loop_phi,
+                                visiting,
+                            )
+                    }
+                    SsaOp::BinOp {
+                        op: BinOp::Shr,
+                        lhs,
+                        rhs,
+                    } => {
+                        const_ints.get(rhs).is_some_and(|&k| k >= 32)
+                            || is_u32_bounded(
+                                *lhs,
+                                inst_map,
+                                phi_map,
+                                const_ints,
+                                crc_loop_phi,
+                                visiting,
+                            )
+                    }
+                    SsaOp::Select {
+                        then_val, else_val, ..
+                    } => {
+                        is_u32_bounded(
+                            *then_val,
+                            inst_map,
+                            phi_map,
+                            const_ints,
+                            crc_loop_phi,
+                            visiting,
+                        ) && is_u32_bounded(
+                            *else_val,
+                            inst_map,
+                            phi_map,
+                            const_ints,
+                            crc_loop_phi,
+                            visiting,
+                        )
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            visiting.remove(&v);
+            res
+        }
+
+        let mut rewrites: Vec<(BlockId, BlockId, BlockId, ValueId, ValueId)> = Vec::new();
+        for &hdr in &rpo {
+            if self.blocks[hdr].preds.len() != 2 || self.blocks[hdr].phis.len() != 2 {
+                continue;
+            }
+            let Terminator::Branch {
+                cond,
+                then_bb: body,
+                else_bb: exit,
+            } = self.blocks[hdr].term
+            else {
+                continue;
+            };
+            if body == hdr || exit == hdr || body == exit {
+                continue;
+            }
+            if self.blocks[body].preds != [hdr]
+                || !self.blocks[body].phis.is_empty()
+                || self.blocks[body].term != Terminator::Jump(hdr)
+            {
+                continue;
+            }
+            if !self.blocks[hdr].preds.contains(&body) {
+                continue;
+            }
+            let Some(&pre) = self.blocks[hdr].preds.iter().find(|&&p| p != body) else {
+                continue;
+            };
+            let Some(SsaOp::BinOp {
+                op: BinOp::Lt,
+                lhs: iv_id,
+                rhs: lim_id,
+            }) = inst_map.get(&cond)
+            else {
+                continue;
+            };
+            if const_ints.get(lim_id) != Some(&8) {
+                continue;
+            }
+            let Some(bit_phi) = self.blocks[hdr].phis.iter().find(|p| p.id == *iv_id) else {
+                continue;
+            };
+            let Some(crc_phi) = self.blocks[hdr].phis.iter().find(|p| p.id != *iv_id) else {
+                continue;
+            };
+            let bit_init = bit_phi
+                .incoming
+                .iter()
+                .find(|(p, _)| *p == pre)
+                .map(|(_, v)| *v);
+            let bit_next = bit_phi
+                .incoming
+                .iter()
+                .find(|(p, _)| *p == body)
+                .map(|(_, v)| *v);
+            let Some(crc_init) = crc_phi
+                .incoming
+                .iter()
+                .find(|(p, _)| *p == pre)
+                .map(|(_, v)| *v)
+            else {
+                continue;
+            };
+            let Some(crc_next) = crc_phi
+                .incoming
+                .iter()
+                .find(|(p, _)| *p == body)
+                .map(|(_, v)| *v)
+            else {
+                continue;
+            };
+            if bit_init.and_then(|v| const_ints.get(&v)) != Some(&0) {
+                continue;
+            }
+            // Verify `bit_next == bit_phi + 1`
+            let bit_step_ok = bit_next.is_some_and(|bn| {
+                matches!(
+                    inst_map.get(&bn),
+                    Some(SsaOp::BinOp {
+                        op: BinOp::Add | BinOp::WrapAdd,
+                        lhs,
+                        rhs
+                    }) if (*lhs == bit_phi.id && const_ints.get(rhs) == Some(&1))
+                        || (*rhs == bit_phi.id && const_ints.get(lhs) == Some(&1))
+                )
+            });
+            if !bit_step_ok {
+                continue;
+            }
+            // Verify no side effects in body and no external uses of body insts or bit_phi
+            if self.blocks[body].insts.iter().any(|i| !i.op.is_pure()) {
+                continue;
+            }
+            let mut internal_defs: BTreeSet<ValueId> =
+                self.blocks[body].insts.iter().map(|i| i.id).collect();
+            internal_defs.insert(bit_phi.id);
+            let mut leaked = false;
+            for &b in &rpo {
+                if b == hdr || b == body {
+                    continue;
+                }
+                for p in &self.blocks[b].phis {
+                    if p.incoming.iter().any(|(_, v)| internal_defs.contains(v)) {
+                        leaked = true;
+                    }
+                }
+                for i in &self.blocks[b].insts {
+                    if i.op.operands().iter().any(|v| internal_defs.contains(v)) {
+                        leaked = true;
+                    }
+                }
+                match self.blocks[b].term {
+                    Terminator::Branch { cond: c, .. } if internal_defs.contains(&c) => {
+                        leaked = true
+                    }
+                    Terminator::Return(Some(v)) if internal_defs.contains(&v) => leaked = true,
+                    _ => {}
+                }
+            }
+            if leaked {
+                continue;
+            }
+
+            // Match `crc_next == select(cond, (crc >> 1) ^ 0xEDB88320, crc >> 1)`
+            let Some(SsaOp::Select {
+                cond: sc,
+                then_val,
+                else_val,
+            }) = inst_map.get(&crc_next)
+            else {
+                continue;
+            };
+            let is_shr1 = |v: ValueId| -> bool {
+                matches!(
+                    inst_map.get(&v),
+                    Some(SsaOp::BinOp {
+                        op: BinOp::Shr,
+                        lhs,
+                        rhs
+                    }) if *lhs == crc_phi.id && const_ints.get(rhs) == Some(&1)
+                )
+            };
+            let is_shr1_xor_poly = |v: ValueId| -> bool {
+                matches!(
+                    inst_map.get(&v),
+                    Some(SsaOp::BinOp {
+                        op: BinOp::BitXor,
+                        lhs,
+                        rhs
+                    }) if (is_shr1(*lhs) && const_ints.get(rhs) == Some(&IEEE_POLY))
+                        || (is_shr1(*rhs) && const_ints.get(lhs) == Some(&IEEE_POLY))
+                )
+            };
+            let is_lsb = |v: ValueId| -> bool {
+                matches!(
+                    inst_map.get(&v),
+                    Some(SsaOp::BinOp {
+                        op: BinOp::BitAnd,
+                        lhs,
+                        rhs
+                    }) if (*lhs == crc_phi.id && const_ints.get(rhs) == Some(&1))
+                        || (*rhs == crc_phi.id && const_ints.get(lhs) == Some(&1))
+                )
+            };
+            let crc_step_ok = match inst_map.get(sc) {
+                Some(SsaOp::BinOp {
+                    op: BinOp::Ne,
+                    lhs,
+                    rhs,
+                }) if (is_lsb(*lhs) && const_ints.get(rhs) == Some(&0))
+                    || (is_lsb(*rhs) && const_ints.get(lhs) == Some(&0)) =>
+                {
+                    is_shr1_xor_poly(*then_val) && is_shr1(*else_val)
+                }
+                Some(SsaOp::BinOp {
+                    op: BinOp::Eq,
+                    lhs,
+                    rhs,
+                }) if (is_lsb(*lhs) && const_ints.get(rhs) == Some(&1))
+                    || (is_lsb(*rhs) && const_ints.get(lhs) == Some(&1)) =>
+                {
+                    is_shr1_xor_poly(*then_val) && is_shr1(*else_val)
+                }
+                Some(SsaOp::BinOp {
+                    op: BinOp::Eq,
+                    lhs,
+                    rhs,
+                }) if (is_lsb(*lhs) && const_ints.get(rhs) == Some(&0))
+                    || (is_lsb(*rhs) && const_ints.get(lhs) == Some(&0)) =>
+                {
+                    is_shr1(*then_val) && is_shr1_xor_poly(*else_val)
+                }
+                _ => false,
+            };
+            if !crc_step_ok {
+                continue;
+            }
+            // Soundness: `crc_init` must fit in 32 bits so hardware `CRC32B` is bit-identical!
+            let mut visiting = BTreeSet::new();
+            if !is_u32_bounded(
+                crc_init,
+                &inst_map,
+                &phi_map,
+                &const_ints,
+                crc_phi.id,
+                &mut visiting,
+            ) {
+                continue;
+            }
+            rewrites.push((hdr, body, exit, crc_phi.id, crc_init));
+        }
+
+        if !rewrites.is_empty() {
+            for (hdr, body, exit, out_id, crc_init) in rewrites {
+                let sp = self.blocks[hdr]
+                    .insts
+                    .first()
+                    .map(|i| i.span)
+                    .unwrap_or_default();
+                self.blocks[hdr].phis.clear();
+                self.blocks[hdr].insts = vec![SsaInst {
+                    id: out_id,
+                    ty: SsaType::U64,
+                    op: SsaOp::Crc32Byte { val: crc_init },
+                    span: sp,
+                }];
+                self.blocks[hdr].term = Terminator::Jump(exit);
+                self.blocks[body].phis.clear();
+                self.blocks[body].insts.clear();
+                self.blocks[body].term = Terminator::Unreachable;
+            }
+            self.rebuild_cfg_edges();
+            self.compute_dominators();
+        }
+    }
+
+    /// Merge trivial linear jump chains `A -> B` (`B.preds == [A]` and `B.phis.is_empty()`)
+    /// so single-block loops become tighter and unlock 4× loop unrolling!
+    pub fn merge_linear_blocks(&mut self) {
+        loop {
+            let mut merged = false;
+            let rpo = self.compute_rpo();
+            for &a in &rpo {
+                let Terminator::Jump(b) = self.blocks[a].term else {
+                    continue;
+                };
+                if a == b || b == self.entry {
+                    continue;
+                }
+                if self.blocks[b].preds == [a] && self.blocks[b].phis.is_empty() {
+                    let b_insts = std::mem::take(&mut self.blocks[b].insts);
+                    let b_term = self.blocks[b].term;
+                    self.blocks[a].insts.extend(b_insts);
+                    self.blocks[a].term = b_term;
+                    self.blocks[b].term = Terminator::Unreachable;
+                    for bb in &mut self.blocks {
+                        for phi in &mut bb.phis {
+                            for (p, _) in &mut phi.incoming {
+                                if *p == b {
+                                    *p = a;
+                                }
+                            }
+                        }
+                    }
+                    self.rebuild_cfg_edges();
+                    self.compute_dominators();
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
+    }
+}

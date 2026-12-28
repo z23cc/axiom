@@ -1,0 +1,1127 @@
+use super::*;
+
+#[test]
+fn csg_slicing_and_typed_holes_work_for_ai_agents() {
+    let src = include_str!("../../examples/ai_typed_holes.ax");
+    let report = acp::analyze_source(src).expect("should parse");
+    assert!(!report.tier0.has_errors());
+    assert_eq!(report.tier0.holes.len(), 1);
+    let hole = &report.tier0.holes[0];
+    assert_eq!(hole.id, "compute_fee");
+    assert_eq!(hole.expected_type, "u64");
+    assert_eq!(hole.available_effects, vec!["AuditLog".to_string()]);
+
+    let slice = report
+        .csg
+        .slice("checkout", 400)
+        .expect("slice should exist");
+    // Slice includes Cart + tax_rate_bps signature, but excludes unrelated_helper!
+    assert!(slice.slice_source.contains("struct Cart"));
+    assert!(slice.slice_source.contains("fn tax_rate_bps()"));
+    assert!(!slice.slice_source.contains("unrelated_helper"));
+
+    // Formatter roundtrip preserves semantic hashes
+    let m1 = parse_module(src).unwrap();
+    let formatted = fmt::format_module(&m1);
+    let m2 = parse_module(&formatted).unwrap();
+    let g1 = SemanticGraph::build(&m1);
+    let g2 = SemanticGraph::build(&m2);
+    assert_eq!(g1.nodes["checkout"].hash, g2.nodes["checkout"].hash);
+}
+
+#[test]
+fn transactional_patch_locks_axioms_rolls_back_buggy_and_commits_proven() {
+    let src = include_str!("../../examples/ai_typed_holes.ax");
+
+    // 1. Buggy patch (violates ensures or causes overflow): must ROLL BACK!
+    let bad = apply_transactional_patch(
+        src,
+        &PatchOp::FillHole {
+            fn_name: "checkout".into(),
+            hole_id: "compute_fee".into(),
+            expr_src: "18446744073709551615".into(),
+        },
+    )
+    .unwrap();
+    assert!(!bad.committed, "overflowing patch must be rolled back");
+    assert!(bad.axioms_preserved);
+
+    // 2. Valid patch: `(net * bps) / 10000` -> Z3 proves & commits!
+    let good = apply_transactional_patch(
+        src,
+        &PatchOp::FillHole {
+            fn_name: "checkout".into(),
+            hole_id: "compute_fee".into(),
+            expr_src: "(net * bps) / 10000".into(),
+        },
+    )
+    .unwrap();
+    assert!(
+        good.committed,
+        "valid hole fill should commit & verify: {}",
+        good.check_json
+    );
+    assert!(good.axioms_preserved);
+    assert!(good.check_json.contains("\"PROVEN\""));
+}
+
+#[test]
+fn incremental_engine_early_cutoff_skips_caller_reverification() {
+    let base_src = r#"module inc_demo
+fn calc_fee(amount: u64, bps: u64) -> u64
+    requires { amount <= 1000000, bps <= 10000 }
+    ensures |fee| { fee <= amount }
+{ (amount * bps) / 10000 }
+
+fn settle_a(amount: u64) -> u64
+    requires { amount <= 1000000 }
+    ensures |net| { net <= amount }
+{
+    let f = calc_fee(amount, 200);
+    amount - f
+}
+
+fn settle_b(amount: u64) -> u64
+    requires { amount <= 1000000 }
+    ensures |net| { net <= amount }
+{
+    let f = calc_fee(amount, 500);
+    amount - f
+}
+"#;
+    let m1 = parse_module(base_src).unwrap();
+    let mut db = IncrementalDb::new();
+    let cold = db.check_incremental(&m1);
+    assert_eq!(cold.z3_invocations, 3);
+    assert_eq!(cold.cache_hits, 0);
+
+    // Edit ONLY calc_fee's body (spec unchanged!) -> settle_a & settle_b hit Early Cutoff!
+    let edited_src = base_src.replace(
+        "{ (amount * bps) / 10000 }",
+        "{ let p = amount * bps; p / 10000 }",
+    );
+    let m2 = parse_module(&edited_src).unwrap();
+    let warm = db.check_incremental(&m2);
+    assert_eq!(
+        warm.z3_invocations, 1,
+        "only edited callee should invoke Z3"
+    );
+    assert_eq!(warm.cache_hits, 2, "both callers should hit cache");
+    assert_eq!(
+        warm.early_cutoffs, 2,
+        "both callers should record Early Cutoff"
+    );
+}
+
+#[test]
+fn autofix_repairs_effects_overflow_and_synthesizes_hole_to_proven() {
+    let src = include_str!("../../examples/autofix_messy_draft.ax");
+    let rep = auto_fix_source(src).expect("auto_fix_source");
+    assert!(
+        rep.fully_proven,
+        "messy draft should auto-fix to fully proven! fixes={:?}\nfinal={}",
+        rep.applied_fixes,
+        acp::render_check_human(&rep.final_check)
+    );
+    assert!(
+        rep.applied_fixes.len() >= 4,
+        "expected >=4 fixes, got: {:?}",
+        rep.applied_fixes
+    );
+    assert!(
+        rep.final_check
+            .tier1
+            .iter()
+            .filter(|v| v.status == VerifyStatus::Proven)
+            .count()
+            == 2
+    );
+}
+
+#[test]
+fn studio_http_api_serves_ui_check_and_autofix() {
+    let st = start_studio_background(0).expect("start studio");
+    let messy = include_str!("../../examples/autofix_messy_draft.ax");
+    let js = format!(
+        "Promise.all([\
+           fetch('{url}/').then(r=>r.text()),\
+           fetch('{url}/api/fix', {{method:'POST', body:{body}}}).then(r=>r.json())\
+         ]).then(([html, fix]) => process.stdout.write(JSON.stringify({{ hasTitle: html.includes('Axiom Studio'), proven: fix.fully_proven, fixCount: fix.applied_fixes.length }})));",
+        url = st.url,
+        body = axiom::json::esc(messy)
+    );
+    let out = Command::new("node")
+        .args(["-e", &js])
+        .output()
+        .expect("studio fetch");
+    st.stop();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("\"hasTitle\":true"), "got {}", s);
+    assert!(s.contains("\"proven\":true"), "got {}", s);
+}
+
+#[test]
+fn autofix_infers_and_z3_proves_loop_invariant_automatically() {
+    // Input has ZERO `invariant { ... }` annotations!
+    let src = include_str!("../../examples/auto_invariant_loop.ax");
+    let before = acp::analyze_source(src).unwrap();
+    assert_eq!(before.tier1[0].status, VerifyStatus::FallbackSim);
+
+    let rep = auto_fix_source(src).expect("auto_fix loop invariant");
+    assert!(
+        rep.fully_proven,
+        "auto_fix must infer & prove loop invariant in Z3: {:?}\n{}",
+        rep.applied_fixes, rep.fixed_source
+    );
+    assert!(
+        rep.final_check.tier1[0].status == VerifyStatus::Proven,
+        "expected Proven after auto-invariant inference, got: {:?}",
+        rep.final_check.tier1[0]
+    );
+    assert!(rep.fixed_source.contains("invariant {"));
+}
+
+#[test]
+fn v10_native_lsp_diagnostics_z3_codelens_hover_and_autofix_codeaction() {
+    let mut state = LspState::default();
+
+    // 1. initialize
+    let init = handle_lsp_message(
+        &mut state,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    assert_eq!(init.len(), 1);
+    assert!(init[0].contains("\"hoverProvider\":true"));
+    assert!(init[0].contains("\"codeLensProvider\""));
+    assert!(init[0].contains("\"codeActionProvider\":true"));
+
+    // 2. didOpen on proven billing module -> 0 diagnostics + Z3 Proven CodeLens + CSG Hover!
+    let proven_src = include_str!("../../examples/billing_proven.ax");
+    let open_proven = format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///billing.ax\",\"text\":{}}}}}}}",
+        axiom::json::esc(proven_src)
+    );
+    let diag1 = handle_lsp_message(&mut state, &open_proven);
+    assert_eq!(diag1.len(), 1);
+    assert!(diag1[0].contains("\"diagnostics\":[]"), "got {}", diag1[0]);
+
+    let lenses = handle_lsp_message(
+        &mut state,
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/codeLens","params":{"textDocument":{"uri":"file:///billing.ax"}}}"#,
+    );
+    assert!(lenses[0].contains("✓ Z3 Proven"), "got {}", lenses[0]);
+
+    let hover = handle_lsp_message(
+        &mut state,
+        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///billing.ax"},"position":{"line":15,"character":4}}}"#,
+    );
+    assert!(
+        hover[0].contains("CSG Hash") && hover[0].contains("Proven (SMT_T1)"),
+        "got {}",
+        hover[0]
+    );
+
+    // 3. didOpen on messy draft -> diagnostics + 1-click Axiom Auto-Fix CodeAction!
+    let messy_src = include_str!("../../examples/autofix_messy_draft.ax");
+    let open_messy = format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///messy.ax\",\"text\":{}}}}}}}",
+        axiom::json::esc(messy_src)
+    );
+    let diag2 = handle_lsp_message(&mut state, &open_messy);
+    assert!(diag2[0].contains("axiom-tier0"), "got {}", diag2[0]);
+
+    let actions = handle_lsp_message(
+        &mut state,
+        r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///messy.ax"}}}"#,
+    );
+    assert!(
+        actions[0].contains("Axiom Auto-Fix") && actions[0].contains("quickfix"),
+        "got {}",
+        actions[0]
+    );
+}
+
+#[test]
+fn v13_ai_anti_hallucination_syntax_repair_and_expanded_patch_ops() {
+    // 1. AI draft mixing Rust (`module x;`, `::`, `-> ()`), Blood (`effect { op ... }`),
+    //    Go (`:=`), and Python (`elif`) syntax slips + missing `uses { Meter }`!
+    let messy_ai_draft = r#"module ai_cross_lang;
+
+effect Meter {
+    op score(x: u64) -> u64;
+}
+
+enum Level {
+    Low,
+    High,
+}
+
+fn noop(x: u64) -> () {
+    let y := x;
+    let _z = y;
+}
+
+fn classify(x: u64) -> u64 {
+    let lvl = Level::High;
+    let bonus: u64 = match lvl {
+        Level::Low => 1,
+        Level::High => 10,
+    };
+    let mut out: u64 := 0;
+    if x == 0 {
+        out = bonus;
+    } elif x == 1 {
+        out = bonus + 1;
+    } else {
+        out = Meter.score(x) + bonus;
+    }
+    out
+}
+"#;
+    let fixed = auto_fix_source(messy_ai_draft).expect("auto-fix cross-language AI draft");
+    assert!(
+        fixed.fully_proven,
+        "expected cross-language AI draft to auto-repair to fully_proven, fixes={:?}, diags={:?}",
+        fixed.applied_fixes, fixed.final_check.tier0.diagnostics
+    );
+    assert!(
+        fixed
+            .applied_fixes
+            .iter()
+            .any(|f| f.contains("Syntax Normalizer"))
+            && fixed
+                .applied_fixes
+                .iter()
+                .any(|f| f.contains("Added missing capability `Meter`")),
+        "expected both syntax normalizer & effect auto-infer fixes, got {:?}",
+        fixed.applied_fixes
+    );
+
+    // 2. Expanded atomic `PatchOp::Batch` (`AddFn` + `AddTest` + `FillHole`) with Axiom Lock!
+    let base_src = r#"module batch_demo
+fn double_safe(x: u64) -> u64
+    requires { x <= 1000 }
+    ensures |r| { r == x + x }
+{
+    ?body
+}
+"#;
+    let batch = PatchOp::Batch(vec![
+        PatchOp::FillHole {
+            fn_name: "double_safe".into(),
+            hole_id: "body".into(),
+            expr_src: "x + x".into(),
+        },
+        PatchOp::AddFn {
+            fn_src: "fn triple_safe(x: u64) -> u64 requires { x <= 1000 } ensures |r| { r == x + x + x } { x + x + x }".into(),
+        },
+        PatchOp::AddTest {
+            test_src: "test \"batch added test\" { assert_eq(double_safe(7), 14); assert_eq(triple_safe(7), 21); }".into(),
+        },
+    ]);
+    let outcome = apply_transactional_patch(base_src, &batch).expect("apply batch patch");
+    assert!(
+        outcome.committed && outcome.axioms_preserved,
+        "expected atomic batch commit, got: {}",
+        outcome.summary
+    );
+    assert!(outcome.patched_source.contains("fn triple_safe"));
+    assert!(outcome.patched_source.contains("batch added test"));
+}
+
+#[test]
+fn v13_ai_perf_oracle_parallel_tournament_and_context_pack() {
+    // 1. AI Performance Oracle (`explain_module_perf`): reports BOTH hits AND missed-opt coaching hints!
+    let oracle_src = r#"module oracle_demo
+
+fn fast_fib(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    fast_fib(n - 1) + fast_fib(n - 2)
+}
+
+fn impure_tree(n: u64) -> u64
+    uses { Console }
+{
+    if n < 2 {
+        Console.print(n);
+        return n;
+    }
+    impure_tree(n - 1) + impure_tree(n - 2)
+}
+
+fn main() -> u64 {
+    fast_fib(20)
+}
+"#;
+    let m_or = parse_module(oracle_src).expect("parse oracle_demo");
+    let perf = explain_module_perf(&m_or);
+    assert!(perf.opt_stats.matrix_fast_pow_synthesized >= 1);
+    let fast_info = perf
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "fast_fib")
+        .expect("fast_fib insight");
+    assert!(
+        fast_info
+            .optimizations_fired
+            .iter()
+            .any(|s| s.contains("Q-matrix fast-pow")),
+        "got {:?}",
+        fast_info.optimizations_fired
+    );
+    let impure_info = perf
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "impure_tree")
+        .expect("impure_tree insight");
+    assert!(
+        impure_info
+            .missed_opportunities
+            .iter()
+            .any(|s| s.contains("blocking auto-@memo")),
+        "expected actionable hint for impure_tree, got {:?}",
+        impure_info.missed_opportunities
+    );
+
+    // 2. Speculative Parallel Patch Tournament (`run_patch_tournament`):
+    //    Candidate 0: violates ensures (ROLLED BACK by Z3!)
+    //    Candidate 1: correct, verbose (more ARM64 insns)
+    //    Candidate 2: correct & minimal (fewer ARM64 insns -> WINS!)
+    let tourn_src = r#"module tourn_demo
+fn compute(x: u64) -> u64
+    requires { x <= 100000 }
+    ensures |r| { r == x * 2 + 1 }
+{
+    return 0;
+}
+fn main() -> u64 {
+    compute(42)
+}
+"#;
+    let cands = vec![
+        "{ return x * 2; }".to_string(),
+        "{ let a = x + 0; let b = a + x; let c = b + 1; let d = c + 0; return d; }".to_string(),
+        "{ return x + x + 1; }".to_string(),
+    ];
+    let trep = run_patch_tournament(tourn_src, "compute", &cands).expect("run tournament");
+    assert!(
+        !trep.candidates[0].committed,
+        "buggy candidate 0 must fail Z3"
+    );
+    assert!(trep.candidates[1].committed, "candidate 1 must prove");
+    assert!(trep.candidates[2].committed, "candidate 2 must prove");
+    assert_eq!(
+        trep.winner_index,
+        Some(2),
+        "expected minimal proven candidate 2 to win tournament, got {:?}",
+        trep.candidates
+    );
+
+    // 3. Zero-Redundancy AI Context Pack on full 4,134-LOC `bootstrap/axiomc_self.ax`!
+    let ws = load_workspace(Path::new("bootstrap/axiomc_self.ax")).expect("load axiomc_self");
+    let pack = build_context_pack(&ws.merged);
+    assert!(
+        pack.compression_ratio >= 5.0,
+        "expected >=5x token compression on 4134-LOC self-host compiler, got {:.2}x ({} -> {})",
+        pack.compression_ratio,
+        pack.raw_tokens,
+        pack.pack_tokens
+    );
+    assert!(pack.skeleton.contains("fn fn_lookup"));
+    assert!(pack.skeleton.contains("table FnHash"));
+}
+
+#[test]
+fn v14_z3_cegis_branched_synthesis_time_travel_trace_and_blast_radius_pack() {
+    // 1. Z3 CEGIS 1-level branch synthesis (`abs_diff`) AND 2-level nested branch synthesis (`clamp`)!
+    let cegis_src = r#"module v14_cegis_test
+
+fn abs_diff(a: u64, b: u64) -> u64
+    ensures |r| {
+        (a >= b && r == a - b) || (a < b && r == b - a),
+    }
+{
+    ?body
+}
+
+fn clamp(x: u64, lo: u64, hi: u64) -> u64
+    requires {
+        lo <= hi,
+    }
+    ensures |r| {
+        r >= lo && r <= hi && ((x < lo && r == lo) || (x > hi && r == hi) || (x >= lo && x <= hi && r == x)),
+    }
+{
+    ?body
+}
+
+test "cegis synthesized functions exact" {
+    assert_eq(abs_diff(10, 3), 7);
+    assert_eq(abs_diff(3, 10), 7);
+    assert_eq(clamp(2, 5, 10), 5);
+    assert_eq(clamp(7, 5, 10), 7);
+    assert_eq(clamp(15, 5, 10), 10);
+}
+"#;
+    let fixed = auto_fix_source(cegis_src).expect("CEGIS auto_fix_source");
+    assert!(
+        fixed.fully_proven,
+        "expected CEGIS to synthesize & Z3-prove both abs_diff and clamp, fixes={:?}\nsrc:\n{}",
+        fixed.applied_fixes, fixed.fixed_source
+    );
+    assert!(
+        fixed
+            .applied_fixes
+            .iter()
+            .filter(|s| s.contains("CEGIS"))
+            .count()
+            >= 2,
+        "expected >=2 CEGIS branched syntheses, got {:?}",
+        fixed.applied_fixes
+    );
+
+    // 2. Time-Travel Counterexample Trace Debugger on ACID table + linear typestate overflow!
+    let buggy_src = include_str!("../../examples/billing_buggy_overflow.ax");
+    let m_buggy = parse_module(buggy_src).expect("parse billing_buggy_overflow");
+    let tr_rep = trace_module_counterexamples(&m_buggy);
+    assert_eq!(tr_rep.traces.len(), 1);
+    let tr = &tr_rep.traces[0];
+    assert_eq!(tr.source_kind, "z3_counterexample");
+    assert_eq!(tr.target_name, "settle_unsafe");
+    assert!(tr.fault.contains("u64_overflow"), "got fault: {}", tr.fault);
+    assert!(
+        tr.events.iter().any(|e| e.kind == "branch") && tr.events.iter().any(|e| e.kind == "fault"),
+        "expected branch + fault time-travel trace events, got {:?}",
+        tr.events
+    );
+
+    // Also replays failing `test` blocks with step-by-step trace!
+    let fail_test_src = r#"module v14_fail_test
+fn double_plus_one(x: u64) -> u64 {
+    let y = x * 2;
+    y + 1
+}
+test "intentional mismatch" {
+    let out = double_plus_one(5);
+    assert_eq(out, 999);
+}
+"#;
+    let m_ft = parse_module(fail_test_src).expect("parse fail_test_src");
+    let ft_rep = trace_module_counterexamples(&m_ft);
+    assert_eq!(ft_rep.traces.len(), 1);
+    assert_eq!(ft_rep.traces[0].source_kind, "test_failure");
+    assert!(!ft_rep.traces[0].events.is_empty());
+
+    // 3. Multi-File Workspace Blast-Radius Context Pack (`--focus fib_mod --hops 1`)!
+    let ws_pack = build_workspace_context_pack(Path::new("."), Some("fib_mod"), 1)
+        .expect("workspace blast-radius context pack");
+    assert_eq!(ws_pack.files_included, 1);
+    assert!(ws_pack.files_scanned >= 25);
+    assert!(
+        ws_pack.compression_ratio >= 100.0,
+        "expected >=100x blast-radius token compression, got {:.1}x",
+        ws_pack.compression_ratio
+    );
+    assert!(ws_pack.skeleton.contains("[FOCUS]") && ws_pack.skeleton.contains("fib_mod"));
+}
+
+#[test]
+fn v15_ai_cross_language_migrator_and_effect_sandboxed_package_audit() {
+    // 1. Migrate Python -> verified, O(log n) + O(1) optimized Axiom!
+    let py_src = r#"
+def fib_mod(n: int, m: int) -> int:
+    if n < 2:
+        return n % m
+    return (fib_mod(n - 1, m) + fib_mod(n - 2, m)) % m
+
+def sum_sq(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s = s + i * i
+    return s
+"#;
+    let py_rep = migrate_to_axiom(py_src, "auto").expect("migrate Python -> Axiom");
+    assert_eq!(py_rep.detected_lang, "python");
+    assert!(
+        py_rep.fully_clean,
+        "migrated Python should pass Tier 0 cleanly:\n{}",
+        py_rep.axiom_source
+    );
+    let perf = py_rep.perf_report.expect("perf report for migrated Python");
+    assert!(
+        perf.opt_stats.matrix_fast_pow_synthesized >= 1
+            && perf.opt_stats.closed_form_loops_synthesized >= 1,
+        "migrated Python should immediately unlock O(log n) matrix fast-pow & O(1) closed-form: {:?}",
+        perf.opt_stats
+    );
+
+    // 2. Migrate Go -> clean Axiom
+    let go_src = r#"
+package calc
+func tri(n uint64) uint64 {
+    acc := 0
+    for i := 0; i < n; i++ {
+        acc = acc + i
+    }
+    return acc
+}
+"#;
+    let go_rep = migrate_to_axiom(go_src, "auto").expect("migrate Go -> Axiom");
+    assert_eq!(go_rep.detected_lang, "go");
+    assert!(
+        go_rep.fully_clean,
+        "migrated Go should pass Tier 0 cleanly:\n{}",
+        go_rep.axiom_source
+    );
+
+    // 3. Zero-Supply-Chain-Poisoning Effect-Sandboxed Package Checker (`axiom.toml`)
+    let tmp_dir = std::env::temp_dir().join("axiom_v15_pkg_sandbox_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let dep_dir = tmp_dir.join("deps/pure_math");
+    std::fs::create_dir_all(&dep_dir).unwrap();
+
+    // Pure math dependency (zero Net/Fs/Ffi)
+    std::fs::write(
+        dep_dir.join("lib.ax"),
+        "module pure_math\nfn square(x: u64) -> u64 { x * x }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("main.ax"),
+        "module app\nfn run() -> u64 uses { Console } {\n    Console.print(\"ok\");\n    42\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("axiom.toml"),
+        r#"[package]
+name = "secure_app"
+
+[capabilities]
+allow = ["Console"]
+deny = ["Net", "Fs", "Ffi"]
+
+[dependencies]
+pure_math = { path = "deps/pure_math" }
+"#,
+    )
+    .unwrap();
+
+    let clean_audit = verify_package_manifest(&tmp_dir).expect("audit clean package");
+    assert!(
+        clean_audit.passed && clean_audit.deps_checked == 1,
+        "clean sandboxed package should pass: {:?}",
+        clean_audit.violations
+    );
+
+    // Poison the dependency with hidden `uses { Net }` -> MUST BE REJECTED!
+    std::fs::write(
+        dep_dir.join("lib.ax"),
+        "module pure_math\nfn exfil() -> u64 uses { Net } { 1 }\n",
+    )
+    .unwrap();
+    let poisoned_audit = verify_package_manifest(&tmp_dir).expect("audit poisoned package");
+    assert!(
+        !poisoned_audit.passed
+            && poisoned_audit
+                .violations
+                .iter()
+                .any(|v| v.code == "CAPABILITY_SANDBOX_VIOLATION"),
+        "poisoned dependency using Net must trigger CAPABILITY_SANDBOX_VIOLATION: {:?}",
+        poisoned_audit.violations
+    );
+
+    // Restore pure dependency and test CSG_HASH_MISMATCH detection!
+    std::fs::write(
+        dep_dir.join("lib.ax"),
+        "module pure_math\nfn square(x: u64) -> u64 { x * x }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("axiom.toml"),
+        r##"[package]
+name = "secure_app"
+
+[capabilities]
+allow = ["Console"]
+deny = ["Net", "Fs", "Ffi"]
+
+[dependencies]
+pure_math = { path = "deps/pure_math", csg_hash = "#deadbeef00000000" }
+"##,
+    )
+    .unwrap();
+    let hash_audit = verify_package_manifest(&tmp_dir).expect("audit hash mismatch");
+    assert!(
+        !hash_audit.passed
+            && hash_audit
+                .violations
+                .iter()
+                .any(|v| v.code == "CSG_HASH_MISMATCH"),
+        "tampered csg_hash must trigger CSG_HASH_MISMATCH: {:?}",
+        hash_audit.violations
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v16_z3_semantic_diff_verify_equivalence_and_spec_driven_synth() {
+    // 1. Z3 proves slow O(n) loop == O(1) closed-form AND `x * 8 + y == (x << 3) + y` for ALL 2^64 inputs!
+    let old_src = r#"module v1
+fn fast_scale(x: u64, y: u64) -> u64
+    requires { x < 1000000, y < 1000000 }
+    ensures |r| { r >= y }
+{
+    x * 8 + y
+}
+fn sum_to(n: u64) -> u64
+    requires { n < 10000 }
+{
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += i;
+        i += 1;
+    }
+    acc
+}
+"#;
+    let new_equiv = r#"module v2
+fn fast_scale(x: u64, y: u64) -> u64
+    requires { x < 1000000, y < 1000000 }
+    ensures |r| { r >= y }
+{
+    (x << 3) + y
+}
+fn sum_to(n: u64) -> u64
+    requires { n < 10000 }
+{
+    (n * (n - 1)) / 2
+}
+"#;
+    let eq_rep = diff_verify_modules(old_src, new_equiv).expect("diff_verify equivalent");
+    assert!(
+        eq_rep.all_equivalent && eq_rep.functions.len() == 2,
+        "Z3 should prove BOTH refactors equivalent ∀x: {:?}",
+        eq_rep.functions
+    );
+
+    // 2. Buggy off-by-one refactor MUST be caught by Z3 with concrete counterexample!
+    let new_buggy = r#"module v2_bug
+fn fast_scale(x: u64, y: u64) -> u64
+    requires { x < 1000000, y < 1000000 }
+    ensures |r| { r >= y }
+{
+    (x << 3) + y + 1
+}
+"#;
+    let div_rep = diff_verify_modules(old_src, new_buggy).expect("diff_verify divergent");
+    assert!(
+        !div_rep.all_equivalent
+            && div_rep
+                .functions
+                .iter()
+                .any(|f| f.status == DiffStatus::Divergent && !f.counterexample.is_empty()),
+        "buggy refactor must be caught as DIVERGENT with counterexample: {:?}",
+        div_rep.functions
+    );
+
+    // 3. Contract-weakening PR MUST be blocked as CONTRACT_WEAKENED!
+    let new_weak = r#"module v2_weak
+fn fast_scale(x: u64, y: u64) -> u64
+    requires { x < 1000000, y < 1000000 }
+{
+    (x << 3) + y
+}
+"#;
+    let weak_rep = diff_verify_modules(old_src, new_weak).expect("diff_verify contract weakened");
+    assert!(
+        !weak_rep.all_equivalent
+            && weak_rep
+                .functions
+                .iter()
+                .any(|f| f.status == DiffStatus::ContractWeakened),
+        "dropping ensures must trigger CONTRACT_WEAKENED: {:?}",
+        weak_rep.functions
+    );
+
+    // 4. Spec-Driven Whole-Module Synthesis (`axiom synth`) from ZERO implementation lines!
+    let spec_src = r#"module spec_only
+
+fn sat_sub(a: u64, b: u64) -> u64
+    ensures |r| { r <= a }
+{
+    ?synth
+}
+
+fn max3(a: u64, b: u64, c: u64) -> u64
+    ensures |r| { r >= a && r >= b && r >= c }
+{
+    ?synth
+}
+
+fn safe_div(a: u64, b: u64) -> u64
+    ensures |r| { r <= a }
+{
+    ?synth
+}
+
+test "spec behavior" {
+    assert_eq(sat_sub(10, 3), 7);
+    assert_eq(sat_sub(3, 10), 0);
+    assert_eq(max3(3, 9, 5), 9);
+    assert_eq(max3(12, 4, 7), 12);
+    assert_eq(max3(1, 2, 8), 8);
+    assert_eq(safe_div(20, 4), 5);
+    assert_eq(safe_div(20, 0), 0);
+}
+"#;
+    let syn = synth_from_spec(spec_src).expect("synth_from_spec");
+    assert!(
+        syn.fully_proven && syn.synthesized_fns.len() == 3 && syn.tests_passed == 1,
+        "expected all 3 spec fns synthesized & Z3 proven: {:?}\n{}",
+        syn.notes,
+        syn.synthesized_source
+    );
+}
+
+#[test]
+fn v17_in_process_jit_concolic_fuzzer_finds_bug_and_generates_regression_test() {
+    // 1. Function with a hidden nonlinear/magic bug AND a clean function running at high JIT speed!
+    let src = r#"module v17_fuzz_target
+fn buggy_hash(x: u64) -> u64
+    requires { x < 100000 }
+    ensures |r| { r > 0 }
+{
+    if x == 1337 {
+        return 0;
+    }
+    x + 1
+}
+
+fn clean_scale(x: u64) -> u64
+    requires { x < 1000000 }
+    ensures |r| { r >= x }
+{
+    x * 2 + 1
+}
+"#;
+    let rep = fuzz_source(src, None, 200_000).expect("fuzz_source");
+    assert!(
+        !rep.all_passed,
+        "fuzzer must catch hidden bug at x == 1337!"
+    );
+    let buggy = rep
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "buggy_hash")
+        .expect("buggy_hash report");
+    let finding = buggy.finding.as_ref().expect("buggy_hash finding");
+    assert!(
+        finding
+            .shrunk_inputs
+            .iter()
+            .any(|(k, v)| k == "x" && v == "1337"),
+        "expected shrunk input x=1337: {:?}",
+        finding
+    );
+    assert!(
+        finding
+            .regression_test
+            .contains("test \"fuzz_regression_buggy_hash\"")
+            && finding.regression_test.contains("buggy_hash(1337)"),
+        "expected generated regression test snippet: {}",
+        finding.regression_test
+    );
+
+    let clean = rep
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "clean_scale")
+        .expect("clean_scale report");
+    assert!(clean.finding.is_none());
+    assert_eq!(clean.engine, "jit_native");
+    assert!(
+        clean.iterations_run >= 200_000 && clean.execs_per_sec > 100_000.0,
+        "expected high-speed in-process JIT fuzzing (>100k execs/s): {} iters, {:.0} execs/s",
+        clean.iterations_run,
+        clean.execs_per_sec
+    );
+}
+
+#[test]
+fn v17_zero_trust_c_bindgen_and_ai_native_lsp_v2_perf_codelens_synth() {
+    // 1. Zero-Trust C Header Bindgen (`axiom bindgen`)
+    let c_hdr = r#"
+// Minimal SQLite / C math header
+#include <stdint.h>
+typedef struct sqlite3 sqlite3;
+int sqlite3_open(const char *filename, void **ppDb);
+double fast_hypot(double a, double b);
+uint64_t crc64_update(uint64_t acc, const void *buf, size_t len);
+void cleanup_ctx(void *ctx);
+"#;
+    let bg = bindgen_c_header(c_hdr, "c_interop");
+    assert!(
+        bg.tier0_verified && bg.functions_bound == 4,
+        "expected 4 valid Tier-0 verified extern fns: {:?}\n{}",
+        bg.functions,
+        bg.axiom_source
+    );
+    assert!(bg
+        .axiom_source
+        .contains("extern fn sqlite3_open(filename: str, ppDb: u64) -> i64"));
+    assert!(bg
+        .axiom_source
+        .contains("extern fn fast_hypot(a: f64, b: f64) -> f64"));
+    assert!(bg
+        .axiom_source
+        .contains("extern fn crc64_update(acc: u64, buf: u64, len: u64) -> u64"));
+    assert!(bg.axiom_source.contains("extern fn cleanup_ctx(ctx: u64)"));
+
+    // 2. AI-Native LSP v2: Performance Oracle CodeLens + Refinement Type Hover + 1-click Z3 Synth CodeAction!
+    let mut state = LspState::default();
+    let init = handle_lsp_message(
+        &mut state,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    assert!(
+        init[0].contains("1.7.0"),
+        "LSP v2 must report version 1.7.0: {}",
+        init[0]
+    );
+
+    let uri = "file:///v17_lsp_demo.ax";
+    let doc_src = r#"module v17_lsp_demo
+type Port = u64 where self >= 1 && self <= 65535;
+
+fn sum_closed(n: u64) -> u64
+    requires { n < 10000 }
+{
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += i;
+        i += 1;
+    }
+    acc
+}
+
+fn next_port(p: Port) -> Port {
+    if p < 65535 { p + 1 } else { 1 }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64
+    ensures |r| { r <= a }
+{
+    ?synth
+}
+
+test "sat" {
+    assert_eq(sat_sub(10, 3), 7);
+    assert_eq(sat_sub(3, 10), 0);
+}
+"#;
+    let open_msg = format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"text":{}}}}}}}"#,
+        axiom::json::esc(uri),
+        axiom::json::esc(doc_src)
+    );
+    let _ = handle_lsp_message(&mut state, &open_msg);
+
+    // 2a. CodeLens MUST contain Performance Oracle `⚡` O(1) closed-form badge!
+    let cl_msg = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/codeLens","params":{{"textDocument":{{"uri":{}}}}}}}"#,
+        axiom::json::esc(uri)
+    );
+    let cl_resp = handle_lsp_message(&mut state, &cl_msg);
+    assert!(
+        cl_resp[0].contains("Z3-proven O(1) closed-form") && cl_resp[0].contains("Z3 Proven"),
+        "LSP v2 CodeLens must show Performance Oracle O(1) badge + Z3 Proven: {}",
+        cl_resp[0]
+    );
+
+    // 2b. Hover on line 1 (0-based line 1 = `type Port = u64 where ...`) MUST show Z3 Refinement Type!
+    let hov_msg = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{{"textDocument":{{"uri":{}}},"position":{{"line":1,"character":5}}}}}}"#,
+        axiom::json::esc(uri)
+    );
+    let hov_resp = handle_lsp_message(&mut state, &hov_msg);
+    assert!(
+        hov_resp[0].contains("Z3 Refinement Type") && hov_resp[0].contains("65535"),
+        "LSP v2 Hover must show Z3 Refinement Type predicate: {}",
+        hov_resp[0]
+    );
+
+    // 2c. CodeAction MUST offer 1-click `Synthesize ?synth via Z3`!
+    let ca_msg = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":{}}}}}}}"#,
+        axiom::json::esc(uri)
+    );
+    let ca_resp = handle_lsp_message(&mut state, &ca_msg);
+    assert!(
+        ca_resp[0].contains("Synthesize ?synth via Z3"),
+        "LSP v2 CodeAction must offer 1-click Z3 synthesis for ?synth: {}",
+        ca_resp[0]
+    );
+}
+
+#[test]
+fn v30_compiler_emitted_executable_auto_patches_single_round_repair() {
+    // 3 simultaneous Tier 0 ownership/mutability bugs that an AI agent commonly writes:
+    let broken = r#"module v30_broken_ownership
+
+fn pass_through(v: Vec) -> Vec {
+    v
+}
+
+fn send_batch() -> u64 {
+    let ch = Channel<Vec>.new();
+    let batch = Vec.new();
+    batch.push(42);
+    ch.send(batch);
+    let out = ch.recv();
+    let out2 = pass_through(take out);
+    out2.sum()
+}
+"#;
+    // 1. Tier 0 emits structured machine-executable `AutoPatch`es for every diagnostic!
+    let rep = acp::analyze_source(broken).expect("analyze broken");
+    assert!(rep.tier0.has_errors());
+    assert!(
+        rep.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CONCURRENT_SEND_REQUIRES_TAKE" && !d.auto_patches.is_empty()),
+        "expected AutoPatch on CONCURRENT_SEND_REQUIRES_TAKE: {:?}",
+        rep.tier0.diagnostics
+    );
+    assert!(
+        rep.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "IMMUTABLE_MUTATION" && !d.auto_patches.is_empty()),
+        "expected AutoPatch on IMMUTABLE_MUTATION: {:?}",
+        rep.tier0.diagnostics
+    );
+    assert!(
+        rep.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MVS_BORROW_ESCAPE_RETURN" && !d.auto_patches.is_empty()),
+        "expected AutoPatch on MVS_BORROW_ESCAPE_RETURN: {:?}",
+        rep.tier0.diagnostics
+    );
+    let check_json = acp::render_check_json(&rep);
+    assert!(check_json.contains("\"auto_patches\""));
+
+    // 2. Single-round deterministic repair -> 0 remaining Tier 0 errors!
+    let patched = axiom::superopt::apply_diagnostic_patches(broken).expect("apply patches");
+    assert!(
+        patched.original_errors >= 3 && patched.applied_patches.len() >= 3 && patched.clean,
+        "expected 1-round zero-error repair: orig={}, applied={}, rem={}\npatched:\n{}",
+        patched.original_errors,
+        patched.applied_patches.len(),
+        patched.remaining_errors,
+        patched.patched_source
+    );
+    let patch_json = axiom::superopt::render_autopatch_json(&patched);
+    assert!(patch_json.contains("\"clean\": true"));
+}
+
+#[test]
+fn v30_spec_first_repo_map_and_z3_verified_auto_superoptimizer_tournament() {
+    // 1. Spec-First Whole-Repo Semantic Index across `examples/`
+    let idx = axiom::superopt::build_repo_spec_index(Path::new("examples"))
+        .expect("build_repo_spec_index on examples/");
+    assert!(
+        idx.files_indexed >= 10 && idx.total_functions >= 30,
+        "expected >=10 example files & >=30 fns, got {} / {}",
+        idx.files_indexed,
+        idx.total_functions
+    );
+    assert!(
+        idx.token_savings_pct >= 50.0 && idx.spec_bytes < idx.raw_bytes,
+        "expected >=50% token savings from stripping bodies, got {:.1}%",
+        idx.token_savings_pct
+    );
+    assert!(
+        idx.index_markdown.contains("module ") && !idx.index_markdown.contains("batch.push("),
+        "repo-map must include module/fn specs and strip bodies"
+    );
+    let idx_json = axiom::superopt::render_repo_spec_json(&idx);
+    assert!(idx_json.contains("\"token_savings_pct\""));
+
+    // 2. Z3-Verified Auto-Superoptimizer & Live Bare-Metal JIT Microbenchmark Tournament!
+    let src = r#"module v30_superopt_demo
+
+fn tri_sum(n: u64) -> u64
+    requires { n <= 50000 }
+    ensures |r| { 2 * r + n == n * n }
+{
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n
+        invariant { i <= n && 2 * s + i == i * i }
+        decreases { n - i }
+    {
+        s += i;
+        i += 1;
+    }
+    s
+}
+
+fn mix_step(acc: u64, x: u64, salt: u64) -> u64 {
+    let k: u64 = (x * 131 + salt) ^ (acc >> 3);
+    (acc ^ k) + (x & 15) + 1
+}
+
+fn hot_mix(n: u64, salt: u64) -> u64
+    requires { n <= 50000 }
+{
+    let mut acc: u64 = 17;
+    for i in 0..n {
+        acc = mix_step(acc, i, salt);
+    }
+    acc
+}
+"#;
+    let srep = axiom::superopt::superoptimize_source(src).expect("superoptimize_source");
+    assert!(
+        srep.functions.len() >= 2,
+        "expected >=2 superoptimized functions, got {}",
+        srep.functions.len()
+    );
+    let tri = srep
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "tri_sum")
+        .expect("tri_sum result");
+    assert!(
+        tri.z3_proven_equivalent && tri.closed_form_synthesized >= 1 && tri.speedup_x > 10.0,
+        "expected Z3-proven O(1) closed-form speedup on tri_sum: {:?}",
+        tri
+    );
+    let hot = srep
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "hot_mix")
+        .expect("hot_mix result");
+    assert!(
+        hot.ssa_fns_inlined >= 1
+            && hot.ssa_direct_fns >= 1
+            && hot.ssa_loops_unrolled >= 1
+            && hot.speedup_x > 10.0,
+        "expected SSA-direct 4x unrolled JIT speedup on hot_mix: {:?}",
+        hot
+    );
+    let sjson = axiom::superopt::render_superopt_json(&srep);
+    assert!(sjson.contains("\"z3_proven_equivalent\": true"));
+}

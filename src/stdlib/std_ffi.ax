@@ -1,0 +1,20 @@
+module std_ffi
+
+priv extern fn malloc(size: u64) -> Ptr;
+priv extern fn free(ptr: Ptr) -> unit;
+
+pub struct OwnedBuffer {
+    raw: Ptr,
+    size: u64,
+}
+
+impl Drop for OwnedBuffer {
+    fn drop(self) uses { Ffi } {
+        free(self.raw);
+    }
+}
+
+// A foreign call may borrow the opaque pointer only while the owner is live.
+pub fn alloc_buffer(size: u64) -> OwnedBuffer uses { Ffi } {
+    OwnedBuffer { raw: sanitize(malloc(size)), size: size }
+}
