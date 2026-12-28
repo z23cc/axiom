@@ -19,8 +19,40 @@ pub enum Item {
     Struct(StructDef),
     Table(TableDef),
     Typestate(TypestateDef),
+    Effect(EffectDef),
     Fn(FnDef),
     ExternFn(ExternFnDef),
+    Test(TestDef),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectOpDef {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectDef {
+    pub name: String,
+    pub ops: Vec<EffectOpDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestDef {
+    pub name: String,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerArm {
+    pub op_name: String,
+    pub params: Vec<String>,
+    pub body: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +117,7 @@ pub struct StateVariant {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypestateDef {
     pub name: String,
+    pub is_linear: bool,
     pub variants: Vec<StateVariant>,
     pub span: Span,
 }
@@ -93,6 +126,7 @@ pub struct TypestateDef {
 pub enum TypeExpr {
     I64,
     U64,
+    F64,
     Bool,
     Str,
     Unit,
@@ -109,6 +143,7 @@ impl TypeExpr {
         match self {
             TypeExpr::I64 => "i64".into(),
             TypeExpr::U64 => "u64".into(),
+            TypeExpr::F64 => "f64".into(),
             TypeExpr::Bool => "bool".into(),
             TypeExpr::Str => "str".into(),
             TypeExpr::Unit => "unit".into(),
@@ -126,7 +161,11 @@ impl TypeExpr {
     }
 
     pub fn is_numeric(&self) -> bool {
-        matches!(self, TypeExpr::I64 | TypeExpr::U64)
+        matches!(self, TypeExpr::I64 | TypeExpr::U64 | TypeExpr::F64)
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, TypeExpr::F64)
     }
 
     pub fn is_typestate(&self) -> bool {
@@ -176,6 +215,7 @@ pub struct FnDef {
     pub tier: Tier,
     pub reactive: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
     pub uses: Vec<String>,
@@ -289,6 +329,11 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,
@@ -307,6 +352,11 @@ impl BinOp {
             BinOp::Mul => "*",
             BinOp::Div => "/",
             BinOp::Mod => "%",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
             BinOp::Eq => "==",
             BinOp::Ne => "!=",
             BinOp::Lt => "<",
@@ -348,6 +398,7 @@ pub struct MatchArm {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     IntLit(i128, Span),
+    FloatLit(u64, Span),
     BoolLit(bool, Span),
     StrLit(String, Span),
     UnitLit(Span),
@@ -424,12 +475,19 @@ pub enum Expr {
         else_blk: Block,
         span: Span,
     },
+    Handle {
+        body: Box<Expr>,
+        effect: String,
+        arms: Vec<HandlerArm>,
+        span: Span,
+    },
 }
 
 impl Expr {
     pub fn span(&self) -> Span {
         match self {
             Expr::IntLit(_, s)
+            | Expr::FloatLit(_, s)
             | Expr::BoolLit(_, s)
             | Expr::StrLit(_, s)
             | Expr::UnitLit(s)
@@ -448,7 +506,8 @@ impl Expr {
             | Expr::Sanitize { span: s, .. }
             | Expr::TierRpc { span: s, .. }
             | Expr::Match { span: s, .. }
-            | Expr::IfExpr { span: s, .. } => *s,
+            | Expr::IfExpr { span: s, .. }
+            | Expr::Handle { span: s, .. } => *s,
         }
     }
 }

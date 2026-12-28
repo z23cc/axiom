@@ -27,9 +27,12 @@ pub struct RpcSiteBinding {
 }
 
 pub fn emit_wasm_module(
-    m: &Module,
+    m_in: &Module,
     rpc_bindings: &BTreeMap<(String, usize), RpcSiteBinding>,
 ) -> Result<WasmBuildResult, String> {
+    let mut m_spec = m_in.clone();
+    let _ = crate::mono::specialize_module(&mut m_spec);
+    let m = &m_spec;
     let fns: Vec<&FnDef> = m
         .items
         .iter()
@@ -475,6 +478,26 @@ impl<'a> FnWasmCompiler<'a> {
                     }
                     BinOp::Mod => {
                         out.push(if signed { 0x81 } else { 0x82 });
+                        Ok(num_ty)
+                    }
+                    BinOp::BitAnd => {
+                        out.push(0x83);
+                        Ok(num_ty)
+                    }
+                    BinOp::BitOr => {
+                        out.push(0x84);
+                        Ok(num_ty)
+                    }
+                    BinOp::BitXor => {
+                        out.push(0x85);
+                        Ok(num_ty)
+                    }
+                    BinOp::Shl => {
+                        out.push(0x86);
+                        Ok(num_ty)
+                    }
+                    BinOp::Shr => {
+                        out.push(if signed { 0x87 } else { 0x88 });
                         Ok(num_ty)
                     }
                     BinOp::Eq => {

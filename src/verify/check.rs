@@ -50,6 +50,7 @@ pub fn check_module(m: &Module) -> CheckResult {
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut tables: BTreeMap<String, TableDef> = BTreeMap::new();
     let mut typestates: BTreeMap<String, TypestateDef> = BTreeMap::new();
+    let mut effects: BTreeMap<String, EffectDef> = BTreeMap::new();
     let mut fns: BTreeMap<String, FnDef> = BTreeMap::new();
     let mut extern_fns: BTreeMap<String, ExternFnDef> = BTreeMap::new();
 
@@ -64,12 +65,16 @@ pub fn check_module(m: &Module) -> CheckResult {
             Item::Typestate(ts) => {
                 typestates.insert(ts.name.clone(), ts.clone());
             }
+            Item::Effect(ef) => {
+                effects.insert(ef.name.clone(), ef.clone());
+            }
             Item::Fn(f) => {
                 fns.insert(f.name.clone(), f.clone());
             }
             Item::ExternFn(ef) => {
                 extern_fns.insert(ef.name.clone(), ef.clone());
             }
+            Item::Test(_) => {}
         }
     }
 
@@ -77,16 +82,46 @@ pub fn check_module(m: &Module) -> CheckResult {
         structs,
         tables,
         typestates,
+        effects,
         fns,
         extern_fns,
+        handled_effects: Vec::new(),
+        active_type_params: BTreeSet::new(),
         diagnostics: Vec::new(),
         holes: Vec::new(),
         hole_counter: 0,
     };
 
     for item in &m.items {
-        if let Item::Fn(f) = item {
-            checker.check_fn(f);
+        match item {
+            Item::Fn(f) => checker.check_fn(f),
+            Item::Test(t) => {
+                let synth = FnDef {
+                    tier: Tier::Shared,
+                    reactive: false,
+                    name: format!("test::{}", t.name),
+                    type_params: Vec::new(),
+                    params: Vec::new(),
+                    ret_ty: TypeExpr::Unit,
+                    uses: vec![
+                        "Console".into(),
+                        "Clock".into(),
+                        "Rand".into(),
+                        "AuditLog".into(),
+                        "Io".into(),
+                        "Out".into(),
+                        "Gpu".into(),
+                    ],
+                    fails: Vec::new(),
+                    requires: Vec::new(),
+                    ensures_bind: None,
+                    ensures: Vec::new(),
+                    body: t.body.clone(),
+                    span: t.span,
+                };
+                checker.check_fn(&synth);
+            }
+            _ => {}
         }
     }
 
@@ -100,14 +135,29 @@ struct Checker {
     structs: BTreeMap<String, StructDef>,
     tables: BTreeMap<String, TableDef>,
     typestates: BTreeMap<String, TypestateDef>,
+    effects: BTreeMap<String, EffectDef>,
     fns: BTreeMap<String, FnDef>,
     extern_fns: BTreeMap<String, ExternFnDef>,
+    handled_effects: Vec<String>,
+    active_type_params: BTreeSet<String>,
     diagnostics: Vec<Diagnostic>,
     holes: Vec<TypedHoleInfo>,
     hole_counter: usize,
 }
 
 impl Checker {
+    fn is_linear_type(&self, ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Typestate(name, _) => self
+                .typestates
+                .get(name)
+                .map(|ts| ts.is_linear)
+                .unwrap_or(true),
+            TypeExpr::Union(v) => v.iter().any(|t| self.is_linear_type(t)),
+            _ => false,
+        }
+    }
+
     fn error(&mut self, code: &str, sym: &str, span: Span, msg: String, suggestions: Vec<String>) {
         self.diagnostics.push(Diagnostic {
             code: code.into(),
@@ -121,9 +171,10 @@ impl Checker {
     }
 
     fn check_fn(&mut self, f: &FnDef) {
+        self.active_type_params = f.type_params.iter().cloned().collect();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
         for p in &f.params {
-            let linear = p.mode == ParamMode::Take || p.ty.is_typestate();
+            let linear = p.mode == ParamMode::Take || self.is_linear_type(&p.ty);
             env.insert(
                 p.name.clone(),
                 VarInfo {
@@ -296,7 +347,7 @@ impl Checker {
                 } else {
                     vty
                 };
-                let linear = final_ty.is_typestate();
+                let linear = self.is_linear_type(&final_ty);
                 env.insert(
                     name.clone(),
                     VarInfo {
@@ -621,6 +672,7 @@ impl Checker {
                     TypeExpr::I64
                 }
             }
+            Expr::FloatLit(_, _) => TypeExpr::F64,
             Expr::BoolLit(_, _) => TypeExpr::Bool,
             Expr::StrLit(_, _) => TypeExpr::Str,
             Expr::UnitLit(_) => TypeExpr::Unit,
@@ -728,22 +780,57 @@ impl Checker {
                                 vec![],
                             );
                         }
-                        TypeExpr::I64
+                        if ity == TypeExpr::F64 {
+                            TypeExpr::F64
+                        } else {
+                            TypeExpr::I64
+                        }
                     }
                 }
             }
             Expr::Binary { op, lhs, rhs, span } => {
                 let lty = self.check_expr(lhs, f, active_tier, env, None, in_contract);
                 let rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
+                let lhs_tp =
+                    matches!(&lty, TypeExpr::Named(n) if self.active_type_params.contains(n));
+                let rhs_tp =
+                    matches!(&rty, TypeExpr::Named(n) if self.active_type_params.contains(n));
                 match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                        if !lty.is_numeric() || !rty.is_numeric() {
+                        if (!lty.is_numeric() && !lhs_tp) || (!rty.is_numeric() && !rhs_tp) {
                             self.error(
                                 "TYPE_MISMATCH",
                                 &f.name,
                                 *span,
                                 format!(
                                     "arithmetic '{}' requires numeric operands, found {} and {}",
+                                    op.as_str(),
+                                    lty.display(),
+                                    rty.display()
+                                ),
+                                vec![],
+                            );
+                        }
+                        if lhs_tp {
+                            lty
+                        } else if lty == TypeExpr::F64 || rty == TypeExpr::F64 {
+                            TypeExpr::F64
+                        } else if lty == TypeExpr::I64 || rty == TypeExpr::I64 {
+                            TypeExpr::I64
+                        } else {
+                            TypeExpr::U64
+                        }
+                    }
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                        if !matches!(lty, TypeExpr::U64 | TypeExpr::I64)
+                            || !matches!(rty, TypeExpr::U64 | TypeExpr::I64)
+                        {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "bitwise '{}' requires integer operands, found {} and {}",
                                     op.as_str(),
                                     lty.display(),
                                     rty.display()
@@ -758,7 +845,7 @@ impl Checker {
                         }
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        if !lty.is_numeric() || !rty.is_numeric() {
+                        if (!lty.is_numeric() && !lhs_tp) || (!rty.is_numeric() && !rhs_tp) {
                             self.error(
                                 "TYPE_MISMATCH",
                                 &f.name,
@@ -951,6 +1038,34 @@ impl Checker {
                     return TypeExpr::Tainted(Box::new(inner));
                 }
 
+                // Built-in test assertions: `assert(cond)` and `assert_eq(a, b)`
+                if callee == "assert" && args.len() == 1 {
+                    let cty = self.check_expr(
+                        &args[0].expr,
+                        f,
+                        active_tier,
+                        env,
+                        Some(&TypeExpr::Bool),
+                        in_contract,
+                    );
+                    if cty != TypeExpr::Bool {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            args[0].span,
+                            format!("assert expects bool, found {}", cty.display()),
+                            vec![],
+                        );
+                    }
+                    return TypeExpr::Unit;
+                }
+                if callee == "assert_eq" && args.len() == 2 {
+                    let t0 = self.check_expr(&args[0].expr, f, active_tier, env, None, in_contract);
+                    let _ =
+                        self.check_expr(&args[1].expr, f, active_tier, env, Some(&t0), in_contract);
+                    return TypeExpr::Unit;
+                }
+
                 // MVS Aliasing check across call arguments!
                 let mut mut_roots: BTreeSet<String> = BTreeSet::new();
                 let mut all_roots: BTreeSet<String> = BTreeSet::new();
@@ -1003,9 +1118,9 @@ impl Checker {
                             )],
                         );
                     }
-                    // Check Effects propagation
+                    // Check Effects propagation (discharged if handled in enclosing `handle ... with Eff`)
                     for eff in &target_fn.uses {
-                        if !f.uses.contains(eff) {
+                        if !f.uses.contains(eff) && !self.handled_effects.contains(eff) {
                             self.error(
                                 "UNDECLARED_EFFECT",
                                 &f.name,
@@ -1048,6 +1163,7 @@ impl Checker {
                             vec![],
                         );
                     }
+                    let mut generic_subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
                     for (arg, param) in args.iter().zip(target_fn.params.iter()) {
                         if param.mode == ParamMode::Mut && arg.mode != ParamMode::Mut {
                             self.error(
@@ -1076,15 +1192,31 @@ impl Checker {
                                 vec![format!("pass argument as `take {}`", fmt::format_expr(&arg.expr))],
                             );
                         }
+                        let expected_param_ty = subst_type_expr(&param.ty, &generic_subst);
+                        let is_unbound_tp = matches!(&expected_param_ty, TypeExpr::Named(tp) if target_fn.type_params.contains(tp));
                         let aty = self.check_expr(
                             &arg.expr,
                             f,
                             active_tier,
                             env,
-                            Some(&param.ty),
+                            if is_unbound_tp {
+                                None
+                            } else {
+                                Some(&expected_param_ty)
+                            },
                             in_contract,
                         );
-                        if aty.is_secret() && !param.ty.is_secret() {
+                        let resolved_param_ty = if let TypeExpr::Named(tp) = &expected_param_ty {
+                            if target_fn.type_params.contains(tp) {
+                                generic_subst.insert(tp.clone(), aty.clone());
+                                aty.clone()
+                            } else {
+                                expected_param_ty
+                            }
+                        } else {
+                            expected_param_ty
+                        };
+                        if aty.is_secret() && !resolved_param_ty.is_secret() {
                             self.error(
                                 "INFO_FLOW_SECRET_LEAK",
                                 &f.name,
@@ -1093,11 +1225,11 @@ impl Checker {
                                     "cannot pass Secret value ({}) to non-secret parameter '{}' ({})",
                                     aty.display(),
                                     param.name,
-                                    param.ty.display()
+                                    resolved_param_ty.display()
                                 ),
                                 vec!["use `audit declassify(...)` at an audited boundary if intentional".into()],
                             );
-                        } else if aty.is_tainted() && !param.ty.is_tainted() {
+                        } else if aty.is_tainted() && !resolved_param_ty.is_tainted() {
                             self.error(
                                 "INFO_FLOW_TAINTED_SINK",
                                 &f.name,
@@ -1106,11 +1238,11 @@ impl Checker {
                                     "cannot pass Tainted value ({}) to trusted parameter '{}' ({})",
                                     aty.display(),
                                     param.name,
-                                    param.ty.display()
+                                    resolved_param_ty.display()
                                 ),
                                 vec!["wrap argument with `sanitize(...)` first".into()],
                             );
-                        } else if !self.type_assignable(&aty, &param.ty) {
+                        } else if !self.type_assignable(&aty, &resolved_param_ty) {
                             self.error(
                                 "TYPE_MISMATCH",
                                 &f.name,
@@ -1118,7 +1250,7 @@ impl Checker {
                                 format!(
                                     "argument for '{}' expects {}, found {}",
                                     param.name,
-                                    param.ty.display(),
+                                    resolved_param_ty.display(),
                                     aty.display()
                                 ),
                                 vec![],
@@ -1153,7 +1285,7 @@ impl Checker {
                             }
                         }
                     }
-                    target_fn.ret_ty
+                    subst_type_expr(&target_fn.ret_ty, &generic_subst)
                 } else if let Some(ef) = self.extern_fns.get(callee).cloned() {
                     // Zero-Trust Safe FFI:
                     //   1. Caller MUST explicitly declare `uses { Ffi }`
@@ -1344,8 +1476,72 @@ impl Checker {
                             TypeExpr::Unit
                         }
                     }
+                    "Gpu" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        match method.as_str() {
+                            "matmul_f32" => TypeExpr::F64,
+                            _ => TypeExpr::U64,
+                        }
+                    }
                     other => {
-                        if self.tables.contains_key(other) {
+                        if let Some(eff_def) = self.effects.get(other).cloned() {
+                            self.require_effect(other, f, *span);
+                            if let Some(op) = eff_def.ops.iter().find(|o| o.name == *method) {
+                                if args.len() != op.params.len() {
+                                    self.error(
+                                        "ARG_COUNT_MISMATCH",
+                                        &f.name,
+                                        *span,
+                                        format!(
+                                            "effect op '{}.{}' expects {} arguments, got {}",
+                                            other,
+                                            method,
+                                            op.params.len(),
+                                            args.len()
+                                        ),
+                                        vec![],
+                                    );
+                                }
+                                for (arg, param) in args.iter().zip(op.params.iter()) {
+                                    let aty = self.check_expr(
+                                        &arg.expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        Some(&param.ty),
+                                        in_contract,
+                                    );
+                                    if !self.type_assignable(&aty, &param.ty) {
+                                        self.error(
+                                            "TYPE_MISMATCH",
+                                            &f.name,
+                                            arg.span,
+                                            format!(
+                                                "effect op '{}.{}' parameter '{}' expects {}, found {}",
+                                                other,
+                                                method,
+                                                param.name,
+                                                param.ty.display(),
+                                                aty.display()
+                                            ),
+                                            vec![],
+                                        );
+                                    }
+                                }
+                                op.ret_ty.clone()
+                            } else {
+                                self.error(
+                                    "UNKNOWN_EFFECT_OP",
+                                    &f.name,
+                                    *span,
+                                    format!("effect '{}' has no operation '{}'", other, method),
+                                    vec![],
+                                );
+                                TypeExpr::Unit
+                            }
+                        } else if self.tables.contains_key(other) {
                             self.check_effect_and_tier_for_table(other, f, active_tier, *span);
                             let is_col_op = matches!(
                                 method.as_str(),
@@ -1477,30 +1673,39 @@ impl Checker {
                 rty
             }
             Expr::Match {
-                scrutinee, arms, ..
+                scrutinee,
+                arms,
+                span,
             } => {
                 let sty = self.check_expr(scrutinee, f, active_tier, env, None, in_contract);
                 let mut arm_ty = None;
+                let mut covered_variants: BTreeSet<String> = BTreeSet::new();
+                let mut has_wildcard = false;
                 for arm in arms {
                     let mut arm_env = env.clone();
-                    if let Pattern::Variant {
-                        typestate,
-                        variant,
-                        bind: Some(bname),
-                    } = &arm.pattern
-                    {
-                        arm_env.insert(
-                            bname.clone(),
-                            VarInfo {
-                                ty: TypeExpr::Typestate(typestate.clone(), variant.clone()),
-                                mutable: false,
-                                linear: false,
-                                moved: false,
-                                moved_line: None,
-                            },
-                        );
+                    match &arm.pattern {
+                        Pattern::Wildcard => has_wildcard = true,
+                        Pattern::Variant {
+                            typestate,
+                            variant,
+                            bind,
+                        } => {
+                            covered_variants.insert(variant.clone());
+                            if let Some(bname) = bind {
+                                arm_env.insert(
+                                    bname.clone(),
+                                    VarInfo {
+                                        ty: TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                                        mutable: false,
+                                        linear: false,
+                                        moved: false,
+                                        moved_line: None,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
                     }
-                    let _ = &sty;
                     let t = self.check_expr(
                         &arm.body,
                         f,
@@ -1511,6 +1716,39 @@ impl Checker {
                     );
                     if arm_ty.is_none() {
                         arm_ty = Some(t);
+                    }
+                }
+                // Exhaustiveness check for `enum` sum types!
+                if !has_wildcard {
+                    let enum_name = match &sty {
+                        TypeExpr::Named(n) => Some(n.as_str()),
+                        TypeExpr::Typestate(n, _) => Some(n.as_str()),
+                        _ => None,
+                    };
+                    if let Some(ename) = enum_name {
+                        if let Some(ts_def) = self.typestates.get(ename) {
+                            if !ts_def.is_linear {
+                                let missing: Vec<String> = ts_def
+                                    .variants
+                                    .iter()
+                                    .filter(|v| !covered_variants.contains(&v.name))
+                                    .map(|v| format!("{}.{}", ename, v.name))
+                                    .collect();
+                                if !missing.is_empty() {
+                                    self.error(
+                                        "MATCH_NON_EXHAUSTIVE",
+                                        &f.name,
+                                        *span,
+                                        format!(
+                                            "non-exhaustive match on enum '{}': missing variants [{}]",
+                                            ename,
+                                            missing.join(", ")
+                                        ),
+                                        vec!["add arms for all missing variants or a `_ => ...` wildcard".into()],
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 arm_ty.unwrap_or(TypeExpr::Unit)
@@ -1542,11 +1780,104 @@ impl Checker {
                 let _t2 = self.check_block(else_blk, f, active_tier, &mut env.clone(), expected);
                 t1
             }
+            Expr::Handle {
+                body,
+                effect,
+                arms,
+                span,
+            } => {
+                if let Some(eff_def) = self.effects.get(effect).cloned() {
+                    let handled_ops: BTreeSet<String> =
+                        arms.iter().map(|a| a.op_name.clone()).collect();
+                    let missing: Vec<String> = eff_def
+                        .ops
+                        .iter()
+                        .filter(|o| !handled_ops.contains(&o.name))
+                        .map(|o| o.name.clone())
+                        .collect();
+                    if !missing.is_empty() {
+                        self.error(
+                            "EFFECT_HANDLER_NON_EXHAUSTIVE",
+                            &f.name,
+                            *span,
+                            format!(
+                                "handler for effect '{}' is missing operations: [{}]",
+                                effect,
+                                missing.join(", ")
+                            ),
+                            vec!["handle every operation declared in the effect".into()],
+                        );
+                    }
+                    for arm in arms {
+                        if let Some(op) = eff_def.ops.iter().find(|o| o.name == arm.op_name) {
+                            let mut arm_env = env.clone();
+                            for (pname, op_param) in arm.params.iter().zip(op.params.iter()) {
+                                arm_env.insert(
+                                    pname.clone(),
+                                    VarInfo {
+                                        ty: op_param.ty.clone(),
+                                        mutable: false,
+                                        linear: false,
+                                        moved: false,
+                                        moved_line: None,
+                                    },
+                                );
+                            }
+                            let aty = self.check_expr(
+                                &arm.body,
+                                f,
+                                active_tier,
+                                &mut arm_env,
+                                Some(&op.ret_ty),
+                                in_contract,
+                            );
+                            if !self.type_assignable(&aty, &op.ret_ty) {
+                                self.error(
+                                    "TYPE_MISMATCH",
+                                    &f.name,
+                                    arm.span,
+                                    format!(
+                                        "handler arm '{}.{}' must return {}, found {}",
+                                        effect,
+                                        arm.op_name,
+                                        op.ret_ty.display(),
+                                        aty.display()
+                                    ),
+                                    vec![],
+                                );
+                            }
+                        } else {
+                            self.error(
+                                "UNKNOWN_EFFECT_OP",
+                                &f.name,
+                                arm.span,
+                                format!(
+                                    "handler arm '{}' is not an operation of effect '{}'",
+                                    arm.op_name, effect
+                                ),
+                                vec![],
+                            );
+                        }
+                    }
+                } else {
+                    self.error(
+                        "UNKNOWN_EFFECT",
+                        &f.name,
+                        *span,
+                        format!("cannot handle unknown effect '{}'", effect),
+                        vec![],
+                    );
+                }
+                self.handled_effects.push(effect.clone());
+                let res_ty = self.check_expr(body, f, active_tier, env, expected, in_contract);
+                self.handled_effects.pop();
+                res_ty
+            }
         }
     }
 
     fn require_effect(&mut self, eff: &str, f: &FnDef, span: Span) {
-        if !f.uses.iter().any(|u| u == eff) {
+        if !f.uses.iter().any(|u| u == eff) && !self.handled_effects.iter().any(|h| h == eff) {
             self.error(
                 "UNDECLARED_EFFECT",
                 &f.name,
@@ -1679,8 +2010,32 @@ impl Checker {
         if let TypeExpr::Union(alts) = expected {
             return alts.iter().any(|a| self.type_assignable(got, a));
         }
+        // Non-linear `enum` variants assign cleanly to the enum type `Named(E)`!
+        if let (TypeExpr::Typestate(ename, _), TypeExpr::Named(target)) = (got, expected) {
+            if ename == target {
+                if let Some(ts) = self.typestates.get(ename) {
+                    if !ts.is_linear {
+                        return true;
+                    }
+                }
+            }
+        }
         // Allow numeric literal flexibility between u64 and i64 only if not secret/tainted
         matches!((got, expected), (TypeExpr::U64, TypeExpr::I64))
+    }
+}
+
+fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
+    match ty {
+        TypeExpr::Named(n) => subst.get(n).cloned().unwrap_or_else(|| ty.clone()),
+        TypeExpr::Secret(o, inner) => {
+            TypeExpr::Secret(o.clone(), Box::new(subst_type_expr(inner, subst)))
+        }
+        TypeExpr::Tainted(inner) => TypeExpr::Tainted(Box::new(subst_type_expr(inner, subst))),
+        TypeExpr::Union(alts) => {
+            TypeExpr::Union(alts.iter().map(|a| subst_type_expr(a, subst)).collect())
+        }
+        other => other.clone(),
     }
 }
 

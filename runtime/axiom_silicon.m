@@ -97,7 +97,12 @@ static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;
 static id<MTLComputePipelineState> g_map_pso = nil;
 static id<MTLComputePipelineState> g_map_reduce_pso = nil;
+static id<MTLComputePipelineState> g_matmul_pso = nil;
 static NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* g_custom_psos = nil;
+static id<MTLBuffer> g_mm_buf_a = nil;
+static id<MTLBuffer> g_mm_buf_b = nil;
+static id<MTLBuffer> g_mm_buf_c = nil;
+static uint64_t g_mm_cached_n = 0;
 static int g_metal_init_attempted = 0;
 
 static void init_metal_once(void) {
@@ -114,6 +119,7 @@ static void init_metal_once(void) {
         // 2. `axiom_map_reduce_sum_u64`: E-Graph FUSED single-pass map + 256-thread hardware reduction
         NSString* src =
             @"#include <metal_stdlib>\n"
+             "#include <metal_simdgroup_matrix>\n"
              "using namespace metal;\n"
              "kernel void axiom_map_u64(\n"
              "    device ulong* data [[buffer(0)]],\n"
@@ -154,6 +160,36 @@ static void init_metal_once(void) {
              "    if (tid == 0) {\n"
              "        partials[tgid] = shared[0];\n"
              "    }\n"
+             "}\n"
+             "kernel void axiom_matmul_simdgroup_f32(\n"
+             "    device const float* A [[buffer(0)]],\n"
+             "    device const float* B [[buffer(1)]],\n"
+             "    device float* C [[buffer(2)]],\n"
+             "    constant uint& N [[buffer(3)]],\n"
+             "    uint2 tgid [[threadgroup_position_in_grid]])\n"
+             "{\n"
+             "    uint row = tgid.y * 16;\n"
+             "    uint col = tgid.x * 16;\n"
+             "    if (row >= N || col >= N) return;\n"
+             "    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "    for (uint k = 0; k < N; k += 8) {\n"
+             "        simdgroup_float8x8 a0, a1, b0, b1;\n"
+             "        simdgroup_load(a0, A + row * N + k, N);\n"
+             "        simdgroup_load(a1, A + (row + 8) * N + k, N);\n"
+             "        simdgroup_load(b0, B + k * N + col, N);\n"
+             "        simdgroup_load(b1, B + k * N + (col + 8), N);\n"
+             "        simdgroup_multiply_accumulate(c00, a0, b0, c00);\n"
+             "        simdgroup_multiply_accumulate(c01, a0, b1, c01);\n"
+             "        simdgroup_multiply_accumulate(c10, a1, b0, c10);\n"
+             "        simdgroup_multiply_accumulate(c11, a1, b1, c11);\n"
+             "    }\n"
+             "    simdgroup_store(c00, C + row * N + col, N);\n"
+             "    simdgroup_store(c01, C + row * N + (col + 8), N);\n"
+             "    simdgroup_store(c10, C + (row + 8) * N + col, N);\n"
+             "    simdgroup_store(c11, C + (row + 8) * N + (col + 8), N);\n"
              "}\n";
         NSError* err = nil;
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&err];
@@ -162,6 +198,8 @@ static void init_metal_once(void) {
         if (fn1) g_map_pso = [g_dev newComputePipelineStateWithFunction:fn1 error:&err];
         id<MTLFunction> fn2 = [lib newFunctionWithName:@"axiom_map_reduce_sum_u64"];
         if (fn2) g_map_reduce_pso = [g_dev newComputePipelineStateWithFunction:fn2 error:&err];
+        id<MTLFunction> fn3 = [lib newFunctionWithName:@"axiom_matmul_simdgroup_f32"];
+        if (fn3) g_matmul_pso = [g_dev newComputePipelineStateWithFunction:fn3 error:&err];
     }
 }
 
@@ -303,6 +341,73 @@ void axiom_gpu_run_custom_msl(
             col[i] = fallback(col[i], arg1);
         }
     }
+}
+
+double axiom_gpu_matmul_f32(uint64_t n) {
+    if (n == 0) return 0.0;
+    if (n >= 16 && (n % 16) == 0) {
+        init_metal_once();
+        if (g_matmul_pso != nil) {
+            @autoreleasepool {
+                size_t elems = (size_t)n * (size_t)n;
+                size_t bytes = elems * sizeof(float);
+                if (g_mm_cached_n != n || g_mm_buf_a == nil) {
+                    g_mm_buf_a = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                    g_mm_buf_b = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                    g_mm_buf_c = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                    g_mm_cached_n = n;
+                    float* ap = (float*)[g_mm_buf_a contents];
+                    float* bp = (float*)[g_mm_buf_b contents];
+                    for (uint64_t i = 0; i < n; i++) {
+                        for (uint64_t j = 0; j < n; j++) {
+                            ap[i * n + j] = (float)((i + j) % 7) * 0.25f;
+                            bp[i * n + j] = (float)((i + 2 * j) % 5) * 0.25f;
+                        }
+                    }
+                }
+                uint32_t nu = (uint32_t)n;
+                id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                [enc setComputePipelineState:g_matmul_pso];
+                [enc setBuffer:g_mm_buf_a offset:0 atIndex:0];
+                [enc setBuffer:g_mm_buf_b offset:0 atIndex:1];
+                [enc setBuffer:g_mm_buf_c offset:0 atIndex:2];
+                [enc setBytes:&nu length:sizeof(uint32_t) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(n / 16), (NSUInteger)(n / 16), 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+
+                const float* cp = (const float*)[g_mm_buf_c contents];
+                const size_t chunks = 16;
+                double partials[16] = {0};
+                double* partials_ptr = partials;
+                dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+                    size_t lo = (elems * c) / chunks;
+                    size_t hi = (elems * (c + 1)) / chunks;
+                    double s = 0.0;
+                    for (size_t idx = lo; idx < hi; idx++) s += (double)cp[idx];
+                    partials_ptr[c] = s;
+                });
+                double total = 0.0;
+                for (size_t c = 0; c < chunks; c++) total += partials[c];
+                return total;
+            }
+        }
+    }
+    // Portable exact fallback for non-multiple-of-16 sizes
+    double total = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        for (uint64_t k = 0; k < n; k++) {
+            float a = (float)((i + k) % 7) * 0.25f;
+            for (uint64_t j = 0; j < n; j++) {
+                float b = (float)((k + 2 * j) % 5) * 0.25f;
+                total += (double)(a * b);
+            }
+        }
+    }
+    return total;
 }
 
 // === Self-Hosting Bootstrap Primitives: Str, Io, Out ===

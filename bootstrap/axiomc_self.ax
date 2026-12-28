@@ -83,6 +83,12 @@ table A64Calls {
     target_fn: u64,
 }
 
+table A64FnCtx {
+    reg_cnt: u64,
+    cur_fi: u64,
+    body_start: u64,
+}
+
 table Tables {
     name_tok: u64,
     col_head: u64,
@@ -3116,7 +3122,12 @@ fn a64_emit_imm64(val: u64)
 fn a64_emit_load_slot(slot: u64)
     uses { A64Words }
 {
-    let off = (slot + 1) * 8;
+    // Hardware register allocation: slots 0..7 live directly in callee-saved X19..X26!
+    if slot < 8 {
+        let _m = a64_emit(2852127712 + (19 + slot) * 65536);
+        return;
+    }
+    let off = (slot - 7) * 8;
     // SUB X9, X29, #off ; LDR X0, [X9]
     let _s = a64_emit(3506439081 + off * 1024);
     let _l = a64_emit(4181721376);
@@ -3125,17 +3136,54 @@ fn a64_emit_load_slot(slot: u64)
 fn a64_emit_store_slot(slot: u64, reg: u64)
     uses { A64Words }
 {
-    let off = (slot + 1) * 8;
+    if slot < 8 {
+        let _m = a64_emit(2852127712 + reg * 65536 + (19 + slot));
+        return;
+    }
+    let off = (slot - 7) * 8;
     // SUB X9, X29, #off ; STR X_reg, [X9]
     let _s = a64_emit(3506439081 + off * 1024);
     let _st = a64_emit(4177527072 + reg);
 }
 
-fn a64_emit_epilogue()
+fn a64_emit_cset(op: u64)
     uses { A64Words }
 {
-    // MOV SP, X29 ; LDP X29, X30, [SP], #16 ; RET
+    if op == 60 {
+        let _s = a64_emit(2594117600);
+    } else if op == 61 {
+        let _s = a64_emit(2594113504);
+    } else if op == 62 {
+        let _s = a64_emit(2594121696);
+    } else if op == 63 {
+        let _s = a64_emit(2594146272);
+    } else if op == 64 {
+        let _s = a64_emit(2594150368);
+    } else {
+        let _s = a64_emit(2594125792);
+    }
+}
+
+fn a64_emit_epilogue()
+    uses { A64Words, A64FnCtx }
+{
+    let rc = A64FnCtx[0].reg_cnt;
+    // MOV SP, X29
     let _m = a64_emit(2432697279);
+    // Restore only the callee-saved register pairs used by this function!
+    if rc > 6 {
+        let _r4 = a64_emit(2831248377); // LDP X25, X26, [SP], #16
+    }
+    if rc > 4 {
+        let _r3 = a64_emit(2831246327); // LDP X23, X24, [SP], #16
+    }
+    if rc > 2 {
+        let _r2 = a64_emit(2831244277); // LDP X21, X22, [SP], #16
+    }
+    if rc > 0 {
+        let _r1 = a64_emit(2831242227); // LDP X19, X20, [SP], #16
+    }
+    // LDP X29, X30, [SP], #16 ; RET
     let _l = a64_emit(2831252477);
     let _r = a64_emit(3596551104);
 }
@@ -3165,13 +3213,42 @@ fn emit_a64_expr(src: str, nid: u64)
     }
     if k == 3 {
         let op = AstNodes[nid].a;
+        let ln = AstNodes[nid].b;
+        let rn = AstNodes[nid].c;
+
+        // 1. Compile-time constant folding for integer arithmetic!
+        if AstNodes[ln].kind == 1 && AstNodes[rn].kind == 1 {
+            let lv = AstNodes[ln].a;
+            let rv = AstNodes[rn].a;
+            if op == 40 {
+                a64_emit_imm64(lv + rv);
+                return;
+            }
+            if op == 41 && lv >= rv {
+                a64_emit_imm64(lv - rv);
+                return;
+            }
+            if op == 42 {
+                a64_emit_imm64(lv * rv);
+                return;
+            }
+            if op == 43 && rv != 0 {
+                a64_emit_imm64(lv / rv);
+                return;
+            }
+            if op == 44 && rv != 0 {
+                a64_emit_imm64(lv % rv);
+                return;
+            }
+        }
+
         if op == 70 {
             // Short-circuit `&&`
-            emit_a64_expr(src, AstNodes[nid].b);
+            emit_a64_expr(src, ln);
             let _c1 = a64_emit(4043309087);
             let _s1 = a64_emit(2594113504);
             let j_end = a64_emit(0);
-            emit_a64_expr(src, AstNodes[nid].c);
+            emit_a64_expr(src, rn);
             let _c2 = a64_emit(4043309087);
             let _s2 = a64_emit(2594113504);
             let end_p = A64Words.len();
@@ -3180,21 +3257,75 @@ fn emit_a64_expr(src: str, nid: u64)
         }
         if op == 71 {
             // Short-circuit `||`
-            emit_a64_expr(src, AstNodes[nid].b);
+            emit_a64_expr(src, ln);
             let _c1 = a64_emit(4043309087);
             let _s1 = a64_emit(2594113504);
             let j_end = a64_emit(0);
-            emit_a64_expr(src, AstNodes[nid].c);
+            emit_a64_expr(src, rn);
             let _c2 = a64_emit(4043309087);
             let _s2 = a64_emit(2594113504);
             let end_p = A64Words.len();
             A64Words[j_end].insn = a64_cbnz_x0(j_end, end_p);
             return;
         }
-        // General binary op: push LHS, eval RHS into X0, pop LHS into X1
-        emit_a64_expr(src, AstNodes[nid].b);
+
+        // 2. Zero-stack immediate-RHS fast path (ADD/SUB/CMP X0, #imm12)!
+        if AstNodes[rn].kind == 1 && AstNodes[rn].a < 4096 {
+            let imm = AstNodes[rn].a;
+            if op == 40 {
+                emit_a64_expr(src, ln);
+                let _i = a64_emit(2432696320 + imm * 1024); // ADD X0, X0, #imm
+                return;
+            }
+            if op == 41 {
+                emit_a64_expr(src, ln);
+                let _i = a64_emit(3506438144 + imm * 1024); // SUB X0, X0, #imm
+                return;
+            }
+            if op >= 60 && op <= 65 {
+                emit_a64_expr(src, ln);
+                let _c = a64_emit(4043309087 + imm * 1024); // CMP X0, #imm
+                a64_emit_cset(op);
+                return;
+            }
+        }
+
+        // 3. Zero-stack register-RHS fast path when RHS lives in X19..X26!
+        if AstNodes[rn].kind == 2 && AstNodes[rn].e < 8 {
+            let rm = 19 + AstNodes[rn].e;
+            emit_a64_expr(src, ln);
+            if op == 40 {
+                let _o = a64_emit(2332033024 + rm * 65536); // ADD X0, X0, X_rm
+                return;
+            }
+            if op == 41 {
+                let _o = a64_emit(3405774848 + rm * 65536); // SUB X0, X0, X_rm
+                return;
+            }
+            if op == 42 {
+                let _o = a64_emit(2600500224 + rm * 65536); // MUL X0, X0, X_rm
+                return;
+            }
+            if op == 43 {
+                let _o = a64_emit(2596276224 + rm * 65536); // UDIV X0, X0, X_rm
+                return;
+            }
+            if op == 44 {
+                let _q = a64_emit(2596276226 + rm * 65536); // UDIV X2, X0, X_rm
+                let _r = a64_emit(2600501312 + rm * 65536); // MSUB X0, X2, X_rm, X0
+                return;
+            }
+            if op >= 60 && op <= 65 {
+                let _cmp = a64_emit(3942645791 + rm * 65536); // CMP X0, X_rm
+                a64_emit_cset(op);
+                return;
+            }
+        }
+
+        // 4. General binary op fallback: push LHS, eval RHS into X0, pop LHS into X1
+        emit_a64_expr(src, ln);
         let _push = a64_emit(4162785248);
-        emit_a64_expr(src, AstNodes[nid].c);
+        emit_a64_expr(src, rn);
         let _pop = a64_emit(4165011425);
         if op == 40 {
             let _o = a64_emit(2332033056);
@@ -3209,19 +3340,7 @@ fn emit_a64_expr(src: str, nid: u64)
             let _r = a64_emit(2600502336);
         } else {
             let _cmp = a64_emit(3942645823);
-            if op == 60 {
-                let _s = a64_emit(2594117600);
-            } else if op == 61 {
-                let _s = a64_emit(2594113504);
-            } else if op == 62 {
-                let _s = a64_emit(2594121696);
-            } else if op == 63 {
-                let _s = a64_emit(2594146272);
-            } else if op == 64 {
-                let _s = a64_emit(2594150368);
-            } else {
-                let _s = a64_emit(2594125792);
-            }
+            a64_emit_cset(op);
         }
         return;
     }
@@ -3229,15 +3348,24 @@ fn emit_a64_expr(src: str, nid: u64)
         let mut argc: u64 = 0;
         let mut acur = AstNodes[nid].b;
         while acur != 0 {
-            emit_a64_expr(src, ListItems[acur].node_id);
-            let _push = a64_emit(4162785248);
             argc += 1;
             acur = ListItems[acur].next;
         }
-        let mut ri = argc;
-        while ri > 0 {
-            ri -= 1;
-            let _pop = a64_emit(4165011424 + ri);
+        // Single-argument fast path: ZERO stack push/pop!
+        if argc == 1 {
+            emit_a64_expr(src, ListItems[AstNodes[nid].b].node_id);
+        } else if argc > 1 {
+            let mut cur2 = AstNodes[nid].b;
+            while cur2 != 0 {
+                emit_a64_expr(src, ListItems[cur2].node_id);
+                let _push = a64_emit(4162785248);
+                cur2 = ListItems[cur2].next;
+            }
+            let mut ri = argc;
+            while ri > 0 {
+                ri -= 1;
+                let _pop = a64_emit(4165011424 + ri);
+            }
         }
         let fp1 = fn_lookup(src, AstNodes[nid].a);
         let call_site = a64_emit(0);
@@ -3247,8 +3375,49 @@ fn emit_a64_expr(src: str, nid: u64)
     a64_emit_imm64(0);
 }
 
+fn a64_try_emit_tail_call(src: str, expr_id: u64) -> bool
+    uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls, A64FnCtx }
+{
+    if expr_id == 0 || AstNodes[expr_id].kind != 4 {
+        return false;
+    }
+    let fp1 = fn_lookup(src, AstNodes[expr_id].a);
+    if fp1 == 0 || fp1 - 1 != A64FnCtx[0].cur_fi {
+        return false;
+    }
+    let pc = Fns[fp1 - 1].param_count;
+    if pc > 8 {
+        return false;
+    }
+    // Tail-Call Optimization (TCO): evaluate args into X0..X_{pc-1}, move into X19..X_{19+pc-1}, B body_start!
+    if pc == 1 {
+        emit_a64_expr(src, ListItems[AstNodes[expr_id].b].node_id);
+        a64_emit_store_slot(0, 0);
+    } else if pc > 1 {
+        let mut cur = AstNodes[expr_id].b;
+        while cur != 0 {
+            emit_a64_expr(src, ListItems[cur].node_id);
+            let _push = a64_emit(4162785248);
+            cur = ListItems[cur].next;
+        }
+        let mut ri = pc;
+        while ri > 0 {
+            ri -= 1;
+            let _pop = a64_emit(4165011424 + ri);
+        }
+        let mut pi: u64 = 0;
+        while pi < pc {
+            a64_emit_store_slot(pi, pi);
+            pi += 1;
+        }
+    }
+    let jpos = A64Words.len();
+    let _jb = a64_emit(a64_b(jpos, A64FnCtx[0].body_start));
+    true
+}
+
 fn emit_a64_block(src: str, blk_id: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls }
+    uses { Tokens, AstNodes, ListItems, Fns, A64Words, A64Calls, A64FnCtx }
 {
     if blk_id == 0 {
         return;
@@ -3263,13 +3432,40 @@ fn emit_a64_block(src: str, blk_id: u64)
         } else if sk == 11 {
             let op = AstNodes[sid].a;
             let slot = AstNodes[sid].e;
+            let rhs = AstNodes[sid].c;
             if op == 50 {
-                emit_a64_expr(src, AstNodes[sid].c);
+                emit_a64_expr(src, rhs);
                 a64_emit_store_slot(slot, 0);
+            } else if slot < 8 && AstNodes[rhs].kind == 1 && AstNodes[rhs].a < 4096 {
+                // Single-instruction `i += 1` / `i -= 1` directly in register X19..X26!
+                let rd = 19 + slot;
+                let imm = AstNodes[rhs].a;
+                if op == 51 {
+                    let _a = a64_emit(2432696320 + rd + rd * 32 + imm * 1024);
+                } else {
+                    let _s = a64_emit(3506438144 + rd + rd * 32 + imm * 1024);
+                }
+            } else if slot < 8 && AstNodes[rhs].kind == 2 && AstNodes[rhs].e < 8 {
+                // Single-instruction `acc += i` directly between registers X19..X26!
+                let rd = 19 + slot;
+                let rm = 19 + AstNodes[rhs].e;
+                if op == 51 {
+                    let _a = a64_emit(2332033024 + rd + rd * 32 + rm * 65536);
+                } else {
+                    let _s = a64_emit(3405774848 + rd + rd * 32 + rm * 65536);
+                }
+            } else if slot < 8 {
+                let rd = 19 + slot;
+                emit_a64_expr(src, rhs);
+                if op == 51 {
+                    let _a = a64_emit(2332033024 + rd + rd * 32);
+                } else {
+                    let _s = a64_emit(3405774848 + rd + rd * 32);
+                }
             } else {
                 a64_emit_load_slot(slot);
                 let _push = a64_emit(4162785248);
-                emit_a64_expr(src, AstNodes[sid].c);
+                emit_a64_expr(src, rhs);
                 let _pop = a64_emit(4165011425);
                 if op == 51 {
                     let _a = a64_emit(2332033056);
@@ -3279,8 +3475,10 @@ fn emit_a64_block(src: str, blk_id: u64)
                 a64_emit_store_slot(slot, 0);
             }
         } else if sk == 12 {
-            emit_a64_expr(src, AstNodes[sid].a);
-            a64_emit_epilogue();
+            if !a64_try_emit_tail_call(src, AstNodes[sid].a) {
+                emit_a64_expr(src, AstNodes[sid].a);
+                a64_emit_epilogue();
+            }
         } else if sk == 13 {
             emit_a64_expr(src, AstNodes[sid].a);
             let cbz_pos = a64_emit(0);
@@ -3340,11 +3538,13 @@ fn out_padded_str(s: str, total_len: u64)
 }
 
 fn emit_arm64_macho(src: str) -> u64
-    uses { Tokens, AstNodes, ListItems, Fns, SymTab, A64Words, A64FnOff, A64Calls, Out }
+    uses { Tokens, AstNodes, ListItems, Fns, SymTab, A64Words, A64FnOff, A64Calls, A64FnCtx, Out }
 {
     A64Words.clear();
     A64FnOff.clear();
     A64Calls.clear();
+    A64FnCtx.clear();
+    let _ctx0 = A64FnCtx.insert(0, 0, 0);
 
     // Find `main` function index
     let fn_count = Fns.len();
@@ -3395,15 +3595,11 @@ fn emit_arm64_macho(src: str) -> u64
     let _b4 = a64_emit(1567908709);
     let _b5 = a64_emit(32);
 
-    // Emit every Axiom function as native AArch64 machine code!
+    // Emit every Axiom function as register-allocated native AArch64 machine code!
     fi = 0;
     while fi < fn_count {
         let f_off = A64Words.len();
         let _fo = A64FnOff.insert(f_off);
-
-        // Prologue: STP X29, X30, [SP, #-16]! ; MOV X29, SP
-        let _p1 = a64_emit(2847898621);
-        let _p2 = a64_emit(2432697341);
 
         let pc = Fns[fi].param_count;
         let mut max_slot = pc;
@@ -3415,9 +3611,31 @@ fn emit_arm64_macho(src: str) -> u64
             }
             si += 1;
         }
-        let frame = ((max_slot * 8 + 15) / 16) * 16;
-        if frame > 0 {
-            let _sp = a64_emit(3506439167 + frame * 1024);
+        let mut reg_cnt = max_slot;
+        if reg_cnt > 8 {
+            reg_cnt = 8;
+        }
+
+        // Prologue: save FP/LR + only the needed X19..X26 pairs!
+        let _p1 = a64_emit(2847898621); // STP X29, X30, [SP, #-16]!
+        if reg_cnt > 0 {
+            let _s1 = a64_emit(2847888371); // STP X19, X20, [SP, #-16]!
+        }
+        if reg_cnt > 2 {
+            let _s2 = a64_emit(2847890421); // STP X21, X22, [SP, #-16]!
+        }
+        if reg_cnt > 4 {
+            let _s3 = a64_emit(2847892471); // STP X23, X24, [SP, #-16]!
+        }
+        if reg_cnt > 6 {
+            let _s4 = a64_emit(2847894521); // STP X25, X26, [SP, #-16]!
+        }
+        let _p2 = a64_emit(2432697341); // MOV X29, SP
+
+        let mut spill_frame: u64 = 0;
+        if max_slot > 8 {
+            spill_frame = (((max_slot - 8) * 8 + 15) / 16) * 16;
+            let _sp = a64_emit(3506439167 + spill_frame * 1024);
         }
         let mut pk: u64 = 0;
         while pk < pc {
@@ -3425,15 +3643,23 @@ fn emit_arm64_macho(src: str) -> u64
             pk += 1;
         }
 
+        let body_start = A64Words.len();
+        A64FnCtx[0].reg_cnt = reg_cnt;
+        A64FnCtx[0].cur_fi = fi;
+        A64FnCtx[0].body_start = body_start;
+
         let body_id = Fns[fi].body_node;
         emit_a64_block(src, body_id);
         let tail_id = AstNodes[body_id].b;
         if tail_id != 0 {
-            emit_a64_expr(src, tail_id);
+            if !a64_try_emit_tail_call(src, tail_id) {
+                emit_a64_expr(src, tail_id);
+                a64_emit_epilogue();
+            }
         } else {
             a64_emit_imm64(0);
+            a64_emit_epilogue();
         }
-        a64_emit_epilogue();
         fi += 1;
     }
 
@@ -3588,7 +3814,7 @@ fn emit_arm64_macho(src: str) -> u64
 // ============================================================================
 
 fn compile_file(mode: u64, in_path: str, out_path: str) -> u64
-    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, Io, Out, Console }
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, A64FnCtx, Io, Out, Console }
 {
     let src = load_workspace_src(in_path);
     if Str.len(src) == 0 {
@@ -3680,7 +3906,7 @@ fn compile_file(mode: u64, in_path: str, out_path: str) -> u64
 }
 
 fn main() -> u64
-    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, Io, Out, Console }
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, A64FnCtx, Io, Out, Console }
 {
     let ac = Io.argc();
     if ac < 3 {

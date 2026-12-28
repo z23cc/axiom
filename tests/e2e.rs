@@ -10,6 +10,8 @@ use axiom::durable_sqlite::SqliteStore;
 use axiom::egraph::{optimize_expr_egraph, optimize_module, verify_gpu_fusion_z3};
 use axiom::fmt;
 use axiom::incremental::IncrementalDb;
+use axiom::lsp::{handle_lsp_message, LspState};
+use axiom::mono::specialize_module;
 use axiom::parser::parse_module;
 use axiom::patch::{apply_transactional_patch, PatchOp};
 use axiom::runtime::{Interpreter, Value};
@@ -1320,6 +1322,236 @@ fn stage2_self_hosted_z3_multifile_wasm_and_arm64_direct_backends() {
     ] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+#[test]
+fn v10_zero_cost_effects_generics_enum_f64_bitwise_and_metal_simdgroup_matmul() {
+    // 1. Showcase passes Tier 0 + Z3 verification cleanly
+    let src = include_str!("../examples/v10_showcase.ax");
+    let rep = acp::analyze_source(src).expect("analyze v10_showcase");
+    assert!(
+        !rep.tier0.has_errors(),
+        "unexpected Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+
+    // 2. Verify Tier 0 rejects non-exhaustive `effect` handler AND non-exhaustive `enum` match!
+    let bad_eff = r#"module bad_eff
+effect E { fn a(x: u64) -> u64; fn b(x: u64) -> u64; }
+fn run() -> u64 { handle E.a(1) with E { a(x) => x } }
+"#;
+    let be = acp::analyze_source(bad_eff).unwrap();
+    assert!(
+        be.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "EFFECT_HANDLER_NON_EXHAUSTIVE"),
+        "expected EFFECT_HANDLER_NON_EXHAUSTIVE, got {:?}",
+        be.tier0.diagnostics
+    );
+
+    let bad_enum = r#"module bad_enum
+enum Color { Red, Green, Blue }
+fn score(c: Color) -> u64 { match c { Color.Red => 1, Color.Green => 2 } }
+"#;
+    let bm = acp::analyze_source(bad_enum).unwrap();
+    assert!(
+        bm.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MATCH_NON_EXHAUSTIVE"),
+        "expected MATCH_NON_EXHAUSTIVE, got {:?}",
+        bm.tier0.diagnostics
+    );
+
+    // 3. Verify zero-cost compile-time specialization stats (effects + generics!)
+    let mut m_spec = parse_module(src).unwrap();
+    let mstats = specialize_module(&mut m_spec);
+    assert!(
+        mstats.effect_handlers_inlined >= 2,
+        "expected static effect handler inlining, got {:?}",
+        mstats
+    );
+    assert!(
+        mstats.generic_instances_created >= 2,
+        "expected generic monomorphization for u64 + f64, got {:?}",
+        mstats
+    );
+
+    // 4. Verify Z3-validated E-Graph bitwise strength reduction (`* 8` -> `<< 3`, `/ 4` -> `>> 2`, `% 16` -> `& 15`)
+    let sr_expr = axiom::parser::parse_expr_str("(x * 8) + (x / 4) + (x % 16)").unwrap();
+    let (opt, before, after) = optimize_expr_egraph(&sr_expr).expect("strength reduction");
+    assert!(
+        after < before,
+        "expected lower cost: {} -> {}",
+        before,
+        after
+    );
+    let opt_s = fmt::format_expr(&opt);
+    assert!(
+        opt_s.contains("<<") && opt_s.contains(">>") && opt_s.contains('&'),
+        "expected bitwise strength reduction, got: {}",
+        opt_s
+    );
+
+    // 5. Execute all `test "..." { ... }` blocks via built-in Interpreter test runner!
+    let m = parse_module(src).unwrap();
+    let mut test_cnt = 0usize;
+    for item in &m.items {
+        if let axiom::ast::Item::Test(t) = item {
+            let mut interp = Interpreter::new(&m, 42);
+            interp
+                .run_test(t)
+                .unwrap_or_else(|e| panic!("test '{}' failed: {}", t.name, e.display()));
+            test_cnt += 1;
+        }
+    }
+    assert_eq!(test_cnt, 3);
+
+    // 6. Compile to native ARM64/x86_64 binary (with Metal simdgroup_float8x8 on Apple Silicon!) and run!
+    let bin = std::env::temp_dir().join("axiom_v10_showcase_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v10_showcase");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("run v10_showcase");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("eff: 72")
+            && stdout.contains("area: 48 30")
+            && stdout.contains("max_u: 45")
+            && stdout.contains("max_f: 9.25")
+            && stdout.contains("hash: 269")
+            && stdout.contains("[Axiom Native] 464"),
+        "unexpected v10_showcase output:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v10_native_lsp_diagnostics_z3_codelens_hover_and_autofix_codeaction() {
+    let mut state = LspState::default();
+
+    // 1. initialize
+    let init = handle_lsp_message(
+        &mut state,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+    );
+    assert_eq!(init.len(), 1);
+    assert!(init[0].contains("\"hoverProvider\":true"));
+    assert!(init[0].contains("\"codeLensProvider\""));
+    assert!(init[0].contains("\"codeActionProvider\":true"));
+
+    // 2. didOpen on proven billing module -> 0 diagnostics + Z3 Proven CodeLens + CSG Hover!
+    let proven_src = include_str!("../examples/billing_proven.ax");
+    let open_proven = format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///billing.ax\",\"text\":{}}}}}}}",
+        axiom::json::esc(proven_src)
+    );
+    let diag1 = handle_lsp_message(&mut state, &open_proven);
+    assert_eq!(diag1.len(), 1);
+    assert!(diag1[0].contains("\"diagnostics\":[]"), "got {}", diag1[0]);
+
+    let lenses = handle_lsp_message(
+        &mut state,
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/codeLens","params":{"textDocument":{"uri":"file:///billing.ax"}}}"#,
+    );
+    assert!(lenses[0].contains("✓ Z3 Proven"), "got {}", lenses[0]);
+
+    let hover = handle_lsp_message(
+        &mut state,
+        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///billing.ax"},"position":{"line":15,"character":4}}}"#,
+    );
+    assert!(
+        hover[0].contains("CSG Hash") && hover[0].contains("Proven (SMT_T1)"),
+        "got {}",
+        hover[0]
+    );
+
+    // 3. didOpen on messy draft -> diagnostics + 1-click Axiom Auto-Fix CodeAction!
+    let messy_src = include_str!("../examples/autofix_messy_draft.ax");
+    let open_messy = format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///messy.ax\",\"text\":{}}}}}}}",
+        axiom::json::esc(messy_src)
+    );
+    let diag2 = handle_lsp_message(&mut state, &open_messy);
+    assert!(diag2[0].contains("axiom-tier0"), "got {}", diag2[0]);
+
+    let actions = handle_lsp_message(
+        &mut state,
+        r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///messy.ax"}}}"#,
+    );
+    assert!(
+        actions[0].contains("Axiom Auto-Fix") && actions[0].contains("quickfix"),
+        "got {}",
+        actions[0]
+    );
+}
+
+#[test]
+fn v10_self_hosted_arm64_regalloc_tco_and_constant_folding() {
+    let self_path = Path::new("bootstrap/axiomc_self.ax");
+    let ws = load_workspace(self_path).expect("load axiomc_self.ax");
+    let rep = acp::analyze_module(&ws.merged);
+    assert!(!rep.tier0.has_errors());
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+
+    let tmp = std::env::temp_dir();
+    let s1_bin = tmp.join("axiom_v10_tco_s1");
+    let tco_ax = tmp.join("axiom_v10_tco.ax");
+    let tco_bin = tmp.join("axiom_v10_tco_arm64");
+
+    compile_to_native(&ws.merged, &proven, &s1_bin, false).expect("build s1");
+    // 100,000 recursive tail calls (verifies O(1) stack TCO!) + register loop + constant folding!
+    std::fs::write(
+        &tco_ax,
+        "module tco_test\n\
+         fn tail_sum(n: u64, acc: u64) -> u64 {\n\
+           if n == 0 { return acc; }\n\
+           return tail_sum(n - 1, acc + n);\n\
+         }\n\
+         fn main() -> u64 {\n\
+           let c = 100 + 200 * 3;\n\
+           tail_sum(100000, c)\n\
+         }\n",
+    )
+    .unwrap();
+    let run_c = Command::new(&s1_bin)
+        .args([
+            "--arm64",
+            tco_ax.to_str().unwrap(),
+            tco_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile tco with --arm64");
+    assert!(run_c.status.success());
+    let c_txt = String::from_utf8_lossy(&run_c.stdout);
+    assert!(c_txt.contains("ARM64 DIRECT OK"), "got {}", c_txt);
+
+    let bytes = std::fs::read(&tco_bin).expect("read tco arm64");
+    assert_eq!(&bytes[0..4], &[0xCF, 0xFA, 0xED, 0xFE]);
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let ex = Command::new(&tco_bin).output().expect("exec tco arm64");
+        assert!(ex.status.success());
+        // sum(1..=100000) + 700 = 5000050000 + 700 = 5000050700
+        assert!(
+            String::from_utf8_lossy(&ex.stdout).contains("[Axiom ARM64 Direct] 5000050700"),
+            "got: {}",
+            String::from_utf8_lossy(&ex.stdout)
+        );
+    }
+
+    let _ = std::fs::remove_file(&s1_bin);
+    let _ = std::fs::remove_file(&tco_ax);
+    let _ = std::fs::remove_file(&tco_bin);
 }
 
 fn serde_esc_path(p: &Path) -> String {

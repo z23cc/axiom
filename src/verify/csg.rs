@@ -70,8 +70,10 @@ impl SemanticGraph {
                 Item::Struct(s) => s.name.clone(),
                 Item::Table(t) => t.name.clone(),
                 Item::Typestate(ts) => ts.name.clone(),
+                Item::Effect(ef) => ef.name.clone(),
                 Item::Fn(f) => f.name.clone(),
                 Item::ExternFn(ef) => ef.name.clone(),
+                Item::Test(t) => format!("test::{}", t.name),
             })
             .collect();
 
@@ -105,9 +107,32 @@ impl SemanticGraph {
                     }
                     deps.remove(&ts.name);
                     let canon = fmt::format_item(item);
+                    let kind_str = if ts.is_linear { "typestate" } else { "enum" };
                     raw_nodes.insert(
                         ts.name.clone(),
-                        ("typestate".into(), canon.clone(), canon, deps),
+                        (kind_str.into(), canon.clone(), canon, deps),
+                    );
+                }
+                Item::Effect(ef) => {
+                    for op in &ef.ops {
+                        for p in &op.params {
+                            collect_type_deps(&p.ty, &all_names, &mut deps);
+                        }
+                        collect_type_deps(&op.ret_ty, &all_names, &mut deps);
+                    }
+                    deps.remove(&ef.name);
+                    let canon = fmt::format_item(item);
+                    raw_nodes.insert(
+                        ef.name.clone(),
+                        ("effect".into(), canon.clone(), canon, deps),
+                    );
+                }
+                Item::Test(t) => {
+                    collect_block_deps(&t.body, &all_names, &mut deps);
+                    let canon = fmt::format_item(item);
+                    raw_nodes.insert(
+                        format!("test::{}", t.name),
+                        ("test".into(), canon.clone(), canon, deps),
                     );
                 }
                 Item::Fn(f) => {

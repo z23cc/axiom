@@ -1,0 +1,99 @@
+module v10_showcase
+
+// Axiom v1.0 Showcase:
+//   - Zero-cost static algebraic effects (`effect` / `handle`) — 0 ns dispatch vs Blood!
+//   - Non-linear `enum` sum types + exhaustive `match`
+//   - Compile-time monomorphized generic functions (`fn max_val<T>`)
+//   - IEEE-754 `f64` floats + bitwise operators (`& | ^ << >>`) + E-Graph strength reduction
+//   - Apple Silicon Metal 3 `simdgroup_float8x8` hardware matrix multiply (`Gpu.matmul_f32`)
+//   - Built-in `test "..." { assert_eq(...); }` unified test runner (`axiom test`)
+
+effect KeyValue {
+    fn get(k: u64) -> u64;
+    fn put(k: u64, v: u64) -> u64;
+}
+
+enum Geometry {
+    Circle { radius: u64 },
+    Rect { w: u64, h: u64 },
+    Point,
+}
+
+fn max_val<T>(a: T, b: T) -> T {
+    if a > b {
+        return a;
+    }
+    b
+}
+
+fn bump_key(k: u64) -> u64
+    uses { KeyValue }
+{
+    let cur = KeyValue.get(k);
+    KeyValue.put(k, cur + 1)
+}
+
+fn area_units(g: Geometry) -> u64 {
+    match g {
+        Geometry.Circle(c) => c.radius * c.radius * 3,
+        Geometry.Rect(r) => r.w * r.h,
+        Geometry.Point => 0,
+    }
+}
+
+fn fast_hash_step(x: u64) -> u64
+    requires {
+        x <= 1000000,
+    }
+    ensures |h| {
+        h >= 0,
+    }
+{
+    let scaled = (x * 8) + (x / 4) + (x % 16);
+    (scaled ^ 5) | 1
+}
+
+test "zero-cost algebraic effect handler" {
+    let out = handle bump_key(7) with KeyValue {
+        get(k) => k * 10,
+        put(k, v) => v + 1,
+    };
+    assert_eq(out, 72);
+}
+
+test "exhaustive enum match and generics" {
+    assert_eq(area_units(Geometry.Circle { radius: 4 }), 48);
+    assert_eq(area_units(Geometry.Rect { w: 5, h: 6 }), 30);
+    assert_eq(area_units(Geometry.Point), 0);
+    assert_eq(max_val(12, 45), 45);
+    assert_eq(max_val(3.5, 9.25), 9.25);
+}
+
+test "bitwise ops and Metal GPU matrix checksum" {
+    assert_eq(fast_hash_step(32), 269);
+    let chk = Gpu.matmul_f32(16);
+    assert(chk > 1000.0);
+}
+
+fn main() -> u64
+    uses { Clock, Console }
+{
+    let eff = handle bump_key(7) with KeyValue {
+        get(k) => k * 10,
+        put(k, v) => v + 1,
+    };
+    let a1 = area_units(Geometry.Circle { radius: 4 });
+    let a2 = area_units(Geometry.Rect { w: 5, h: 6 });
+    let mx_u = max_val(12, 45);
+    let mx_f = max_val(3.5, 9.25);
+    let hs = fast_hash_step(32);
+
+    // Apple Silicon Metal simdgroup_float8x8 hardware tensor GEMM (1024x1024 = 2.15 GFLOP)
+    let _warm = Gpu.matmul_f32(1024);
+    let t0 = Clock.elapsed_us();
+    let chk = Gpu.matmul_f32(1024);
+    let dt = Clock.elapsed_us() - t0;
+    Console.print("[v1.0] eff:", eff, "area:", a1, a2, "max_u:", mx_u, "max_f:", mx_f, "hash:", hs);
+    Console.print("[v1.0] Metal simdgroup 1024x1024 checksum:", chk, "warm_us:", dt);
+    eff + a1 + a2 + mx_u + hs
+}

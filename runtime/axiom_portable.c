@@ -85,6 +85,21 @@ void axiom_gpu_run_custom_msl(
     }
 }
 
+double axiom_gpu_matmul_f32(uint64_t n) {
+    if (n == 0) return 0.0;
+    double total = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        for (uint64_t k = 0; k < n; k++) {
+            float a = (float)((i + k) % 7) * 0.25f;
+            for (uint64_t j = 0; j < n; j++) {
+                float b = (float)((k + 2 * j) % 5) * 0.25f;
+                total += (double)(a * b);
+            }
+        }
+    }
+    return total;
+}
+
 static int g_axiom_argc = 0;
 static char** g_axiom_argv = NULL;
 

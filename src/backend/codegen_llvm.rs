@@ -45,8 +45,10 @@ pub fn emit_llvm_ir_full(
     m_in: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
-    // Run E-Graph Equality Saturation + SoA/Metal GPU Kernel Fusion pass first!
+    // 1. Run Zero-Cost Specialization (monomorphize generic fns & statically inline effect handlers!)
+    // 2. Run E-Graph Equality Saturation + SoA/Metal GPU Kernel Fusion pass!
     let mut m = m_in.clone();
+    let _mono_stats = crate::mono::specialize_module(&mut m);
     let opt_stats = optimize_module(&mut m);
 
     let mut structs = BTreeMap::new();
@@ -74,6 +76,7 @@ pub fn emit_llvm_ir_full(
             Item::ExternFn(ef) => {
                 extern_fns.insert(ef.name.clone(), ef.clone());
             }
+            Item::Effect(_) | Item::Test(_) => {}
         }
     }
 
@@ -155,6 +158,9 @@ pub fn emit_llvm_ir_full(
         if ret_ty == "i64" {
             body_ir.push_str("  %res = call i64 @axiom_fn_main()\n");
             body_ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_ret_u64, i64 %res)\n");
+        } else if ret_ty == "double" {
+            body_ir.push_str("  %res = call double @axiom_fn_main()\n");
+            body_ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_ret_f64, double %res)\n");
         } else {
             body_ir.push_str(&format!("  %res = call {} @axiom_fn_main()\n", ret_ty));
         }
@@ -185,6 +191,7 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare void @axiom_gpu_map_u64(ptr, i64, i64, i64)\n");
     header.push_str("declare i64 @axiom_gpu_map_reduce_sum_u64(ptr, i64, i64, i64)\n");
     header.push_str("declare void @axiom_gpu_run_custom_msl(ptr, i64, i64, ptr, ptr, ptr)\n");
+    header.push_str("declare double @axiom_gpu_matmul_f32(i64)\n");
     header.push_str("declare void @axiom_io_set_args(i32, ptr)\n");
     header.push_str("declare i64 @axiom_io_argc()\n");
     header.push_str("declare ptr @axiom_io_arg(i64)\n");
@@ -224,14 +231,20 @@ pub fn emit_llvm_ir_full(
     header.push_str("@__axiom_audit_seq = internal global i64 0\n");
     header.push_str("@__axiom_rng = internal global i64 11400714819323198485\n");
     header.push_str("@.fmt_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
+    header.push_str("@.fmt_f64 = private unnamed_addr constant [5 x i8] c\"%.6g\\00\"\n");
     header.push_str("@.fmt_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
     header.push_str("@.fmt_sp = private unnamed_addr constant [2 x i8] c\" \\00\"\n");
     header.push_str("@.fmt_nl = private unnamed_addr constant [2 x i8] c\"\\0A\\00\"\n");
     let (ret_esc, ret_len) = llvm_escape_cstr("[Axiom Native] %llu\n");
+    let (ret_f64_esc, ret_f64_len) = llvm_escape_cstr("[Axiom Native] %.6g\n");
     let (panic_esc, panic_len) = llvm_escape_cstr("[Axiom Panic] arithmetic overflow!\n");
     header.push_str(&format!(
         "@.fmt_ret_u64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
         ret_len, ret_esc
+    ));
+    header.push_str(&format!(
+        "@.fmt_ret_f64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+        ret_f64_len, ret_f64_esc
     ));
     header.push_str(&format!(
         "@.fmt_panic = private unnamed_addr constant [{} x i8] c\"{}\"\n",
@@ -410,12 +423,15 @@ impl LlvmCodegen {
     fn llvm_ty(&self, ty: &TypeExpr) -> String {
         match ty {
             TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Key(_) | TypeExpr::Unit => "i64".into(),
+            TypeExpr::F64 => "double".into(),
             TypeExpr::Bool => "i1".into(),
             TypeExpr::Str => "ptr".into(),
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.llvm_ty(inner),
             TypeExpr::Named(n) => {
                 if self.structs.contains_key(n) {
                     format!("%struct.{}", n)
+                } else if self.typestates.contains_key(n) {
+                    format!("%ts.{}", n)
                 } else {
                     "i64".into()
                 }
@@ -918,6 +934,10 @@ impl LlvmCodegen {
                     TypeExpr::I64
                 },
             }),
+            Expr::FloatLit(bits, _) => Ok(LlvmVal {
+                reg: format!("0x{:016X}", bits),
+                ty: TypeExpr::F64,
+            }),
             Expr::BoolLit(b, _) => Ok(LlvmVal {
                 reg: if *b { "true" } else { "false" }.into(),
                 ty: TypeExpr::Bool,
@@ -960,11 +980,19 @@ impl LlvmCodegen {
                         })
                     }
                     UnaryOp::Neg => {
-                        ir.push_str(&format!("  {} = sub i64 0, {}\n", out, v.reg));
-                        Ok(LlvmVal {
-                            reg: out,
-                            ty: TypeExpr::I64,
-                        })
+                        if v.ty == TypeExpr::F64 {
+                            ir.push_str(&format!("  {} = fneg double {}\n", out, v.reg));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::F64,
+                            })
+                        } else {
+                            ir.push_str(&format!("  {} = sub i64 0, {}\n", out, v.reg));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::I64,
+                            })
+                        }
                     }
                 }
             }
@@ -1001,6 +1029,47 @@ impl LlvmCodegen {
                 }
                 let l = self.emit_expr(lhs, env, ir)?;
                 let r = self.emit_expr(rhs, env, ir)?;
+                if l.ty == TypeExpr::F64 || r.ty == TypeExpr::F64 {
+                    let out = self.tmp();
+                    return match op {
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                            let instr = match op {
+                                BinOp::Add => "fadd",
+                                BinOp::Sub => "fsub",
+                                BinOp::Mul => "fmul",
+                                BinOp::Div => "fdiv",
+                                _ => "frem",
+                            };
+                            ir.push_str(&format!(
+                                "  {} = {} double {}, {}\n",
+                                out, instr, l.reg, r.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::F64,
+                            })
+                        }
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            let pred = match op {
+                                BinOp::Eq => "oeq",
+                                BinOp::Ne => "one",
+                                BinOp::Lt => "olt",
+                                BinOp::Le => "ole",
+                                BinOp::Gt => "ogt",
+                                _ => "oge",
+                            };
+                            ir.push_str(&format!(
+                                "  {} = fcmp {} double {}, {}\n",
+                                out, pred, l.reg, r.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Bool,
+                            })
+                        }
+                        _ => Err(format!("unsupported float op {:?}", op)),
+                    };
+                }
                 let is_signed = l.ty == TypeExpr::I64 || r.ty == TypeExpr::I64;
                 let res_ty = if is_signed {
                     TypeExpr::I64
@@ -1044,6 +1113,27 @@ impl LlvmCodegen {
                     BinOp::Mod => {
                         let out = self.tmp();
                         let instr = if is_signed { "srem" } else { "urem" };
+                        ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, l.reg, r.reg));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: res_ty,
+                        })
+                    }
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                        let out = self.tmp();
+                        let instr = match op {
+                            BinOp::BitAnd => "and",
+                            BinOp::BitOr => "or",
+                            BinOp::BitXor => "xor",
+                            BinOp::Shl => "shl",
+                            _ => {
+                                if is_signed {
+                                    "ashr"
+                                } else {
+                                    "lshr"
+                                }
+                            }
+                        };
                         ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, l.reg, r.reg));
                         Ok(LlvmVal {
                             reg: out,
@@ -1238,6 +1328,42 @@ impl LlvmCodegen {
             Expr::Call { callee, args, .. } => {
                 if (callee == "secret" || callee == "taint") && args.len() == 1 {
                     return self.emit_expr(&args[0].expr, env, ir);
+                }
+                if callee == "assert" && args.len() == 1 {
+                    let c = self.emit_expr(&args[0].expr, env, ir)?;
+                    let l_ok = self.lbl("assert_ok");
+                    let l_fail = self.lbl("assert_fail");
+                    ir.push_str(&format!(
+                        "  br i1 {}, label %{}, label %{}\n\n{}:\n  call void @exit(i32 102)\n  unreachable\n\n{}:\n",
+                        c.reg, l_ok, l_fail, l_fail, l_ok
+                    ));
+                    return Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    });
+                }
+                if callee == "assert_eq" && args.len() == 2 {
+                    let a = self.emit_expr(&args[0].expr, env, ir)?;
+                    let b = self.emit_expr(&args[1].expr, env, ir)?;
+                    let cmp = self.tmp();
+                    let l_ok = self.lbl("assert_ok");
+                    let l_fail = self.lbl("assert_fail");
+                    if a.ty == TypeExpr::F64 {
+                        ir.push_str(&format!(
+                            "  {} = fcmp oeq double {}, {}\n",
+                            cmp, a.reg, b.reg
+                        ));
+                    } else {
+                        ir.push_str(&format!("  {} = icmp eq i64 {}, {}\n", cmp, a.reg, b.reg));
+                    }
+                    ir.push_str(&format!(
+                        "  br i1 {}, label %{}, label %{}\n\n{}:\n  call void @exit(i32 102)\n  unreachable\n\n{}:\n",
+                        cmp, l_ok, l_fail, l_fail, l_ok
+                    ));
+                    return Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    });
                 }
                 if let Some(ef) = self.extern_fns.get(callee).cloned() {
                     let mut arg_strs = Vec::new();
@@ -1558,6 +1684,18 @@ impl LlvmCodegen {
                         ty: TypeExpr::U64,
                     })
                 }
+                ("Gpu", "matmul_f32") => {
+                    let n = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call double @axiom_gpu_matmul_f32(i64 {})\n",
+                        out, n.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::F64,
+                    })
+                }
                 ("Console", "print") => {
                     for (idx, a) in args.iter().enumerate() {
                         if idx > 0 {
@@ -1568,6 +1706,11 @@ impl LlvmCodegen {
                         if lty == "ptr" {
                             ir.push_str(&format!(
                                 "  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr {})\n",
+                                v.reg
+                            ));
+                        } else if lty == "double" {
+                            ir.push_str(&format!(
+                                "  call i32 (ptr, ...) @printf(ptr @.fmt_f64, double {})\n",
                                 v.reg
                             ));
                         } else if lty == "i64" {
@@ -1784,6 +1927,110 @@ impl LlvmCodegen {
                     ty: TypeExpr::Unit,
                 }))
             }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let sv = self.emit_expr(scrutinee, env, ir)?;
+                let sv_lty = self.llvm_ty(&sv.ty);
+                let discr = if sv_lty.starts_with("%ts.") {
+                    let t = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = extractvalue {} {}, 0\n",
+                        t, sv_lty, sv.reg
+                    ));
+                    t
+                } else if sv_lty == "i1" {
+                    let t = self.tmp();
+                    ir.push_str(&format!("  {} = zext i1 {} to i64\n", t, sv.reg));
+                    t
+                } else {
+                    sv.reg.clone()
+                };
+
+                let res_slot = self.tmp();
+                let l_end = self.lbl("match_end");
+                ir.push_str(&format!(
+                    "  {} = alloca i64\n  store i64 0, ptr {}\n",
+                    res_slot, res_slot
+                ));
+
+                let mut res_ty = TypeExpr::U64;
+                for arm in arms {
+                    let l_body = self.lbl("match_arm");
+                    let l_next = self.lbl("match_next");
+                    let mut arm_env = env.clone();
+                    match &arm.pattern {
+                        Pattern::Wildcard => {
+                            ir.push_str(&format!("  br label %{}\n\n{}:\n", l_body, l_body));
+                        }
+                        Pattern::Int(n) => {
+                            let cmp = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = icmp eq i64 {}, {}\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                cmp, discr, n, cmp, l_body, l_next, l_body
+                            ));
+                        }
+                        Pattern::Bool(b) => {
+                            let cmp = self.tmp();
+                            let bv = if *b { 1 } else { 0 };
+                            ir.push_str(&format!(
+                                "  {} = icmp eq i64 {}, {}\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                cmp, discr, bv, cmp, l_body, l_next, l_body
+                            ));
+                        }
+                        Pattern::Variant {
+                            typestate,
+                            variant,
+                            bind,
+                        } => {
+                            let ts = self.typestates.get(typestate).ok_or_else(|| {
+                                format!("codegen: unknown enum/typestate {}", typestate)
+                            })?;
+                            let vidx = ts
+                                .variants
+                                .iter()
+                                .position(|v| &v.name == variant)
+                                .ok_or_else(|| {
+                                    format!("codegen: unknown variant {}.{}", typestate, variant)
+                                })?;
+                            let cmp = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = icmp eq i64 {}, {}\n  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                                cmp, discr, vidx, cmp, l_body, l_next, l_body
+                            ));
+                            if let Some(bname) = bind {
+                                let bslot = self.tmp();
+                                ir.push_str(&format!(
+                                    "  {} = alloca {}\n  store {} {}, ptr {}\n",
+                                    bslot, sv_lty, sv_lty, sv.reg, bslot
+                                ));
+                                arm_env.insert(
+                                    bname.clone(),
+                                    LocalSlot {
+                                        ptr_reg: bslot,
+                                        ty: TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let aval = self.emit_expr(&arm.body, &mut arm_env, ir)?;
+                    res_ty = aval.ty.clone();
+                    let boxed = self.box_ty_to_i64(&aval.reg, &aval.ty, ir);
+                    ir.push_str(&format!(
+                        "  store i64 {}, ptr {}\n  br label %{}\n\n{}:\n",
+                        boxed, res_slot, l_end, l_next
+                    ));
+                }
+                ir.push_str(&format!("  br label %{}\n\n{}:\n", l_end, l_end));
+                let raw = self.tmp();
+                ir.push_str(&format!("  {} = load i64, ptr {}\n", raw, res_slot));
+                let unboxed = self.unbox_i64_to_ty(&raw, &res_ty, ir);
+                Ok(LlvmVal {
+                    reg: unboxed,
+                    ty: res_ty,
+                })
+            }
             Expr::IfExpr {
                 cond,
                 then_blk,
@@ -1806,9 +2053,10 @@ impl LlvmCodegen {
                     reg: "0".into(),
                     ty: TypeExpr::U64,
                 });
+                let tb = self.box_ty_to_i64(&tv_val.reg, &tv_val.ty, ir);
                 ir.push_str(&format!(
                     "  store i64 {}, ptr {}\n  br label %{}\n\n{}:\n",
-                    tv_val.reg, res_slot, l_end, l_else
+                    tb, res_slot, l_end, l_else
                 ));
                 let mut e_env = env.clone();
                 let (_, ev) = self.emit_block(else_blk, &mut e_env, ir)?;
@@ -1816,12 +2064,14 @@ impl LlvmCodegen {
                     reg: "0".into(),
                     ty: TypeExpr::U64,
                 });
+                let eb = self.box_ty_to_i64(&ev_val.reg, &ev_val.ty, ir);
                 ir.push_str(&format!(
                     "  store i64 {}, ptr {}\n  br label %{}\n\n{}:\n",
-                    ev_val.reg, res_slot, l_end, l_end
+                    eb, res_slot, l_end, l_end
                 ));
-                let out = self.tmp();
-                ir.push_str(&format!("  {} = load i64, ptr {}\n", out, res_slot));
+                let raw = self.tmp();
+                ir.push_str(&format!("  {} = load i64, ptr {}\n", raw, res_slot));
+                let out = self.unbox_i64_to_ty(&raw, &tv_val.ty, ir);
                 Ok(LlvmVal {
                     reg: out,
                     ty: tv_val.ty,
@@ -1926,6 +2176,11 @@ impl LlvmCodegen {
     fn box_ty_to_i64(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
         match self.llvm_ty(ty).as_str() {
             "i64" => reg.to_string(),
+            "double" => {
+                let t = self.tmp();
+                ir.push_str(&format!("  {} = bitcast double {} to i64\n", t, reg));
+                t
+            }
             "i1" => {
                 let t = self.tmp();
                 ir.push_str(&format!("  {} = zext i1 {} to i64\n", t, reg));
@@ -1943,6 +2198,11 @@ impl LlvmCodegen {
     fn unbox_i64_to_ty(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
         match self.llvm_ty(ty).as_str() {
             "i64" => reg.to_string(),
+            "double" => {
+                let t = self.tmp();
+                ir.push_str(&format!("  {} = bitcast i64 {} to double\n", t, reg));
+                t
+            }
             "i1" => {
                 let t = self.tmp();
                 ir.push_str(&format!("  {} = trunc i64 {} to i1\n", t, reg));

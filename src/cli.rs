@@ -1,4 +1,5 @@
 use crate::acp;
+use crate::ast::Item;
 use crate::autofix::{auto_fix_source, render_autofix_json};
 use crate::bench;
 use crate::cluster_sim::{
@@ -11,6 +12,7 @@ use crate::csg::SemanticGraph;
 use crate::durable_sqlite::SqliteStore;
 use crate::fmt;
 use crate::incremental::IncrementalDb;
+use crate::lsp;
 use crate::parser::parse_module;
 use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
 use crate::runtime::Interpreter;
@@ -29,16 +31,19 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v0.9 — AI-Native, Proof-Carrying, Self-Hosting (Z3 + Multi-File + LLVM/Wasm/ARM64)
+        "Axiom v1.0 — AI-Native, Proof-Carrying, Zero-Cost Effect + GPU Tensor + Self-Hosting Language
 
 USAGE:
   axiom check     <file.ax|dir> [--json] [--incremental]
+  axiom test      <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
   axiom fix       <file.ax> [--write] [--json]  (auto-infer uses/fails, guards, ?holes & loop invariants)
   axiom build     <file.ax|dir> [--target native|wasm] [-o out] [--emit-llvm] [--run]
-  axiom bootstrap [bootstrap/axiomc_self.ax]   (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
+  axiom bootstrap [bootstrap/axiomc_self.ax]    (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
   axiom split     <file.ax|dir> [-o dist_dir]
   axiom serve     <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
   axiom studio    [--port 8080]                 (launch interactive zero-config Axiom Web Studio)
+  axiom lsp       (start native JSON-RPC 2.0 Language Server with inline Z3 CodeLens & Auto-Fix)
+  axiom mcp       (start native MCP JSON-RPC 2.0 server over stdio)
   axiom patch     <file.ax> --fn <name> (--hole <id> --expr <e> | --body <blk> | --guard <cond> --ret <e>) [--write] [--json]
   axiom run       <file.ax|dir> [--fn main] [--seed 0x1234] [--db ./durable.db]
   axiom sim         <file.ax|dir> [--seeds 300] [--seed 0x1234] [--json]
@@ -48,8 +53,7 @@ USAGE:
   axiom audit     <file.ax|dir> [--json]
   axiom fmt       <file.ax>
   axiom bench     (run AI closed-loop, early-cutoff, 1M LLVM SoA & 10M Apple Metal GPU benchmarks)
-  axiom compare   (run objective Axiom vs Rust+SQL+TS vs TypeScript full-stack comparison)
-  axiom mcp       (start native MCP JSON-RPC 2.0 server over stdio)"
+  axiom compare   (run objective Axiom vs Rust+SQL+TS vs TypeScript full-stack comparison)"
     );
 }
 
@@ -80,6 +84,11 @@ pub fn run() {
 
     if cmd == "mcp" {
         acp::run_mcp_stdio_server();
+        return;
+    }
+
+    if cmd == "lsp" {
+        lsp::run_lsp_stdio_server();
         return;
     }
 
@@ -688,6 +697,12 @@ pub fn run() {
                 }
             }
         }
+        "test" => {
+            if let Err(e) = run_axiom_tests(path) {
+                eprintln!("{}", e);
+                process::exit(1);
+            }
+        }
         _ => {
             usage();
             process::exit(1);
@@ -796,5 +811,71 @@ fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> {
         "  ✓ FIXED-POINT CONVERGED (100% bit-for-bit identical in {} ms)",
         t_total.elapsed().as_millis()
     );
+    Ok(())
+}
+
+fn run_axiom_tests(path: &Path) -> Result<(), String> {
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let ws = load_workspace(path)?;
+    let rep = acp::analyze_module(&ws.merged);
+    if rep.tier0.has_errors() {
+        return Err(format!(
+            "Tier 0 check failed:\n{}",
+            acp::render_check_human(&rep)
+        ));
+    }
+    let failed_z3: Vec<_> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::ProofFailed)
+        .collect();
+    if !failed_z3.is_empty() {
+        return Err(format!(
+            "Tier 1 Z3 proof failed:\n{}",
+            acp::render_check_human(&rep)
+        ));
+    }
+    let proven_cnt = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .count();
+
+    println!(
+        "=== Axiom Test Runner: `{}` (Tier 0 PASSED | {} Z3 Proven) ===",
+        ws.merged.name, proven_cnt
+    );
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for item in &ws.merged.items {
+        if let Item::Test(t) = item {
+            let tt = Instant::now();
+            let mut interp = Interpreter::new(&ws.merged, 0xA10_7E57);
+            match interp.run_test(t) {
+                Ok(()) => {
+                    passed += 1;
+                    println!(
+                        "  ✓ test \"{}\" ... ok ({:.2} ms)",
+                        t.name,
+                        tt.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                Err(fault) => {
+                    failed += 1;
+                    println!("  ✗ test \"{}\" ... FAILED: {}", t.name, fault.display());
+                }
+            }
+        }
+    }
+    println!(
+        "test result: {} passed; {} failed (total {:.2} ms)",
+        passed,
+        failed,
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    if failed > 0 {
+        return Err(format!("{} test(s) failed", failed));
+    }
     Ok(())
 }

@@ -9,6 +9,11 @@ pub enum TokenKind {
     Table,
     Durable,
     Typestate,
+    Enum,
+    Effect,
+    Handle,
+    With,
+    Test,
     Extern,
     Fn,
     Reactive,
@@ -41,6 +46,7 @@ pub enum TokenKind {
     // Literals & Identifiers
     Ident(String),
     Int(i128),
+    Float(u64),
     Str(String),
 
     // Delimiters & Punctuation
@@ -78,6 +84,10 @@ pub enum TokenKind {
     Ge,
     AndAnd,
     OrOr,
+    Amp,
+    Caret,
+    Shl,
+    Shr,
     Bang,
 
     Eof,
@@ -248,7 +258,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             continue;
         }
 
-        // Integer literal (supports underscores like 1_000_000)
+        // Integer or Float literal (supports underscores like 1_000_000 and 3.14)
         if ch.is_ascii_digit() {
             let mut num_str = String::new();
             while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
@@ -257,6 +267,37 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 }
                 i += 1;
                 col += 1;
+            }
+            if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                num_str.push('.');
+                i += 1;
+                col += 1;
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    if bytes[i] != b'_' {
+                        num_str.push(bytes[i] as char);
+                    }
+                    i += 1;
+                    col += 1;
+                }
+                let fval: f64 = num_str.parse().map_err(|_| LexError {
+                    message: format!("invalid float literal '{}'", num_str),
+                    span: Span {
+                        line: start_line,
+                        col: start_col,
+                        start,
+                        end: i,
+                    },
+                })?;
+                tokens.push(Token {
+                    kind: TokenKind::Float(fval.to_bits()),
+                    span: Span {
+                        line: start_line,
+                        col: start_col,
+                        start,
+                        end: i,
+                    },
+                });
+                continue;
             }
             let val: i128 = num_str.parse().map_err(|_| LexError {
                 message: format!("invalid integer literal '{}'", num_str),
@@ -293,6 +334,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 "table" => TokenKind::Table,
                 "durable" => TokenKind::Durable,
                 "typestate" => TokenKind::Typestate,
+                "enum" => TokenKind::Enum,
+                "effect" => TokenKind::Effect,
+                "handle" => TokenKind::Handle,
+                "with" => TokenKind::With,
+                "test" => TokenKind::Test,
                 "extern" => TokenKind::Extern,
                 "fn" => TokenKind::Fn,
                 "reactive" => TokenKind::Reactive,
@@ -346,6 +392,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             ('!', Some('=')) => Some(TokenKind::BangEq),
             ('<', Some('=')) => Some(TokenKind::Le),
             ('>', Some('=')) => Some(TokenKind::Ge),
+            ('<', Some('<')) => Some(TokenKind::Shl),
+            ('>', Some('>')) => Some(TokenKind::Shr),
             ('&', Some('&')) => Some(TokenKind::AndAnd),
             ('|', Some('|')) => Some(TokenKind::OrOr),
             ('+', Some('=')) => Some(TokenKind::PlusEq),
@@ -381,6 +429,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             ';' => Some(TokenKind::Semi),
             '.' => Some(TokenKind::Dot),
             '|' => Some(TokenKind::Pipe),
+            '&' => Some(TokenKind::Amp),
+            '^' => Some(TokenKind::Caret),
             '?' => Some(TokenKind::Question),
             '+' => Some(TokenKind::Plus),
             '-' => Some(TokenKind::Minus),

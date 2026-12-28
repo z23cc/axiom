@@ -134,7 +134,9 @@ pub fn item_name(it: &Item) -> String {
         Item::Struct(s) => s.name.clone(),
         Item::Table(t) => t.name.clone(),
         Item::Typestate(ts) => ts.name.clone(),
+        Item::Effect(ef) => ef.name.clone(),
         Item::Fn(f) => f.name.clone(),
         Item::ExternFn(ef) => ef.name.clone(),
+        Item::Test(t) => format!("test::{}", t.name),
     }
 }

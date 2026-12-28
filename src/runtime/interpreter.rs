@@ -2,10 +2,11 @@ use crate::ast::*;
 use crate::fmt;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     U64(u64),
     I64(i64),
+    F64(f64),
     Bool(bool),
     Str(String),
     Unit,
@@ -19,6 +20,7 @@ impl Value {
         match self {
             Value::U64(v) => v.to_string(),
             Value::I64(v) => v.to_string(),
+            Value::F64(v) => format!("{}", v),
             Value::Bool(b) => b.to_string(),
             Value::Str(s) => format!("\"{}\"", s),
             Value::Unit => "()".into(),
@@ -49,6 +51,15 @@ impl Value {
         }
     }
 
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::F64(v) => Some(*v),
+            Value::U64(v) => Some(*v as f64),
+            Value::I64(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Value::Bool(b) => Some(*b),
@@ -64,6 +75,7 @@ pub enum RuntimeFault {
     DivByZero(String),
     RequiresViolated(String),
     EnsuresViolated(String),
+    AssertionFailed(String),
     DeclaredFail(String, Option<String>),
     RuntimeError(String),
     StepLimitExceeded,
@@ -77,6 +89,7 @@ impl RuntimeFault {
             RuntimeFault::DivByZero(s) => format!("div_by_zero: {}", s),
             RuntimeFault::RequiresViolated(s) => format!("requires violated: {}", s),
             RuntimeFault::EnsuresViolated(s) => format!("ensures violated: {}", s),
+            RuntimeFault::AssertionFailed(s) => format!("assertion failed: {}", s),
             RuntimeFault::DeclaredFail(e, m) => match m {
                 Some(msg) => format!("fail {}({})", e, msg),
                 None => format!("fail {}", e),
@@ -156,6 +169,7 @@ enum ControlFlow {
 pub struct Interpreter<'a> {
     tables_def: BTreeMap<String, &'a TableDef>,
     fns: BTreeMap<String, &'a FnDef>,
+    handlers: Vec<(String, Vec<HandlerArm>)>,
     pub world: VirtualWorld,
 }
 
@@ -177,8 +191,15 @@ impl<'a> Interpreter<'a> {
         Interpreter {
             tables_def,
             fns,
+            handlers: Vec::new(),
             world: VirtualWorld::new(seed),
         }
+    }
+
+    pub fn run_test(&mut self, t: &TestDef) -> Result<(), RuntimeFault> {
+        let mut env = BTreeMap::new();
+        let _ = self.exec_block(&t.body, &mut env)?;
+        Ok(())
     }
 
     pub fn call_fn(&mut self, name: &str, args: &mut [Value]) -> Result<Value, RuntimeFault> {
@@ -424,6 +445,7 @@ impl<'a> Interpreter<'a> {
                     Ok(Value::I64(*v as i64))
                 }
             }
+            Expr::FloatLit(bits, _) => Ok(Value::F64(f64::from_bits(*bits))),
             Expr::BoolLit(b, _) => Ok(Value::Bool(*b)),
             Expr::StrLit(s, _) => Ok(Value::Str(s.clone())),
             Expr::UnitLit(_) => Ok(Value::Unit),
@@ -451,10 +473,13 @@ impl<'a> Interpreter<'a> {
                 let v = self.eval_expr(inner, env, old_env, old_tables)?;
                 match op {
                     UnaryOp::Not => Ok(Value::Bool(!v.as_bool().unwrap_or(false))),
-                    UnaryOp::Neg => {
-                        let n = v.as_i128().unwrap_or(0);
-                        Ok(Value::I64((-n) as i64))
-                    }
+                    UnaryOp::Neg => match v {
+                        Value::F64(f) => Ok(Value::F64(-f)),
+                        _ => {
+                            let n = v.as_i128().unwrap_or(0);
+                            Ok(Value::I64((-n) as i64))
+                        }
+                    },
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
@@ -475,6 +500,28 @@ impl<'a> Interpreter<'a> {
                 let l = self.eval_expr(lhs, env, old_env, old_tables)?;
                 let r = self.eval_expr(rhs, env, old_env, old_tables)?;
                 let expr_str = fmt::format_expr(expr);
+                let is_float = matches!(l, Value::F64(_)) || matches!(r, Value::F64(_));
+                if is_float {
+                    let lf = l.as_f64().unwrap_or(0.0);
+                    let rf = r.as_f64().unwrap_or(0.0);
+                    return match op {
+                        BinOp::Eq => Ok(Value::Bool((lf - rf).abs() < 1e-12)),
+                        BinOp::Ne => Ok(Value::Bool((lf - rf).abs() >= 1e-12)),
+                        BinOp::Lt => Ok(Value::Bool(lf < rf)),
+                        BinOp::Le => Ok(Value::Bool(lf <= rf)),
+                        BinOp::Gt => Ok(Value::Bool(lf > rf)),
+                        BinOp::Ge => Ok(Value::Bool(lf >= rf)),
+                        BinOp::Add => Ok(Value::F64(lf + rf)),
+                        BinOp::Sub => Ok(Value::F64(lf - rf)),
+                        BinOp::Mul => Ok(Value::F64(lf * rf)),
+                        BinOp::Div => Ok(Value::F64(lf / rf)),
+                        BinOp::Mod => Ok(Value::F64(lf % rf)),
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unsupported float op {}",
+                            op.as_str()
+                        ))),
+                    };
+                }
                 match op {
                     BinOp::Eq => Ok(Value::Bool(values_eq(&l, &r))),
                     BinOp::Ne => Ok(Value::Bool(!values_eq(&l, &r))),
@@ -487,6 +534,31 @@ impl<'a> Interpreter<'a> {
                     BinOp::Mul => eval_arith_mul(&l, &r, &expr_str),
                     BinOp::Div => eval_arith_div(&l, &r, &expr_str),
                     BinOp::Mod => eval_arith_mod(&l, &r, &expr_str),
+                    BinOp::BitAnd => {
+                        let a = l.as_i128().unwrap_or(0) as u64;
+                        let b = r.as_i128().unwrap_or(0) as u64;
+                        Ok(Value::U64(a & b))
+                    }
+                    BinOp::BitOr => {
+                        let a = l.as_i128().unwrap_or(0) as u64;
+                        let b = r.as_i128().unwrap_or(0) as u64;
+                        Ok(Value::U64(a | b))
+                    }
+                    BinOp::BitXor => {
+                        let a = l.as_i128().unwrap_or(0) as u64;
+                        let b = r.as_i128().unwrap_or(0) as u64;
+                        Ok(Value::U64(a ^ b))
+                    }
+                    BinOp::Shl => {
+                        let a = l.as_i128().unwrap_or(0) as u64;
+                        let b = (r.as_i128().unwrap_or(0) as u32) & 63;
+                        Ok(Value::U64(a.wrapping_shl(b)))
+                    }
+                    BinOp::Shr => {
+                        let a = l.as_i128().unwrap_or(0) as u64;
+                        let b = (r.as_i128().unwrap_or(0) as u32) & 63;
+                        Ok(Value::U64(a.wrapping_shr(b)))
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -546,6 +618,27 @@ impl<'a> Interpreter<'a> {
             Expr::Call { callee, args, .. } => {
                 if (callee == "secret" || callee == "taint") && args.len() == 1 {
                     return self.eval_expr(&args[0].expr, env, old_env, old_tables);
+                }
+                if callee == "assert" && args.len() == 1 {
+                    let v = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
+                    if v.as_bool() != Some(true) {
+                        return Err(RuntimeFault::AssertionFailed(fmt::format_expr(
+                            &args[0].expr,
+                        )));
+                    }
+                    return Ok(Value::Unit);
+                }
+                if callee == "assert_eq" && args.len() == 2 {
+                    let a = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
+                    let b = self.eval_expr(&args[1].expr, env, old_env, old_tables)?;
+                    if !values_eq(&a, &b) {
+                        return Err(RuntimeFault::AssertionFailed(format!(
+                            "assert_eq failed: left = {}, right = {}",
+                            a.display(),
+                            b.display()
+                        )));
+                    }
+                    return Ok(Value::Unit);
                 }
                 let mut evaluated = Vec::with_capacity(args.len());
                 let mut mut_targets: Vec<(usize, Option<String>)> = Vec::new();
@@ -948,10 +1041,42 @@ impl<'a> Interpreter<'a> {
                         }
                         Ok(Value::Unit)
                     }
-                    _ => Err(RuntimeFault::RuntimeError(format!(
-                        "unsupported method call '{}.{}'",
-                        receiver, method
-                    ))),
+                    ("Gpu", "matmul_f32") => {
+                        let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                        // Deterministic reference checksum matching Metal simdgroup_float8x8 kernel
+                        let mut sum = 0.0f64;
+                        for i in 0..n {
+                            for k in 0..n {
+                                let a = (((i + k) % 7) as f32) * 0.25f32;
+                                for j in 0..n {
+                                    let b = (((k + 2 * j) % 5) as f32) * 0.25f32;
+                                    sum += (a * b) as f64;
+                                }
+                            }
+                        }
+                        Ok(Value::F64(sum))
+                    }
+                    _ => {
+                        // Dynamic Algebraic Effect Handler dispatch!
+                        let matched_arm = self.handlers.iter().rev().find_map(|(eff, arms)| {
+                            if eff == receiver {
+                                arms.iter().find(|a| a.op_name == *method).cloned()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(arm) = matched_arm {
+                            let mut arm_env = env.clone();
+                            for (pname, val) in arm.params.iter().zip(eval_args) {
+                                arm_env.insert(pname.clone(), val);
+                            }
+                            return self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
+                        }
+                        Err(RuntimeFault::RuntimeError(format!(
+                            "unsupported method call '{}.{}'",
+                            receiver, method
+                        )))
+                    }
                 }
             }
             Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
@@ -1006,14 +1131,25 @@ impl<'a> Interpreter<'a> {
                     ControlFlow::Normal(v) | ControlFlow::Return(v) => Ok(v),
                 }
             }
+            Expr::Handle {
+                body, effect, arms, ..
+            } => {
+                self.handlers.push((effect.clone(), arms.clone()));
+                let res = self.eval_expr(body, env, old_env, old_tables);
+                self.handlers.pop();
+                res
+            }
         }
     }
 }
 
 fn values_eq(a: &Value, b: &Value) -> bool {
-    match (a.as_i128(), b.as_i128()) {
-        (Some(x), Some(y)) => x == y,
-        _ => a == b,
+    match (a, b) {
+        (Value::F64(x), Value::F64(y)) => (x - y).abs() < 1e-9,
+        _ => match (a.as_i128(), b.as_i128()) {
+            (Some(x), Some(y)) => x == y,
+            _ => a == b,
+        },
     }
 }
 

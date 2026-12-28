@@ -22,6 +22,7 @@ pub fn format_item(item: &Item) -> String {
         Item::Struct(s) => format_struct(s),
         Item::Table(t) => format_table(t),
         Item::Typestate(ts) => format_typestate(ts),
+        Item::Effect(ef) => format_effect(ef),
         Item::Fn(f) => format_fn(f, true),
         Item::ExternFn(ef) => {
             let params: Vec<String> = ef
@@ -36,6 +37,7 @@ pub fn format_item(item: &Item) -> String {
                 ef.ret_ty.display()
             )
         }
+        Item::Test(t) => format!("test \"{}\" {}", t.name, format_block(&t.body, 0)),
     }
 }
 
@@ -70,7 +72,8 @@ fn format_table(t: &TableDef) -> String {
 }
 
 fn format_typestate(ts: &TypestateDef) -> String {
-    let mut out = format!("typestate {} {{\n", ts.name);
+    let kw = if ts.is_linear { "typestate" } else { "enum" };
+    let mut out = format!("{} {} {{\n", kw, ts.name);
     for v in &ts.variants {
         if v.fields.is_empty() {
             out.push_str(&format!("    {},\n", v.name));
@@ -82,6 +85,25 @@ fn format_typestate(ts: &TypestateDef) -> String {
                 .collect();
             out.push_str(&format!("    {} {{ {} }},\n", v.name, fields.join(", ")));
         }
+    }
+    out.push('}');
+    out
+}
+
+fn format_effect(ef: &EffectDef) -> String {
+    let mut out = format!("effect {} {{\n", ef.name);
+    for op in &ef.ops {
+        let params: Vec<String> = op
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.ty.display()))
+            .collect();
+        out.push_str(&format!(
+            "    fn {}({}) -> {};\n",
+            op.name,
+            params.join(", "),
+            op.ret_ty.display()
+        ));
     }
     out.push('}');
     out
@@ -101,7 +123,12 @@ fn format_fn(f: &FnDef, include_body: bool) -> String {
         .iter()
         .map(|p| format!("{}{}: {}", p.mode.prefix(), p.name, p.ty.display()))
         .collect();
-    out.push_str(&format!("fn {}({})", f.name, params.join(", ")));
+    let tparams = if f.type_params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", f.type_params.join(", "))
+    };
+    out.push_str(&format!("fn {}{}({})", f.name, tparams, params.join(", ")));
     if f.ret_ty != TypeExpr::Unit {
         out.push_str(&format!(" -> {}", f.ret_ty.display()));
     }
@@ -251,6 +278,15 @@ fn format_stmt(s: &Stmt, level: usize) -> String {
 pub fn format_expr(e: &Expr) -> String {
     match e {
         Expr::IntLit(v, _) => v.to_string(),
+        Expr::FloatLit(bits, _) => {
+            let f = f64::from_bits(*bits);
+            let s = format!("{}", f);
+            if s.contains('.') {
+                s
+            } else {
+                format!("{}.0", s)
+            }
+        }
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::StrLit(s, _) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
         Expr::UnitLit(_) => "()".into(),
@@ -344,6 +380,27 @@ pub fn format_expr(e: &Expr) -> String {
             format_block(then_blk, 0),
             format_block(else_blk, 0)
         ),
+        Expr::Handle {
+            body, effect, arms, ..
+        } => {
+            let a: Vec<String> = arms
+                .iter()
+                .map(|arm| {
+                    format!(
+                        "{}({}) => {}",
+                        arm.op_name,
+                        arm.params.join(", "),
+                        format_expr(&arm.body)
+                    )
+                })
+                .collect();
+            format!(
+                "handle {} with {} {{ {} }}",
+                format_expr(body),
+                effect,
+                a.join(", ")
+            )
+        }
     }
 }
 

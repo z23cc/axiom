@@ -34,7 +34,7 @@ pub fn simulate_module(m: &Module, seeds: usize, fixed_seed: Option<u64>) -> Vec
             Item::Table(t) => {
                 tables.insert(t.name.clone(), t.clone());
             }
-            Item::Fn(_) | Item::ExternFn(_) => {}
+            Item::Fn(_) | Item::ExternFn(_) | Item::Effect(_) | Item::Test(_) => {}
         }
     }
 
@@ -172,6 +172,10 @@ fn gen_val(
             let r = w.next_u64();
             let v = (r % 200) as i64 - 100;
             Value::I64(v)
+        }
+        TypeExpr::F64 => {
+            let r = w.next_u64();
+            Value::F64((r % 1000) as f64 * 0.25)
         }
         TypeExpr::Bool => Value::Bool(w.next_u64() % 2 == 0),
         TypeExpr::Str => Value::Str(format!("s{}", w.next_u64() % 100)),

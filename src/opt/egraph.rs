@@ -31,6 +31,11 @@ enum ENode {
     Mul(EId, EId),
     Div(EId, EId),
     Mod(EId, EId),
+    Shl(EId, EId),
+    Shr(EId, EId),
+    BitAnd(EId, EId),
+    BitOr(EId, EId),
+    BitXor(EId, EId),
 }
 
 struct EGraph {
@@ -68,6 +73,11 @@ impl EGraph {
             ENode::Mul(a, b) => ENode::Mul(self.find(*a), self.find(*b)),
             ENode::Div(a, b) => ENode::Div(self.find(*a), self.find(*b)),
             ENode::Mod(a, b) => ENode::Mod(self.find(*a), self.find(*b)),
+            ENode::Shl(a, b) => ENode::Shl(self.find(*a), self.find(*b)),
+            ENode::Shr(a, b) => ENode::Shr(self.find(*a), self.find(*b)),
+            ENode::BitAnd(a, b) => ENode::BitAnd(self.find(*a), self.find(*b)),
+            ENode::BitOr(a, b) => ENode::BitOr(self.find(*a), self.find(*b)),
+            ENode::BitXor(a, b) => ENode::BitXor(self.find(*a), self.find(*b)),
         }
     }
 
@@ -247,6 +257,16 @@ impl EGraph {
                                 direct_unions.push((*cid, b));
                             }
                             merges.push((*cid, ENode::Mul(b, a)));
+                            // Strength reduction: x * 2^k => x << k (6 cycles -> 1 cycle!)
+                            if let Some(c) = self.const_val(b) {
+                                if c > 1 && (c & (c - 1)) == 0 {
+                                    let shift = c.trailing_zeros() as i128;
+                                    if shift <= 60 {
+                                        let cs = self.add(ENode::Const(shift));
+                                        merges.push((*cid, ENode::Shl(a, cs)));
+                                    }
+                                }
+                            }
                             // Associative constant folding: (x * c1) * c2 => x * (c1 * c2)
                             if let Some(c2) = self.const_val(b) {
                                 if let Some(anodes) = self.classes.get(&a).cloned() {
@@ -277,6 +297,16 @@ impl EGraph {
                             {
                                 merges.push((*cid, ENode::Const(0)));
                             }
+                            // Strength reduction: x / 2^k => x >> k (24 cycles -> 1 cycle!)
+                            if let Some(c) = self.const_val(b) {
+                                if c > 1 && (c & (c - 1)) == 0 {
+                                    let shift = c.trailing_zeros() as i128;
+                                    if shift <= 60 {
+                                        let cs = self.add(ENode::Const(shift));
+                                        merges.push((*cid, ENode::Shr(a, cs)));
+                                    }
+                                }
+                            }
                         }
                         ENode::Mod(a, b) => {
                             if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
@@ -287,6 +317,46 @@ impl EGraph {
                             if self.const_val(b) == Some(1) {
                                 merges.push((*cid, ENode::Const(0)));
                             }
+                            // Strength reduction: x % 2^k => x & (2^k - 1) (24 cycles -> 1 cycle!)
+                            if let Some(c) = self.const_val(b) {
+                                if c > 1 && (c & (c - 1)) == 0 && c <= (1i128 << 60) {
+                                    let mask = self.add(ENode::Const(c - 1));
+                                    merges.push((*cid, ENode::BitAnd(a, mask)));
+                                }
+                            }
+                        }
+                        ENode::BitAnd(a, b) => {
+                            if a == b {
+                                direct_unions.push((*cid, a));
+                            }
+                            if self.const_val(b) == Some(0) || self.const_val(a) == Some(0) {
+                                merges.push((*cid, ENode::Const(0)));
+                            }
+                        }
+                        ENode::BitOr(a, b) => {
+                            if a == b {
+                                direct_unions.push((*cid, a));
+                            }
+                            if self.const_val(b) == Some(0) {
+                                direct_unions.push((*cid, a));
+                            }
+                            if self.const_val(a) == Some(0) {
+                                direct_unions.push((*cid, b));
+                            }
+                        }
+                        ENode::BitXor(a, b) => {
+                            if a == b {
+                                merges.push((*cid, ENode::Const(0)));
+                            }
+                            if self.const_val(b) == Some(0) {
+                                direct_unions.push((*cid, a));
+                            }
+                            if self.const_val(a) == Some(0) {
+                                direct_unions.push((*cid, b));
+                            }
+                        }
+                        ENode::Shl(a, b) | ENode::Shr(a, b) if self.const_val(b) == Some(0) => {
+                            direct_unions.push((*cid, a));
                         }
                         _ => {}
                     }
@@ -339,6 +409,11 @@ impl EGraph {
 fn node_cost(node: &ENode, best: &BTreeMap<EId, (usize, ENode)>) -> Option<usize> {
     match node {
         ENode::Const(_) | ENode::Var(_) => Some(1),
+        ENode::Shl(a, b)
+        | ENode::Shr(a, b)
+        | ENode::BitAnd(a, b)
+        | ENode::BitOr(a, b)
+        | ENode::BitXor(a, b) => Some(1 + best.get(a)?.0 + best.get(b)?.0),
         ENode::Add(a, b) | ENode::Sub(a, b) => Some(2 + best.get(a)?.0 + best.get(b)?.0),
         ENode::Mul(a, b) => Some(6 + best.get(a)?.0 + best.get(b)?.0),
         ENode::Div(a, b) | ENode::Mod(a, b) => Some(24 + best.get(a)?.0 + best.get(b)?.0),
@@ -382,6 +457,36 @@ fn rebuild_expr(id: EId, best: &BTreeMap<EId, (usize, ENode)>, span: Span, depth
             rhs: Box::new(rebuild_expr(*b, best, span, depth + 1)),
             span,
         },
+        Some(ENode::Shl(a, b)) => Expr::Binary {
+            op: BinOp::Shl,
+            lhs: Box::new(rebuild_expr(*a, best, span, depth + 1)),
+            rhs: Box::new(rebuild_expr(*b, best, span, depth + 1)),
+            span,
+        },
+        Some(ENode::Shr(a, b)) => Expr::Binary {
+            op: BinOp::Shr,
+            lhs: Box::new(rebuild_expr(*a, best, span, depth + 1)),
+            rhs: Box::new(rebuild_expr(*b, best, span, depth + 1)),
+            span,
+        },
+        Some(ENode::BitAnd(a, b)) => Expr::Binary {
+            op: BinOp::BitAnd,
+            lhs: Box::new(rebuild_expr(*a, best, span, depth + 1)),
+            rhs: Box::new(rebuild_expr(*b, best, span, depth + 1)),
+            span,
+        },
+        Some(ENode::BitOr(a, b)) => Expr::Binary {
+            op: BinOp::BitOr,
+            lhs: Box::new(rebuild_expr(*a, best, span, depth + 1)),
+            rhs: Box::new(rebuild_expr(*b, best, span, depth + 1)),
+            span,
+        },
+        Some(ENode::BitXor(a, b)) => Expr::Binary {
+            op: BinOp::BitXor,
+            lhs: Box::new(rebuild_expr(*a, best, span, depth + 1)),
+            rhs: Box::new(rebuild_expr(*b, best, span, depth + 1)),
+            span,
+        },
         None => Expr::IntLit(0, span),
     }
 }
@@ -391,6 +496,7 @@ fn expr_cost(e: &Expr) -> usize {
         Expr::IntLit(_, _) | Expr::Var(_, _) => 1,
         Expr::Binary { op, lhs, rhs, .. } => {
             let op_c = match op {
+                BinOp::Shl | BinOp::Shr | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => 1,
                 BinOp::Add | BinOp::Sub => 2,
                 BinOp::Mul => 6,
                 BinOp::Div | BinOp::Mod => 24,
@@ -415,6 +521,11 @@ fn lower_to_egraph(e: &Expr, eg: &mut EGraph) -> Option<EId> {
                 BinOp::Mul => ENode::Mul(a, b),
                 BinOp::Div => ENode::Div(a, b),
                 BinOp::Mod => ENode::Mod(a, b),
+                BinOp::Shl => ENode::Shl(a, b),
+                BinOp::Shr => ENode::Shr(a, b),
+                BinOp::BitAnd => ENode::BitAnd(a, b),
+                BinOp::BitOr => ENode::BitOr(a, b),
+                BinOp::BitXor => ENode::BitXor(a, b),
                 _ => return None,
             };
             Some(eg.add(node))
@@ -531,6 +642,30 @@ fn expr_to_smt(e: &Expr) -> Option<String> {
         Expr::Var(s, _) => Some(s.clone()),
         Expr::Binary { op, lhs, rhs, .. } => {
             let l = expr_to_smt(lhs)?;
+            if *op == BinOp::Shl {
+                if let Expr::IntLit(k, _) = rhs.as_ref() {
+                    if (0..=60).contains(k) {
+                        return Some(format!("(* {} {})", l, 1u64 << (*k as u32)));
+                    }
+                }
+                return None;
+            }
+            if *op == BinOp::Shr {
+                if let Expr::IntLit(k, _) = rhs.as_ref() {
+                    if (0..=60).contains(k) {
+                        return Some(format!("(div {} {})", l, 1u64 << (*k as u32)));
+                    }
+                }
+                return None;
+            }
+            if *op == BinOp::BitAnd {
+                if let Expr::IntLit(mask, _) = rhs.as_ref() {
+                    if *mask > 0 && (*mask & (*mask + 1)) == 0 {
+                        return Some(format!("(mod {} {})", l, *mask + 1));
+                    }
+                }
+                return None;
+            }
             let r = expr_to_smt(rhs)?;
             let sym = match op {
                 BinOp::Add => "+",

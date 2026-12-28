@@ -182,7 +182,7 @@ impl<'a> SmtBuilder<'a> {
                 inspect.push((human_prefix.to_string(), prefix.to_string()));
                 SymVal::Bool(prefix.to_string())
             }
-            TypeExpr::Str => SymVal::Str,
+            TypeExpr::F64 | TypeExpr::Str => SymVal::Str,
             TypeExpr::Unit => SymVal::Unit,
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
                 self.make_param_val(prefix, human_prefix, inner, assumptions, inspect)
@@ -632,6 +632,39 @@ impl<'a> SmtBuilder<'a> {
                         }
                         Some(SymVal::Int(format!("(mod {} {})", ls, rs), num_ty))
                     }
+                    BinOp::Shl => {
+                        if let Expr::IntLit(k, _) = rhs.as_ref() {
+                            if (0..=60).contains(k) {
+                                let factor = 1u64 << (*k as u32);
+                                return Some(SymVal::Int(format!("(* {} {})", ls, factor), num_ty));
+                            }
+                        }
+                        None
+                    }
+                    BinOp::Shr => {
+                        if let Expr::IntLit(k, _) = rhs.as_ref() {
+                            if (0..=60).contains(k) {
+                                let factor = 1u64 << (*k as u32);
+                                return Some(SymVal::Int(
+                                    format!("(div {} {})", ls, factor),
+                                    num_ty,
+                                ));
+                            }
+                        }
+                        None
+                    }
+                    BinOp::BitAnd => {
+                        if let Expr::IntLit(mask, _) = rhs.as_ref() {
+                            if *mask > 0 && (*mask & (*mask + 1)) == 0 {
+                                return Some(SymVal::Int(
+                                    format!("(mod {} {})", ls, *mask + 1),
+                                    num_ty,
+                                ));
+                            }
+                        }
+                        None
+                    }
+                    BinOp::BitOr | BinOp::BitXor => None,
                     BinOp::Eq => Some(SymVal::Bool(format!("(= {} {})", ls, rs))),
                     BinOp::Ne => Some(SymVal::Bool(format!("(not (= {} {}))", ls, rs))),
                     BinOp::Lt => Some(SymVal::Bool(format!("(< {} {})", ls, rs))),
@@ -1227,7 +1260,7 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
             Item::Fn(f) => {
                 fns.insert(f.name.clone(), f.clone());
             }
-            Item::ExternFn(_) => {}
+            Item::ExternFn(_) | Item::Effect(_) | Item::Test(_) => {}
         }
     }
 
@@ -1259,7 +1292,7 @@ pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {
             Item::Fn(f) => {
                 fns.insert(f.name.clone(), f.clone());
             }
-            Item::ExternFn(_) => {}
+            Item::ExternFn(_) | Item::Effect(_) | Item::Test(_) => {}
         }
     }
     let f = fns.get(fn_name)?;

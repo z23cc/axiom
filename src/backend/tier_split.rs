@@ -68,11 +68,11 @@ pub fn split_fullstack(m: &Module) -> Result<SplitBundle, String> {
 
     for item in &m.items {
         match item {
-            Item::Struct(_) | Item::Typestate(_) => {
+            Item::Struct(_) | Item::Typestate(_) | Item::Effect(_) => {
                 server_items.push(item.clone());
                 client_items.push(item.clone());
             }
-            Item::ExternFn(_) => {
+            Item::ExternFn(_) | Item::Test(_) => {
                 server_items.push(item.clone());
             }
             Item::Table(t) => {
@@ -341,6 +341,7 @@ fn extract_rpcs_from_expr(
                 tier: Tier::Server,
                 reactive: false,
                 name: rpc_name.clone(),
+                type_params: Vec::new(),
                 params: captured_params.clone(),
                 ret_ty: TypeExpr::U64,
                 uses: client_fn.uses.clone(),
