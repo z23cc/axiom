@@ -6574,3 +6574,452 @@ fn v22_full_ssa_concurrent_ownership_showcase_end_to_end() {
     let jit_res = jit_run_native(&m).expect("jit_run_native v22 showcase");
     assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(2722));
 }
+
+// ============================================================================
+// Axiom v3.0.0 "Apex Singularity" E2E Test Suite
+// ============================================================================
+
+#[test]
+fn v30_ssa_direct_3op_arm64_x86_codegen_inlining_phi_coalescing_and_4x_unrolling() {
+    let src = r#"module v30_ssa_direct_test
+
+fn mix_step(acc: u64, x: u64, salt: u64) -> u64 {
+    let k: u64 = (x * 131 + salt) ^ (acc >> 3);
+    (acc ^ k) + (x & 15) + 1
+}
+
+fn ssa_hot(n: u64, salt: u64) -> u64 {
+    let mut acc: u64 = 17;
+    let inv: u64 = (salt * 7 + 3) ^ 42;
+    for i in 0..n {
+        acc = mix_step(acc, i, inv);
+    }
+    acc
+}
+
+fn main() -> u64 {
+    let a0: u64 = ssa_hot(0, 11);
+    let a1: u64 = ssa_hot(1, 11);
+    let a2: u64 = ssa_hot(2, 11);
+    let a3: u64 = ssa_hot(3, 11);
+    let a4: u64 = ssa_hot(4, 11);
+    let a5: u64 = ssa_hot(5, 11);
+    let a7: u64 = ssa_hot(7, 11);
+    let a8: u64 = ssa_hot(8, 11);
+    let a1000: u64 = ssa_hot(1000, 11);
+    (a0 + a1 + a2 + a3 + a4 + a5 + a7 + a8 + a1000) % 1000000007
+}
+"#;
+    let m = parse_module(src).expect("parse v30_ssa_direct_test");
+
+    // 1. Middle-End SSA IR must inline `mix_step` across function boundaries!
+    let mut m_ssa = m.clone();
+    let ssa_stats = axiom::ssa::optimize_module_ssa(&mut m_ssa);
+    assert!(
+        ssa_stats.fns_inlined >= 1,
+        "expected cross-fn SSA inlining of mix_step: {:?}",
+        ssa_stats
+    );
+
+    // 2. Reference value from Interpreter
+    let mut interp = Interpreter::new(&m, 30);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp main")
+        .as_i128()
+        .expect("u64 result") as u64;
+    assert!(expected > 0);
+
+    // 3. Both ARM64 and x86_64 SSA-Direct backends MUST trigger SSA-Direct 3-op regalloc + 4x unrolling!
+    let a64 = axiom::codegen_arm64::compile_to_arm64_jit_words(&m).expect("ARM64 SSA-direct JIT");
+    assert!(
+        a64.ssa_direct_fns >= 1 && a64.ssa_loops_unrolled >= 1,
+        "expected ARM64 SSA-direct + 4x loop unrolling (ssa_direct_fns={}, unrolled={})",
+        a64.ssa_direct_fns,
+        a64.ssa_loops_unrolled
+    );
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 SSA-direct JIT");
+    assert!(
+        x64.ssa_direct_fns >= 1 && x64.ssa_loops_unrolled >= 1,
+        "expected x86_64 SSA-direct + 4x loop unrolling (ssa_direct_fns={}, unrolled={})",
+        x64.ssa_direct_fns,
+        x64.ssa_loops_unrolled
+    );
+
+    // 4. Bit-exact parity on live Native JIT (testing 4x unroll prologue/body/epilogue on 0,1,2,3,4,5,7,8,1000!)
+    let jit = jit_run_native(&m).expect("jit_run_native v30_ssa_direct");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+    assert!(jit.ssa_direct_fns >= 1 && jit.ssa_loops_unrolled >= 1);
+
+    // 5. Bit-exact parity on LLVM Native binary
+    let bin = std::env::temp_dir().join("axiom_v30_ssa_direct_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v30_ssa");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v30_ssa");
+    assert!(out.status.success());
+    let expected_line = format!("[Axiom Native] {}", expected);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&expected_line),
+        "expected {} in LLVM output:\n{}",
+        expected_line,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v30_csg_incremental_jit_200_fn_edit_one_parallel_compile_and_daemon() {
+    // Generate a realistic 200-function Axiom repository!
+    let build_repo = |fn100_delta: u64| -> String {
+        let mut s = String::from("module v30_big_repo\n\n");
+        for i in 0..200u64 {
+            let delta = if i == 100 { fn100_delta } else { i * 3 + 1 };
+            s.push_str(&format!(
+                "fn worker_{}(x: u64) -> u64 {{\n    let a: u64 = (x + {}) * 5;\n    a ^ (x >> 1)\n}}\n\n",
+                i, delta
+            ));
+        }
+        s.push_str("fn main() -> u64 {\n    worker_0(10) + worker_100(10) + worker_199(10)\n}\n");
+        s
+    };
+
+    let src_v1 = build_repo(301);
+    let src_v2 = build_repo(1078);
+    let m1 = parse_module(&src_v1).expect("parse 200-fn v1");
+    let m2 = parse_module(&src_v2).expect("parse 200-fn v2");
+
+    // Reference values via Interpreter
+    let mut i1 = Interpreter::new(&m1, 1);
+    let v1_exp = i1.call_fn("main", &mut []).expect("i1").as_i128().unwrap() as u64;
+    let mut i2 = Interpreter::new(&m2, 1);
+    let v2_exp = i2.call_fn("main", &mut []).expect("i2").as_i128().unwrap() as u64;
+    assert_ne!(v1_exp, v2_exp);
+
+    // 1. Cold compile: compiles all 201 functions (multi-core parallel via std::thread::scope!)
+    let mut engine = axiom::inc_jit::IncrementalJitEngine::new();
+    let r1 = engine.run_incremental(&m1).expect("cold inc_jit run");
+    assert_eq!(r1.value, axiom::codegen_arm64::JitValue::U64(v1_exp));
+    assert_eq!(r1.recompiled_fns, 201);
+    assert_eq!(r1.cache_hits, 0);
+    assert!(r1.parallel_threads >= 1);
+
+    // 2. Edit ONLY 1 function (`worker_100`): MUST hit CSG cache on all 200 unchanged functions!
+    let r2 = engine
+        .run_incremental(&m2)
+        .expect("incremental edit-1-fn run");
+    assert_eq!(r2.value, axiom::codegen_arm64::JitValue::U64(v2_exp));
+    assert_eq!(
+        r2.cache_hits, 200,
+        "expected 200/201 function CSG cache hits, got {}",
+        r2.cache_hits
+    );
+    assert_eq!(
+        r2.recompiled_fns, 1,
+        "expected only 1 recompiled function, got {}",
+        r2.recompiled_fns
+    );
+    println!(
+        "[v3.0 CSG Inc-JIT 200-fn] cold={} µs ({} threads, {} fns) | edit-1-fn={} µs ({}/201 cache hits, 1 recompiled) | exec={} ns",
+        r1.compile_us, r1.parallel_threads, r1.recompiled_fns, r2.compile_us, r2.cache_hits, r2.exec_ns
+    );
+
+    // 3. Resident `AxiomDaemonEngine` direct API + live Unix domain socket round-trip!
+    let mut daemon = axiom::inc_jit::AxiomDaemonEngine::new();
+    let d1 = daemon.run_source(&src_v1).expect("daemon run v1");
+    assert_eq!(d1.value, axiom::codegen_arm64::JitValue::U64(v1_exp));
+    let d2 = daemon.run_source(&src_v2).expect("daemon run v2");
+    assert_eq!(d2.value, axiom::codegen_arm64::JitValue::U64(v2_exp));
+    assert_eq!(d2.cache_hits, 200);
+    assert_eq!(d2.recompiled_fns, 1);
+
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        let sock_path =
+            std::env::temp_dir().join(format!("axiomd_v30_test_{}.sock", std::process::id()));
+        let sp_clone = sock_path.clone();
+        let handle = std::thread::spawn(move || {
+            let mut srv = axiom::inc_jit::AxiomDaemonEngine::new();
+            let _ = srv.serve_unix_socket(&sp_clone);
+        });
+        // Wait briefly for listener bind
+        let mut connected = None;
+        for _ in 0..40 {
+            if let Ok(st) = UnixStream::connect(&sock_path) {
+                connected = Some(st);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut st = connected.expect("connect to axiomd unix socket");
+        let mini_src = "module sock_ok\nfn main() -> u64 { 40 + 2 }\n";
+        let req = format!(
+            "{{\"cmd\":\"run\",\"source\":{}}}\n",
+            axiom::json::esc(mini_src)
+        );
+        st.write_all(req.as_bytes()).expect("send run");
+        let mut resp = String::new();
+        BufReader::new(&st)
+            .read_line(&mut resp)
+            .expect("read run resp");
+        assert!(
+            resp.contains("\"ok\":true") && resp.contains("\"value\":\"42\""),
+            "unexpected axiomd run resp: {}",
+            resp
+        );
+        let mut st2 = UnixStream::connect(&sock_path).expect("connect stats");
+        st2.write_all(b"{\"cmd\":\"stats\"}\n").expect("send stats");
+        let mut sresp = String::new();
+        BufReader::new(&st2)
+            .read_line(&mut sresp)
+            .expect("read stats");
+        assert!(
+            sresp.contains("\"total_runs\":1"),
+            "unexpected stats: {}",
+            sresp
+        );
+
+        let mut st3 = UnixStream::connect(&sock_path).expect("connect shutdown");
+        st3.write_all(b"{\"cmd\":\"shutdown\"}\n")
+            .expect("send shutdown");
+        let mut dresp = String::new();
+        BufReader::new(&st3)
+            .read_line(&mut dresp)
+            .expect("read shutdown");
+        assert!(dresp.contains("shutting_down"));
+        let _ = handle.join();
+    }
+}
+
+#[test]
+fn v30_compiler_emitted_executable_auto_patches_single_round_repair() {
+    // 3 simultaneous Tier 0 ownership/mutability bugs that an AI agent commonly writes:
+    let broken = r#"module v30_broken_ownership
+
+fn pass_through(v: Vec) -> Vec {
+    v
+}
+
+fn send_batch() -> u64 {
+    let ch = Channel<Vec>.new();
+    let batch = Vec.new();
+    batch.push(42);
+    ch.send(batch);
+    let out = ch.recv();
+    let out2 = pass_through(take out);
+    out2.sum()
+}
+"#;
+    // 1. Tier 0 emits structured machine-executable `AutoPatch`es for every diagnostic!
+    let rep = acp::analyze_source(broken).expect("analyze broken");
+    assert!(rep.tier0.has_errors());
+    assert!(
+        rep.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CONCURRENT_SEND_REQUIRES_TAKE" && !d.auto_patches.is_empty()),
+        "expected AutoPatch on CONCURRENT_SEND_REQUIRES_TAKE: {:?}",
+        rep.tier0.diagnostics
+    );
+    assert!(
+        rep.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "IMMUTABLE_MUTATION" && !d.auto_patches.is_empty()),
+        "expected AutoPatch on IMMUTABLE_MUTATION: {:?}",
+        rep.tier0.diagnostics
+    );
+    assert!(
+        rep.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MVS_BORROW_ESCAPE_RETURN" && !d.auto_patches.is_empty()),
+        "expected AutoPatch on MVS_BORROW_ESCAPE_RETURN: {:?}",
+        rep.tier0.diagnostics
+    );
+    let check_json = acp::render_check_json(&rep);
+    assert!(check_json.contains("\"auto_patches\""));
+
+    // 2. Single-round deterministic repair -> 0 remaining Tier 0 errors!
+    let patched = axiom::superopt::apply_diagnostic_patches(broken).expect("apply patches");
+    assert!(
+        patched.original_errors >= 3 && patched.applied_patches.len() >= 3 && patched.clean,
+        "expected 1-round zero-error repair: orig={}, applied={}, rem={}\npatched:\n{}",
+        patched.original_errors,
+        patched.applied_patches.len(),
+        patched.remaining_errors,
+        patched.patched_source
+    );
+    let patch_json = axiom::superopt::render_autopatch_json(&patched);
+    assert!(patch_json.contains("\"clean\": true"));
+}
+
+#[test]
+fn v30_spec_first_repo_map_and_z3_verified_auto_superoptimizer_tournament() {
+    // 1. Spec-First Whole-Repo Semantic Index across `examples/`
+    let idx = axiom::superopt::build_repo_spec_index(Path::new("examples"))
+        .expect("build_repo_spec_index on examples/");
+    assert!(
+        idx.files_indexed >= 10 && idx.total_functions >= 30,
+        "expected >=10 example files & >=30 fns, got {} / {}",
+        idx.files_indexed,
+        idx.total_functions
+    );
+    assert!(
+        idx.token_savings_pct >= 50.0 && idx.spec_bytes < idx.raw_bytes,
+        "expected >=50% token savings from stripping bodies, got {:.1}%",
+        idx.token_savings_pct
+    );
+    assert!(
+        idx.index_markdown.contains("module ") && !idx.index_markdown.contains("batch.push("),
+        "repo-map must include module/fn specs and strip bodies"
+    );
+    let idx_json = axiom::superopt::render_repo_spec_json(&idx);
+    assert!(idx_json.contains("\"token_savings_pct\""));
+
+    // 2. Z3-Verified Auto-Superoptimizer & Live Bare-Metal JIT Microbenchmark Tournament!
+    let src = r#"module v30_superopt_demo
+
+fn tri_sum(n: u64) -> u64
+    requires { n <= 50000 }
+    ensures |r| { 2 * r + n == n * n }
+{
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n
+        invariant { i <= n && 2 * s + i == i * i }
+        decreases { n - i }
+    {
+        s += i;
+        i += 1;
+    }
+    s
+}
+
+fn mix_step(acc: u64, x: u64, salt: u64) -> u64 {
+    let k: u64 = (x * 131 + salt) ^ (acc >> 3);
+    (acc ^ k) + (x & 15) + 1
+}
+
+fn hot_mix(n: u64, salt: u64) -> u64
+    requires { n <= 50000 }
+{
+    let mut acc: u64 = 17;
+    for i in 0..n {
+        acc = mix_step(acc, i, salt);
+    }
+    acc
+}
+"#;
+    let srep = axiom::superopt::superoptimize_source(src).expect("superoptimize_source");
+    assert!(
+        srep.functions.len() >= 2,
+        "expected >=2 superoptimized functions, got {}",
+        srep.functions.len()
+    );
+    let tri = srep
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "tri_sum")
+        .expect("tri_sum result");
+    assert!(
+        tri.z3_proven_equivalent && tri.closed_form_synthesized >= 1 && tri.speedup_x > 10.0,
+        "expected Z3-proven O(1) closed-form speedup on tri_sum: {:?}",
+        tri
+    );
+    let hot = srep
+        .functions
+        .iter()
+        .find(|f| f.fn_name == "hot_mix")
+        .expect("hot_mix result");
+    assert!(
+        hot.ssa_fns_inlined >= 1
+            && hot.ssa_direct_fns >= 1
+            && hot.ssa_loops_unrolled >= 1
+            && hot.speedup_x > 10.0,
+        "expected SSA-direct 4x unrolled JIT speedup on hot_mix: {:?}",
+        hot
+    );
+    let sjson = axiom::superopt::render_superopt_json(&srep);
+    assert!(sjson.contains("\"z3_proven_equivalent\": true"));
+}
+
+#[test]
+fn v30_full_apex_singularity_showcase_end_to_end() {
+    let showcase = include_str!("../examples/v30_apex_singularity.ax");
+    let rep = acp::analyze_source(showcase).expect("analyze v30 showcase");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v30 showcase Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let tri_verif = rep
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == "tri_sum")
+        .expect("tri_sum Z3 verif");
+    assert_eq!(
+        tri_verif.status,
+        VerifyStatus::Proven,
+        "tri_sum must be Z3 Proven: {:?}",
+        tri_verif
+    );
+
+    let m = parse_module(showcase).expect("parse v30 showcase");
+
+    // 1. All embedded `test` blocks pass
+    for it in &m.items {
+        if let axiom::ast::Item::Test(t) = it {
+            let mut interp = Interpreter::new(&m, 30);
+            interp
+                .run_test(t)
+                .unwrap_or_else(|e| panic!("v30 test '{}' failed: {}", t.name, e.display()));
+        }
+    }
+
+    // 2. Compute exact expected value from pure Interpreter components + 20-iter pthread pipeline (sum_{k=0..19}(3k+4) = 650)
+    let mut interp = Interpreter::new(&m, 30);
+    let hot = interp
+        .call_fn(
+            "apex_compute",
+            &mut [
+                axiom::runtime::Value::U64(1000),
+                axiom::runtime::Value::U64(11),
+            ],
+        )
+        .expect("interp apex_compute")
+        .as_i128()
+        .expect("u64") as u64;
+    let expected: u64 = (hot % 100_000) + 4950 + 650 + 1_000_000;
+
+    // 3. LLVM Native binary execution (with real OS pthreads + zero-leak check!)
+    let bin = std::env::temp_dir().join("axiom_v30_showcase_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v30 showcase");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v30 showcase");
+    assert!(run.status.success());
+    let expected_line = format!("[Axiom Native] {}", expected);
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains(&expected_line),
+        "expected {} from v30 showcase LLVM:\n{}",
+        expected_line,
+        String::from_utf8_lossy(&run.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 4. Zero-LLVM Native JIT (both x86_64 codegen check + live native ARM64/x86_64 execution!)
+    let x64_jit = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v30 showcase");
+    assert!(
+        x64_jit.ssa_direct_fns >= 1 && x64_jit.ssa_loops_unrolled >= 1,
+        "expected x86_64 SSA-direct + 4x unrolling on v30 showcase"
+    );
+    let jit_res = jit_run_native(&m).expect("jit_run_native v30 showcase");
+    assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(expected));
+    assert!(
+        jit_res.ssa_direct_fns >= 1 && jit_res.ssa_loops_unrolled >= 1,
+        "expected native JIT SSA-direct + 4x unrolling on v30 showcase"
+    );
+}

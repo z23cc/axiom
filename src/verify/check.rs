@@ -2,6 +2,19 @@ use crate::ast::*;
 use crate::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Machine-executable auto-patch emitted directly by the Tier 0 compiler alongside a diagnostic.
+/// Allows AI coding agents (or `apply_diagnostic_patches`) to fix ownership, mutability,
+/// and effect errors in 1 deterministic round with 0 guesswork.
+#[derive(Debug, Clone)]
+pub struct AutoPatch {
+    pub op: String, // "replace_in_line" | "replace_in_fn" | "replace_in_fn_sig" | "insert_effect" | "add_impl_stub"
+    pub fn_name: String,
+    pub line: usize,
+    pub find: String,
+    pub replace: String,
+    pub description: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
     pub code: String,
@@ -11,6 +24,7 @@ pub struct Diagnostic {
     pub col: usize,
     pub message: String,
     pub suggestions: Vec<String>,
+    pub auto_patches: Vec<AutoPatch>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +109,7 @@ pub fn check_module(m: &Module) -> CheckResult {
                 res.diagnostics.push(Diagnostic {
                     code: "TRAIT_BOUND_NOT_SATISFIED".into(),
                     severity: "ERROR".into(),
-                    symbol: ob.caller_fn,
+                    symbol: ob.caller_fn.clone(),
                     line: ob.span.line,
                     col: ob.span.col,
                     message: format!(
@@ -106,6 +120,20 @@ pub fn check_module(m: &Module) -> CheckResult {
                         "add `impl {} for {} {{ ... }}`",
                         ob.required_trait, raw_name
                     )],
+                    auto_patches: vec![AutoPatch {
+                        op: "add_impl_stub".into(),
+                        fn_name: ob.caller_fn,
+                        line: ob.span.line,
+                        find: String::new(),
+                        replace: format!(
+                            "impl {} for {} {{\n    // implement required methods\n}}",
+                            ob.required_trait, raw_name
+                        ),
+                        description: format!(
+                            "add `impl {} for {}` implementation block",
+                            ob.required_trait, raw_name
+                        ),
+                    }],
                 });
             }
         }
@@ -299,6 +327,7 @@ impl Checker {
     }
 
     fn error(&mut self, code: &str, sym: &str, span: Span, msg: String, suggestions: Vec<String>) {
+        let auto_patches = derive_auto_patches(code, sym, span.line, &msg, &suggestions);
         self.diagnostics.push(Diagnostic {
             code: code.into(),
             severity: "ERROR".into(),
@@ -307,6 +336,7 @@ impl Checker {
             col: span.col,
             message: msg,
             suggestions,
+            auto_patches,
         });
     }
 
@@ -4790,4 +4820,182 @@ fn block_always_terminates(b: &Block) -> bool {
         }
     }
     false
+}
+
+/// Derive machine-executable `AutoPatch` instructions directly from Tier 0 diagnostics
+/// so AI coding agents (and `apply_diagnostic_patches`) can repair code in 1 deterministic round.
+fn derive_auto_patches(
+    code: &str,
+    sym: &str,
+    line: usize,
+    msg: &str,
+    suggestions: &[String],
+) -> Vec<AutoPatch> {
+    let mut out = Vec::new();
+    match code {
+        "CONCURRENT_SEND_REQUIRES_TAKE" => {
+            if let Some(sug) = suggestions.first() {
+                if let Some(pos) = sug.find(".send(take ") {
+                    let ch = &sug[..pos];
+                    let var = sug[pos + ".send(take ".len()..].trim_end_matches(')');
+                    out.push(AutoPatch {
+                        op: "replace_in_line".into(),
+                        fn_name: sym.into(),
+                        line,
+                        find: format!("{}.send({})", ch, var),
+                        replace: sug.clone(),
+                        description: format!(
+                            "transfer ownership of '{}' into channel '{}' with `take`",
+                            var, ch
+                        ),
+                    });
+                }
+            }
+        }
+        "IMMUTABLE_MUTATION" | "MVS_IMMUTABLE_WRITE" => {
+            let mut handled = false;
+            for sug in suggestions {
+                if let Some(idx) = sug.find("change parameter signature to `mut ") {
+                    let rest = &sug[idx + "change parameter signature to `mut ".len()..];
+                    if let Some(end) = rest.find('`') {
+                        let inner = &rest[..end];
+                        out.push(AutoPatch {
+                            op: "replace_in_fn_sig".into(),
+                            fn_name: sym.into(),
+                            line,
+                            find: inner.to_string(),
+                            replace: format!("mut {}", inner),
+                            description: format!("mark parameter `{}` mutable", inner),
+                        });
+                        handled = true;
+                        break;
+                    }
+                }
+                if let Some(idx) = sug.find("let mut ") {
+                    let rest = &sug[idx + "let mut ".len()..];
+                    let var: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !var.is_empty() {
+                        out.push(AutoPatch {
+                            op: "replace_in_fn".into(),
+                            fn_name: sym.into(),
+                            line,
+                            find: format!("let {}", var),
+                            replace: format!("let mut {}", var),
+                            description: format!(
+                                "make binding `{}` mutable (`let mut {}`)",
+                                var, var
+                            ),
+                        });
+                        handled = true;
+                        break;
+                    }
+                }
+            }
+            if !handled {
+                if let Some(var) = extract_single_quoted(msg) {
+                    out.push(AutoPatch {
+                        op: "replace_in_fn".into(),
+                        fn_name: sym.into(),
+                        line,
+                        find: format!("let {}", var),
+                        replace: format!("let mut {}", var),
+                        description: format!("make binding `{}` mutable", var),
+                    });
+                }
+            }
+        }
+        "MVS_BORROW_ESCAPE_RETURN" | "MVS_MOVE_FROM_BORROW" => {
+            for sug in suggestions {
+                if let Some(idx) = sug.find("`take ") {
+                    let rest = &sug[idx + "`take ".len()..];
+                    if let Some(end) = rest.find('`') {
+                        let inner = &rest[..end];
+                        out.push(AutoPatch {
+                            op: "replace_in_fn_sig".into(),
+                            fn_name: sym.into(),
+                            line,
+                            find: inner.to_string(),
+                            replace: format!("take {}", inner),
+                            description: format!(
+                                "transfer ownership in signature (`take {}`)",
+                                inner
+                            ),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        "MVS_MISSING_MUT" => {
+            for sug in suggestions {
+                if let Some(idx) = sug.find("`mut ") {
+                    let rest = &sug[idx + "`mut ".len()..];
+                    if let Some(end) = rest.find('`') {
+                        let expr = &rest[..end];
+                        out.push(AutoPatch {
+                            op: "replace_in_line".into(),
+                            fn_name: sym.into(),
+                            line,
+                            find: expr.to_string(),
+                            replace: format!("mut {}", expr),
+                            description: format!("pass `{}` explicitly as `mut {}`", expr, expr),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        "AFFINE_MISSING_TAKE" => {
+            for sug in suggestions {
+                if let Some(idx) = sug.find("`take ") {
+                    let rest = &sug[idx + "`take ".len()..];
+                    if let Some(end) = rest.find('`') {
+                        let expr = &rest[..end];
+                        out.push(AutoPatch {
+                            op: "replace_in_line".into(),
+                            fn_name: sym.into(),
+                            line,
+                            find: expr.to_string(),
+                            replace: format!("take {}", expr),
+                            description: format!("pass `{}` explicitly as `take {}`", expr, expr),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        "UNDECLARED_EFFECT" => {
+            if let Some(idx) = msg.find("requires effect '") {
+                let rest = &msg[idx + "requires effect '".len()..];
+                if let Some(end) = rest.find('\'') {
+                    let eff = &rest[..end];
+                    out.push(AutoPatch {
+                        op: "insert_effect".into(),
+                        fn_name: sym.into(),
+                        line,
+                        find: String::new(),
+                        replace: eff.to_string(),
+                        description: format!("declare `uses {{ {} }}` on `{}`", eff, sym),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn extract_single_quoted(s: &str) -> Option<&str> {
+    let start = s.find('\'')?;
+    let rest = &s[start + 1..];
+    let end = rest.find('\'')?;
+    let token = &rest[..end];
+    if !token.is_empty() && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Some(token)
+    } else {
+        None
+    }
 }

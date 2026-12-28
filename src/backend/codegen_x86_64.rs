@@ -34,6 +34,8 @@ pub struct X86FastBuildResult {
     pub simd_loops_vectorized: usize,
     pub regalloc_reused_regs: usize,
     pub stack_spills_avoided: usize,
+    pub ssa_direct_fns: usize,
+    pub ssa_loops_unrolled: usize,
 }
 
 #[derive(Debug)]
@@ -48,6 +50,8 @@ pub struct X86JitCompiled {
     pub simd_loops_vectorized: usize,
     pub regalloc_reused_regs: usize,
     pub stack_spills_avoided: usize,
+    pub ssa_direct_fns: usize,
+    pub ssa_loops_unrolled: usize,
 }
 
 type X86StructSlotBinding = (String, Vec<(String, usize, ValKind)>);
@@ -255,6 +259,8 @@ struct X86Emitter {
     simd_loops_vectorized: usize,
     regalloc_reused_regs: usize,
     stack_spills_avoided: usize,
+    ssa_direct_fns: usize,
+    ssa_loops_unrolled: usize,
     cur_fn_regalloc: HashMap<String, usize>,
 
     // Per-function state
@@ -380,6 +386,8 @@ impl X86Emitter {
             simd_loops_vectorized: 0,
             regalloc_reused_regs: 0,
             stack_spills_avoided: 0,
+            ssa_direct_fns: 0,
+            ssa_loops_unrolled: 0,
             cur_fn_regalloc: HashMap::new(),
             cur_fn_name: String::new(),
             cur_fn_body_start: 0,
@@ -2515,7 +2523,7 @@ impl X86Emitter {
         }
     }
 
-    fn emit_function(&mut self, f: &FnDef) -> Result<(), String> {
+    fn emit_function(&mut self, f: &FnDef, module: &Module) -> Result<(), String> {
         let flat_params: usize = f
             .params
             .iter()
@@ -2529,6 +2537,25 @@ impl X86Emitter {
         }
         let f_off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), f_off);
+
+        // v3.0 SSA-Direct Register-Allocated x86_64 Machine Codegen (with 4× Loop Unrolling!)
+        if !f.memo && !x86_fn_is_self_recursive(f) && !x86_fn_has_direct_simd_loop(f) {
+            if let Some(ssa_fn) = crate::opt::ssa::build_verified_ssa_fn_for_codegen(f, module) {
+                if let Some(ssa_code) =
+                    crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64(&ssa_fn)
+                {
+                    self.code.extend_from_slice(&ssa_code.bytes);
+                    for (rel, callee) in ssa_code.call_patches {
+                        self.call_patches.push((f_off + rel, callee));
+                    }
+                    self.ssa_direct_fns += 1;
+                    self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+                    self.regalloc_reused_regs += ssa_code.reused_regs;
+                    self.stack_spills_avoided += ssa_code.spills_avoided;
+                    return Ok(());
+                }
+            }
+        }
 
         let naive_max_slot =
             flat_params + count_slots_block(&f.body, &self.struct_defs, &self.payload_enums);
@@ -3357,7 +3384,7 @@ pub fn compile_to_x86_64_fast(
             if !f.type_params.is_empty() {
                 continue;
             }
-            emitter.emit_function(f)?;
+            emitter.emit_function(f, &m)?;
         }
     }
 
@@ -3379,6 +3406,8 @@ pub fn compile_to_x86_64_fast(
         simd_loops_vectorized: emitter.simd_loops_vectorized,
         regalloc_reused_regs: emitter.regalloc_reused_regs,
         stack_spills_avoided: emitter.stack_spills_avoided,
+        ssa_direct_fns: emitter.ssa_direct_fns,
+        ssa_loops_unrolled: emitter.ssa_loops_unrolled,
     })
 }
 
@@ -3412,7 +3441,7 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
             if !f.type_params.is_empty() {
                 continue;
             }
-            emitter.emit_function(f)?;
+            emitter.emit_function(f, &m)?;
         }
     }
     emitter.finalize()?;
@@ -3428,6 +3457,8 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
         simd_loops_vectorized: emitter.simd_loops_vectorized,
         regalloc_reused_regs: emitter.regalloc_reused_regs,
         stack_spills_avoided: emitter.stack_spills_avoided,
+        ssa_direct_fns: emitter.ssa_direct_fns,
+        ssa_loops_unrolled: emitter.ssa_loops_unrolled,
     })
 }
 
@@ -3509,6 +3540,8 @@ pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
         simd_loops_vectorized: compiled.simd_loops_vectorized,
         regalloc_reused_regs: compiled.regalloc_reused_regs,
         stack_spills_avoided: compiled.stack_spills_avoided,
+        ssa_direct_fns: compiled.ssa_direct_fns,
+        ssa_loops_unrolled: compiled.ssa_loops_unrolled,
     })
 }
 
@@ -3554,4 +3587,73 @@ fn x86_expr_is_pure_simd_lane(e: &Expr, acc_name: &str) -> bool {
 
 fn x86_expr_has_non_trivial_op(e: &Expr) -> bool {
     matches!(e, Expr::Binary { .. } | Expr::Unary { .. })
+}
+
+fn x86_fn_is_self_recursive(f: &FnDef) -> bool {
+    fn blk_calls(b: &Block, name: &str) -> bool {
+        b.stmts.iter().any(|s| stmt_calls(s, name))
+            || b.tail.as_deref().is_some_and(|e| expr_calls(e, name))
+    }
+    fn stmt_calls(s: &Stmt, name: &str) -> bool {
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt { expr: value, .. } => expr_calls(value, name),
+            Stmt::Return { value: Some(v), .. } => expr_calls(v, name),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                expr_calls(cond, name)
+                    || blk_calls(then_blk, name)
+                    || else_blk.as_ref().is_some_and(|e| blk_calls(e, name))
+            }
+            Stmt::While { cond, body, .. } => expr_calls(cond, name) || blk_calls(body, name),
+            Stmt::ForRange {
+                start, end, body, ..
+            } => expr_calls(start, name) || expr_calls(end, name) || blk_calls(body, name),
+            _ => false,
+        }
+    }
+    fn expr_calls(e: &Expr, name: &str) -> bool {
+        match e {
+            Expr::Call { callee, args, .. } => {
+                callee == name || args.iter().any(|a| expr_calls(&a.expr, name))
+            }
+            Expr::Unary { expr, .. } => expr_calls(expr, name),
+            Expr::Binary { lhs, rhs, .. } => expr_calls(lhs, name) || expr_calls(rhs, name),
+            Expr::MethodCall { args, .. } => args.iter().any(|a| expr_calls(&a.expr, name)),
+            _ => false,
+        }
+    }
+    blk_calls(&f.body, &f.name)
+}
+
+fn x86_fn_has_direct_simd_loop(f: &FnDef) -> bool {
+    f.body.stmts.iter().any(|s| {
+        if let Stmt::ForRange { body, .. } = s {
+            body.stmts.len() == 1
+                && body.tail.is_none()
+                && matches!(
+                    &body.stmts[0],
+                    Stmt::Assign {
+                        target: LValue::Var(acc, _),
+                        op: AssignOp::Assign,
+                        value: Expr::Binary {
+                            op: BinOp::BitXor | BinOp::Add,
+                            lhs,
+                            rhs,
+                            ..
+                        },
+                        ..
+                    } if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc)
+                        && x86_expr_is_pure_simd_lane(rhs, acc)
+                        && x86_expr_has_non_trivial_op(rhs)
+                )
+        } else {
+            false
+        }
+    })
 }

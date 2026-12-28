@@ -12,10 +12,11 @@ pub mod verify;
 
 // Ergonomic flat re-exports so internal modules and tests stay concise.
 pub use ai::{
-    acp, autofix, bindgen, cert, fuzzer, lsp, migrate, oracle, patch, ship, studio, synth,
+    acp, autofix, bindgen, cert, fuzzer, lsp, migrate, oracle, patch, ship, studio, superopt, synth,
 };
 pub use backend::{
-    codegen_arm64, codegen_llvm, codegen_metal, codegen_wasm, codegen_x86_64, jit_rt, tier_split,
+    codegen_arm64, codegen_llvm, codegen_metal, codegen_ssa_arm64, codegen_ssa_x86_64,
+    codegen_wasm, codegen_x86_64, inc_jit, jit_rt, tier_split,
 };
 pub use bench::compare as compare_bench;
 pub use frontend::{ast, fmt, lexer, parser, workspace};

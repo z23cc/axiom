@@ -2,8 +2,11 @@
 pub mod codegen_arm64;
 pub mod codegen_llvm;
 pub mod codegen_metal;
+pub mod codegen_ssa_arm64;
+pub mod codegen_ssa_x86_64;
 pub mod codegen_wasm;
 pub mod codegen_x86_64;
+pub mod inc_jit;
 pub mod jit_rt;
 pub mod regalloc;
 pub mod tier_split;

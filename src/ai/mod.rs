@@ -10,4 +10,5 @@ pub mod oracle;
 pub mod patch;
 pub mod ship;
 pub mod studio;
+pub mod superopt;
 pub mod synth;

@@ -71,7 +71,11 @@ pub fn diff_verify_modules(old_src: &str, new_src: &str) -> Result<DiffVerifyRep
         parse_module(old_src).map_err(|e| format!("old module parse error: {}", e.message))?;
     let new_raw =
         parse_module(new_src).map_err(|e| format!("new module parse error: {}", e.message))?;
+    Ok(diff_verify_parsed(&old_raw, &new_raw))
+}
 
+/// Compare two already-parsed Axiom modules directly with Z3 (`∀x: old(x) == new(x)` + Axiom Lock).
+pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyReport {
     let mut old_opt = old_raw.clone();
     let mut new_opt = new_raw.clone();
     let _ = specialize_module(&mut old_opt);
@@ -165,12 +169,12 @@ pub fn diff_verify_modules(old_src: &str, new_src: &str) -> Result<DiffVerifyRep
             .iter()
             .all(|r| r.status == DiffStatus::Equivalent && r.contract_preserved);
 
-    Ok(DiffVerifyReport {
-        old_module: old_raw.name,
-        new_module: new_raw.name,
+    DiffVerifyReport {
+        old_module: old_raw.name.clone(),
+        new_module: new_raw.name.clone(),
         functions: results,
         all_equivalent,
-    })
+    }
 }
 
 fn prove_fn_pair_equivalence(old_f: &FnDef, new_f: &FnDef) -> FnDiffResult {
@@ -425,35 +429,34 @@ fn encode_pure_stmts(
                 let ev = encode_pure_stmts(rest, tail, &cur)?;
                 Some(format!("(ite {} {} {})", c, tv, ev))
             } else if let Some(eb) = else_blk {
-                let tv = encode_pure_block(then_blk, &cur)?;
-                let ev = encode_pure_block(eb, &cur)?;
-                Some(format!("(ite {} {} {})", c, tv, ev))
+                let e_has_ret = eb.stmts.iter().any(|s| matches!(s, Stmt::Return { .. }));
+                if then_blk.tail.is_some() || eb.tail.is_some() || t_has_ret || e_has_ret {
+                    let tv = encode_pure_block(then_blk, &cur)?;
+                    let ev = encode_pure_block(eb, &cur)?;
+                    Some(format!("(ite {} {} {})", c, tv, ev))
+                } else {
+                    // Statement-form `if c { stmts } else { stmts }` (e.g., SSA-rebuilt branches!)
+                    let then_env = apply_pure_branch_stmts(&then_blk.stmts, &cur)?;
+                    let else_env = apply_pure_branch_stmts(&eb.stmts, &cur)?;
+                    let mut merged = cur.clone();
+                    let all_keys: BTreeSet<String> =
+                        then_env.keys().chain(else_env.keys()).cloned().collect();
+                    for k in all_keys {
+                        match (then_env.get(&k), else_env.get(&k)) {
+                            (Some(vt), Some(ve)) if vt != ve => {
+                                merged.insert(k, format!("(ite {} {} {})", c, vt, ve));
+                            }
+                            (Some(vt), Some(_)) => {
+                                merged.insert(k, vt.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    encode_pure_stmts(rest, tail, &merged)
+                }
             } else {
                 // Single-branch assignment update (e.g., `if n > 0 { acc += closed_form; }`)
-                let mut then_env = cur.clone();
-                for s in &then_blk.stmts {
-                    match s {
-                        Stmt::Assign {
-                            target: LValue::Var(n, _),
-                            op,
-                            value,
-                            ..
-                        } => {
-                            let rhs = encode_pure_expr(value, &then_env)?;
-                            let nv = match op {
-                                AssignOp::Assign => rhs,
-                                AssignOp::AddAssign => format!("(+ {} {})", then_env.get(n)?, rhs),
-                                AssignOp::SubAssign => format!("(- {} {})", then_env.get(n)?, rhs),
-                            };
-                            then_env.insert(n.clone(), nv);
-                        }
-                        Stmt::Let { name, value, .. } => {
-                            let v = encode_pure_expr(value, &then_env)?;
-                            then_env.insert(name.clone(), v);
-                        }
-                        _ => return None,
-                    }
-                }
+                let then_env = apply_pure_branch_stmts(&then_blk.stmts, &cur)?;
                 let mut merged = cur.clone();
                 for (k, v_then) in &then_env {
                     if let Some(v_else) = cur.get(k) {
@@ -467,6 +470,37 @@ fn encode_pure_stmts(
         }
         _ => None,
     }
+}
+
+fn apply_pure_branch_stmts(
+    stmts: &[Stmt],
+    init: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
+    let mut env = init.clone();
+    for s in stmts {
+        match s {
+            Stmt::Assign {
+                target: LValue::Var(n, _),
+                op,
+                value,
+                ..
+            } => {
+                let rhs = encode_pure_expr(value, &env)?;
+                let nv = match op {
+                    AssignOp::Assign => rhs,
+                    AssignOp::AddAssign => format!("(+ {} {})", env.get(n)?, rhs),
+                    AssignOp::SubAssign => format!("(- {} {})", env.get(n)?, rhs),
+                };
+                env.insert(n.clone(), nv);
+            }
+            Stmt::Let { name, value, .. } => {
+                let v = encode_pure_expr(value, &env)?;
+                env.insert(name.clone(), v);
+            }
+            _ => return None,
+        }
+    }
+    Some(env)
 }
 
 fn encode_pure_expr(e: &Expr, env: &BTreeMap<String, String>) -> Option<String> {

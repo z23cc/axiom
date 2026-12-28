@@ -41,6 +41,8 @@ pub struct Arm64FastBuildResult {
     pub simd_loops_vectorized: usize,
     pub regalloc_reused_regs: usize,
     pub stack_spills_avoided: usize,
+    pub ssa_direct_fns: usize,
+    pub ssa_loops_unrolled: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +78,8 @@ pub struct Arm64JitResult {
     pub simd_loops_vectorized: usize,
     pub regalloc_reused_regs: usize,
     pub stack_spills_avoided: usize,
+    pub ssa_direct_fns: usize,
+    pub ssa_loops_unrolled: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,10 +125,12 @@ struct CachedFnCode {
     simd_loops: u32,
     regalloc_reused: u32,
     spills_avoided: u32,
+    ssa_direct: bool,
+    ssa_loops_unrolled: u32,
 }
 
 fn fn_cache_disk_path() -> PathBuf {
-    std::env::temp_dir().join("axiom_v20_a64_fn_cache.bin")
+    std::env::temp_dir().join("axiom_v30b_a64_fn_cache.bin")
 }
 
 fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
@@ -132,7 +138,7 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
     let Ok(bytes) = fs::read(fn_cache_disk_path()) else {
         return map;
     };
-    if bytes.len() < 8 || &bytes[0..8] != b"AXMC20\0\0" {
+    if bytes.len() < 8 || &bytes[0..8] != b"AXMC31\0\0" {
         return map;
     }
     let mut pos = 8usize;
@@ -228,6 +234,9 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
         let Some(spills_avoided) = read_u32(&bytes, &mut pos) else {
             break;
         };
+        let Some(ssa_loops_unrolled) = read_u32(&bytes, &mut pos) else {
+            break;
+        };
         map.insert(
             key,
             CachedFnCode {
@@ -241,6 +250,8 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
                 simd_loops,
                 regalloc_reused,
                 spills_avoided,
+                ssa_direct: (flags & 8) != 0,
+                ssa_loops_unrolled,
             },
         );
     }
@@ -253,12 +264,13 @@ fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
     let needs_header = fs::metadata(&path).map(|m| m.len() < 8).unwrap_or(true);
     let mut rec = Vec::with_capacity(64 + entry.words.len() * 4);
     if needs_header {
-        rec.extend_from_slice(b"AXMC20\0\0");
+        rec.extend_from_slice(b"AXMC31\0\0");
     }
     rec.extend_from_slice(key);
     let flags = u8::from(entry.needs_print_u64)
         | (u8::from(entry.needs_print_i64) << 1)
-        | (u8::from(entry.needs_print_f64) << 2);
+        | (u8::from(entry.needs_print_f64) << 2)
+        | (u8::from(entry.ssa_direct) << 3);
     rec.push(flags);
     put_u32le(&mut rec, entry.words.len() as u32);
     for &w in &entry.words {
@@ -283,6 +295,7 @@ fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
     put_u32le(&mut rec, entry.simd_loops);
     put_u32le(&mut rec, entry.regalloc_reused);
     put_u32le(&mut rec, entry.spills_avoided);
+    put_u32le(&mut rec, entry.ssa_loops_unrolled);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(&rec);
     }
@@ -1017,6 +1030,8 @@ struct Arm64Emitter {
     simd_loops_vectorized: usize,
     regalloc_reused_regs: usize,
     stack_spills_avoided: usize,
+    ssa_direct_fns: usize,
+    ssa_loops_unrolled: usize,
     cur_fn_regalloc: HashMap<String, usize>,
 
     needs_print_u64: bool,
@@ -1147,6 +1162,8 @@ impl Arm64Emitter {
             simd_loops_vectorized: 0,
             regalloc_reused_regs: 0,
             stack_spills_avoided: 0,
+            ssa_direct_fns: 0,
+            ssa_loops_unrolled: 0,
             cur_fn_regalloc: HashMap::new(),
             needs_print_u64: false,
             needs_print_i64: false,
@@ -3980,7 +3997,7 @@ impl Arm64Emitter {
         sha256_bytes(s.as_bytes())
     }
 
-    fn emit_function(&mut self, f: &FnDef) -> Result<(), String> {
+    fn emit_function(&mut self, f: &FnDef, module: &Module) -> Result<(), String> {
         let param_slots: usize = f
             .params
             .iter()
@@ -4037,7 +4054,51 @@ impl Arm64Emitter {
                     self.simd_loops_vectorized += hit.simd_loops as usize;
                     self.regalloc_reused_regs += hit.regalloc_reused as usize;
                     self.stack_spills_avoided += hit.spills_avoided as usize;
+                    if hit.ssa_direct {
+                        self.ssa_direct_fns += 1;
+                    }
+                    self.ssa_loops_unrolled += hit.ssa_loops_unrolled as usize;
                     self.fn_cache_hits += 1;
+                    return Ok(());
+                }
+            }
+        }
+
+        // v3.0 SSA-Direct 3-Operand Register ARM64 Codegen (with 4× Hardware Loop Unrolling!)
+        // Bypass AST stack-pushing completely for verified pure scalar SSA functions!
+        if memo_idx.is_none() && !fn_is_self_recursive(f) && !fn_has_direct_simd_loop(f) {
+            if let Some(ssa_fn) = crate::opt::ssa::build_verified_ssa_fn_for_codegen(f, module) {
+                if let Some(ssa_code) =
+                    crate::backend::codegen_ssa_arm64::emit_ssa_fn_arm64(&ssa_fn)
+                {
+                    self.words.extend_from_slice(&ssa_code.words);
+                    for (rel, callee) in &ssa_code.call_patches {
+                        self.call_patches.push((f_off + *rel, callee.clone()));
+                    }
+                    self.ssa_direct_fns += 1;
+                    self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+                    self.regalloc_reused_regs += ssa_code.reused_regs;
+                    self.stack_spills_avoided += ssa_code.spills_avoided;
+                    if use_fn_cache {
+                        let entry = CachedFnCode {
+                            words: ssa_code.words,
+                            call_patches: ssa_code.call_patches,
+                            adrp_patches: Vec::new(),
+                            str_patches: Vec::new(),
+                            needs_print_u64: false,
+                            needs_print_i64: false,
+                            needs_print_f64: false,
+                            simd_loops: 0,
+                            regalloc_reused: ssa_code.reused_regs as u32,
+                            spills_avoided: ssa_code.spills_avoided as u32,
+                            ssa_direct: true,
+                            ssa_loops_unrolled: ssa_code.loops_unrolled as u32,
+                        };
+                        if let Ok(mut cache_w) = fn_mc_cache().write() {
+                            cache_w.insert(cache_key, entry.clone());
+                        }
+                        append_fn_cache_to_disk(&cache_key, &entry);
+                    }
                     return Ok(());
                 }
             }
@@ -4301,6 +4362,8 @@ impl Arm64Emitter {
             simd_loops: (self.simd_loops_vectorized - simd_start) as u32,
             regalloc_reused: fn_regalloc_reused as u32,
             spills_avoided: fn_spills_avoided as u32,
+            ssa_direct: false,
+            ssa_loops_unrolled: 0,
         };
         if use_fn_cache && self.fn_addr_patches.len() == fn_addr_start {
             if let Ok(mut cache_w) = fn_mc_cache().write() {
@@ -4611,7 +4674,7 @@ pub fn compile_to_arm64_fast(
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
     let opt_stats = optimize_module(&mut m);
-    let inlined_calls = inline_small_leaf_fns(&mut m);
+    let inlined_calls = opt_stats.ssa_fns_inlined + inline_small_leaf_fns(&mut m);
 
     let mut emitter = Arm64Emitter::new(&m)?;
 
@@ -4632,7 +4695,7 @@ pub fn compile_to_arm64_fast(
             if !f.type_params.is_empty() {
                 continue;
             }
-            emitter.emit_function(f)?;
+            emitter.emit_function(f, &m)?;
         }
     }
 
@@ -4664,6 +4727,8 @@ pub fn compile_to_arm64_fast(
         simd_loops_vectorized: emitter.simd_loops_vectorized,
         regalloc_reused_regs: emitter.regalloc_reused_regs,
         stack_spills_avoided: emitter.stack_spills_avoided,
+        ssa_direct_fns: emitter.ssa_direct_fns,
+        ssa_loops_unrolled: emitter.ssa_loops_unrolled,
     })
 }
 
@@ -4682,6 +4747,8 @@ pub struct Arm64JitCompiled {
     pub simd_loops_vectorized: usize,
     pub regalloc_reused_regs: usize,
     pub stack_spills_avoided: usize,
+    pub ssa_direct_fns: usize,
+    pub ssa_loops_unrolled: usize,
 }
 
 /// Compile an Axiom module into raw in-memory AArch64 machine code with C-ABI entry stub
@@ -4691,7 +4758,7 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
     let opt_stats = optimize_module(&mut m);
-    let inlined_calls = inline_small_leaf_fns(&mut m);
+    let inlined_calls = opt_stats.ssa_fns_inlined + inline_small_leaf_fns(&mut m);
 
     let mut emitter = Arm64Emitter::new(&m)?;
     emitter.jit_mode = true;
@@ -4716,7 +4783,7 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
             if !f.type_params.is_empty() {
                 continue;
             }
-            emitter.emit_function(f)?;
+            emitter.emit_function(f, &m)?;
         }
     }
     emitter.finalize_code()?;
@@ -4734,6 +4801,8 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
         simd_loops_vectorized: emitter.simd_loops_vectorized,
         regalloc_reused_regs: emitter.regalloc_reused_regs,
         stack_spills_avoided: emitter.stack_spills_avoided,
+        ssa_direct_fns: emitter.ssa_direct_fns,
+        ssa_loops_unrolled: emitter.ssa_loops_unrolled,
     })
 }
 
@@ -4869,6 +4938,8 @@ pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
         simd_loops_vectorized: compiled.simd_loops_vectorized,
         regalloc_reused_regs: compiled.regalloc_reused_regs,
         stack_spills_avoided: compiled.stack_spills_avoided,
+        ssa_direct_fns: compiled.ssa_direct_fns,
+        ssa_loops_unrolled: compiled.ssa_loops_unrolled,
     })
 }
 
@@ -4994,4 +5065,73 @@ fn expr_is_pure_simd_lane(e: &Expr, acc_name: &str) -> bool {
 
 fn expr_has_non_trivial_op(e: &Expr) -> bool {
     matches!(e, Expr::Binary { .. } | Expr::Unary { .. })
+}
+
+fn fn_is_self_recursive(f: &FnDef) -> bool {
+    fn blk_calls(b: &Block, name: &str) -> bool {
+        b.stmts.iter().any(|s| stmt_calls(s, name))
+            || b.tail.as_deref().is_some_and(|e| expr_calls(e, name))
+    }
+    fn stmt_calls(s: &Stmt, name: &str) -> bool {
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt { expr: value, .. } => expr_calls(value, name),
+            Stmt::Return { value: Some(v), .. } => expr_calls(v, name),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                expr_calls(cond, name)
+                    || blk_calls(then_blk, name)
+                    || else_blk.as_ref().is_some_and(|e| blk_calls(e, name))
+            }
+            Stmt::While { cond, body, .. } => expr_calls(cond, name) || blk_calls(body, name),
+            Stmt::ForRange {
+                start, end, body, ..
+            } => expr_calls(start, name) || expr_calls(end, name) || blk_calls(body, name),
+            _ => false,
+        }
+    }
+    fn expr_calls(e: &Expr, name: &str) -> bool {
+        match e {
+            Expr::Call { callee, args, .. } => {
+                callee == name || args.iter().any(|a| expr_calls(&a.expr, name))
+            }
+            Expr::Unary { expr, .. } => expr_calls(expr, name),
+            Expr::Binary { lhs, rhs, .. } => expr_calls(lhs, name) || expr_calls(rhs, name),
+            Expr::MethodCall { args, .. } => args.iter().any(|a| expr_calls(&a.expr, name)),
+            _ => false,
+        }
+    }
+    blk_calls(&f.body, &f.name)
+}
+
+fn fn_has_direct_simd_loop(f: &FnDef) -> bool {
+    f.body.stmts.iter().any(|s| {
+        if let Stmt::ForRange { body, .. } = s {
+            body.stmts.len() == 1
+                && body.tail.is_none()
+                && matches!(
+                    &body.stmts[0],
+                    Stmt::Assign {
+                        target: LValue::Var(acc, _),
+                        op: AssignOp::Assign,
+                        value: Expr::Binary {
+                            op: BinOp::BitXor | BinOp::Add,
+                            lhs,
+                            rhs,
+                            ..
+                        },
+                        ..
+                    } if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc)
+                        && expr_is_pure_simd_lane(rhs, acc)
+                        && expr_has_non_trivial_op(rhs)
+                )
+        } else {
+            false
+        }
+    })
 }

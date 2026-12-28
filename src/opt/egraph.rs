@@ -23,6 +23,7 @@ pub struct OptStats {
     pub translation_validations_proven: usize,
     pub copies_propagated: usize,
     pub dead_lets_eliminated: usize,
+    pub ssa_fns_inlined: usize,
     pub ssa_functions_lowered: usize,
     pub ssa_phis_inserted: usize,
     pub ssa_constants_folded: usize,
@@ -748,6 +749,7 @@ pub fn optimize_module(m: &mut Module) -> OptStats {
 
     // Phase 2: True SSA Middle-End IR Unified Optimizer (Dominators -> Minimal Phi -> SCCP -> GVN -> LICM -> SSA Bounds Elision -> DCE -> Verify)
     let ssa_stats = crate::opt::ssa::optimize_module_ssa(m);
+    stats.ssa_fns_inlined = ssa_stats.fns_inlined;
     stats.ssa_functions_lowered = ssa_stats.functions_lowered;
     stats.ssa_phis_inserted = ssa_stats.phis_inserted;
     stats.ssa_constants_folded = ssa_stats.constants_folded;
