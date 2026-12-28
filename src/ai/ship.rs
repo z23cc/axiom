@@ -527,6 +527,9 @@ fn analyze_modules_impact(
         name: "workspace".into(),
         imports: Vec::new(),
         items: Vec::new(),
+        public_symbols: BTreeSet::new(),
+        private_symbols: BTreeSet::new(),
+        visibility_violations: Vec::new(),
     };
     let mut sym_file: BTreeMap<String, String> = BTreeMap::new();
     let mut sym_has_contract: BTreeSet<String> = BTreeSet::new();

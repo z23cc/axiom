@@ -30,6 +30,30 @@ pub fn merge_namespaced_modules(
         mod_defs.insert(mname.clone(), syms);
     }
 
+    // 1b. Determine private symbols per module (`priv` OR non-`pub` when module opts into `pub` exports!)
+    let mut mod_private: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut sym_owner: BTreeMap<String, String> = BTreeMap::new();
+    for (mname, (_, _, m)) in files {
+        let mut privs = m.private_symbols.clone();
+        if !m.public_symbols.is_empty() {
+            if let Some(defs) = mod_defs.get(mname) {
+                for sym in defs {
+                    if !m.public_symbols.contains(sym) {
+                        privs.insert(sym.clone());
+                    }
+                }
+            }
+        }
+        mod_private.insert(mname.clone(), privs);
+        if let Some(defs) = mod_defs.get(mname) {
+            for sym in defs {
+                if def_count.get(sym).copied().unwrap_or(0) == 1 {
+                    sym_owner.insert(sym.clone(), mname.clone());
+                }
+            }
+        }
+    }
+
     // 2. Build canonical resolution map: (module_name, sym) -> merged_name.
     //    - If `def_count[sym] == 1`: keep `sym` unmangled; `mod::sym` -> `sym`.
     //    - If `def_count[sym] > 1`:
@@ -65,8 +89,18 @@ pub fn merge_namespaced_modules(
         }
     }
 
+    let mut visibility_violations = Vec::new();
     for mname in ordered_mods {
         let (_, _, orig_mod) = &files[mname];
+        let local_defs = mod_defs.get(mname).cloned().unwrap_or_default();
+        check_module_visibility(
+            mname,
+            &orig_mod.items,
+            &local_defs,
+            &mod_private,
+            &sym_owner,
+            &mut visibility_violations,
+        );
         let mut cloned = orig_mod.clone();
         let local_map = per_mod_local_map.get(mname).cloned().unwrap_or_default();
         rewrite_module_items(&mut cloned.items, &local_map, &global_qual_map);
@@ -82,6 +116,190 @@ pub fn merge_namespaced_modules(
         name: entry.to_string(),
         imports: Vec::new(),
         items,
+        public_symbols: BTreeSet::new(),
+        private_symbols: BTreeSet::new(),
+        visibility_violations,
+    }
+}
+
+fn check_module_visibility(
+    caller_mod: &str,
+    items: &[Item],
+    local_defs: &BTreeSet<String>,
+    mod_private: &BTreeMap<String, BTreeSet<String>>,
+    sym_owner: &BTreeMap<String, String>,
+    out: &mut Vec<VisibilityViolation>,
+) {
+    let check_ref = |raw: &str, span: Span, out: &mut Vec<VisibilityViolation>| {
+        let base = raw.split('<').next().unwrap_or(raw);
+        if let Some((tmod, sym)) = base.split_once("::") {
+            if tmod != caller_mod && mod_private.get(tmod).is_some_and(|ps| ps.contains(sym)) {
+                out.push(VisibilityViolation {
+                    caller_module: caller_mod.to_string(),
+                    target_module: tmod.to_string(),
+                    symbol: sym.to_string(),
+                    span,
+                });
+            }
+        } else if !local_defs.contains(base) {
+            if let Some(owner) = sym_owner.get(base) {
+                if owner != caller_mod && mod_private.get(owner).is_some_and(|ps| ps.contains(base))
+                {
+                    out.push(VisibilityViolation {
+                        caller_module: caller_mod.to_string(),
+                        target_module: owner.clone(),
+                        symbol: base.to_string(),
+                        span,
+                    });
+                }
+            }
+        }
+    };
+
+    fn walk_expr(
+        e: &Expr,
+        check_ref: &impl Fn(&str, Span, &mut Vec<VisibilityViolation>),
+        out: &mut Vec<VisibilityViolation>,
+    ) {
+        match e {
+            Expr::Call { callee, args, span } => {
+                check_ref(callee, *span, out);
+                for a in args {
+                    walk_expr(&a.expr, check_ref, out);
+                }
+            }
+            Expr::StructLit { name, fields, span } => {
+                check_ref(name, *span, out);
+                for (_, v) in fields {
+                    walk_expr(v, check_ref, out);
+                }
+            }
+            Expr::VariantLit {
+                typestate,
+                fields,
+                span,
+                ..
+            } => {
+                check_ref(typestate, *span, out);
+                for (_, v) in fields {
+                    walk_expr(v, check_ref, out);
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                args,
+                span,
+                ..
+            } => {
+                if receiver.contains("::") {
+                    check_ref(receiver, *span, out);
+                }
+                for a in args {
+                    walk_expr(&a.expr, check_ref, out);
+                }
+            }
+            Expr::Var(n, span) if n.contains("::") => check_ref(n, *span, out),
+            Expr::Binary { lhs, rhs, .. } => {
+                walk_expr(lhs, check_ref, out);
+                walk_expr(rhs, check_ref, out);
+            }
+            Expr::Unary { expr, .. }
+            | Expr::FieldAccess { expr, .. }
+            | Expr::Old(expr, _)
+            | Expr::Declassify { expr, .. }
+            | Expr::Sanitize { expr, .. }
+            | Expr::Comptime { expr, .. }
+            | Expr::Try { expr, .. } => walk_expr(expr, check_ref, out),
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                walk_expr(cond, check_ref, out);
+                walk_block(then_blk, check_ref, out);
+                walk_block(else_blk, check_ref, out);
+            }
+            Expr::Closure { body, .. } => walk_expr(body, check_ref, out),
+            Expr::VecLit { elems, .. } => {
+                for el in elems {
+                    walk_expr(el, check_ref, out);
+                }
+            }
+            Expr::FormatStr { parts, .. } => {
+                for p in parts {
+                    if let FormatPart::Expr(ex) = p {
+                        walk_expr(ex, check_ref, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_block(
+        b: &Block,
+        check_ref: &impl Fn(&str, Span, &mut Vec<VisibilityViolation>),
+        out: &mut Vec<VisibilityViolation>,
+    ) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let { value, .. }
+                | Stmt::Assign { value, .. }
+                | Stmt::ExprStmt { expr: value, .. } => walk_expr(value, check_ref, out),
+                Stmt::Return { value: Some(v), .. } => walk_expr(v, check_ref, out),
+                Stmt::If {
+                    cond,
+                    then_blk,
+                    else_blk,
+                    ..
+                } => {
+                    walk_expr(cond, check_ref, out);
+                    walk_block(then_blk, check_ref, out);
+                    if let Some(eb) = else_blk {
+                        walk_block(eb, check_ref, out);
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    walk_expr(cond, check_ref, out);
+                    walk_block(body, check_ref, out);
+                }
+                Stmt::ForRange {
+                    start, end, body, ..
+                }
+                | Stmt::ParFor {
+                    start, end, body, ..
+                } => {
+                    walk_expr(start, check_ref, out);
+                    walk_expr(end, check_ref, out);
+                    walk_block(body, check_ref, out);
+                }
+                Stmt::ForIn { iter, body, .. } => {
+                    walk_expr(iter, check_ref, out);
+                    walk_block(body, check_ref, out);
+                }
+                Stmt::Parallel { body, .. }
+                | Stmt::Spawn { body, .. }
+                | Stmt::Arena { body, .. } => walk_block(body, check_ref, out),
+                _ => {}
+            }
+        }
+        if let Some(ref t) = b.tail {
+            walk_expr(t, check_ref, out);
+        }
+    }
+
+    for it in items {
+        match it {
+            Item::Fn(f) => walk_block(&f.body, &check_ref, out),
+            Item::Test(t) => walk_block(&t.body, &check_ref, out),
+            Item::Impl(im) => {
+                for m in &im.methods {
+                    walk_block(&m.body, &check_ref, out);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

@@ -7,10 +7,21 @@ pub struct Span {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibilityViolation {
+    pub caller_module: String,
+    pub target_module: String,
+    pub symbol: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
     pub name: String,
     pub imports: Vec<String>,
     pub items: Vec<Item>,
+    pub public_symbols: std::collections::BTreeSet<String>,
+    pub private_symbols: std::collections::BTreeSet<String>,
+    pub visibility_violations: Vec<VisibilityViolation>,
 }
 
 #[allow(clippy::large_enum_variant)]

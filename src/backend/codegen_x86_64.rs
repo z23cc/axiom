@@ -36,6 +36,8 @@ pub struct X86FastBuildResult {
     pub stack_spills_avoided: usize,
     pub ssa_direct_fns: usize,
     pub ssa_loops_unrolled: usize,
+    pub ssa_spills_used: usize,
+    pub ssa_f64_ops: usize,
 }
 
 #[derive(Debug)]
@@ -52,6 +54,8 @@ pub struct X86JitCompiled {
     pub stack_spills_avoided: usize,
     pub ssa_direct_fns: usize,
     pub ssa_loops_unrolled: usize,
+    pub ssa_spills_used: usize,
+    pub ssa_f64_ops: usize,
 }
 
 type X86StructSlotBinding = (String, Vec<(String, usize, ValKind)>);
@@ -261,6 +265,8 @@ struct X86Emitter {
     stack_spills_avoided: usize,
     ssa_direct_fns: usize,
     ssa_loops_unrolled: usize,
+    ssa_spills_used: usize,
+    ssa_f64_ops: usize,
     cur_fn_regalloc: HashMap<String, usize>,
 
     // Per-function state
@@ -388,6 +394,8 @@ impl X86Emitter {
             stack_spills_avoided: 0,
             ssa_direct_fns: 0,
             ssa_loops_unrolled: 0,
+            ssa_spills_used: 0,
+            ssa_f64_ops: 0,
             cur_fn_regalloc: HashMap::new(),
             cur_fn_name: String::new(),
             cur_fn_body_start: 0,
@@ -999,7 +1007,11 @@ impl X86Emitter {
             } if receiver == "Ctx" && method == "get_i64" => ValKind::Signed,
             Expr::MethodCall {
                 receiver, method, ..
-            } if (receiver == "Str" && (method == "eq" || method == "contains"))
+            } if (receiver == "Str"
+                && (method == "eq"
+                    || method == "contains"
+                    || method == "starts_with"
+                    || method == "ends_with"))
                 || (receiver == "Fs" && method == "write_text")
                 || (receiver == "Ctx" && method == "get_bool")
                 || (self.tensor_vars.contains(receiver) && method == "save_gguf")
@@ -2550,6 +2562,8 @@ impl X86Emitter {
                     }
                     self.ssa_direct_fns += 1;
                     self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+                    self.ssa_spills_used += ssa_code.spills_used;
+                    self.ssa_f64_ops += ssa_code.f64_ops;
                     self.regalloc_reused_regs += ssa_code.reused_regs;
                     self.stack_spills_avoided += ssa_code.spills_avoided;
                     return Ok(());
@@ -3027,6 +3041,13 @@ impl X86Emitter {
             ("Str", "contains") => self.emit_jit_c_call("axiom_str_contains", &exprs),
             ("Str", "concat") => self.emit_jit_c_call("axiom_str_concat", &exprs),
             ("Str", "to_u64") => self.emit_jit_c_call("axiom_str_to_u64", &exprs),
+            ("Str", "slice") => self.emit_jit_c_call("axiom_str_slice", &exprs),
+            ("Str", "trim") => self.emit_jit_c_call("axiom_str_trim", &exprs),
+            ("Str", "starts_with") => self.emit_jit_c_call("axiom_str_starts_with", &exprs),
+            ("Str", "ends_with") => self.emit_jit_c_call("axiom_str_ends_with", &exprs),
+            ("Str", "replace") => self.emit_jit_c_call("axiom_str_replace", &exprs),
+            ("Time", "now_ms") => self.emit_jit_c_call("axiom_time_now_ms", &exprs),
+            ("Time", "now_ns") => self.emit_jit_c_call("axiom_time_now_ns", &exprs),
             ("Fs", "read_text") => self.emit_jit_c_call("axiom_fs_read_text", &exprs),
             ("Fs", "write_text") => self.emit_jit_c_call("axiom_fs_write_text", &exprs),
             ("Json", "get_u64") => self.emit_jit_c_call("axiom_json_get_u64", &exprs),
@@ -3220,6 +3241,7 @@ impl X86Emitter {
                     "route" => "axiom_http_router_route",
                     "route_method" => "axiom_http_router_route_method",
                     "serve" => "axiom_http_router_serve",
+                    "serve_async" => "axiom_http_router_serve_async",
                     "__drop" => "axiom_http_router_drop",
                     _ => {
                         return Err(format!(
@@ -3408,6 +3430,8 @@ pub fn compile_to_x86_64_fast(
         stack_spills_avoided: emitter.stack_spills_avoided,
         ssa_direct_fns: emitter.ssa_direct_fns,
         ssa_loops_unrolled: emitter.ssa_loops_unrolled,
+        ssa_spills_used: emitter.ssa_spills_used,
+        ssa_f64_ops: emitter.ssa_f64_ops,
     })
 }
 
@@ -3459,6 +3483,8 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
         stack_spills_avoided: emitter.stack_spills_avoided,
         ssa_direct_fns: emitter.ssa_direct_fns,
         ssa_loops_unrolled: emitter.ssa_loops_unrolled,
+        ssa_spills_used: emitter.ssa_spills_used,
+        ssa_f64_ops: emitter.ssa_f64_ops,
     })
 }
 
@@ -3542,6 +3568,8 @@ pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
         stack_spills_avoided: compiled.stack_spills_avoided,
         ssa_direct_fns: compiled.ssa_direct_fns,
         ssa_loops_unrolled: compiled.ssa_loops_unrolled,
+        ssa_spills_used: compiled.ssa_spills_used,
+        ssa_f64_ops: compiled.ssa_f64_ops,
     })
 }
 

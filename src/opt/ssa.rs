@@ -418,16 +418,172 @@ pub fn optimize_module_ssa(m: &mut Module) -> SsaOptStats {
 /// Build and optimize a single verified `SsaFn` ready for SSA-Direct native machine codegen
 /// (`codegen_ssa_arm64` / `codegen_ssa_x86_64`).
 pub fn build_verified_ssa_fn_for_codegen(f: &FnDef, m: &Module) -> Option<SsaFn> {
-    if !f.type_params.is_empty() || f.tier == Tier::Gpu || f.memo || !is_fn_ssa_eligible(f) {
+    if !f.type_params.is_empty() || f.tier == Tier::Gpu || f.memo {
+        return None;
+    }
+    let mut f_copy = f.clone();
+    desugar_if_exprs_block(&mut f_copy.body, &f_copy.ret_ty, &mut 0);
+    if !is_fn_ssa_eligible(&f_copy) {
         return None;
     }
     let fn_sigs = collect_fn_sigs(m);
-    let mut ssa_fn = build_ssa_fn(f, &fn_sigs)?;
+    let mut ssa_fn = build_ssa_fn(&f_copy, &fn_sigs)?;
     ssa_fn.run_pipeline();
     if ssa_fn.verify_ssa().is_ok() {
         Some(ssa_fn)
     } else {
         None
+    }
+}
+
+fn default_zero_for_ty(ty: Option<&TypeExpr>, span: Span) -> Expr {
+    match ty {
+        Some(TypeExpr::F64) => Expr::FloatLit(0.0f64.to_bits(), span),
+        Some(TypeExpr::Bool) => Expr::BoolLit(false, span),
+        _ => Expr::IntLit(0, span),
+    }
+}
+
+fn desugar_if_exprs_block(blk: &mut Block, tail_ty: &TypeExpr, counter: &mut usize) {
+    let mut new_stmts = Vec::with_capacity(blk.stmts.len());
+    for mut s in std::mem::take(&mut blk.stmts) {
+        match s {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                value:
+                    Expr::IfExpr {
+                        cond,
+                        mut then_blk,
+                        mut else_blk,
+                        span: ispan,
+                    },
+                span,
+            } => {
+                desugar_if_exprs_block(
+                    &mut then_blk,
+                    ty.as_ref().unwrap_or(&TypeExpr::U64),
+                    counter,
+                );
+                desugar_if_exprs_block(
+                    &mut else_blk,
+                    ty.as_ref().unwrap_or(&TypeExpr::U64),
+                    counter,
+                );
+                if let (Some(tt), Some(et)) = (then_blk.tail.take(), else_blk.tail.take()) {
+                    let init_v = default_zero_for_ty(ty.as_ref(), span);
+                    new_stmts.push(Stmt::Let {
+                        mutable: true,
+                        name: name.clone(),
+                        ty,
+                        value: init_v,
+                        span,
+                    });
+                    then_blk.stmts.push(Stmt::Assign {
+                        target: LValue::Var(name.clone(), ispan),
+                        op: AssignOp::Assign,
+                        value: *tt,
+                        span: ispan,
+                    });
+                    else_blk.stmts.push(Stmt::Assign {
+                        target: LValue::Var(name, ispan),
+                        op: AssignOp::Assign,
+                        value: *et,
+                        span: ispan,
+                    });
+                    let _ = mutable;
+                    new_stmts.push(Stmt::If {
+                        cond: *cond,
+                        then_blk,
+                        else_blk: Some(else_blk),
+                        span: ispan,
+                    });
+                    continue;
+                }
+                // Put back if non-tail
+                new_stmts.push(Stmt::Let {
+                    mutable,
+                    name,
+                    ty,
+                    value: Expr::IfExpr {
+                        cond,
+                        then_blk,
+                        else_blk,
+                        span: ispan,
+                    },
+                    span,
+                });
+            }
+            Stmt::If {
+                ref mut then_blk,
+                ref mut else_blk,
+                ..
+            } => {
+                desugar_if_exprs_block(then_blk, &TypeExpr::Unit, counter);
+                if let Some(eb) = else_blk {
+                    desugar_if_exprs_block(eb, &TypeExpr::Unit, counter);
+                }
+                new_stmts.push(s);
+            }
+            Stmt::While { ref mut body, .. } | Stmt::ForRange { ref mut body, .. } => {
+                desugar_if_exprs_block(body, &TypeExpr::Unit, counter);
+                new_stmts.push(s);
+            }
+            other => new_stmts.push(other),
+        }
+    }
+    blk.stmts = new_stmts;
+    if let Some(tail_box) = blk.tail.take() {
+        if let Expr::IfExpr {
+            cond,
+            mut then_blk,
+            mut else_blk,
+            span: ispan,
+        } = *tail_box
+        {
+            desugar_if_exprs_block(&mut then_blk, tail_ty, counter);
+            desugar_if_exprs_block(&mut else_blk, tail_ty, counter);
+            if let (Some(tt), Some(et)) = (then_blk.tail.take(), else_blk.tail.take()) {
+                *counter += 1;
+                let tmp = format!("__ssa_if_tail_{}", *counter);
+                blk.stmts.push(Stmt::Let {
+                    mutable: true,
+                    name: tmp.clone(),
+                    ty: Some(tail_ty.clone()),
+                    value: default_zero_for_ty(Some(tail_ty), ispan),
+                    span: ispan,
+                });
+                then_blk.stmts.push(Stmt::Assign {
+                    target: LValue::Var(tmp.clone(), ispan),
+                    op: AssignOp::Assign,
+                    value: *tt,
+                    span: ispan,
+                });
+                else_blk.stmts.push(Stmt::Assign {
+                    target: LValue::Var(tmp.clone(), ispan),
+                    op: AssignOp::Assign,
+                    value: *et,
+                    span: ispan,
+                });
+                blk.stmts.push(Stmt::If {
+                    cond: *cond,
+                    then_blk,
+                    else_blk: Some(else_blk),
+                    span: ispan,
+                });
+                blk.tail = Some(Box::new(Expr::Var(tmp, ispan)));
+                return;
+            }
+            blk.tail = Some(Box::new(Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                span: ispan,
+            }));
+        } else {
+            blk.tail = Some(tail_box);
+        }
     }
 }
 
@@ -790,6 +946,7 @@ fn expr_is_ssa_eligible(e: &Expr) -> bool {
                     | "Fs"
                     | "Json"
                     | "Str"
+                    | "Time"
                     | "Map"
                     | "StrMap"
                     | "Channel"

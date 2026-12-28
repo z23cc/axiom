@@ -7023,3 +7023,440 @@ fn v30_full_apex_singularity_showcase_end_to_end() {
         "expected native JIT SSA-direct + 4x unrolling on v30 showcase"
     );
 }
+
+// ============================================================================
+// Axiom v3.1.0 "Ironclad SSA & Production Foundation" E2E Test Suite
+// ============================================================================
+
+#[test]
+fn v31_ssa_direct_register_spilling_30_live_locals_and_f64_4x_unroll_arm64_x86_llvm() {
+    let mut src = String::from(
+        "module v31_spill_f64_test\n\n\
+        fn spill_30(seed: u64, n: u64) -> u64 {\n",
+    );
+    for i in 0..28u64 {
+        src.push_str(&format!(
+            "    let mut v{}: u64 = ((seed + {}) * 13) & 65535;\n",
+            i,
+            i * 3 + 1
+        ));
+    }
+    src.push_str(
+        "    for i in 0..n {\n\
+             let t: u64 = ((v0 ^ v15) + i * 5) & 65535;\n\
+             v0 = (v0 + t) & 1048575;\n\
+             v27 = (v27 ^ (t + 7)) & 1048575;\n\
+         }\n\
+         let mut sum: u64 = 0;\n",
+    );
+    for i in 0..28u64 {
+        src.push_str(&format!("    sum = sum + v{};\n", i));
+    }
+    src.push_str(
+        "    sum\n\
+        }\n\n\
+        fn f64_loop_4x(n: u64, init: f64) -> f64 {\n\
+            let mut acc: f64 = init;\n\
+            for i in 0..n {\n\
+                acc = acc * 0.5 + 1.25;\n\
+            }\n\
+            let bonus: f64 = if acc > 2.0 { 0.5 } else { -0.5 };\n\
+            acc + bonus\n\
+        }\n\n\
+        fn main() -> u64 {\n\
+            let a: u64 = spill_30(77, 13);\n\
+            let f1: f64 = f64_loop_4x(16, 0.25);\n\
+            let f2: f64 = f64_loop_4x(3, 0.25);\n\
+            let fp_ok: u64 = if f1 > 2.999 && f1 < 3.001 && f2 > 2.6 && f2 < 2.8 { 100000 } else { 0 };\n\
+            a + fp_ok\n\
+        }\n",
+    );
+
+    let m = parse_module(&src).expect("parse v31_spill_f64_test");
+    let mut interp = Interpreter::new(&m, 31);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp v31_spill_f64")
+        .as_i128()
+        .unwrap() as u64;
+    assert!(expected > 100_000);
+
+    // 1. Both ARM64 and x86_64 MUST handle 28 simultaneously live locals via Poletto-Sarkar spilling
+    //    AND compile `f64_loop_4x` directly via SSA-Direct IEEE-754 f64 + 4× unrolling!
+    let a64 = axiom::codegen_arm64::compile_to_arm64_jit_words(&m).expect("ARM64 spill+f64");
+    assert!(
+        a64.ssa_direct_fns >= 3
+            && a64.ssa_spills_used >= 8
+            && a64.ssa_f64_ops >= 4
+            && a64.ssa_loops_unrolled >= 1,
+        "expected ARM64 SSA-direct spill + f64 + 4x unroll: direct={}, spills={}, f64_ops={}, unroll={}",
+        a64.ssa_direct_fns,
+        a64.ssa_spills_used,
+        a64.ssa_f64_ops,
+        a64.ssa_loops_unrolled
+    );
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 spill+f64");
+    assert!(
+        x64.ssa_direct_fns >= 3
+            && x64.ssa_spills_used >= 15
+            && x64.ssa_f64_ops >= 4
+            && x64.ssa_loops_unrolled >= 1,
+        "expected x86_64 SSA-direct spill + f64 + 4x unroll: direct={}, spills={}, f64_ops={}, unroll={}",
+        x64.ssa_direct_fns,
+        x64.ssa_spills_used,
+        x64.ssa_f64_ops,
+        x64.ssa_loops_unrolled
+    );
+
+    // 2. Live Native JIT bit-exact parity!
+    let jit = jit_run_native(&m).expect("jit_run_native v31_spill_f64");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    // 3. LLVM Native binary bit-exact parity!
+    let bin = std::env::temp_dir().join("axiom_v31_spill_f64_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("LLVM v31_spill_f64");
+    let out = Command::new(&built.bin_path).output().expect("exec LLVM");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&exp_line),
+        "expected {} in LLVM output:\n{}",
+        exp_line,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v31_zero_miscompilation_differential_compiler_fuzzer_200_programs() {
+    let rep = axiom::diff_fuzz::run_differential_fuzz(200, 0x0310_0A10);
+    assert!(
+        rep.all_clean(),
+        "differential compiler fuzzer found divergences:\n{}",
+        axiom::diff_fuzz::render_diff_fuzz_human(&rep)
+    );
+    assert!(
+        rep.ssa_direct_arm64_fns >= 400
+            && rep.ssa_direct_x86_fns >= 400
+            && rep.spilled_arm64_slots >= 500
+            && rep.spilled_x86_slots >= 1000
+            && rep.unrolled_loops_verified >= 60
+            && rep.f64_ops_verified >= 1000,
+        "expected comprehensive stress coverage: {:?}",
+        rep
+    );
+    let j = axiom::diff_fuzz::render_diff_fuzz_json(&rep);
+    assert!(j.contains("\"all_clean\": true") && j.contains("\"programs_passed\": 200"));
+}
+
+#[test]
+fn v31_module_pub_priv_visibility_enforcement_and_multi_package_axiom_toml_deps() {
+    let base = std::env::temp_dir().join(format!("axiom_v31_pkg_ws_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let math_dir = base.join("mathpkg").join("src");
+    let app_dir = base.join("app");
+    std::fs::create_dir_all(&math_dir).expect("mkdir mathpkg/src");
+    std::fs::create_dir_all(&app_dir).expect("mkdir app");
+
+    // External dependency package `mathpkg` with explicit `pub` and `priv` encapsulation!
+    std::fs::write(
+        math_dir.join("lib.ax"),
+        r#"module mathpkg
+
+priv fn secret_bias(x: u64) -> u64 {
+    x + 17
+}
+
+fn unexported_helper(x: u64) -> u64 {
+    x * 2
+}
+
+pub fn public_score(x: u64) -> u64 {
+    secret_bias(unexported_helper(x))
+}
+"#,
+    )
+    .expect("write mathpkg/src/lib.ax");
+
+    // Consumer `app/axiom.toml` declares `[dependencies]` pointing to `../mathpkg`!
+    std::fs::write(
+        app_dir.join("axiom.toml"),
+        "[package]\nname = \"app\"\nversion = \"3.1.0\"\n\n[dependencies]\nmathpkg = { path = \"../mathpkg\" }\n",
+    )
+    .expect("write app/axiom.toml");
+
+    // 1. Valid consumer calling `pub fn mathpkg::public_score` -> compiles & runs cleanly!
+    let ok_app = app_dir.join("main.ax");
+    std::fs::write(
+        &ok_app,
+        "module app\nimport mathpkg;\n\npub fn main() -> u64 {\n    mathpkg::public_score(25)\n}\n",
+    )
+    .expect("write app/main.ax");
+
+    let ws_ok = axiom::workspace::load_workspace(&ok_app).expect("load multi-package workspace");
+    let rep_ok = acp::analyze_module(&ws_ok.merged);
+    assert!(
+        !rep_ok.tier0.has_errors(),
+        "valid pub dep call had Tier 0 errors: {:?}",
+        rep_ok.tier0.diagnostics
+    );
+    let mut interp = Interpreter::new(&ws_ok.merged, 31);
+    assert_eq!(
+        interp
+            .call_fn("main", &mut [])
+            .expect("interp ok")
+            .as_i128(),
+        Some(67) // 25 * 2 + 17
+    );
+    let jit_ok = jit_run_native(&ws_ok.merged).expect("jit multi-package app");
+    assert_eq!(jit_ok.value, axiom::codegen_arm64::JitValue::U64(67));
+
+    // 2. Illegal consumer accessing `priv fn secret_bias` AND unexported `unexported_helper` -> REJECTED!
+    let bad_app = app_dir.join("bad_main.ax");
+    std::fs::write(
+        &bad_app,
+        "module bad_app\nimport mathpkg;\n\nfn main() -> u64 {\n    mathpkg::secret_bias(1) + mathpkg::unexported_helper(2)\n}\n",
+    )
+    .expect("write bad_main.ax");
+
+    let ws_bad = axiom::workspace::load_workspace(&bad_app).expect("load bad workspace");
+    let rep_bad = acp::analyze_module(&ws_bad.merged);
+    let priv_errs: Vec<_> = rep_bad
+        .tier0
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "PRIVATE_SYMBOL_ACCESS")
+        .collect();
+    assert_eq!(
+        priv_errs.len(),
+        2,
+        "expected 2 PRIVATE_SYMBOL_ACCESS errors (secret_bias + unexported_helper), got {:?}",
+        rep_bad.tier0.diagnostics
+    );
+    assert!(
+        priv_errs.iter().all(|d| !d.auto_patches.is_empty()),
+        "expected executable AutoPatch on PRIVATE_SYMBOL_ACCESS diagnostics"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v31_first_class_capturing_closures_zero_cost_monomorphized_across_all_backends() {
+    let src = r#"module v31_closures_test
+
+fn run_closures(scale: u64, bias: u64, x: u64) -> u64 {
+    let linear = |v| v * scale + bias;
+    let combine = |a, b| linear(a) + b * 3;
+    let zero_arg = || scale + bias;
+    combine(x, 4) + zero_arg()
+}
+
+fn run_f64_closure(gain: f64, x: f64) -> f64 {
+    let amp = |v| v * gain + 0.5;
+    amp(x)
+}
+
+fn main() -> u64 {
+    let r1: u64 = run_closures(7, 5, 10); // (10*7+5) + 12 + (7+5) = 99
+    let f1: f64 = run_f64_closure(2.5, 4.0); // 10.5
+    let ok: u64 = if f1 > 10.49 && f1 < 10.51 { 1000 } else { 0 };
+    r1 + ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v31_closures_test");
+    assert!(
+        !rep.tier0.has_errors(),
+        "capturing closures Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v31_closures_test");
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 31);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(1099)
+    );
+
+    // 2. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v31_closures_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("LLVM v31_closures");
+    let out = Command::new(&built.bin_path).output().expect("exec LLVM");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("[Axiom Native] 1099"));
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Both x86_64 and Native JIT (zero-cost monomorphized + SSA inlined!)
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v31_closures");
+    assert!(x64.ssa_direct_fns >= 2);
+    let jit = jit_run_native(&m).expect("jit_run_native v31_closures");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(1099));
+}
+
+#[test]
+fn v31_kqueue_epoll_nonblocking_async_http_reactor_and_production_str_time_stdlib() {
+    let src = r#"module v31_async_http_stdlib
+
+fn handle_sq(param: str, _body: str) -> str {
+    let n: u64 = Str.to_u64(param);
+    f"sq={n * n}"
+}
+
+fn main() -> u64 uses { Net } {
+    let t0: u64 = Time.now_ms();
+    let trimmed: str = Str.trim("  hello-axiom-v31  ");
+    let sliced: str = Str.slice(trimmed, 6, 11);
+    let replaced: str = Str.replace(trimmed, "-", "_");
+    let s_ok: u64 = if Str.starts_with(trimmed, "hello")
+        && Str.ends_with(trimmed, "v31")
+        && Str.eq(sliced, "axiom")
+        && Str.eq(replaced, "hello_axiom_v31")
+    {
+        100
+    } else {
+        0
+    };
+
+    let router = HttpRouter.new();
+    router.route_fn("GET", "/sq/:n", handle_sq);
+    router.route_method("POST", "/ping", "pong=:body");
+    let port: u64 = router.serve_async(0);
+
+    let mut hits: u64 = 0;
+    for k in 1..11 {
+        let path: str = f"/sq/{k}";
+        let resp: str = sanitize(Net.http_get("127.0.0.1", port, path));
+        let exp: str = f"sq={k * k}";
+        if Str.eq(resp, exp) {
+            hits = hits + 1;
+        }
+    }
+    let post_resp: str = sanitize(Net.http_post("127.0.0.1", port, "/ping", "reactor_ok"));
+    let p_ok: u64 = if Str.eq(post_resp, "pong=reactor_ok") { 200 } else { 0 };
+    let t1: u64 = Time.now_ms();
+    let t_ok: u64 = if t1 >= t0 { 10 } else { 0 };
+    s_ok + hits + p_ok + t_ok
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v31_async_http_stdlib");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v31_async_http_stdlib Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(src).expect("parse v31_async_http_stdlib");
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 31);
+    assert_eq!(
+        interp.call_fn("main", &mut []).expect("interp").as_i128(),
+        Some(320)
+    );
+
+    // 2. LLVM Native (real OS kqueue on macOS / epoll on Linux!)
+    let bin = std::env::temp_dir().join("axiom_v31_async_http_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("LLVM v31_async_http");
+    let out = Command::new(&built.bin_path).output().expect("exec LLVM");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("[Axiom Native] 320"),
+        "expected [Axiom Native] 320, got:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Zero-LLVM Native JIT (live kqueue/epoll reactor invoking JIT callback!)
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 JIT v31_async_http");
+    assert!(x64.bytes.len() > 128);
+    let jit = jit_run_native(&m).expect("jit_run_native v31_async_http");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(320));
+}
+
+#[test]
+fn v31_axdbg01_source_line_debug_map_and_full_v31_ironclad_showcase() {
+    let showcase = include_str!("../examples/v31_ironclad_production.ax");
+    let rep = acp::analyze_source(showcase).expect("analyze v31 showcase");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v31 showcase Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let m = parse_module(showcase).expect("parse v31 showcase");
+
+    // 1. Embedded `test` blocks pass
+    for it in &m.items {
+        if let axiom::ast::Item::Test(t) = it {
+            let mut interp = Interpreter::new(&m, 31);
+            interp
+                .run_test(t)
+                .unwrap_or_else(|e| panic!("v31 test '{}' failed: {}", t.name, e.display()));
+        }
+    }
+
+    // 2. Exact parity across Interpreter, LLVM Native, and Zero-LLVM Native JIT!
+    let mut interp = Interpreter::new(&m, 31);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp v31 main")
+        .as_i128()
+        .unwrap() as u64;
+    assert!(expected > 6100, "expected >6100, got {}", expected);
+
+    let bin = std::env::temp_dir().join("axiom_v31_showcase_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("LLVM v31 showcase");
+    let out = Command::new(&built.bin_path).output().expect("exec LLVM");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&exp_line),
+        "expected {} in LLVM output:\n{}",
+        exp_line,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    let jit = jit_run_native(&m).expect("jit_run_native v31 showcase");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+    assert!(
+        jit.ssa_spills_used >= 4 && jit.ssa_f64_ops >= 2 && jit.ssa_loops_unrolled >= 1,
+        "expected v31 showcase JIT spilling + f64 + 4x unroll: spills={}, f64={}, unroll={}",
+        jit.ssa_spills_used,
+        jit.ssa_f64_ops,
+        jit.ssa_loops_unrolled
+    );
+
+    // 3. AXDBG01 Source-Line Debug Map embedded in BOTH ARM64 Mach-O & Linux x86_64 ELF64!
+    let dbg_src = "module dbg_demo\nfn alpha(x: u64) -> u64 {\n    let a: u64 = x * 3;\n    a + 1\n}\nfn main() -> u64 {\n    alpha(10)\n}\n";
+    let dm = parse_module(dbg_src).expect("parse dbg_demo");
+    let a64_bin = std::env::temp_dir().join("axiom_v31_dbg_arm64");
+    let a64_res = compile_to_arm64_fast(&dm, &a64_bin).expect("arm64 fast dbg");
+    let dmap =
+        axiom::debug_map::build_debug_map(&dm, "dbg_demo.ax", "arm64", a64_res.insn_count * 4);
+    let embedded_bytes =
+        axiom::debug_map::embed_debug_map_in_binary(&a64_bin, &dmap).expect("embed AXDBG01");
+    assert!(embedded_bytes > 64);
+
+    let parsed_dmap = axiom::debug_map::inspect_debug_binary(&a64_bin).expect("inspect AXDBG01");
+    assert_eq!(parsed_dmap.module_name, "dbg_demo");
+    assert_eq!(parsed_dmap.functions.len(), 2);
+    let alpha_pc = parsed_dmap.functions[0].pc_start + 4;
+    let (resolved_fn, resolved_line) =
+        axiom::debug_map::resolve_pc_to_source(&parsed_dmap, alpha_pc).expect("resolve PC");
+    assert_eq!(resolved_fn.fn_name, "alpha");
+    assert!(resolved_line >= 2);
+
+    // Also verify Linux x86_64 ELF64 AXDBG01 embedding!
+    let x64_bin = std::env::temp_dir().join("axiom_v31_dbg_x64");
+    let x64_res =
+        axiom::codegen_x86_64::compile_to_x86_64_fast(&dm, &x64_bin).expect("x64 fast dbg");
+    let dmap_x64 =
+        axiom::debug_map::build_debug_map(&dm, "dbg_demo.ax", "x86_64", x64_res.code_bytes);
+    axiom::debug_map::embed_debug_map_in_binary(&x64_bin, &dmap_x64).expect("embed x64 AXDBG01");
+    let parsed_x64 = axiom::debug_map::inspect_debug_binary(&x64_bin).expect("inspect x64 AXDBG01");
+    assert_eq!(parsed_x64.arch, "x86_64");
+    assert_eq!(parsed_x64.functions.len(), 2);
+
+    let _ = std::fs::remove_file(&a64_bin);
+    let _ = std::fs::remove_file(&x64_bin);
+}

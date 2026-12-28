@@ -300,6 +300,7 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare void @axiom_http_router_route_method(ptr, ptr, ptr, ptr)\n");
     header.push_str("declare void @axiom_http_router_route_fn(ptr, ptr, ptr, ptr)\n");
     header.push_str("declare i64 @axiom_http_router_serve(ptr, i64)\n");
+    header.push_str("declare i64 @axiom_http_router_serve_async(ptr, i64)\n");
     header.push_str("declare ptr @axiom_u64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_i64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_f64_to_str(double)\n");
@@ -308,6 +309,13 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare i64 @axiom_str_contains(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_str_concat(ptr, ptr)\n");
     header.push_str("declare i64 @axiom_str_to_u64(ptr)\n");
+    header.push_str("declare ptr @axiom_str_slice(ptr, i64, i64)\n");
+    header.push_str("declare ptr @axiom_str_trim(ptr)\n");
+    header.push_str("declare i64 @axiom_str_starts_with(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_str_ends_with(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_str_replace(ptr, ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_time_now_ms()\n");
+    header.push_str("declare i64 @axiom_time_now_ns()\n");
     header.push_str("declare ptr @axiom_fs_read_text(ptr)\n");
     header.push_str("declare i64 @axiom_fs_write_text(ptr, ptr)\n");
     header.push_str("declare i64 @axiom_json_get_u64(ptr, ptr)\n");
@@ -2026,6 +2034,90 @@ impl LlvmCodegen {
                         "  {} = call i64 @axiom_str_to_u64(ptr {})\n",
                         out, s.reg
                     ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Str", "slice") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let st = self.emit_expr(&args[1].expr, env, ir)?;
+                    let en = self.emit_expr(&args[2].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_str_slice(ptr {}, i64 {}, i64 {})\n",
+                        out, s.reg, st.reg, en.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Str,
+                    })
+                }
+                ("Str", "trim") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_str_trim(ptr {})\n",
+                        out, s.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Str,
+                    })
+                }
+                ("Str", "starts_with") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let p = self.emit_expr(&args[1].expr, env, ir)?;
+                    let raw = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_str_starts_with(ptr {}, ptr {})\n  {} = icmp ne i64 {}, 0\n",
+                        raw, s.reg, p.reg, out, raw
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Bool,
+                    })
+                }
+                ("Str", "ends_with") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let p = self.emit_expr(&args[1].expr, env, ir)?;
+                    let raw = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_str_ends_with(ptr {}, ptr {})\n  {} = icmp ne i64 {}, 0\n",
+                        raw, s.reg, p.reg, out, raw
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Bool,
+                    })
+                }
+                ("Str", "replace") => {
+                    let s = self.emit_expr(&args[0].expr, env, ir)?;
+                    let f = self.emit_expr(&args[1].expr, env, ir)?;
+                    let t = self.emit_expr(&args[2].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_str_replace(ptr {}, ptr {}, ptr {})\n",
+                        out, s.reg, f.reg, t.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Str,
+                    })
+                }
+                ("Time", "now_ms") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @axiom_time_now_ms()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Time", "now_ns") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @axiom_time_now_ns()\n", out));
                     Ok(LlvmVal {
                         reg: out,
                         ty: TypeExpr::U64,
@@ -3894,6 +3986,18 @@ impl LlvmCodegen {
                             let out = self.tmp();
                             ir.push_str(&format!(
                                 "  {} = call i64 @axiom_http_router_serve(ptr {}, i64 {})\n",
+                                out, h, port.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "serve_async" => {
+                            let port = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_http_router_serve_async(ptr {}, i64 {})\n",
                                 out, h, port.reg
                             ));
                             Ok(LlvmVal {

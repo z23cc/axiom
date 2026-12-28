@@ -209,6 +209,35 @@ pub fn check_module(m: &Module) -> CheckResult {
         hole_counter: 0,
     };
 
+    for vv in &m.visibility_violations {
+        checker.diagnostics.push(Diagnostic {
+            code: "PRIVATE_SYMBOL_ACCESS".into(),
+            severity: "ERROR".into(),
+            symbol: vv.symbol.clone(),
+            line: vv.span.line,
+            col: vv.span.col,
+            message: format!(
+                "cannot access private symbol '{}::{}' from module '{}'",
+                vv.target_module, vv.symbol, vv.caller_module
+            ),
+            suggestions: vec![format!(
+                "mark `{}` as `pub` in module `{}`",
+                vv.symbol, vv.target_module
+            )],
+            auto_patches: vec![AutoPatch {
+                op: "replace_in_fn_sig".into(),
+                fn_name: vv.symbol.clone(),
+                line: vv.span.line,
+                find: format!("fn {}", vv.symbol),
+                replace: format!("pub fn {}", vv.symbol),
+                description: format!(
+                    "export `{}` publicly as `pub fn {}` in module `{}`",
+                    vv.symbol, vv.symbol, vv.target_module
+                ),
+            }],
+        });
+    }
+
     for item in &m.items {
         match item {
             Item::Fn(f) => checker.check_fn(f),
@@ -1947,6 +1976,57 @@ impl Checker {
                     } else {
                         TypeExpr::Tainted(Box::new(ef.ret_ty))
                     }
+                } else if let Some(cinfo) = env.get(callee).cloned() {
+                    if let TypeExpr::Named(ref cname) = cinfo.ty {
+                        if let Some(inner) = cname
+                            .strip_prefix("__Closure<")
+                            .and_then(|s| s.strip_suffix('>'))
+                        {
+                            if let Some((arity_s, ret_s)) = inner.split_once('|') {
+                                let expected_arity: usize = arity_s.parse().unwrap_or(0);
+                                if args.len() != expected_arity {
+                                    self.error(
+                                        "ARG_COUNT_MISMATCH",
+                                        &f.name,
+                                        *span,
+                                        format!(
+                                            "closure '{}' expects {} argument(s), got {}",
+                                            callee,
+                                            expected_arity,
+                                            args.len()
+                                        ),
+                                        vec![],
+                                    );
+                                }
+                                for a in args {
+                                    self.check_expr(
+                                        &a.expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        None,
+                                        in_contract,
+                                    );
+                                }
+                                return match ret_s {
+                                    "i64" => TypeExpr::I64,
+                                    "f64" => TypeExpr::F64,
+                                    "bool" => TypeExpr::Bool,
+                                    "str" => TypeExpr::Str,
+                                    "unit" => TypeExpr::Unit,
+                                    _ => TypeExpr::U64,
+                                };
+                            }
+                        }
+                    }
+                    self.error(
+                        "UNKNOWN_FUNCTION",
+                        &f.name,
+                        *span,
+                        format!("undefined function '{}'", callee),
+                        vec![],
+                    );
+                    TypeExpr::Unit
                 } else {
                     self.error(
                         "UNKNOWN_FUNCTION",
@@ -2013,10 +2093,17 @@ impl Checker {
                         }
                         match method.as_str() {
                             "len" | "byte_at" | "to_u64" => TypeExpr::U64,
-                            "eq_slice" | "slice_eq" | "eq" | "contains" => TypeExpr::Bool,
-                            "concat" => TypeExpr::Str,
+                            "eq_slice" | "slice_eq" | "eq" | "contains" | "starts_with"
+                            | "ends_with" => TypeExpr::Bool,
+                            "concat" | "slice" | "trim" | "replace" => TypeExpr::Str,
                             _ => TypeExpr::U64,
                         }
+                    }
+                    "Time" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        TypeExpr::U64
                     }
                     "Fs" => {
                         self.require_effect("Fs", f, *span);
@@ -2809,7 +2896,7 @@ impl Checker {
                                 };
                             }
                             if vinfo.ty == TypeExpr::Named("HttpRouter".into()) {
-                                if method == "serve" {
+                                if matches!(method.as_str(), "serve" | "serve_async") {
                                     self.require_effect("Net", f, *span);
                                 }
                                 if method == "route_fn" {
@@ -2901,7 +2988,7 @@ impl Checker {
                                 }
                                 return match method.as_str() {
                                     "route" | "route_method" | "__drop" => TypeExpr::Unit,
-                                    "serve" => TypeExpr::U64,
+                                    "serve" | "serve_async" => TypeExpr::U64,
                                     _ => {
                                         self.error(
                                             "UNKNOWN_METHOD",
@@ -3574,7 +3661,8 @@ impl Checker {
                         },
                     );
                 }
-                self.check_expr(body, f, active_tier, &mut cenv, None, in_contract)
+                let ret_ty = self.check_expr(body, f, active_tier, &mut cenv, None, in_contract);
+                TypeExpr::Named(format!("__Closure<{}|{}>", params.len(), ret_ty.display()))
             }
             Expr::Comptime { expr: inner, .. } => {
                 let pure_fn = FnDef {

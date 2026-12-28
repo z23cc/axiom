@@ -122,11 +122,17 @@ pub fn split_fullstack(m: &Module) -> Result<SplitBundle, String> {
         name: format!("{}_server", m.name),
         imports: Vec::new(),
         items: server_items,
+        public_symbols: std::collections::BTreeSet::new(),
+        private_symbols: std::collections::BTreeSet::new(),
+        visibility_violations: Vec::new(),
     };
     let client_module = Module {
         name: format!("{}_client", m.name),
         imports: Vec::new(),
         items: client_items,
+        public_symbols: std::collections::BTreeSet::new(),
+        private_symbols: std::collections::BTreeSet::new(),
+        visibility_violations: Vec::new(),
     };
 
     let schema_sql = generate_schema_sql(m);

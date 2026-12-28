@@ -26,6 +26,7 @@ pub enum Value {
     TokenizerPtr(usize),
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
+    ClosureVal(Vec<String>, Box<Expr>, BTreeMap<String, Value>),
 }
 
 impl Value {
@@ -64,6 +65,7 @@ impl Value {
                     .collect();
                 format!("{}.{} {{ {} }}", ts, v, parts.join(", "))
             }
+            Value::ClosureVal(ps, _, _) => format!("|{}| <closure>", ps.join(", ")),
         }
     }
 
@@ -978,7 +980,9 @@ impl<'a> Interpreter<'a> {
                 self.handlers.pop();
                 res
             }
-            Expr::Closure { .. } => Ok(Value::Unit),
+            Expr::Closure { params, body, .. } => {
+                Ok(Value::ClosureVal(params.clone(), body.clone(), env.clone()))
+            }
             Expr::Comptime { expr: inner, .. } | Expr::Try { expr: inner, .. } => {
                 self.eval_expr(inner, env, old_env, old_tables)
             }
@@ -1324,6 +1328,17 @@ impl<'a> Interpreter<'a> {
     ) -> Result<Value, RuntimeFault> {
         if (callee == "secret" || callee == "taint") && args.len() == 1 {
             return self.eval_expr(&args[0].expr, env, old_env, old_tables);
+        }
+        if let Some(Value::ClosureVal(cparams, cbody, captured)) = env.get(callee).cloned() {
+            let mut eval_args = Vec::with_capacity(args.len());
+            for a in args {
+                eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+            }
+            let mut cenv = captured;
+            for (p, v) in cparams.into_iter().zip(eval_args) {
+                cenv.insert(p, v);
+            }
+            return self.eval_expr(&cbody, &mut cenv, old_env, old_tables);
         }
         if callee == "assert" && args.len() == 1 {
             let v = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
@@ -1696,6 +1711,61 @@ impl<'a> Interpreter<'a> {
                 };
                 Ok(Value::U64(v))
             }
+            ("Str", "slice") => {
+                let s = match eval_args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let start = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                let end = eval_args.get(2).and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                let bytes = s.as_bytes();
+                let out = if start >= bytes.len() || end <= start {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(&bytes[start..end.min(bytes.len())]).into_owned()
+                };
+                Ok(Value::Str(out))
+            }
+            ("Str", "trim") => {
+                let out = match eval_args.first() {
+                    Some(Value::Str(s)) => s.trim().to_string(),
+                    _ => String::new(),
+                };
+                Ok(Value::Str(out))
+            }
+            ("Str", "starts_with") => {
+                let ok = matches!(
+                    (eval_args.first(), eval_args.get(1)),
+                    (Some(Value::Str(s)), Some(Value::Str(p))) if s.starts_with(p.as_str())
+                );
+                Ok(Value::Bool(ok))
+            }
+            ("Str", "ends_with") => {
+                let ok = matches!(
+                    (eval_args.first(), eval_args.get(1)),
+                    (Some(Value::Str(s)), Some(Value::Str(p))) if s.ends_with(p.as_str())
+                );
+                Ok(Value::Bool(ok))
+            }
+            ("Str", "replace") => {
+                let out = match (eval_args.first(), eval_args.get(1), eval_args.get(2)) {
+                    (Some(Value::Str(s)), Some(Value::Str(from)), Some(Value::Str(to))) => {
+                        if from.is_empty() {
+                            s.clone()
+                        } else {
+                            s.replace(from.as_str(), to.as_str())
+                        }
+                    }
+                    _ => String::new(),
+                };
+                Ok(Value::Str(out))
+            }
+            ("Time", "now_ms") => Ok(Value::U64(unsafe {
+                crate::backend::jit_rt::axiom_time_now_ms()
+            })),
+            ("Time", "now_ns") => Ok(Value::U64(unsafe {
+                crate::backend::jit_rt::axiom_time_now_ns()
+            })),
             ("Fs", "read_text") => {
                 let p = match eval_args.first() {
                     Some(Value::Str(s)) => s.as_str(),
@@ -2856,7 +2926,7 @@ impl<'a> Interpreter<'a> {
                             };
                             Ok(Value::Unit)
                         }
-                        "serve" => {
+                        "serve" | "serve_async" => {
                             let port =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
                             if let Some(fn_routes) = self.router_fn_routes.get(&rp).cloned() {
@@ -2879,7 +2949,11 @@ impl<'a> Interpreter<'a> {
                                 }
                             }
                             Ok(Value::U64(unsafe {
-                                crate::backend::jit_rt::axiom_http_router_serve(p, port)
+                                if method == "serve_async" {
+                                    crate::backend::jit_rt::axiom_http_router_serve_async(p, port)
+                                } else {
+                                    crate::backend::jit_rt::axiom_http_router_serve(p, port)
+                                }
                             }))
                         }
                         "__drop" => {
@@ -3281,7 +3355,7 @@ fn serve_interpreter_dynamic_router(
                     if (rm == "*" || rm == method) && match_http_route_pattern(pat, path).is_some()
                     {
                         resp_status = "200 OK";
-                        resp_body = sbody.clone();
+                        resp_body = sbody.replace(":body", &body);
                         break;
                     }
                 }

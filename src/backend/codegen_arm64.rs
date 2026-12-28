@@ -43,6 +43,8 @@ pub struct Arm64FastBuildResult {
     pub stack_spills_avoided: usize,
     pub ssa_direct_fns: usize,
     pub ssa_loops_unrolled: usize,
+    pub ssa_spills_used: usize,
+    pub ssa_f64_ops: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +82,8 @@ pub struct Arm64JitResult {
     pub stack_spills_avoided: usize,
     pub ssa_direct_fns: usize,
     pub ssa_loops_unrolled: usize,
+    pub ssa_spills_used: usize,
+    pub ssa_f64_ops: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -127,6 +131,8 @@ struct CachedFnCode {
     spills_avoided: u32,
     ssa_direct: bool,
     ssa_loops_unrolled: u32,
+    ssa_spills_used: u32,
+    ssa_f64_ops: u32,
 }
 
 fn fn_cache_disk_path() -> PathBuf {
@@ -138,7 +144,7 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
     let Ok(bytes) = fs::read(fn_cache_disk_path()) else {
         return map;
     };
-    if bytes.len() < 8 || &bytes[0..8] != b"AXMC31\0\0" {
+    if bytes.len() < 8 || &bytes[0..8] != b"AXMC32\0\0" {
         return map;
     }
     let mut pos = 8usize;
@@ -237,6 +243,12 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
         let Some(ssa_loops_unrolled) = read_u32(&bytes, &mut pos) else {
             break;
         };
+        let Some(ssa_spills_used) = read_u32(&bytes, &mut pos) else {
+            break;
+        };
+        let Some(ssa_f64_ops) = read_u32(&bytes, &mut pos) else {
+            break;
+        };
         map.insert(
             key,
             CachedFnCode {
@@ -252,6 +264,8 @@ fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
                 spills_avoided,
                 ssa_direct: (flags & 8) != 0,
                 ssa_loops_unrolled,
+                ssa_spills_used,
+                ssa_f64_ops,
             },
         );
     }
@@ -264,7 +278,7 @@ fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
     let needs_header = fs::metadata(&path).map(|m| m.len() < 8).unwrap_or(true);
     let mut rec = Vec::with_capacity(64 + entry.words.len() * 4);
     if needs_header {
-        rec.extend_from_slice(b"AXMC31\0\0");
+        rec.extend_from_slice(b"AXMC32\0\0");
     }
     rec.extend_from_slice(key);
     let flags = u8::from(entry.needs_print_u64)
@@ -296,6 +310,8 @@ fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
     put_u32le(&mut rec, entry.regalloc_reused);
     put_u32le(&mut rec, entry.spills_avoided);
     put_u32le(&mut rec, entry.ssa_loops_unrolled);
+    put_u32le(&mut rec, entry.ssa_spills_used);
+    put_u32le(&mut rec, entry.ssa_f64_ops);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = f.write_all(&rec);
     }
@@ -1032,6 +1048,8 @@ struct Arm64Emitter {
     stack_spills_avoided: usize,
     ssa_direct_fns: usize,
     ssa_loops_unrolled: usize,
+    ssa_spills_used: usize,
+    ssa_f64_ops: usize,
     cur_fn_regalloc: HashMap<String, usize>,
 
     needs_print_u64: bool,
@@ -1164,6 +1182,8 @@ impl Arm64Emitter {
             stack_spills_avoided: 0,
             ssa_direct_fns: 0,
             ssa_loops_unrolled: 0,
+            ssa_spills_used: 0,
+            ssa_f64_ops: 0,
             cur_fn_regalloc: HashMap::new(),
             needs_print_u64: false,
             needs_print_i64: false,
@@ -1473,7 +1493,11 @@ impl Arm64Emitter {
             } if receiver == "Ctx" && method == "get_i64" => ValKind::Signed,
             Expr::MethodCall {
                 receiver, method, ..
-            } if (receiver == "Str" && (method == "eq" || method == "contains"))
+            } if (receiver == "Str"
+                && (method == "eq"
+                    || method == "contains"
+                    || method == "starts_with"
+                    || method == "ends_with"))
                 || (receiver == "Fs" && method == "write_text")
                 || (receiver == "Ctx" && method == "get_bool")
                 || (self.tensor_vars.contains(receiver) && method == "save_gguf")
@@ -2931,6 +2955,13 @@ impl Arm64Emitter {
             ("Str", "contains") => self.emit_jit_c_call("axiom_str_contains", &exprs),
             ("Str", "concat") => self.emit_jit_c_call("axiom_str_concat", &exprs),
             ("Str", "to_u64") => self.emit_jit_c_call("axiom_str_to_u64", &exprs),
+            ("Str", "slice") => self.emit_jit_c_call("axiom_str_slice", &exprs),
+            ("Str", "trim") => self.emit_jit_c_call("axiom_str_trim", &exprs),
+            ("Str", "starts_with") => self.emit_jit_c_call("axiom_str_starts_with", &exprs),
+            ("Str", "ends_with") => self.emit_jit_c_call("axiom_str_ends_with", &exprs),
+            ("Str", "replace") => self.emit_jit_c_call("axiom_str_replace", &exprs),
+            ("Time", "now_ms") => self.emit_jit_c_call("axiom_time_now_ms", &exprs),
+            ("Time", "now_ns") => self.emit_jit_c_call("axiom_time_now_ns", &exprs),
             ("Fs", "read_text") => self.emit_jit_c_call("axiom_fs_read_text", &exprs),
             ("Fs", "write_text") => self.emit_jit_c_call("axiom_fs_write_text", &exprs),
             ("Json", "get_u64") => self.emit_jit_c_call("axiom_json_get_u64", &exprs),
@@ -3089,6 +3120,7 @@ impl Arm64Emitter {
                     "route" => "axiom_http_router_route",
                     "route_method" => "axiom_http_router_route_method",
                     "serve" => "axiom_http_router_serve",
+                    "serve_async" => "axiom_http_router_serve_async",
                     "__drop" => "axiom_http_router_drop",
                     _ => return Err(format!("unknown HttpRouter method `{}.{}` in --jit", r, m)),
                 };
@@ -3950,6 +3982,9 @@ impl Arm64Emitter {
             name: String::new(),
             imports: Vec::new(),
             items: vec![Item::Fn(f.clone())],
+            public_symbols: BTreeSet::new(),
+            private_symbols: BTreeSet::new(),
+            visibility_violations: Vec::new(),
         }));
         s.push('|');
         for (k, v) in &self.fn_ret_type {
@@ -4058,6 +4093,8 @@ impl Arm64Emitter {
                         self.ssa_direct_fns += 1;
                     }
                     self.ssa_loops_unrolled += hit.ssa_loops_unrolled as usize;
+                    self.ssa_spills_used += hit.ssa_spills_used as usize;
+                    self.ssa_f64_ops += hit.ssa_f64_ops as usize;
                     self.fn_cache_hits += 1;
                     return Ok(());
                 }
@@ -4077,6 +4114,8 @@ impl Arm64Emitter {
                     }
                     self.ssa_direct_fns += 1;
                     self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+                    self.ssa_spills_used += ssa_code.spills_used;
+                    self.ssa_f64_ops += ssa_code.f64_ops;
                     self.regalloc_reused_regs += ssa_code.reused_regs;
                     self.stack_spills_avoided += ssa_code.spills_avoided;
                     if use_fn_cache {
@@ -4093,6 +4132,8 @@ impl Arm64Emitter {
                             spills_avoided: ssa_code.spills_avoided as u32,
                             ssa_direct: true,
                             ssa_loops_unrolled: ssa_code.loops_unrolled as u32,
+                            ssa_spills_used: ssa_code.spills_used as u32,
+                            ssa_f64_ops: ssa_code.f64_ops as u32,
                         };
                         if let Ok(mut cache_w) = fn_mc_cache().write() {
                             cache_w.insert(cache_key, entry.clone());
@@ -4364,6 +4405,8 @@ impl Arm64Emitter {
             spills_avoided: fn_spills_avoided as u32,
             ssa_direct: false,
             ssa_loops_unrolled: 0,
+            ssa_spills_used: 0,
+            ssa_f64_ops: 0,
         };
         if use_fn_cache && self.fn_addr_patches.len() == fn_addr_start {
             if let Ok(mut cache_w) = fn_mc_cache().write() {
@@ -4729,6 +4772,8 @@ pub fn compile_to_arm64_fast(
         stack_spills_avoided: emitter.stack_spills_avoided,
         ssa_direct_fns: emitter.ssa_direct_fns,
         ssa_loops_unrolled: emitter.ssa_loops_unrolled,
+        ssa_spills_used: emitter.ssa_spills_used,
+        ssa_f64_ops: emitter.ssa_f64_ops,
     })
 }
 
@@ -4749,6 +4794,8 @@ pub struct Arm64JitCompiled {
     pub stack_spills_avoided: usize,
     pub ssa_direct_fns: usize,
     pub ssa_loops_unrolled: usize,
+    pub ssa_spills_used: usize,
+    pub ssa_f64_ops: usize,
 }
 
 /// Compile an Axiom module into raw in-memory AArch64 machine code with C-ABI entry stub
@@ -4803,6 +4850,8 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
         stack_spills_avoided: emitter.stack_spills_avoided,
         ssa_direct_fns: emitter.ssa_direct_fns,
         ssa_loops_unrolled: emitter.ssa_loops_unrolled,
+        ssa_spills_used: emitter.ssa_spills_used,
+        ssa_f64_ops: emitter.ssa_f64_ops,
     })
 }
 
@@ -4940,6 +4989,8 @@ pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
         stack_spills_avoided: compiled.stack_spills_avoided,
         ssa_direct_fns: compiled.ssa_direct_fns,
         ssa_loops_unrolled: compiled.ssa_loops_unrolled,
+        ssa_spills_used: compiled.ssa_spills_used,
+        ssa_f64_ops: compiled.ssa_f64_ops,
     })
 }
 

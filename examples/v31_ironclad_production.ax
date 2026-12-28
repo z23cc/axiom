@@ -1,0 +1,126 @@
+module v31_ironclad_production
+
+// ============================================================================
+// Axiom v3.1.0 "Ironclad SSA & Production Foundation" Full Showcase:
+//   Pillar 1 (Full SSA-Direct Backend Hardening):
+//     - 22 simultaneously live locals forcing Poletto-Sarkar Register Spilling
+//       on BOTH ARM64 (16 GPRs) & x86_64 (9 GPRs) with ZERO AST fallback!
+//     - Native IEEE-754 `f64` 4×-unrolled SSA-Direct compute loop!
+//   Pillar 2 (Production Language & Runtime Foundation):
+//     - `pub` / `priv` module visibility exports
+//     - First-class zero-cost capturing closures (`let f = |x| x * scale + bias;`)
+//     - Production `Str.trim`/`slice`/`starts_with`/`ends_with`/`replace` + `Time.now_ns`
+//     - True `kqueue` (macOS) / `epoll` (Linux) Non-Blocking Async HTTP Event-Loop
+//       Reactor (`router.serve_async(0)`) with dynamic Axiom `route_fn` callbacks!
+// ============================================================================
+
+pub fn spill_heavy_22(seed: u64, n: u64) -> u64 {
+    let mut v0: u64 = (seed + 1) & 65535;
+    let mut v1: u64 = (seed + 3) & 65535;
+    let mut v2: u64 = (seed + 5) & 65535;
+    let mut v3: u64 = (seed + 7) & 65535;
+    let mut v4: u64 = (seed + 11) & 65535;
+    let mut v5: u64 = (seed + 13) & 65535;
+    let mut v6: u64 = (seed + 17) & 65535;
+    let mut v7: u64 = (seed + 19) & 65535;
+    let mut v8: u64 = (seed + 23) & 65535;
+    let mut v9: u64 = (seed + 29) & 65535;
+    let mut v10: u64 = (seed + 31) & 65535;
+    let mut v11: u64 = (seed + 37) & 65535;
+    let mut v12: u64 = (seed + 41) & 65535;
+    let mut v13: u64 = (seed + 43) & 65535;
+    let mut v14: u64 = (seed + 47) & 65535;
+    let mut v15: u64 = (seed + 53) & 65535;
+    let mut v16: u64 = (seed + 59) & 65535;
+    let mut v17: u64 = (seed + 61) & 65535;
+    let mut v18: u64 = (seed + 67) & 65535;
+    let mut v19: u64 = (seed + 71) & 65535;
+    let mut v20: u64 = (seed + 73) & 65535;
+    let mut v21: u64 = (seed + 79) & 65535;
+    for i in 0..n {
+        let t: u64 = ((v0 ^ v11) + i * 7) & 65535;
+        v0 = (v0 + t) & 1048575;
+        v21 = (v21 ^ (t + 3)) & 1048575;
+    }
+    let g0: u64 = (v0 + v1 + v2) + (v3 + v4 + v5);
+    let g1: u64 = (v6 + v7 + v8) + (v9 + v10 + v11);
+    let g2: u64 = (v12 + v13 + v14) + (v15 + v16 + v17);
+    let g3: u64 = (v18 + v19) + (v20 + v21);
+    (g0 + g1) + (g2 + g3)
+}
+
+pub fn f64_decay_4x(n: u64, init: f64) -> f64 {
+    let mut acc: f64 = init;
+    for i in 0..n {
+        acc = acc * 0.5 + 1.25;
+    }
+    acc
+}
+
+pub fn closure_pipeline(scale: u64, bias: u64, x: u64) -> u64 {
+    let linear = |v| v * scale + bias;
+    let combine = |a, b| linear(a) + b * 2;
+    combine(x, 10)
+}
+
+priv fn handle_async_triple(param: str, _body: str) -> str {
+    let n: u64 = Str.to_u64(param);
+    f"async_triple={n * 3}"
+}
+
+pub fn main() -> u64 uses { Net } {
+    let t0: u64 = Time.now_ns();
+
+    // 1. Register-spilled 22-live-var SSA-direct kernel
+    let sp: u64 = spill_heavy_22(42, 16);
+
+    // 2. Native IEEE-754 f64 4×-unrolled SSA-direct loop (converges to 2.5!)
+    let fp: f64 = f64_decay_4x(20, 0.5);
+    let fp_ok: u64 = if fp > 2.499 && fp < 2.501 { 1000 } else { 0 };
+
+    // 3. Zero-cost capturing closures (`7 * 6 + 5 + 20 = 67`)
+    let cl: u64 = closure_pipeline(7, 5, 6);
+
+    // 4. Production Str stdlib (`trim`, `slice`, `starts_with`, `ends_with`, `replace`)
+    let clean: str = Str.trim("  axiom_v31_ironclad  ");
+    let sub: str = Str.slice(clean, 0, 9);
+    let rep: str = Str.replace(clean, "ironclad", "apex");
+    let str_ok: u64 = if Str.starts_with(clean, "axiom_")
+        && Str.ends_with(clean, "ironclad")
+        && Str.eq(sub, "axiom_v31")
+        && Str.eq(rep, "axiom_v31_apex")
+    {
+        2000
+    } else {
+        0
+    };
+
+    // 5. Real kqueue (macOS) / epoll (Linux) non-blocking async HTTP reactor + dynamic route_fn!
+    let router = HttpRouter.new();
+    router.route_fn("GET", "/triple/:n", handle_async_triple);
+    router.route_method("POST", "/echo", "ok=:body");
+    let port: u64 = router.serve_async(0);
+    let r1: str = sanitize(Net.http_get("127.0.0.1", port, "/triple/14"));
+    let r2: str = sanitize(Net.http_post("127.0.0.1", port, "/echo", "kqueue_epoll"));
+    let net_ok: u64 = if Str.eq(r1, "async_triple=42") && Str.eq(r2, "ok=kqueue_epoll") {
+        3000
+    } else {
+        0
+    };
+
+    let t1: u64 = Time.now_ns();
+    let time_ok: u64 = if t1 >= t0 { 100 } else { 0 };
+    (sp % 10000) + fp_ok + cl + str_ok + net_ok + time_ok
+}
+
+test "v31_spilling_f64_closures_and_str" {
+    assert(spill_heavy_22(42, 16) > 0);
+    let fp: f64 = f64_decay_4x(20, 0.5);
+    assert(fp > 2.499 && fp < 2.501);
+    assert_eq(closure_pipeline(7, 5, 6), 67);
+    assert_eq(Str.trim("  hi  "), "hi");
+    assert_eq(Str.slice("abcdef", 1, 4), "bcd");
+    assert(Str.starts_with("axiom_v31", "axiom"));
+    assert(Str.ends_with("axiom_v31", "v31"));
+    assert_eq(Str.replace("a-b-c", "-", "_"), "a_b_c");
+}

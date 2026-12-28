@@ -548,11 +548,19 @@ fn lower_to_egraph(e: &Expr, eg: &mut EGraph) -> Option<EId> {
     }
 }
 
+fn expr_node_count(e: &Expr) -> usize {
+    match e {
+        Expr::Binary { lhs, rhs, .. } => 1 + expr_node_count(lhs) + expr_node_count(rhs),
+        Expr::Unary { expr, .. } => 1 + expr_node_count(expr),
+        _ => 1,
+    }
+}
+
 /// Optimize a pure arithmetic expression using E-Graph equality saturation,
 /// validated for mathematical equivalence via Z3 Translation Validation.
 pub fn optimize_expr_egraph(expr: &Expr) -> Option<(Expr, usize, usize)> {
-    // Only run on compound arithmetic expressions
-    if !matches!(expr, Expr::Binary { .. }) {
+    // Only run on compound arithmetic expressions within combinatorial saturation budget
+    if !matches!(expr, Expr::Binary { .. }) || expr_node_count(expr) > 24 {
         return None;
     }
     let before = expr_cost(expr);
@@ -764,11 +772,46 @@ pub fn optimize_module(m: &mut Module) -> OptStats {
     // Phase 3: E-Graph Equality Saturation, O(1) Closed-Form Loops, Copy/Const Prop & GPU Fusion
     for item in &mut m.items {
         if let Item::Fn(f) = item {
+            let allow_unsigned_sr = !fn_has_signed_i64(f);
             propagate_copies_and_constants(f, &mut stats);
-            optimize_block(&mut f.body, &table_names, &mut stats);
+            optimize_block(&mut f.body, &table_names, allow_unsigned_sr, &mut stats);
         }
     }
     stats
+}
+
+fn fn_has_signed_i64(f: &FnDef) -> bool {
+    if f.ret_ty == TypeExpr::I64 || f.params.iter().any(|p| p.ty == TypeExpr::I64) {
+        return true;
+    }
+    fn block_has_i64(b: &Block) -> bool {
+        b.stmts.iter().any(|s| match s {
+            Stmt::Let {
+                ty: Some(TypeExpr::I64),
+                ..
+            } => true,
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => block_has_i64(then_blk) || else_blk.as_ref().is_some_and(block_has_i64),
+            Stmt::While { body, .. } | Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
+                block_has_i64(body)
+            }
+            _ => false,
+        })
+    }
+    block_has_i64(&f.body)
+}
+
+fn expr_uses_bitwise_shift_mask(e: &Expr) -> bool {
+    match e {
+        Expr::Binary { op, lhs, rhs, .. } => {
+            matches!(op, BinOp::Shl | BinOp::Shr | BinOp::BitAnd)
+                || expr_uses_bitwise_shift_mask(lhs)
+                || expr_uses_bitwise_shift_mask(rhs)
+        }
+        Expr::Unary { expr, .. } => expr_uses_bitwise_shift_mask(expr),
+        _ => false,
+    }
 }
 
 // ============================================================================
@@ -1411,42 +1454,51 @@ fn count_self_calls_in_block(blk: &Block, fn_name: &str) -> usize {
     n
 }
 
-fn optimize_block(blk: &mut Block, table_names: &BTreeSet<String>, stats: &mut OptStats) {
+fn optimize_block(
+    blk: &mut Block,
+    table_names: &BTreeSet<String>,
+    allow_unsigned_sr: bool,
+    stats: &mut OptStats,
+) {
     // 1. Optimize expressions in each statement
     for stmt in &mut blk.stmts {
         match stmt {
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
-            | Stmt::ExprStmt { expr: value, .. } => opt_expr_recursive(value, table_names, stats),
-            Stmt::Return { value: Some(v), .. } => opt_expr_recursive(v, table_names, stats),
+            | Stmt::ExprStmt { expr: value, .. } => {
+                opt_expr_recursive(value, table_names, allow_unsigned_sr, stats)
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                opt_expr_recursive(v, table_names, allow_unsigned_sr, stats)
+            }
             Stmt::If {
                 cond,
                 then_blk,
                 else_blk,
                 ..
             } => {
-                opt_expr_recursive(cond, table_names, stats);
-                optimize_block(then_blk, table_names, stats);
+                opt_expr_recursive(cond, table_names, allow_unsigned_sr, stats);
+                optimize_block(then_blk, table_names, allow_unsigned_sr, stats);
                 if let Some(eb) = else_blk {
-                    optimize_block(eb, table_names, stats);
+                    optimize_block(eb, table_names, allow_unsigned_sr, stats);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                opt_expr_recursive(cond, table_names, stats);
-                optimize_block(body, table_names, stats);
+                opt_expr_recursive(cond, table_names, allow_unsigned_sr, stats);
+                optimize_block(body, table_names, allow_unsigned_sr, stats);
             }
             Stmt::ForRange {
                 start, end, body, ..
             } => {
-                opt_expr_recursive(start, table_names, stats);
-                opt_expr_recursive(end, table_names, stats);
-                optimize_block(body, table_names, stats);
+                opt_expr_recursive(start, table_names, allow_unsigned_sr, stats);
+                opt_expr_recursive(end, table_names, allow_unsigned_sr, stats);
+                optimize_block(body, table_names, allow_unsigned_sr, stats);
             }
             _ => {}
         }
     }
     if let Some(ref mut tail) = blk.tail {
-        opt_expr_recursive(tail, table_names, stats);
+        opt_expr_recursive(tail, table_names, allow_unsigned_sr, stats);
     }
 
     // 1b. Auto-offload plain table `for i in 0..T.len()` loops into GPU primitives before fusion!
@@ -1578,27 +1630,39 @@ fn optimize_block(blk: &mut Block, table_names: &BTreeSet<String>, stats: &mut O
     blk.stmts = fused_stmts;
 }
 
-fn opt_expr_recursive(expr: &mut Expr, table_names: &BTreeSet<String>, stats: &mut OptStats) {
+fn opt_expr_recursive(
+    expr: &mut Expr,
+    table_names: &BTreeSet<String>,
+    allow_unsigned_sr: bool,
+    stats: &mut OptStats,
+) {
     if let Some((better, before, after)) = optimize_expr_egraph(expr) {
-        *expr = better;
-        stats.exprs_optimized += 1;
-        stats.cost_before += before;
-        stats.cost_after += after;
-        stats.translation_validations_proven += 1;
-        return;
+        if allow_unsigned_sr
+            || !expr_uses_bitwise_shift_mask(&better)
+            || expr_uses_bitwise_shift_mask(expr)
+        {
+            *expr = better;
+            stats.exprs_optimized += 1;
+            stats.cost_before += before;
+            stats.cost_after += after;
+            stats.translation_validations_proven += 1;
+            return;
+        }
     }
     match expr {
         Expr::Binary { lhs, rhs, .. } => {
-            opt_expr_recursive(lhs, table_names, stats);
-            opt_expr_recursive(rhs, table_names, stats);
+            opt_expr_recursive(lhs, table_names, allow_unsigned_sr, stats);
+            opt_expr_recursive(rhs, table_names, allow_unsigned_sr, stats);
         }
         Expr::Unary { expr: x, .. }
         | Expr::FieldAccess { expr: x, .. }
         | Expr::Declassify { expr: x, .. }
-        | Expr::Sanitize { expr: x, .. } => opt_expr_recursive(x, table_names, stats),
+        | Expr::Sanitize { expr: x, .. } => {
+            opt_expr_recursive(x, table_names, allow_unsigned_sr, stats)
+        }
         Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
             for a in args {
-                opt_expr_recursive(&mut a.expr, table_names, stats);
+                opt_expr_recursive(&mut a.expr, table_names, allow_unsigned_sr, stats);
             }
         }
         Expr::IfExpr {
@@ -1607,9 +1671,9 @@ fn opt_expr_recursive(expr: &mut Expr, table_names: &BTreeSet<String>, stats: &m
             else_blk,
             ..
         } => {
-            opt_expr_recursive(cond, table_names, stats);
-            optimize_block(then_blk, table_names, stats);
-            optimize_block(else_blk, table_names, stats);
+            opt_expr_recursive(cond, table_names, allow_unsigned_sr, stats);
+            optimize_block(then_blk, table_names, allow_unsigned_sr, stats);
+            optimize_block(else_blk, table_names, allow_unsigned_sr, stats);
         }
         _ => {}
     }

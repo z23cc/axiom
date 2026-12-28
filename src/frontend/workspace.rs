@@ -81,13 +81,16 @@ fn load_file_recursive(
     }
 
     let dir = canon.parent().unwrap_or_else(|| Path::new("."));
+    let manifest_deps = discover_manifest_dependencies(dir);
     for imp in &m.imports {
         let candidate = dir.join(format!("{}.ax", imp));
         if candidate.exists() {
             load_file_recursive(&candidate, visited, files)?;
+        } else if let Some(dep_entry) = manifest_deps.get(imp) {
+            load_file_recursive(dep_entry, visited, files)?;
         } else {
             return Err(format!(
-                "module '{}' imports '{}', but '{}' was not found",
+                "module '{}' imports '{}', but neither '{}' nor an `axiom.toml` [dependencies] entry was found",
                 mname,
                 imp,
                 candidate.display()
@@ -97,6 +100,84 @@ fn load_file_recursive(
 
     files.insert(mname.clone(), (canon, src, m));
     Ok(mname)
+}
+
+/// Walk up from `start_dir` (up to 3 levels) looking for `axiom.toml`, parse its `[dependencies]`
+/// table (`dep = { path = "../dep_pkg" }` or `dep = "../dep_pkg"`), and map each dependency name
+/// to its `.ax` entry file (`<dep>/<name>.ax`, `<dep>/src/<name>.ax`, `<dep>/lib.ax`, `<dep>/src/lib.ax`).
+pub fn discover_manifest_dependencies(start_dir: &Path) -> BTreeMap<String, PathBuf> {
+    let mut deps = BTreeMap::new();
+    let mut cur = Some(start_dir);
+    for _ in 0..4 {
+        let Some(d) = cur else {
+            break;
+        };
+        let manifest = d.join("axiom.toml");
+        if manifest.is_file() {
+            if let Ok(text) = fs::read_to_string(&manifest) {
+                parse_toml_dependencies(&text, d, &mut deps);
+            }
+            break;
+        }
+        cur = d.parent();
+    }
+    deps
+}
+
+fn parse_toml_dependencies(text: &str, base_dir: &Path, out: &mut BTreeMap<String, PathBuf>) {
+    let mut in_deps = false;
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_deps = line == "[dependencies]";
+            continue;
+        }
+        if !in_deps {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let dep_name = lhs.trim().trim_matches('"').to_string();
+        let rhs_trim = rhs.trim();
+        let rel_path = if rhs_trim.starts_with('{') {
+            extract_toml_inline_str(rhs_trim, "path")
+        } else {
+            Some(rhs_trim.trim_matches('"').to_string())
+        };
+        if let Some(rp) = rel_path {
+            let dep_path = base_dir.join(rp);
+            if dep_path.is_file() {
+                out.insert(dep_name, dep_path);
+            } else if dep_path.is_dir() {
+                let candidates = [
+                    dep_path.join(format!("{}.ax", dep_name)),
+                    dep_path.join("src").join(format!("{}.ax", dep_name)),
+                    dep_path.join("lib.ax"),
+                    dep_path.join("src").join("lib.ax"),
+                ];
+                if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+                    out.insert(dep_name, found);
+                }
+            }
+        }
+    }
+}
+
+fn extract_toml_inline_str(inline: &str, key: &str) -> Option<String> {
+    let idx = inline.find(key)?;
+    let rest = &inline[idx + key.len()..];
+    let eq = rest.find('=')?;
+    let after = rest[eq + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let inner = &after[1..];
+    let end = inner.find('"')?;
+    Some(inner[..end].to_string())
 }
 
 fn merge_modules(entry: &str, files: &BTreeMap<String, (PathBuf, String, Module)>) -> Module {

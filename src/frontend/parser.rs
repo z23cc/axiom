@@ -221,14 +221,47 @@ impl Parser {
         }
 
         let mut items = Vec::new();
+        let mut public_symbols = std::collections::BTreeSet::new();
+        let mut private_symbols = std::collections::BTreeSet::new();
         while !self.check(&TokenKind::Eof) {
-            items.push(self.parse_item()?);
+            let (vis, item) = self.parse_item_with_visibility()?;
+            if let Some(sym) = item_top_symbol_name(&item) {
+                match vis {
+                    1 => {
+                        public_symbols.insert(sym);
+                    }
+                    2 => {
+                        private_symbols.insert(sym);
+                    }
+                    _ => {}
+                }
+            }
+            items.push(item);
         }
         Ok(Module {
             name,
             imports,
             items,
+            public_symbols,
+            private_symbols,
+            visibility_violations: Vec::new(),
         })
+    }
+
+    /// Returns `(vis, item)` where `vis`: 0 = default, 1 = `pub`, 2 = `priv`.
+    fn parse_item_with_visibility(&mut self) -> Result<(u8, Item), ParseError> {
+        let mut vis = 0u8;
+        if let TokenKind::Ident(ref kw) = self.peek().kind {
+            if kw == "pub" {
+                self.bump();
+                vis = 1;
+            } else if kw == "priv" {
+                self.bump();
+                vis = 2;
+            }
+        }
+        let item = self.parse_item()?;
+        Ok((vis, item))
     }
 
     fn parse_item(&mut self) -> Result<Item, ParseError> {
@@ -2005,4 +2038,18 @@ fn parse_format_string_parts(raw: &str, span: Span) -> Result<Vec<FormatPart>, P
         parts.push(FormatPart::Lit(cur));
     }
     Ok(parts)
+}
+
+fn item_top_symbol_name(it: &Item) -> Option<String> {
+    match it {
+        Item::Struct(s) => Some(s.name.clone()),
+        Item::Table(t) => Some(t.name.clone()),
+        Item::Typestate(ts) => Some(ts.name.clone()),
+        Item::Effect(ef) => Some(ef.name.clone()),
+        Item::Fn(f) => Some(f.name.clone()),
+        Item::ExternFn(ef) => Some(ef.name.clone()),
+        Item::TypeAlias(td) => Some(td.name.clone()),
+        Item::Trait(tr) => Some(tr.name.clone()),
+        Item::Test(_) | Item::Impl(_) => None,
+    }
 }

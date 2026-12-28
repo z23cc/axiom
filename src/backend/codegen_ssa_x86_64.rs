@@ -1,32 +1,45 @@
-//! Axiom v3.0 SSA-Direct Register-Allocated System V x86_64 Machine Code Backend (`codegen_ssa_x86_64.rs`).
+//! Axiom v3.1 SSA-Direct Register-Allocated x86_64 Machine Code Backend (`codegen_ssa_x86_64.rs`).
 //!
-//! Compiles verified Middle-End SSA IR (`SsaFn`) DIRECTLY to x86_64 machine bytes —
-//! eliminating AST stack pushing (`PUSH RAX` / `POP RCX`) inside hot compute loops:
-//!   - **SSA Physical Register Allocation**: up to 9 live 64-bit values pinned directly in
-//!     `RBX, R12, R13, R14, R15` (callee-saved) + `R8, R9, R10, R11` (leaf caller-saved),
-//!     keeping `RAX/RCX/RDX` as scratch (`RCX` for shifts, `RAX/RDX` for `DIV/MOD`).
-//!   - **3-Operand `LEA Rd, [Rn + Rm]`**, direct register `ADD`/`SUB`/`IMUL`/`XOR`/`AND`/`OR`,
-//!     power-of-2 strength reduction, and compare-branch fusion (`CMP Rn, Rm; Jcc rel32`).
-//!   - **4× Hardware Loop Unrolling** on counting SSA loops (4 iterations per single branch!).
+//! Compiles verified Middle-End SSA IR (`SsaFn`) DIRECTLY to System V AMD64 machine bytes:
+//!   - **Poletto–Sarkar Linear-Scan Register Allocation + Stack Spilling**:
+//!     - 9 GPRs (`R8..R11` leaf + `RBX, R12..R15` callee-saved) + 8 SSE2 `f64` FPRs (`XMM8..XMM15`
+//!       in leaf fns) with automatic eviction to `[RBP + disp32]` stack spill slots — supporting
+//!       arbitrary 30+/50+/100+ live-variable functions with ZERO AST fallback!
+//!   - **Native SSE2 IEEE-754 `f64` Codegen**:
+//!     - Direct `ADDSD`/`SUBSD`/`MULSD`/`DIVSD`/`XORPD`/`UCOMISD`/`MOVSD`/`MOVQ` in `XMM8..XMM15`,
+//!       including `f64` loop phis & 4× hardware loop unrolling.
+//!   - **3-Operand `LEA` Add**, strength reduction, Phi-Latch Coalescing, compare-branch fusion,
+//!     and 4× hardware loop unrolling!
 
 use crate::ast::{BinOp, UnaryOp};
 use crate::opt::ssa::{BlockId, SsaFn, SsaInst, SsaOp, SsaType, Terminator, ValueId};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 pub struct SsaX86Code {
     pub bytes: Vec<u8>,
-    pub call_patches: Vec<(usize, String)>,
+    pub call_patches: Vec<(usize, String)>, // rel32 offset inside `bytes`
     pub loops_unrolled: usize,
     pub regs_allocated: usize,
     pub reused_regs: usize,
     pub spills_avoided: usize,
+    pub spills_used: usize,
+    pub f64_ops: usize,
 }
 
-// x86_64 4-bit register encoding
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum PhysLoc {
+    Gpr(u8),
+    Fpr(u8),
+    Spill(usize),
+}
+
+// x86_64 GP register codes
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
 const RBX: u8 = 3;
+const RSP: u8 = 4;
+const RBP: u8 = 5;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
 const R8: u8 = 8;
@@ -38,11 +51,11 @@ const R13: u8 = 13;
 const R14: u8 = 14;
 const R15: u8 = 15;
 
-// Jcc / SETcc low nibble opcodes
-const CC_E: u8 = 0x4;
-const CC_NE: u8 = 0x5;
+// x86_64 condition codes (for Jcc / SETcc)
 const CC_B: u8 = 0x2; // unsigned <
 const CC_AE: u8 = 0x3; // unsigned >=
+const CC_E: u8 = 0x4; // ==
+const CC_NE: u8 = 0x5; // !=
 const CC_BE: u8 = 0x6; // unsigned <=
 const CC_A: u8 = 0x7; // unsigned >
 const CC_L: u8 = 0xc; // signed <
@@ -52,13 +65,25 @@ const CC_G: u8 = 0xf; // signed >
 
 #[inline]
 fn rex(w: bool, r: u8, x: u8, b: u8) -> u8 {
-    0x40 | (u8::from(w) << 3) | ((r >> 3) << 2) | ((x >> 3) << 1) | (b >> 3)
+    0x40 | (if w { 8 } else { 0 }) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1)
 }
 #[inline]
-fn modrm(md: u8, reg: u8, rm: u8) -> u8 {
-    (md << 6) | ((reg & 7) << 3) | (rm & 7)
+fn modrm(m: u8, reg: u8, rm: u8) -> u8 {
+    ((m & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
 }
 
+fn emit_push(code: &mut Vec<u8>, r: u8) {
+    if r >= 8 {
+        code.push(0x41);
+    }
+    code.push(0x50 | (r & 7));
+}
+fn emit_pop(code: &mut Vec<u8>, r: u8) {
+    if r >= 8 {
+        code.push(0x41);
+    }
+    code.push(0x58 | (r & 7));
+}
 fn emit_mov_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
     if dst == src {
         return;
@@ -67,28 +92,30 @@ fn emit_mov_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
     code.push(0x89);
     code.push(modrm(3, src, dst));
 }
-
 fn emit_mov_ri64(code: &mut Vec<u8>, dst: u8, val: u64) {
     if val == 0 {
-        // XOR r32, r32 (zero-extends to 64-bit!)
         if dst >= 8 {
             code.push(rex(false, dst, 0, dst));
         }
         code.push(0x31);
         code.push(modrm(3, dst, dst));
-        return;
+    } else if val <= 0xffff_ffff {
+        if dst >= 8 {
+            code.push(0x41);
+        }
+        code.push(0xb8 | (dst & 7));
+        code.extend_from_slice(&(val as u32).to_le_bytes());
+    } else {
+        code.push(rex(true, 0, 0, dst));
+        code.push(0xb8 | (dst & 7));
+        code.extend_from_slice(&val.to_le_bytes());
     }
-    code.push(rex(true, 0, 0, dst));
-    code.push(0xb8 | (dst & 7));
-    code.extend_from_slice(&val.to_le_bytes());
 }
-
-fn emit_alu_rr(code: &mut Vec<u8>, opcode: u8, dst: u8, src: u8) {
+fn emit_alu_rr(code: &mut Vec<u8>, op: u8, dst: u8, src: u8) {
     code.push(rex(true, src, 0, dst));
-    code.push(opcode);
+    code.push(op);
     code.push(modrm(3, src, dst));
 }
-
 fn emit_alu_ri32(code: &mut Vec<u8>, ext: u8, dst: u8, imm: i32) {
     code.push(rex(true, 0, 0, dst));
     if (-128..=127).contains(&imm) {
@@ -101,51 +128,53 @@ fn emit_alu_ri32(code: &mut Vec<u8>, ext: u8, dst: u8, imm: i32) {
         code.extend_from_slice(&imm.to_le_bytes());
     }
 }
-
 fn emit_imul_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
     code.push(rex(true, dst, 0, src));
     code.push(0x0f);
     code.push(0xaf);
     code.push(modrm(3, dst, src));
 }
-
-/// 3-operand `LEA dst, [base + idx]` (only when base != RBP/R13 & idx != RSP).
-fn emit_lea_add(code: &mut Vec<u8>, dst: u8, base: u8, idx: u8) {
-    if (base & 7) != 5 && (idx & 7) != 4 {
-        code.push(rex(true, dst, idx, base));
-        code.push(0x8d);
-        code.push(modrm(0, dst, 4)); // SIB follows
-        code.push(((idx & 7) << 3) | (base & 7));
+fn emit_lea_add(code: &mut Vec<u8>, dst: u8, a: u8, b: u8) {
+    let (base, idx) = if (b & 7) == 4 || (a & 7) == 5 {
+        (b, a)
     } else {
-        emit_mov_rr(code, RAX, base);
-        emit_alu_rr(code, 0x01, RAX, idx);
-        emit_mov_rr(code, dst, RAX);
+        (a, b)
+    };
+    if (idx & 7) == 4 {
+        emit_mov_rr(code, dst, a);
+        emit_alu_rr(code, 0x01, dst, b);
+        return;
+    }
+    code.push(rex(true, dst, idx, base));
+    code.push(0x8d);
+    if (base & 7) == 5 {
+        code.push(modrm(1, dst, 4));
+        code.push(((idx & 7) << 3) | (base & 7));
+        code.push(0);
+    } else {
+        code.push(modrm(0, dst, 4));
+        code.push(((idx & 7) << 3) | (base & 7));
     }
 }
-
-fn emit_sh_imm(code: &mut Vec<u8>, ext: u8, dst: u8, sh: u8) {
+fn emit_sh_imm(code: &mut Vec<u8>, ext: u8, dst: u8, imm: u8) {
     code.push(rex(true, 0, 0, dst));
     code.push(0xc1);
     code.push(modrm(3, ext, dst));
-    code.push(sh & 63);
+    code.push(imm & 63);
 }
-
 fn emit_sh_cl(code: &mut Vec<u8>, ext: u8, dst: u8) {
     code.push(rex(true, 0, 0, dst));
     code.push(0xd3);
     code.push(modrm(3, ext, dst));
 }
-
-fn emit_cmp_rr(code: &mut Vec<u8>, lhs: u8, rhs: u8) {
-    code.push(rex(true, rhs, 0, lhs));
+fn emit_cmp_rr(code: &mut Vec<u8>, a: u8, b: u8) {
+    code.push(rex(true, b, 0, a));
     code.push(0x39);
-    code.push(modrm(3, rhs, lhs));
+    code.push(modrm(3, b, a));
 }
-
-fn emit_cmp_ri32(code: &mut Vec<u8>, lhs: u8, imm: i32) {
-    emit_alu_ri32(code, 7, lhs, imm);
+fn emit_cmp_ri32(code: &mut Vec<u8>, a: u8, imm: i32) {
+    emit_alu_ri32(code, 7, a, imm);
 }
-
 fn emit_setcc(code: &mut Vec<u8>, dst: u8, cc: u8) {
     if dst >= 4 {
         code.push(rex(false, 0, 0, dst));
@@ -153,25 +182,99 @@ fn emit_setcc(code: &mut Vec<u8>, dst: u8, cc: u8) {
     code.push(0x0f);
     code.push(0x90 | (cc & 0xf));
     code.push(modrm(3, 0, dst));
-    // MOVZX r64, r8
     code.push(rex(true, dst, 0, dst));
     code.push(0x0f);
     code.push(0xb6);
     code.push(modrm(3, dst, dst));
 }
 
-fn emit_push(code: &mut Vec<u8>, r: u8) {
-    if r >= 8 {
-        code.push(rex(false, 0, 0, r));
+// Frame-pointer `[RBP + disp32]` spill loads/stores (GPR & SSE2 FPR)
+fn emit_load_gpr_rbp(code: &mut Vec<u8>, dst: u8, disp: i32) {
+    code.push(rex(true, dst, 0, RBP));
+    code.push(0x8b);
+    code.push(modrm(2, dst, RBP));
+    code.extend_from_slice(&disp.to_le_bytes());
+}
+fn emit_store_gpr_rbp(code: &mut Vec<u8>, src: u8, disp: i32) {
+    code.push(rex(true, src, 0, RBP));
+    code.push(0x89);
+    code.push(modrm(2, src, RBP));
+    code.extend_from_slice(&disp.to_le_bytes());
+}
+fn emit_load_xmm_rbp(code: &mut Vec<u8>, dst: u8, disp: i32) {
+    code.push(0xf2);
+    if dst >= 8 {
+        code.push(rex(false, dst, 0, RBP));
     }
-    code.push(0x50 | (r & 7));
+    code.push(0x0f);
+    code.push(0x10);
+    code.push(modrm(2, dst, RBP));
+    code.extend_from_slice(&disp.to_le_bytes());
+}
+fn emit_store_xmm_rbp(code: &mut Vec<u8>, src: u8, disp: i32) {
+    code.push(0xf2);
+    if src >= 8 {
+        code.push(rex(false, src, 0, RBP));
+    }
+    code.push(0x0f);
+    code.push(0x11);
+    code.push(modrm(2, src, RBP));
+    code.extend_from_slice(&disp.to_le_bytes());
 }
 
-fn emit_pop(code: &mut Vec<u8>, r: u8) {
-    if r >= 8 {
-        code.push(rex(false, 0, 0, r));
+// SSE2 IEEE-754 double-precision FP instructions
+fn emit_movsd_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    if dst == src {
+        return;
     }
-    code.push(0x58 | (r & 7));
+    code.push(0xf2);
+    if dst >= 8 || src >= 8 {
+        code.push(rex(false, dst, 0, src));
+    }
+    code.push(0x0f);
+    code.push(0x10);
+    code.push(modrm(3, dst, src));
+}
+fn emit_movq_xmm_gpr(code: &mut Vec<u8>, dst_xmm: u8, src_gpr: u8) {
+    code.push(0x66);
+    code.push(rex(true, dst_xmm, 0, src_gpr));
+    code.push(0x0f);
+    code.push(0x6e);
+    code.push(modrm(3, dst_xmm, src_gpr));
+}
+fn emit_movq_gpr_xmm(code: &mut Vec<u8>, dst_gpr: u8, src_xmm: u8) {
+    code.push(0x66);
+    code.push(rex(true, src_xmm, 0, dst_gpr));
+    code.push(0x0f);
+    code.push(0x7e);
+    code.push(modrm(3, src_xmm, dst_gpr));
+}
+fn emit_sse_sd(code: &mut Vec<u8>, opcode: u8, dst: u8, src: u8) {
+    code.push(0xf2);
+    if dst >= 8 || src >= 8 {
+        code.push(rex(false, dst, 0, src));
+    }
+    code.push(0x0f);
+    code.push(opcode);
+    code.push(modrm(3, dst, src));
+}
+fn emit_xorpd_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    code.push(0x66);
+    if dst >= 8 || src >= 8 {
+        code.push(rex(false, dst, 0, src));
+    }
+    code.push(0x0f);
+    code.push(0x57);
+    code.push(modrm(3, dst, src));
+}
+fn emit_ucomisd(code: &mut Vec<u8>, a: u8, b: u8) {
+    code.push(0x66);
+    if a >= 8 || b >= 8 {
+        code.push(rex(false, a, 0, b));
+    }
+    code.push(0x0f);
+    code.push(0x2e);
+    code.push(modrm(3, a, b));
 }
 
 fn cc_for_cmp(op: BinOp, is_signed: bool) -> Option<u8> {
@@ -210,41 +313,70 @@ fn cc_for_cmp(op: BinOp, is_signed: bool) -> Option<u8> {
     })
 }
 
+/// Emit `UCOMISD` for `lhs op rhs` (swapping operands for `<`/`<=` so NaN yields false!) and return `cc`.
+fn emit_fcmp_x86(code: &mut Vec<u8>, op: BinOp, a: u8, b: u8) -> Option<u8> {
+    match op {
+        BinOp::Eq => {
+            emit_ucomisd(code, a, b);
+            Some(CC_E)
+        }
+        BinOp::Ne => {
+            emit_ucomisd(code, a, b);
+            Some(CC_NE)
+        }
+        BinOp::Gt => {
+            emit_ucomisd(code, a, b);
+            Some(CC_A)
+        }
+        BinOp::Ge => {
+            emit_ucomisd(code, a, b);
+            Some(CC_AE)
+        }
+        BinOp::Lt => {
+            emit_ucomisd(code, b, a);
+            Some(CC_A)
+        }
+        BinOp::Le => {
+            emit_ucomisd(code, b, a);
+            Some(CC_AE)
+        }
+        _ => None,
+    }
+}
+
+fn is_scalar_ssa_ty(ty: &SsaType) -> bool {
+    matches!(
+        ty,
+        SsaType::U64 | SsaType::I64 | SsaType::F64 | SsaType::Bool
+    )
+}
+
 pub fn is_ssa_direct_x86_eligible(ssa: &SsaFn) -> bool {
     if ssa.params.len() > 6 {
         return false;
     }
-    if !matches!(
-        ssa.ret_ty,
-        SsaType::U64 | SsaType::I64 | SsaType::Bool | SsaType::Unit
-    ) {
+    if !is_scalar_ssa_ty(&ssa.ret_ty) && ssa.ret_ty != SsaType::Unit {
         return false;
     }
-    if ssa
-        .params
-        .iter()
-        .any(|(_, t, _)| !matches!(t, SsaType::U64 | SsaType::I64 | SsaType::Bool))
-    {
+    if ssa.params.iter().any(|(_, t, _)| !is_scalar_ssa_ty(t)) {
         return false;
     }
     let rpo = ssa.compute_rpo();
     for &bid in &rpo {
         let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
-            if !matches!(phi.ty, SsaType::U64 | SsaType::I64 | SsaType::Bool) {
+            if !is_scalar_ssa_ty(&phi.ty) {
                 return false;
             }
         }
         for inst in &bb.insts {
-            if !matches!(
-                inst.ty,
-                SsaType::U64 | SsaType::I64 | SsaType::Bool | SsaType::Unit
-            ) {
+            if !is_scalar_ssa_ty(&inst.ty) && inst.ty != SsaType::Unit {
                 return false;
             }
             match &inst.op {
                 SsaOp::Param(_, _)
                 | SsaOp::ConstInt(_)
+                | SsaOp::ConstFloat(_)
                 | SsaOp::ConstBool(_)
                 | SsaOp::Copy(_)
                 | SsaOp::BinOp { .. }
@@ -274,6 +406,7 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
     });
 
     let mut const_ints: HashMap<ValueId, i128> = HashMap::new();
+    let mut const_floats: HashMap<ValueId, u64> = HashMap::new();
     let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
     let mut val_types: HashMap<ValueId, SsaType> = HashMap::new();
     let mut inst_by_id: HashMap<ValueId, &SsaInst> = HashMap::new();
@@ -293,6 +426,9 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
             match inst.op {
                 SsaOp::ConstInt(c) => {
                     const_ints.insert(inst.id, c);
+                }
+                SsaOp::ConstFloat(fv) => {
+                    const_floats.insert(inst.id, fv.to_bits());
                 }
                 SsaOp::ConstBool(b) => {
                     const_bools.insert(inst.id, b);
@@ -314,15 +450,22 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
         }
     }
 
+    let is_const = |vid: ValueId| -> bool {
+        const_ints.contains_key(&vid)
+            || const_floats.contains_key(&vid)
+            || const_bools.contains_key(&vid)
+    };
+
     let mut fused_cmps: BTreeSet<ValueId> = BTreeSet::new();
     for &bid in &rpo {
         if let Terminator::Branch { cond, .. } = ssa.blocks[bid].term {
             if use_count.get(&cond).copied().unwrap_or(0) == 1 {
-                if let Some(inst) = inst_by_id.get(&cond) {
+                if let Some(inst) = ssa.blocks[bid].insts.iter().find(|i| i.id == cond) {
                     if let SsaOp::BinOp { op, .. } = inst.op {
-                        if cc_for_cmp(op, false).is_some()
-                            && ssa.blocks[bid].insts.iter().any(|i| i.id == cond)
-                        {
+                        if matches!(
+                            op,
+                            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                        ) {
                             fused_cmps.insert(cond);
                         }
                     }
@@ -331,32 +474,22 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
         }
     }
 
-    // SSA Live-Interval Analysis + Register Allocation
     let mut block_start: HashMap<BlockId, usize> = HashMap::new();
     let mut block_end: HashMap<BlockId, usize> = HashMap::new();
-    let mut intervals: BTreeMap<ValueId, (usize, usize)> = BTreeMap::new();
+    let mut intervals: HashMap<ValueId, (usize, usize)> = HashMap::new();
     let mut pos = 0usize;
 
     for &bid in &rpo {
-        let bb = &ssa.blocks[bid];
         block_start.insert(bid, pos);
+        let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
-            intervals.entry(phi.id).or_insert((pos, pos));
+            intervals.insert(phi.id, (pos, pos));
         }
         pos += 1;
         for inst in &bb.insts {
-            if fused_cmps.contains(&inst.id)
-                || matches!(inst.op, SsaOp::ConstInt(_) | SsaOp::ConstBool(_))
-            {
-                for op in inst.op.operands() {
-                    if let Some(iv) = intervals.get_mut(&op) {
-                        iv.1 = iv.1.max(pos);
-                    }
-                }
-                pos += 1;
-                continue;
+            if !is_const(inst.id) && !fused_cmps.contains(&inst.id) && inst.ty != SsaType::Unit {
+                intervals.insert(inst.id, (pos, pos));
             }
-            intervals.entry(inst.id).or_insert((pos, pos));
             for op in inst.op.operands() {
                 if let Some(iv) = intervals.get_mut(&op) {
                     iv.1 = iv.1.max(pos);
@@ -366,16 +499,16 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
         }
         match bb.term {
             Terminator::Branch { cond, .. } => {
-                if !fused_cmps.contains(&cond) {
-                    if let Some(iv) = intervals.get_mut(&cond) {
-                        iv.1 = iv.1.max(pos);
-                    }
-                } else if let Some(ci) = inst_by_id.get(&cond) {
-                    for op in ci.op.operands() {
-                        if let Some(iv) = intervals.get_mut(&op) {
-                            iv.1 = iv.1.max(pos);
+                if fused_cmps.contains(&cond) {
+                    if let Some(ci) = inst_by_id.get(&cond) {
+                        for op in ci.op.operands() {
+                            if let Some(iv) = intervals.get_mut(&op) {
+                                iv.1 = iv.1.max(pos);
+                            }
                         }
                     }
+                } else if let Some(iv) = intervals.get_mut(&cond) {
+                    iv.1 = iv.1.max(pos);
                 }
             }
             Terminator::Return(Some(v)) => {
@@ -417,27 +550,11 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
         }
     }
 
-    // Reserve RAX, RCX, RDX as scratch; allocate from R8..R11 + RBX/R12..R15!
-    // (When leaf with <= 2 params, RSI/RDI can also be avoided cleanly during param copy)
-    let reg_pool: Vec<u8> = if has_calls {
-        vec![RBX, R12, R13, R14, R15]
-    } else {
-        vec![R8, R9, R10, R11, RBX, R12, R13, R14, R15]
-    };
-
-    let mut sorted_ivs: Vec<(ValueId, usize, usize)> =
-        intervals.iter().map(|(&id, &(s, e))| (id, s, e)).collect();
-    sorted_ivs.sort_by_key(|&(_, s, e)| (s, e));
-
     let mut phi_coalesce_target: HashMap<ValueId, ValueId> = HashMap::new();
     for (_pre, header, lbody) in &loops {
         for phi in &ssa.blocks[*header].phis {
             for &(pred, src_v) in &phi.incoming {
-                if lbody.contains(&pred)
-                    && src_v != phi.id
-                    && !const_ints.contains_key(&src_v)
-                    && !const_bools.contains_key(&src_v)
-                {
+                if lbody.contains(&pred) && src_v != phi.id && !is_const(src_v) {
                     if let Some(&(src_def_pos, _)) = intervals.get(&src_v) {
                         let used_after = lbody.iter().any(|&lb| {
                             let bs = block_start.get(&lb).copied().unwrap_or(0);
@@ -468,38 +585,159 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
         }
     }
 
-    let mut reg_of: HashMap<ValueId, u8> = HashMap::new();
-    let mut active: Vec<(usize, u8, ValueId)> = Vec::new();
-    let mut free_regs: Vec<u8> = reg_pool.iter().rev().copied().collect();
-    let mut used_callee: Vec<u8> = Vec::new();
+    // GPR & FPR register pools (SysV AMD64 XMM regs are caller-saved, so use XMM8..XMM15 in leaf fns!)
+    let gpr_pool: Vec<u8> = if has_calls {
+        vec![RBX, R12, R13, R14, R15]
+    } else {
+        vec![R8, R9, R10, R11, RBX, R12, R13, R14, R15]
+    };
+    let fpr_pool: Vec<u8> = if has_calls {
+        vec![] // caller-saved across calls -> spill cleanly to [RBP + disp]
+    } else {
+        vec![8, 9, 10, 11, 12, 13, 14, 15]
+    };
 
-    for (vid, start, end) in sorted_ivs {
-        active.retain(|&(aend, areg, _)| {
-            if aend < start {
-                free_regs.push(areg);
-                false
+    let mut loc_of: HashMap<ValueId, PhysLoc> = HashMap::new();
+    let mut used_callee: Vec<u8> = Vec::new();
+    let mut next_spill_slot = 0usize;
+
+    let mut sorted_gpr: Vec<(ValueId, usize, usize)> = Vec::new();
+    let mut sorted_fpr: Vec<(ValueId, usize, usize)> = Vec::new();
+    for (&vid, &(s, e)) in &intervals {
+        if val_types.get(&vid) == Some(&SsaType::F64) {
+            sorted_fpr.push((vid, s, e));
+        } else {
+            sorted_gpr.push((vid, s, e));
+        }
+    }
+    sorted_gpr.sort_by_key(|&(_, s, e)| (s, e));
+    sorted_fpr.sort_by_key(|&(_, s, e)| (s, e));
+
+    // Allocate GPRs with Poletto-Sarkar longest-end eviction spilling!
+    {
+        let mut active: Vec<(usize, u8, ValueId)> = Vec::new();
+        let mut free_regs: Vec<u8> = gpr_pool.iter().rev().copied().collect();
+        for (vid, start, end) in sorted_gpr {
+            active.retain(|&(aend, areg, _)| {
+                if aend < start {
+                    free_regs.push(areg);
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(&phi_id) = phi_coalesce_target.get(&vid) {
+                if let Some(&PhysLoc::Gpr(phi_reg)) = loc_of.get(&phi_id) {
+                    loc_of.insert(vid, PhysLoc::Gpr(phi_reg));
+                    continue;
+                }
+            }
+            if let Some(reg) = free_regs.pop() {
+                if matches!(reg, RBX | R12 | R13 | R14 | R15) && !used_callee.contains(&reg) {
+                    used_callee.push(reg);
+                }
+                loc_of.insert(vid, PhysLoc::Gpr(reg));
+                active.push((end, reg, vid));
             } else {
-                true
-            }
-        });
-        if let Some(&phi_id) = phi_coalesce_target.get(&vid) {
-            if let Some(&phi_reg) = reg_of.get(&phi_id) {
-                reg_of.insert(vid, phi_reg);
-                continue;
+                let spill_idx = active
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, &(aend, _, _))| aend)
+                    .map(|(i, _)| i);
+                if let Some(si) = spill_idx {
+                    if active[si].0 > end {
+                        let (_ev_end, ev_reg, ev_vid) = active.remove(si);
+                        let slot = next_spill_slot;
+                        next_spill_slot += 1;
+                        loc_of.insert(ev_vid, PhysLoc::Spill(slot));
+                        for (&latch_v, &target_phi) in &phi_coalesce_target {
+                            if target_phi == ev_vid
+                                && loc_of.get(&latch_v) == Some(&PhysLoc::Gpr(ev_reg))
+                            {
+                                loc_of.insert(latch_v, PhysLoc::Spill(slot));
+                            }
+                        }
+                        loc_of.insert(vid, PhysLoc::Gpr(ev_reg));
+                        active.push((end, ev_reg, vid));
+                    } else {
+                        let slot = next_spill_slot;
+                        next_spill_slot += 1;
+                        loc_of.insert(vid, PhysLoc::Spill(slot));
+                    }
+                } else {
+                    let slot = next_spill_slot;
+                    next_spill_slot += 1;
+                    loc_of.insert(vid, PhysLoc::Spill(slot));
+                }
             }
         }
-        let reg = free_regs.pop()?;
-        if matches!(reg, RBX | R12 | R13 | R14 | R15) && !used_callee.contains(&reg) {
-            used_callee.push(reg);
+    }
+
+    // Allocate SSE2 FPRs (`f64`) with Poletto-Sarkar spilling!
+    {
+        let mut active: Vec<(usize, u8, ValueId)> = Vec::new();
+        let mut free_regs: Vec<u8> = fpr_pool.iter().rev().copied().collect();
+        for (vid, start, end) in sorted_fpr {
+            active.retain(|&(aend, areg, _)| {
+                if aend < start {
+                    free_regs.push(areg);
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(&phi_id) = phi_coalesce_target.get(&vid) {
+                if let Some(&PhysLoc::Fpr(phi_reg)) = loc_of.get(&phi_id) {
+                    loc_of.insert(vid, PhysLoc::Fpr(phi_reg));
+                    continue;
+                }
+            }
+            if let Some(reg) = free_regs.pop() {
+                loc_of.insert(vid, PhysLoc::Fpr(reg));
+                active.push((end, reg, vid));
+            } else {
+                let spill_idx = active
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, &(aend, _, _))| aend)
+                    .map(|(i, _)| i);
+                if let Some(si) = spill_idx {
+                    if active[si].0 > end {
+                        let (_ev_end, ev_reg, ev_vid) = active.remove(si);
+                        let slot = next_spill_slot;
+                        next_spill_slot += 1;
+                        loc_of.insert(ev_vid, PhysLoc::Spill(slot));
+                        for (&latch_v, &target_phi) in &phi_coalesce_target {
+                            if target_phi == ev_vid
+                                && loc_of.get(&latch_v) == Some(&PhysLoc::Fpr(ev_reg))
+                            {
+                                loc_of.insert(latch_v, PhysLoc::Spill(slot));
+                            }
+                        }
+                        loc_of.insert(vid, PhysLoc::Fpr(ev_reg));
+                        active.push((end, ev_reg, vid));
+                    } else {
+                        let slot = next_spill_slot;
+                        next_spill_slot += 1;
+                        loc_of.insert(vid, PhysLoc::Spill(slot));
+                    }
+                } else {
+                    let slot = next_spill_slot;
+                    next_spill_slot += 1;
+                    loc_of.insert(vid, PhysLoc::Spill(slot));
+                }
+            }
         }
-        reg_of.insert(vid, reg);
-        active.push((end, reg, vid));
     }
 
     let total_intervals = intervals.len();
-    let unique_phys_regs: BTreeSet<u8> = reg_of.values().copied().collect();
-    let reused_regs = total_intervals.saturating_sub(unique_phys_regs.len());
-    let spills_avoided = total_intervals.saturating_sub(5);
+    let unique_phys_regs: BTreeSet<PhysLoc> = loc_of
+        .values()
+        .copied()
+        .filter(|l| !matches!(l, PhysLoc::Spill(_)))
+        .collect();
+    let reused_regs = total_intervals.saturating_sub(unique_phys_regs.len() + next_spill_slot);
+    let spills_avoided = total_intervals.saturating_sub(5 + next_spill_slot);
 
     let unroll_plan = detect_unrollable_loop_x86(
         ssa,
@@ -513,45 +751,75 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
     let mut code: Vec<u8> = Vec::with_capacity(256);
     let mut call_patches: Vec<(usize, String)> = Vec::new();
     let mut loops_unrolled = 0usize;
+    let mut f64_ops = 0usize;
 
-    // Prologue: maintain 16-byte stack alignment when calls exist!
-    let need_align_pad = has_calls && used_callee.len().is_multiple_of(2);
+    // Frame setup: push RBP whenever spills exist so `[RBP + disp32]` is 100% Call-safe!
+    let use_rbp = next_spill_slot > 0;
+    if use_rbp {
+        emit_push(&mut code, RBP);
+        emit_mov_rr(&mut code, RBP, RSP);
+    }
     for &r in &used_callee {
         emit_push(&mut code, r);
     }
-    if need_align_pad {
-        code.extend_from_slice(&[0x48, 0x83, 0xec, 0x08]); // SUB RSP, 8
+    // Maintain 16-byte stack alignment: entry RSP is 8 mod 16 (return addr).
+    let pushed_count = usize::from(use_rbp) + used_callee.len();
+    let raw_spill_bytes = next_spill_slot * 8;
+    let total_below_entry = pushed_count * 8 + raw_spill_bytes;
+    let sub_rsp = if has_calls || use_rbp {
+        let rem = (8 + total_below_entry) % 16;
+        raw_spill_bytes + if rem == 0 { 0 } else { 16 - rem }
+    } else {
+        0
+    };
+    if sub_rsp > 0 {
+        emit_alu_ri32(&mut code, 5, RSP, sub_rsp as i32); // SUB RSP, sub_rsp
     }
 
-    // Copy System V ABI params (RDI, RSI, RDX, RCX, R8, R9) into allocated registers safely!
-    // Use parallel move via stack push/pop if params overlap R8/R9!
+    let spill_disp = |slot: usize| -> i32 { -(((used_callee.len() + slot + 1) * 8) as i32) };
+
+    // Copy System V ABI params (RDI, RSI, RDX, RCX, R8, R9) into allocated GPR/FPR/Spill locations!
     let abi_regs: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
-    let mut param_copies: Vec<(u8, u8)> = Vec::new();
+    let mut gpr_param_copies: Vec<(u8, u8)> = Vec::new();
+    let mut fpr_or_spill_params: Vec<(PhysLoc, u8)> = Vec::new();
     for &(_, _, pid) in &ssa.params {
-        if let Some(&dst) = reg_of.get(&pid) {
+        if let Some(&dst) = loc_of.get(&pid) {
             if let Some(SsaInst {
                 op: SsaOp::Param(idx, _),
                 ..
             }) = inst_by_id.get(&pid)
             {
                 let src = abi_regs[*idx];
-                if dst != src {
-                    param_copies.push((dst, src));
+                match dst {
+                    PhysLoc::Gpr(rd) => {
+                        if rd != src {
+                            gpr_param_copies.push((rd, src));
+                        }
+                    }
+                    other => fpr_or_spill_params.push((other, src)),
                 }
             }
         }
     }
-    while !param_copies.is_empty() {
-        if let Some(p) = param_copies
+    // Emit FPR & spill param stores FIRST (before GPR copies can overwrite R8/R9!)
+    for (dst, src) in fpr_or_spill_params {
+        match dst {
+            PhysLoc::Fpr(xd) => emit_movq_xmm_gpr(&mut code, xd, src),
+            PhysLoc::Spill(slot) => emit_store_gpr_rbp(&mut code, src, spill_disp(slot)),
+            PhysLoc::Gpr(_) => {}
+        }
+    }
+    while !gpr_param_copies.is_empty() {
+        if let Some(p) = gpr_param_copies
             .iter()
-            .position(|(d, _)| !param_copies.iter().any(|(_, s)| s == d))
+            .position(|(d, _)| !gpr_param_copies.iter().any(|(_, s)| s == d))
         {
-            let (d, s) = param_copies.remove(p);
+            let (d, s) = gpr_param_copies.remove(p);
             emit_mov_rr(&mut code, d, s);
         } else {
-            let (_, s0) = param_copies[0];
+            let (_, s0) = gpr_param_copies[0];
             emit_mov_rr(&mut code, RAX, s0);
-            for (_, s) in &mut param_copies {
+            for (_, s) in &mut gpr_param_copies {
                 if *s == s0 {
                     *s = RAX;
                 }
@@ -559,7 +827,7 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
         }
     }
 
-    let materialize = |code: &mut Vec<u8>, vid: ValueId, scratch: u8| -> Option<u8> {
+    let mat_gpr = |code: &mut Vec<u8>, vid: ValueId, scratch: u8| -> Option<u8> {
         if let Some(&c) = const_ints.get(&vid) {
             emit_mov_ri64(code, scratch, c as u64);
             return Some(scratch);
@@ -568,146 +836,343 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
             emit_mov_ri64(code, scratch, u64::from(b));
             return Some(scratch);
         }
-        reg_of.get(&vid).copied()
+        match *loc_of.get(&vid)? {
+            PhysLoc::Gpr(r) => Some(r),
+            PhysLoc::Spill(slot) => {
+                emit_load_gpr_rbp(code, scratch, spill_disp(slot));
+                Some(scratch)
+            }
+            PhysLoc::Fpr(x) => {
+                emit_movq_gpr_xmm(code, scratch, x);
+                Some(scratch)
+            }
+        }
+    };
+
+    let mat_fpr = |code: &mut Vec<u8>, vid: ValueId, xscratch: u8, gscratch: u8| -> Option<u8> {
+        if let Some(&bits) = const_floats.get(&vid) {
+            emit_mov_ri64(code, gscratch, bits);
+            emit_movq_xmm_gpr(code, xscratch, gscratch);
+            return Some(xscratch);
+        }
+        match *loc_of.get(&vid)? {
+            PhysLoc::Fpr(x) => Some(x),
+            PhysLoc::Spill(slot) => {
+                emit_load_xmm_rbp(code, xscratch, spill_disp(slot));
+                Some(xscratch)
+            }
+            PhysLoc::Gpr(r) => {
+                emit_movq_xmm_gpr(code, xscratch, r);
+                Some(xscratch)
+            }
+        }
+    };
+
+    let store_gpr = |code: &mut Vec<u8>, dst: PhysLoc, src_r: u8| match dst {
+        PhysLoc::Gpr(rd) => emit_mov_rr(code, rd, src_r),
+        PhysLoc::Spill(slot) => emit_store_gpr_rbp(code, src_r, spill_disp(slot)),
+        PhysLoc::Fpr(xd) => emit_movq_xmm_gpr(code, xd, src_r),
+    };
+
+    let store_fpr = |code: &mut Vec<u8>, dst: PhysLoc, src_x: u8| match dst {
+        PhysLoc::Fpr(xd) => emit_movsd_rr(code, xd, src_x),
+        PhysLoc::Spill(slot) => emit_store_xmm_rbp(code, src_x, spill_disp(slot)),
+        PhysLoc::Gpr(rd) => emit_movq_gpr_xmm(code, rd, src_x),
     };
 
     let emit_phi_moves = |code: &mut Vec<u8>, from_bb: BlockId, to_bb: BlockId| -> Option<()> {
-        let mut reg_moves: Vec<(u8, u8)> = Vec::new();
-        let mut const_moves: Vec<(u8, u64)> = Vec::new();
+        let mut loc_moves: Vec<(PhysLoc, PhysLoc, bool)> = Vec::new();
+        let mut const_int_moves: Vec<(PhysLoc, u64)> = Vec::new();
+        let mut const_fp_moves: Vec<(PhysLoc, u64)> = Vec::new();
+
         for phi in &ssa.blocks[to_bb].phis {
-            let Some(&dst) = reg_of.get(&phi.id) else {
+            let Some(&dst) = loc_of.get(&phi.id) else {
                 continue;
             };
+            let is_fp = phi.ty == SsaType::F64;
             if let Some(&(_, src_v)) = phi.incoming.iter().find(|(p, _)| *p == from_bb) {
                 if let Some(&c) = const_ints.get(&src_v) {
-                    const_moves.push((dst, c as u64));
+                    const_int_moves.push((dst, c as u64));
                 } else if let Some(&b) = const_bools.get(&src_v) {
-                    const_moves.push((dst, u64::from(b)));
+                    const_int_moves.push((dst, u64::from(b)));
+                } else if let Some(&bits) = const_floats.get(&src_v) {
+                    const_fp_moves.push((dst, bits));
                 } else {
-                    let sr = *reg_of.get(&src_v)?;
-                    if sr != dst {
-                        reg_moves.push((dst, sr));
+                    let sloc = *loc_of.get(&src_v)?;
+                    if sloc != dst {
+                        loc_moves.push((dst, sloc, is_fp));
                     }
                 }
             }
         }
-        while !reg_moves.is_empty() {
-            if let Some(p) = reg_moves
-                .iter()
-                .position(|(d, _)| !reg_moves.iter().any(|(_, s)| s == d))
-            {
-                let (d, s) = reg_moves.remove(p);
-                emit_mov_rr(code, d, s);
+
+        let copy_loc = |code: &mut Vec<u8>, dst: PhysLoc, src: PhysLoc, is_fp: bool| {
+            if is_fp {
+                match (dst, src) {
+                    (PhysLoc::Fpr(xd), PhysLoc::Fpr(xs)) => emit_movsd_rr(code, xd, xs),
+                    (PhysLoc::Fpr(xd), PhysLoc::Spill(sl)) => {
+                        emit_load_xmm_rbp(code, xd, spill_disp(sl));
+                    }
+                    (PhysLoc::Spill(sl), PhysLoc::Fpr(xs)) => {
+                        emit_store_xmm_rbp(code, xs, spill_disp(sl));
+                    }
+                    (PhysLoc::Spill(dl), PhysLoc::Spill(sl)) => {
+                        emit_load_xmm_rbp(code, 0, spill_disp(sl));
+                        emit_store_xmm_rbp(code, 0, spill_disp(dl));
+                    }
+                    _ => {}
+                }
             } else {
-                let (_, s0) = reg_moves[0];
-                emit_mov_rr(code, RAX, s0);
-                for (_, s) in &mut reg_moves {
+                match (dst, src) {
+                    (PhysLoc::Gpr(rd), PhysLoc::Gpr(rs)) => emit_mov_rr(code, rd, rs),
+                    (PhysLoc::Gpr(rd), PhysLoc::Spill(sl)) => {
+                        emit_load_gpr_rbp(code, rd, spill_disp(sl));
+                    }
+                    (PhysLoc::Spill(sl), PhysLoc::Gpr(rs)) => {
+                        emit_store_gpr_rbp(code, rs, spill_disp(sl));
+                    }
+                    (PhysLoc::Spill(dl), PhysLoc::Spill(sl)) => {
+                        emit_load_gpr_rbp(code, RAX, spill_disp(sl));
+                        emit_store_gpr_rbp(code, RAX, spill_disp(dl));
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        while !loc_moves.is_empty() {
+            if let Some(p) = loc_moves
+                .iter()
+                .position(|(d, _, _)| !loc_moves.iter().any(|(_, s, _)| s == d))
+            {
+                let (d, s, is_fp) = loc_moves.remove(p);
+                copy_loc(code, d, s, is_fp);
+            } else {
+                let (_, s0, is_fp) = loc_moves[0];
+                let tmp = if is_fp {
+                    PhysLoc::Fpr(1)
+                } else {
+                    PhysLoc::Gpr(RCX)
+                };
+                copy_loc(code, tmp, s0, is_fp);
+                for (_, s, _) in &mut loc_moves {
                     if *s == s0 {
-                        *s = RAX;
+                        *s = tmp;
                     }
                 }
             }
         }
-        for (dst, c) in const_moves {
-            emit_mov_ri64(code, dst, c);
+        for (dst, c) in const_int_moves {
+            match dst {
+                PhysLoc::Gpr(rd) => emit_mov_ri64(code, rd, c),
+                PhysLoc::Spill(sl) => {
+                    emit_mov_ri64(code, RAX, c);
+                    emit_store_gpr_rbp(code, RAX, spill_disp(sl));
+                }
+                PhysLoc::Fpr(xd) => {
+                    emit_mov_ri64(code, RAX, c);
+                    emit_movq_xmm_gpr(code, xd, RAX);
+                }
+            }
+        }
+        for (dst, bits) in const_fp_moves {
+            emit_mov_ri64(code, RAX, bits);
+            match dst {
+                PhysLoc::Fpr(xd) => emit_movq_xmm_gpr(code, xd, RAX),
+                PhysLoc::Spill(sl) => emit_store_gpr_rbp(code, RAX, spill_disp(sl)),
+                PhysLoc::Gpr(rd) => emit_mov_rr(code, rd, RAX),
+            }
         }
         Some(())
     };
 
-    let emit_inst = |code: &mut Vec<u8>,
-                     call_patches: &mut Vec<(usize, String)>,
-                     inst: &SsaInst|
+    let mut emit_inst = |code: &mut Vec<u8>,
+                         call_patches: &mut Vec<(usize, String)>,
+                         inst: &SsaInst|
      -> Option<()> {
         if fused_cmps.contains(&inst.id)
             || matches!(
                 inst.op,
-                SsaOp::Param(_, _) | SsaOp::ConstInt(_) | SsaOp::ConstBool(_)
+                SsaOp::Param(_, _)
+                    | SsaOp::ConstInt(_)
+                    | SsaOp::ConstFloat(_)
+                    | SsaOp::ConstBool(_)
             )
         {
             return Some(());
         }
-        let dst = reg_of.get(&inst.id).copied();
+        let dst_opt = loc_of.get(&inst.id).copied();
         match &inst.op {
             SsaOp::Copy(src) => {
-                if let Some(rd) = dst {
-                    let rs = materialize(code, *src, rd)?;
-                    emit_mov_rr(code, rd, rs);
+                if let Some(dst) = dst_opt {
+                    if inst.ty == SsaType::F64 {
+                        let xt = match dst {
+                            PhysLoc::Fpr(x) => x,
+                            _ => 0,
+                        };
+                        let xs = mat_fpr(code, *src, xt, RAX)?;
+                        store_fpr(code, dst, xs);
+                    } else {
+                        let rt = match dst {
+                            PhysLoc::Gpr(r) => r,
+                            _ => RAX,
+                        };
+                        let rs = mat_gpr(code, *src, rt)?;
+                        store_gpr(code, dst, rs);
+                    }
                 }
             }
             SsaOp::UnaryOp { op, val } => {
-                let rd = dst?;
-                let rs = materialize(code, *val, RAX)?;
-                match op {
-                    UnaryOp::Neg => {
-                        emit_mov_rr(code, rd, rs);
-                        code.push(rex(true, 0, 0, rd));
-                        code.push(0xf7);
-                        code.push(modrm(3, 3, rd)); // NEG rd
+                let dst = dst_opt?;
+                if inst.ty == SsaType::F64 || val_types.get(val) == Some(&SsaType::F64) {
+                    f64_ops += 1;
+                    let xs = mat_fpr(code, *val, 0, RAX)?;
+                    let xd = match dst {
+                        PhysLoc::Fpr(x) => x,
+                        _ => 0,
+                    };
+                    match op {
+                        UnaryOp::Neg => {
+                            emit_movsd_rr(code, xd, xs);
+                            emit_mov_ri64(code, RAX, 0x8000_0000_0000_0000u64);
+                            emit_movq_xmm_gpr(code, 2, RAX);
+                            emit_xorpd_rr(code, xd, 2);
+                        }
+                        UnaryOp::Not => return None,
                     }
-                    UnaryOp::Not => {
-                        emit_cmp_ri32(code, rs, 0);
-                        emit_setcc(code, rd, CC_E);
+                    store_fpr(code, dst, xd);
+                } else {
+                    let rs = mat_gpr(code, *val, RAX)?;
+                    let rd = match dst {
+                        PhysLoc::Gpr(r) => r,
+                        _ => RAX,
+                    };
+                    match op {
+                        UnaryOp::Neg => {
+                            emit_mov_rr(code, rd, rs);
+                            code.push(rex(true, 0, 0, rd));
+                            code.push(0xf7);
+                            code.push(modrm(3, 3, rd)); // NEG rd
+                        }
+                        UnaryOp::Not => {
+                            emit_cmp_ri32(code, rs, 0);
+                            emit_setcc(code, rd, CC_E);
+                        }
                     }
+                    store_gpr(code, dst, rd);
                 }
             }
             SsaOp::BinOp { op, lhs, rhs } => {
-                let rd = dst?;
+                let dst = dst_opt?;
+                let is_fp = val_types.get(lhs) == Some(&SsaType::F64)
+                    || val_types.get(rhs) == Some(&SsaType::F64)
+                    || inst.ty == SsaType::F64;
+
+                if is_fp {
+                    f64_ops += 1;
+                    let xn = mat_fpr(code, *lhs, 0, RAX)?;
+                    let xm = mat_fpr(code, *rhs, 1, RCX)?;
+                    match op {
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                            let opcode = match op {
+                                BinOp::Add => 0x58,
+                                BinOp::Sub => 0x5c,
+                                BinOp::Mul => 0x59,
+                                BinOp::Div => 0x5e,
+                                _ => unreachable!(),
+                            };
+                            let xd = match dst {
+                                PhysLoc::Fpr(x) => x,
+                                _ => 2,
+                            };
+                            if xd == xm {
+                                emit_movsd_rr(code, 2, xn);
+                                emit_sse_sd(code, opcode, 2, xm);
+                                emit_movsd_rr(code, xd, 2);
+                            } else {
+                                emit_movsd_rr(code, xd, xn);
+                                emit_sse_sd(code, opcode, xd, xm);
+                            }
+                            store_fpr(code, dst, xd);
+                        }
+                        _ => {
+                            let cc = emit_fcmp_x86(code, *op, xn, xm)?;
+                            let rd = match dst {
+                                PhysLoc::Gpr(r) => r,
+                                _ => RAX,
+                            };
+                            emit_setcc(code, rd, cc);
+                            store_gpr(code, dst, rd);
+                        }
+                    }
+                    return Some(());
+                }
+
+                let rd = match dst {
+                    PhysLoc::Gpr(r) => r,
+                    _ => RAX,
+                };
                 let is_signed = val_types.get(lhs) == Some(&SsaType::I64)
                     || val_types.get(rhs) == Some(&SsaType::I64);
                 let rc = const_ints.get(rhs).copied();
 
-                // Fast immediate / 3-operand LEA / strength-reduction paths!
                 if let Some(c) = rc {
                     if *op == BinOp::Add && (i32::MIN as i128..=i32::MAX as i128).contains(&c) {
-                        let rn = materialize(code, *lhs, RAX)?;
+                        let rn = mat_gpr(code, *lhs, RAX)?;
                         emit_mov_rr(code, rd, rn);
                         emit_alu_ri32(code, 0, rd, c as i32);
+                        store_gpr(code, dst, rd);
                         return Some(());
                     }
                     if *op == BinOp::Sub && (i32::MIN as i128..=i32::MAX as i128).contains(&c) {
-                        let rn = materialize(code, *lhs, RAX)?;
+                        let rn = mat_gpr(code, *lhs, RAX)?;
                         emit_mov_rr(code, rd, rn);
                         emit_alu_ri32(code, 5, rd, c as i32);
+                        store_gpr(code, dst, rd);
                         return Some(());
                     }
                     if *op == BinOp::Mul && c > 0 && (c as u64).is_power_of_two() {
-                        let rn = materialize(code, *lhs, RAX)?;
+                        let rn = mat_gpr(code, *lhs, RAX)?;
                         let sh = (c as u64).trailing_zeros() as u8;
                         emit_mov_rr(code, rd, rn);
                         if sh > 0 {
                             emit_sh_imm(code, 4, rd, sh);
                         }
+                        store_gpr(code, dst, rd);
                         return Some(());
                     }
                     if *op == BinOp::Div && !is_signed && c > 0 && (c as u64).is_power_of_two() {
-                        let rn = materialize(code, *lhs, RAX)?;
+                        let rn = mat_gpr(code, *lhs, RAX)?;
                         let sh = (c as u64).trailing_zeros() as u8;
                         emit_mov_rr(code, rd, rn);
                         if sh > 0 {
                             emit_sh_imm(code, 5, rd, sh);
                         }
+                        store_gpr(code, dst, rd);
                         return Some(());
                     }
                     if *op == BinOp::Shl && (0..64).contains(&c) {
-                        let rn = materialize(code, *lhs, RAX)?;
+                        let rn = mat_gpr(code, *lhs, RAX)?;
                         emit_mov_rr(code, rd, rn);
                         if c > 0 {
                             emit_sh_imm(code, 4, rd, c as u8);
                         }
+                        store_gpr(code, dst, rd);
                         return Some(());
                     }
                     if *op == BinOp::Shr && !is_signed && (0..64).contains(&c) {
-                        let rn = materialize(code, *lhs, RAX)?;
+                        let rn = mat_gpr(code, *lhs, RAX)?;
                         emit_mov_rr(code, rd, rn);
                         if c > 0 {
                             emit_sh_imm(code, 5, rd, c as u8);
                         }
+                        store_gpr(code, dst, rd);
                         return Some(());
                     }
                 }
 
-                let rn = materialize(code, *lhs, RAX)?;
-                let rm = materialize(code, *rhs, RCX)?;
+                let rn = mat_gpr(code, *lhs, RAX)?;
+                let rm = mat_gpr(code, *rhs, RCX)?;
                 match op {
                     BinOp::Add => emit_lea_add(code, rd, rn, rm),
                     BinOp::Sub => {
@@ -790,11 +1255,17 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
                         emit_setcc(code, rd, cc);
                     }
                 }
+                store_gpr(code, dst, rd);
             }
             SsaOp::Call { callee, args, .. } => {
-                // Stage args into SysV ABI regs (RDI, RSI, RDX, RCX, R8, R9)
                 for (_, av) in args {
-                    let r = materialize(code, *av, RAX)?;
+                    let r = if val_types.get(av) == Some(&SsaType::F64) {
+                        let x = mat_fpr(code, *av, 0, RAX)?;
+                        emit_movq_gpr_xmm(code, RAX, x);
+                        RAX
+                    } else {
+                        mat_gpr(code, *av, RAX)?
+                    };
                     code.extend_from_slice(&[0x48, 0x83, 0xec, 0x08]); // SUB RSP, 8
                     emit_push(code, r);
                 }
@@ -806,13 +1277,50 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
                 let rel_pos = code.len();
                 code.extend_from_slice(&[0, 0, 0, 0]);
                 call_patches.push((rel_pos, callee.clone()));
-                if let Some(rd) = dst {
-                    emit_mov_rr(code, rd, RAX);
+                if let Some(dst) = dst_opt {
+                    if inst.ty == SsaType::F64 {
+                        match dst {
+                            PhysLoc::Fpr(xd) => emit_movq_xmm_gpr(code, xd, RAX),
+                            PhysLoc::Spill(sl) => emit_store_gpr_rbp(code, RAX, spill_disp(sl)),
+                            PhysLoc::Gpr(rd) => emit_mov_rr(code, rd, RAX),
+                        }
+                    } else {
+                        store_gpr(code, dst, RAX);
+                    }
                 }
             }
             _ => return None,
         }
         Some(())
+    };
+
+    let emit_fused_cmp = |code: &mut Vec<u8>, cond: ValueId| -> Option<u8> {
+        let Some(SsaInst {
+            op: SsaOp::BinOp { op, lhs, rhs },
+            ..
+        }) = inst_by_id.get(&cond)
+        else {
+            return None;
+        };
+        if val_types.get(lhs) == Some(&SsaType::F64) || val_types.get(rhs) == Some(&SsaType::F64) {
+            let xn = mat_fpr(code, *lhs, 0, RAX)?;
+            let xm = mat_fpr(code, *rhs, 1, RCX)?;
+            return emit_fcmp_x86(code, *op, xn, xm);
+        }
+        let is_signed =
+            val_types.get(lhs) == Some(&SsaType::I64) || val_types.get(rhs) == Some(&SsaType::I64);
+        let cc = cc_for_cmp(*op, is_signed)?;
+        if let Some(&c) = const_ints.get(rhs) {
+            if (i32::MIN as i128..=i32::MAX as i128).contains(&c) {
+                let rn = mat_gpr(code, *lhs, RAX)?;
+                emit_cmp_ri32(code, rn, c as i32);
+                return Some(cc);
+            }
+        }
+        let rn = mat_gpr(code, *lhs, RAX)?;
+        let rm = mat_gpr(code, *rhs, RCX)?;
+        emit_cmp_rr(code, rn, rm);
+        Some(cc)
     };
 
     let mut bb_offsets: HashMap<BlockId, usize> = HashMap::new();
@@ -822,60 +1330,64 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
     for &bid in &rpo {
         bb_offsets.insert(bid, code.len());
 
-        // 4× Hardware Loop Unrolling for single-path counting loops!
         if let Some(ref plan) = unroll_plan {
             if plan.header == bid {
-                let iv_reg = *reg_of.get(&plan.iv_phi)?;
-                let const_lim = const_ints.get(&plan.limit_val).copied();
-                let can_unroll = match const_lim {
-                    Some(c) => c >= 4,
-                    None => reg_of.contains_key(&plan.limit_val),
-                };
-                if can_unroll {
-                    let mut j_skip1 = None;
-                    if let Some(c) = const_lim {
-                        emit_mov_ri64(&mut code, RDX, (c - 4) as u64);
-                    } else {
-                        let lim_reg = reg_of[&plan.limit_val];
-                        emit_cmp_ri32(&mut code, lim_reg, 4);
-                        code.extend_from_slice(&[0x0f, 0x80 | CC_B, 0, 0, 0, 0]); // JB .scalar
-                        j_skip1 = Some(code.len() - 4);
-                        emit_mov_rr(&mut code, RDX, lim_reg);
-                        emit_alu_ri32(&mut code, 5, RDX, 4); // RDX = limit - 4
-                    }
-                    emit_cmp_rr(&mut code, iv_reg, RDX);
-                    code.extend_from_slice(&[0x0f, 0x80 | CC_A, 0, 0, 0, 0]); // JA .scalar
-                    let j_skip2 = code.len() - 4;
-
-                    let unroll_top = code.len();
-                    for _copy in 0..4 {
-                        for &lb in &plan.body_chain {
-                            for inst in &ssa.blocks[lb].insts {
-                                emit_inst(&mut code, &mut call_patches, inst)?;
-                            }
+                if let Some(&PhysLoc::Gpr(iv_reg)) = loc_of.get(&plan.iv_phi) {
+                    let const_lim = const_ints.get(&plan.limit_val).copied();
+                    let lim_reg_opt = match loc_of.get(&plan.limit_val) {
+                        Some(&PhysLoc::Gpr(r)) => Some(r),
+                        _ => None,
+                    };
+                    let can_unroll = match const_lim {
+                        Some(c) => c >= 4,
+                        None => lim_reg_opt.is_some(),
+                    };
+                    if can_unroll {
+                        let mut j_skip1 = None;
+                        if let Some(c) = const_lim {
+                            emit_mov_ri64(&mut code, RDX, (c - 4) as u64);
+                        } else {
+                            let lim_reg = lim_reg_opt.unwrap();
+                            emit_cmp_ri32(&mut code, lim_reg, 4);
+                            code.extend_from_slice(&[0x0f, 0x80 | CC_B, 0, 0, 0, 0]);
+                            j_skip1 = Some(code.len() - 4);
+                            emit_mov_rr(&mut code, RDX, lim_reg);
+                            emit_alu_ri32(&mut code, 5, RDX, 4);
                         }
-                        emit_phi_moves(&mut code, plan.latch, plan.header)?;
-                    }
-                    if let Some(c) = const_lim {
-                        emit_mov_ri64(&mut code, RDX, (c - 4) as u64);
-                    } else {
-                        let lim_reg = reg_of[&plan.limit_val];
-                        emit_mov_rr(&mut code, RDX, lim_reg);
-                        emit_alu_ri32(&mut code, 5, RDX, 4);
-                    }
-                    emit_cmp_rr(&mut code, iv_reg, RDX);
-                    code.extend_from_slice(&[0x0f, 0x80 | CC_BE]); // JBE unroll_top
-                    let rel = (unroll_top as isize) - ((code.len() + 4) as isize);
-                    code.extend_from_slice(&(rel as i32).to_le_bytes());
+                        emit_cmp_rr(&mut code, iv_reg, RDX);
+                        code.extend_from_slice(&[0x0f, 0x80 | CC_A, 0, 0, 0, 0]);
+                        let j_skip2 = code.len() - 4;
 
-                    let scalar_hdr = code.len();
-                    if let Some(s1) = j_skip1 {
-                        let r1 = (scalar_hdr as isize) - ((s1 + 4) as isize);
-                        code[s1..s1 + 4].copy_from_slice(&(r1 as i32).to_le_bytes());
+                        let unroll_top = code.len();
+                        for _copy in 0..4 {
+                            for &lb in &plan.body_chain {
+                                for inst in &ssa.blocks[lb].insts {
+                                    emit_inst(&mut code, &mut call_patches, inst)?;
+                                }
+                            }
+                            emit_phi_moves(&mut code, plan.latch, plan.header)?;
+                        }
+                        if let Some(c) = const_lim {
+                            emit_mov_ri64(&mut code, RDX, (c - 4) as u64);
+                        } else {
+                            let lim_reg = lim_reg_opt.unwrap();
+                            emit_mov_rr(&mut code, RDX, lim_reg);
+                            emit_alu_ri32(&mut code, 5, RDX, 4);
+                        }
+                        emit_cmp_rr(&mut code, iv_reg, RDX);
+                        code.extend_from_slice(&[0x0f, 0x80 | CC_BE]);
+                        let rel = (unroll_top as isize) - ((code.len() + 4) as isize);
+                        code.extend_from_slice(&(rel as i32).to_le_bytes());
+
+                        let scalar_hdr = code.len();
+                        if let Some(s1) = j_skip1 {
+                            let r1 = (scalar_hdr as isize) - ((s1 + 4) as isize);
+                            code[s1..s1 + 4].copy_from_slice(&(r1 as i32).to_le_bytes());
+                        }
+                        let r2 = (scalar_hdr as isize) - ((j_skip2 + 4) as isize);
+                        code[j_skip2..j_skip2 + 4].copy_from_slice(&(r2 as i32).to_le_bytes());
+                        loops_unrolled += 1;
                     }
-                    let r2 = (scalar_hdr as isize) - ((j_skip2 + 4) as isize);
-                    code[j_skip2..j_skip2 + 4].copy_from_slice(&(r2 as i32).to_le_bytes());
-                    loops_unrolled += 1;
                 }
             }
         }
@@ -888,7 +1400,7 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
         match bb.term {
             Terminator::Jump(target) => {
                 emit_phi_moves(&mut code, bid, target)?;
-                code.push(0xe9); // JMP rel32
+                code.push(0xe9);
                 jmp_patches.push((code.len(), target));
                 code.extend_from_slice(&[0, 0, 0, 0]);
             }
@@ -905,53 +1417,39 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
                     .phis
                     .iter()
                     .any(|p| p.incoming.iter().any(|(pr, _)| *pr == bid));
-
-                let mut cc = CC_NE;
-                if fused_cmps.contains(&cond) {
-                    if let Some(SsaInst {
-                        op: SsaOp::BinOp { op, lhs, rhs },
-                        ..
-                    }) = inst_by_id.get(&cond)
-                    {
-                        let is_signed = val_types.get(lhs) == Some(&SsaType::I64)
-                            || val_types.get(rhs) == Some(&SsaType::I64);
-                        cc = cc_for_cmp(*op, is_signed)?;
-                        let rn = materialize(&mut code, *lhs, RAX)?;
-                        if let Some(&c) = const_ints.get(rhs) {
-                            if (i32::MIN as i128..=i32::MAX as i128).contains(&c) {
-                                emit_cmp_ri32(&mut code, rn, c as i32);
-                            } else {
-                                let rm = materialize(&mut code, *rhs, RCX)?;
-                                emit_cmp_rr(&mut code, rn, rm);
-                            }
-                        } else {
-                            let rm = materialize(&mut code, *rhs, RCX)?;
-                            emit_cmp_rr(&mut code, rn, rm);
-                        }
-                    }
-                } else {
-                    let cr = materialize(&mut code, cond, RAX)?;
-                    emit_cmp_ri32(&mut code, cr, 0);
-                }
-
                 if then_has_phis || else_has_phis {
+                    let cc = if fused_cmps.contains(&cond) {
+                        emit_fused_cmp(&mut code, cond)?
+                    } else {
+                        let cr = mat_gpr(&mut code, cond, RAX)?;
+                        emit_cmp_ri32(&mut code, cr, 0);
+                        CC_NE
+                    };
                     code.extend_from_slice(&[0x0f, 0x80 | (cc ^ 1), 0, 0, 0, 0]);
-                    let j_else = code.len() - 4;
+                    let j_else_pos = code.len() - 4;
                     emit_phi_moves(&mut code, bid, then_bb)?;
                     code.push(0xe9);
                     jmp_patches.push((code.len(), then_bb));
                     code.extend_from_slice(&[0, 0, 0, 0]);
                     let else_tramp = code.len();
-                    let rel = (else_tramp as isize) - ((j_else + 4) as isize);
-                    code[j_else..j_else + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+                    let rel = (else_tramp as isize) - ((j_else_pos + 4) as isize);
+                    code[j_else_pos..j_else_pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
                     emit_phi_moves(&mut code, bid, else_bb)?;
                     code.push(0xe9);
                     jmp_patches.push((code.len(), else_bb));
                     code.extend_from_slice(&[0, 0, 0, 0]);
-                } else {
-                    code.extend_from_slice(&[0x0f, 0x80 | cc]);
-                    jcc_patches.push((code.len(), then_bb));
+                } else if fused_cmps.contains(&cond) {
+                    let cc = emit_fused_cmp(&mut code, cond)?;
+                    code.extend_from_slice(&[0x0f, 0x80 | cc, 0, 0, 0, 0]);
+                    jcc_patches.push((code.len() - 4, then_bb));
+                    code.push(0xe9);
+                    jmp_patches.push((code.len(), else_bb));
                     code.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let cr = mat_gpr(&mut code, cond, RAX)?;
+                    emit_cmp_ri32(&mut code, cr, 0);
+                    code.extend_from_slice(&[0x0f, 0x80 | CC_NE, 0, 0, 0, 0]);
+                    jcc_patches.push((code.len() - 4, then_bb));
                     code.push(0xe9);
                     jmp_patches.push((code.len(), else_bb));
                     code.extend_from_slice(&[0, 0, 0, 0]);
@@ -959,16 +1457,24 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
             }
             Terminator::Return(ret_v) => {
                 if let Some(v) = ret_v {
-                    let r = materialize(&mut code, v, RAX)?;
-                    emit_mov_rr(&mut code, RAX, r);
+                    if ssa.ret_ty == SsaType::F64 || val_types.get(&v) == Some(&SsaType::F64) {
+                        let x = mat_fpr(&mut code, v, 0, RAX)?;
+                        emit_movq_gpr_xmm(&mut code, RAX, x);
+                    } else {
+                        let r = mat_gpr(&mut code, v, RAX)?;
+                        emit_mov_rr(&mut code, RAX, r);
+                    }
                 } else {
                     emit_mov_ri64(&mut code, RAX, 0);
                 }
-                if need_align_pad {
-                    code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
+                if sub_rsp > 0 {
+                    emit_alu_ri32(&mut code, 0, RSP, sub_rsp as i32); // ADD RSP, sub_rsp
                 }
                 for &r in used_callee.iter().rev() {
                     emit_pop(&mut code, r);
+                }
+                if use_rbp {
+                    emit_pop(&mut code, RBP);
                 }
                 code.push(0xc3); // RET
             }
@@ -976,24 +1482,26 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
         }
     }
 
-    for (site, target) in jmp_patches {
+    for (pos, target) in jmp_patches {
         let to = *bb_offsets.get(&target)?;
-        let rel = (to as isize) - ((site + 4) as isize);
-        code[site..site + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        let rel = (to as isize) - ((pos + 4) as isize);
+        code[pos..pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
     }
-    for (site, target) in jcc_patches {
+    for (pos, target) in jcc_patches {
         let to = *bb_offsets.get(&target)?;
-        let rel = (to as isize) - ((site + 4) as isize);
-        code[site..site + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        let rel = (to as isize) - ((pos + 4) as isize);
+        code[pos..pos + 4].copy_from_slice(&(rel as i32).to_le_bytes());
     }
 
     Some(SsaX86Code {
         bytes: code,
         call_patches,
         loops_unrolled,
-        regs_allocated: reg_of.len(),
+        regs_allocated: loc_of.len(),
         reused_regs,
         spills_avoided,
+        spills_used: next_spill_slot,
+        f64_ops,
     })
 }
 
@@ -1068,7 +1576,7 @@ fn detect_unrollable_loop_x86(
                 }
                 total_insts += 1;
             }
-            if !ok || total_insts > 20 {
+            if !ok || total_insts > 24 {
                 ok = false;
                 break;
             }

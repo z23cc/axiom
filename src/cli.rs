@@ -42,9 +42,11 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v3.0 — Apex Singularity: SSA-Direct 3-Operand ARM64 & x86_64 Machine Codegen (Cross-Fn Inlining + Phi-Latch Coalescing + 4× Hardware Loop Unrolling), Function-Level CSG Incremental Multi-Core JIT + Resident `axiomd` Daemon, Compiler-Emitted Executable AutoPatches, Spec-First Whole-Repo Semantic Index (`repo-map`), Z3-Verified Auto-Superoptimizer (`superopt`) & 100% Self-Hosted Fixed-Point Bootstrap
+        "Axiom v3.1 — Ironclad SSA & Production Foundation: Full SSA-Direct Register-Spilling & IEEE-754 `f64` ARM64/x86_64 Codegen (4× Loop Unrolling), Zero-Miscompilation Differential Compiler Fuzzer (`diff-fuzz`), `pub`/`priv` Module Encapsulation + Capturing Closures + `axiom.toml` Multi-Package Deps, `kqueue`/`epoll` Non-Blocking Async HTTP Reactor (`serve_async`), Production `Str`/`Time` Stdlib, `AXDBG01` Source-Line Debug Maps (`--debug`/`inspect-debug`) & 100% Self-Hosted Fixed-Point Bootstrap
 
 USAGE:
+  axiom diff-fuzz    [--seeds 200] [--seed 0x3100] [--json] (zero-miscompilation 4-way differential compiler fuzzer)
+  axiom inspect-debug <binary> [--pc 0x...] [--json]        (inspect embedded AXDBG01 source-line debug map & resolve PC)
   axiom superopt     <file.ax> [--json]            (Z3-verified auto-superoptimizer & live bare-metal JIT tournament)
   axiom repo-map     <dir|file.ax> [--json]        (Spec-First whole-repo semantic index; strips 100% fn bodies, saves 85-99% tokens)
   axiom daemon       [--socket /tmp/axiomd.sock]   (start zero-cold-start resident axiomd CSG incremental JIT daemon)
@@ -138,6 +140,25 @@ pub fn run() {
         }
     }
 
+    if cmd == "diff-fuzz" {
+        let count = flag_val(&args, "--seeds")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(200);
+        let base_seed = flag_val(&args, "--seed")
+            .map(|s| parse_seed(&s))
+            .unwrap_or(0x0310_0A10);
+        let rep = crate::ai::diff_fuzz::run_differential_fuzz(count, base_seed);
+        if json_flag {
+            println!("{}", crate::ai::diff_fuzz::render_diff_fuzz_json(&rep));
+        } else {
+            print!("{}", crate::ai::diff_fuzz::render_diff_fuzz_human(&rep));
+        }
+        if !rep.all_clean() {
+            process::exit(2);
+        }
+        return;
+    }
+
     if cmd == "bench" {
         match bench::run_full_benchmark_suite() {
             Ok(report) => print!("{}", report),
@@ -204,6 +225,23 @@ pub fn run() {
             }
             Err(e) => {
                 eprintln!("verify-bin error: {}", e);
+                process::exit(1);
+            }
+        },
+        "inspect-debug" => match crate::ai::debug_map::inspect_debug_binary(path) {
+            Ok(dmap) => {
+                let query_pc = flag_val(&args, "--pc").map(|s| parse_seed(&s));
+                if json_flag {
+                    println!("{}", crate::ai::debug_map::render_debug_map_json(&dmap));
+                } else {
+                    print!(
+                        "{}",
+                        crate::ai::debug_map::render_debug_map_human(&dmap, query_pc)
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("inspect-debug error: {}", e);
                 process::exit(1);
             }
         },
@@ -592,8 +630,21 @@ pub fn run() {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(format!("./{}_x64", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
+                let embed_debug = args.iter().any(|a| a == "--debug");
                 match compile_to_x86_64_fast(&ws.merged, &out_bin) {
                     Ok(res) => {
+                        if embed_debug {
+                            let dmap = crate::ai::debug_map::build_debug_map(
+                                &ws.merged,
+                                &path.display().to_string(),
+                                "x86_64",
+                                res.code_bytes,
+                            );
+                            let _ = crate::ai::debug_map::embed_debug_map_in_binary(
+                                &res.bin_path,
+                                &dmap,
+                            );
+                        }
                         println!(
                             "⚡ Built Direct Linux x86_64 ELF64 `{}` in {:.3} ms (ZERO LLVM/gcc/ld/libc!)",
                             res.bin_path.display(),
@@ -643,8 +694,21 @@ pub fn run() {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
+                let embed_debug = args.iter().any(|a| a == "--debug");
                 match compile_to_arm64_fast(&ws.merged, &out_bin) {
                     Ok(res) => {
+                        if embed_debug {
+                            let dmap = crate::ai::debug_map::build_debug_map(
+                                &ws.merged,
+                                &path.display().to_string(),
+                                "arm64",
+                                res.insn_count * 4,
+                            );
+                            let _ = crate::ai::debug_map::embed_debug_map_in_binary(
+                                &res.bin_path,
+                                &dmap,
+                            );
+                        }
                         println!(
                             "⚡ Built Direct ARM64 Mach-O `{}` in {:.3} ms (ZERO LLVM/clang/ld/codesign!)",
                             res.bin_path.display(),

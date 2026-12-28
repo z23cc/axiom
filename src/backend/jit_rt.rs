@@ -154,17 +154,25 @@ extern "C" {
         fn_ptr: *mut c_void,
     );
     pub fn axiom_http_router_serve(r: *mut c_void, port: u64) -> u64;
+    pub fn axiom_http_router_serve_async(r: *mut c_void, port: u64) -> u64;
     pub fn axiom_u64_to_str(v: u64) -> *const i8;
     pub fn axiom_i64_to_str(v: i64) -> *const i8;
     pub fn axiom_f64_to_str(v: f64) -> *const i8;
     pub fn axiom_bool_to_str(v: u64) -> *const i8;
 
-    // Native Str / Fs / Json helpers
+    // Native Str / Time / Fs / Json helpers
     pub fn axiom_str_len(s: *const i8) -> u64;
     pub fn axiom_str_eq(a: *const i8, b: *const i8) -> u64;
     pub fn axiom_str_contains(hay: *const i8, needle: *const i8) -> u64;
     pub fn axiom_str_concat(a: *const i8, b: *const i8) -> *const i8;
     pub fn axiom_str_to_u64(s: *const i8) -> u64;
+    pub fn axiom_str_slice(s: *const i8, start: u64, end: u64) -> *const i8;
+    pub fn axiom_str_trim(s: *const i8) -> *const i8;
+    pub fn axiom_str_starts_with(s: *const i8, pfx: *const i8) -> u64;
+    pub fn axiom_str_ends_with(s: *const i8, sfx: *const i8) -> u64;
+    pub fn axiom_str_replace(s: *const i8, from: *const i8, to: *const i8) -> *const i8;
+    pub fn axiom_time_now_ms() -> u64;
+    pub fn axiom_time_now_ns() -> u64;
     pub fn axiom_fs_read_text(path: *const i8) -> *const i8;
     pub fn axiom_fs_write_text(path: *const i8, content: *const i8) -> u64;
     pub fn axiom_json_get_u64(json: *const i8, key: *const i8) -> u64;
@@ -315,6 +323,10 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
             false,
         ),
         "axiom_http_router_serve" => (axiom_http_router_serve as *const () as usize as u64, false),
+        "axiom_http_router_serve_async" => (
+            axiom_http_router_serve_async as *const () as usize as u64,
+            false,
+        ),
         "axiom_u64_to_str" => (axiom_u64_to_str as *const () as usize as u64, false),
         "axiom_i64_to_str" => (axiom_i64_to_str as *const () as usize as u64, false),
         "axiom_f64_to_str" => (axiom_f64_to_str as *const () as usize as u64, false),
@@ -324,6 +336,13 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_str_contains" => (axiom_str_contains as *const () as usize as u64, false),
         "axiom_str_concat" => (axiom_str_concat as *const () as usize as u64, false),
         "axiom_str_to_u64" => (axiom_str_to_u64 as *const () as usize as u64, false),
+        "axiom_str_slice" => (axiom_str_slice as *const () as usize as u64, false),
+        "axiom_str_trim" => (axiom_str_trim as *const () as usize as u64, false),
+        "axiom_str_starts_with" => (axiom_str_starts_with as *const () as usize as u64, false),
+        "axiom_str_ends_with" => (axiom_str_ends_with as *const () as usize as u64, false),
+        "axiom_str_replace" => (axiom_str_replace as *const () as usize as u64, false),
+        "axiom_time_now_ms" => (axiom_time_now_ms as *const () as usize as u64, false),
+        "axiom_time_now_ns" => (axiom_time_now_ns as *const () as usize as u64, false),
         "axiom_fs_read_text" => (axiom_fs_read_text as *const () as usize as u64, false),
         "axiom_fs_write_text" => (axiom_fs_write_text as *const () as usize as u64, false),
         "axiom_json_get_u64" => (axiom_json_get_u64 as *const () as usize as u64, false),

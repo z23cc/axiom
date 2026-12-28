@@ -944,6 +944,9 @@ fn build_harness_module(base_mod: &Module, target_fn: &FnDef, args: &[i64]) -> M
         name: format!("{}_superopt_harness", base_mod.name),
         imports: vec![],
         items,
+        public_symbols: BTreeSet::new(),
+        private_symbols: BTreeSet::new(),
+        visibility_violations: Vec::new(),
     }
 }
 

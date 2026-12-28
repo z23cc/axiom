@@ -1,5 +1,6 @@
 // Portable C runtime fallback for non-macOS targets (Linux / x86_64 / aarch64 CI)
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
@@ -12,6 +13,14 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/epoll.h>
+#elif defined(__APPLE__)
+#include <sys/event.h>
+#include <sys/time.h>
+#else
+#include <poll.h>
+#endif
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -3079,4 +3088,297 @@ const char* axiom_f64_to_str(double v) {
 
 const char* axiom_bool_to_str(uint64_t v) {
     return v ? "true" : "false";
+}
+
+// === v3.1 Production epoll (Linux) / kqueue (macOS) Non-Blocking Async HTTP Event-Loop Reactor ===
+static void ax_http_dispatch_buffer_portable(AxHttpRouter* router, int cfd, const char* req_buf, ssize_t n) {
+    char req_method[16] = "GET";
+    char req_path[256] = "/";
+    const char* req_body = "";
+    char copy_buf[2048];
+    if (n > 0) {
+        size_t clen = (size_t)n < sizeof(copy_buf) - 1 ? (size_t)n : sizeof(copy_buf) - 1;
+        memcpy(copy_buf, req_buf, clen);
+        copy_buf[clen] = '\0';
+        char* sp1 = strchr(copy_buf, ' ');
+        if (sp1) {
+            size_t mlen = (size_t)(sp1 - copy_buf);
+            if (mlen > 0 && mlen < sizeof(req_method)) {
+                memcpy(req_method, copy_buf, mlen);
+                req_method[mlen] = '\0';
+            }
+            char* sp2 = strchr(sp1 + 1, ' ');
+            size_t plen = sp2 ? (size_t)(sp2 - (sp1 + 1)) : 0;
+            if (plen > 0 && plen < sizeof(req_path)) {
+                memcpy(req_path, sp1 + 1, plen);
+                req_path[plen] = '\0';
+            }
+        }
+        char* bsep = strstr(copy_buf, "\r\n\r\n");
+        if (bsep) req_body = bsep + 4;
+    }
+    char rendered[1024];
+    const char* body = "Not Found";
+    const char* status = "404 Not Found";
+    char pkeys[4][32];
+    char pvals[4][128];
+    int pcnt = 0;
+    for (uint64_t i = 0; i < router->count; i++) {
+        if (router->methods[i][0] != '\0' && strcmp(router->methods[i], req_method) != 0) continue;
+        if (ax_match_route_params(router->paths[i], req_path, pkeys, pvals, &pcnt)) {
+            if (router->handlers[i] != NULL) {
+                const char* p0 = pcnt > 0 ? pvals[0] : "";
+                const char* dyn = router->handlers[i](p0, req_body);
+                body = dyn ? dyn : "";
+            } else {
+                ax_render_route_body(router->bodies[i], pkeys, pvals, pcnt, req_body, rendered, sizeof(rendered));
+                body = rendered;
+            }
+            status = "200 OK";
+            break;
+        }
+    }
+    size_t blen = strlen(body);
+    char hdr[256];
+    int hlen = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        status, blen
+    );
+    ssize_t _w1 = send(cfd, hdr, (size_t)hlen, 0);
+    ssize_t _w2 = send(cfd, body, blen, 0);
+    (void)_w1; (void)_w2;
+}
+
+static void* ax_http_async_reactor_portable(void* raw) {
+    AxHttpRouterSrvArg* a = (AxHttpRouterSrvArg*)raw;
+    int lflags = fcntl(a->listen_fd, F_GETFL, 0);
+    if (lflags >= 0) fcntl(a->listen_fd, F_SETFL, lflags | O_NONBLOCK);
+    uint64_t handled = 0;
+
+#if defined(__linux__)
+    int ep = epoll_create1(0);
+    if (ep < 0) { close(a->listen_fd); free(a); return NULL; }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.fd = a->listen_fd;
+    epoll_ctl(ep, EPOLL_CTL_ADD, a->listen_fd, &ev);
+    struct epoll_event events[64];
+    while (handled < a->max_reqs) {
+        int nev = epoll_wait(ep, events, 64, 5000);
+        if (nev <= 0) break;
+        for (int i = 0; i < nev && handled < a->max_reqs; i++) {
+            int fd = events[i].data.fd;
+            if (fd == a->listen_fd) {
+                for (;;) {
+                    int cfd = accept(a->listen_fd, NULL, NULL);
+                    if (cfd < 0) break;
+                    int cfl = fcntl(cfd, F_GETFL, 0);
+                    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);
+                    struct epoll_event cev;
+                    memset(&cev, 0, sizeof(cev));
+                    cev.events = EPOLLIN | EPOLLONESHOT;
+                    cev.data.fd = cfd;
+                    if (epoll_ctl(ep, EPOLL_CTL_ADD, cfd, &cev) != 0) close(cfd);
+                }
+            } else {
+                char buf[2048];
+                ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    struct epoll_event cev;
+                    memset(&cev, 0, sizeof(cev));
+                    cev.events = EPOLLIN | EPOLLONESHOT;
+                    cev.data.fd = fd;
+                    epoll_ctl(ep, EPOLL_CTL_MOD, fd, &cev);
+                    continue;
+                }
+                epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL);
+                ax_http_dispatch_buffer_portable(a->router, fd, buf, n);
+                close(fd);
+                handled++;
+            }
+        }
+    }
+    close(ep);
+#elif defined(__APPLE__)
+    int kq = kqueue();
+    if (kq < 0) { close(a->listen_fd); free(a); return NULL; }
+    struct kevent ev_set;
+    EV_SET(&ev_set, (uintptr_t)a->listen_fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
+    kevent(kq, &ev_set, 1, NULL, 0, NULL);
+    struct kevent events[64];
+    struct timespec timeout;
+    timeout.tv_sec = 5;
+    timeout.tv_nsec = 0;
+    while (handled < a->max_reqs) {
+        int nev = kevent(kq, NULL, 0, events, 64, &timeout);
+        if (nev <= 0) break;
+        for (int i = 0; i < nev && handled < a->max_reqs; i++) {
+            int fd = (int)events[i].ident;
+            if (fd == a->listen_fd) {
+                for (;;) {
+                    int cfd = accept(a->listen_fd, NULL, NULL);
+                    if (cfd < 0) break;
+                    int cfl = fcntl(cfd, F_GETFL, 0);
+                    if (cfl >= 0) fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);
+                    struct kevent cev;
+                    EV_SET(&cev, (uintptr_t)cfd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, NULL);
+                    if (kevent(kq, &cev, 1, NULL, 0, NULL) < 0) close(cfd);
+                }
+            } else {
+                char buf[2048];
+                ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    struct kevent cev;
+                    EV_SET(&cev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, NULL);
+                    kevent(kq, &cev, 1, NULL, 0, NULL);
+                    continue;
+                }
+                ax_http_dispatch_buffer_portable(a->router, fd, buf, n);
+                close(fd);
+                handled++;
+            }
+        }
+    }
+    close(kq);
+#else
+    struct pollfd pfd;
+    pfd.fd = a->listen_fd;
+    pfd.events = POLLIN;
+    while (handled < a->max_reqs && poll(&pfd, 1, 5000) > 0) {
+        int cfd = accept(a->listen_fd, NULL, NULL);
+        if (cfd < 0) continue;
+        char buf[2048];
+        ssize_t n = recv(cfd, buf, sizeof(buf) - 1, 0);
+        ax_http_dispatch_buffer_portable(a->router, cfd, buf, n);
+        close(cfd);
+        handled++;
+    }
+#endif
+    close(a->listen_fd);
+    free(a);
+    return NULL;
+}
+
+uint64_t axiom_http_router_serve_async(void* rp, uint64_t port) {
+    AxHttpRouter* r = (AxHttpRouter*)rp;
+    if (!r) return 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 128) != 0) {
+        close(fd);
+        return 0;
+    }
+    socklen_t alen = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr*)&addr, &alen) != 0) {
+        close(fd);
+        return 0;
+    }
+    uint64_t bound_port = (uint64_t)ntohs(addr.sin_port);
+    AxHttpRouterSrvArg* a = (AxHttpRouterSrvArg*)malloc(sizeof(AxHttpRouterSrvArg));
+    if (!a) { close(fd); return 0; }
+    a->listen_fd = fd;
+    a->router = r;
+    a->max_reqs = 512;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&th, &attr, ax_http_async_reactor_portable, a);
+    pthread_attr_destroy(&attr);
+    return bound_port;
+}
+
+// === v3.1 Production Stdlib: Str.slice/trim/starts_with/ends_with/replace + Time.now_ms/ns ===
+const char* axiom_str_slice(const char* s, uint64_t start, uint64_t end) {
+    if (!s) return "";
+    size_t len = strlen(s);
+    if (start >= len || end <= start) return "";
+    size_t clamped_end = end > len ? len : (size_t)end;
+    size_t n = clamped_end - (size_t)start;
+    char* out = ax_alloc_str_buf(n + 1);
+    if (!out) return "";
+    memcpy(out, s + start, n);
+    out[n] = '\0';
+    return out;
+}
+
+const char* axiom_str_trim(const char* s) {
+    if (!s) return "";
+    const char* p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    size_t len = strlen(p);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r' || p[len - 1] == '\n')) {
+        len--;
+    }
+    char* out = ax_alloc_str_buf(len + 1);
+    if (!out) return "";
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return out;
+}
+
+uint64_t axiom_str_starts_with(const char* s, const char* pfx) {
+    if (!s || !pfx) return 0;
+    size_t plen = strlen(pfx);
+    return strncmp(s, pfx, plen) == 0 ? 1ULL : 0ULL;
+}
+
+uint64_t axiom_str_ends_with(const char* s, const char* sfx) {
+    if (!s || !sfx) return 0;
+    size_t slen = strlen(s);
+    size_t flen = strlen(sfx);
+    if (flen > slen) return 0;
+    return memcmp(s + (slen - flen), sfx, flen) == 0 ? 1ULL : 0ULL;
+}
+
+const char* axiom_str_replace(const char* s, const char* from, const char* to) {
+    if (!s) return "";
+    if (!from || from[0] == '\0') return s;
+    const char* rep = to ? to : "";
+    size_t flen = strlen(from);
+    size_t rlen = strlen(rep);
+    size_t count = 0;
+    const char* cur = s;
+    while ((cur = strstr(cur, from)) != NULL) {
+        count++;
+        cur += flen;
+    }
+    size_t slen = strlen(s);
+    size_t out_len = slen + count * rlen - count * flen;
+    char* out = ax_alloc_str_buf(out_len + 1);
+    if (!out) return "";
+    char* dst = out;
+    cur = s;
+    const char* hit;
+    while ((hit = strstr(cur, from)) != NULL) {
+        size_t chunk = (size_t)(hit - cur);
+        memcpy(dst, cur, chunk);
+        dst += chunk;
+        memcpy(dst, rep, rlen);
+        dst += rlen;
+        cur = hit + flen;
+    }
+    size_t tail = strlen(cur);
+    memcpy(dst, cur, tail);
+    dst[tail] = '\0';
+    return out;
+}
+
+uint64_t axiom_time_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t axiom_time_now_ms(void) {
+    return axiom_time_now_ns() / 1000000ULL;
 }
