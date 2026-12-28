@@ -1,0 +1,18 @@
+module silicon_10m
+
+table Ledger {
+    balance: u64,
+}
+
+fn main() -> u64
+    uses { Ledger, Console }
+{
+    // 10,000,000 rows in 16KB page-aligned Unified Memory SoA (zero-copy CPU <-> GPU!)
+    Ledger.fill_seq(10_000_000, 1);
+    // Dispatches directly onto Apple Silicon Metal GPU: balance[i] = balance[i] * 2 + 5
+    Ledger.map_gpu(balance, 2, 5);
+    // 16-way parallel ARM64 NEON SIMD reduction across CPU cores
+    let total = Ledger.sum(balance);
+    Console.print("10M rows Apple Metal GPU + SIMD total:", total);
+    total
+}

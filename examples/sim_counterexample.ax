@@ -1,0 +1,41 @@
+module sim_demo
+
+// Uses a `while` loop so Tier 1 SMT cleanly defers to Tier 2 Deterministic Simulation.
+// Bug: when `n > 10`, the loop adds an extra 1, violating `res == n * (n + 1) / 2`.
+// `axiom sim` finds a failing seed AND shrinks `n` down to the minimal failing input `n = 11`!
+fn sum_upto_buggy(n: u64) -> u64
+    requires {
+        n <= 50,
+    }
+    ensures |res| {
+        res * 2 == n * (n + 1),
+    }
+{
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n {
+        i += 1;
+        acc += i;
+    }
+    if n > 10 {
+        acc += 1;
+    }
+    acc
+}
+
+fn sum_upto_correct(n: u64) -> u64
+    requires {
+        n <= 50,
+    }
+    ensures |res| {
+        res * 2 == n * (n + 1),
+    }
+{
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n {
+        i += 1;
+        acc += i;
+    }
+    acc
+}

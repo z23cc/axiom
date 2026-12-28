@@ -1,0 +1,33 @@
+module pricing
+
+struct Cart {
+    subtotal: u64,
+    discount: u64,
+}
+
+fn tax_rate_bps() -> u64 {
+    800
+}
+
+fn unrelated_helper(x: u64) -> u64 {
+    x + 42
+}
+
+// AI Agent can run `axiom slice examples/ai_typed_holes.ax checkout --budget 300`
+// and `axiom holes examples/ai_typed_holes.ax --json` to get exact completion constraints.
+fn checkout(cart: Cart) -> u64
+    uses { AuditLog }
+    requires {
+        cart.subtotal >= cart.discount,
+        cart.subtotal <= 1000000,
+    }
+    ensures |total| {
+        total >= cart.subtotal - cart.discount,
+    }
+{
+    let net = cart.subtotal - cart.discount;
+    let bps = tax_rate_bps();
+    let fee: u64 = ?compute_fee;
+    let _id = AuditLog.record(net, fee);
+    net + fee
+}

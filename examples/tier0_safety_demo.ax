@@ -1,0 +1,59 @@
+module safety_demo
+
+@server table Vault {
+    owner: u64,
+    balance: u64,
+    api_key: Secret<owner, str>,
+}
+
+struct Wallet {
+    balance: u64,
+}
+
+typestate Token {
+    Fresh { amount: u64 },
+    Spent { id: u64 },
+}
+
+fn spend(take t: Token<Fresh>) -> Token<Spent> {
+    Token.Spent { id: t.amount }
+}
+
+fn swap_wallets(mut a: Wallet, mut b: Wallet) {
+    let tmp = a.balance;
+    a.balance = b.balance;
+    b.balance = tmp;
+}
+
+// 1. Double-spend caught by Affine/Linear ownership checker
+fn double_spend_bug(take t: Token<Fresh>) -> Token<Spent> {
+    let _first = spend(take t);
+    spend(take t)
+}
+
+// 2. Secret leaked into AuditLog caught by Information-Flow Security checker
+@server
+fn leak_secret_bug(k: Key<Vault>) -> u64
+    uses { Vault, AuditLog }
+{
+    AuditLog.record(Vault[k].api_key)
+}
+
+// 3. Undeclared Clock capability caught by Effect checker
+fn hidden_clock_bug() -> u64 {
+    Clock.now()
+}
+
+// 4. Mutable aliasing violation caught by MVS checker
+fn aliasing_bug() {
+    let mut w = Wallet { balance: 100 };
+    swap_wallets(mut w, mut w);
+}
+
+// 5. @client directly accessing @server table caught by Multi-Tier checker
+@client
+fn cross_tier_bug(k: Key<Vault>) -> u64
+    uses { Vault }
+{
+    Vault[k].balance
+}

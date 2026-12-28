@@ -1,0 +1,622 @@
+use crate::acp;
+use crate::autofix::{auto_fix_source, render_autofix_json};
+use crate::bench;
+use crate::codegen_llvm::compile_to_native;
+use crate::codegen_wasm::emit_wasm_module;
+use crate::compare_bench;
+use crate::csg::SemanticGraph;
+use crate::durable_sqlite::SqliteStore;
+use crate::fmt;
+use crate::incremental::IncrementalDb;
+use crate::parser::parse_module;
+use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
+use crate::runtime::Interpreter;
+use crate::server;
+use crate::sim::simulate_module;
+use crate::smt::VerifyStatus;
+use crate::studio;
+use crate::tier_split::{split_fullstack, write_split_bundle};
+use crate::workspace::load_workspace;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+
+fn usage() {
+    eprintln!(
+        "Axiom v0.4 — AI-Native, Proof-Carrying, Apple Metal GPU + LLVM + Wasm + SQLite Language
+
+USAGE:
+  axiom check   <file.ax|dir> [--json] [--incremental]
+  axiom fix     <file.ax> [--write] [--json]  (auto-infer uses/fails, synthesize overflow guards & ?holes)
+  axiom build   <file.ax|dir> [--target native|wasm] [-o out] [--emit-llvm] [--run]
+  axiom split   <file.ax|dir> [-o dist_dir]
+  axiom serve   <file.ax|dir> [--port 8787] [--db ./axiom_durable.db]
+  axiom studio  [--port 8080]                 (launch interactive zero-config Axiom Web Studio)
+  axiom patch   <file.ax> --fn <name> (--hole <id> --expr <e> | --body <blk> | --guard <cond> --ret <e>) [--write] [--json]
+  axiom run     <file.ax|dir> [--fn main] [--seed 0x1234] [--db ./durable.db]
+  axiom sim     <file.ax|dir> [--seeds 300] [--seed 0x1234] [--json]
+  axiom slice   <file.ax|dir> <symbol> [--budget 500] [--json]
+  axiom holes   <file.ax|dir> [--json]
+  axiom audit   <file.ax|dir> [--json]
+  axiom fmt     <file.ax>
+  axiom bench   (run AI closed-loop, early-cutoff, 1M LLVM SoA & 10M Apple Metal GPU benchmarks)
+  axiom compare (run objective Axiom vs Rust+SQL+TS vs TypeScript full-stack comparison)
+  axiom mcp     (start native MCP JSON-RPC 2.0 server over stdio)"
+    );
+}
+
+fn parse_seed(s: &str) -> u64 {
+    let clean = s
+        .strip_prefix("sim://")
+        .unwrap_or(s)
+        .strip_prefix("0x")
+        .unwrap_or(s);
+    u64::from_str_radix(clean, 16)
+        .or_else(|_| clean.parse::<u64>())
+        .unwrap_or(42)
+}
+
+fn flag_val(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+pub fn run() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        usage();
+        process::exit(1);
+    }
+
+    let cmd = args[1].as_str();
+    let json_flag = args.iter().any(|a| a == "--json");
+
+    if cmd == "mcp" {
+        acp::run_mcp_stdio_server();
+        return;
+    }
+
+    if cmd == "bench" {
+        match bench::run_full_benchmark_suite() {
+            Ok(report) => print!("{}", report),
+            Err(e) => {
+                eprintln!("benchmark error: {}", e);
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if cmd == "compare" {
+        let root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        match compare_bench::run_language_comparison(&root) {
+            Ok(report) => print!("{}", report),
+            Err(e) => {
+                eprintln!("compare error: {}", e);
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if cmd == "studio" {
+        let port = flag_val(&args, "--port")
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(8080);
+        if let Err(e) = studio::serve_studio_blocking(port) {
+            eprintln!("studio error: {}", e);
+            process::exit(1);
+        }
+        return;
+    }
+
+    if args.len() < 3 {
+        usage();
+        process::exit(1);
+    }
+    let path = Path::new(&args[2]);
+
+    match cmd {
+        "fix" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let write_disk = args.iter().any(|a| a == "--write");
+            match auto_fix_source(&src) {
+                Ok(rep) => {
+                    if write_disk && !rep.applied_fixes.is_empty() {
+                        if let Err(e) = fs::write(path, &rep.fixed_source) {
+                            eprintln!("failed writing fixed file: {}", e);
+                            process::exit(1);
+                        }
+                    }
+                    if json_flag {
+                        println!("{}", render_autofix_json(&rep));
+                    } else {
+                        println!(
+                            "=== Axiom Auto-Fix: {} fix(es) applied | fully_proven={} ===",
+                            rep.applied_fixes.len(),
+                            rep.fully_proven
+                        );
+                        for fix in &rep.applied_fixes {
+                            println!("  ✨ {}", fix);
+                        }
+                        println!();
+                        print!("{}", acp::render_check_human(&rep.final_check));
+                        if !write_disk && !rep.applied_fixes.is_empty() {
+                            println!(
+                                "(pass `--write` to apply fixes directly to {})",
+                                path.display()
+                            );
+                        }
+                    }
+                    if !rep.fully_proven {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("fix error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "check" => {
+            let ws = match load_workspace(path) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            };
+            let incremental = args.iter().any(|a| a == "--incremental");
+            if incremental {
+                let mut db = IncrementalDb::load_from_dir(&ws.root_dir);
+                let rep = db.check_incremental(&ws.merged);
+                let _ = db.save_to_dir(&ws.root_dir);
+                println!(
+                    "=== Axiom Incremental Check: module `{}` ({} files) ===",
+                    rep.module_name,
+                    ws.files.len()
+                );
+                println!(
+                    "  Time: {:.2} ms | Z3 runs: {} | Cache hits: {} | Early cutoffs: {}",
+                    rep.elapsed_us as f64 / 1000.0,
+                    rep.z3_invocations,
+                    rep.cache_hits,
+                    rep.early_cutoffs
+                );
+                if rep.tier0.has_errors() {
+                    for d in &rep.tier0.diagnostics {
+                        println!("  ✗ [{}] {}:{}: {}", d.code, d.line, d.col, d.message);
+                    }
+                    process::exit(2);
+                }
+                let mut failed = false;
+                for v in &rep.verifications {
+                    println!(
+                        "  {}  {} ({}/{} obligations) — {}",
+                        v.status.badge(),
+                        v.fn_name,
+                        v.obligations_proven,
+                        v.obligations_checked,
+                        v.note.as_deref().unwrap_or("")
+                    );
+                    if v.status == VerifyStatus::ProofFailed {
+                        failed = true;
+                    }
+                }
+                if failed {
+                    process::exit(2);
+                }
+                return;
+            }
+
+            let report = acp::analyze_module(&ws.merged);
+            if json_flag {
+                println!("{}", acp::render_check_json(&report));
+            } else {
+                if ws.files.len() > 1 {
+                    println!("Loaded multi-file workspace ({} modules)", ws.files.len());
+                }
+                print!("{}", acp::render_check_human(&report));
+            }
+            let failed = report.tier0.has_errors()
+                || report
+                    .tier1
+                    .iter()
+                    .any(|v| v.status == VerifyStatus::ProofFailed);
+            if failed {
+                process::exit(2);
+            }
+        }
+        "build" => {
+            let ws = match load_workspace(path) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            };
+            let report = acp::analyze_module(&ws.merged);
+            if report.tier0.has_errors()
+                || report
+                    .tier1
+                    .iter()
+                    .any(|v| v.status == VerifyStatus::ProofFailed)
+            {
+                print!("{}", acp::render_check_human(&report));
+                eprintln!("Build aborted: fix Tier 0 / Tier 1 verification errors first.");
+                process::exit(2);
+            }
+
+            let target = flag_val(&args, "--target").unwrap_or_else(|| "native".into());
+            if target == "wasm" {
+                let out_wasm = flag_val(&args, "-o")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(format!("./{}.wasm", ws.merged.name)));
+                match emit_wasm_module(&ws.merged, &BTreeMap::new()) {
+                    Ok(res) => {
+                        if let Err(e) = fs::write(&out_wasm, &res.bytes) {
+                            eprintln!("failed writing wasm: {}", e);
+                            process::exit(1);
+                        }
+                        println!(
+                            "✓ Built WebAssembly 1.0 binary `{}` ({} bytes) | exports: {:?}",
+                            out_wasm.display(),
+                            res.bytes.len(),
+                            res.exported_fns
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("wasm build error: {}", e);
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+
+            let proven: BTreeSet<String> = report
+                .tier1
+                .iter()
+                .filter(|v| v.status == VerifyStatus::Proven)
+                .map(|v| v.fn_name.clone())
+                .collect();
+
+            let out_bin = flag_val(&args, "-o")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
+            let emit_ll = args.iter().any(|a| a == "--emit-llvm");
+            let run_after = args.iter().any(|a| a == "--run");
+
+            match compile_to_native(&ws.merged, &proven, &out_bin, emit_ll) {
+                Ok(res) => {
+                    println!(
+                        "✓ Built native ARM64 binary `{}` in {} ms",
+                        res.bin_path.display(),
+                        res.compile_ms
+                    );
+                    println!(
+                        "  SoA Columnar Tables: [{}] | Proof-Guided Opt: {} overflow checks ELIDED (`nuw`), {} runtime-guarded",
+                        res.soa_tables.join(", "),
+                        res.elided_overflow_checks,
+                        res.guarded_overflow_checks
+                    );
+                    if emit_ll {
+                        println!("  LLVM IR written to: {}", res.ll_path.display());
+                    }
+                    if run_after {
+                        println!("--- Running native binary ---");
+                        let status = Command::new(&res.bin_path).status();
+                        if let Ok(st) = status {
+                            if !st.success() {
+                                process::exit(st.code().unwrap_or(1));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("build error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "split" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let out_dir = flag_val(&args, "-o")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("./dist_{}", ws.merged.name)));
+            match split_fullstack(&ws.merged) {
+                Ok(bundle) => {
+                    if let Err(e) = write_split_bundle(&bundle, &out_dir) {
+                        eprintln!("split write error: {}", e);
+                        process::exit(1);
+                    }
+                    println!(
+                        "✓ Multi-Tier Full-Stack Split complete -> `{}/`",
+                        out_dir.display()
+                    );
+                    println!(
+                        "  - server.ax         ({} RPC endpoints auto-extracted, secret_leak_checked=true)",
+                        bundle.rpc_endpoints.len()
+                    );
+                    println!(
+                        "  - client.wasm       ({} bytes, exports: {:?})",
+                        bundle.client_wasm.len(),
+                        bundle.client_exports
+                    );
+                    println!("  - schema.sql        (SQLite durable DDL)");
+                    println!("  - rpc_manifest.json + client_bridge.mjs");
+                }
+                Err(e) => {
+                    eprintln!("split error: {}", e);
+                    process::exit(2);
+                }
+            }
+        }
+        "serve" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let port = flag_val(&args, "--port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(8787);
+            let db_path = flag_val(&args, "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("./{}_durable.db", ws.merged.name)));
+            if let Err(e) = server::serve_blocking(&ws.merged, &db_path, port, true) {
+                eprintln!("serve error: {}", e);
+                process::exit(1);
+            }
+        }
+        "patch" => {
+            let src = match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error reading '{}': {}", path.display(), e);
+                    process::exit(1);
+                }
+            };
+            let fn_name = match flag_val(&args, "--fn") {
+                Some(n) => n,
+                None => {
+                    eprintln!("missing --fn <name>");
+                    process::exit(1);
+                }
+            };
+            let op = if let Some(body) = flag_val(&args, "--body") {
+                PatchOp::ReplaceBody {
+                    fn_name,
+                    body_src: body,
+                }
+            } else if let Some(cond) = flag_val(&args, "--guard") {
+                let ret = flag_val(&args, "--ret").unwrap_or_else(|| "()".into());
+                PatchOp::AddGuard {
+                    fn_name,
+                    cond_src: cond,
+                    return_expr_src: ret,
+                }
+            } else {
+                let hole_id = flag_val(&args, "--hole").unwrap_or_else(|| "*".into());
+                let expr_src = match flag_val(&args, "--expr") {
+                    Some(e) => e,
+                    None => {
+                        eprintln!("missing --expr <expr> (or --body / --guard)");
+                        process::exit(1);
+                    }
+                };
+                PatchOp::FillHole {
+                    fn_name,
+                    hole_id,
+                    expr_src,
+                }
+            };
+            let write_disk = args.iter().any(|a| a == "--write");
+            match apply_transactional_patch(&src, &op) {
+                Ok(outcome) => {
+                    if outcome.committed && write_disk {
+                        if let Err(e) = fs::write(path, &outcome.patched_source) {
+                            eprintln!("failed writing patched file: {}", e);
+                            process::exit(1);
+                        }
+                    }
+                    if json_flag {
+                        println!("{}", render_patch_json(&outcome));
+                    } else {
+                        println!("{}", outcome.summary);
+                        if outcome.committed && !write_disk {
+                            println!("(dry-run passed; pass `--write` to persist to disk)");
+                        }
+                    }
+                    if !outcome.committed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("patch error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "fmt" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            match parse_module(&src) {
+                Ok(m) => print!("{}", fmt::format_module(&m)),
+                Err(e) => {
+                    eprintln!(
+                        "parse error at {}:{}: {}",
+                        e.span.line, e.span.col, e.message
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+        "slice" => {
+            if args.len() < 4 {
+                eprintln!("usage: axiom slice <file.ax|dir> <symbol> [--budget N] [--json]");
+                process::exit(1);
+            }
+            let target = &args[3];
+            let budget = flag_val(&args, "--budget")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(600);
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let csg = SemanticGraph::build(&ws.merged);
+            match csg.slice(target, budget) {
+                Some(slice) => {
+                    if json_flag {
+                        println!("{}", acp::render_slice_json(&slice));
+                    } else {
+                        println!(
+                            "=== Axiom Context Slice: {} {} (~{}/{} tokens) ===",
+                            slice.target,
+                            slice.target_hash,
+                            slice.estimated_tokens,
+                            slice.budget_tokens
+                        );
+                        print!("{}", slice.slice_source);
+                    }
+                }
+                None => {
+                    eprintln!(
+                        "symbol '{}' not found in module '{}'",
+                        target, ws.merged.name
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+        "holes" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let report = acp::analyze_module(&ws.merged);
+            if json_flag {
+                println!("{}", acp::render_holes_json(&report.tier0.holes));
+            } else if report.tier0.holes.is_empty() {
+                println!("No typed holes found.");
+            } else {
+                for h in &report.tier0.holes {
+                    println!(
+                        "?{} in `{}` ({}:{}) expects `{}` | uses: [{}]",
+                        h.id,
+                        h.fn_name,
+                        h.line,
+                        h.col,
+                        h.expected_type,
+                        h.available_effects.join(", ")
+                    );
+                    for (n, m, t) in &h.in_scope {
+                        println!("  in_scope: ({}) {}: {}", m, n, t);
+                    }
+                    for c in &h.ensures_clauses {
+                        println!("  must satisfy: {}", c);
+                    }
+                }
+            }
+        }
+        "audit" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let canon = fmt::format_module(&ws.merged);
+            match acp::render_audit_manifest(&canon, json_flag) {
+                Ok(out) => print!("{}", out),
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "run" => {
+            let fn_name = flag_val(&args, "--fn").unwrap_or_else(|| "main".into());
+            let seed = flag_val(&args, "--seed")
+                .map(|s| parse_seed(&s))
+                .unwrap_or(0xA10_0000_0001);
+            let db_opt = flag_val(&args, "--db").map(PathBuf::from);
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let report = acp::analyze_module(&ws.merged);
+            if report.tier0.has_errors() {
+                print!("{}", acp::render_check_human(&report));
+                process::exit(2);
+            }
+            let mut interp = Interpreter::new(&ws.merged, seed);
+            let store_opt = if let Some(ref db_p) = db_opt {
+                let s = SqliteStore::open(db_p).unwrap_or_else(|e| {
+                    eprintln!("sqlite open error: {}", e);
+                    process::exit(1);
+                });
+                let _ = s.ensure_schema(&ws.merged);
+                let _ = s.load_into_world(&ws.merged, &mut interp.world);
+                Some(s)
+            } else {
+                None
+            };
+
+            match interp.call_fn(&fn_name, &mut []) {
+                Ok(val) => {
+                    if let Some(ref s) = store_opt {
+                        let _ = s.sync_from_world(&ws.merged, &interp.world);
+                    }
+                    for line in &interp.world.console_out {
+                        println!("{}", line);
+                    }
+                    println!(
+                        "[Deterministic World sim://0x{:016x} | steps={} | audit_entries={}] => {}",
+                        seed,
+                        interp.world.steps,
+                        interp.world.audit_log.len(),
+                        val.display()
+                    );
+                }
+                Err(fault) => {
+                    eprintln!(
+                        "[Deterministic Fault at sim://0x{:016x}] {}",
+                        seed,
+                        fault.display()
+                    );
+                    process::exit(2);
+                }
+            }
+        }
+        "sim" => {
+            let seeds = flag_val(&args, "--seeds")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(300);
+            let fixed_seed = flag_val(&args, "--seed").map(|s| parse_seed(&s));
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let reps = simulate_module(&ws.merged, seeds, fixed_seed);
+            if json_flag {
+                println!("{}", acp::render_sim_json(&reps));
+            } else {
+                print!("{}", acp::render_sim_human(&reps));
+            }
+            if reps.iter().any(|r| r.status == "SIM_FAILED") {
+                process::exit(2);
+            }
+        }
+        _ => {
+            usage();
+            process::exit(1);
+        }
+    }
+}

@@ -1,0 +1,9 @@
+/target
+**/.axiom
+*.ll
+*.db
+*.db-wal
+*.db-shm
+*.wasm
+dist_*/
+.DS_Store

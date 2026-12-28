@@ -1,0 +1,1431 @@
+use crate::ast::*;
+use crate::fmt;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+const U64_MAX_STR: &str = "18446744073709551615";
+const I64_MIN_STR: &str = "(- 9223372036854775808)";
+const I64_MAX_STR: &str = "9223372036854775807";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyStatus {
+    Proven,
+    ProofFailed,
+    FallbackSim,
+    Unchecked,
+}
+
+impl VerifyStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VerifyStatus::Proven => "PROVEN",
+            VerifyStatus::ProofFailed => "PROOF_FAILED",
+            VerifyStatus::FallbackSim => "FALLBACK_SIM",
+            VerifyStatus::Unchecked => "UNCHECKED",
+        }
+    }
+
+    pub fn badge(&self) -> &'static str {
+        match self {
+            VerifyStatus::Proven => "✓ Proven (SMT_T1)",
+            VerifyStatus::ProofFailed => "✗ Proof Failed (SMT_T1)",
+            VerifyStatus::FallbackSim => "◔ Needs Tier 2 Sim",
+            VerifyStatus::Unchecked => "○ Unchecked",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Counterexample {
+    pub violated_clause: String,
+    pub fault: String,
+    pub values: BTreeMap<String, String>,
+    pub suggested_constraints: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnVerification {
+    pub fn_name: String,
+    pub status: VerifyStatus,
+    pub obligations_checked: usize,
+    pub obligations_proven: usize,
+    pub counterexample: Option<Counterexample>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum SymVal {
+    Int(String, TypeExpr),
+    Bool(String),
+    Str,
+    Unit,
+    Struct(String, BTreeMap<String, SymVal>),
+    Variant(String, String, BTreeMap<String, SymVal>),
+}
+
+impl SymVal {
+    fn smt_expr(&self) -> Option<String> {
+        match self {
+            SymVal::Int(s, _) | SymVal::Bool(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    fn ty(&self) -> TypeExpr {
+        match self {
+            SymVal::Int(_, t) => t.clone(),
+            SymVal::Bool(_) => TypeExpr::Bool,
+            SymVal::Str => TypeExpr::Str,
+            SymVal::Unit => TypeExpr::Unit,
+            SymVal::Struct(n, _) => TypeExpr::Named(n.clone()),
+            SymVal::Variant(ts, v, _) => TypeExpr::Typestate(ts.clone(), v.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Obligation {
+    clause_label: String,
+    fault_kind: String,
+    path_conds: Vec<String>,
+    assertion: String,
+    extra_assumptions: Vec<String>,
+    suggestions: Vec<String>,
+    inspect_exprs: Vec<(String, String)>, // (human_label, smt_expr)
+}
+
+#[derive(Debug, Clone)]
+struct SymState {
+    vars: BTreeMap<String, SymVal>,
+    tables: BTreeMap<(String, String), String>, // (table, field) -> current SMT Array expr
+    path_conds: Vec<String>,
+    assumptions: Vec<String>,
+    inspect_exprs: Vec<(String, String)>,
+    terminated: bool,
+    returned: bool,
+    return_val: Option<SymVal>,
+    failed: bool,
+}
+
+struct SmtBuilder<'a> {
+    structs: &'a BTreeMap<String, StructDef>,
+    tables: &'a BTreeMap<String, TableDef>,
+    typestates: &'a BTreeMap<String, TypestateDef>,
+    fns: &'a BTreeMap<String, FnDef>,
+    decls: Vec<(String, String)>, // (sym_name, sort)
+    decl_set: BTreeSet<String>,
+    fresh_counter: usize,
+    inline_depth: usize,
+    obligations: Vec<Obligation>,
+    unsupported_reason: Option<String>,
+}
+
+impl<'a> SmtBuilder<'a> {
+    fn declare(&mut self, name: &str, sort: &str) {
+        if self.decl_set.insert(name.to_string()) {
+            self.decls.push((name.to_string(), sort.to_string()));
+        }
+    }
+
+    fn fresh_int(&mut self, prefix: &str, ty: TypeExpr, assumptions: &mut Vec<String>) -> SymVal {
+        self.fresh_counter += 1;
+        let name = format!("{}_{}", prefix, self.fresh_counter);
+        self.declare(&name, "Int");
+        match ty {
+            TypeExpr::U64 | TypeExpr::Key(_) => {
+                assumptions.push(format!(
+                    "(and (>= {} 0) (<= {} {}))",
+                    name, name, U64_MAX_STR
+                ));
+            }
+            TypeExpr::I64 => {
+                assumptions.push(format!(
+                    "(and (>= {} {}) (<= {} {}))",
+                    name, I64_MIN_STR, name, I64_MAX_STR
+                ));
+            }
+            _ => {}
+        }
+        SymVal::Int(name, ty)
+    }
+
+    fn make_param_val(
+        &mut self,
+        prefix: &str,
+        human_prefix: &str,
+        ty: &TypeExpr,
+        assumptions: &mut Vec<String>,
+        inspect: &mut Vec<(String, String)>,
+    ) -> SymVal {
+        match ty {
+            TypeExpr::U64 | TypeExpr::Key(_) => {
+                self.declare(prefix, "Int");
+                assumptions.push(format!(
+                    "(and (>= {} 0) (<= {} {}))",
+                    prefix, prefix, U64_MAX_STR
+                ));
+                inspect.push((human_prefix.to_string(), prefix.to_string()));
+                SymVal::Int(prefix.to_string(), ty.clone())
+            }
+            TypeExpr::I64 => {
+                self.declare(prefix, "Int");
+                assumptions.push(format!(
+                    "(and (>= {} {}) (<= {} {}))",
+                    prefix, I64_MIN_STR, prefix, I64_MAX_STR
+                ));
+                inspect.push((human_prefix.to_string(), prefix.to_string()));
+                SymVal::Int(prefix.to_string(), TypeExpr::I64)
+            }
+            TypeExpr::Bool => {
+                self.declare(prefix, "Bool");
+                inspect.push((human_prefix.to_string(), prefix.to_string()));
+                SymVal::Bool(prefix.to_string())
+            }
+            TypeExpr::Str => SymVal::Str,
+            TypeExpr::Unit => SymVal::Unit,
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
+                self.make_param_val(prefix, human_prefix, inner, assumptions, inspect)
+            }
+            TypeExpr::Named(sname) => {
+                let mut fields = BTreeMap::new();
+                if let Some(sdef) = self.structs.get(sname) {
+                    for f in &sdef.fields {
+                        let f_smt = format!("{}__{}", prefix, f.name);
+                        let f_human = format!("{}.{}", human_prefix, f.name);
+                        let v = self.make_param_val(&f_smt, &f_human, &f.ty, assumptions, inspect);
+                        fields.insert(f.name.clone(), v);
+                    }
+                }
+                SymVal::Struct(sname.clone(), fields)
+            }
+            TypeExpr::Typestate(ts_name, var_name) => {
+                let mut fields = BTreeMap::new();
+                if let Some(ts) = self.typestates.get(ts_name) {
+                    if let Some(vdef) = ts.variants.iter().find(|v| &v.name == var_name) {
+                        for f in &vdef.fields {
+                            let f_smt = format!("{}__{}", prefix, f.name);
+                            let f_human = format!("{}.{}", human_prefix, f.name);
+                            let v =
+                                self.make_param_val(&f_smt, &f_human, &f.ty, assumptions, inspect);
+                            fields.insert(f.name.clone(), v);
+                        }
+                    }
+                }
+                SymVal::Variant(ts_name.clone(), var_name.clone(), fields)
+            }
+            TypeExpr::Union(_) => SymVal::Unit,
+        }
+    }
+
+    fn init_table_column(
+        &mut self,
+        table: &str,
+        field: &str,
+        state: &mut SymState,
+    ) -> (String, TypeExpr) {
+        let fty = self
+            .tables
+            .get(table)
+            .and_then(|t| t.fields.iter().find(|f| f.name == field))
+            .map(|f| f.ty.clone())
+            .unwrap_or(TypeExpr::U64);
+        let key = (table.to_string(), field.to_string());
+        if let Some(arr) = state.tables.get(&key) {
+            return (arr.clone(), fty);
+        }
+        let arr_name = format!("tbl__{}__{}", table, field);
+        let sort = match fty {
+            TypeExpr::Bool => "(Array Int Bool)",
+            _ => "(Array Int Int)",
+        };
+        self.declare(&arr_name, sort);
+        state.tables.insert(key, arr_name.clone());
+        (arr_name, fty)
+    }
+
+    fn fresh_val_for_type(
+        &mut self,
+        prefix: &str,
+        ty: &TypeExpr,
+        assumptions: &mut Vec<String>,
+    ) -> SymVal {
+        self.fresh_counter += 1;
+        let sym_prefix = format!("{}_{}", prefix, self.fresh_counter);
+        let mut dummy_inspect = Vec::new();
+        self.make_param_val(
+            &sym_prefix,
+            &sym_prefix,
+            ty,
+            assumptions,
+            &mut dummy_inspect,
+        )
+    }
+
+    fn eval_call_interprocedural(
+        &mut self,
+        callee: &str,
+        args: &[CallArg],
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<SymVal> {
+        if (callee == "secret" || callee == "taint") && args.len() == 1 {
+            return self.eval_expr(&args[0].expr, state, initial, check_safety);
+        }
+        let callee_fn = self.fns.get(callee)?.clone();
+        let mut eval_args = Vec::with_capacity(args.len());
+        for a in args {
+            eval_args.push(self.eval_expr(&a.expr, state, initial, check_safety)?);
+        }
+
+        // Case 1: Contract-bearing callee -> Modular Hoare-logic verification!
+        if !callee_fn.requires.is_empty() || !callee_fn.ensures.is_empty() {
+            let mut pre_state = SymState {
+                vars: BTreeMap::new(),
+                tables: state.tables.clone(),
+                path_conds: state.path_conds.clone(),
+                assumptions: state.assumptions.clone(),
+                inspect_exprs: state.inspect_exprs.clone(),
+                terminated: false,
+                returned: false,
+                return_val: None,
+                failed: false,
+            };
+            for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
+                pre_state.vars.insert(p.name.clone(), v.clone());
+            }
+
+            // 1a. Verify every `requires` precondition of callee at this call site!
+            if check_safety {
+                let pre_snap = pre_state.clone();
+                for (ridx, req) in callee_fn.requires.iter().enumerate() {
+                    if let Some(rv) = self.eval_expr(req, &mut pre_state, &pre_snap, false) {
+                        if let Some(rsmt) = rv.smt_expr() {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "call precondition `{}::requires[{}]`: {}",
+                                    callee,
+                                    ridx,
+                                    fmt::format_expr(req)
+                                ),
+                                fault_kind: format!("callee_precondition_violated({})", callee),
+                                path_conds: pre_state.path_conds.clone(),
+                                assertion: rsmt,
+                                extra_assumptions: pre_state.assumptions.clone(),
+                                suggestions: vec![format!(
+                                    "ensure `{}` holds before calling `{}`",
+                                    fmt::format_expr(req),
+                                    callee
+                                )],
+                                inspect_exprs: pre_state.inspect_exprs.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 1b. Construct post-call symbolic state constrained by callee's `ensures`
+            let mut post_state = pre_state.clone();
+            let pre_snap = pre_state.clone();
+
+            // Havoc `mut` parameters
+            for (idx, p) in callee_fn.params.iter().enumerate() {
+                if p.mode == ParamMode::Mut {
+                    let fresh = self.fresh_val_for_type(
+                        &format!("post_{}_{}", callee, p.name),
+                        &p.ty,
+                        &mut post_state.assumptions,
+                    );
+                    post_state.vars.insert(p.name.clone(), fresh.clone());
+                    if let Some(arg) = args.get(idx) {
+                        if let Expr::Var(vname, _) = &arg.expr {
+                            state.vars.insert(vname.clone(), fresh);
+                        }
+                    }
+                }
+            }
+
+            // Havoc tables declared in callee `uses` if referenced in state
+            for eff in &callee_fn.uses {
+                if let Some(tdef) = self.tables.get(eff) {
+                    for col in &tdef.fields {
+                        let key = (eff.clone(), col.name.clone());
+                        if let std::collections::btree_map::Entry::Occupied(mut e) =
+                            state.tables.entry(key.clone())
+                        {
+                            self.fresh_counter += 1;
+                            let arr_name =
+                                format!("post_tbl_{}_{}_{}", eff, col.name, self.fresh_counter);
+                            let sort = match col.ty {
+                                TypeExpr::Bool => "(Array Int Bool)",
+                                _ => "(Array Int Int)",
+                            };
+                            self.declare(&arr_name, sort);
+                            post_state.tables.insert(key, arr_name.clone());
+                            e.insert(arr_name);
+                        }
+                    }
+                }
+            }
+
+            let ret_val = self.fresh_val_for_type(
+                &format!("ret_{}", callee),
+                &callee_fn.ret_ty,
+                &mut post_state.assumptions,
+            );
+            if let Some(ref bind) = callee_fn.ensures_bind {
+                post_state.vars.insert(bind.clone(), ret_val.clone());
+            }
+
+            for ens in &callee_fn.ensures {
+                if let Some(ev) = self.eval_expr(ens, &mut post_state, &pre_snap, false) {
+                    if let Some(esmt) = ev.smt_expr() {
+                        post_state.assumptions.push(esmt);
+                    }
+                }
+            }
+
+            for a in post_state.assumptions {
+                if !state.assumptions.contains(&a) {
+                    state.assumptions.push(a);
+                }
+            }
+            for (k, v) in post_state.tables {
+                state.tables.insert(k, v);
+            }
+            return Some(ret_val);
+        }
+
+        // Case 2: Pure contract-less helper -> bounded symbolic inlining
+        if self.inline_depth < 4 {
+            self.inline_depth += 1;
+            let mut sub_state = SymState {
+                vars: BTreeMap::new(),
+                tables: state.tables.clone(),
+                path_conds: state.path_conds.clone(),
+                assumptions: state.assumptions.clone(),
+                inspect_exprs: state.inspect_exprs.clone(),
+                terminated: false,
+                returned: false,
+                return_val: None,
+                failed: false,
+            };
+            for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
+                sub_state.vars.insert(p.name.clone(), v.clone());
+            }
+            let sub_init = sub_state.clone();
+            let mut sub_paths = Vec::new();
+            self.exec_stmts(
+                &callee_fn.body.stmts,
+                callee_fn.body.tail.as_deref(),
+                sub_state,
+                &sub_init,
+                &mut sub_paths,
+            );
+            self.inline_depth -= 1;
+
+            if sub_paths.len() == 1 && !sub_paths[0].failed {
+                let done = sub_paths.remove(0);
+                // Write back `mut` args and tables
+                for (idx, p) in callee_fn.params.iter().enumerate() {
+                    if p.mode == ParamMode::Mut {
+                        if let (Some(arg), Some(nv)) = (args.get(idx), done.vars.get(&p.name)) {
+                            if let Expr::Var(vname, _) = &arg.expr {
+                                state.vars.insert(vname.clone(), nv.clone());
+                            }
+                        }
+                    }
+                }
+                state.tables = done.tables;
+                state.assumptions = done.assumptions;
+                state.inspect_exprs = done.inspect_exprs;
+                return done.return_val;
+            }
+        }
+
+        self.unsupported_reason = Some(format!(
+            "multi-path uncontracted call `{}` requires contract or Tier 2 simulation",
+            callee
+        ));
+        None
+    }
+
+    fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<SymVal> {
+        match expr {
+            Expr::IntLit(v, _) => {
+                let s = if *v < 0 {
+                    format!("(- {})", v.unsigned_abs())
+                } else {
+                    v.to_string()
+                };
+                let ty = if *v >= 0 {
+                    TypeExpr::U64
+                } else {
+                    TypeExpr::I64
+                };
+                Some(SymVal::Int(s, ty))
+            }
+            Expr::BoolLit(b, _) => Some(SymVal::Bool(if *b { "true" } else { "false" }.into())),
+            Expr::StrLit(_, _) => Some(SymVal::Str),
+            Expr::UnitLit(_) => Some(SymVal::Unit),
+            Expr::Hole { .. } => {
+                self.unsupported_reason =
+                    Some("function contains incomplete typed hole `?`".into());
+                None
+            }
+            Expr::Var(name, _) => state.vars.get(name).cloned(),
+            Expr::Old(inner, _) => {
+                let mut old_snap = initial.clone();
+                // Keep any newly declared table arrays synced
+                for k in state.tables.keys() {
+                    if !old_snap.tables.contains_key(k) {
+                        old_snap
+                            .tables
+                            .insert(k.clone(), format!("tbl__{}__{}", k.0, k.1));
+                    }
+                }
+                let val = self.eval_expr(inner, &mut old_snap, initial, false)?;
+                for a in old_snap.assumptions {
+                    if !state.assumptions.contains(&a) {
+                        state.assumptions.push(a);
+                    }
+                }
+                for ins in old_snap.inspect_exprs {
+                    if !state.inspect_exprs.contains(&ins) {
+                        state.inspect_exprs.push(ins);
+                    }
+                }
+                Some(val)
+            }
+            Expr::Unary {
+                op, expr: inner, ..
+            } => {
+                let v = self.eval_expr(inner, state, initial, check_safety)?;
+                match op {
+                    UnaryOp::Not => Some(SymVal::Bool(format!("(not {})", v.smt_expr()?))),
+                    UnaryOp::Neg => {
+                        Some(SymVal::Int(format!("(- {})", v.smt_expr()?), TypeExpr::I64))
+                    }
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let lv = self.eval_expr(lhs, state, initial, check_safety)?;
+                let rv = self.eval_expr(rhs, state, initial, check_safety)?;
+                let ls = lv.smt_expr()?;
+                let rs = rv.smt_expr()?;
+                let num_ty = if lv.ty() == TypeExpr::I64 || rv.ty() == TypeExpr::I64 {
+                    TypeExpr::I64
+                } else {
+                    TypeExpr::U64
+                };
+                match op {
+                    BinOp::Add => {
+                        let res = format!("(+ {} {})", ls, rs);
+                        if check_safety && num_ty == TypeExpr::U64 {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "arithmetic safety: {}",
+                                    fmt::format_expr(expr)
+                                ),
+                                fault_kind: format!("u64_overflow on {}", fmt::format_expr(expr)),
+                                path_conds: state.path_conds.clone(),
+                                assertion: format!("(<= {} {})", res, U64_MAX_STR),
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![
+                                    format!(
+                                        "add guard or precondition: {} <= {} - {}",
+                                        fmt::format_expr(lhs),
+                                        U64_MAX_STR,
+                                        fmt::format_expr(rhs)
+                                    ),
+                                    "or widen type to checked/arbitrary precision arithmetic"
+                                        .into(),
+                                ],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
+                        }
+                        Some(SymVal::Int(res, num_ty))
+                    }
+                    BinOp::Sub => {
+                        let res = format!("(- {} {})", ls, rs);
+                        if check_safety && num_ty == TypeExpr::U64 {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "arithmetic safety: {}",
+                                    fmt::format_expr(expr)
+                                ),
+                                fault_kind: format!("u64_underflow on {}", fmt::format_expr(expr)),
+                                path_conds: state.path_conds.clone(),
+                                assertion: format!("(>= {} 0)", res),
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![format!(
+                                    "ensure {} >= {} before subtracting",
+                                    fmt::format_expr(lhs),
+                                    fmt::format_expr(rhs)
+                                )],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
+                        }
+                        Some(SymVal::Int(res, num_ty))
+                    }
+                    BinOp::Mul => {
+                        let res = format!("(* {} {})", ls, rs);
+                        if check_safety && num_ty == TypeExpr::U64 {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "arithmetic safety: {}",
+                                    fmt::format_expr(expr)
+                                ),
+                                fault_kind: format!("u64_overflow on {}", fmt::format_expr(expr)),
+                                path_conds: state.path_conds.clone(),
+                                assertion: format!("(<= {} {})", res, U64_MAX_STR),
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![
+                                    "bound multiplicands to prevent u64 overflow".into()
+                                ],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
+                        }
+                        Some(SymVal::Int(res, num_ty))
+                    }
+                    BinOp::Div => {
+                        if check_safety {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "division safety: {}",
+                                    fmt::format_expr(expr)
+                                ),
+                                fault_kind: format!("div_by_zero on {}", fmt::format_expr(expr)),
+                                path_conds: state.path_conds.clone(),
+                                assertion: format!("(not (= {} 0))", rs),
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![format!(
+                                    "add precondition: {} != 0",
+                                    fmt::format_expr(rhs)
+                                )],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
+                        }
+                        Some(SymVal::Int(format!("(div {} {})", ls, rs), num_ty))
+                    }
+                    BinOp::Mod => {
+                        if check_safety {
+                            self.obligations.push(Obligation {
+                                clause_label: format!("modulo safety: {}", fmt::format_expr(expr)),
+                                fault_kind: format!("mod_by_zero on {}", fmt::format_expr(expr)),
+                                path_conds: state.path_conds.clone(),
+                                assertion: format!("(not (= {} 0))", rs),
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![format!(
+                                    "add precondition: {} != 0",
+                                    fmt::format_expr(rhs)
+                                )],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
+                        }
+                        Some(SymVal::Int(format!("(mod {} {})", ls, rs), num_ty))
+                    }
+                    BinOp::Eq => Some(SymVal::Bool(format!("(= {} {})", ls, rs))),
+                    BinOp::Ne => Some(SymVal::Bool(format!("(not (= {} {}))", ls, rs))),
+                    BinOp::Lt => Some(SymVal::Bool(format!("(< {} {})", ls, rs))),
+                    BinOp::Le => Some(SymVal::Bool(format!("(<= {} {})", ls, rs))),
+                    BinOp::Gt => Some(SymVal::Bool(format!("(> {} {})", ls, rs))),
+                    BinOp::Ge => Some(SymVal::Bool(format!("(>= {} {})", ls, rs))),
+                    BinOp::And => Some(SymVal::Bool(format!("(and {} {})", ls, rs))),
+                    BinOp::Or => Some(SymVal::Bool(format!("(or {} {})", ls, rs))),
+                }
+            }
+            Expr::FieldAccess {
+                expr: inner, field, ..
+            } => {
+                // Handle TableIndex.field directly via SMT Array theory!
+                if let Expr::TableIndex { table, key, .. } = inner.as_ref() {
+                    let kval = self.eval_expr(key, state, initial, check_safety)?;
+                    let ksmt = kval.smt_expr()?;
+                    let (arr, fty) = self.init_table_column(table, field, state);
+                    let sel = format!("(select {} {})", arr, ksmt);
+                    let init_arr = format!("tbl__{}__{}", table, field);
+                    let init_sel = format!("(select {} {})", init_arr, ksmt);
+                    // Assert valid u64/i64 domain on the initial table entry
+                    match fty {
+                        TypeExpr::U64 | TypeExpr::Key(_) => {
+                            let dom = format!(
+                                "(and (>= {} 0) (<= {} {}))",
+                                init_sel, init_sel, U64_MAX_STR
+                            );
+                            if !state.assumptions.contains(&dom) {
+                                state.assumptions.push(dom);
+                            }
+                            let label =
+                                format!("old({}[{}].{})", table, fmt::format_expr(key), field);
+                            if !state.inspect_exprs.iter().any(|(l, _)| l == &label) {
+                                state.inspect_exprs.push((label, init_sel));
+                            }
+                            return Some(SymVal::Int(sel, fty));
+                        }
+                        TypeExpr::I64 => {
+                            let dom = format!(
+                                "(and (>= {} {}) (<= {} {}))",
+                                init_sel, I64_MIN_STR, init_sel, I64_MAX_STR
+                            );
+                            if !state.assumptions.contains(&dom) {
+                                state.assumptions.push(dom);
+                            }
+                            return Some(SymVal::Int(sel, TypeExpr::I64));
+                        }
+                        TypeExpr::Bool => return Some(SymVal::Bool(sel)),
+                        _ => return Some(SymVal::Str),
+                    }
+                }
+                let base = self.eval_expr(inner, state, initial, check_safety)?;
+                match base {
+                    SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields) => {
+                        fields.get(field).cloned()
+                    }
+                    _ => None,
+                }
+            }
+            Expr::StructLit { name, fields, .. } => {
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.eval_expr(v, state, initial, check_safety)?);
+                }
+                Some(SymVal::Struct(name.clone(), map))
+            }
+            Expr::VariantLit {
+                typestate,
+                variant,
+                fields,
+                ..
+            } => {
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.eval_expr(v, state, initial, check_safety)?);
+                }
+                Some(SymVal::Variant(typestate.clone(), variant.clone(), map))
+            }
+            Expr::Call { callee, args, .. } => {
+                self.eval_call_interprocedural(callee, args, state, initial, check_safety)
+            }
+            Expr::MethodCall {
+                receiver,
+                method: _,
+                args,
+                ..
+            } => {
+                for a in args {
+                    let _ = self.eval_expr(&a.expr, state, initial, check_safety);
+                }
+                match receiver.as_str() {
+                    "Clock" | "Rand" | "AuditLog" => {
+                        Some(self.fresh_int("eff", TypeExpr::U64, &mut state.assumptions))
+                    }
+                    "Console" => Some(SymVal::Unit),
+                    _ => Some(self.fresh_int("tbl_op", TypeExpr::U64, &mut state.assumptions)),
+                }
+            }
+            Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
+                self.eval_expr(inner, state, initial, check_safety)
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let sval = self.eval_expr(scrutinee, state, initial, check_safety)?;
+                for arm in arms {
+                    match (&arm.pattern, &sval) {
+                        (
+                            Pattern::Variant {
+                                typestate,
+                                variant,
+                                bind,
+                            },
+                            SymVal::Variant(st, sv, _),
+                        ) if typestate == st && variant == sv => {
+                            let mut arm_state = state.clone();
+                            if let Some(b) = bind {
+                                arm_state.vars.insert(b.clone(), sval.clone());
+                            }
+                            return self.eval_expr(
+                                &arm.body,
+                                &mut arm_state,
+                                initial,
+                                check_safety,
+                            );
+                        }
+                        (Pattern::Wildcard, _) => {
+                            return self.eval_expr(&arm.body, state, initial, check_safety);
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                let c = self
+                    .eval_expr(cond, state, initial, check_safety)?
+                    .smt_expr()?;
+                let mut s1 = state.clone();
+                let mut s2 = state.clone();
+                let t = then_blk
+                    .tail
+                    .as_ref()
+                    .and_then(|e| self.eval_expr(e, &mut s1, initial, check_safety))?;
+                let e = else_blk
+                    .tail
+                    .as_ref()
+                    .and_then(|e| self.eval_expr(e, &mut s2, initial, check_safety))?;
+                match (&t, &e) {
+                    (SymVal::Int(a, ty), SymVal::Int(b, _)) => {
+                        Some(SymVal::Int(format!("(ite {} {} {})", c, a, b), ty.clone()))
+                    }
+                    (SymVal::Bool(a), SymVal::Bool(b)) => {
+                        Some(SymVal::Bool(format!("(ite {} {} {})", c, a, b)))
+                    }
+                    _ => None,
+                }
+            }
+            _ => {
+                self.unsupported_reason = Some(format!(
+                    "expression '{}' requires Tier 2 simulation",
+                    fmt::format_expr(expr)
+                ));
+                None
+            }
+        }
+    }
+
+    fn exec_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        tail: Option<&Expr>,
+        state: SymState,
+        initial: &SymState,
+        out_paths: &mut Vec<SymState>,
+    ) {
+        if out_paths.len() > 48 {
+            self.unsupported_reason = Some("path explosion limit reached (>48 paths)".into());
+            return;
+        }
+        if state.terminated || self.unsupported_reason.is_some() {
+            out_paths.push(state);
+            return;
+        }
+        let Some((first, rest)) = stmts.split_first() else {
+            let mut fin = state;
+            if let Some(t) = tail {
+                fin.return_val = self.eval_expr(t, &mut fin, initial, true);
+            } else {
+                fin.return_val = Some(SymVal::Unit);
+            }
+            fin.terminated = true;
+            out_paths.push(fin);
+            return;
+        };
+
+        let mut cur = state;
+        match first {
+            Stmt::Let { name, value, .. } => {
+                if let Some(v) = self.eval_expr(value, &mut cur, initial, true) {
+                    cur.vars.insert(name.clone(), v);
+                }
+                self.exec_stmts(rest, tail, cur, initial, out_paths);
+            }
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                let Some(rhs_val) = self.eval_expr(value, &mut cur, initial, true) else {
+                    return;
+                };
+                match target {
+                    LValue::Var(vname, _) => {
+                        let new_val = match op {
+                            AssignOp::Assign => rhs_val,
+                            AssignOp::AddAssign | AssignOp::SubAssign => {
+                                let Some(old_v) = cur.vars.get(vname).cloned() else {
+                                    return;
+                                };
+                                let Some(nv) = self.apply_compound_assign(
+                                    vname, &old_v, *op, &rhs_val, value, &cur,
+                                ) else {
+                                    return;
+                                };
+                                nv
+                            }
+                        };
+                        cur.vars.insert(vname.clone(), new_val);
+                    }
+                    LValue::Field { base, field, .. } => {
+                        let label = format!("{}.{}", base, field);
+                        let old_field = match cur.vars.get(base) {
+                            Some(SymVal::Struct(_, fs)) | Some(SymVal::Variant(_, _, fs)) => {
+                                fs.get(field).cloned()
+                            }
+                            _ => None,
+                        };
+                        let new_val = match op {
+                            AssignOp::Assign => rhs_val,
+                            AssignOp::AddAssign | AssignOp::SubAssign => {
+                                let Some(ov) = old_field else { return };
+                                let Some(nv) = self
+                                    .apply_compound_assign(&label, &ov, *op, &rhs_val, value, &cur)
+                                else {
+                                    return;
+                                };
+                                nv
+                            }
+                        };
+                        if let Some(SymVal::Struct(_, fs)) | Some(SymVal::Variant(_, _, fs)) =
+                            cur.vars.get_mut(base)
+                        {
+                            fs.insert(field.clone(), new_val);
+                        }
+                    }
+                    LValue::TableField {
+                        table, key, field, ..
+                    } => {
+                        let Some(kval) = self.eval_expr(key, &mut cur, initial, true) else {
+                            return;
+                        };
+                        let Some(ksmt) = kval.smt_expr() else { return };
+                        let (arr, fty) = self.init_table_column(table, field, &mut cur);
+                        let init_arr = format!("tbl__{}__{}", table, field);
+                        let init_sel = format!("(select {} {})", init_arr, ksmt);
+                        if matches!(fty, TypeExpr::U64 | TypeExpr::Key(_)) {
+                            let dom = format!(
+                                "(and (>= {} 0) (<= {} {}))",
+                                init_sel, init_sel, U64_MAX_STR
+                            );
+                            if !cur.assumptions.contains(&dom) {
+                                cur.assumptions.push(dom);
+                            }
+                            let label =
+                                format!("old({}[{}].{})", table, fmt::format_expr(key), field);
+                            if !cur.inspect_exprs.iter().any(|(l, _)| l == &label) {
+                                cur.inspect_exprs.push((label, init_sel));
+                            }
+                        }
+                        let cur_sel =
+                            SymVal::Int(format!("(select {} {})", arr, ksmt), fty.clone());
+                        let label = format!("{}[{}].{}", table, fmt::format_expr(key), field);
+                        let new_val = match op {
+                            AssignOp::Assign => rhs_val,
+                            AssignOp::AddAssign | AssignOp::SubAssign => {
+                                let Some(nv) = self.apply_compound_assign(
+                                    &label, &cur_sel, *op, &rhs_val, value, &cur,
+                                ) else {
+                                    return;
+                                };
+                                nv
+                            }
+                        };
+                        if let Some(new_smt) = new_val.smt_expr() {
+                            let updated = format!("(store {} {} {})", arr, ksmt, new_smt);
+                            cur.tables.insert((table.clone(), field.clone()), updated);
+                        }
+                    }
+                }
+                self.exec_stmts(rest, tail, cur, initial, out_paths);
+            }
+            Stmt::Return { value, .. } => {
+                cur.return_val = match value {
+                    Some(v) => self.eval_expr(v, &mut cur, initial, true),
+                    None => Some(SymVal::Unit),
+                };
+                cur.terminated = true;
+                cur.returned = true;
+                out_paths.push(cur);
+            }
+            Stmt::Fail { .. } => {
+                cur.terminated = true;
+                cur.failed = true;
+                out_paths.push(cur);
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                let Some(cval) = self.eval_expr(cond, &mut cur, initial, true) else {
+                    return;
+                };
+                let Some(csmt) = cval.smt_expr() else { return };
+
+                // Then branch
+                let mut then_state = cur.clone();
+                then_state.path_conds.push(csmt.clone());
+                let mut then_mid = Vec::new();
+                self.exec_stmts(&then_blk.stmts, None, then_state, initial, &mut then_mid);
+                for mut ts in then_mid {
+                    if ts.returned || ts.failed {
+                        out_paths.push(ts);
+                    } else {
+                        ts.terminated = false;
+                        ts.return_val = None;
+                        self.exec_stmts(rest, tail, ts, initial, out_paths);
+                    }
+                }
+
+                // Else branch
+                let mut else_state = cur;
+                else_state.path_conds.push(format!("(not {})", csmt));
+                if let Some(eb) = else_blk {
+                    let mut else_mid = Vec::new();
+                    self.exec_stmts(&eb.stmts, None, else_state, initial, &mut else_mid);
+                    for mut es in else_mid {
+                        if es.returned || es.failed {
+                            out_paths.push(es);
+                        } else {
+                            es.terminated = false;
+                            es.return_val = None;
+                            self.exec_stmts(rest, tail, es, initial, out_paths);
+                        }
+                    }
+                } else {
+                    self.exec_stmts(rest, tail, else_state, initial, out_paths);
+                }
+            }
+            Stmt::While { .. } | Stmt::ForRange { .. } => {
+                self.unsupported_reason =
+                    Some("loop verification deferred to Tier 2 Deterministic Simulation".into());
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                let _ = self.eval_expr(expr, &mut cur, initial, true);
+                self.exec_stmts(rest, tail, cur, initial, out_paths);
+            }
+        }
+    }
+
+    fn apply_compound_assign(
+        &mut self,
+        lhs_label: &str,
+        old_val: &SymVal,
+        op: AssignOp,
+        rhs_val: &SymVal,
+        rhs_expr: &Expr,
+        state: &SymState,
+    ) -> Option<SymVal> {
+        let ls = old_val.smt_expr()?;
+        let rs = rhs_val.smt_expr()?;
+        let ty = old_val.ty();
+        match op {
+            AssignOp::AddAssign => {
+                let res = format!("(+ {} {})", ls, rs);
+                if ty == TypeExpr::U64 {
+                    self.obligations.push(Obligation {
+                        clause_label: format!(
+                            "arithmetic safety: {} += {}",
+                            lhs_label,
+                            fmt::format_expr(rhs_expr)
+                        ),
+                        fault_kind: format!(
+                            "u64_overflow on {} += {}",
+                            lhs_label,
+                            fmt::format_expr(rhs_expr)
+                        ),
+                        path_conds: state.path_conds.clone(),
+                        assertion: format!("(<= {} {})", res, U64_MAX_STR),
+                        extra_assumptions: state.assumptions.clone(),
+                        suggestions: vec![
+                            format!(
+                                "add guard: {} <= {} - {}",
+                                lhs_label,
+                                U64_MAX_STR,
+                                fmt::format_expr(rhs_expr)
+                            ),
+                            "or add precondition to `requires { ... }`".into(),
+                        ],
+                        inspect_exprs: state.inspect_exprs.clone(),
+                    });
+                }
+                Some(SymVal::Int(res, ty))
+            }
+            AssignOp::SubAssign => {
+                let res = format!("(- {} {})", ls, rs);
+                if ty == TypeExpr::U64 {
+                    self.obligations.push(Obligation {
+                        clause_label: format!(
+                            "arithmetic safety: {} -= {}",
+                            lhs_label,
+                            fmt::format_expr(rhs_expr)
+                        ),
+                        fault_kind: format!(
+                            "u64_underflow on {} -= {}",
+                            lhs_label,
+                            fmt::format_expr(rhs_expr)
+                        ),
+                        path_conds: state.path_conds.clone(),
+                        assertion: format!("(>= {} 0)", res),
+                        extra_assumptions: state.assumptions.clone(),
+                        suggestions: vec![format!(
+                            "add guard: {} >= {} before subtracting",
+                            lhs_label,
+                            fmt::format_expr(rhs_expr)
+                        )],
+                        inspect_exprs: state.inspect_exprs.clone(),
+                    });
+                }
+                Some(SymVal::Int(res, ty))
+            }
+            AssignOp::Assign => Some(rhs_val.clone()),
+        }
+    }
+}
+
+pub fn verify_module(m: &Module) -> Vec<FnVerification> {
+    let mut structs = BTreeMap::new();
+    let mut tables = BTreeMap::new();
+    let mut typestates = BTreeMap::new();
+    let mut fns = BTreeMap::new();
+
+    for item in &m.items {
+        match item {
+            Item::Struct(s) => {
+                structs.insert(s.name.clone(), s.clone());
+            }
+            Item::Table(t) => {
+                tables.insert(t.name.clone(), t.clone());
+            }
+            Item::Typestate(ts) => {
+                typestates.insert(ts.name.clone(), ts.clone());
+            }
+            Item::Fn(f) => {
+                fns.insert(f.name.clone(), f.clone());
+            }
+        }
+    }
+
+    let mut results = Vec::new();
+    for item in &m.items {
+        if let Item::Fn(f) = item {
+            results.push(verify_fn(f, &structs, &tables, &typestates, &fns));
+        }
+    }
+    results
+}
+
+pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {
+    let mut structs = BTreeMap::new();
+    let mut tables = BTreeMap::new();
+    let mut typestates = BTreeMap::new();
+    let mut fns = BTreeMap::new();
+    for item in &m.items {
+        match item {
+            Item::Struct(s) => {
+                structs.insert(s.name.clone(), s.clone());
+            }
+            Item::Table(t) => {
+                tables.insert(t.name.clone(), t.clone());
+            }
+            Item::Typestate(ts) => {
+                typestates.insert(ts.name.clone(), ts.clone());
+            }
+            Item::Fn(f) => {
+                fns.insert(f.name.clone(), f.clone());
+            }
+        }
+    }
+    let f = fns.get(fn_name)?;
+    Some(verify_fn(f, &structs, &tables, &typestates, &fns))
+}
+
+fn verify_fn(
+    f: &FnDef,
+    structs: &BTreeMap<String, StructDef>,
+    tables: &BTreeMap<String, TableDef>,
+    typestates: &BTreeMap<String, TypestateDef>,
+    fns: &BTreeMap<String, FnDef>,
+) -> FnVerification {
+    if f.requires.is_empty() && f.ensures.is_empty() {
+        return FnVerification {
+            fn_name: f.name.clone(),
+            status: VerifyStatus::Unchecked,
+            obligations_checked: 0,
+            obligations_proven: 0,
+            counterexample: None,
+            note: Some("no requires/ensures contract declared".into()),
+        };
+    }
+
+    let mut builder = SmtBuilder {
+        structs,
+        tables,
+        typestates,
+        fns,
+        decls: Vec::new(),
+        decl_set: BTreeSet::new(),
+        fresh_counter: 0,
+        inline_depth: 0,
+        obligations: Vec::new(),
+        unsupported_reason: None,
+    };
+
+    let mut init_state = SymState {
+        vars: BTreeMap::new(),
+        tables: BTreeMap::new(),
+        path_conds: Vec::new(),
+        assumptions: Vec::new(),
+        inspect_exprs: Vec::new(),
+        terminated: false,
+        returned: false,
+        return_val: None,
+        failed: false,
+    };
+
+    for p in &f.params {
+        let mut assump = Vec::new();
+        let mut insp = Vec::new();
+        let v = builder.make_param_val(&p.name, &p.name, &p.ty, &mut assump, &mut insp);
+        init_state.vars.insert(p.name.clone(), v);
+        init_state.assumptions.extend(assump);
+        init_state.inspect_exprs.extend(insp);
+    }
+
+    // Encode `requires` as assumptions
+    let req_snap = init_state.clone();
+    for req in &f.requires {
+        if let Some(rv) = builder.eval_expr(req, &mut init_state, &req_snap, false) {
+            if let Some(s) = rv.smt_expr() {
+                init_state.assumptions.push(s);
+            }
+        }
+    }
+
+    let initial_snapshot = init_state.clone();
+    let mut completed_paths = Vec::new();
+    builder.exec_stmts(
+        &f.body.stmts,
+        f.body.tail.as_deref(),
+        init_state,
+        &initial_snapshot,
+        &mut completed_paths,
+    );
+
+    if let Some(reason) = builder.unsupported_reason {
+        return FnVerification {
+            fn_name: f.name.clone(),
+            status: VerifyStatus::FallbackSim,
+            obligations_checked: 0,
+            obligations_proven: 0,
+            counterexample: None,
+            note: Some(reason),
+        };
+    }
+
+    // Add postcondition (`ensures`) obligations for every normal completed path
+    for path in &completed_paths {
+        if path.failed {
+            continue;
+        }
+        let mut post_state = path.clone();
+        if let (Some(ref bind), Some(ref rv)) = (&f.ensures_bind, &path.return_val) {
+            post_state.vars.insert(bind.clone(), rv.clone());
+        }
+        for (idx, ens) in f.ensures.iter().enumerate() {
+            if let Some(ev) = builder.eval_expr(ens, &mut post_state, &initial_snapshot, false) {
+                if let Some(esmt) = ev.smt_expr() {
+                    builder.obligations.push(Obligation {
+                        clause_label: format!("ensures[{}]: {}", idx, fmt::format_expr(ens)),
+                        fault_kind: "postcondition_violated".into(),
+                        path_conds: post_state.path_conds.clone(),
+                        assertion: esmt,
+                        extra_assumptions: post_state.assumptions.clone(),
+                        suggestions: vec![
+                            "update function implementation so the ensures postcondition holds on all paths".into(),
+                            "or strengthen `requires { ... }` preconditions if edge inputs are disallowed".into(),
+                        ],
+                        inspect_exprs: post_state.inspect_exprs.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let total = builder.obligations.len();
+    let mut proven = 0usize;
+
+    for ob in &builder.obligations {
+        match check_obligation_with_z3(&builder.decls, ob) {
+            Z3Outcome::Unsat => {
+                proven += 1;
+            }
+            Z3Outcome::Sat(model) => {
+                return FnVerification {
+                    fn_name: f.name.clone(),
+                    status: VerifyStatus::ProofFailed,
+                    obligations_checked: total,
+                    obligations_proven: proven,
+                    counterexample: Some(Counterexample {
+                        violated_clause: ob.clause_label.clone(),
+                        fault: ob.fault_kind.clone(),
+                        values: model,
+                        suggested_constraints: ob.suggestions.clone(),
+                    }),
+                    note: None,
+                };
+            }
+            Z3Outcome::Unknown(reason) => {
+                return FnVerification {
+                    fn_name: f.name.clone(),
+                    status: VerifyStatus::FallbackSim,
+                    obligations_checked: total,
+                    obligations_proven: proven,
+                    counterexample: None,
+                    note: Some(format!(
+                        "SMT solver returned unknown ({}); falling back to Tier 2 simulation",
+                        reason
+                    )),
+                };
+            }
+        }
+    }
+
+    FnVerification {
+        fn_name: f.name.clone(),
+        status: VerifyStatus::Proven,
+        obligations_checked: total,
+        obligations_proven: proven,
+        counterexample: None,
+        note: Some(format!(
+            "all {} SMT obligations mathematically proven",
+            total
+        )),
+    }
+}
+
+enum Z3Outcome {
+    Unsat,
+    Sat(BTreeMap<String, String>),
+    Unknown(String),
+}
+
+fn check_obligation_with_z3(decls: &[(String, String)], ob: &Obligation) -> Z3Outcome {
+    let mut script = String::new();
+    script.push_str("(set-option :produce-models true)\n");
+    script.push_str("(set-option :rlimit 500000)\n");
+    for (name, sort) in decls {
+        script.push_str(&format!("(declare-const {} {})\n", name, sort));
+    }
+    for a in &ob.extra_assumptions {
+        script.push_str(&format!("(assert {})\n", a));
+    }
+    for pc in &ob.path_conds {
+        script.push_str(&format!("(assert {})\n", pc));
+    }
+    // Check negation of the obligation: UNSAT => Proven! SAT => Counterexample found!
+    script.push_str(&format!("(assert (not {}))\n", ob.assertion));
+    script.push_str("(check-sat)\n");
+    if !ob.inspect_exprs.is_empty() {
+        let exprs: Vec<&str> = ob.inspect_exprs.iter().map(|(_, e)| e.as_str()).collect();
+        script.push_str(&format!("(get-value ({}))\n", exprs.join(" ")));
+    }
+
+    let z3_bin = if std::path::Path::new("/opt/homebrew/bin/z3").exists() {
+        "/opt/homebrew/bin/z3"
+    } else {
+        "z3"
+    };
+
+    let mut child = match Command::new(z3_bin)
+        .args(["-in", "-T:2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return Z3Outcome::Unknown(format!("failed to invoke z3: {}", e)),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return Z3Outcome::Unknown(format!("z3 wait error: {}", e)),
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_line = stdout.lines().next().unwrap_or("").trim();
+    match first_line {
+        "unsat" => Z3Outcome::Unsat,
+        "sat" => {
+            let model_text: String = stdout.lines().skip(1).collect::<Vec<_>>().join(" ");
+            let vals = parse_z3_get_value(&model_text, &ob.inspect_exprs);
+            Z3Outcome::Sat(vals)
+        }
+        other => Z3Outcome::Unknown(if other.is_empty() {
+            String::from_utf8_lossy(&output.stderr).trim().to_string()
+        } else {
+            other.to_string()
+        }),
+    }
+}
+
+fn parse_z3_get_value(raw: &str, inspect: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    // Parse top-level `( (expr val) (expr val) ... )`
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+
+    let mut pairs = Vec::new();
+    let mut depth = 0i32;
+    let mut start = None;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(st) = start {
+                        pairs.push(&inner[st + 1..i]);
+                    }
+                    start = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (idx, pair) in pairs.iter().enumerate() {
+        if let Some((label, expr_smt)) = inspect.get(idx) {
+            let val_raw = pair
+                .trim()
+                .strip_prefix(expr_smt.as_str())
+                .unwrap_or(pair)
+                .trim();
+            // Clean negative numbers like `(- 5)` -> `-5`
+            let cleaned = if let Some(neg) = val_raw
+                .strip_prefix("(- ")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                format!("-{}", neg.trim())
+            } else {
+                val_raw.to_string()
+            };
+            map.insert(label.clone(), cleaned);
+        }
+    }
+    map
+}

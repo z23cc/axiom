@@ -1,0 +1,431 @@
+use crate::ast::Span;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenKind {
+    // Keywords
+    Module,
+    Import,
+    Struct,
+    Table,
+    Durable,
+    Typestate,
+    Fn,
+    Reactive,
+    Let,
+    Mut,
+    Take,
+    Uses,
+    Fails,
+    Requires,
+    Ensures,
+    Invariant,
+    Old,
+    If,
+    Else,
+    While,
+    For,
+    In,
+    Match,
+    Return,
+    Fail,
+    Audit,
+    Declassify,
+    Sanitize,
+    True,
+    False,
+
+    // Tier annotations (@server, @client, @edge, @gpu)
+    AtIdent(String),
+
+    // Literals & Identifiers
+    Ident(String),
+    Int(i128),
+    Str(String),
+
+    // Delimiters & Punctuation
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    DotDot,   // ..
+    Arrow,    // ->
+    FatArrow, // =>
+    Pipe,     // |
+    Question, // ?
+    Underscore,
+
+    // Operators
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eq,
+    PlusEq,
+    MinusEq,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+    Bang,
+
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct LexError {
+    pub message: String,
+    pub span: Span,
+}
+
+pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        let ch = bytes[i] as char;
+
+        // Whitespace
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if ch == '\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+
+        // Line comments
+        if ch == '/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+
+        // Block comments
+        if ch == '/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            col += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+                i += 1;
+            }
+            if i + 1 < len {
+                i += 2;
+                col += 2;
+            }
+            continue;
+        }
+
+        let start = i;
+        let start_line = line;
+        let start_col = col;
+
+        // @tier annotation
+        if ch == '@' {
+            i += 1;
+            col += 1;
+            let ident_start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+                col += 1;
+            }
+            let name = src[ident_start..i].to_string();
+            if name.is_empty() {
+                return Err(LexError {
+                    message: "expected annotation name after '@'".into(),
+                    span: Span {
+                        line: start_line,
+                        col: start_col,
+                        start,
+                        end: i,
+                    },
+                });
+            }
+            tokens.push(Token {
+                kind: TokenKind::AtIdent(name),
+                span: Span {
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: i,
+                },
+            });
+            continue;
+        }
+
+        // String literal
+        if ch == '"' {
+            i += 1;
+            col += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < len {
+                let c = src[i..].chars().next().unwrap();
+                let clen = c.len_utf8();
+                if c == '"' {
+                    i += clen;
+                    col += 1;
+                    closed = true;
+                    break;
+                }
+                if c == '\\' && i + 1 < len {
+                    i += 1;
+                    col += 1;
+                    let esc = bytes[i] as char;
+                    match esc {
+                        'n' => s.push('\n'),
+                        't' => s.push('\t'),
+                        'r' => s.push('\r'),
+                        '"' => s.push('"'),
+                        '\\' => s.push('\\'),
+                        other => s.push(other),
+                    }
+                    i += 1;
+                    col += 1;
+                } else {
+                    if c == '\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 1;
+                    }
+                    s.push(c);
+                    i += clen;
+                }
+            }
+            if !closed {
+                return Err(LexError {
+                    message: "unterminated string literal".into(),
+                    span: Span {
+                        line: start_line,
+                        col: start_col,
+                        start,
+                        end: i,
+                    },
+                });
+            }
+            tokens.push(Token {
+                kind: TokenKind::Str(s),
+                span: Span {
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: i,
+                },
+            });
+            continue;
+        }
+
+        // Integer literal (supports underscores like 1_000_000)
+        if ch.is_ascii_digit() {
+            let mut num_str = String::new();
+            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                if bytes[i] != b'_' {
+                    num_str.push(bytes[i] as char);
+                }
+                i += 1;
+                col += 1;
+            }
+            let val: i128 = num_str.parse().map_err(|_| LexError {
+                message: format!("invalid integer literal '{}'", num_str),
+                span: Span {
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: i,
+                },
+            })?;
+            tokens.push(Token {
+                kind: TokenKind::Int(val),
+                span: Span {
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: i,
+                },
+            });
+            continue;
+        }
+
+        // Identifiers & Keywords
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+                col += 1;
+            }
+            let text = &src[start..i];
+            let kind = match text {
+                "module" => TokenKind::Module,
+                "import" => TokenKind::Import,
+                "struct" => TokenKind::Struct,
+                "table" => TokenKind::Table,
+                "durable" => TokenKind::Durable,
+                "typestate" => TokenKind::Typestate,
+                "fn" => TokenKind::Fn,
+                "reactive" => TokenKind::Reactive,
+                "let" => TokenKind::Let,
+                "mut" => TokenKind::Mut,
+                "take" => TokenKind::Take,
+                "uses" => TokenKind::Uses,
+                "fails" => TokenKind::Fails,
+                "requires" => TokenKind::Requires,
+                "ensures" => TokenKind::Ensures,
+                "invariant" => TokenKind::Invariant,
+                "old" => TokenKind::Old,
+                "if" => TokenKind::If,
+                "else" => TokenKind::Else,
+                "while" => TokenKind::While,
+                "for" => TokenKind::For,
+                "in" => TokenKind::In,
+                "match" => TokenKind::Match,
+                "return" => TokenKind::Return,
+                "fail" => TokenKind::Fail,
+                "audit" => TokenKind::Audit,
+                "declassify" => TokenKind::Declassify,
+                "sanitize" => TokenKind::Sanitize,
+                "true" => TokenKind::True,
+                "false" => TokenKind::False,
+                "_" => TokenKind::Underscore,
+                _ => TokenKind::Ident(text.to_string()),
+            };
+            tokens.push(Token {
+                kind,
+                span: Span {
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: i,
+                },
+            });
+            continue;
+        }
+
+        // Two-character operators
+        let next = if i + 1 < len {
+            Some(bytes[i + 1] as char)
+        } else {
+            None
+        };
+        let two_char = match (ch, next) {
+            ('-', Some('>')) => Some(TokenKind::Arrow),
+            ('=', Some('>')) => Some(TokenKind::FatArrow),
+            ('=', Some('=')) => Some(TokenKind::EqEq),
+            ('!', Some('=')) => Some(TokenKind::BangEq),
+            ('<', Some('=')) => Some(TokenKind::Le),
+            ('>', Some('=')) => Some(TokenKind::Ge),
+            ('&', Some('&')) => Some(TokenKind::AndAnd),
+            ('|', Some('|')) => Some(TokenKind::OrOr),
+            ('+', Some('=')) => Some(TokenKind::PlusEq),
+            ('-', Some('=')) => Some(TokenKind::MinusEq),
+            ('.', Some('.')) => Some(TokenKind::DotDot),
+            _ => None,
+        };
+        if let Some(kind) = two_char {
+            i += 2;
+            col += 2;
+            tokens.push(Token {
+                kind,
+                span: Span {
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: i,
+                },
+            });
+            continue;
+        }
+
+        // Single-character punctuation & operators
+        let single = match ch {
+            '(' => Some(TokenKind::LParen),
+            ')' => Some(TokenKind::RParen),
+            '{' => Some(TokenKind::LBrace),
+            '}' => Some(TokenKind::RBrace),
+            '[' => Some(TokenKind::LBracket),
+            ']' => Some(TokenKind::RBracket),
+            ',' => Some(TokenKind::Comma),
+            ':' => Some(TokenKind::Colon),
+            ';' => Some(TokenKind::Semi),
+            '.' => Some(TokenKind::Dot),
+            '|' => Some(TokenKind::Pipe),
+            '?' => Some(TokenKind::Question),
+            '+' => Some(TokenKind::Plus),
+            '-' => Some(TokenKind::Minus),
+            '*' => Some(TokenKind::Star),
+            '/' => Some(TokenKind::Slash),
+            '%' => Some(TokenKind::Percent),
+            '=' => Some(TokenKind::Eq),
+            '<' => Some(TokenKind::Lt),
+            '>' => Some(TokenKind::Gt),
+            '!' => Some(TokenKind::Bang),
+            _ => None,
+        };
+
+        if let Some(kind) = single {
+            i += 1;
+            col += 1;
+            tokens.push(Token {
+                kind,
+                span: Span {
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: i,
+                },
+            });
+            continue;
+        }
+
+        return Err(LexError {
+            message: format!("unexpected character '{}'", ch),
+            span: Span {
+                line: start_line,
+                col: start_col,
+                start,
+                end: i + 1,
+            },
+        });
+    }
+
+    tokens.push(Token {
+        kind: TokenKind::Eof,
+        span: Span {
+            line,
+            col,
+            start: len,
+            end: len,
+        },
+    });
+    Ok(tokens)
+}

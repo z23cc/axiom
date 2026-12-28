@@ -1,0 +1,54 @@
+module messy_draft
+
+@server durable table Accounts {
+    owner: u64,
+    balance: u64,
+}
+
+typestate Payment {
+    Pending { from: Key<Accounts>, to: Key<Accounts>, amount: u64 },
+    Settled { receipt: u64 },
+    Rejected { reason: str },
+}
+
+// Intentionally messy draft with 3 issues:
+//   1. Missing `uses { Accounts, Clock, AuditLog }`
+//   2. Missing u64 overflow guard on Accounts[p.to].balance += p.amount
+//   3. Incomplete typed hole `?delta` in `credit_exact`
+// Run `axiom fix examples/autofix_messy_draft.ax` to auto-repair & prove everything!
+@server
+fn settle_draft(
+    take p: Payment<Pending>,
+    actor_id: u64,
+) -> Payment<Settled> | Payment<Rejected>
+    requires {
+        p.amount > 0,
+        p.from != p.to,
+        Accounts[p.from].owner == actor_id,
+    }
+    ensures |result| {
+        Accounts[p.from].balance + Accounts[p.to].balance
+            == old(Accounts[p.from].balance + Accounts[p.to].balance),
+    }
+{
+    if Accounts[p.from].balance < p.amount {
+        return Payment.Rejected { reason: "insufficient_funds" };
+    }
+    Accounts[p.from].balance -= p.amount;
+    Accounts[p.to].balance += p.amount;
+    let ts = Clock.now();
+    let id = AuditLog.record(p.from, p.to, p.amount, ts);
+    Payment.Settled { receipt: id }
+}
+
+fn credit_exact(balance: u64, amount: u64) -> u64
+    requires {
+        balance <= 1_000_000,
+        amount <= 1_000_000,
+    }
+    ensures |out| {
+        out == balance + amount,
+    }
+{
+    balance + ?delta
+}

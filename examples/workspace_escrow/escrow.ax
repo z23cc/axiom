@@ -1,0 +1,45 @@
+module escrow
+
+import fees;
+
+@server durable table EscrowLedger {
+    buyer: u64,
+    seller: u64,
+    balance: u64,
+}
+
+typestate Deal {
+    Funded { amount: u64 },
+    Released { seller_payout: u64, platform_fee: u64 },
+}
+
+// Interprocedural Z3 Proof:
+// 1. Verifies `calc_fee(d.amount, 250)` meets `fees::calc_fee`'s `requires`
+// 2. Uses `calc_fee`'s proven `ensures { fee <= amount }` to prove `d.amount - fee` NEVER underflows!
+// 3. Proves conservation: `seller_payout + platform_fee == d.amount`!
+@server
+fn release_deal(take d: Deal<Funded>) -> Deal<Released>
+    uses { Clock, AuditLog }
+    requires {
+        d.amount > 0,
+        d.amount <= 1_000_000_000_000,
+    }
+    ensures |res| {
+        res.seller_payout + res.platform_fee == d.amount,
+    }
+{
+    let fee = calc_fee(d.amount, 250);
+    let payout = d.amount - fee;
+    let ts = Clock.now();
+    let _id = AuditLog.record(payout, fee, ts);
+    Deal.Released { seller_payout: payout, platform_fee: fee }
+}
+
+fn main() -> u64
+    uses { Clock, AuditLog, Console }
+{
+    let deal = Deal.Funded { amount: 10_000 };
+    let released = release_deal(take deal);
+    Console.print("Seller payout:", released.seller_payout, "| Platform fee:", released.platform_fee);
+    released.seller_payout
+}

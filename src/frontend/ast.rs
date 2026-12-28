@@ -1,0 +1,445 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Span {
+    pub line: usize,
+    pub col: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Module {
+    pub name: String,
+    pub imports: Vec<String>,
+    pub items: Vec<Item>,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Struct(StructDef),
+    Table(TableDef),
+    Typestate(TypestateDef),
+    Fn(FnDef),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tier {
+    Shared,
+    Server,
+    Client,
+    Edge,
+    Gpu,
+}
+
+impl Tier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Tier::Shared => "shared",
+            Tier::Server => "@server",
+            Tier::Client => "@client",
+            Tier::Edge => "@edge",
+            Tier::Gpu => "@gpu",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDef {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<FieldDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableDef {
+    pub tier: Tier,
+    pub durable: bool,
+    pub name: String,
+    pub fields: Vec<FieldDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateVariant {
+    pub name: String,
+    pub fields: Vec<FieldDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypestateDef {
+    pub name: String,
+    pub variants: Vec<StateVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TypeExpr {
+    I64,
+    U64,
+    Bool,
+    Str,
+    Unit,
+    Named(String),
+    Key(String),
+    Typestate(String, String),
+    Union(Vec<TypeExpr>),
+    Secret(String, Box<TypeExpr>),
+    Tainted(Box<TypeExpr>),
+}
+
+impl TypeExpr {
+    pub fn display(&self) -> String {
+        match self {
+            TypeExpr::I64 => "i64".into(),
+            TypeExpr::U64 => "u64".into(),
+            TypeExpr::Bool => "bool".into(),
+            TypeExpr::Str => "str".into(),
+            TypeExpr::Unit => "unit".into(),
+            TypeExpr::Named(n) => n.clone(),
+            TypeExpr::Key(t) => format!("Key<{}>", t),
+            TypeExpr::Typestate(ts, v) => format!("{}<{}>", ts, v),
+            TypeExpr::Union(items) => items
+                .iter()
+                .map(|t| t.display())
+                .collect::<Vec<_>>()
+                .join(" | "),
+            TypeExpr::Secret(owner, inner) => format!("Secret<{}, {}>", owner, inner.display()),
+            TypeExpr::Tainted(inner) => format!("Tainted<{}>", inner.display()),
+        }
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, TypeExpr::I64 | TypeExpr::U64)
+    }
+
+    pub fn is_typestate(&self) -> bool {
+        match self {
+            TypeExpr::Typestate(_, _) => true,
+            TypeExpr::Union(v) => v.iter().any(|t| t.is_typestate()),
+            _ => false,
+        }
+    }
+
+    pub fn is_secret(&self) -> bool {
+        matches!(self, TypeExpr::Secret(_, _))
+    }
+
+    pub fn is_tainted(&self) -> bool {
+        matches!(self, TypeExpr::Tainted(_))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ParamMode {
+    Read,
+    Mut,
+    Take,
+}
+
+impl ParamMode {
+    pub fn prefix(&self) -> &'static str {
+        match self {
+            ParamMode::Read => "",
+            ParamMode::Mut => "mut ",
+            ParamMode::Take => "take ",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub mode: ParamMode,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnDef {
+    pub tier: Tier,
+    pub reactive: bool,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeExpr,
+    pub uses: Vec<String>,
+    pub fails: Vec<String>,
+    pub requires: Vec<Expr>,
+    pub ensures_bind: Option<String>,
+    pub ensures: Vec<Expr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+}
+
+impl AssignOp {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AssignOp::Assign => "=",
+            AssignOp::AddAssign => "+=",
+            AssignOp::SubAssign => "-=",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LValue {
+    Var(String, Span),
+    Field {
+        base: String,
+        field: String,
+        span: Span,
+    },
+    TableField {
+        table: String,
+        key: Box<Expr>,
+        field: String,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stmt {
+    Let {
+        mutable: bool,
+        name: String,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        span: Span,
+    },
+    Assign {
+        target: LValue,
+        op: AssignOp,
+        value: Expr,
+        span: Span,
+    },
+    Return {
+        value: Option<Expr>,
+        span: Span,
+    },
+    Fail {
+        err_name: String,
+        message: Option<Expr>,
+        span: Span,
+    },
+    If {
+        cond: Expr,
+        then_blk: Block,
+        else_blk: Option<Block>,
+        span: Span,
+    },
+    While {
+        cond: Expr,
+        invariants: Vec<Expr>,
+        body: Block,
+        span: Span,
+    },
+    ForRange {
+        var: String,
+        start: Expr,
+        end: Expr,
+        body: Block,
+        span: Span,
+    },
+    ExprStmt {
+        expr: Expr,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Mod => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallArg {
+    pub mode: ParamMode,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pattern {
+    Variant {
+        typestate: String,
+        variant: String,
+        bind: Option<String>,
+    },
+    Wildcard,
+    Int(i128),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    IntLit(i128, Span),
+    BoolLit(bool, Span),
+    StrLit(String, Span),
+    UnitLit(Span),
+    Var(String, Span),
+    Old(Box<Expr>, Span),
+    Hole {
+        name: Option<String>,
+        span: Span,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        span: Span,
+    },
+    FieldAccess {
+        expr: Box<Expr>,
+        field: String,
+        span: Span,
+    },
+    TableIndex {
+        table: String,
+        key: Box<Expr>,
+        span: Span,
+    },
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+        span: Span,
+    },
+    VariantLit {
+        typestate: String,
+        variant: String,
+        fields: Vec<(String, Expr)>,
+        span: Span,
+    },
+    Call {
+        callee: String,
+        args: Vec<CallArg>,
+        span: Span,
+    },
+    MethodCall {
+        receiver: String,
+        method: String,
+        args: Vec<CallArg>,
+        span: Span,
+    },
+    Declassify {
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Sanitize {
+        expr: Box<Expr>,
+        span: Span,
+    },
+    TierRpc {
+        tier: Tier,
+        body: Block,
+        span: Span,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
+    IfExpr {
+        cond: Box<Expr>,
+        then_blk: Block,
+        else_blk: Block,
+        span: Span,
+    },
+}
+
+impl Expr {
+    pub fn span(&self) -> Span {
+        match self {
+            Expr::IntLit(_, s)
+            | Expr::BoolLit(_, s)
+            | Expr::StrLit(_, s)
+            | Expr::UnitLit(s)
+            | Expr::Var(_, s)
+            | Expr::Old(_, s)
+            | Expr::Hole { span: s, .. }
+            | Expr::Unary { span: s, .. }
+            | Expr::Binary { span: s, .. }
+            | Expr::FieldAccess { span: s, .. }
+            | Expr::TableIndex { span: s, .. }
+            | Expr::StructLit { span: s, .. }
+            | Expr::VariantLit { span: s, .. }
+            | Expr::Call { span: s, .. }
+            | Expr::MethodCall { span: s, .. }
+            | Expr::Declassify { span: s, .. }
+            | Expr::Sanitize { span: s, .. }
+            | Expr::TierRpc { span: s, .. }
+            | Expr::Match { span: s, .. }
+            | Expr::IfExpr { span: s, .. } => *s,
+        }
+    }
+}

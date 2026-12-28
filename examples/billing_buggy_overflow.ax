@@ -1,0 +1,40 @@
+module billing_buggy
+
+@server durable table Accounts {
+    owner: u64,
+    balance: u64,
+}
+
+typestate Payment {
+    Pending { from: Key<Accounts>, to: Key<Accounts>, amount: u64 },
+    Settled { receipt: u64 },
+    Rejected { reason: str },
+}
+
+// Intentionally omits the u64 overflow guard on Accounts[p.to].balance += p.amount!
+// Axiom Tier 1 (Z3) catches this mathematically and produces a concrete counterexample.
+@server
+fn settle_unsafe(
+    take p: Payment<Pending>,
+    actor_id: u64,
+) -> Payment<Settled> | Payment<Rejected>
+    uses { Accounts, Clock, AuditLog }
+    requires {
+        p.amount > 0,
+        p.from != p.to,
+        Accounts[p.from].owner == actor_id,
+    }
+    ensures |result| {
+        Accounts[p.from].balance + Accounts[p.to].balance
+            == old(Accounts[p.from].balance + Accounts[p.to].balance),
+    }
+{
+    if Accounts[p.from].balance < p.amount {
+        return Payment.Rejected { reason: "insufficient_funds" };
+    }
+    Accounts[p.from].balance -= p.amount;
+    Accounts[p.to].balance += p.amount;
+    let ts = Clock.now();
+    let receipt_id = AuditLog.record(p.from, p.to, p.amount, ts);
+    Payment.Settled { receipt: receipt_id }
+}

@@ -1,0 +1,1628 @@
+use crate::ast::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct NativeBuildResult {
+    pub ll_path: PathBuf,
+    pub bin_path: PathBuf,
+    pub llvm_ir: String,
+    pub elided_overflow_checks: usize,
+    pub guarded_overflow_checks: usize,
+    pub soa_tables: Vec<String>,
+    pub compile_ms: u128,
+}
+
+#[derive(Debug, Clone)]
+struct LlvmVal {
+    reg: String,
+    ty: TypeExpr,
+}
+
+#[derive(Debug, Clone)]
+struct LocalSlot {
+    ptr_reg: String,
+    ty: TypeExpr,
+}
+
+pub fn emit_llvm_ir(
+    m: &Module,
+    proven_fns: &BTreeSet<String>,
+) -> Result<(String, usize, usize, Vec<String>), String> {
+    let mut structs = BTreeMap::new();
+    let mut tables = BTreeMap::new();
+    let mut typestates = BTreeMap::new();
+    let mut fns = BTreeMap::new();
+    let mut soa_tables = Vec::new();
+
+    for item in &m.items {
+        match item {
+            Item::Struct(s) => {
+                structs.insert(s.name.clone(), s.clone());
+            }
+            Item::Table(t) => {
+                soa_tables.push(t.name.clone());
+                tables.insert(t.name.clone(), t.clone());
+            }
+            Item::Typestate(ts) => {
+                typestates.insert(ts.name.clone(), ts.clone());
+            }
+            Item::Fn(f) => {
+                fns.insert(f.name.clone(), f.clone());
+            }
+        }
+    }
+
+    let mut cg = LlvmCodegen {
+        structs,
+        tables,
+        typestates,
+        fns,
+        proven_fns: proven_fns.clone(),
+        str_lits: Vec::new(),
+        tmp_counter: 0,
+        lbl_counter: 0,
+        elided_checks: 0,
+        guarded_checks: 0,
+        current_fn_proven: false,
+        current_fn_ret: TypeExpr::Unit,
+    };
+
+    let mut body_ir = String::new();
+
+    // 1. Emit Struct & Typestate type definitions
+    for s in cg.structs.values() {
+        let field_tys: Vec<String> = s.fields.iter().map(|f| cg.llvm_ty(&f.ty)).collect();
+        body_ir.push_str(&format!(
+            "%struct.{} = type {{ {} }}\n",
+            s.name,
+            field_tys.join(", ")
+        ));
+    }
+    for ts in cg.typestates.values() {
+        let max_fields = ts
+            .variants
+            .iter()
+            .map(|v| v.fields.len())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        // Tagged union layout: { i64 tag, [max_fields x i64] payload }
+        body_ir.push_str(&format!(
+            "%ts.{} = type {{ i64, [{} x i64] }}\n",
+            ts.name, max_fields
+        ));
+    }
+    body_ir.push('\n');
+
+    // 2. Emit TRUE SoA (Structure-of-Arrays) Columnar Globals + Insert Helpers for every `table`!
+    let table_list: Vec<TableDef> = cg.tables.values().cloned().collect();
+    for t in &table_list {
+        body_ir.push_str(&cg.emit_soa_table(t));
+    }
+
+    // 3. Emit all Axiom functions
+    let fn_list: Vec<FnDef> = m
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) => Some(f.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let mut has_main = false;
+    for f in &fn_list {
+        if f.name == "main" {
+            has_main = true;
+        }
+        body_ir.push_str(&cg.emit_fn(f)?);
+        body_ir.push('\n');
+    }
+
+    // 4. Emit C entry point `main()` if Axiom module defines `fn main()`
+    if has_main {
+        let main_f = &cg.fns["main"];
+        let ret_ty = cg.llvm_ty(&main_f.ret_ty);
+        body_ir.push_str("define i32 @main() {\nentry:\n");
+        if ret_ty == "i64" {
+            body_ir.push_str("  %res = call i64 @axiom_fn_main()\n");
+            body_ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_ret_u64, i64 %res)\n");
+        } else {
+            body_ir.push_str(&format!("  %res = call {} @axiom_fn_main()\n", ret_ty));
+        }
+        body_ir.push_str("  ret i32 0\n}\n");
+    }
+
+    // Assemble final LLVM IR module header + string constants + runtime hooks + body
+    let mut header = String::new();
+    header.push_str(&format!("; Axiom Native LLVM IR — module `{}`\n", m.name));
+    header.push_str(&format!(
+        "; Proof-Guided Optimization: {} overflow checks ELIDED (Z3 Proven nuw), {} runtime-guarded\n",
+        cg.elided_checks, cg.guarded_checks
+    ));
+    header.push_str(&format!(
+        "; SoA Columnar Tables: [{}]\n\n",
+        soa_tables.join(", ")
+    ));
+    header.push_str("declare ptr @realloc(ptr, i64)\n");
+    header.push_str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
+    header.push_str("declare void @axiom_parallel_fill_seq(ptr, i64, i64)\n");
+    header.push_str("declare i64 @axiom_parallel_sum_u64(ptr, i64)\n");
+    header.push_str("declare void @axiom_gpu_map_u64(ptr, i64, i64, i64)\n");
+    header.push_str("declare i32 @printf(ptr, ...)\n");
+    header.push_str("declare void @exit(i32)\n");
+    header.push_str("declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)\n");
+    header.push_str("declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64)\n");
+    header.push_str("declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n\n");
+
+    header.push_str("@__axiom_clock = internal global i64 1700000001\n");
+    header.push_str("@__axiom_audit_seq = internal global i64 0\n");
+    header.push_str("@__axiom_rng = internal global i64 11400714819323198485\n");
+    header.push_str("@.fmt_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
+    header.push_str("@.fmt_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
+    header.push_str("@.fmt_sp = private unnamed_addr constant [2 x i8] c\" \\00\"\n");
+    header.push_str("@.fmt_nl = private unnamed_addr constant [2 x i8] c\"\\0A\\00\"\n");
+    let (ret_esc, ret_len) = llvm_escape_cstr("[Axiom Native] %llu\n");
+    let (panic_esc, panic_len) = llvm_escape_cstr("[Axiom Panic] arithmetic overflow!\n");
+    header.push_str(&format!(
+        "@.fmt_ret_u64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+        ret_len, ret_esc
+    ));
+    header.push_str(&format!(
+        "@.fmt_panic = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+        panic_len, panic_esc
+    ));
+    for (idx, s) in cg.str_lits.iter().enumerate() {
+        let (escaped, byte_len) = llvm_escape_cstr(s);
+        header.push_str(&format!(
+            "@.str.{} = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+            idx, byte_len, escaped
+        ));
+    }
+    header.push('\n');
+
+    // Runtime helpers (panic, deterministic clock, deterministic xorshift64* rng, audit receipt)
+    header.push_str(
+        "define internal void @__axiom_panic_overflow() noreturn {\n\
+         entry:\n\
+           call i32 (ptr, ...) @printf(ptr @.fmt_panic)\n\
+           call void @exit(i32 101)\n\
+           unreachable\n\
+         }\n\n\
+         define internal i64 @__axiom_clock_now() {\n\
+         entry:\n\
+           %c = load i64, ptr @__axiom_clock\n\
+           %n = add i64 %c, 1\n\
+           store i64 %n, ptr @__axiom_clock\n\
+           ret i64 %n\n\
+         }\n\n\
+         define internal i64 @__axiom_audit_next() {\n\
+         entry:\n\
+           %c = load i64, ptr @__axiom_audit_seq\n\
+           %n = add i64 %c, 1\n\
+           store i64 %n, ptr @__axiom_audit_seq\n\
+           ret i64 %n\n\
+         }\n\n\
+         define internal i64 @__axiom_rng_next() {\n\
+         entry:\n\
+           %x0 = load i64, ptr @__axiom_rng\n\
+           %s1 = lshr i64 %x0, 12\n\
+           %x1 = xor i64 %x0, %s1\n\
+           %s2 = shl i64 %x1, 25\n\
+           %x2 = xor i64 %x1, %s2\n\
+           %s3 = lshr i64 %x2, 27\n\
+           %x3 = xor i64 %x2, %s3\n\
+           store i64 %x3, ptr @__axiom_rng\n\
+           %out = mul i64 %x3, 2685821657736338717\n\
+           ret i64 %out\n\
+         }\n\n",
+    );
+
+    header.push_str(&body_ir);
+    Ok((header, cg.elided_checks, cg.guarded_checks, soa_tables))
+}
+
+pub fn compile_to_native(
+    m: &Module,
+    proven_fns: &BTreeSet<String>,
+    out_bin: &Path,
+    keep_ll: bool,
+) -> Result<NativeBuildResult, String> {
+    let t0 = Instant::now();
+    let (llvm_ir, elided, guarded, soa_tables) = emit_llvm_ir(m, proven_fns)?;
+    let ll_path = out_bin.with_extension("ll");
+    if let Some(parent) = out_bin.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
+        }
+    }
+    fs::write(&ll_path, &llvm_ir).map_err(|e| format!("failed writing LLVM IR: {}", e))?;
+
+    let clang_bin = if Path::new("/opt/homebrew/opt/llvm/bin/clang").exists() {
+        "/opt/homebrew/opt/llvm/bin/clang"
+    } else {
+        "clang"
+    };
+
+    // Compile & cache native SoA / Apple Silicon Metal GPU runtime object
+    let silicon_obj = ensure_silicon_runtime_obj()?;
+    let mut cmd = Command::new(clang_bin);
+    cmd.args(["-O3"]);
+    if cfg!(target_os = "macos") {
+        cmd.arg("-mcpu=native");
+    }
+    cmd.args(["-Wno-override-module", ll_path.to_str().unwrap()]);
+    if let Some(ref obj) = silicon_obj {
+        cmd.arg(obj.to_str().unwrap());
+        if cfg!(target_os = "macos") {
+            cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
+        }
+    }
+    cmd.args(["-o", out_bin.to_str().unwrap()]);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed invoking clang ({}): {}", clang_bin, e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("LLVM clang compilation failed:\n{}", stderr));
+    }
+
+    if !keep_ll {
+        let _ = fs::remove_file(&ll_path);
+    }
+
+    Ok(NativeBuildResult {
+        ll_path,
+        bin_path: out_bin.to_path_buf(),
+        llvm_ir,
+        elided_overflow_checks: elided,
+        guarded_overflow_checks: guarded,
+        soa_tables,
+        compile_ms: t0.elapsed().as_millis(),
+    })
+}
+
+struct LlvmCodegen {
+    structs: BTreeMap<String, StructDef>,
+    tables: BTreeMap<String, TableDef>,
+    typestates: BTreeMap<String, TypestateDef>,
+    fns: BTreeMap<String, FnDef>,
+    proven_fns: BTreeSet<String>,
+    str_lits: Vec<String>,
+    tmp_counter: usize,
+    lbl_counter: usize,
+    elided_checks: usize,
+    guarded_checks: usize,
+    current_fn_proven: bool,
+    current_fn_ret: TypeExpr,
+}
+
+impl LlvmCodegen {
+    fn tmp(&mut self) -> String {
+        self.tmp_counter += 1;
+        format!("%t{}", self.tmp_counter)
+    }
+
+    fn lbl(&mut self, prefix: &str) -> String {
+        self.lbl_counter += 1;
+        format!("{}_{}", prefix, self.lbl_counter)
+    }
+
+    fn intern_str(&mut self, s: &str) -> String {
+        if let Some(pos) = self.str_lits.iter().position(|x| x == s) {
+            return format!("@.str.{}", pos);
+        }
+        let idx = self.str_lits.len();
+        self.str_lits.push(s.to_string());
+        format!("@.str.{}", idx)
+    }
+
+    fn llvm_ty(&self, ty: &TypeExpr) -> String {
+        match ty {
+            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Key(_) | TypeExpr::Unit => "i64".into(),
+            TypeExpr::Bool => "i1".into(),
+            TypeExpr::Str => "ptr".into(),
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.llvm_ty(inner),
+            TypeExpr::Named(n) => {
+                if self.structs.contains_key(n) {
+                    format!("%struct.{}", n)
+                } else {
+                    "i64".into()
+                }
+            }
+            TypeExpr::Typestate(ts, _) => format!("%ts.{}", ts),
+            TypeExpr::Union(alts) => {
+                if let Some(TypeExpr::Typestate(ts, _)) = alts.first() {
+                    format!("%ts.{}", ts)
+                } else {
+                    "i64".into()
+                }
+            }
+        }
+    }
+
+    fn ts_max_fields(&self, ts_name: &str) -> usize {
+        self.typestates
+            .get(ts_name)
+            .and_then(|ts| ts.variants.iter().map(|v| v.fields.len()).max())
+            .unwrap_or(0)
+            .max(1)
+    }
+
+    fn emit_soa_table(&mut self, t: &TableDef) -> String {
+        let mut out = format!("; === True SoA Columnar Table `{}` ===\n", t.name);
+        out.push_str(&format!("@tbl_{}_len = internal global i64 0\n", t.name));
+        out.push_str(&format!("@tbl_{}_cap = internal global i64 0\n", t.name));
+        for col in &t.fields {
+            out.push_str(&format!(
+                "@tbl_{}_col_{} = internal global ptr null\n",
+                t.name, col.name
+            ));
+        }
+
+        // Reserve helper using 16KB page-aligned Unified Memory (zero-copy CPU <-> Metal GPU!)
+        out.push_str(&format!(
+            "define internal void @__axiom_tbl_{t}_reserve(i64 %req) {{\n\
+             entry:\n\
+               %cap = load i64, ptr @tbl_{t}_cap\n\
+               %enough = icmp uge i64 %cap, %req\n\
+               br i1 %enough, label %done, label %grow\n\n\
+             grow:\n\
+               %old_bytes = mul i64 %cap, 8\n\
+               %new_bytes = mul i64 %req, 8\n",
+            t = t.name
+        ));
+        for col in &t.fields {
+            out.push_str(&format!(
+                "  %old_{c} = load ptr, ptr @tbl_{t}_col_{c}\n\
+                   %new_{c} = call ptr @axiom_realloc_aligned(ptr %old_{c}, i64 %old_bytes, i64 %new_bytes)\n\
+                   store ptr %new_{c}, ptr @tbl_{t}_col_{c}\n",
+                t = t.name,
+                c = col.name
+            ));
+        }
+        out.push_str(&format!(
+            "  store i64 %req, ptr @tbl_{t}_cap\n\
+               br label %done\n\n\
+             done:\n\
+               ret void\n\
+             }}\n\n",
+            t = t.name
+        ));
+
+        // Parallel bulk fill helper across Apple Silicon cores
+        out.push_str(&format!(
+            "define internal void @__axiom_tbl_{t}_fill_seq(i64 %n, i64 %start) {{\n\
+             entry:\n\
+               call void @__axiom_tbl_{t}_reserve(i64 %n)\n",
+            t = t.name
+        ));
+        for col in &t.fields {
+            if self.llvm_ty(&col.ty) == "i64" {
+                out.push_str(&format!(
+                    "  %col_{c} = load ptr, ptr @tbl_{t}_col_{c}\n\
+                       call void @axiom_parallel_fill_seq(ptr %col_{c}, i64 %n, i64 %start)\n",
+                    t = t.name,
+                    c = col.name
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "  store i64 %n, ptr @tbl_{t}_len\n\
+               ret void\n\
+             }}\n\n",
+            t = t.name
+        ));
+
+        // Insert function taking all columns in order
+        let params: Vec<String> = t
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, col)| format!("{} %c{}", self.llvm_ty(&col.ty), i))
+            .collect();
+        out.push_str(&format!(
+            "define internal i64 @__axiom_tbl_{}_insert({}) {{\nentry:\n",
+            t.name,
+            params.join(", ")
+        ));
+        out.push_str(&format!("  %len = load i64, ptr @tbl_{}_len\n", t.name));
+        out.push_str(&format!("  %cap = load i64, ptr @tbl_{}_cap\n", t.name));
+        out.push_str("  %need_grow = icmp eq i64 %len, %cap\n");
+        out.push_str("  br i1 %need_grow, label %grow, label %write\n\ngrow:\n");
+        out.push_str("  %is_zero = icmp eq i64 %cap, 0\n");
+        out.push_str("  %doubled = mul i64 %cap, 2\n");
+        out.push_str("  %new_cap = select i1 %is_zero, i64 1024, i64 %doubled\n");
+        out.push_str(&format!(
+            "  call void @__axiom_tbl_{}_reserve(i64 %new_cap)\n  br label %write\n\nwrite:\n",
+            t.name
+        ));
+        for (i, col) in t.fields.iter().enumerate() {
+            let lty = self.llvm_ty(&col.ty);
+            let slot_val = if lty == "i1" {
+                out.push_str(&format!("  %ext_{} = zext i1 %c{} to i64\n", i, i));
+                format!("%ext_{}", i)
+            } else {
+                format!("%c{}", i)
+            };
+            let store_ty = if lty == "ptr" { "ptr" } else { "i64" };
+            out.push_str(&format!(
+                "  %arr_{i} = load ptr, ptr @tbl_{t}_col_{c}\n\
+                   %gep_{i} = getelementptr inbounds {st}, ptr %arr_{i}, i64 %len\n\
+                   store {st} {v}, ptr %gep_{i}\n",
+                i = i,
+                t = t.name,
+                c = col.name,
+                st = store_ty,
+                v = slot_val
+            ));
+        }
+        out.push_str(&format!(
+            "  %next_len = add i64 %len, 1\n  store i64 %next_len, ptr @tbl_{}_len\n  ret i64 %len\n}}\n\n",
+            t.name
+        ));
+        out
+    }
+
+    fn emit_fn(&mut self, f: &FnDef) -> Result<String, String> {
+        self.current_fn_proven = self.proven_fns.contains(&f.name);
+        self.current_fn_ret = f.ret_ty.clone();
+
+        let ret_ty = self.llvm_ty(&f.ret_ty);
+        let mut param_sigs = Vec::new();
+        for p in &f.params {
+            if p.mode == ParamMode::Mut {
+                // MVS statically guarantees zero mutable aliasing -> attach LLVM `noalias`!
+                param_sigs.push(format!("ptr noalias %arg_{}", p.name));
+            } else {
+                param_sigs.push(format!("{} %arg_{}", self.llvm_ty(&p.ty), p.name));
+            }
+        }
+
+        let mut ir = String::new();
+        if self.current_fn_proven {
+            ir.push_str(&format!(
+                "; [✓ Z3 PROVEN] `{}`: overflow checks elided via `nuw`\n",
+                f.name
+            ));
+        }
+        let inline_attr = if self.current_fn_proven && f.body.stmts.len() <= 8 {
+            " alwaysinline"
+        } else {
+            ""
+        };
+        ir.push_str(&format!(
+            "define {} @axiom_fn_{}({}){} {{\nentry:\n",
+            ret_ty,
+            f.name,
+            param_sigs.join(", "),
+            inline_attr
+        ));
+
+        let mut env: BTreeMap<String, LocalSlot> = BTreeMap::new();
+        for p in &f.params {
+            if p.mode == ParamMode::Mut {
+                env.insert(
+                    p.name.clone(),
+                    LocalSlot {
+                        ptr_reg: format!("%arg_{}", p.name),
+                        ty: p.ty.clone(),
+                    },
+                );
+            } else {
+                let pty = self.llvm_ty(&p.ty);
+                let slot = self.tmp();
+                ir.push_str(&format!("  {} = alloca {}\n", slot, pty));
+                ir.push_str(&format!("  store {} %arg_{}, ptr {}\n", pty, p.name, slot));
+                env.insert(
+                    p.name.clone(),
+                    LocalSlot {
+                        ptr_reg: slot,
+                        ty: p.ty.clone(),
+                    },
+                );
+            }
+        }
+
+        let (terminated, tail_val) = self.emit_block(&f.body, &mut env, &mut ir)?;
+        if !terminated {
+            if let Some(tv) = tail_val {
+                let conv = self.coerce_val(tv, &f.ret_ty, &mut ir);
+                ir.push_str(&format!("  ret {} {}\n", ret_ty, conv.reg));
+            } else if ret_ty == "i64" {
+                ir.push_str("  ret i64 0\n");
+            } else if ret_ty == "i1" {
+                ir.push_str("  ret i1 false\n");
+            } else {
+                ir.push_str(&format!("  ret {} zeroinitializer\n", ret_ty));
+            }
+        }
+        ir.push_str("}\n");
+        Ok(ir)
+    }
+
+    fn emit_block(
+        &mut self,
+        blk: &Block,
+        env: &mut BTreeMap<String, LocalSlot>,
+        ir: &mut String,
+    ) -> Result<(bool, Option<LlvmVal>), String> {
+        for stmt in &blk.stmts {
+            if self.emit_stmt(stmt, env, ir)? {
+                return Ok((true, None));
+            }
+        }
+        if let Some(ref tail) = blk.tail {
+            let v = self.emit_expr(tail, env, ir)?;
+            Ok((false, Some(v)))
+        } else {
+            Ok((false, None))
+        }
+    }
+
+    fn emit_stmt(
+        &mut self,
+        stmt: &Stmt,
+        env: &mut BTreeMap<String, LocalSlot>,
+        ir: &mut String,
+    ) -> Result<bool, String> {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                let mut v = self.emit_expr(value, env, ir)?;
+                if let Some(ann) = ty {
+                    v = self.coerce_val(v, ann, ir);
+                }
+                let lty = self.llvm_ty(&v.ty);
+                let slot = self.tmp();
+                ir.push_str(&format!("  {} = alloca {}\n", slot, lty));
+                ir.push_str(&format!("  store {} {}, ptr {}\n", lty, v.reg, slot));
+                env.insert(
+                    name.clone(),
+                    LocalSlot {
+                        ptr_reg: slot,
+                        ty: v.ty,
+                    },
+                );
+                Ok(false)
+            }
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                let rhs = self.emit_expr(value, env, ir)?;
+                match target {
+                    LValue::Var(vname, _) => {
+                        let slot = env
+                            .get(vname)
+                            .cloned()
+                            .ok_or_else(|| format!("codegen: unknown var '{}'", vname))?;
+                        let lty = self.llvm_ty(&slot.ty);
+                        let new_reg = if *op == AssignOp::Assign {
+                            self.coerce_val(rhs, &slot.ty, ir).reg
+                        } else {
+                            let cur = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = load {}, ptr {}\n",
+                                cur, lty, slot.ptr_reg
+                            ));
+                            self.emit_checked_or_proven_arith(*op, &cur, &rhs.reg, &slot.ty, ir)
+                        };
+                        ir.push_str(&format!(
+                            "  store {} {}, ptr {}\n",
+                            lty, new_reg, slot.ptr_reg
+                        ));
+                    }
+                    LValue::Field { base, field, .. } => {
+                        let slot = env
+                            .get(base)
+                            .cloned()
+                            .ok_or_else(|| format!("codegen: unknown struct var '{}'", base))?;
+                        let sname = match &slot.ty {
+                            TypeExpr::Named(n) => n.clone(),
+                            _ => return Err(format!("codegen: '{}' is not a struct", base)),
+                        };
+                        let sdef = self.structs[&sname].clone();
+                        let fidx = sdef
+                            .fields
+                            .iter()
+                            .position(|f| &f.name == field)
+                            .ok_or_else(|| format!("missing field {}.{}", sname, field))?;
+                        let fty = sdef.fields[fidx].ty.clone();
+                        let flty = self.llvm_ty(&fty);
+                        let gep = self.tmp();
+                        ir.push_str(&format!(
+                            "  {} = getelementptr inbounds %struct.{}, ptr {}, i32 0, i32 {}\n",
+                            gep, sname, slot.ptr_reg, fidx
+                        ));
+                        let new_reg = if *op == AssignOp::Assign {
+                            self.coerce_val(rhs, &fty, ir).reg
+                        } else {
+                            let cur = self.tmp();
+                            ir.push_str(&format!("  {} = load {}, ptr {}\n", cur, flty, gep));
+                            self.emit_checked_or_proven_arith(*op, &cur, &rhs.reg, &fty, ir)
+                        };
+                        ir.push_str(&format!("  store {} {}, ptr {}\n", flty, new_reg, gep));
+                    }
+                    LValue::TableField {
+                        table, key, field, ..
+                    } => {
+                        let kval = self.emit_expr(key, env, ir)?;
+                        let fty = self.tables[table]
+                            .fields
+                            .iter()
+                            .find(|f| &f.name == field)
+                            .map(|f| f.ty.clone())
+                            .unwrap_or(TypeExpr::U64);
+                        let store_ty = if self.llvm_ty(&fty) == "ptr" {
+                            "ptr"
+                        } else {
+                            "i64"
+                        };
+                        let arr = self.tmp();
+                        let gep = self.tmp();
+                        ir.push_str(&format!(
+                            "  {} = load ptr, ptr @tbl_{}_col_{}\n",
+                            arr, table, field
+                        ));
+                        ir.push_str(&format!(
+                            "  {} = getelementptr inbounds {}, ptr {}, i64 {}\n",
+                            gep, store_ty, arr, kval.reg
+                        ));
+                        let new_reg = if *op == AssignOp::Assign {
+                            self.coerce_val(rhs, &fty, ir).reg
+                        } else {
+                            let cur = self.tmp();
+                            ir.push_str(&format!("  {} = load {}, ptr {}\n", cur, store_ty, gep));
+                            self.emit_checked_or_proven_arith(*op, &cur, &rhs.reg, &fty, ir)
+                        };
+                        ir.push_str(&format!("  store {} {}, ptr {}\n", store_ty, new_reg, gep));
+                    }
+                }
+                Ok(false)
+            }
+            Stmt::Return { value, .. } => {
+                let rty = self.current_fn_ret.clone();
+                let rlty = self.llvm_ty(&rty);
+                if let Some(vexpr) = value {
+                    let v = self.emit_expr(vexpr, env, ir)?;
+                    let c = self.coerce_val(v, &rty, ir);
+                    ir.push_str(&format!("  ret {} {}\n", rlty, c.reg));
+                } else {
+                    ir.push_str("  ret i64 0\n");
+                }
+                Ok(true)
+            }
+            Stmt::Fail { .. } => {
+                ir.push_str("  call void @__axiom_panic_overflow()\n  unreachable\n");
+                Ok(true)
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                let c = self.emit_expr(cond, env, ir)?;
+                let l_then = self.lbl("if_then");
+                let l_else = self.lbl("if_else");
+                let l_end = self.lbl("if_end");
+
+                if else_blk.is_some() {
+                    ir.push_str(&format!(
+                        "  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                        c.reg, l_then, l_else, l_then
+                    ));
+                    let mut then_env = env.clone();
+                    let (t_term, _) = self.emit_block(then_blk, &mut then_env, ir)?;
+                    if !t_term {
+                        ir.push_str(&format!("  br label %{}\n", l_end));
+                    }
+                    ir.push_str(&format!("\n{}:\n", l_else));
+                    let mut else_env = env.clone();
+                    let (e_term, _) =
+                        self.emit_block(else_blk.as_ref().unwrap(), &mut else_env, ir)?;
+                    if !e_term {
+                        ir.push_str(&format!("  br label %{}\n", l_end));
+                    }
+                    if t_term && e_term {
+                        return Ok(true);
+                    }
+                    ir.push_str(&format!("\n{}:\n", l_end));
+                } else {
+                    ir.push_str(&format!(
+                        "  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                        c.reg, l_then, l_end, l_then
+                    ));
+                    let mut then_env = env.clone();
+                    let (t_term, _) = self.emit_block(then_blk, &mut then_env, ir)?;
+                    if !t_term {
+                        ir.push_str(&format!("  br label %{}\n", l_end));
+                    }
+                    ir.push_str(&format!("\n{}:\n", l_end));
+                }
+                Ok(false)
+            }
+            Stmt::While { cond, body, .. } => {
+                let l_cond = self.lbl("while_cond");
+                let l_body = self.lbl("while_body");
+                let l_end = self.lbl("while_end");
+                ir.push_str(&format!("  br label %{}\n\n{}:\n", l_cond, l_cond));
+                let c = self.emit_expr(cond, env, ir)?;
+                ir.push_str(&format!(
+                    "  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                    c.reg, l_body, l_end, l_body
+                ));
+                let mut body_env = env.clone();
+                let (b_term, _) = self.emit_block(body, &mut body_env, ir)?;
+                if !b_term {
+                    ir.push_str(&format!("  br label %{}\n", l_cond));
+                }
+                ir.push_str(&format!("\n{}:\n", l_end));
+                Ok(false)
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let sv = self.emit_expr(start, env, ir)?;
+                let ev = self.emit_expr(end, env, ir)?;
+                let slot = self.tmp();
+                ir.push_str(&format!("  {} = alloca i64\n", slot));
+                ir.push_str(&format!("  store i64 {}, ptr {}\n", sv.reg, slot));
+                let l_cond = self.lbl("for_cond");
+                let l_body = self.lbl("for_body");
+                let l_end = self.lbl("for_end");
+                ir.push_str(&format!("  br label %{}\n\n{}:\n", l_cond, l_cond));
+                let cur = self.tmp();
+                let cmp = self.tmp();
+                ir.push_str(&format!("  {} = load i64, ptr {}\n", cur, slot));
+                ir.push_str(&format!("  {} = icmp ult i64 {}, {}\n", cmp, cur, ev.reg));
+                ir.push_str(&format!(
+                    "  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                    cmp, l_body, l_end, l_body
+                ));
+                let mut body_env = env.clone();
+                body_env.insert(
+                    var.clone(),
+                    LocalSlot {
+                        ptr_reg: slot.clone(),
+                        ty: TypeExpr::U64,
+                    },
+                );
+                let (b_term, _) = self.emit_block(body, &mut body_env, ir)?;
+                if !b_term {
+                    let cur2 = self.tmp();
+                    let next = self.tmp();
+                    ir.push_str(&format!("  {} = load i64, ptr {}\n", cur2, slot));
+                    // Induction variable guaranteed < end <= u64::MAX -> `add nuw` enables NEON SIMD!
+                    ir.push_str(&format!("  {} = add nuw i64 {}, 1\n", next, cur2));
+                    ir.push_str(&format!("  store i64 {}, ptr {}\n", next, slot));
+                    ir.push_str(&format!("  br label %{}\n", l_cond));
+                }
+                ir.push_str(&format!("\n{}:\n", l_end));
+                Ok(false)
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                let _ = self.emit_expr(expr, env, ir)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn emit_expr(
+        &mut self,
+        expr: &Expr,
+        env: &mut BTreeMap<String, LocalSlot>,
+        ir: &mut String,
+    ) -> Result<LlvmVal, String> {
+        match expr {
+            Expr::IntLit(v, _) => Ok(LlvmVal {
+                reg: v.to_string(),
+                ty: if *v >= 0 {
+                    TypeExpr::U64
+                } else {
+                    TypeExpr::I64
+                },
+            }),
+            Expr::BoolLit(b, _) => Ok(LlvmVal {
+                reg: if *b { "true" } else { "false" }.into(),
+                ty: TypeExpr::Bool,
+            }),
+            Expr::StrLit(s, _) => {
+                let sym = self.intern_str(s);
+                Ok(LlvmVal {
+                    reg: sym,
+                    ty: TypeExpr::Str,
+                })
+            }
+            Expr::UnitLit(_) => Ok(LlvmVal {
+                reg: "0".into(),
+                ty: TypeExpr::Unit,
+            }),
+            Expr::Var(name, _) => {
+                let slot = env
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("codegen: unknown var '{}'", name))?;
+                let lty = self.llvm_ty(&slot.ty);
+                let out = self.tmp();
+                ir.push_str(&format!("  {} = load {}, ptr {}\n", out, lty, slot.ptr_reg));
+                Ok(LlvmVal {
+                    reg: out,
+                    ty: slot.ty,
+                })
+            }
+            Expr::Unary {
+                op, expr: inner, ..
+            } => {
+                let v = self.emit_expr(inner, env, ir)?;
+                let out = self.tmp();
+                match op {
+                    UnaryOp::Not => {
+                        ir.push_str(&format!("  {} = xor i1 {}, true\n", out, v.reg));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: TypeExpr::Bool,
+                        })
+                    }
+                    UnaryOp::Neg => {
+                        ir.push_str(&format!("  {} = sub i64 0, {}\n", out, v.reg));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: TypeExpr::I64,
+                        })
+                    }
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let l = self.emit_expr(lhs, env, ir)?;
+                let r = self.emit_expr(rhs, env, ir)?;
+                let is_signed = l.ty == TypeExpr::I64 || r.ty == TypeExpr::I64;
+                let res_ty = if is_signed {
+                    TypeExpr::I64
+                } else {
+                    TypeExpr::U64
+                };
+                match op {
+                    BinOp::Add => {
+                        let reg = self.emit_checked_or_proven_arith(
+                            AssignOp::AddAssign,
+                            &l.reg,
+                            &r.reg,
+                            &res_ty,
+                            ir,
+                        );
+                        Ok(LlvmVal { reg, ty: res_ty })
+                    }
+                    BinOp::Sub => {
+                        let reg = self.emit_checked_or_proven_arith(
+                            AssignOp::SubAssign,
+                            &l.reg,
+                            &r.reg,
+                            &res_ty,
+                            ir,
+                        );
+                        Ok(LlvmVal { reg, ty: res_ty })
+                    }
+                    BinOp::Mul => {
+                        let reg = self.emit_checked_or_proven_mul(&l.reg, &r.reg, &res_ty, ir);
+                        Ok(LlvmVal { reg, ty: res_ty })
+                    }
+                    BinOp::Div => {
+                        let out = self.tmp();
+                        let instr = if is_signed { "sdiv" } else { "udiv" };
+                        ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, l.reg, r.reg));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: res_ty,
+                        })
+                    }
+                    BinOp::Mod => {
+                        let out = self.tmp();
+                        let instr = if is_signed { "srem" } else { "urem" };
+                        ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, l.reg, r.reg));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: res_ty,
+                        })
+                    }
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let pred = match (op, is_signed) {
+                            (BinOp::Eq, _) => "eq",
+                            (BinOp::Ne, _) => "ne",
+                            (BinOp::Lt, true) => "slt",
+                            (BinOp::Lt, false) => "ult",
+                            (BinOp::Le, true) => "sle",
+                            (BinOp::Le, false) => "ule",
+                            (BinOp::Gt, true) => "sgt",
+                            (BinOp::Gt, false) => "ugt",
+                            (BinOp::Ge, true) => "sge",
+                            (BinOp::Ge, false) => "uge",
+                            _ => unreachable!(),
+                        };
+                        let cmp_ty = if l.ty == TypeExpr::Bool { "i1" } else { "i64" };
+                        let out = self.tmp();
+                        ir.push_str(&format!(
+                            "  {} = icmp {} {} {}, {}\n",
+                            out, pred, cmp_ty, l.reg, r.reg
+                        ));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: TypeExpr::Bool,
+                        })
+                    }
+                    BinOp::And => {
+                        let out = self.tmp();
+                        ir.push_str(&format!("  {} = and i1 {}, {}\n", out, l.reg, r.reg));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: TypeExpr::Bool,
+                        })
+                    }
+                    BinOp::Or => {
+                        let out = self.tmp();
+                        ir.push_str(&format!("  {} = or i1 {}, {}\n", out, l.reg, r.reg));
+                        Ok(LlvmVal {
+                            reg: out,
+                            ty: TypeExpr::Bool,
+                        })
+                    }
+                }
+            }
+            Expr::FieldAccess {
+                expr: inner, field, ..
+            } => {
+                // Direct SoA columnar load for `Table[key].field`!
+                if let Expr::TableIndex { table, key, .. } = inner.as_ref() {
+                    let kv = self.emit_expr(key, env, ir)?;
+                    let fty = self.tables[table]
+                        .fields
+                        .iter()
+                        .find(|f| &f.name == field)
+                        .map(|f| f.ty.clone())
+                        .unwrap_or(TypeExpr::U64);
+                    let lty = self.llvm_ty(&fty);
+                    let load_ty = if lty == "ptr" { "ptr" } else { "i64" };
+                    let arr = self.tmp();
+                    let gep = self.tmp();
+                    let raw = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = load ptr, ptr @tbl_{}_col_{}\n",
+                        arr, table, field
+                    ));
+                    ir.push_str(&format!(
+                        "  {} = getelementptr inbounds {}, ptr {}, i64 {}\n",
+                        gep, load_ty, arr, kv.reg
+                    ));
+                    ir.push_str(&format!("  {} = load {}, ptr {}\n", raw, load_ty, gep));
+                    if lty == "i1" {
+                        let b = self.tmp();
+                        ir.push_str(&format!("  {} = trunc i64 {} to i1\n", b, raw));
+                        return Ok(LlvmVal { reg: b, ty: fty });
+                    }
+                    return Ok(LlvmVal { reg: raw, ty: fty });
+                }
+
+                let base = self.emit_expr(inner, env, ir)?;
+                match &base.ty {
+                    TypeExpr::Named(sname) => {
+                        let sdef = self.structs[sname].clone();
+                        let fidx = sdef
+                            .fields
+                            .iter()
+                            .position(|f| &f.name == field)
+                            .ok_or_else(|| format!("missing field {}.{}", sname, field))?;
+                        let fty = sdef.fields[fidx].ty.clone();
+                        let out = self.tmp();
+                        ir.push_str(&format!(
+                            "  {} = extractvalue %struct.{} {}, {}\n",
+                            out, sname, base.reg, fidx
+                        ));
+                        Ok(LlvmVal { reg: out, ty: fty })
+                    }
+                    TypeExpr::Typestate(ts_name, var_name) => {
+                        let ts = self.typestates[ts_name].clone();
+                        let vdef = ts
+                            .variants
+                            .iter()
+                            .find(|v| &v.name == var_name)
+                            .ok_or_else(|| format!("missing variant {}<{}>", ts_name, var_name))?;
+                        let fidx = vdef
+                            .fields
+                            .iter()
+                            .position(|f| &f.name == field)
+                            .ok_or_else(|| {
+                                format!("missing field {}<{}>.{}", ts_name, var_name, field)
+                            })?;
+                        let fty = vdef.fields[fidx].ty.clone();
+                        let raw = self.tmp();
+                        ir.push_str(&format!(
+                            "  {} = extractvalue %ts.{} {}, 1, {}\n",
+                            raw, ts_name, base.reg, fidx
+                        ));
+                        let out = self.unbox_i64_to_ty(&raw, &fty, ir);
+                        Ok(LlvmVal { reg: out, ty: fty })
+                    }
+                    other => Err(format!("codegen: field access on {:?}", other)),
+                }
+            }
+            Expr::StructLit { name, fields, .. } => {
+                let sdef = self.structs[name].clone();
+                let mut agg = "undef".to_string();
+                for (idx, fdef) in sdef.fields.iter().enumerate() {
+                    let fexpr = fields
+                        .iter()
+                        .find(|(k, _)| k == &fdef.name)
+                        .map(|(_, e)| e)
+                        .ok_or_else(|| format!("missing field {} in {}", fdef.name, name))?;
+                    let fv = self.emit_expr(fexpr, env, ir)?;
+                    let cv = self.coerce_val(fv, &fdef.ty, ir);
+                    let next = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = insertvalue %struct.{} {}, {} {}, {}\n",
+                        next,
+                        name,
+                        agg,
+                        self.llvm_ty(&fdef.ty),
+                        cv.reg,
+                        idx
+                    ));
+                    agg = next;
+                }
+                Ok(LlvmVal {
+                    reg: agg,
+                    ty: TypeExpr::Named(name.clone()),
+                })
+            }
+            Expr::VariantLit {
+                typestate,
+                variant,
+                fields,
+                ..
+            } => {
+                let ts = self.typestates[typestate].clone();
+                let vidx = ts
+                    .variants
+                    .iter()
+                    .position(|v| &v.name == variant)
+                    .ok_or_else(|| format!("missing variant {}.{}", typestate, variant))?;
+                let vdef = ts.variants[vidx].clone();
+                let _max_f = self.ts_max_fields(typestate);
+                let init = self.tmp();
+                ir.push_str(&format!(
+                    "  {} = insertvalue %ts.{} zeroinitializer, i64 {}, 0\n",
+                    init, typestate, vidx
+                ));
+                let mut agg = init;
+                for (fidx, fdef) in vdef.fields.iter().enumerate() {
+                    if let Some((_, fexpr)) = fields.iter().find(|(k, _)| k == &fdef.name) {
+                        let fv = self.emit_expr(fexpr, env, ir)?;
+                        let boxed = self.box_ty_to_i64(&fv.reg, &fdef.ty, ir);
+                        let next = self.tmp();
+                        ir.push_str(&format!(
+                            "  {} = insertvalue %ts.{} {}, i64 {}, 1, {}\n",
+                            next, typestate, agg, boxed, fidx
+                        ));
+                        agg = next;
+                    }
+                }
+                Ok(LlvmVal {
+                    reg: agg,
+                    ty: TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                })
+            }
+            Expr::Call { callee, args, .. } => {
+                if (callee == "secret" || callee == "taint") && args.len() == 1 {
+                    return self.emit_expr(&args[0].expr, env, ir);
+                }
+                let target = self
+                    .fns
+                    .get(callee)
+                    .cloned()
+                    .ok_or_else(|| format!("codegen: unknown fn '{}'", callee))?;
+                let mut arg_strs = Vec::new();
+                for (arg, param) in args.iter().zip(target.params.iter()) {
+                    if param.mode == ParamMode::Mut {
+                        if let Expr::Var(vname, _) = &arg.expr {
+                            let slot = env
+                                .get(vname)
+                                .ok_or_else(|| format!("codegen: unknown mut var '{}'", vname))?;
+                            arg_strs.push(format!("ptr {}", slot.ptr_reg));
+                        } else {
+                            return Err("codegen: mut arg must be a variable".into());
+                        }
+                    } else {
+                        let v = self.emit_expr(&arg.expr, env, ir)?;
+                        let cv = self.coerce_val(v, &param.ty, ir);
+                        arg_strs.push(format!("{} {}", self.llvm_ty(&param.ty), cv.reg));
+                    }
+                }
+                let rty = self.llvm_ty(&target.ret_ty);
+                let out = self.tmp();
+                ir.push_str(&format!(
+                    "  {} = call {} @axiom_fn_{}({})\n",
+                    out,
+                    rty,
+                    callee,
+                    arg_strs.join(", ")
+                ));
+                Ok(LlvmVal {
+                    reg: out,
+                    ty: target.ret_ty,
+                })
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => match (receiver.as_str(), method.as_str()) {
+                ("Clock", "now") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @__axiom_clock_now()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Rand", "next_u64") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @__axiom_rng_next()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("AuditLog", "record") => {
+                    for a in args {
+                        let _ = self.emit_expr(&a.expr, env, ir)?;
+                    }
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call i64 @__axiom_audit_next()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                ("Console", "print") => {
+                    for (idx, a) in args.iter().enumerate() {
+                        if idx > 0 {
+                            ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_sp)\n");
+                        }
+                        let v = self.emit_expr(&a.expr, env, ir)?;
+                        let lty = self.llvm_ty(&v.ty);
+                        if lty == "ptr" {
+                            ir.push_str(&format!(
+                                "  call i32 (ptr, ...) @printf(ptr @.fmt_str, ptr {})\n",
+                                v.reg
+                            ));
+                        } else if lty == "i64" {
+                            ir.push_str(&format!(
+                                "  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 {})\n",
+                                v.reg
+                            ));
+                        } else if lty == "i1" {
+                            let ext = self.tmp();
+                            ir.push_str(&format!("  {} = zext i1 {} to i64\n", ext, v.reg));
+                            ir.push_str(&format!(
+                                "  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 {})\n",
+                                ext
+                            ));
+                        } else {
+                            // Typestate tag summary
+                            let tag = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = extractvalue {} {}, 0\n",
+                                tag, lty, v.reg
+                            ));
+                            ir.push_str(&format!(
+                                "  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 {})\n",
+                                tag
+                            ));
+                        }
+                    }
+                    ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_nl)\n");
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                (tbl, "insert") if self.tables.contains_key(tbl) => {
+                    let tdef = self.tables[tbl].clone();
+                    let mut arg_strs = Vec::new();
+                    for (arg, col) in args.iter().zip(tdef.fields.iter()) {
+                        let v = self.emit_expr(&arg.expr, env, ir)?;
+                        let cv = self.coerce_val(v, &col.ty, ir);
+                        arg_strs.push(format!("{} {}", self.llvm_ty(&col.ty), cv.reg));
+                    }
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @__axiom_tbl_{}_insert({})\n",
+                        out,
+                        tbl,
+                        arg_strs.join(", ")
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Key(tbl.into()),
+                    })
+                }
+                (tbl, "len") if self.tables.contains_key(tbl) => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = load i64, ptr @tbl_{}_len\n", out, tbl));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                (tbl, "reserve") if self.tables.contains_key(tbl) => {
+                    let cap = self.emit_expr(&args[0].expr, env, ir)?;
+                    ir.push_str(&format!(
+                        "  call void @__axiom_tbl_{}_reserve(i64 {})\n",
+                        tbl, cap.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                (tbl, "fill_seq") if self.tables.contains_key(tbl) => {
+                    let n = self.emit_expr(&args[0].expr, env, ir)?;
+                    let start = self.emit_expr(&args[1].expr, env, ir)?;
+                    ir.push_str(&format!(
+                        "  call void @__axiom_tbl_{}_fill_seq(i64 {}, i64 {})\n",
+                        tbl, n.reg, start.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                (tbl, "sum") if self.tables.contains_key(tbl) => {
+                    let col_name = match args.first().map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err("codegen: sum expects column ident".into()),
+                    };
+                    let ptr = self.tmp();
+                    let len = self.tmp();
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = load ptr, ptr @tbl_{}_col_{}\n\
+                           {} = load i64, ptr @tbl_{}_len\n\
+                           {} = call i64 @axiom_parallel_sum_u64(ptr {}, i64 {})\n",
+                        ptr, tbl, col_name, len, tbl, out, ptr, len
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
+                (tbl, "add_all") if self.tables.contains_key(tbl) => {
+                    let col_name = match args.first().map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err("codegen: add_all expects column ident".into()),
+                    };
+                    let delta = self.emit_expr(&args[1].expr, env, ir)?;
+                    let ptr = self.tmp();
+                    let len = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = load ptr, ptr @tbl_{}_col_{}\n\
+                           {} = load i64, ptr @tbl_{}_len\n\
+                           call void @axiom_gpu_map_u64(ptr {}, i64 {}, i64 1, i64 {})\n",
+                        ptr, tbl, col_name, len, tbl, ptr, len, delta.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                (tbl, "map_gpu") if self.tables.contains_key(tbl) => {
+                    let col_name = match args.first().map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err("codegen: map_gpu expects column ident".into()),
+                    };
+                    let mul = self.emit_expr(&args[1].expr, env, ir)?;
+                    let add = self.emit_expr(&args[2].expr, env, ir)?;
+                    let ptr = self.tmp();
+                    let len = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = load ptr, ptr @tbl_{}_col_{}\n\
+                           {} = load i64, ptr @tbl_{}_len\n\
+                           call void @axiom_gpu_map_u64(ptr {}, i64 {}, i64 {}, i64 {})\n",
+                        ptr, tbl, col_name, len, tbl, ptr, len, mul.reg, add.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: "0".into(),
+                        ty: TypeExpr::Unit,
+                    })
+                }
+                _ => Err(format!(
+                    "codegen: unsupported method {}.{}",
+                    receiver, method
+                )),
+            },
+            Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
+                self.emit_expr(inner, env, ir)
+            }
+            Expr::TierRpc { body, .. } => {
+                let (_, tail) = self.emit_block(body, env, ir)?;
+                Ok(tail.unwrap_or(LlvmVal {
+                    reg: "0".into(),
+                    ty: TypeExpr::Unit,
+                }))
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                let c = self.emit_expr(cond, env, ir)?;
+                let l_then = self.lbl("ife_t");
+                let l_else = self.lbl("ife_e");
+                let l_end = self.lbl("ife_end");
+                let res_slot = self.tmp();
+                ir.push_str(&format!("  {} = alloca i64\n", res_slot));
+                ir.push_str(&format!(
+                    "  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                    c.reg, l_then, l_else, l_then
+                ));
+                let mut t_env = env.clone();
+                let (_, tv) = self.emit_block(then_blk, &mut t_env, ir)?;
+                let tv_val = tv.unwrap_or(LlvmVal {
+                    reg: "0".into(),
+                    ty: TypeExpr::U64,
+                });
+                ir.push_str(&format!(
+                    "  store i64 {}, ptr {}\n  br label %{}\n\n{}:\n",
+                    tv_val.reg, res_slot, l_end, l_else
+                ));
+                let mut e_env = env.clone();
+                let (_, ev) = self.emit_block(else_blk, &mut e_env, ir)?;
+                let ev_val = ev.unwrap_or(LlvmVal {
+                    reg: "0".into(),
+                    ty: TypeExpr::U64,
+                });
+                ir.push_str(&format!(
+                    "  store i64 {}, ptr {}\n  br label %{}\n\n{}:\n",
+                    ev_val.reg, res_slot, l_end, l_end
+                ));
+                let out = self.tmp();
+                ir.push_str(&format!("  {} = load i64, ptr {}\n", out, res_slot));
+                Ok(LlvmVal {
+                    reg: out,
+                    ty: tv_val.ty,
+                })
+            }
+            other => Err(format!("codegen: unsupported expr {:?}", other)),
+        }
+    }
+
+    fn emit_checked_or_proven_arith(
+        &mut self,
+        op: AssignOp,
+        lhs: &str,
+        rhs: &str,
+        ty: &TypeExpr,
+        ir: &mut String,
+    ) -> String {
+        let is_u64 = matches!(ty, TypeExpr::U64 | TypeExpr::Key(_));
+        let out = self.tmp();
+        if !is_u64 {
+            let instr = if op == AssignOp::AddAssign {
+                "add"
+            } else {
+                "sub"
+            };
+            ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, lhs, rhs));
+            return out;
+        }
+        if self.current_fn_proven {
+            // PROOF-GUIDED OPTIMIZATION: Z3 proved overflow impossible -> zero runtime check!
+            self.elided_checks += 1;
+            let instr = if op == AssignOp::AddAssign {
+                "add nuw"
+            } else {
+                "sub nuw"
+            };
+            ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, lhs, rhs));
+            out
+        } else {
+            self.guarded_checks += 1;
+            let intr = if op == AssignOp::AddAssign {
+                "@llvm.uadd.with.overflow.i64"
+            } else {
+                "@llvm.usub.with.overflow.i64"
+            };
+            let pair = self.tmp();
+            let ovf = self.tmp();
+            let l_trap = self.lbl("ovf_trap");
+            let l_ok = self.lbl("ovf_ok");
+            ir.push_str(&format!(
+                "  {} = call {{ i64, i1 }} {}(i64 {}, i64 {})\n\
+                   {} = extractvalue {{ i64, i1 }} {}, 0\n\
+                   {} = extractvalue {{ i64, i1 }} {}, 1\n\
+                   br i1 {}, label %{}, label %{}\n\n\
+                 {}:\n\
+                   call void @__axiom_panic_overflow()\n\
+                   unreachable\n\n\
+                 {}:\n",
+                pair, intr, lhs, rhs, out, pair, ovf, pair, ovf, l_trap, l_ok, l_trap, l_ok
+            ));
+            out
+        }
+    }
+
+    fn emit_checked_or_proven_mul(
+        &mut self,
+        lhs: &str,
+        rhs: &str,
+        ty: &TypeExpr,
+        ir: &mut String,
+    ) -> String {
+        let is_u64 = matches!(ty, TypeExpr::U64 | TypeExpr::Key(_));
+        let out = self.tmp();
+        if !is_u64 || self.current_fn_proven {
+            if is_u64 {
+                self.elided_checks += 1;
+                ir.push_str(&format!("  {} = mul nuw i64 {}, {}\n", out, lhs, rhs));
+            } else {
+                ir.push_str(&format!("  {} = mul i64 {}, {}\n", out, lhs, rhs));
+            }
+            return out;
+        }
+        self.guarded_checks += 1;
+        let pair = self.tmp();
+        let ovf = self.tmp();
+        let l_trap = self.lbl("mul_trap");
+        let l_ok = self.lbl("mul_ok");
+        ir.push_str(&format!(
+            "  {} = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 {}, i64 {})\n\
+               {} = extractvalue {{ i64, i1 }} {}, 0\n\
+               {} = extractvalue {{ i64, i1 }} {}, 1\n\
+               br i1 {}, label %{}, label %{}\n\n\
+             {}:\n\
+               call void @__axiom_panic_overflow()\n\
+               unreachable\n\n\
+             {}:\n",
+            pair, lhs, rhs, out, pair, ovf, pair, ovf, l_trap, l_ok, l_trap, l_ok
+        ));
+        out
+    }
+
+    fn box_ty_to_i64(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
+        match self.llvm_ty(ty).as_str() {
+            "i64" => reg.to_string(),
+            "i1" => {
+                let t = self.tmp();
+                ir.push_str(&format!("  {} = zext i1 {} to i64\n", t, reg));
+                t
+            }
+            "ptr" => {
+                let t = self.tmp();
+                ir.push_str(&format!("  {} = ptrtoint ptr {} to i64\n", t, reg));
+                t
+            }
+            _ => "0".into(),
+        }
+    }
+
+    fn unbox_i64_to_ty(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
+        match self.llvm_ty(ty).as_str() {
+            "i64" => reg.to_string(),
+            "i1" => {
+                let t = self.tmp();
+                ir.push_str(&format!("  {} = trunc i64 {} to i1\n", t, reg));
+                t
+            }
+            "ptr" => {
+                let t = self.tmp();
+                ir.push_str(&format!("  {} = inttoptr i64 {} to ptr\n", t, reg));
+                t
+            }
+            _ => reg.to_string(),
+        }
+    }
+
+    fn coerce_val(&mut self, val: LlvmVal, target_ty: &TypeExpr, _ir: &mut String) -> LlvmVal {
+        LlvmVal {
+            reg: val.reg,
+            ty: target_ty.clone(),
+        }
+    }
+}
+
+fn ensure_silicon_runtime_obj() -> Result<Option<PathBuf>, String> {
+    static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = BUILD_LOCK.lock().unwrap();
+    let tmp = std::env::temp_dir();
+
+    if cfg!(target_os = "macos") {
+        let m_path = tmp.join("axiom_silicon_rt_v04.m");
+        let o_path = tmp.join("axiom_silicon_rt_v04.o");
+        let src = include_str!("../../runtime/axiom_silicon.m");
+        let needs_build = !o_path.exists()
+            || fs::read_to_string(&m_path)
+                .map(|s| s != src)
+                .unwrap_or(true);
+        if needs_build {
+            fs::write(&m_path, src).map_err(|e| format!("failed writing silicon rt: {}", e))?;
+            let out = Command::new("/usr/bin/clang")
+                .args([
+                    "-O3",
+                    "-mcpu=native",
+                    "-fobjc-arc",
+                    "-c",
+                    m_path.to_str().unwrap(),
+                    "-o",
+                    o_path.to_str().unwrap(),
+                ])
+                .output()
+                .map_err(|e| format!("failed compiling silicon Metal runtime: {}", e))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "silicon Metal runtime compile error:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+        return Ok(Some(o_path));
+    }
+
+    // Portable C runtime fallback for Linux / non-macOS targets
+    let c_path = tmp.join("axiom_portable_rt_v04.c");
+    let o_path = tmp.join("axiom_portable_rt_v04.o");
+    let src = include_str!("../../runtime/axiom_portable.c");
+    let needs_build = !o_path.exists()
+        || fs::read_to_string(&c_path)
+            .map(|s| s != src)
+            .unwrap_or(true);
+    if needs_build {
+        fs::write(&c_path, src).map_err(|e| format!("failed writing portable rt: {}", e))?;
+        let out = Command::new("clang")
+            .args([
+                "-O3",
+                "-c",
+                c_path.to_str().unwrap(),
+                "-o",
+                o_path.to_str().unwrap(),
+            ])
+            .output()
+            .map_err(|e| format!("failed compiling portable runtime: {}", e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "portable runtime compile error:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    Ok(Some(o_path))
+}
+
+fn llvm_escape_cstr(s: &str) -> (String, usize) {
+    let mut out = String::new();
+    let bytes = s.as_bytes();
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\5C"),
+            b'"' => out.push_str("\\22"),
+            b'\n' => out.push_str("\\0A"),
+            b'\r' => out.push_str("\\0D"),
+            b'\t' => out.push_str("\\09"),
+            0x20..=0x7E => out.push(b as char),
+            other => out.push_str(&format!("\\{:02X}", other)),
+        }
+    }
+    out.push_str("\\00");
+    (out, bytes.len() + 1)
+}

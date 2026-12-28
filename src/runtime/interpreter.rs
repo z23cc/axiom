@@ -1,0 +1,860 @@
+use crate::ast::*;
+use crate::fmt;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    U64(u64),
+    I64(i64),
+    Bool(bool),
+    Str(String),
+    Unit,
+    Key(String, u64),
+    Struct(String, BTreeMap<String, Value>),
+    Variant(String, String, BTreeMap<String, Value>),
+}
+
+impl Value {
+    pub fn display(&self) -> String {
+        match self {
+            Value::U64(v) => v.to_string(),
+            Value::I64(v) => v.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Str(s) => format!("\"{}\"", s),
+            Value::Unit => "()".into(),
+            Value::Key(t, id) => format!("Key<{}>#{}", t, id),
+            Value::Struct(n, fs) => {
+                let parts: Vec<String> = fs
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k, v.display()))
+                    .collect();
+                format!("{} {{ {} }}", n, parts.join(", "))
+            }
+            Value::Variant(ts, v, fs) => {
+                let parts: Vec<String> = fs
+                    .iter()
+                    .map(|(k, val)| format!("{}: {}", k, val.display()))
+                    .collect();
+                format!("{}.{} {{ {} }}", ts, v, parts.join(", "))
+            }
+        }
+    }
+
+    pub fn as_i128(&self) -> Option<i128> {
+        match self {
+            Value::U64(v) => Some(*v as i128),
+            Value::I64(v) => Some(*v as i128),
+            Value::Key(_, id) => Some(*id as i128),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RuntimeFault {
+    Overflow(String),
+    Underflow(String),
+    DivByZero(String),
+    RequiresViolated(String),
+    EnsuresViolated(String),
+    DeclaredFail(String, Option<String>),
+    RuntimeError(String),
+    StepLimitExceeded,
+}
+
+impl RuntimeFault {
+    pub fn display(&self) -> String {
+        match self {
+            RuntimeFault::Overflow(s) => format!("overflow: {}", s),
+            RuntimeFault::Underflow(s) => format!("underflow: {}", s),
+            RuntimeFault::DivByZero(s) => format!("div_by_zero: {}", s),
+            RuntimeFault::RequiresViolated(s) => format!("requires violated: {}", s),
+            RuntimeFault::EnsuresViolated(s) => format!("ensures violated: {}", s),
+            RuntimeFault::DeclaredFail(e, m) => match m {
+                Some(msg) => format!("fail {}({})", e, msg),
+                None => format!("fail {}", e),
+            },
+            RuntimeFault::RuntimeError(s) => format!("runtime error: {}", s),
+            RuntimeFault::StepLimitExceeded => "deterministic step fuel exhausted".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VirtualWorld {
+    pub seed: u64,
+    rng: u64,
+    pub clock: u64,
+    pub tables: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    pub audit_log: Vec<String>,
+    pub console_out: Vec<String>,
+    pub steps: usize,
+    pub max_steps: usize,
+}
+
+impl VirtualWorld {
+    pub fn new(seed: u64) -> Self {
+        let init_rng = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed };
+        VirtualWorld {
+            seed,
+            rng: init_rng,
+            clock: 1_700_000_000 + (seed % 100_000),
+            tables: BTreeMap::new(),
+            audit_log: Vec::new(),
+            console_out: Vec::new(),
+            steps: 0,
+            max_steps: 50_000,
+        }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+
+    pub fn now(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+}
+
+enum ControlFlow {
+    Normal(Value),
+    Return(Value),
+}
+
+pub struct Interpreter<'a> {
+    tables_def: BTreeMap<String, &'a TableDef>,
+    fns: BTreeMap<String, &'a FnDef>,
+    pub world: VirtualWorld,
+}
+
+impl<'a> Interpreter<'a> {
+    pub fn new(m: &'a Module, seed: u64) -> Self {
+        let mut tables_def = BTreeMap::new();
+        let mut fns = BTreeMap::new();
+        for item in &m.items {
+            match item {
+                Item::Table(t) => {
+                    tables_def.insert(t.name.clone(), t);
+                }
+                Item::Fn(f) => {
+                    fns.insert(f.name.clone(), f);
+                }
+                _ => {}
+            }
+        }
+        Interpreter {
+            tables_def,
+            fns,
+            world: VirtualWorld::new(seed),
+        }
+    }
+
+    pub fn call_fn(&mut self, name: &str, args: &mut [Value]) -> Result<Value, RuntimeFault> {
+        let f = *self
+            .fns
+            .get(name)
+            .ok_or_else(|| RuntimeFault::RuntimeError(format!("unknown function '{}'", name)))?;
+
+        if args.len() != f.params.len() {
+            return Err(RuntimeFault::RuntimeError(format!(
+                "function '{}' expects {} args, got {}",
+                name,
+                f.params.len(),
+                args.len()
+            )));
+        }
+
+        let mut env: BTreeMap<String, Value> = BTreeMap::new();
+        for (p, val) in f.params.iter().zip(args.iter()) {
+            env.insert(p.name.clone(), val.clone());
+        }
+
+        let old_env = env.clone();
+        let old_tables = self.world.tables.clone();
+
+        // Check `requires`
+        for req in &f.requires {
+            let rv = self.eval_expr(req, &mut env, Some(&old_env), Some(&old_tables))?;
+            if rv.as_bool() != Some(true) {
+                return Err(RuntimeFault::RequiresViolated(fmt::format_expr(req)));
+            }
+        }
+
+        let ret_val = match self.exec_block(&f.body, &mut env)? {
+            ControlFlow::Normal(v) | ControlFlow::Return(v) => v,
+        };
+
+        // Check `ensures`
+        if !f.ensures.is_empty() {
+            let mut ens_env = env.clone();
+            if let Some(ref bind) = f.ensures_bind {
+                ens_env.insert(bind.clone(), ret_val.clone());
+            }
+            for ens in &f.ensures {
+                let ev = self.eval_expr(ens, &mut ens_env, Some(&old_env), Some(&old_tables))?;
+                if ev.as_bool() != Some(true) {
+                    return Err(RuntimeFault::EnsuresViolated(fmt::format_expr(ens)));
+                }
+            }
+        }
+
+        // Write back `mut` parameters (Mutable Value Semantics inout!)
+        for (idx, p) in f.params.iter().enumerate() {
+            if p.mode == ParamMode::Mut {
+                if let Some(updated) = env.get(&p.name) {
+                    args[idx] = updated.clone();
+                }
+            }
+        }
+
+        Ok(ret_val)
+    }
+
+    fn tick(&mut self) -> Result<(), RuntimeFault> {
+        self.world.steps += 1;
+        if self.world.steps > self.world.max_steps {
+            return Err(RuntimeFault::StepLimitExceeded);
+        }
+        Ok(())
+    }
+
+    fn exec_block(
+        &mut self,
+        blk: &Block,
+        env: &mut BTreeMap<String, Value>,
+    ) -> Result<ControlFlow, RuntimeFault> {
+        for stmt in &blk.stmts {
+            self.tick()?;
+            match stmt {
+                Stmt::Let { name, value, .. } => {
+                    let v = self.eval_expr(value, env, None, None)?;
+                    env.insert(name.clone(), v);
+                }
+                Stmt::Assign {
+                    target, op, value, ..
+                } => {
+                    let rhs = self.eval_expr(value, env, None, None)?;
+                    match target {
+                        LValue::Var(vname, _) => {
+                            let new_v = if *op == AssignOp::Assign {
+                                rhs
+                            } else {
+                                let old = env.get(vname).cloned().ok_or_else(|| {
+                                    RuntimeFault::RuntimeError(format!("unknown var '{}'", vname))
+                                })?;
+                                apply_assign_op(&old, *op, &rhs, vname)?
+                            };
+                            env.insert(vname.clone(), new_v);
+                        }
+                        LValue::Field { base, field, .. } => {
+                            let label = format!("{}.{}", base, field);
+                            let old_val = match env.get(base) {
+                                Some(Value::Struct(_, fs)) | Some(Value::Variant(_, _, fs)) => {
+                                    fs.get(field).cloned()
+                                }
+                                _ => None,
+                            }
+                            .ok_or_else(|| {
+                                RuntimeFault::RuntimeError(format!("missing field '{}'", label))
+                            })?;
+                            let new_v = if *op == AssignOp::Assign {
+                                rhs
+                            } else {
+                                apply_assign_op(&old_val, *op, &rhs, &label)?
+                            };
+                            if let Some(Value::Struct(_, fs)) | Some(Value::Variant(_, _, fs)) =
+                                env.get_mut(base)
+                            {
+                                fs.insert(field.clone(), new_v);
+                            }
+                        }
+                        LValue::TableField {
+                            table, key, field, ..
+                        } => {
+                            let kval = self.eval_expr(key, env, None, None)?;
+                            let idx = match kval {
+                                Value::Key(_, id) | Value::U64(id) => id as usize,
+                                _ => {
+                                    return Err(RuntimeFault::RuntimeError(
+                                        "invalid table key".into(),
+                                    ))
+                                }
+                            };
+                            let label = format!("{}[{}].{}", table, idx, field);
+                            let rows = self.world.tables.get_mut(table).ok_or_else(|| {
+                                RuntimeFault::RuntimeError(format!("table '{}' empty", table))
+                            })?;
+                            let row = rows.get_mut(idx).ok_or_else(|| {
+                                RuntimeFault::RuntimeError(format!(
+                                    "table '{}' index {} out of bounds",
+                                    table, idx
+                                ))
+                            })?;
+                            let old_val = row.get(field).cloned().ok_or_else(|| {
+                                RuntimeFault::RuntimeError(format!("missing column '{}'", label))
+                            })?;
+                            let new_v = if *op == AssignOp::Assign {
+                                rhs
+                            } else {
+                                apply_assign_op(&old_val, *op, &rhs, &label)?
+                            };
+                            row.insert(field.clone(), new_v);
+                        }
+                    }
+                }
+                Stmt::Return { value, .. } => {
+                    let v = match value {
+                        Some(e) => self.eval_expr(e, env, None, None)?,
+                        None => Value::Unit,
+                    };
+                    return Ok(ControlFlow::Return(v));
+                }
+                Stmt::Fail {
+                    err_name, message, ..
+                } => {
+                    let m = match message {
+                        Some(e) => Some(self.eval_expr(e, env, None, None)?.display()),
+                        None => None,
+                    };
+                    return Err(RuntimeFault::DeclaredFail(err_name.clone(), m));
+                }
+                Stmt::If {
+                    cond,
+                    then_blk,
+                    else_blk,
+                    ..
+                } => {
+                    let c = self.eval_expr(cond, env, None, None)?;
+                    if c.as_bool() == Some(true) {
+                        if let ControlFlow::Return(v) = self.exec_block(then_blk, env)? {
+                            return Ok(ControlFlow::Return(v));
+                        }
+                    } else if let Some(eb) = else_blk {
+                        if let ControlFlow::Return(v) = self.exec_block(eb, env)? {
+                            return Ok(ControlFlow::Return(v));
+                        }
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    while self.eval_expr(cond, env, None, None)?.as_bool() == Some(true) {
+                        self.tick()?;
+                        if let ControlFlow::Return(v) = self.exec_block(body, env)? {
+                            return Ok(ControlFlow::Return(v));
+                        }
+                    }
+                }
+                Stmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                } => {
+                    let s = self
+                        .eval_expr(start, env, None, None)?
+                        .as_i128()
+                        .unwrap_or(0) as u64;
+                    let e = self.eval_expr(end, env, None, None)?.as_i128().unwrap_or(0) as u64;
+                    for i in s..e {
+                        self.tick()?;
+                        env.insert(var.clone(), Value::U64(i));
+                        if let ControlFlow::Return(v) = self.exec_block(body, env)? {
+                            return Ok(ControlFlow::Return(v));
+                        }
+                    }
+                }
+                Stmt::ExprStmt { expr, .. } => {
+                    let _ = self.eval_expr(expr, env, None, None)?;
+                }
+            }
+        }
+        if let Some(ref tail) = blk.tail {
+            let v = self.eval_expr(tail, env, None, None)?;
+            Ok(ControlFlow::Normal(v))
+        } else {
+            Ok(ControlFlow::Normal(Value::Unit))
+        }
+    }
+
+    fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        self.tick()?;
+        match expr {
+            Expr::IntLit(v, _) => {
+                if *v >= 0 && *v <= u64::MAX as i128 {
+                    Ok(Value::U64(*v as u64))
+                } else {
+                    Ok(Value::I64(*v as i64))
+                }
+            }
+            Expr::BoolLit(b, _) => Ok(Value::Bool(*b)),
+            Expr::StrLit(s, _) => Ok(Value::Str(s.clone())),
+            Expr::UnitLit(_) => Ok(Value::Unit),
+            Expr::Hole { name, .. } => Err(RuntimeFault::RuntimeError(format!(
+                "cannot execute incomplete typed hole `?{}`",
+                name.as_deref().unwrap_or("")
+            ))),
+            Expr::Var(n, _) => env
+                .get(n)
+                .cloned()
+                .ok_or_else(|| RuntimeFault::RuntimeError(format!("unknown var '{}'", n))),
+            Expr::Old(inner, _) => {
+                let mut oe = old_env.cloned().unwrap_or_else(|| env.clone());
+                let saved_tables = self.world.tables.clone();
+                if let Some(ot) = old_tables {
+                    self.world.tables = ot.clone();
+                }
+                let res = self.eval_expr(inner, &mut oe, old_env, old_tables);
+                self.world.tables = saved_tables;
+                res
+            }
+            Expr::Unary {
+                op, expr: inner, ..
+            } => {
+                let v = self.eval_expr(inner, env, old_env, old_tables)?;
+                match op {
+                    UnaryOp::Not => Ok(Value::Bool(!v.as_bool().unwrap_or(false))),
+                    UnaryOp::Neg => {
+                        let n = v.as_i128().unwrap_or(0);
+                        Ok(Value::I64((-n) as i64))
+                    }
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                if *op == BinOp::And {
+                    let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+                    if l.as_bool() == Some(false) {
+                        return Ok(Value::Bool(false));
+                    }
+                    return self.eval_expr(rhs, env, old_env, old_tables);
+                }
+                if *op == BinOp::Or {
+                    let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+                    if l.as_bool() == Some(true) {
+                        return Ok(Value::Bool(true));
+                    }
+                    return self.eval_expr(rhs, env, old_env, old_tables);
+                }
+                let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+                let r = self.eval_expr(rhs, env, old_env, old_tables)?;
+                let expr_str = fmt::format_expr(expr);
+                match op {
+                    BinOp::Eq => Ok(Value::Bool(values_eq(&l, &r))),
+                    BinOp::Ne => Ok(Value::Bool(!values_eq(&l, &r))),
+                    BinOp::Lt => Ok(Value::Bool(l.as_i128() < r.as_i128())),
+                    BinOp::Le => Ok(Value::Bool(l.as_i128() <= r.as_i128())),
+                    BinOp::Gt => Ok(Value::Bool(l.as_i128() > r.as_i128())),
+                    BinOp::Ge => Ok(Value::Bool(l.as_i128() >= r.as_i128())),
+                    BinOp::Add => eval_arith_add(&l, &r, &expr_str),
+                    BinOp::Sub => eval_arith_sub(&l, &r, &expr_str),
+                    BinOp::Mul => eval_arith_mul(&l, &r, &expr_str),
+                    BinOp::Div => eval_arith_div(&l, &r, &expr_str),
+                    BinOp::Mod => eval_arith_mod(&l, &r, &expr_str),
+                    _ => unreachable!(),
+                }
+            }
+            Expr::FieldAccess {
+                expr: inner, field, ..
+            } => {
+                let base = self.eval_expr(inner, env, old_env, old_tables)?;
+                match base {
+                    Value::Struct(_, fs) | Value::Variant(_, _, fs) => {
+                        fs.get(field).cloned().ok_or_else(|| {
+                            RuntimeFault::RuntimeError(format!("missing field '{}'", field))
+                        })
+                    }
+                    _ => Err(RuntimeFault::RuntimeError(format!(
+                        "cannot read field '{}' on {}",
+                        field,
+                        base.display()
+                    ))),
+                }
+            }
+            Expr::TableIndex { table, key, .. } => {
+                let kv = self.eval_expr(key, env, old_env, old_tables)?;
+                let idx = match kv {
+                    Value::Key(_, id) | Value::U64(id) => id as usize,
+                    _ => return Err(RuntimeFault::RuntimeError("invalid table key".into())),
+                };
+                let row = self
+                    .world
+                    .tables
+                    .get(table)
+                    .and_then(|rows| rows.get(idx))
+                    .cloned()
+                    .ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!("table '{}' missing key {}", table, idx))
+                    })?;
+                Ok(Value::Struct(table.clone(), row))
+            }
+            Expr::StructLit { name, fields, .. } => {
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.eval_expr(v, env, old_env, old_tables)?);
+                }
+                Ok(Value::Struct(name.clone(), map))
+            }
+            Expr::VariantLit {
+                typestate,
+                variant,
+                fields,
+                ..
+            } => {
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.eval_expr(v, env, old_env, old_tables)?);
+                }
+                Ok(Value::Variant(typestate.clone(), variant.clone(), map))
+            }
+            Expr::Call { callee, args, .. } => {
+                if (callee == "secret" || callee == "taint") && args.len() == 1 {
+                    return self.eval_expr(&args[0].expr, env, old_env, old_tables);
+                }
+                let mut evaluated = Vec::with_capacity(args.len());
+                let mut mut_targets: Vec<(usize, Option<String>)> = Vec::new();
+                for (idx, a) in args.iter().enumerate() {
+                    evaluated.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+                    if a.mode == ParamMode::Mut {
+                        if let Expr::Var(vname, _) = &a.expr {
+                            mut_targets.push((idx, Some(vname.clone())));
+                        }
+                    }
+                }
+                let res = self.call_fn(callee, &mut evaluated)?;
+                for (idx, vopt) in mut_targets {
+                    if let Some(vname) = vopt {
+                        env.insert(vname, evaluated[idx].clone());
+                    }
+                }
+                Ok(res)
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                // Declarative columnar ops pass column name as first ident arg
+                if self.tables_def.contains_key(receiver.as_str())
+                    && matches!(method.as_str(), "sum" | "add_all" | "map_gpu")
+                {
+                    let col_name = match args.first().map(|a| &a.expr) {
+                        Some(Expr::Var(n, _)) => n.clone(),
+                        _ => return Err(RuntimeFault::RuntimeError("expected column name".into())),
+                    };
+                    match method.as_str() {
+                        "sum" => {
+                            let mut total: u64 = 0;
+                            if let Some(rows) = self.world.tables.get(receiver) {
+                                for r in rows {
+                                    let v = r.get(&col_name).and_then(|x| x.as_i128()).unwrap_or(0)
+                                        as u64;
+                                    total = total.wrapping_add(v);
+                                }
+                            }
+                            return Ok(Value::U64(total));
+                        }
+                        "add_all" => {
+                            let delta = self
+                                .eval_expr(&args[1].expr, env, old_env, old_tables)?
+                                .as_i128()
+                                .unwrap_or(0) as u64;
+                            if let Some(rows) = self.world.tables.get_mut(receiver) {
+                                for r in rows {
+                                    if let Some(Value::U64(v)) = r.get_mut(&col_name) {
+                                        *v = v.wrapping_add(delta);
+                                    }
+                                }
+                            }
+                            return Ok(Value::Unit);
+                        }
+                        "map_gpu" => {
+                            let mul = self
+                                .eval_expr(&args[1].expr, env, old_env, old_tables)?
+                                .as_i128()
+                                .unwrap_or(1) as u64;
+                            let add = self
+                                .eval_expr(&args[2].expr, env, old_env, old_tables)?
+                                .as_i128()
+                                .unwrap_or(0) as u64;
+                            if let Some(rows) = self.world.tables.get_mut(receiver) {
+                                for r in rows {
+                                    if let Some(Value::U64(v)) = r.get_mut(&col_name) {
+                                        *v = v.wrapping_mul(mul).wrapping_add(add);
+                                    }
+                                }
+                            }
+                            return Ok(Value::Unit);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let mut eval_args = Vec::new();
+                for a in args {
+                    eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+                }
+                match (receiver.as_str(), method.as_str()) {
+                    ("Clock", "now") => Ok(Value::U64(self.world.now())),
+                    ("Rand", "next_u64") => Ok(Value::U64(self.world.next_u64())),
+                    ("Rand", "range") if eval_args.len() == 2 => {
+                        let lo = eval_args[0].as_i128().unwrap_or(0) as u64;
+                        let hi = eval_args[1].as_i128().unwrap_or(1) as u64;
+                        let span = hi.saturating_sub(lo).max(1);
+                        Ok(Value::U64(lo + (self.world.next_u64() % span)))
+                    }
+                    ("Console", "print") => {
+                        let line = eval_args
+                            .iter()
+                            .map(|v| match v {
+                                Value::Str(s) => s.clone(),
+                                other => other.display(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        self.world.console_out.push(line);
+                        Ok(Value::Unit)
+                    }
+                    ("AuditLog", "record") => {
+                        let entry = eval_args
+                            .iter()
+                            .map(|v| v.display())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.world.audit_log.push(entry);
+                        Ok(Value::U64(self.world.audit_log.len() as u64))
+                    }
+                    (tbl, "insert") if self.tables_def.contains_key(tbl) => {
+                        let tdef = self.tables_def[tbl];
+                        let row = if eval_args.len() == 1 {
+                            if let Value::Struct(_, fs) = &eval_args[0] {
+                                fs.clone()
+                            } else {
+                                let mut m = BTreeMap::new();
+                                if let Some(f0) = tdef.fields.first() {
+                                    m.insert(f0.name.clone(), eval_args[0].clone());
+                                }
+                                m
+                            }
+                        } else {
+                            let mut m = BTreeMap::new();
+                            for (fdef, val) in tdef.fields.iter().zip(eval_args) {
+                                m.insert(fdef.name.clone(), val);
+                            }
+                            m
+                        };
+                        let rows = self.world.tables.entry(tbl.to_string()).or_default();
+                        let id = rows.len() as u64;
+                        rows.push(row);
+                        Ok(Value::Key(tbl.to_string(), id))
+                    }
+                    (tbl, "len") if self.tables_def.contains_key(tbl) => {
+                        let n = self.world.tables.get(tbl).map(|r| r.len()).unwrap_or(0);
+                        Ok(Value::U64(n as u64))
+                    }
+                    (tbl, "reserve") if self.tables_def.contains_key(tbl) => {
+                        let cap = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                        self.world
+                            .tables
+                            .entry(tbl.to_string())
+                            .or_default()
+                            .reserve(cap);
+                        Ok(Value::Unit)
+                    }
+                    (tbl, "fill_seq") if self.tables_def.contains_key(tbl) => {
+                        let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                        let start = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
+                        let tdef = self.tables_def[tbl];
+                        let rows = self.world.tables.entry(tbl.to_string()).or_default();
+                        rows.reserve(n as usize);
+                        for i in 0..n {
+                            let mut row = BTreeMap::new();
+                            for col in &tdef.fields {
+                                let v = match col.ty {
+                                    TypeExpr::Str => Value::Str(String::new()),
+                                    TypeExpr::Bool => Value::Bool(false),
+                                    _ => Value::U64(start + i),
+                                };
+                                row.insert(col.name.clone(), v);
+                            }
+                            rows.push(row);
+                        }
+                        Ok(Value::Unit)
+                    }
+                    _ => Err(RuntimeFault::RuntimeError(format!(
+                        "unsupported method call '{}.{}'",
+                        receiver, method
+                    ))),
+                }
+            }
+            Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
+                self.eval_expr(inner, env, old_env, old_tables)
+            }
+            Expr::TierRpc { body, .. } => match self.exec_block(body, env)? {
+                ControlFlow::Normal(v) | ControlFlow::Return(v) => Ok(v),
+            },
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let sv = self.eval_expr(scrutinee, env, old_env, old_tables)?;
+                for arm in arms {
+                    let matched = match (&arm.pattern, &sv) {
+                        (Pattern::Wildcard, _) => true,
+                        (Pattern::Bool(b), Value::Bool(vb)) => b == vb,
+                        (Pattern::Int(n), _) => sv.as_i128() == Some(*n),
+                        (
+                            Pattern::Variant {
+                                typestate,
+                                variant,
+                                bind,
+                            },
+                            Value::Variant(st, svar, _),
+                        ) if typestate == st && variant == svar => {
+                            if let Some(b) = bind {
+                                env.insert(b.clone(), sv.clone());
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if matched {
+                        return self.eval_expr(&arm.body, env, old_env, old_tables);
+                    }
+                }
+                Err(RuntimeFault::RuntimeError("non-exhaustive match".into()))
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                let c = self.eval_expr(cond, env, old_env, old_tables)?;
+                let blk = if c.as_bool() == Some(true) {
+                    then_blk
+                } else {
+                    else_blk
+                };
+                match self.exec_block(blk, env)? {
+                    ControlFlow::Normal(v) | ControlFlow::Return(v) => Ok(v),
+                }
+            }
+        }
+    }
+}
+
+fn values_eq(a: &Value, b: &Value) -> bool {
+    match (a.as_i128(), b.as_i128()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn eval_arith_add(l: &Value, r: &Value, ctx: &str) -> Result<Value, RuntimeFault> {
+    match (l, r) {
+        (Value::U64(a), Value::U64(b)) => a
+            .checked_add(*b)
+            .map(Value::U64)
+            .ok_or_else(|| RuntimeFault::Overflow(format!("u64_overflow on {}", ctx))),
+        _ => {
+            let a = l.as_i128().unwrap_or(0);
+            let b = r.as_i128().unwrap_or(0);
+            let s = a + b;
+            if s < i64::MIN as i128 || s > i64::MAX as i128 {
+                Err(RuntimeFault::Overflow(format!("i64_overflow on {}", ctx)))
+            } else {
+                Ok(Value::I64(s as i64))
+            }
+        }
+    }
+}
+
+fn eval_arith_sub(l: &Value, r: &Value, ctx: &str) -> Result<Value, RuntimeFault> {
+    match (l, r) {
+        (Value::U64(a), Value::U64(b)) => a
+            .checked_sub(*b)
+            .map(Value::U64)
+            .ok_or_else(|| RuntimeFault::Underflow(format!("u64_underflow on {}", ctx))),
+        _ => {
+            let a = l.as_i128().unwrap_or(0);
+            let b = r.as_i128().unwrap_or(0);
+            let s = a - b;
+            if s < i64::MIN as i128 || s > i64::MAX as i128 {
+                Err(RuntimeFault::Overflow(format!("i64_overflow on {}", ctx)))
+            } else {
+                Ok(Value::I64(s as i64))
+            }
+        }
+    }
+}
+
+fn eval_arith_mul(l: &Value, r: &Value, ctx: &str) -> Result<Value, RuntimeFault> {
+    match (l, r) {
+        (Value::U64(a), Value::U64(b)) => a
+            .checked_mul(*b)
+            .map(Value::U64)
+            .ok_or_else(|| RuntimeFault::Overflow(format!("u64_overflow on {}", ctx))),
+        _ => {
+            let a = l.as_i128().unwrap_or(0);
+            let b = r.as_i128().unwrap_or(0);
+            let s = a * b;
+            if s < i64::MIN as i128 || s > i64::MAX as i128 {
+                Err(RuntimeFault::Overflow(format!("i64_overflow on {}", ctx)))
+            } else {
+                Ok(Value::I64(s as i64))
+            }
+        }
+    }
+}
+
+fn eval_arith_div(l: &Value, r: &Value, ctx: &str) -> Result<Value, RuntimeFault> {
+    let b = r.as_i128().unwrap_or(0);
+    if b == 0 {
+        return Err(RuntimeFault::DivByZero(format!("div_by_zero on {}", ctx)));
+    }
+    match (l, r) {
+        (Value::U64(a), Value::U64(bv)) => Ok(Value::U64(a / bv)),
+        _ => Ok(Value::I64((l.as_i128().unwrap_or(0) / b) as i64)),
+    }
+}
+
+fn eval_arith_mod(l: &Value, r: &Value, ctx: &str) -> Result<Value, RuntimeFault> {
+    let b = r.as_i128().unwrap_or(0);
+    if b == 0 {
+        return Err(RuntimeFault::DivByZero(format!("mod_by_zero on {}", ctx)));
+    }
+    match (l, r) {
+        (Value::U64(a), Value::U64(bv)) => Ok(Value::U64(a % bv)),
+        _ => Ok(Value::I64((l.as_i128().unwrap_or(0) % b) as i64)),
+    }
+}
+
+fn apply_assign_op(
+    old: &Value,
+    op: AssignOp,
+    rhs: &Value,
+    ctx: &str,
+) -> Result<Value, RuntimeFault> {
+    match op {
+        AssignOp::Assign => Ok(rhs.clone()),
+        AssignOp::AddAssign => eval_arith_add(old, rhs, ctx),
+        AssignOp::SubAssign => eval_arith_sub(old, rhs, ctx),
+    }
+}

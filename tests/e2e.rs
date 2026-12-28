@@ -1,0 +1,664 @@
+use axiom::acp;
+use axiom::autofix::auto_fix_source;
+use axiom::bench;
+use axiom::codegen_llvm::{compile_to_native, emit_llvm_ir};
+use axiom::codegen_wasm::emit_wasm_module;
+use axiom::compare_bench;
+use axiom::csg::SemanticGraph;
+use axiom::durable_sqlite::SqliteStore;
+use axiom::fmt;
+use axiom::incremental::IncrementalDb;
+use axiom::parser::parse_module;
+use axiom::patch::{apply_transactional_patch, PatchOp};
+use axiom::runtime::{Interpreter, Value};
+use axiom::server::start_server_background;
+use axiom::sim::simulate_module;
+use axiom::smt::VerifyStatus;
+use axiom::studio::start_studio_background;
+use axiom::tier_split::{split_fullstack, write_split_bundle};
+use axiom::workspace::load_workspace;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Command;
+
+#[test]
+fn billing_proven_passes_tier0_z3_and_runs_deterministically() {
+    let src = include_str!("../examples/billing_proven.ax");
+    let report = acp::analyze_source(src).expect("should parse");
+    assert!(
+        !report.tier0.has_errors(),
+        "unexpected Tier 0 errors: {:?}",
+        report.tier0.diagnostics
+    );
+
+    let settle_verif = report
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == "settle")
+        .expect("settle verification present");
+    assert_eq!(
+        settle_verif.status,
+        VerifyStatus::Proven,
+        "settle should be mathematically proven by Z3, got: {:?}",
+        settle_verif
+    );
+    assert!(settle_verif.obligations_proven >= 4);
+
+    // Execute deterministically in VirtualWorld
+    let m = parse_module(src).unwrap();
+    let mut interp1 = Interpreter::new(&m, 0xCAFE_BABE);
+    let res1 = interp1.call_fn("main", &mut []).expect("main runs");
+    assert_eq!(res1, Value::U64(250));
+    assert_eq!(interp1.world.audit_log.len(), 1);
+
+    // Same seed => bit-identical clock, audit log, and output!
+    let mut interp2 = Interpreter::new(&m, 0xCAFE_BABE);
+    let res2 = interp2.call_fn("main", &mut []).expect("main runs");
+    assert_eq!(res1, res2);
+    assert_eq!(interp1.world.audit_log, interp2.world.audit_log);
+    assert_eq!(interp1.world.console_out, interp2.world.console_out);
+}
+
+#[test]
+fn billing_buggy_overflow_caught_by_z3_with_counterexample() {
+    let src = include_str!("../examples/billing_buggy_overflow.ax");
+    let report = acp::analyze_source(src).expect("should parse");
+    assert!(!report.tier0.has_errors());
+
+    let verif = report
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == "settle_unsafe")
+        .expect("settle_unsafe verification present");
+    assert_eq!(verif.status, VerifyStatus::ProofFailed);
+    let ce = verif
+        .counterexample
+        .as_ref()
+        .expect("counterexample expected");
+    assert!(
+        ce.fault.contains("u64_overflow"),
+        "expected u64_overflow fault, got: {}",
+        ce.fault
+    );
+    assert!(!ce.values.is_empty());
+    assert!(!ce.suggested_constraints.is_empty());
+}
+
+#[test]
+fn tier0_catches_ownership_infoflow_effects_aliasing_and_tiers() {
+    let src = include_str!("../examples/tier0_safety_demo.ax");
+    let report = acp::analyze_source(src).expect("should parse");
+    let codes: Vec<&str> = report
+        .tier0
+        .diagnostics
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+
+    assert!(
+        codes.contains(&"AFFINE_USE_AFTER_MOVE"),
+        "missing double-spend check: {:?}",
+        codes
+    );
+    assert!(
+        codes.contains(&"INFO_FLOW_SECRET_LEAK"),
+        "missing secret leak check: {:?}",
+        codes
+    );
+    assert!(
+        codes.contains(&"UNDECLARED_EFFECT"),
+        "missing undeclared effect check: {:?}",
+        codes
+    );
+    assert!(
+        codes.contains(&"MVS_ALIASING_VIOLATION"),
+        "missing aliasing check: {:?}",
+        codes
+    );
+    assert!(
+        codes.contains(&"TIER_BOUNDARY_VIOLATION"),
+        "missing tier boundary check: {:?}",
+        codes
+    );
+}
+
+#[test]
+fn csg_slicing_and_typed_holes_work_for_ai_agents() {
+    let src = include_str!("../examples/ai_typed_holes.ax");
+    let report = acp::analyze_source(src).expect("should parse");
+    assert!(!report.tier0.has_errors());
+    assert_eq!(report.tier0.holes.len(), 1);
+    let hole = &report.tier0.holes[0];
+    assert_eq!(hole.id, "compute_fee");
+    assert_eq!(hole.expected_type, "u64");
+    assert_eq!(hole.available_effects, vec!["AuditLog".to_string()]);
+
+    let slice = report
+        .csg
+        .slice("checkout", 400)
+        .expect("slice should exist");
+    // Slice includes Cart + tax_rate_bps signature, but excludes unrelated_helper!
+    assert!(slice.slice_source.contains("struct Cart"));
+    assert!(slice.slice_source.contains("fn tax_rate_bps()"));
+    assert!(!slice.slice_source.contains("unrelated_helper"));
+
+    // Formatter roundtrip preserves semantic hashes
+    let m1 = parse_module(src).unwrap();
+    let formatted = fmt::format_module(&m1);
+    let m2 = parse_module(&formatted).unwrap();
+    let g1 = SemanticGraph::build(&m1);
+    let g2 = SemanticGraph::build(&m2);
+    assert_eq!(g1.nodes["checkout"].hash, g2.nodes["checkout"].hash);
+}
+
+#[test]
+fn tier2_deterministic_sim_finds_and_shrinks_bug() {
+    let src = include_str!("../examples/sim_counterexample.ax");
+    let m = parse_module(src).expect("should parse");
+    let reports = simulate_module(&m, 250, None);
+
+    let buggy = reports
+        .iter()
+        .find(|r| r.fn_name == "sum_upto_buggy")
+        .expect("buggy sim report");
+    assert_eq!(buggy.status, "SIM_FAILED");
+    let fail = buggy.failure.as_ref().unwrap();
+    assert!(fail.replay_seed.starts_with("sim://0x"));
+    // Minimal failing input for `n > 10` must shrink all the way down to `11`!
+    assert_eq!(fail.shrunk_inputs.get("n").map(|s| s.as_str()), Some("11"));
+
+    let correct = reports
+        .iter()
+        .find(|r| r.fn_name == "sum_upto_correct")
+        .expect("correct sim report");
+    assert_eq!(correct.status, "SIM_VERIFIED");
+    assert!(correct.valid_cases_run > 50);
+}
+
+#[test]
+fn audit_manifest_and_json_protocol_produce_valid_output() {
+    let src = include_str!("../examples/billing_proven.ax");
+    let manifest = acp::render_audit_manifest(src, false).expect("audit text");
+    assert!(manifest.contains("✓ Proven (SMT_T1)"));
+    assert!(manifest.contains("fn settle"));
+    // Body implementation details must be hidden in 5% audit view
+    assert!(!manifest.contains("Accounts[p.from].balance -= p.amount"));
+
+    let report = acp::analyze_source(src).unwrap();
+    let json_out = acp::render_check_json(&report);
+    assert!(json_out.contains("\"status\": \"OK\""));
+    assert!(json_out.contains("\"PROVEN\""));
+}
+
+#[test]
+fn multifile_interprocedural_z3_proof_and_precondition_rejection() {
+    let ws = load_workspace(Path::new("examples/workspace_escrow/escrow.ax"))
+        .expect("should load multi-file escrow workspace");
+    assert_eq!(ws.files.len(), 2);
+
+    let report = acp::analyze_module(&ws.merged);
+    assert!(
+        !report.tier0.has_errors(),
+        "unexpected tier0 errors: {:?}",
+        report.tier0.diagnostics
+    );
+    let rel = report
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == "release_deal")
+        .expect("release_deal verified");
+    assert_eq!(
+        rel.status,
+        VerifyStatus::Proven,
+        "interprocedural release_deal should be Z3 proven: {:?}",
+        rel
+    );
+
+    // Now test that calling a contracted callee with an INVALID precondition is caught by Z3!
+    let bad_call_src = r#"module bad_call
+fn calc_fee(amount: u64, bps: u64) -> u64
+    requires { amount <= 1000000, bps <= 10000 }
+    ensures |fee| { fee <= amount }
+{ (amount * bps) / 10000 }
+
+fn reckless_caller(amount: u64) -> u64
+    requires { amount <= 1000000 }
+    ensures |out| { out <= amount }
+{
+    // Bug: passes bps = 15000 > 10000!
+    calc_fee(amount, 15000)
+}
+"#;
+    let bad_rep = acp::analyze_source(bad_call_src).unwrap();
+    let bad_v = bad_rep
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == "reckless_caller")
+        .unwrap();
+    assert_eq!(bad_v.status, VerifyStatus::ProofFailed);
+    assert!(bad_v
+        .counterexample
+        .as_ref()
+        .unwrap()
+        .fault
+        .contains("callee_precondition_violated(calc_fee)"));
+}
+
+#[test]
+fn transactional_patch_locks_axioms_rolls_back_buggy_and_commits_proven() {
+    let src = include_str!("../examples/ai_typed_holes.ax");
+
+    // 1. Buggy patch (violates ensures or causes overflow): must ROLL BACK!
+    let bad = apply_transactional_patch(
+        src,
+        &PatchOp::FillHole {
+            fn_name: "checkout".into(),
+            hole_id: "compute_fee".into(),
+            expr_src: "18446744073709551615".into(),
+        },
+    )
+    .unwrap();
+    assert!(!bad.committed, "overflowing patch must be rolled back");
+    assert!(bad.axioms_preserved);
+
+    // 2. Valid patch: `(net * bps) / 10000` -> Z3 proves & commits!
+    let good = apply_transactional_patch(
+        src,
+        &PatchOp::FillHole {
+            fn_name: "checkout".into(),
+            hole_id: "compute_fee".into(),
+            expr_src: "(net * bps) / 10000".into(),
+        },
+    )
+    .unwrap();
+    assert!(
+        good.committed,
+        "valid hole fill should commit & verify: {}",
+        good.check_json
+    );
+    assert!(good.axioms_preserved);
+    assert!(good.check_json.contains("\"PROVEN\""));
+}
+
+#[test]
+fn incremental_engine_early_cutoff_skips_caller_reverification() {
+    let base_src = r#"module inc_demo
+fn calc_fee(amount: u64, bps: u64) -> u64
+    requires { amount <= 1000000, bps <= 10000 }
+    ensures |fee| { fee <= amount }
+{ (amount * bps) / 10000 }
+
+fn settle_a(amount: u64) -> u64
+    requires { amount <= 1000000 }
+    ensures |net| { net <= amount }
+{
+    let f = calc_fee(amount, 200);
+    amount - f
+}
+
+fn settle_b(amount: u64) -> u64
+    requires { amount <= 1000000 }
+    ensures |net| { net <= amount }
+{
+    let f = calc_fee(amount, 500);
+    amount - f
+}
+"#;
+    let m1 = parse_module(base_src).unwrap();
+    let mut db = IncrementalDb::new();
+    let cold = db.check_incremental(&m1);
+    assert_eq!(cold.z3_invocations, 3);
+    assert_eq!(cold.cache_hits, 0);
+
+    // Edit ONLY calc_fee's body (spec unchanged!) -> settle_a & settle_b hit Early Cutoff!
+    let edited_src = base_src.replace(
+        "{ (amount * bps) / 10000 }",
+        "{ let p = amount * bps; p / 10000 }",
+    );
+    let m2 = parse_module(&edited_src).unwrap();
+    let warm = db.check_incremental(&m2);
+    assert_eq!(
+        warm.z3_invocations, 1,
+        "only edited callee should invoke Z3"
+    );
+    assert_eq!(warm.cache_hits, 2, "both callers should hit cache");
+    assert_eq!(
+        warm.early_cutoffs, 2,
+        "both callers should record Early Cutoff"
+    );
+}
+
+#[test]
+fn native_llvm_backend_emits_proof_guided_nuw_and_runs_arm64_binary() {
+    let src = include_str!("../examples/billing_proven.ax");
+    let report = acp::analyze_source(src).unwrap();
+    let proven: BTreeSet<String> = report
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+    assert!(proven.contains("settle"));
+
+    let m = parse_module(src).unwrap();
+    let (ir, elided, _guarded, tables) = emit_llvm_ir(&m, &proven).expect("LLVM IR emission");
+    assert!(tables.contains(&"Accounts".to_string()));
+    assert!(elided >= 2, "Z3-proven settle must elide overflow checks");
+    assert!(ir.contains("add nuw i64") || ir.contains("sub nuw i64"));
+    assert!(ir.contains("@tbl_Accounts_col_balance"));
+
+    let out_bin = std::env::temp_dir().join("axiom_test_billing_native");
+    let built = compile_to_native(&m, &proven, &out_bin, false).expect("clang -O3 native build");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("run native ARM64 binary");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("Alice balance: 350 | Bob balance: 250"),
+        "got: {}",
+        stdout
+    );
+    assert!(stdout.contains("[Axiom Native] 250"), "got: {}", stdout);
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn benchmark_suite_runs_end_to_end() {
+    let report = bench::run_full_benchmark_suite().expect("benchmark suite");
+    assert!(report.contains("Converged to ✓ Proven in 2 atomic rounds"));
+    assert!(report.contains("EARLY CUTOFFS:"));
+    assert!(report.contains("Native ARM64 (1,000,000 rows)"));
+}
+
+#[test]
+fn durable_sqlite_persists_across_independent_interpreter_restarts() {
+    let src = include_str!("../examples/billing_fullstack.ax");
+    let m = parse_module(src).unwrap();
+    let db_path = std::env::temp_dir().join("axiom_test_durable_restart.db");
+    let _ = std::fs::remove_file(&db_path);
+
+    // Session 1: initialize durable Accounts and run Z3-proven settlement (Alice 500->350, Bob 100->250)
+    {
+        let store = SqliteStore::open(&db_path).expect("open sqlite");
+        store.ensure_schema(&m).expect("create schema");
+        let mut interp = Interpreter::new(&m, 42);
+        let res = interp.call_fn("main", &mut []).expect("run main");
+        assert_eq!(res, Value::U64(250));
+        let written = store.sync_from_world(&m, &interp.world).expect("sync");
+        assert_eq!(written, 2);
+    }
+
+    // Session 2 (cold restart!): reload from SQLite and transfer another 50 (Alice 350->300, Bob 250->300)
+    {
+        let store = SqliteStore::open(&db_path).expect("reopen sqlite");
+        let mut interp = Interpreter::new(&m, 99);
+        let loaded = store.load_into_world(&m, &mut interp.world).expect("load");
+        assert_eq!(loaded, 2);
+
+        let mut args = vec![
+            Value::Key("Accounts".into(), 0),
+            Value::Key("Accounts".into(), 1),
+            Value::U64(50),
+            Value::U64(1),
+        ];
+        let bob_bal = interp.call_fn("transfer_rpc", &mut args).expect("transfer");
+        assert_eq!(bob_bal, Value::U64(300));
+        store.sync_from_world(&m, &interp.world).expect("sync2");
+    }
+
+    // Session 3: verify persisted final balances survive second restart!
+    {
+        let store = SqliteStore::open(&db_path).expect("reopen sqlite 3");
+        let mut interp = Interpreter::new(&m, 100);
+        store.load_into_world(&m, &mut interp.world).expect("load3");
+        let mut args_a = vec![Value::Key("Accounts".into(), 0)];
+        let mut args_b = vec![Value::Key("Accounts".into(), 1)];
+        assert_eq!(
+            interp.call_fn("render_balance", &mut args_a).unwrap(),
+            Value::U64(300)
+        );
+        assert_eq!(
+            interp.call_fn("render_balance", &mut args_b).unwrap(),
+            Value::U64(300)
+        );
+    }
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn standalone_wasm_compiler_executes_in_real_nodejs_v8() {
+    let src = r#"module wasm_math
+fn sum_n(n: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n {
+        i += 1;
+        acc += i;
+    }
+    acc
+}
+"#;
+    let m = parse_module(src).unwrap();
+    let res = emit_wasm_module(&m, &BTreeMap::new()).expect("emit wasm");
+    assert_eq!(&res.bytes[0..4], b"\0asm");
+
+    let wasm_path = std::env::temp_dir().join("axiom_test_math.wasm");
+    std::fs::write(&wasm_path, &res.bytes).unwrap();
+
+    let script = format!(
+        "const fs = require('fs');\
+         const bytes = fs.readFileSync({});\
+         if (!WebAssembly.validate(bytes)) throw new Error('invalid wasm');\
+         WebAssembly.instantiate(bytes, {{ env: {{ rpc_call: ()=>0n, clock_now: ()=>1n, console_i64: ()=>{{}} }} }})\
+           .then(({{instance}}) => {{ process.stdout.write(instance.exports.sum_n(100n).toString()); }});",
+        serde_esc_path(&wasm_path)
+    );
+    let out = Command::new("node")
+        .args(["-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "node wasm failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "5050");
+    let _ = std::fs::remove_file(&wasm_path);
+}
+
+#[test]
+fn fullstack_wasm_client_talks_over_http_to_live_sqlite_axiom_server() {
+    let src = include_str!("../examples/billing_fullstack.ax");
+    let m = parse_module(src).unwrap();
+
+    let dist_dir = std::env::temp_dir().join("axiom_test_fullstack_dist");
+    let db_path = std::env::temp_dir().join("axiom_test_fullstack_live.db");
+    let _ = std::fs::remove_dir_all(&dist_dir);
+    let _ = std::fs::remove_file(&db_path);
+
+    let bundle = split_fullstack(&m).expect("split fullstack");
+    assert_eq!(bundle.rpc_endpoints.len(), 2);
+    assert!(bundle.rpc_endpoints.iter().all(|e| e.secret_safe));
+    write_split_bundle(&bundle, &dist_dir).expect("write dist");
+
+    // Start real HTTP/RPC server on ephemeral port backed by real SQLite DB
+    let srv = start_server_background(&m, &db_path, 0, true).expect("start server");
+
+    // Execute real compiled `client.wasm` inside Node.js using generated `client_bridge.mjs`!
+    // 1. Call Wasm `render_balance(0n)` -> Wasm calls `env.rpc_call` -> HTTP POST to Axiom Server -> SQLite -> returns 350n!
+    // 2. Trigger server-side `transfer_rpc(0, 1, 50, 1)` over HTTP -> commits to SQLite!
+    // 3. Call Wasm `projected_balance(1n, 25n)` -> Wasm fetches Bob's new SQLite balance (300n) via RPC + adds 25n inside Wasm -> 325n!
+    let verify_script = format!(
+        "import {{ loadAxiomClient }} from 'file://{bridge}';\n\
+         const baseUrl = '{url}';\n\
+         const {{ exports }} = await loadAxiomClient('{wasm}', {{ baseUrl }});\n\
+         const alice0 = exports.render_balance(0n);\n\
+         const bob0 = exports.render_balance(1n);\n\
+         const txRes = await fetch(baseUrl + '/rpc/transfer_rpc', {{ method: 'POST', headers: {{'content-type':'application/json'}}, body: JSON.stringify({{args:[0,1,50,1]}}) }}).then(r=>r.json());\n\
+         const bobProj = exports.projected_balance(1n, 25n);\n\
+         process.stdout.write(JSON.stringify({{ alice0: alice0.toString(), bob0: bob0.toString(), txOk: txRes.ok, bobProj: bobProj.toString() }}));\n",
+        bridge = dist_dir.join("client_bridge.mjs").display(),
+        wasm = dist_dir.join("client.wasm").display(),
+        url = srv.base_url
+    );
+    let verify_mjs = dist_dir.join("verify_live.mjs");
+    std::fs::write(&verify_mjs, &verify_script).unwrap();
+
+    let out = Command::new("node")
+        .arg(&verify_mjs)
+        .output()
+        .expect("run node fullstack test");
+    srv.stop();
+
+    assert!(
+        out.status.success(),
+        "live fullstack wasm test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.trim(),
+        r#"{"alice0":"350","bob0":"250","txOk":true,"bobProj":"325"}"#
+    );
+
+    let _ = std::fs::remove_dir_all(&dist_dir);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn language_comparison_benchmark_runs_cleanly() {
+    let report = compare_bench::run_language_comparison(Path::new(".")).expect("compare");
+    assert!(report.contains("Axiom v0.3 vs Rust+SQL+TS vs TypeScript+SQL"));
+    assert!(report.contains("✓ Compile-time Z3 Proof"));
+    assert!(report.contains("✓ Info-Flow Secret Policy"));
+}
+
+#[test]
+fn autofix_repairs_effects_overflow_and_synthesizes_hole_to_proven() {
+    let src = include_str!("../examples/autofix_messy_draft.ax");
+    let rep = auto_fix_source(src).expect("auto_fix_source");
+    assert!(
+        rep.fully_proven,
+        "messy draft should auto-fix to fully proven! fixes={:?}\nfinal={}",
+        rep.applied_fixes,
+        acp::render_check_human(&rep.final_check)
+    );
+    assert!(
+        rep.applied_fixes.len() >= 4,
+        "expected >=4 fixes, got: {:?}",
+        rep.applied_fixes
+    );
+    assert!(
+        rep.final_check
+            .tier1
+            .iter()
+            .filter(|v| v.status == VerifyStatus::Proven)
+            .count()
+            == 2
+    );
+}
+
+#[test]
+fn silicon_10m_metal_gpu_and_simd_executes_exact_math() {
+    // Exact math check for N = 10,000,000:
+    // fill_seq(10_000_000, 1) -> [1, 2, ..., 10_000_000]
+    // map_gpu(balance, 2, 5)  -> [7, 9, ..., 20_000_005]
+    // sum = 2 * (N*(N+1)/2) + 5*N = N*(N+1) + 5*N = 10^7 * 10_000_006 = 100_000_060_000_000
+    let src = include_str!("../examples/silicon_10m_gpu.ax");
+    let m = parse_module(src).unwrap();
+    let out_bin = std::env::temp_dir().join("axiom_test_10m_gpu_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("compile 10M GPU");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("run 10M GPU binary");
+    assert!(run.status.success(), "10M GPU binary failed");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("100000060000000"),
+        "expected exact 10M Metal GPU math 100000060000000, got: {}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn for_range_and_u64_max_work_across_interpreter_wasm_and_llvm() {
+    let src = r#"module ergo_test
+fn sum_range(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    for i in 1..n {
+        acc += i;
+    }
+    acc
+}
+fn check_max(x: u64) -> bool {
+    x <= u64.MAX - 10
+}
+fn main() -> u64 {
+    if check_max(500) {
+        return sum_range(11);
+    }
+    0
+}
+"#;
+    let rep = acp::analyze_source(src).unwrap();
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let m = parse_module(src).unwrap();
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(interp.call_fn("main", &mut []).unwrap(), Value::U64(55));
+
+    // 2. Native LLVM ARM64
+    let bin = std::env::temp_dir().join("axiom_test_ergo_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).unwrap();
+    let out = Command::new(&built.bin_path).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("[Axiom Native] 55"));
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. WebAssembly 1.0 in Node.js V8
+    let wasm = emit_wasm_module(&m, &BTreeMap::new()).unwrap();
+    let wp = std::env::temp_dir().join("axiom_test_ergo.wasm");
+    std::fs::write(&wp, &wasm.bytes).unwrap();
+    let js = format!(
+        "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({}),{{env:{{rpc_call:()=>0n,clock_now:()=>1n,console_i64:()=>{{}}}}}}).then(({{instance}})=>process.stdout.write(instance.exports.main().toString()));",
+        serde_esc_path(&wp)
+    );
+    let nout = Command::new("node").args(["-e", &js]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&nout.stdout).trim(), "55");
+    let _ = std::fs::remove_file(&wp);
+}
+
+#[test]
+fn studio_http_api_serves_ui_check_and_autofix() {
+    let st = start_studio_background(0).expect("start studio");
+    let messy = include_str!("../examples/autofix_messy_draft.ax");
+    let js = format!(
+        "Promise.all([\
+           fetch('{url}/').then(r=>r.text()),\
+           fetch('{url}/api/fix', {{method:'POST', body:{body}}}).then(r=>r.json())\
+         ]).then(([html, fix]) => process.stdout.write(JSON.stringify({{ hasTitle: html.includes('Axiom Studio'), proven: fix.fully_proven, fixCount: fix.applied_fixes.length }})));",
+        url = st.url,
+        body = axiom::json::esc(messy)
+    );
+    let out = Command::new("node")
+        .args(["-e", &js])
+        .output()
+        .expect("studio fetch");
+    st.stop();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("\"hasTitle\":true"), "got {}", s);
+    assert!(s.contains("\"proven\":true"), "got {}", s);
+}
+
+fn serde_esc_path(p: &Path) -> String {
+    format!("\"{}\"", p.display().to_string().replace('\\', "\\\\"))
+}

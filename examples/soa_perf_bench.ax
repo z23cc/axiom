@@ -1,0 +1,43 @@
+module soa_perf
+
+table Ledger {
+    owner: u64,
+    balance: u64,
+    fee_bps: u64,
+}
+
+// Z3 proves `cur + delta <= u64::MAX`, so the LLVM backend emits `add nuw i64`
+// with ZERO runtime overflow branches!
+fn safe_credit(cur: u64, delta: u64) -> u64
+    requires {
+        cur <= 1_000_000_000_000,
+        delta <= 1_000_000_000,
+    }
+    ensures |out| {
+        out == cur + delta,
+    }
+{
+    cur + delta
+}
+
+fn main() -> u64
+    uses { Ledger, Console }
+{
+    let n: u64 = 1_000_000;
+    let mut i: u64 = 0;
+    while i < n {
+        let _k = Ledger.insert(i, i + 10, 25);
+        i += 1;
+    }
+    let mut sum: u64 = 0;
+    let mut j: u64 = 0;
+    while j < n {
+        let cur = Ledger[j].balance;
+        let updated = safe_credit(cur, 5);
+        Ledger[j].balance = updated;
+        sum += updated;
+        j += 1;
+    }
+    Console.print("Processed SoA rows:", n, "| Total balance sum:", sum);
+    sum
+}

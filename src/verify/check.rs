@@ -1,0 +1,1542 @@
+use crate::ast::*;
+use crate::fmt;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone)]
+pub struct Diagnostic {
+    pub code: String,
+    pub severity: String, // "ERROR" | "WARNING"
+    pub symbol: String,
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+    pub suggestions: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedHoleInfo {
+    pub id: String,
+    pub fn_name: String,
+    pub line: usize,
+    pub col: usize,
+    pub expected_type: String,
+    pub available_effects: Vec<String>,
+    pub in_scope: Vec<(String, String, String)>, // (name, mode, type)
+    pub ensures_clauses: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckResult {
+    pub diagnostics: Vec<Diagnostic>,
+    pub holes: Vec<TypedHoleInfo>,
+}
+
+impl CheckResult {
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(|d| d.severity == "ERROR")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VarInfo {
+    ty: TypeExpr,
+    mutable: bool,
+    linear: bool,
+    moved: bool,
+    moved_line: Option<usize>,
+}
+
+pub fn check_module(m: &Module) -> CheckResult {
+    let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
+    let mut tables: BTreeMap<String, TableDef> = BTreeMap::new();
+    let mut typestates: BTreeMap<String, TypestateDef> = BTreeMap::new();
+    let mut fns: BTreeMap<String, FnDef> = BTreeMap::new();
+
+    for item in &m.items {
+        match item {
+            Item::Struct(s) => {
+                structs.insert(s.name.clone(), s.clone());
+            }
+            Item::Table(t) => {
+                tables.insert(t.name.clone(), t.clone());
+            }
+            Item::Typestate(ts) => {
+                typestates.insert(ts.name.clone(), ts.clone());
+            }
+            Item::Fn(f) => {
+                fns.insert(f.name.clone(), f.clone());
+            }
+        }
+    }
+
+    let mut checker = Checker {
+        structs,
+        tables,
+        typestates,
+        fns,
+        diagnostics: Vec::new(),
+        holes: Vec::new(),
+        hole_counter: 0,
+    };
+
+    for item in &m.items {
+        if let Item::Fn(f) = item {
+            checker.check_fn(f);
+        }
+    }
+
+    CheckResult {
+        diagnostics: checker.diagnostics,
+        holes: checker.holes,
+    }
+}
+
+struct Checker {
+    structs: BTreeMap<String, StructDef>,
+    tables: BTreeMap<String, TableDef>,
+    typestates: BTreeMap<String, TypestateDef>,
+    fns: BTreeMap<String, FnDef>,
+    diagnostics: Vec<Diagnostic>,
+    holes: Vec<TypedHoleInfo>,
+    hole_counter: usize,
+}
+
+impl Checker {
+    fn error(&mut self, code: &str, sym: &str, span: Span, msg: String, suggestions: Vec<String>) {
+        self.diagnostics.push(Diagnostic {
+            code: code.into(),
+            severity: "ERROR".into(),
+            symbol: sym.into(),
+            line: span.line,
+            col: span.col,
+            message: msg,
+            suggestions,
+        });
+    }
+
+    fn check_fn(&mut self, f: &FnDef) {
+        let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
+        for p in &f.params {
+            let linear = p.mode == ParamMode::Take || p.ty.is_typestate();
+            env.insert(
+                p.name.clone(),
+                VarInfo {
+                    ty: p.ty.clone(),
+                    mutable: p.mode == ParamMode::Mut || p.mode == ParamMode::Take,
+                    linear,
+                    moved: false,
+                    moved_line: None,
+                },
+            );
+        }
+
+        // Typecheck requires clauses (read-only)
+        for req in &f.requires {
+            let rty = self.check_expr(
+                req,
+                f,
+                f.tier,
+                &mut env.clone(),
+                Some(&TypeExpr::Bool),
+                true,
+            );
+            if rty != TypeExpr::Bool {
+                self.error(
+                    "CONTRACT_NOT_BOOL",
+                    &f.name,
+                    req.span(),
+                    format!(
+                        "requires clause must evaluate to bool, found {}",
+                        rty.display()
+                    ),
+                    vec!["ensure each requires condition is a boolean predicate".into()],
+                );
+            }
+        }
+
+        // Typecheck ensures clauses
+        let mut ens_env = env.clone();
+        if let Some(ref bind) = f.ensures_bind {
+            ens_env.insert(
+                bind.clone(),
+                VarInfo {
+                    ty: f.ret_ty.clone(),
+                    mutable: false,
+                    linear: false,
+                    moved: false,
+                    moved_line: None,
+                },
+            );
+        }
+        for ens in &f.ensures {
+            let ety = self.check_expr(
+                ens,
+                f,
+                f.tier,
+                &mut ens_env.clone(),
+                Some(&TypeExpr::Bool),
+                true,
+            );
+            if ety != TypeExpr::Bool {
+                self.error(
+                    "CONTRACT_NOT_BOOL",
+                    &f.name,
+                    ens.span(),
+                    format!(
+                        "ensures clause must evaluate to bool, found {}",
+                        ety.display()
+                    ),
+                    vec!["ensure each ensures condition is a boolean predicate".into()],
+                );
+            }
+        }
+
+        // Check body
+        let body_ty = self.check_block(&f.body, f, f.tier, &mut env, Some(&f.ret_ty));
+        if f.body.tail.is_some() && !self.type_assignable(&body_ty, &f.ret_ty) {
+            self.error(
+                "RETURN_TYPE_MISMATCH",
+                &f.name,
+                f.body.span,
+                format!(
+                    "function '{}' expects return type {}, but body evaluates to {}",
+                    f.name,
+                    f.ret_ty.display(),
+                    body_ty.display()
+                ),
+                vec![format!(
+                    "return a value compatible with {}",
+                    f.ret_ty.display()
+                )],
+            );
+        }
+
+        // Check that all linear typestate `take` params were consumed!
+        // Note: if function ends with a return on every path, or moves them, they are consumed.
+        for p in &f.params {
+            if p.mode == ParamMode::Take && p.ty.is_typestate() {
+                if let Some(info) = env.get(&p.name) {
+                    if !info.moved && !block_always_terminates(&f.body) {
+                        self.error(
+                            "LINEAR_UNCONSUMED_STATE",
+                            &f.name,
+                            p.span,
+                            format!(
+                                "linear typestate parameter '{}' ({}) must be consumed or transitioned before returning",
+                                p.name,
+                                p.ty.display()
+                            ),
+                            vec![format!(
+                                "transition '{}' into a next state variant or pass it with `take {}`",
+                                p.name, p.name
+                            )],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_block(
+        &mut self,
+        blk: &Block,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        expected_tail: Option<&TypeExpr>,
+    ) -> TypeExpr {
+        for stmt in &blk.stmts {
+            self.check_stmt(stmt, f, active_tier, env);
+        }
+        if let Some(ref tail) = blk.tail {
+            self.check_expr(tail, f, active_tier, env, expected_tail, false)
+        } else {
+            TypeExpr::Unit
+        }
+    }
+
+    fn check_stmt(
+        &mut self,
+        stmt: &Stmt,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+    ) {
+        match stmt {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                let vty = self.check_expr(value, f, active_tier, env, ty.as_ref(), false);
+                let final_ty = if let Some(ann) = ty {
+                    if !self.type_assignable(&vty, ann) {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            *span,
+                            format!(
+                                "cannot assign {} to '{}' of declared type {}",
+                                vty.display(),
+                                name,
+                                ann.display()
+                            ),
+                            vec![format!("convert expression to {}", ann.display())],
+                        );
+                    }
+                    ann.clone()
+                } else {
+                    vty
+                };
+                let linear = final_ty.is_typestate();
+                env.insert(
+                    name.clone(),
+                    VarInfo {
+                        ty: final_ty,
+                        mutable: *mutable,
+                        linear,
+                        moved: false,
+                        moved_line: None,
+                    },
+                );
+            }
+            Stmt::Assign {
+                target,
+                op: _,
+                value,
+                span,
+            } => {
+                let target_ty = match target {
+                    LValue::Var(name, tspan) => {
+                        if let Some(info) = env.get(name).cloned() {
+                            if info.moved {
+                                self.error(
+                                    "AFFINE_USE_AFTER_MOVE",
+                                    &f.name,
+                                    *tspan,
+                                    format!("cannot assign to moved variable '{}'", name),
+                                    vec![],
+                                );
+                            }
+                            if !info.mutable {
+                                self.error(
+                                    "MVS_IMMUTABLE_WRITE",
+                                    &f.name,
+                                    *tspan,
+                                    format!(
+                                        "cannot mutate immutable binding '{}' (MVS enforces explicit `mut`)",
+                                        name
+                                    ),
+                                    vec![format!("declare parameter as `mut {}` or `let mut {}`", name, name)],
+                                );
+                            }
+                            info.ty
+                        } else {
+                            self.error(
+                                "UNKNOWN_VAR",
+                                &f.name,
+                                *tspan,
+                                format!("undefined variable '{}'", name),
+                                vec![],
+                            );
+                            TypeExpr::Unit
+                        }
+                    }
+                    LValue::Field {
+                        base,
+                        field,
+                        span: fspan,
+                    } => {
+                        if let Some(info) = env.get(base).cloned() {
+                            if info.moved {
+                                self.error(
+                                    "AFFINE_USE_AFTER_MOVE",
+                                    &f.name,
+                                    *fspan,
+                                    format!("cannot mutate field of moved value '{}'", base),
+                                    vec![],
+                                );
+                            }
+                            if !info.mutable {
+                                self.error(
+                                    "MVS_IMMUTABLE_WRITE",
+                                    &f.name,
+                                    *fspan,
+                                    format!(
+                                        "cannot mutate '{}.{}' because '{}' is a read-only borrow",
+                                        base, field, base
+                                    ),
+                                    vec![format!(
+                                        "change parameter signature to `mut {}: {}`",
+                                        base,
+                                        info.ty.display()
+                                    )],
+                                );
+                            }
+                            self.lookup_field_type(&info.ty, field, &f.name, *fspan)
+                        } else {
+                            self.error(
+                                "UNKNOWN_VAR",
+                                &f.name,
+                                *fspan,
+                                format!("undefined variable '{}'", base),
+                                vec![],
+                            );
+                            TypeExpr::Unit
+                        }
+                    }
+                    LValue::TableField {
+                        table,
+                        key,
+                        field,
+                        span: tspan,
+                    } => {
+                        self.check_effect_and_tier_for_table(table, f, active_tier, *tspan);
+                        let kty = self.check_expr(
+                            key,
+                            f,
+                            active_tier,
+                            env,
+                            Some(&TypeExpr::Key(table.clone())),
+                            false,
+                        );
+                        if kty != TypeExpr::Key(table.clone()) && kty != TypeExpr::U64 {
+                            self.error(
+                                "KEY_TYPE_MISMATCH",
+                                &f.name,
+                                key.span(),
+                                format!("expected Key<{}>, found {}", table, kty.display()),
+                                vec![],
+                            );
+                        }
+                        self.lookup_table_field(table, field, &f.name, *tspan)
+                    }
+                };
+                let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
+                if vty.is_tainted() && !target_ty.is_tainted() {
+                    self.error(
+                        "INFO_FLOW_TAINTED_SINK",
+                        &f.name,
+                        *span,
+                        format!(
+                            "cannot write Tainted value ({}) into trusted storage ({}) without sanitize(...)",
+                            vty.display(),
+                            target_ty.display()
+                        ),
+                        vec!["wrap untrusted input with `sanitize(...)` before storing".into()],
+                    );
+                } else if !self.type_assignable(&vty, &target_ty) {
+                    self.error(
+                        "TYPE_MISMATCH",
+                        &f.name,
+                        *span,
+                        format!(
+                            "cannot assign {} to target of type {}",
+                            vty.display(),
+                            target_ty.display()
+                        ),
+                        vec![],
+                    );
+                }
+            }
+            Stmt::Return { value, span } => {
+                let rty = match value {
+                    Some(v) => self.check_expr(v, f, active_tier, env, Some(&f.ret_ty), false),
+                    None => TypeExpr::Unit,
+                };
+                if !self.type_assignable(&rty, &f.ret_ty) {
+                    self.error(
+                        "RETURN_TYPE_MISMATCH",
+                        &f.name,
+                        *span,
+                        format!(
+                            "return value type {} is incompatible with function return type {}",
+                            rty.display(),
+                            f.ret_ty.display()
+                        ),
+                        vec![],
+                    );
+                }
+            }
+            Stmt::Fail {
+                err_name,
+                message,
+                span,
+            } => {
+                if !f.fails.contains(err_name) {
+                    self.error(
+                        "UNDECLARED_FAILURE",
+                        &f.name,
+                        *span,
+                        format!(
+                            "function '{}' fails with '{}' which is not declared in `fails {{ ... }}`",
+                            f.name, err_name
+                        ),
+                        vec![format!("add `{}` to `fails {{ {} }}` in function signature", err_name, err_name)],
+                    );
+                }
+                if let Some(m) = message {
+                    self.check_expr(m, f, active_tier, env, Some(&TypeExpr::Str), false);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                let cty = self.check_expr(cond, f, active_tier, env, Some(&TypeExpr::Bool), false);
+                if cty != TypeExpr::Bool {
+                    self.error(
+                        "COND_NOT_BOOL",
+                        &f.name,
+                        cond.span(),
+                        format!("if condition must be bool, found {}", cty.display()),
+                        vec![],
+                    );
+                }
+                let mut then_env = env.clone();
+                self.check_block(then_blk, f, active_tier, &mut then_env, None);
+                if let Some(eb) = else_blk {
+                    let mut else_env = env.clone();
+                    self.check_block(eb, f, active_tier, &mut else_env, None);
+                    // Merge move states: if moved in either non-terminating branch, mark moved
+                    let then_term = block_always_terminates(then_blk);
+                    let else_term = block_always_terminates(eb);
+                    for (k, v) in env.iter_mut() {
+                        let tm = !then_term && then_env.get(k).map(|x| x.moved).unwrap_or(false);
+                        let em = !else_term && else_env.get(k).map(|x| x.moved).unwrap_or(false);
+                        if tm || em || (then_term && else_term) {
+                            v.moved = true;
+                        }
+                    }
+                } else {
+                    let then_term = block_always_terminates(then_blk);
+                    if !then_term {
+                        for (k, v) in env.iter_mut() {
+                            if then_env.get(k).map(|x| x.moved).unwrap_or(false) {
+                                v.moved = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::While {
+                cond,
+                invariants,
+                body,
+                ..
+            } => {
+                let cty = self.check_expr(cond, f, active_tier, env, Some(&TypeExpr::Bool), false);
+                if cty != TypeExpr::Bool {
+                    self.error(
+                        "COND_NOT_BOOL",
+                        &f.name,
+                        cond.span(),
+                        format!("while condition must be bool, found {}", cty.display()),
+                        vec![],
+                    );
+                }
+                for inv in invariants {
+                    self.check_expr(
+                        inv,
+                        f,
+                        active_tier,
+                        &mut env.clone(),
+                        Some(&TypeExpr::Bool),
+                        true,
+                    );
+                }
+                let mut body_env = env.clone();
+                self.check_block(body, f, active_tier, &mut body_env, None);
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let st = self.check_expr(start, f, active_tier, env, Some(&TypeExpr::U64), false);
+                let en = self.check_expr(end, f, active_tier, env, Some(&TypeExpr::U64), false);
+                if !st.is_numeric() || !en.is_numeric() {
+                    self.error(
+                        "TYPE_MISMATCH",
+                        &f.name,
+                        start.span(),
+                        "for range bounds must be numeric".into(),
+                        vec![],
+                    );
+                }
+                let mut body_env = env.clone();
+                body_env.insert(
+                    var.clone(),
+                    VarInfo {
+                        ty: TypeExpr::U64,
+                        mutable: false,
+                        linear: false,
+                        moved: false,
+                        moved_line: None,
+                    },
+                );
+                self.check_block(body, f, active_tier, &mut body_env, None);
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                self.check_expr(expr, f, active_tier, env, None, false);
+            }
+        }
+    }
+
+    fn check_expr(
+        &mut self,
+        expr: &Expr,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        expected: Option<&TypeExpr>,
+        in_contract: bool,
+    ) -> TypeExpr {
+        match expr {
+            Expr::IntLit(v, _) => {
+                if let Some(TypeExpr::U64) = expected {
+                    if *v >= 0 {
+                        return TypeExpr::U64;
+                    }
+                }
+                if let Some(TypeExpr::I64) = expected {
+                    return TypeExpr::I64;
+                }
+                // Default to u64 if >= 0 and fits u64 when expected is not i64
+                if *v >= 0 {
+                    TypeExpr::U64
+                } else {
+                    TypeExpr::I64
+                }
+            }
+            Expr::BoolLit(_, _) => TypeExpr::Bool,
+            Expr::StrLit(_, _) => TypeExpr::Str,
+            Expr::UnitLit(_) => TypeExpr::Unit,
+            Expr::Old(inner, span) => {
+                if !in_contract {
+                    self.error(
+                        "OLD_OUTSIDE_CONTRACT",
+                        &f.name,
+                        *span,
+                        "`old(...)` can only be used inside `ensures` contract clauses".into(),
+                        vec![],
+                    );
+                }
+                self.check_expr(inner, f, active_tier, env, expected, in_contract)
+            }
+            Expr::Hole { name, span } => {
+                self.hole_counter += 1;
+                let id = name
+                    .clone()
+                    .unwrap_or_else(|| format!("hole_{}", self.hole_counter));
+                let exp_ty = expected.cloned().unwrap_or(TypeExpr::Unit);
+                let in_scope = env
+                    .iter()
+                    .filter(|(_, v)| !v.moved)
+                    .map(|(k, v)| {
+                        let m = if v.linear {
+                            "take"
+                        } else if v.mutable {
+                            "mut"
+                        } else {
+                            "read"
+                        };
+                        (k.clone(), m.to_string(), v.ty.display())
+                    })
+                    .collect();
+                let ensures_clauses = f.ensures.iter().map(fmt::format_expr).collect();
+                self.holes.push(TypedHoleInfo {
+                    id,
+                    fn_name: f.name.clone(),
+                    line: span.line,
+                    col: span.col,
+                    expected_type: exp_ty.display(),
+                    available_effects: f.uses.clone(),
+                    in_scope,
+                    ensures_clauses,
+                });
+                exp_ty
+            }
+            Expr::Var(name, span) => {
+                if let Some(info) = env.get(name).cloned() {
+                    if info.moved && !in_contract {
+                        self.error(
+                            "AFFINE_USE_AFTER_MOVE",
+                            &f.name,
+                            *span,
+                            format!(
+                                "use of moved linear value '{}' (previously consumed at line {})",
+                                name,
+                                info.moved_line.unwrap_or(0)
+                            ),
+                            vec![format!(
+                                "linear typestate '{}' can only be consumed once (prevents double-spend / illegal state reuse)",
+                                name
+                            )],
+                        );
+                    }
+                    info.ty
+                } else {
+                    self.error(
+                        "UNKNOWN_VAR",
+                        &f.name,
+                        *span,
+                        format!("undefined variable '{}'", name),
+                        vec![],
+                    );
+                    TypeExpr::Unit
+                }
+            }
+            Expr::Unary {
+                op,
+                expr: inner,
+                span,
+            } => {
+                let ity = self.check_expr(inner, f, active_tier, env, expected, in_contract);
+                match op {
+                    UnaryOp::Not => {
+                        if ity != TypeExpr::Bool {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!("operator '!' expects bool, found {}", ity.display()),
+                                vec![],
+                            );
+                        }
+                        TypeExpr::Bool
+                    }
+                    UnaryOp::Neg => {
+                        if !ity.is_numeric() {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!("unary '-' expects numeric type, found {}", ity.display()),
+                                vec![],
+                            );
+                        }
+                        TypeExpr::I64
+                    }
+                }
+            }
+            Expr::Binary { op, lhs, rhs, span } => {
+                let lty = self.check_expr(lhs, f, active_tier, env, None, in_contract);
+                let rty = self.check_expr(rhs, f, active_tier, env, Some(&lty), in_contract);
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        if !lty.is_numeric() || !rty.is_numeric() {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "arithmetic '{}' requires numeric operands, found {} and {}",
+                                    op.as_str(),
+                                    lty.display(),
+                                    rty.display()
+                                ),
+                                vec![],
+                            );
+                        }
+                        if lty == TypeExpr::I64 || rty == TypeExpr::I64 {
+                            TypeExpr::I64
+                        } else {
+                            TypeExpr::U64
+                        }
+                    }
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        if !lty.is_numeric() || !rty.is_numeric() {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "comparison '{}' requires numeric operands, found {} and {}",
+                                    op.as_str(),
+                                    lty.display(),
+                                    rty.display()
+                                ),
+                                vec![],
+                            );
+                        }
+                        TypeExpr::Bool
+                    }
+                    BinOp::Eq | BinOp::Ne => TypeExpr::Bool,
+                    BinOp::And | BinOp::Or => {
+                        if lty != TypeExpr::Bool || rty != TypeExpr::Bool {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "logical '{}' requires bool operands, found {} and {}",
+                                    op.as_str(),
+                                    lty.display(),
+                                    rty.display()
+                                ),
+                                vec![],
+                            );
+                        }
+                        TypeExpr::Bool
+                    }
+                }
+            }
+            Expr::FieldAccess {
+                expr: inner,
+                field,
+                span,
+            } => {
+                let bty = self.check_expr(inner, f, active_tier, env, None, in_contract);
+                self.lookup_field_type(&bty, field, &f.name, *span)
+            }
+            Expr::TableIndex { table, key, span } => {
+                if !in_contract {
+                    self.check_effect_and_tier_for_table(table, f, active_tier, *span);
+                }
+                let _kty = self.check_expr(
+                    key,
+                    f,
+                    active_tier,
+                    env,
+                    Some(&TypeExpr::Key(table.clone())),
+                    in_contract,
+                );
+                TypeExpr::Named(table.clone())
+            }
+            Expr::StructLit { name, fields, span } => {
+                if let Some(sdef) = self.structs.get(name).cloned() {
+                    for (fname, fexpr) in fields {
+                        if let Some(fd) = sdef.fields.iter().find(|x| &x.name == fname) {
+                            let vty = self.check_expr(
+                                fexpr,
+                                f,
+                                active_tier,
+                                env,
+                                Some(&fd.ty),
+                                in_contract,
+                            );
+                            if !self.type_assignable(&vty, &fd.ty) {
+                                self.error(
+                                    "TYPE_MISMATCH",
+                                    &f.name,
+                                    fexpr.span(),
+                                    format!(
+                                        "field '{}.{}' expects {}, found {}",
+                                        name,
+                                        fname,
+                                        fd.ty.display(),
+                                        vty.display()
+                                    ),
+                                    vec![],
+                                );
+                            }
+                        } else {
+                            self.error(
+                                "UNKNOWN_FIELD",
+                                &f.name,
+                                *span,
+                                format!("struct '{}' has no field '{}'", name, fname),
+                                vec![],
+                            );
+                        }
+                    }
+                    TypeExpr::Named(name.clone())
+                } else {
+                    self.error(
+                        "UNKNOWN_STRUCT",
+                        &f.name,
+                        *span,
+                        format!("undefined struct '{}'", name),
+                        vec![],
+                    );
+                    TypeExpr::Named(name.clone())
+                }
+            }
+            Expr::VariantLit {
+                typestate,
+                variant,
+                fields,
+                span,
+            } => {
+                if let Some(ts) = self.typestates.get(typestate).cloned() {
+                    if let Some(vdef) = ts.variants.iter().find(|v| &v.name == variant) {
+                        for (fname, fexpr) in fields {
+                            if let Some(fd) = vdef.fields.iter().find(|x| &x.name == fname) {
+                                let vty = self.check_expr(
+                                    fexpr,
+                                    f,
+                                    active_tier,
+                                    env,
+                                    Some(&fd.ty),
+                                    in_contract,
+                                );
+                                if !self.type_assignable(&vty, &fd.ty) {
+                                    self.error(
+                                        "TYPE_MISMATCH",
+                                        &f.name,
+                                        fexpr.span(),
+                                        format!(
+                                            "variant '{}.{}' field '{}' expects {}, found {}",
+                                            typestate,
+                                            variant,
+                                            fname,
+                                            fd.ty.display(),
+                                            vty.display()
+                                        ),
+                                        vec![],
+                                    );
+                                }
+                            }
+                        }
+                        // Also mark any typestate param of the same typestate as transitioned/consumed if fields were read from it?
+                        // No, explicit `take` / move handles consumption cleanly; however if constructing a new variant in a fn taking `take p: Payment<Pending>`,
+                        // let's check explicit consumption via `consume(...)` OR direct return / transition!
+                        // Wait: if someone writes `Payment.Settled { receipt: id }` inside `fn settle(take p: Payment<Pending>)`,
+                        // p's fields were read and we transitioned `Payment` to a new state. Let's mark a `take` typestate param as consumed ONLY if it's explicitly moved via `take p` or returned, OR transitioned when constructing a new variant of the same typestate!
+                        // Wait: if we mark it consumed when constructing `Payment.Settled` AND then someone ALSO writes `take p` again later, it catches double-spend!
+                        // Even cleaner: let's ONLY consume a `take` linear variable when passed as `take var` OR returned OR `consume(take var)`. And if a function takes `take p: Payment<Pending>` and reads `p.amount` without ever passing `take p` elsewhere, wait — in `settle(take p: Payment<Pending>)` the function itself consumes `p` by returning `Payment<Settled>`!
+                        // So let's mark `p` as consumed if the user passes `take p` to a callee OR transitions to another variant of the SAME typestate (only once; a second transition of the same typestate checks if another unconsumed token exists or flags double transition!).
+                        for info in env.values_mut() {
+                            if let TypeExpr::Typestate(ref ts_name, ref v_name) = info.ty {
+                                if ts_name == typestate && v_name != variant && !info.moved {
+                                    info.moved = true;
+                                    info.moved_line = Some(span.line);
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        self.error(
+                            "UNKNOWN_VARIANT",
+                            &f.name,
+                            *span,
+                            format!("typestate '{}' has no variant '{}'", typestate, variant),
+                            vec![],
+                        );
+                    }
+                } else {
+                    self.error(
+                        "UNKNOWN_TYPESTATE",
+                        &f.name,
+                        *span,
+                        format!("undefined typestate '{}'", typestate),
+                        vec![],
+                    );
+                }
+                TypeExpr::Typestate(typestate.clone(), variant.clone())
+            }
+            Expr::Call { callee, args, span } => {
+                // Builtin `secret(val)` helper for testing/wrapping Secret values
+                if callee == "secret" && args.len() == 1 {
+                    let inner =
+                        self.check_expr(&args[0].expr, f, active_tier, env, None, in_contract);
+                    return TypeExpr::Secret("owner".into(), Box::new(inner));
+                }
+                if callee == "taint" && args.len() == 1 {
+                    let inner =
+                        self.check_expr(&args[0].expr, f, active_tier, env, None, in_contract);
+                    return TypeExpr::Tainted(Box::new(inner));
+                }
+
+                // MVS Aliasing check across call arguments!
+                let mut mut_roots: BTreeSet<String> = BTreeSet::new();
+                let mut all_roots: BTreeSet<String> = BTreeSet::new();
+                for arg in args {
+                    if let Some(root) = expr_root_var(&arg.expr) {
+                        if arg.mode == ParamMode::Mut {
+                            if mut_roots.contains(&root) || all_roots.contains(&root) {
+                                self.error(
+                                    "MVS_ALIASING_VIOLATION",
+                                    &f.name,
+                                    arg.span,
+                                    format!(
+                                        "mutable aliasing violation: '{}' cannot be passed as `mut` alongside another active borrow in the same call to '{}'",
+                                        root, callee
+                                    ),
+                                    vec!["Mutable Value Semantics enforces exclusive access: pass distinct variables or copy/split first".into()],
+                                );
+                            }
+                            mut_roots.insert(root.clone());
+                        } else if mut_roots.contains(&root) {
+                            self.error(
+                                "MVS_ALIASING_VIOLATION",
+                                &f.name,
+                                arg.span,
+                                format!(
+                                    "mutable aliasing violation: '{}' is borrowed both mutably and immutably in call to '{}'",
+                                    root, callee
+                                ),
+                                vec![],
+                            );
+                        }
+                        all_roots.insert(root);
+                    }
+                }
+
+                if let Some(target_fn) = self.fns.get(callee).cloned() {
+                    // Check Tier boundary!
+                    if active_tier == Tier::Client && target_fn.tier == Tier::Server {
+                        self.error(
+                            "TIER_BOUNDARY_VIOLATION",
+                            &f.name,
+                            *span,
+                            format!(
+                                "@client code cannot directly call @server function '{}'",
+                                callee
+                            ),
+                            vec![format!(
+                                "wrap the call in an explicit RPC boundary: `@server {{ {}(...) }}`",
+                                callee
+                            )],
+                        );
+                    }
+                    // Check Effects propagation
+                    for eff in &target_fn.uses {
+                        if !f.uses.contains(eff) {
+                            self.error(
+                                "UNDECLARED_EFFECT",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "calling '{}' requires effect '{}', which is not declared in '{}'`s `uses {{ ... }}`",
+                                    callee, eff, f.name
+                                ),
+                                vec![format!("add `{}` to `uses {{ ... }}` on function '{}'", eff, f.name)],
+                            );
+                        }
+                    }
+                    // Check Failures propagation
+                    for err in &target_fn.fails {
+                        if !f.fails.contains(err) {
+                            self.error(
+                                "UNDECLARED_FAILURE",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "calling '{}' may fail with '{}', not declared in '{}'`s `fails {{ ... }}`",
+                                    callee, err, f.name
+                                ),
+                                vec![format!("add `{}` to `fails {{ ... }}` on function '{}'", err, f.name)],
+                            );
+                        }
+                    }
+                    // Check argument count, modes, types, and moves
+                    if args.len() != target_fn.params.len() {
+                        self.error(
+                            "ARG_COUNT_MISMATCH",
+                            &f.name,
+                            *span,
+                            format!(
+                                "function '{}' expects {} arguments, got {}",
+                                callee,
+                                target_fn.params.len(),
+                                args.len()
+                            ),
+                            vec![],
+                        );
+                    }
+                    for (arg, param) in args.iter().zip(target_fn.params.iter()) {
+                        if param.mode == ParamMode::Mut && arg.mode != ParamMode::Mut {
+                            self.error(
+                                "MVS_MISSING_MUT",
+                                &f.name,
+                                arg.span,
+                                format!(
+                                    "parameter '{}' of '{}' requires explicit `mut` at call site",
+                                    param.name, callee
+                                ),
+                                vec![format!(
+                                    "pass argument as `mut {}`",
+                                    fmt::format_expr(&arg.expr)
+                                )],
+                            );
+                        }
+                        if param.mode == ParamMode::Take && arg.mode != ParamMode::Take {
+                            self.error(
+                                "AFFINE_MISSING_TAKE",
+                                &f.name,
+                                arg.span,
+                                format!(
+                                    "parameter '{}' of '{}' takes ownership; mark call argument with `take`",
+                                    param.name, callee
+                                ),
+                                vec![format!("pass argument as `take {}`", fmt::format_expr(&arg.expr))],
+                            );
+                        }
+                        let aty = self.check_expr(
+                            &arg.expr,
+                            f,
+                            active_tier,
+                            env,
+                            Some(&param.ty),
+                            in_contract,
+                        );
+                        if aty.is_secret() && !param.ty.is_secret() {
+                            self.error(
+                                "INFO_FLOW_SECRET_LEAK",
+                                &f.name,
+                                arg.span,
+                                format!(
+                                    "cannot pass Secret value ({}) to non-secret parameter '{}' ({})",
+                                    aty.display(),
+                                    param.name,
+                                    param.ty.display()
+                                ),
+                                vec!["use `audit declassify(...)` at an audited boundary if intentional".into()],
+                            );
+                        } else if aty.is_tainted() && !param.ty.is_tainted() {
+                            self.error(
+                                "INFO_FLOW_TAINTED_SINK",
+                                &f.name,
+                                arg.span,
+                                format!(
+                                    "cannot pass Tainted value ({}) to trusted parameter '{}' ({})",
+                                    aty.display(),
+                                    param.name,
+                                    param.ty.display()
+                                ),
+                                vec!["wrap argument with `sanitize(...)` first".into()],
+                            );
+                        } else if !self.type_assignable(&aty, &param.ty) {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                arg.span,
+                                format!(
+                                    "argument for '{}' expects {}, found {}",
+                                    param.name,
+                                    param.ty.display(),
+                                    aty.display()
+                                ),
+                                vec![],
+                            );
+                        }
+                        // Check mutability if passing `mut x`
+                        if arg.mode == ParamMode::Mut {
+                            if let Some(root) = expr_root_var(&arg.expr) {
+                                if let Some(info) = env.get(&root) {
+                                    if !info.mutable {
+                                        self.error(
+                                            "MVS_IMMUTABLE_BORROW_AS_MUT",
+                                            &f.name,
+                                            arg.span,
+                                            format!(
+                                                "cannot pass immutable variable '{}' as `mut`",
+                                                root
+                                            ),
+                                            vec![format!("declare '{}' as `mut`", root)],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        // Record ownership move if `take`
+                        if param.mode == ParamMode::Take || arg.mode == ParamMode::Take {
+                            if let Expr::Var(vname, vspan) = &arg.expr {
+                                if let Some(info) = env.get_mut(vname) {
+                                    info.moved = true;
+                                    info.moved_line = Some(vspan.line);
+                                }
+                            }
+                        }
+                    }
+                    target_fn.ret_ty
+                } else {
+                    self.error(
+                        "UNKNOWN_FUNCTION",
+                        &f.name,
+                        *span,
+                        format!("undefined function '{}'", callee),
+                        vec![],
+                    );
+                    TypeExpr::Unit
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                span,
+            } => {
+                // Built-in system effects & table operations!
+                match receiver.as_str() {
+                    "Clock" => {
+                        self.require_effect("Clock", f, *span);
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        TypeExpr::U64
+                    }
+                    "Rand" => {
+                        self.require_effect("Rand", f, *span);
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        TypeExpr::U64
+                    }
+                    "Console" | "AuditLog" => {
+                        self.require_effect(receiver, f, *span);
+                        for a in args {
+                            let aty =
+                                self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                            if aty.is_secret() {
+                                self.error(
+                                    "INFO_FLOW_SECRET_LEAK",
+                                    &f.name,
+                                    a.span,
+                                    format!(
+                                        "information-flow policy violation: cannot emit Secret value ({}) to sink '{}.{}'",
+                                        aty.display(),
+                                        receiver,
+                                        method
+                                    ),
+                                    vec![
+                                        "remove secret field from log/console call".into(),
+                                        "or wrap with `audit declassify(...)` if explicitly audited".into(),
+                                    ],
+                                );
+                            }
+                            if receiver == "AuditLog" && aty.is_tainted() {
+                                self.error(
+                                    "INFO_FLOW_TAINTED_SINK",
+                                    &f.name,
+                                    a.span,
+                                    format!(
+                                        "cannot write Tainted value ({}) to AuditLog without sanitize(...)",
+                                        aty.display()
+                                    ),
+                                    vec!["wrap untrusted input with `sanitize(...)`".into()],
+                                );
+                            }
+                        }
+                        if receiver == "AuditLog" {
+                            TypeExpr::U64
+                        } else {
+                            TypeExpr::Unit
+                        }
+                    }
+                    other => {
+                        if self.tables.contains_key(other) {
+                            self.check_effect_and_tier_for_table(other, f, active_tier, *span);
+                            let is_col_op =
+                                matches!(method.as_str(), "sum" | "add_all" | "map_gpu");
+                            for (aidx, a) in args.iter().enumerate() {
+                                if is_col_op && aidx == 0 {
+                                    if let Expr::Var(col_name, cspan) = &a.expr {
+                                        let _ = self
+                                            .lookup_table_field(other, col_name, &f.name, *cspan);
+                                        continue;
+                                    }
+                                }
+                                let aty = self.check_expr(
+                                    &a.expr,
+                                    f,
+                                    active_tier,
+                                    env,
+                                    None,
+                                    in_contract,
+                                );
+                                if aty.is_tainted() {
+                                    self.error(
+                                        "INFO_FLOW_TAINTED_SINK",
+                                        &f.name,
+                                        a.span,
+                                        format!(
+                                            "cannot pass Tainted value ({}) into table '{}.{}'",
+                                            aty.display(),
+                                            other,
+                                            method
+                                        ),
+                                        vec!["sanitize untrusted input first".into()],
+                                    );
+                                }
+                            }
+                            match method.as_str() {
+                                "insert" => TypeExpr::Key(other.into()),
+                                "len" | "sum" => TypeExpr::U64,
+                                "exists" => TypeExpr::Bool,
+                                "reserve" | "fill_seq" | "add_all" | "map_gpu" => TypeExpr::Unit,
+                                _ => TypeExpr::Unit,
+                            }
+                        } else {
+                            self.error(
+                                "UNKNOWN_RECEIVER",
+                                &f.name,
+                                *span,
+                                format!("unknown effect or table '{}.{}'", other, method),
+                                vec![],
+                            );
+                            TypeExpr::Unit
+                        }
+                    }
+                }
+            }
+            Expr::Declassify { expr: inner, .. } => {
+                let ity = self.check_expr(inner, f, active_tier, env, None, in_contract);
+                match ity {
+                    TypeExpr::Secret(_, t) => *t,
+                    other => other,
+                }
+            }
+            Expr::Sanitize { expr: inner, .. } => {
+                let ity = self.check_expr(inner, f, active_tier, env, None, in_contract);
+                match ity {
+                    TypeExpr::Tainted(t) => *t,
+                    other => other,
+                }
+            }
+            Expr::TierRpc { tier, body, span } => {
+                let rty = self.check_block(body, f, *tier, &mut env.clone(), expected);
+                if active_tier == Tier::Client && *tier == Tier::Server && rty.is_secret() {
+                    self.error(
+                        "TIER_SECRET_CROSSING",
+                        &f.name,
+                        *span,
+                        format!(
+                            "@server RPC boundary cannot return Secret value ({}) to @client without `audit declassify(...)`",
+                            rty.display()
+                        ),
+                        vec!["return a non-secret projection or explicitly call `audit declassify(...)`".into()],
+                    );
+                }
+                rty
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let sty = self.check_expr(scrutinee, f, active_tier, env, None, in_contract);
+                let mut arm_ty = None;
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    if let Pattern::Variant {
+                        typestate,
+                        variant,
+                        bind: Some(bname),
+                    } = &arm.pattern
+                    {
+                        arm_env.insert(
+                            bname.clone(),
+                            VarInfo {
+                                ty: TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                                mutable: false,
+                                linear: false,
+                                moved: false,
+                                moved_line: None,
+                            },
+                        );
+                    }
+                    let _ = &sty;
+                    let t = self.check_expr(
+                        &arm.body,
+                        f,
+                        active_tier,
+                        &mut arm_env,
+                        expected,
+                        in_contract,
+                    );
+                    if arm_ty.is_none() {
+                        arm_ty = Some(t);
+                    }
+                }
+                arm_ty.unwrap_or(TypeExpr::Unit)
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                let cty = self.check_expr(
+                    cond,
+                    f,
+                    active_tier,
+                    env,
+                    Some(&TypeExpr::Bool),
+                    in_contract,
+                );
+                if cty != TypeExpr::Bool {
+                    self.error(
+                        "COND_NOT_BOOL",
+                        &f.name,
+                        cond.span(),
+                        format!("if condition must be bool, found {}", cty.display()),
+                        vec![],
+                    );
+                }
+                let t1 = self.check_block(then_blk, f, active_tier, &mut env.clone(), expected);
+                let _t2 = self.check_block(else_blk, f, active_tier, &mut env.clone(), expected);
+                t1
+            }
+        }
+    }
+
+    fn require_effect(&mut self, eff: &str, f: &FnDef, span: Span) {
+        if !f.uses.iter().any(|u| u == eff) {
+            self.error(
+                "UNDECLARED_EFFECT",
+                &f.name,
+                span,
+                format!(
+                    "function '{}' uses capability '{}' which is not declared in `uses {{ ... }}`",
+                    f.name, eff
+                ),
+                vec![format!(
+                    "add `{}` to `uses {{ {} }}` on function '{}'",
+                    eff, eff, f.name
+                )],
+            );
+        }
+    }
+
+    fn check_effect_and_tier_for_table(
+        &mut self,
+        table: &str,
+        f: &FnDef,
+        active_tier: Tier,
+        span: Span,
+    ) {
+        self.require_effect(table, f, span);
+        if let Some(tdef) = self.tables.get(table).cloned() {
+            if active_tier == Tier::Client && tdef.tier == Tier::Server {
+                self.error(
+                    "TIER_BOUNDARY_VIOLATION",
+                    &f.name,
+                    span,
+                    format!(
+                        "@client code cannot directly access @server table '{}'",
+                        table
+                    ),
+                    vec![format!(
+                        "access '{}' inside an explicit `@server {{ ... }}` RPC boundary",
+                        table
+                    )],
+                );
+            }
+        }
+    }
+
+    fn lookup_table_field(&mut self, table: &str, field: &str, sym: &str, span: Span) -> TypeExpr {
+        if let Some(tdef) = self.tables.get(table) {
+            if let Some(fd) = tdef.fields.iter().find(|x| x.name == field) {
+                return fd.ty.clone();
+            }
+            self.error(
+                "UNKNOWN_FIELD",
+                sym,
+                span,
+                format!("table '{}' has no column '{}'", table, field),
+                vec![],
+            );
+        } else {
+            self.error(
+                "UNKNOWN_TABLE",
+                sym,
+                span,
+                format!("undefined table '{}'", table),
+                vec![],
+            );
+        }
+        TypeExpr::Unit
+    }
+
+    fn lookup_field_type(
+        &mut self,
+        base: &TypeExpr,
+        field: &str,
+        sym: &str,
+        span: Span,
+    ) -> TypeExpr {
+        match base {
+            TypeExpr::Named(name) => {
+                if let Some(s) = self.structs.get(name) {
+                    if let Some(fd) = s.fields.iter().find(|x| x.name == field) {
+                        return fd.ty.clone();
+                    }
+                }
+                if let Some(t) = self.tables.get(name) {
+                    if let Some(fd) = t.fields.iter().find(|x| x.name == field) {
+                        return fd.ty.clone();
+                    }
+                }
+                self.error(
+                    "UNKNOWN_FIELD",
+                    sym,
+                    span,
+                    format!("type '{}' has no field '{}'", name, field),
+                    vec![],
+                );
+                TypeExpr::Unit
+            }
+            TypeExpr::Typestate(ts, variant) => {
+                if let Some(tdef) = self.typestates.get(ts) {
+                    if let Some(v) = tdef.variants.iter().find(|x| &x.name == variant) {
+                        if let Some(fd) = v.fields.iter().find(|x| x.name == field) {
+                            return fd.ty.clone();
+                        }
+                    }
+                }
+                self.error(
+                    "UNKNOWN_FIELD",
+                    sym,
+                    span,
+                    format!("typestate '{}<{}>' has no field '{}'", ts, variant, field),
+                    vec![],
+                );
+                TypeExpr::Unit
+            }
+            _ => {
+                self.error(
+                    "UNKNOWN_FIELD",
+                    sym,
+                    span,
+                    format!("cannot access field '{}' on type {}", field, base.display()),
+                    vec![],
+                );
+                TypeExpr::Unit
+            }
+        }
+    }
+
+    fn type_assignable(&self, got: &TypeExpr, expected: &TypeExpr) -> bool {
+        if got == expected {
+            return true;
+        }
+        if let TypeExpr::Union(alts) = expected {
+            return alts.iter().any(|a| self.type_assignable(got, a));
+        }
+        // Allow numeric literal flexibility between u64 and i64 only if not secret/tainted
+        matches!((got, expected), (TypeExpr::U64, TypeExpr::I64))
+    }
+}
+
+fn expr_root_var(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Var(n, _) => Some(n.clone()),
+        Expr::FieldAccess { expr, .. } => expr_root_var(expr),
+        _ => None,
+    }
+}
+
+fn block_always_terminates(b: &Block) -> bool {
+    for s in &b.stmts {
+        match s {
+            Stmt::Return { .. } | Stmt::Fail { .. } => return true,
+            Stmt::If {
+                then_blk,
+                else_blk: Some(eb),
+                ..
+            } if block_always_terminates(then_blk) && block_always_terminates(eb) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}

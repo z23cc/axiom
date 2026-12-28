@@ -1,0 +1,578 @@
+use crate::ast::*;
+use crate::autofix::{auto_fix_source, render_autofix_json};
+use crate::check::{check_module, CheckResult, Diagnostic, TypedHoleInfo};
+use crate::csg::{ContextSlice, SemanticGraph};
+use crate::fmt;
+use crate::json;
+use crate::parser::parse_module;
+use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
+use crate::sim::{simulate_module, FnSimReport};
+use crate::smt::{verify_module, FnVerification, VerifyStatus};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+
+#[derive(Debug, Clone)]
+pub struct FullCheckReport {
+    pub module_name: String,
+    pub csg: SemanticGraph,
+    pub tier0: CheckResult,
+    pub tier1: Vec<FnVerification>,
+}
+
+pub fn analyze_source(src: &str) -> Result<FullCheckReport, String> {
+    let m = parse_module(src).map_err(|e| {
+        format!(
+            "parse error at {}:{}: {}",
+            e.span.line, e.span.col, e.message
+        )
+    })?;
+    Ok(analyze_module(&m))
+}
+
+pub fn analyze_module(m: &Module) -> FullCheckReport {
+    let csg = SemanticGraph::build(m);
+    let tier0 = check_module(m);
+    let tier1 = if !tier0.has_errors() {
+        verify_module(m)
+    } else {
+        Vec::new()
+    };
+    FullCheckReport {
+        module_name: m.name.clone(),
+        csg,
+        tier0,
+        tier1,
+    }
+}
+
+pub fn render_check_json(report: &FullCheckReport) -> String {
+    let diags: Vec<String> = report.tier0.diagnostics.iter().map(diag_to_json).collect();
+    let holes: Vec<String> = report.tier0.holes.iter().map(hole_to_json).collect();
+    let verifs: Vec<String> = report
+        .tier1
+        .iter()
+        .map(|v| {
+            let hash = report
+                .csg
+                .nodes
+                .get(&v.fn_name)
+                .map(|n| n.hash.as_str())
+                .unwrap_or("#00000000");
+            verif_to_json(&report.module_name, v, hash)
+        })
+        .collect();
+    let symbols: Vec<String> = report
+        .csg
+        .nodes
+        .values()
+        .map(|n| {
+            format!(
+                "{{\"name\": {}, \"kind\": {}, \"hash\": {}, \"deps\": {}}}",
+                json::esc(&n.name),
+                json::esc(&n.kind),
+                json::esc(&n.hash),
+                json::str_array(&n.deps)
+            )
+        })
+        .collect();
+
+    let status = if report.tier0.has_errors() {
+        "TIER0_ERROR"
+    } else if report
+        .tier1
+        .iter()
+        .any(|v| v.status == VerifyStatus::ProofFailed)
+    {
+        "PROOF_FAILED"
+    } else if !report.tier0.holes.is_empty() {
+        "HAS_HOLES"
+    } else {
+        "OK"
+    };
+
+    format!(
+        "{{\n  \"module\": {},\n  \"status\": {},\n  \"symbols\": {},\n  \"tier0_diagnostics\": {},\n  \"typed_holes\": {},\n  \"tier1_verifications\": {}\n}}",
+        json::esc(&report.module_name),
+        json::esc(status),
+        json::raw_array(&symbols),
+        json::raw_array(&diags),
+        json::raw_array(&holes),
+        json::raw_array(&verifs)
+    )
+}
+
+pub fn render_check_human(report: &FullCheckReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "=== Axiom Check: module `{}` ===\n",
+        report.module_name
+    ));
+    out.push_str(&format!(
+        "Semantic Graph: {} content-addressed symbols\n",
+        report.csg.nodes.len()
+    ));
+
+    if !report.tier0.diagnostics.is_empty() {
+        out.push_str("\n[Tier 0 Static Safety Errors]\n");
+        for d in &report.tier0.diagnostics {
+            out.push_str(&format!(
+                "  ✗ [{}] {}:{}: {} — {}\n",
+                d.code, d.line, d.col, d.symbol, d.message
+            ));
+            for s in &d.suggestions {
+                out.push_str(&format!("      hint: {}\n", s));
+            }
+        }
+    } else {
+        out.push_str("  ✓ Tier 0 Safety (MVS Ownership, Effects, Info-Flow, Tiers): PASSED\n");
+    }
+
+    if !report.tier0.holes.is_empty() {
+        out.push_str("\n[Typed Holes for AI Completion]\n");
+        for h in &report.tier0.holes {
+            out.push_str(&format!(
+                "  ?{} in `{}` ({}:{}) -> expects `{}` | uses: [{}]\n",
+                h.id,
+                h.fn_name,
+                h.line,
+                h.col,
+                h.expected_type,
+                h.available_effects.join(", ")
+            ));
+        }
+    }
+
+    if !report.tier1.is_empty() {
+        out.push_str("\n[Tier 1 Z3 Formal Verification]\n");
+        for v in &report.tier1 {
+            let hash = report
+                .csg
+                .nodes
+                .get(&v.fn_name)
+                .map(|n| n.hash.as_str())
+                .unwrap_or("");
+            out.push_str(&format!(
+                "  {}  {}{} ({}/{} obligations proven)\n",
+                v.status.badge(),
+                v.fn_name,
+                hash,
+                v.obligations_proven,
+                v.obligations_checked
+            ));
+            if let Some(ref note) = v.note {
+                out.push_str(&format!("      note: {}\n", note));
+            }
+            if let Some(ref ce) = v.counterexample {
+                out.push_str(&format!("      violated: {}\n", ce.violated_clause));
+                out.push_str(&format!("      fault:    {}\n", ce.fault));
+                out.push_str("      minimal_counterexample:\n");
+                for (k, val) in &ce.values {
+                    out.push_str(&format!("        {} = {}\n", k, val));
+                }
+                for s in &ce.suggested_constraints {
+                    out.push_str(&format!("      fix:      {}\n", s));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn render_slice_json(slice: &ContextSlice) -> String {
+    let syms: Vec<String> = slice
+        .included_symbols
+        .iter()
+        .map(|(n, h, r)| {
+            format!(
+                "{{\"name\": {}, \"hash\": {}, \"role\": {}}}",
+                json::esc(n),
+                json::esc(h),
+                json::esc(r)
+            )
+        })
+        .collect();
+    format!(
+        "{{\n  \"target\": {},\n  \"target_hash\": {},\n  \"estimated_tokens\": {},\n  \"budget_tokens\": {},\n  \"included_symbols\": {},\n  \"slice_source\": {}\n}}",
+        json::esc(&slice.target),
+        json::esc(&slice.target_hash),
+        slice.estimated_tokens,
+        slice.budget_tokens,
+        json::raw_array(&syms),
+        json::esc(&slice.slice_source)
+    )
+}
+
+pub fn render_holes_json(holes: &[TypedHoleInfo]) -> String {
+    let items: Vec<String> = holes.iter().map(hole_to_json).collect();
+    format!("{{\n  \"typed_holes\": {}\n}}", json::raw_array(&items))
+}
+
+pub fn render_sim_json(reports: &[FnSimReport]) -> String {
+    let items: Vec<String> = reports.iter().map(sim_to_json).collect();
+    format!(
+        "{{\n  \"tier2_simulations\": {}\n}}",
+        json::raw_array(&items)
+    )
+}
+
+pub fn render_sim_human(reports: &[FnSimReport]) -> String {
+    let mut out = String::from("=== Axiom Tier 2 Deterministic Virtual World Simulation ===\n");
+    if reports.is_empty() {
+        out.push_str("  (no contract-bearing functions to simulate)\n");
+        return out;
+    }
+    for r in reports {
+        match r.status.as_str() {
+            "SIM_VERIFIED" => {
+                out.push_str(&format!(
+                    "  ◉ Sim-Verified  {} ({} valid cases across {} deterministic seeds, 0 faults)\n",
+                    r.fn_name, r.valid_cases_run, r.seeds_tested
+                ));
+            }
+            "SIM_FAILED" => {
+                out.push_str(&format!(
+                    "  ✗ Sim-Failed    {} (seed #{})\n",
+                    r.fn_name, r.seeds_tested
+                ));
+                if let Some(ref f) = r.failure {
+                    out.push_str(&format!("      replay: {}\n", f.replay_seed));
+                    out.push_str(&format!("      fault:  {}\n", f.fault));
+                    out.push_str("      shrunk_counterexample:\n");
+                    for (k, v) in &f.shrunk_inputs {
+                        out.push_str(&format!("        {} = {}\n", k, v));
+                    }
+                }
+            }
+            _ => {
+                out.push_str(&format!(
+                    "  ○ Skipped       {} (no generated sample satisfied requires in {} seeds)\n",
+                    r.fn_name, r.seeds_tested
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 5% Human Audit Manifest: exposes ONLY Axioms (Policies, Typestates, Capabilities, Contracts, Proof Badges)
+pub fn render_audit_manifest(src: &str, as_json: bool) -> Result<String, String> {
+    let m = parse_module(src).map_err(|e| {
+        format!(
+            "parse error at {}:{}: {}",
+            e.span.line, e.span.col, e.message
+        )
+    })?;
+    let csg = SemanticGraph::build(&m);
+    let tier0 = check_module(&m);
+    let tier1 = if !tier0.has_errors() {
+        verify_module(&m)
+    } else {
+        Vec::new()
+    };
+    let verif_map: BTreeMap<String, &FnVerification> =
+        tier1.iter().map(|v| (v.fn_name.clone(), v)).collect();
+
+    if as_json {
+        let mut entries = Vec::new();
+        for item in &m.items {
+            if let Item::Fn(f) = item {
+                let hash = csg
+                    .nodes
+                    .get(&f.name)
+                    .map(|n| n.hash.as_str())
+                    .unwrap_or("");
+                let badge = verif_map
+                    .get(&f.name)
+                    .map(|v| v.status.as_str())
+                    .unwrap_or("UNCHECKED");
+                let reqs: Vec<String> = f.requires.iter().map(fmt::format_expr).collect();
+                let ens: Vec<String> = f.ensures.iter().map(fmt::format_expr).collect();
+                entries.push(format!(
+                    "{{\"fn\": {}, \"hash\": {}, \"tier\": {}, \"uses\": {}, \"fails\": {}, \"requires\": {}, \"ensures\": {}, \"verification\": {}}}",
+                    json::esc(&f.name),
+                    json::esc(hash),
+                    json::esc(f.tier.as_str()),
+                    json::str_array(&f.uses),
+                    json::str_array(&f.fails),
+                    json::str_array(&reqs),
+                    json::str_array(&ens),
+                    json::esc(badge)
+                ));
+            }
+        }
+        return Ok(format!(
+            "{{\n  \"module\": {},\n  \"tier0_clean\": {},\n  \"audit_manifest\": {}\n}}",
+            json::esc(&m.name),
+            !tier0.has_errors(),
+            json::raw_array(&entries)
+        ));
+    }
+
+    let mut out = format!(
+        "=== Axiom 5% Human Audit Manifest: module `{}` ===\n",
+        m.name
+    );
+    out.push_str(
+        "(Implementation bodies hidden — review only Axioms, Policies, Effects & Proof Badges)\n\n",
+    );
+
+    for item in &m.items {
+        match item {
+            Item::Table(t) => {
+                out.push_str(&format!("[Table] {}\n", fmt::format_item(item)));
+                let _ = t;
+            }
+            Item::Typestate(_) => {
+                out.push_str(&format!("[Typestate] {}\n", fmt::format_item(item)));
+            }
+            Item::Fn(f) => {
+                let hash = csg
+                    .nodes
+                    .get(&f.name)
+                    .map(|n| n.hash.as_str())
+                    .unwrap_or("");
+                let badge = verif_map
+                    .get(&f.name)
+                    .map(|v| v.status.badge())
+                    .unwrap_or("○ Unchecked");
+                out.push_str(&format!(
+                    "\n[{}] {}{}\n{}\n",
+                    badge,
+                    f.name,
+                    hash,
+                    fmt::format_fn_signature(f)
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn diag_to_json(d: &Diagnostic) -> String {
+    format!(
+        "{{\"code\": {}, \"severity\": {}, \"symbol\": {}, \"line\": {}, \"col\": {}, \"message\": {}, \"suggestions\": {}}}",
+        json::esc(&d.code),
+        json::esc(&d.severity),
+        json::esc(&d.symbol),
+        d.line,
+        d.col,
+        json::esc(&d.message),
+        json::str_array(&d.suggestions)
+    )
+}
+
+fn hole_to_json(h: &TypedHoleInfo) -> String {
+    let scope: Vec<String> = h
+        .in_scope
+        .iter()
+        .map(|(n, m, t)| {
+            format!(
+                "{{\"name\": {}, \"mode\": {}, \"type\": {}}}",
+                json::esc(n),
+                json::esc(m),
+                json::esc(t)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"id\": {}, \"fn\": {}, \"line\": {}, \"col\": {}, \"expected_type\": {}, \"available_effects\": {}, \"in_scope\": {}, \"ensures_constraints\": {}}}",
+        json::esc(&h.id),
+        json::esc(&h.fn_name),
+        h.line,
+        h.col,
+        json::esc(&h.expected_type),
+        json::str_array(&h.available_effects),
+        json::raw_array(&scope),
+        json::str_array(&h.ensures_clauses)
+    )
+}
+
+fn verif_to_json(module: &str, v: &FnVerification, hash: &str) -> String {
+    let sym = format!("{}.{}{}", module, v.fn_name, hash);
+    let ce_json = match &v.counterexample {
+        Some(ce) => {
+            let kvs: Vec<String> = ce
+                .values
+                .iter()
+                .map(|(k, val)| format!("{}: {}", json::esc(k), json::esc(val)))
+                .collect();
+            format!(
+                "{{\"violated_clause\": {}, \"fault\": {}, \"minimal_counterexample\": {{{}}}, \"suggested_constraints\": {}}}",
+                json::esc(&ce.violated_clause),
+                json::esc(&ce.fault),
+                kvs.join(", "),
+                json::str_array(&ce.suggested_constraints)
+            )
+        }
+        None => "null".into(),
+    };
+    format!(
+        "{{\"symbol\": {}, \"status\": {}, \"tier\": \"SMT_T1\", \"obligations_proven\": {}, \"obligations_checked\": {}, \"counterexample\": {}}}",
+        json::esc(&sym),
+        json::esc(v.status.as_str()),
+        v.obligations_proven,
+        v.obligations_checked,
+        ce_json
+    )
+}
+
+fn sim_to_json(r: &FnSimReport) -> String {
+    let fail_json = match &r.failure {
+        Some(f) => {
+            let shrunk: Vec<String> = f
+                .shrunk_inputs
+                .iter()
+                .map(|(k, v)| format!("{}: {}", json::esc(k), json::esc(v)))
+                .collect();
+            format!(
+                "{{\"replay_seed\": {}, \"fault\": {}, \"shrunk_inputs\": {{{}}}}}",
+                json::esc(&f.replay_seed),
+                json::esc(&f.fault),
+                shrunk.join(", ")
+            )
+        }
+        None => "null".into(),
+    };
+    format!(
+        "{{\"fn\": {}, \"status\": {}, \"seeds_tested\": {}, \"valid_cases_run\": {}, \"failure\": {}}}",
+        json::esc(&r.fn_name),
+        json::esc(&r.status),
+        r.seeds_tested,
+        r.valid_cases_run,
+        fail_json
+    )
+}
+
+/// Native MCP JSON-RPC 2.0 stdio server for AI Coding Agents!
+pub fn run_mcp_stdio_server() {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id = extract_json_raw_field(trimmed, "id").unwrap_or_else(|| "null".into());
+        let method = extract_json_string_field(trimmed, "method").unwrap_or_default();
+
+        let response = match method.as_str() {
+            "initialize" => Some(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"axiomd\",\"version\":\"0.1.0\"}}}}}}",
+                id
+            )),
+            "notifications/initialized" => None,
+            "tools/list" => Some(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 Z3 formal proofs and return structured counterexamples & typed holes\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Automatically repair missing effects/failures, synthesize Z3 overflow guards, and synthesize typed holes to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole or replace_body) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"fn_name\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay and input shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}}]}}}}",
+                id
+            )),
+            "tools/call" => {
+                let tool_name = extract_json_string_field(trimmed, "name").unwrap_or_default();
+                let source = extract_json_string_field(trimmed, "source").unwrap_or_default();
+                let result_text = match tool_name.as_str() {
+                    "axiom_check" => match analyze_source(&source) {
+                        Ok(r) => render_check_json(&r),
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                    },
+                    "axiom_fix" => match auto_fix_source(&source) {
+                        Ok(r) => render_autofix_json(&r),
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                    },
+                    "axiom_slice" => {
+                        let sym = extract_json_string_field(trimmed, "symbol").unwrap_or_default();
+                        match parse_module(&source) {
+                            Ok(m) => {
+                                let csg = SemanticGraph::build(&m);
+                                match csg.slice(&sym, 600) {
+                                    Some(s) => render_slice_json(&s),
+                                    None => format!("{{\"error\": \"symbol not found: {}\"}}", sym),
+                                }
+                            }
+                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
+                        }
+                    }
+                    "axiom_patch" => {
+                        let fn_name = extract_json_string_field(trimmed, "fn_name").unwrap_or_default();
+                        let op_str = extract_json_string_field(trimmed, "op").unwrap_or_else(|| "fill_hole".into());
+                        let code = extract_json_string_field(trimmed, "code").unwrap_or_default();
+                        let op = if op_str == "replace_body" {
+                            PatchOp::ReplaceBody { fn_name, body_src: code }
+                        } else {
+                            let hole_id = extract_json_string_field(trimmed, "hole_id").unwrap_or_else(|| "*".into());
+                            PatchOp::FillHole { fn_name, hole_id, expr_src: code }
+                        };
+                        match apply_transactional_patch(&source, &op) {
+                            Ok(outcome) => render_patch_json(&outcome),
+                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                        }
+                    }
+                    "axiom_sim" => match parse_module(&source) {
+                        Ok(m) => render_sim_json(&simulate_module(&m, 200, None)),
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
+                    },
+                    "axiom_audit" => match render_audit_manifest(&source, true) {
+                        Ok(s) => s,
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                    },
+                    other => format!("{{\"error\": \"unknown tool {}\"}}", other),
+                };
+                Some(format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
+                    id,
+                    json::esc(&result_text)
+                ))
+            }
+            _ => Some(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}",
+                id
+            )),
+        };
+
+        if let Some(resp) = response {
+            let _ = writeln!(stdout, "{}", resp);
+            let _ = stdout.flush();
+        }
+    }
+}
+
+fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let idx = raw.find(&needle)?;
+    let rest = &raw[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                o => out.push(o),
+            },
+            o => out.push(o),
+        }
+    }
+    None
+}
+
+fn extract_json_raw_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let idx = raw.find(&needle)?;
+    let rest = &raw[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if after.starts_with('"') {
+        return extract_json_string_field(raw, key).map(|s| json::esc(&s));
+    }
+    let end = after.find([',', '}', ' ', '\n']).unwrap_or(after.len());
+    Some(after[..end].to_string())
+}

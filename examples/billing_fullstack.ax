@@ -1,0 +1,80 @@
+module billing_fullstack
+
+@server durable table Accounts {
+    owner: u64,
+    balance: u64,
+    ssn_last4: Secret<owner, str>,
+}
+
+typestate Payment {
+    Pending { from: Key<Accounts>, to: Key<Accounts>, amount: u64 },
+    Settled { receipt: u64 },
+    Rejected { reason: str },
+}
+
+@server
+fn settle(
+    take p: Payment<Pending>,
+    actor_id: u64,
+) -> Payment<Settled> | Payment<Rejected>
+    uses { Accounts, Clock, AuditLog }
+    requires {
+        p.amount > 0,
+        p.from != p.to,
+        Accounts[p.from].owner == actor_id,
+    }
+    ensures |result| {
+        Accounts[p.from].balance + Accounts[p.to].balance
+            == old(Accounts[p.from].balance + Accounts[p.to].balance),
+        match result {
+            Payment<Settled> => Accounts[p.from].balance == old(Accounts[p.from].balance) - p.amount,
+            Payment<Rejected> => Accounts[p.from].balance == old(Accounts[p.from].balance),
+        },
+    }
+{
+    if Accounts[p.from].balance < p.amount {
+        return Payment.Rejected { reason: "insufficient_funds" };
+    }
+    if Accounts[p.to].balance > 18446744073709551615 - p.amount {
+        return Payment.Rejected { reason: "balance_overflow_guard" };
+    }
+    Accounts[p.from].balance -= p.amount;
+    Accounts[p.to].balance += p.amount;
+    let ts = Clock.now();
+    let receipt_id = AuditLog.record(p.from, p.to, p.amount, ts);
+    Payment.Settled { receipt: receipt_id }
+}
+
+@server
+fn transfer_rpc(from: Key<Accounts>, to: Key<Accounts>, amount: u64, actor_id: u64) -> u64
+    uses { Accounts, Clock, AuditLog }
+{
+    let p = Payment.Pending { from: from, to: to, amount: amount };
+    let _res = settle(take p, actor_id);
+    Accounts[to].balance
+}
+
+@client reactive
+fn render_balance(acct: Key<Accounts>) -> u64
+    uses { Accounts }
+{
+    @server { Accounts[acct].balance }
+}
+
+@client
+fn projected_balance(acct: Key<Accounts>, bonus: u64) -> u64
+    uses { Accounts }
+{
+    let cur = @server { Accounts[acct].balance };
+    cur + bonus
+}
+
+fn main() -> u64
+    uses { Accounts, Clock, AuditLog }
+{
+    let alice = Accounts.insert(1, 500, secret("4242"));
+    let bob = Accounts.insert(2, 100, secret("9876"));
+    let p = Payment.Pending { from: alice, to: bob, amount: 150 };
+    let _res = settle(take p, 1);
+    Accounts[bob].balance
+}
