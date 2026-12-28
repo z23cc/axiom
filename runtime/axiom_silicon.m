@@ -30,6 +30,100 @@ static size_t align_page(size_t bytes) {
     return (bytes + AXIOM_PAGE - 1) & ~(AXIOM_PAGE - 1);
 }
 
+// === v1.8 Deterministic O(1) Scoped Bump Arena (`arena { ... }`) ===
+typedef struct AxArenaSlab {
+    uint8_t* raw;
+    uint8_t* base;
+    size_t cap;
+    size_t off;
+    struct AxArenaSlab* next;
+} AxArenaSlab;
+
+typedef struct AxArenaFrame {
+    AxArenaSlab* head;
+    struct AxArenaFrame* prev;
+} AxArenaFrame;
+
+static __thread AxArenaFrame* tl_arena = NULL;
+static __thread AxArenaSlab* tl_arena_slab_cache = NULL;
+static uint64_t g_arena_freed_bytes = 0;
+
+static AxArenaSlab* ax_arena_new_slab(size_t min_cap) {
+    size_t cap = min_cap > (4 * 1024 * 1024) ? align_page(min_cap) : (4 * 1024 * 1024);
+    if (cap == (4 * 1024 * 1024) && tl_arena_slab_cache != NULL) {
+        AxArenaSlab* s = tl_arena_slab_cache;
+        tl_arena_slab_cache = NULL;
+        s->off = 0;
+        s->next = NULL;
+        return s;
+    }
+    AxArenaSlab* s = (AxArenaSlab*)calloc(1, sizeof(AxArenaSlab));
+    if (!s) return NULL;
+    s->raw = (uint8_t*)malloc(cap + AXIOM_PAGE);
+    if (!s->raw) { free(s); return NULL; }
+    uintptr_t p = (uintptr_t)s->raw;
+    uintptr_t aligned = (p + AXIOM_PAGE - 1) & ~(uintptr_t)(AXIOM_PAGE - 1);
+    s->base = (uint8_t*)aligned;
+    s->cap = cap;
+    s->off = 0;
+    s->next = NULL;
+    return s;
+}
+
+static void* ax_arena_alloc_aligned(size_t bytes, size_t align) {
+    if (!tl_arena) return NULL;
+    if (align < 8) align = 8;
+    AxArenaSlab* s = tl_arena->head;
+    size_t aligned_off = (s->off + align - 1) & ~(align - 1);
+    if (aligned_off + bytes > s->cap) {
+        AxArenaSlab* ns = ax_arena_new_slab(bytes + align);
+        if (!ns) return NULL;
+        ns->next = s;
+        tl_arena->head = ns;
+        s = ns;
+        aligned_off = 0;
+    }
+    void* out = s->base + aligned_off;
+    s->off = aligned_off + bytes;
+    memset(out, 0, bytes);
+    return out;
+}
+
+void axiom_arena_enter(void) {
+    AxArenaFrame* f = (AxArenaFrame*)malloc(sizeof(AxArenaFrame));
+    if (!f) return;
+    f->head = ax_arena_new_slab(4 * 1024 * 1024);
+    f->prev = tl_arena;
+    tl_arena = f;
+}
+
+void axiom_arena_exit(void) {
+    if (!tl_arena) return;
+    AxArenaFrame* f = tl_arena;
+    tl_arena = f->prev;
+    AxArenaSlab* s = f->head;
+    uint64_t reclaimed = 0;
+    while (s) {
+        AxArenaSlab* nxt = s->next;
+        reclaimed += (uint64_t)s->off;
+        if (s->cap == (4 * 1024 * 1024) && tl_arena_slab_cache == NULL) {
+            s->off = 0;
+            s->next = NULL;
+            tl_arena_slab_cache = s;
+        } else {
+            free(s->raw);
+            free(s);
+        }
+        s = nxt;
+    }
+    __atomic_fetch_add(&g_arena_freed_bytes, reclaimed, __ATOMIC_RELAXED);
+    free(f);
+}
+
+uint64_t axiom_arena_freed_bytes(void) {
+    return __atomic_load_n(&g_arena_freed_bytes, __ATOMIC_RELAXED);
+}
+
 uint64_t axiom_timer_us(void) {
     static mach_timebase_info_data_t tb = {0, 0};
     if (tb.denom == 0) mach_timebase_info(&tb);
@@ -158,6 +252,9 @@ static id<MTLComputePipelineState> g_xformer_norm_qkv_pso = nil;
 static id<MTLComputePipelineState> g_flash_attn_res_pso = nil;
 static id<MTLComputePipelineState> g_xformer_ffn_res_pso = nil;
 static id<MTLComputePipelineState> g_gemv_q4_pso = nil;
+static id<MTLComputePipelineState> g_tensor_matmul_f32_pso = nil;
+static id<MTLComputePipelineState> g_tensor_add_f32_pso = nil;
+static id<MTLComputePipelineState> g_tensor_gelu_f32_pso = nil;
 static id<MTLComputePipelineState> g_reduce_f32_pso = nil;
 static NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* g_custom_psos = nil;
 static id<MTLBuffer> g_mm_buf_a = nil;
@@ -1053,38 +1150,138 @@ static void init_metal_once(void) {
              "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
              "    uint lane [[thread_index_in_simdgroup]])\n"
              "{\n"
-             "    // True Q4_0 4-bit LLM Decode GEMV (32 weights / 18 bytes, 4 simdgroups = 4 rows/TG)\n"
-             "    uint row = tgid * 4 + sg_id;\n"
-             "    float acc = 0.0f;\n"
-             "    if (row < rows) {\n"
-             "        device const Q4Block* rptr = W + (ulong)row * blocks_per_row;\n"
-             "        for (uint b = lane; b < blocks_per_row; b += 32) {\n"
-             "            Q4Block blk = rptr[b];\n"
-             "            float sc = float(blk.scale);\n"
-             "            device const half* xp = X + b * 32;\n"
-             "            float bsum = 0.0f;\n"
-             "            for (uint k = 0; k < 16; k++) {\n"
-             "                uchar byte_v = blk.qs[k];\n"
-             "                float w0 = float(int(byte_v & 0x0F) - 8);\n"
-             "                float w1 = float(int(byte_v >> 4) - 8);\n"
-             "                bsum = fma(w0, float(xp[k * 2]), bsum);\n"
-             "                bsum = fma(w1, float(xp[k * 2 + 1]), bsum);\n"
-             "            }\n"
-             "            acc = fma(sc, bsum, acc);\n"
-             "        }\n"
+             "    // v1.8 Vectorized Multi-Row Q4_0 LLM Decode GEMV (4 rows/simdgroup, 16 rows/TG!)\n"
+             "    // Shares 8x half4 X loads in registers across 4 rows for 4x fewer X reads & high BW!\n"
+             "    uint base_row = tgid * 16 + sg_id * 4;\n"
+             "    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;\n"
+             "    ulong stride = (ulong)blocks_per_row;\n"
+             "    device const Q4Block* r0 = W + (ulong)min(base_row + 0, rows - 1) * stride;\n"
+             "    device const Q4Block* r1 = W + (ulong)min(base_row + 1, rows - 1) * stride;\n"
+             "    device const Q4Block* r2 = W + (ulong)min(base_row + 2, rows - 1) * stride;\n"
+             "    device const Q4Block* r3 = W + (ulong)min(base_row + 3, rows - 1) * stride;\n"
+             "    for (uint b = lane; b < blocks_per_row; b += 32) {\n"
+             "        device const half4* x4 = (device const half4*)(X + b * 32);\n"
+             "        half4 xv0 = x4[0]; half4 xv1 = x4[1];\n"
+             "        half4 xv2 = x4[2]; half4 xv3 = x4[3];\n"
+             "        half4 xv4 = x4[4]; half4 xv5 = x4[5];\n"
+             "        half4 xv6 = x4[6]; half4 xv7 = x4[7];\n"
+             "        #define AX_Q4_ROW(RPTR, ACC) do { \\\n"
+             "            Q4Block blk = RPTR[b]; \\\n"
+             "            half4 s4 = half4(0.0h); \\\n"
+             "            uchar q0 = blk.qs[0], q1 = blk.qs[1]; \\\n"
+             "            s4 = fma(half4(half(int(q0&15)-8), half(int(q0>>4)-8), half(int(q1&15)-8), half(int(q1>>4)-8)), xv0, s4); \\\n"
+             "            uchar q2 = blk.qs[2], q3 = blk.qs[3]; \\\n"
+             "            s4 = fma(half4(half(int(q2&15)-8), half(int(q2>>4)-8), half(int(q3&15)-8), half(int(q3>>4)-8)), xv1, s4); \\\n"
+             "            uchar q4 = blk.qs[4], q5 = blk.qs[5]; \\\n"
+             "            s4 = fma(half4(half(int(q4&15)-8), half(int(q4>>4)-8), half(int(q5&15)-8), half(int(q5>>4)-8)), xv2, s4); \\\n"
+             "            uchar q6 = blk.qs[6], q7 = blk.qs[7]; \\\n"
+             "            s4 = fma(half4(half(int(q6&15)-8), half(int(q6>>4)-8), half(int(q7&15)-8), half(int(q7>>4)-8)), xv3, s4); \\\n"
+             "            uchar q8 = blk.qs[8], q9 = blk.qs[9]; \\\n"
+             "            s4 = fma(half4(half(int(q8&15)-8), half(int(q8>>4)-8), half(int(q9&15)-8), half(int(q9>>4)-8)), xv4, s4); \\\n"
+             "            uchar q10 = blk.qs[10], q11 = blk.qs[11]; \\\n"
+             "            s4 = fma(half4(half(int(q10&15)-8), half(int(q10>>4)-8), half(int(q11&15)-8), half(int(q11>>4)-8)), xv5, s4); \\\n"
+             "            uchar q12 = blk.qs[12], q13 = blk.qs[13]; \\\n"
+             "            s4 = fma(half4(half(int(q12&15)-8), half(int(q12>>4)-8), half(int(q13&15)-8), half(int(q13>>4)-8)), xv6, s4); \\\n"
+             "            uchar q14 = blk.qs[14], q15 = blk.qs[15]; \\\n"
+             "            s4 = fma(half4(half(int(q14&15)-8), half(int(q14>>4)-8), half(int(q15&15)-8), half(int(q15>>4)-8)), xv7, s4); \\\n"
+             "            float s = (float(s4.x) + float(s4.y)) + (float(s4.z) + float(s4.w)); \\\n"
+             "            ACC = fma(float(blk.scale), s, ACC); \\\n"
+             "        } while (0)\n"
+             "        AX_Q4_ROW(r0, acc0);\n"
+             "        AX_Q4_ROW(r1, acc1);\n"
+             "        AX_Q4_ROW(r2, acc2);\n"
+             "        AX_Q4_ROW(r3, acc3);\n"
+             "        #undef AX_Q4_ROW\n"
              "    }\n"
-             "    float row_y = simd_sum(acc);\n"
+             "    float sum_sg = 0.0f;\n"
+             "    if (base_row + 0 < rows) sum_sg += simd_sum(acc0);\n"
+             "    if (base_row + 1 < rows) sum_sg += simd_sum(acc1);\n"
+             "    if (base_row + 2 < rows) sum_sg += simd_sum(acc2);\n"
+             "    if (base_row + 3 < rows) sum_sg += simd_sum(acc3);\n"
              "    threadgroup float sg_out[4];\n"
-             "    if (lane == 0) sg_out[sg_id] = row_y;\n"
+             "    if (lane == 0) sg_out[sg_id] = sum_sg;\n"
              "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
              "    if (tid == 0) partials[tgid] = (sg_out[0] + sg_out[1]) + (sg_out[2] + sg_out[3]);\n"
+             "}\n"
+             "kernel void axiom_tensor_matmul_f32(\n"
+             "    device const float* A [[buffer(0)]],\n"
+             "    device const float* B [[buffer(1)]],\n"
+             "    device float* C [[buffer(2)]],\n"
+             "    constant uint4& dims [[buffer(3)]],\n"
+             "    uint tid [[thread_index_in_threadgroup]],\n"
+             "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+             "    uint sg_id [[simdgroup_index_in_threadgroup]])\n"
+             "{\n"
+             "    // Zero-Copy Metal 3 General Rectangular simdgroup_float8x8 Tensor MatMul (32x32 tiles)\n"
+             "    uint M = dims.x, K = dims.y, N = dims.z;\n"
+             "    threadgroup float As[32][32];\n"
+             "    threadgroup float Bs[32][32];\n"
+             "    uint row0 = tgid.y * 32;\n"
+             "    uint col0 = tgid.x * 32;\n"
+             "    uint sg_r = (sg_id >> 1) * 16;\n"
+             "    uint sg_c = (sg_id & 1) * 16;\n"
+             "    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+             "    for (uint k0 = 0; k0 < K; k0 += 32) {\n"
+             "        for (uint idx = tid; idx < 1024; idx += 128) {\n"
+             "            uint r = idx >> 5;\n"
+             "            uint c = idx & 31;\n"
+             "            As[r][c] = (row0 + r < M && k0 + c < K) ? A[(row0 + r) * K + (k0 + c)] : 0.0f;\n"
+             "            Bs[r][c] = (k0 + r < K && col0 + c < N) ? B[(k0 + r) * N + (col0 + c)] : 0.0f;\n"
+             "        }\n"
+             "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "        for (uint kk = 0; kk < 32; kk += 8) {\n"
+             "            simdgroup_float8x8 a0, a1, b0, b1;\n"
+             "            simdgroup_load(a0, &As[sg_r][kk], 32);\n"
+             "            simdgroup_load(a1, &As[sg_r + 8][kk], 32);\n"
+             "            simdgroup_load(b0, &Bs[kk][sg_c], 32);\n"
+             "            simdgroup_load(b1, &Bs[kk][sg_c + 8], 32);\n"
+             "            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);\n"
+             "            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);\n"
+             "            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);\n"
+             "            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);\n"
+             "        }\n"
+             "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    }\n"
+             "    // Reuse As as C_smem scratch for safe bounds-checked stores on arbitrary rectangular shapes!\n"
+             "    simdgroup_store(acc00, &As[sg_r][sg_c], 32);\n"
+             "    simdgroup_store(acc01, &As[sg_r][sg_c + 8], 32);\n"
+             "    simdgroup_store(acc10, &As[sg_r + 8][sg_c], 32);\n"
+             "    simdgroup_store(acc11, &As[sg_r + 8][sg_c + 8], 32);\n"
+             "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+             "    for (uint idx = tid; idx < 1024; idx += 128) {\n"
+             "        uint r = idx >> 5;\n"
+             "        uint c = idx & 31;\n"
+             "        if (row0 + r < M && col0 + c < N) {\n"
+             "            C[(row0 + r) * N + (col0 + c)] = As[r][c];\n"
+             "        }\n"
+             "    }\n"
+             "}\n"
+             "kernel void axiom_tensor_add_f32(\n"
+             "    device const float* A [[buffer(0)]],\n"
+             "    device const float* B [[buffer(1)]],\n"
+             "    device float* C [[buffer(2)]],\n"
+             "    constant uint& n [[buffer(3)]],\n"
+             "    uint gid [[thread_position_in_grid]])\n"
+             "{\n"
+             "    if (gid < n) C[gid] = A[gid] + B[gid];\n"
+             "}\n"
+             "kernel void axiom_tensor_gelu_f32(\n"
+             "    device const float* A [[buffer(0)]],\n"
+             "    device float* C [[buffer(1)]],\n"
+             "    constant uint& n [[buffer(2)]],\n"
+             "    uint gid [[thread_position_in_grid]])\n"
+             "{\n"
+             "    if (gid < n) C[gid] = axiom_gelu_fast(A[gid]);\n"
              "}\n";
         NSError* err = nil;
         g_builtin_lib = [g_dev newLibraryWithSource:src options:nil error:&err];
         if (!g_builtin_lib) return;
 
         // Load or create persistent on-disk MTLBinaryArchive for compiled GPU ISA reuse!
-        g_bin_archive_url = [NSURL fileURLWithPath:@"/tmp/axiom_metal_v17_archive.bin"];
+        g_bin_archive_url = [NSURL fileURLWithPath:@"/tmp/axiom_metal_v18b_archive.bin"];
         MTLBinaryArchiveDescriptor* bad = [MTLBinaryArchiveDescriptor new];
         if ([[NSFileManager defaultManager] fileExistsAtPath:[g_bin_archive_url path]]) {
             bad.url = g_bin_archive_url;
@@ -2164,11 +2361,16 @@ typedef struct {
     uint64_t* data;
     uint64_t len;
     uint64_t cap;
+    uint8_t is_arena;
 } AxVec;
 
 void* axiom_vec_new(void) {
-    AxVec* v = (AxVec*)calloc(1, sizeof(AxVec));
-    return v;
+    AxVec* v = (AxVec*)ax_arena_alloc_aligned(sizeof(AxVec), 8);
+    if (v) {
+        v->is_arena = 1;
+        return v;
+    }
+    return calloc(1, sizeof(AxVec));
 }
 
 void axiom_vec_push(void* vp, uint64_t val) {
@@ -2176,8 +2378,17 @@ void axiom_vec_push(void* vp, uint64_t val) {
     if (!v) return;
     if (v->len == v->cap) {
         uint64_t nc = v->cap == 0 ? 16 : v->cap * 2;
-        v->data = (uint64_t*)realloc(v->data, (size_t)nc * sizeof(uint64_t));
-        v->cap = nc;
+        if (v->is_arena && tl_arena != NULL) {
+            uint64_t* nd = (uint64_t*)ax_arena_alloc_aligned((size_t)nc * sizeof(uint64_t), 8);
+            if (nd) {
+                if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(uint64_t));
+                v->data = nd;
+                v->cap = nc;
+            }
+        } else {
+            v->data = (uint64_t*)realloc(v->data, (size_t)nc * sizeof(uint64_t));
+            v->cap = nc;
+        }
     }
     v->data[v->len++] = val;
 }
@@ -2712,7 +2923,7 @@ double axiom_gpu_gemv_q4_f16(uint64_t rows, uint64_t cols) {
         id<MTLComputePipelineState> p_q4 = get_builtin_pso(@"axiom_gemv_q4_f16", &g_gemv_q4_pso);
         if (p_q4 != nil) {
             @autoreleasepool {
-                NSUInteger tgs = (NSUInteger)((rows + 3) / 4);
+                NSUInteger tgs = (NSUInteger)((rows + 15) / 16);
                 size_t total_blocks = (size_t)rows * (size_t)blocks_per_row;
                 if (g_q4_cached_r != rows || g_q4_cached_c != cols || g_q4_buf_w == nil) {
                     g_q4_buf_w = [g_dev newBufferWithLength:total_blocks * sizeof(AxQ4Block) options:MTLResourceStorageModeShared];
@@ -3102,21 +3313,36 @@ typedef struct {
     uint64_t cols;
 } AxTensor;
 
-static AxTensor* ax_tensor_alloc(uint64_t rows, uint64_t cols) {
-    AxTensor* t = (AxTensor*)calloc(1, sizeof(AxTensor));
-    if (!t) return NULL;
-    t->rows = rows;
-    t->cols = cols;
+static AxTensor* ax_tensor_alloc_impl(uint64_t rows, uint64_t cols, int zero_init) {
     size_t n = (size_t)(rows * cols);
     size_t bytes = align_page(n * sizeof(float));
+    AxTensor* t = (AxTensor*)ax_arena_alloc_aligned(sizeof(AxTensor), 8);
+    if (t) {
+        t->rows = rows;
+        t->cols = cols;
+        void* amem = ax_arena_alloc_aligned(bytes, AXIOM_PAGE);
+        if (amem) {
+            t->data = (float*)amem;
+            return t;
+        }
+    } else {
+        t = (AxTensor*)calloc(1, sizeof(AxTensor));
+        if (!t) return NULL;
+        t->rows = rows;
+        t->cols = cols;
+    }
     void* mem = NULL;
     if (posix_memalign(&mem, AXIOM_PAGE, bytes) != 0) {
-        mem = calloc(n > 0 ? n : 1, sizeof(float));
-    } else {
+        mem = zero_init ? calloc(n > 0 ? n : 1, sizeof(float)) : malloc((n > 0 ? n : 1) * sizeof(float));
+    } else if (zero_init) {
         memset(mem, 0, bytes);
     }
     t->data = (float*)mem;
     return t;
+}
+
+static AxTensor* ax_tensor_alloc(uint64_t rows, uint64_t cols) {
+    return ax_tensor_alloc_impl(rows, cols, 1);
 }
 
 void* axiom_tensor_zeros(uint64_t rows, uint64_t cols) {
@@ -3177,6 +3403,33 @@ void* axiom_tensor_add(void* ap, void* bp) {
     if (!a || !b || a->rows != b->rows || a->cols != b->cols) return ax_tensor_alloc(0, 0);
     AxTensor* o = ax_tensor_alloc(a->rows, a->cols);
     uint64_t n = a->rows * a->cols;
+    if (n >= 65536) {
+        init_metal_once();
+        id<MTLComputePipelineState> pso = get_builtin_pso(@"axiom_tensor_add_f32", &g_tensor_add_f32_pso);
+        if (pso != nil) {
+            @autoreleasepool {
+                size_t bytes = align_page((size_t)n * sizeof(float));
+                id<MTLBuffer> ba = [g_dev newBufferWithBytesNoCopy:a->data length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+                id<MTLBuffer> bb = [g_dev newBufferWithBytesNoCopy:b->data length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+                id<MTLBuffer> bo = [g_dev newBufferWithBytesNoCopy:o->data length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+                if (ba && bb && bo) {
+                    uint32_t nu = (uint32_t)n;
+                    id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:ba offset:0 atIndex:0];
+                    [enc setBuffer:bb offset:0 atIndex:1];
+                    [enc setBuffer:bo offset:0 atIndex:2];
+                    [enc setBytes:&nu length:sizeof(uint32_t) atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    return o;
+                }
+            }
+        }
+    }
     for (uint64_t i = 0; i < n; i++) o->data[i] = a->data[i] + b->data[i];
     return o;
 }
@@ -3186,6 +3439,39 @@ void* axiom_tensor_matmul(void* ap, void* bp) {
     AxTensor* b = (AxTensor*)bp;
     if (!a || !b || a->cols != b->rows) return ax_tensor_alloc(0, 0);
     uint64_t M = a->rows, K = a->cols, N = b->cols;
+    // Zero-Copy Apple Silicon Metal 3 simdgroup_float8x8 GPU Tensor MatMul (skip host memset!)
+    if (M * K * N >= 1048576ULL) {
+        init_metal_once();
+        id<MTLComputePipelineState> pso = get_builtin_pso(@"axiom_tensor_matmul_f32", &g_tensor_matmul_f32_pso);
+        if (pso != nil) {
+            @autoreleasepool {
+                AxTensor* o = ax_tensor_alloc_impl(M, N, 0);
+                size_t ba_sz = align_page((size_t)(M * K) * sizeof(float));
+                size_t bb_sz = align_page((size_t)(K * N) * sizeof(float));
+                size_t bo_sz = align_page((size_t)(M * N) * sizeof(float));
+                id<MTLBuffer> ba = [g_dev newBufferWithBytesNoCopy:a->data length:ba_sz options:MTLResourceStorageModeShared deallocator:nil];
+                id<MTLBuffer> bb = [g_dev newBufferWithBytesNoCopy:b->data length:bb_sz options:MTLResourceStorageModeShared deallocator:nil];
+                id<MTLBuffer> bo = [g_dev newBufferWithBytesNoCopy:o->data length:bo_sz options:MTLResourceStorageModeShared deallocator:nil];
+                if (ba && bb && bo) {
+                    uint32_t dims[4] = {(uint32_t)M, (uint32_t)K, (uint32_t)N, 0};
+                    NSUInteger gx = (NSUInteger)((N + 31) / 32);
+                    NSUInteger gy = (NSUInteger)((M + 31) / 32);
+                    id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:ba offset:0 atIndex:0];
+                    [enc setBuffer:bb offset:0 atIndex:1];
+                    [enc setBuffer:bo offset:0 atIndex:2];
+                    [enc setBytes:dims length:sizeof(dims) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding];
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    return o;
+                }
+            }
+        }
+    }
     AxTensor* o = ax_tensor_alloc(M, N);
     if (M * K * N >= 65536) {
         dispatch_apply((size_t)M, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
@@ -3214,6 +3500,31 @@ void* axiom_tensor_gelu(void* ap) {
     if (!a) return ax_tensor_alloc(0, 0);
     AxTensor* o = ax_tensor_alloc(a->rows, a->cols);
     uint64_t n = a->rows * a->cols;
+    if (n >= 65536) {
+        init_metal_once();
+        id<MTLComputePipelineState> pso = get_builtin_pso(@"axiom_tensor_gelu_f32", &g_tensor_gelu_f32_pso);
+        if (pso != nil) {
+            @autoreleasepool {
+                size_t bytes = align_page((size_t)n * sizeof(float));
+                id<MTLBuffer> ba = [g_dev newBufferWithBytesNoCopy:a->data length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+                id<MTLBuffer> bo = [g_dev newBufferWithBytesNoCopy:o->data length:bytes options:MTLResourceStorageModeShared deallocator:nil];
+                if (ba && bo) {
+                    uint32_t nu = (uint32_t)n;
+                    id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:ba offset:0 atIndex:0];
+                    [enc setBuffer:bo offset:0 atIndex:1];
+                    [enc setBytes:&nu length:sizeof(uint32_t) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake((NSUInteger)n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    return o;
+                }
+            }
+        }
+    }
     for (uint64_t i = 0; i < n; i++) o->data[i] = cpu_gelu_fast(a->data[i]);
     return o;
 }
@@ -3303,4 +3614,308 @@ void axiom_tensor_sgd_step(void* param_p, void* grad_p, double lr) {
     uint64_t n = p->rows * p->cols;
     float lrf = (float)lr;
     for (uint64_t i = 0; i < n; i++) p->data[i] -= lrf * g->data[i];
+}
+
+// === v1.8 Native GGUF v3 Binary Model Save/Load & Autoregressive KvCache ===
+uint64_t axiom_tensor_save_gguf(void* tp, const char* path) {
+    AxTensor* t = (AxTensor*)tp;
+    if (!t || !path) return 0;
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    const char magic[4] = {'G', 'G', 'U', 'F'};
+    uint32_t version = 3;
+    uint64_t tensor_cnt = 1;
+    uint64_t kv_cnt = 0;
+    const char* tname = "weight";
+    uint64_t name_len = 6;
+    uint32_t n_dims = 2;
+    uint64_t dim0 = t->cols;
+    uint64_t dim1 = t->rows;
+    uint32_t ggml_type_f32 = 0;
+    uint64_t offset = 0;
+    int ok = 1;
+    ok &= fwrite(magic, 1, 4, f) == 4;
+    ok &= fwrite(&version, sizeof(uint32_t), 1, f) == 1;
+    ok &= fwrite(&tensor_cnt, sizeof(uint64_t), 1, f) == 1;
+    ok &= fwrite(&kv_cnt, sizeof(uint64_t), 1, f) == 1;
+    ok &= fwrite(&name_len, sizeof(uint64_t), 1, f) == 1;
+    ok &= fwrite(tname, 1, (size_t)name_len, f) == (size_t)name_len;
+    ok &= fwrite(&n_dims, sizeof(uint32_t), 1, f) == 1;
+    ok &= fwrite(&dim0, sizeof(uint64_t), 1, f) == 1;
+    ok &= fwrite(&dim1, sizeof(uint64_t), 1, f) == 1;
+    ok &= fwrite(&ggml_type_f32, sizeof(uint32_t), 1, f) == 1;
+    ok &= fwrite(&offset, sizeof(uint64_t), 1, f) == 1;
+    long pos = ftell(f);
+    size_t pad = (pos >= 0 && (pos % 32) != 0) ? (size_t)(32 - (pos % 32)) : 0;
+    uint8_t zeros[32];
+    memset(zeros, 0, sizeof(zeros));
+    if (pad > 0) ok &= fwrite(zeros, 1, pad, f) == pad;
+    size_t n = (size_t)(t->rows * t->cols);
+    if (n > 0) ok &= fwrite(t->data, sizeof(float), n, f) == n;
+    fclose(f);
+    return ok ? 1 : 0;
+}
+
+void* axiom_tensor_load_gguf(const char* path) {
+    if (!path) return ax_tensor_alloc(0, 0);
+    FILE* f = fopen(path, "rb");
+    if (!f) return ax_tensor_alloc(0, 0);
+    char magic[4];
+    uint32_t version = 0;
+    uint64_t tensor_cnt = 0, kv_cnt = 0;
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0 ||
+        fread(&version, sizeof(uint32_t), 1, f) != 1 || version < 2 ||
+        fread(&tensor_cnt, sizeof(uint64_t), 1, f) != 1 || tensor_cnt == 0 ||
+        fread(&kv_cnt, sizeof(uint64_t), 1, f) != 1 || kv_cnt != 0) {
+        fclose(f);
+        return ax_tensor_alloc(0, 0);
+    }
+    uint64_t name_len = 0;
+    if (fread(&name_len, sizeof(uint64_t), 1, f) != 1 || name_len > 4096) {
+        fclose(f);
+        return ax_tensor_alloc(0, 0);
+    }
+    fseek(f, (long)name_len, SEEK_CUR);
+    uint32_t n_dims = 0;
+    if (fread(&n_dims, sizeof(uint32_t), 1, f) != 1 || n_dims == 0 || n_dims > 4) {
+        fclose(f);
+        return ax_tensor_alloc(0, 0);
+    }
+    uint64_t dims[4] = {1, 1, 1, 1};
+    if (fread(dims, sizeof(uint64_t), n_dims, f) != n_dims) {
+        fclose(f);
+        return ax_tensor_alloc(0, 0);
+    }
+    uint32_t ggml_type = 0;
+    uint64_t offset = 0;
+    if (fread(&ggml_type, sizeof(uint32_t), 1, f) != 1 ||
+        fread(&offset, sizeof(uint64_t), 1, f) != 1 || ggml_type != 0) {
+        fclose(f);
+        return ax_tensor_alloc(0, 0);
+    }
+    long pos = ftell(f);
+    long data_start = (pos >= 0) ? ((pos + 31) & ~31L) : 0;
+    fseek(f, data_start + (long)offset, SEEK_SET);
+    uint64_t cols = dims[0];
+    uint64_t rows = n_dims >= 2 ? dims[1] : 1;
+    AxTensor* t = ax_tensor_alloc(rows, cols);
+    size_t n = (size_t)(rows * cols);
+    if (t && n > 0) {
+        size_t got = fread(t->data, sizeof(float), n, f);
+        (void)got;
+    }
+    fclose(f);
+    return t;
+}
+
+typedef struct {
+    float* k_data;
+    float* v_data;
+    uint64_t max_seq;
+    uint64_t head_dim;
+    uint64_t len;
+} AxKvCache;
+
+void* axiom_kv_new(uint64_t max_seq, uint64_t head_dim) {
+    AxKvCache* kv = (AxKvCache*)calloc(1, sizeof(AxKvCache));
+    if (!kv) return NULL;
+    kv->max_seq = max_seq > 0 ? max_seq : 1;
+    kv->head_dim = head_dim > 0 ? head_dim : 1;
+    size_t n = (size_t)(kv->max_seq * kv->head_dim);
+    kv->k_data = (float*)calloc(n, sizeof(float));
+    kv->v_data = (float*)calloc(n, sizeof(float));
+    kv->len = 0;
+    return kv;
+}
+
+void axiom_kv_append(void* kvp, void* kp, void* vp) {
+    AxKvCache* kv = (AxKvCache*)kvp;
+    AxTensor* kt = (AxTensor*)kp;
+    AxTensor* vt = (AxTensor*)vp;
+    if (!kv || !kt || !vt || kt->cols != kv->head_dim || vt->cols != kv->head_dim) return;
+    uint64_t add = kt->rows < vt->rows ? kt->rows : vt->rows;
+    if (kv->len + add > kv->max_seq) add = kv->max_seq - kv->len;
+    if (add == 0) return;
+    size_t floats = (size_t)(add * kv->head_dim);
+    memcpy(kv->k_data + kv->len * kv->head_dim, kt->data, floats * sizeof(float));
+    memcpy(kv->v_data + kv->len * kv->head_dim, vt->data, floats * sizeof(float));
+    kv->len += add;
+}
+
+uint64_t axiom_kv_len(void* kvp) {
+    AxKvCache* kv = (AxKvCache*)kvp;
+    return kv ? kv->len : 0;
+}
+
+void* axiom_kv_attend(void* kvp, void* qp) {
+    AxKvCache* kv = (AxKvCache*)kvp;
+    AxTensor* q = (AxTensor*)qp;
+    if (!kv || !q || kv->len == 0 || q->cols != kv->head_dim) return ax_tensor_alloc(0, 0);
+    uint64_t Q = q->rows, S = kv->len, D = kv->head_dim;
+    AxTensor* out = ax_tensor_alloc(Q, D);
+    float inv_sqrt_d = 1.0f / sqrtf((float)D);
+    float* scores = (float*)malloc((size_t)S * sizeof(float));
+    if (!scores) return out;
+    for (uint64_t qi = 0; qi < Q; qi++) {
+        const float* qr = q->data + qi * D;
+        float mx = -1e30f;
+        for (uint64_t si = 0; si < S; si++) {
+            const float* kr = kv->k_data + si * D;
+            float dot = 0.0f;
+            for (uint64_t d = 0; d < D; d++) dot += qr[d] * kr[d];
+            float sc = dot * inv_sqrt_d;
+            scores[si] = sc;
+            if (sc > mx) mx = sc;
+        }
+        float denom = 0.0f;
+        for (uint64_t si = 0; si < S; si++) {
+            scores[si] = expf(scores[si] - mx);
+            denom += scores[si];
+        }
+        float inv_den = denom > 0.0f ? 1.0f / denom : 0.0f;
+        float* orow = out->data + qi * D;
+        for (uint64_t si = 0; si < S; si++) {
+            float w = scores[si] * inv_den;
+            const float* vr = kv->v_data + si * D;
+            for (uint64_t d = 0; d < D; d++) orow[d] += w * vr[d];
+        }
+    }
+    free(scores);
+    return out;
+}
+
+// === v1.8 Multi-Route POSIX Socket `HttpRouter` & String Formatting Helpers ===
+typedef struct {
+    char* paths[64];
+    char* bodies[64];
+    uint64_t count;
+} AxHttpRouter;
+
+void* axiom_http_router_new(void) {
+    return calloc(1, sizeof(AxHttpRouter));
+}
+
+void axiom_http_router_route(void* rp, const char* path, const char* body) {
+    AxHttpRouter* r = (AxHttpRouter*)rp;
+    if (!r || !path || !body || r->count >= 64) return;
+    r->paths[r->count] = strdup(path);
+    r->bodies[r->count] = strdup(body);
+    r->count++;
+}
+
+typedef struct {
+    int listen_fd;
+    AxHttpRouter* router;
+    uint64_t max_reqs;
+} AxHttpRouterSrvArg;
+
+static void* ax_http_router_loop(void* raw) {
+    AxHttpRouterSrvArg* a = (AxHttpRouterSrvArg*)raw;
+    for (uint64_t handled = 0; handled < a->max_reqs; handled++) {
+        int cfd = accept(a->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        char req_buf[1024];
+        ssize_t n = recv(cfd, req_buf, sizeof(req_buf) - 1, 0);
+        char req_path[256] = "/";
+        if (n > 0) {
+            req_buf[n] = '\0';
+            char* sp1 = strchr(req_buf, ' ');
+            if (sp1) {
+                char* sp2 = strchr(sp1 + 1, ' ');
+                size_t plen = sp2 ? (size_t)(sp2 - (sp1 + 1)) : 0;
+                if (plen > 0 && plen < sizeof(req_path)) {
+                    memcpy(req_path, sp1 + 1, plen);
+                    req_path[plen] = '\0';
+                }
+            }
+        }
+        const char* body = "Not Found";
+        const char* status = "404 Not Found";
+        for (uint64_t i = 0; i < a->router->count; i++) {
+            if (strcmp(a->router->paths[i], req_path) == 0) {
+                body = a->router->bodies[i];
+                status = "200 OK";
+                break;
+            }
+        }
+        size_t blen = strlen(body);
+        char hdr[256];
+        int hlen = snprintf(
+            hdr, sizeof(hdr),
+            "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+            status, blen
+        );
+        ssize_t _w1 = send(cfd, hdr, (size_t)hlen, 0);
+        ssize_t _w2 = send(cfd, body, blen, 0);
+        (void)_w1; (void)_w2;
+        close(cfd);
+    }
+    close(a->listen_fd);
+    free(a);
+    return NULL;
+}
+
+uint64_t axiom_http_router_serve(void* rp, uint64_t port) {
+    AxHttpRouter* r = (AxHttpRouter*)rp;
+    if (!r) return 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) {
+        close(fd);
+        return 0;
+    }
+    socklen_t alen = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr*)&addr, &alen) != 0) {
+        close(fd);
+        return 0;
+    }
+    uint64_t bound_port = (uint64_t)ntohs(addr.sin_port);
+    AxHttpRouterSrvArg* a = (AxHttpRouterSrvArg*)malloc(sizeof(AxHttpRouterSrvArg));
+    a->listen_fd = fd;
+    a->router = r;
+    a->max_reqs = 64;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&th, &attr, ax_http_router_loop, a);
+    pthread_attr_destroy(&attr);
+    return bound_port;
+}
+
+static char* ax_alloc_str_buf(size_t n) {
+    char* p = (char*)ax_arena_alloc_aligned(n, 8);
+    return p ? p : (char*)malloc(n);
+}
+
+const char* axiom_u64_to_str(uint64_t v) {
+    char* buf = ax_alloc_str_buf(32);
+    if (!buf) return "";
+    snprintf(buf, 32, "%llu", (unsigned long long)v);
+    return buf;
+}
+
+const char* axiom_i64_to_str(int64_t v) {
+    char* buf = ax_alloc_str_buf(32);
+    if (!buf) return "";
+    snprintf(buf, 32, "%lld", (long long)v);
+    return buf;
+}
+
+const char* axiom_f64_to_str(double v) {
+    char* buf = ax_alloc_str_buf(48);
+    if (!buf) return "";
+    snprintf(buf, 48, "%.6g", v);
+    return buf;
+}
+
+const char* axiom_bool_to_str(uint64_t v) {
+    return v ? "true" : "false";
 }

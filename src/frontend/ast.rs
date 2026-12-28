@@ -360,6 +360,10 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Arena {
+        body: Block,
+        span: Span,
+    },
     ExprStmt {
         expr: Expr,
         span: Span,
@@ -433,6 +437,7 @@ pub enum Pattern {
         variant: String,
         bind: Option<String>,
     },
+    Bind(String),
     Wildcard,
     Int(i128),
     Bool(bool),
@@ -441,8 +446,15 @@ pub enum Pattern {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    pub guard: Option<Expr>,
     pub body: Expr,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatPart {
+    Lit(String),
+    Expr(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -544,6 +556,10 @@ pub enum Expr {
         expr: Box<Expr>,
         span: Span,
     },
+    FormatStr {
+        parts: Vec<FormatPart>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -573,7 +589,8 @@ impl Expr {
             | Expr::Handle { span: s, .. }
             | Expr::Closure { span: s, .. }
             | Expr::Comptime { span: s, .. }
-            | Expr::Try { span: s, .. } => *s,
+            | Expr::Try { span: s, .. }
+            | Expr::FormatStr { span: s, .. } => *s,
         }
     }
 }

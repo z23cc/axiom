@@ -372,7 +372,7 @@ fn collect_block_deps(b: &Block, all: &BTreeSet<String>, out: &mut BTreeSet<Stri
                 collect_expr_deps(end, all, out);
                 collect_block_deps(body, all, out);
             }
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 collect_block_deps(body, all, out)
             }
             Stmt::ExprStmt { expr, .. } => collect_expr_deps(expr, all, out),

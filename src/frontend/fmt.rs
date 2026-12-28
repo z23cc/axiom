@@ -321,6 +321,7 @@ fn format_stmt(s: &Stmt, level: usize) -> String {
         ),
         Stmt::Parallel { body, .. } => format!("parallel {}", format_block(body, level)),
         Stmt::Spawn { body, .. } => format!("spawn {}", format_block(body, level)),
+        Stmt::Arena { body, .. } => format!("arena {}", format_block(body, level)),
         Stmt::ExprStmt { expr, .. } => format!("{};", format_expr(expr)),
     }
 }
@@ -409,12 +410,18 @@ pub fn format_expr(e: &Expr) -> String {
         } => {
             let a: Vec<String> = arms
                 .iter()
-                .map(|arm| {
-                    format!(
+                .map(|arm| match &arm.guard {
+                    Some(g) => format!(
+                        "{} if {} => {}",
+                        format_pattern(&arm.pattern),
+                        format_expr(g),
+                        format_expr(&arm.body)
+                    ),
+                    None => format!(
                         "{} => {}",
                         format_pattern(&arm.pattern),
                         format_expr(&arm.body)
-                    )
+                    ),
                 })
                 .collect();
             format!("match {} {{ {} }}", format_expr(scrutinee), a.join(", "))
@@ -456,12 +463,28 @@ pub fn format_expr(e: &Expr) -> String {
         }
         Expr::Comptime { expr, .. } => format!("comptime({})", format_expr(expr)),
         Expr::Try { expr, .. } => format!("{}?", format_expr(expr)),
+        Expr::FormatStr { parts, .. } => {
+            let mut s = String::from("f\"");
+            for p in parts {
+                match p {
+                    FormatPart::Lit(l) => s.push_str(&l.replace('\\', "\\\\").replace('"', "\\\"")),
+                    FormatPart::Expr(e) => {
+                        s.push('{');
+                        s.push_str(&format_expr(e));
+                        s.push('}');
+                    }
+                }
+            }
+            s.push('"');
+            s
+        }
     }
 }
 
 fn format_pattern(p: &Pattern) -> String {
     match p {
         Pattern::Wildcard => "_".into(),
+        Pattern::Bind(n) => n.clone(),
         Pattern::Int(v) => v.to_string(),
         Pattern::Bool(b) => b.to_string(),
         Pattern::Variant {

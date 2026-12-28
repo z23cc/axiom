@@ -839,6 +839,16 @@ impl<'a> SmtBuilder<'a> {
                                 check_safety,
                             );
                         }
+                        (Pattern::Bind(b), _) => {
+                            let mut arm_state = state.clone();
+                            arm_state.vars.insert(b.clone(), sval.clone());
+                            return self.eval_expr(
+                                &arm.body,
+                                &mut arm_state,
+                                initial,
+                                check_safety,
+                            );
+                        }
                         (Pattern::Wildcard, _) => {
                             return self.eval_expr(&arm.body, state, initial, check_safety);
                         }
@@ -1236,7 +1246,8 @@ impl<'a> SmtBuilder<'a> {
             Stmt::ForRange { .. }
             | Stmt::ParFor { .. }
             | Stmt::Parallel { .. }
-            | Stmt::Spawn { .. } => {
+            | Stmt::Spawn { .. }
+            | Stmt::Arena { .. } => {
                 self.unsupported_reason = Some(
                     "loop/parallel block verification deferred to Tier 0 race-freedom + Tier 2 Simulation"
                         .into(),

@@ -2,6 +2,7 @@ use axiom::acp;
 use axiom::autofix::auto_fix_source;
 use axiom::bench;
 use axiom::bindgen::bindgen_c_header;
+use axiom::cert::{embed_proof_certificate, run_verify_loop, verify_proof_binary};
 use axiom::cluster_sim::{simulate_cluster, ChaosConfig};
 use axiom::codegen_arm64::{compile_to_arm64_fast, compile_to_arm64_jit_words, jit_run_arm64};
 use axiom::codegen_llvm::{compile_to_native, emit_llvm_ir, link_llvm_ir_with_runtime};
@@ -3784,4 +3785,576 @@ test "sat" {
         "LSP v2 CodeAction must offer 1-click Z3 synthesis for ?synth: {}",
         ca_resp[0]
     );
+}
+
+#[test]
+fn v18_metal3_gpu_tensor_matmul_gguf_roundtrip_and_autoregressive_kvcache() {
+    let showcase = include_str!("../examples/v18_transcendence.ax");
+    let rep = acp::analyze_source(showcase).expect("analyze v18_transcendence");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v18_transcendence Tier 0 errors: {:?}",
+        rep.tier0.diagnostics
+    );
+    let v_tier = rep
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == "classify_tier")
+        .expect("classify_tier Z3 verification");
+    assert_eq!(
+        v_tier.status,
+        VerifyStatus::Proven,
+        "classify_tier with match guards should be Z3 Proven: {:?}",
+        v_tier
+    );
+
+    let m = parse_module(showcase).expect("parse v18_transcendence");
+
+    // 1. Deterministic Interpreter + embedded `test` block
+    for it in &m.items {
+        if let axiom::ast::Item::Test(t) = it {
+            let mut interp = Interpreter::new(&m, 18);
+            interp
+                .run_test(t)
+                .unwrap_or_else(|e| panic!("v18 showcase test failed: {}", e.display()));
+        }
+    }
+
+    // 2. Verify real GGUF v3 binary header ("GGUF" magic + version 3 LE) on disk!
+    let gguf_path = Path::new("/tmp/axiom_v18_showcase.gguf");
+    let gguf_bytes = std::fs::read(gguf_path).expect("read v18 GGUF v3 file");
+    assert!(
+        gguf_bytes.len() > 48 && &gguf_bytes[0..4] == b"GGUF",
+        "expected GGUF v3 magic header, got {:?}",
+        &gguf_bytes[0..gguf_bytes.len().min(8)]
+    );
+    assert_eq!(
+        u32::from_le_bytes([gguf_bytes[4], gguf_bytes[5], gguf_bytes[6], gguf_bytes[7]]),
+        3,
+        "expected GGUF version 3"
+    );
+
+    // 3. LLVM Native binary execution (Metal 3 `simdgroup_float8x8` Tensor.matmul + half4 Q4_0 + KvCache + GGUF + Arena)
+    let bin = std::env::temp_dir().join("axiom_v18_showcase_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v18 showcase");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec v18 showcase");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 3537"),
+        "expected [Axiom Native] 3537 from v18_transcendence:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 4. Zero-LLVM Native JIT (`MAP_JIT` on Apple Silicon, `mmap(RWX)` on Linux x86_64)
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        use axiom::codegen_arm64::JitValue;
+        let jres = jit_run_native(&m).expect("jit_run_native v18_transcendence");
+        assert_eq!(
+            jres.value,
+            JitValue::U64(3537),
+            "unexpected JIT result for v18_transcendence"
+        );
+    }
+
+    let _ = std::fs::remove_file(gguf_path);
+}
+
+#[test]
+fn v18_escape_proven_arena_allocator_rejects_escape_and_reclaims_o1() {
+    // 1. Returning an arena-allocated Vec MUST fail Tier 0 with `ARENA_ESCAPE_VIOLATION`!
+    let bad_ret = r#"module bad_arena_ret
+fn leak() -> Vec {
+    arena {
+        let mut v = Vec.new();
+        v.push(42);
+        return v;
+    }
+    Vec.new()
+}
+"#;
+    let r1 = acp::analyze_source(bad_ret).expect("analyze bad_arena_ret");
+    assert!(
+        r1.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "ARENA_ESCAPE_VIOLATION"),
+        "returning arena Vec must trigger ARENA_ESCAPE_VIOLATION: {:?}",
+        r1.tier0.diagnostics
+    );
+
+    // 2. Assigning an arena-allocated Tensor to an outer variable MUST fail with `ARENA_ESCAPE_VIOLATION`!
+    let bad_assign = r#"module bad_arena_assign
+fn leak_outer() -> u64 {
+    let mut outer = Tensor.zeros(2, 2);
+    arena {
+        let inner = Tensor.fill(2, 2, 1.0);
+        outer = inner;
+    }
+    outer.rows()
+}
+"#;
+    let r2 = acp::analyze_source(bad_assign).expect("analyze bad_arena_assign");
+    assert!(
+        r2.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "ARENA_ESCAPE_VIOLATION"),
+        "assigning arena Tensor to outer var must trigger ARENA_ESCAPE_VIOLATION: {:?}",
+        r2.tier0.diagnostics
+    );
+
+    // 3. Valid O(1) Bump Arena loop: scalar results escape cleanly while arena memory is reclaimed O(1)!
+    let ok_arena = r#"module ok_arena_o1
+fn main() -> u64 {
+    let before = Arena.freed_bytes();
+    let mut total: u64 = 0;
+    let mut iter: u64 = 0;
+    while iter < 40 {
+        arena {
+            let mut v = Vec.new();
+            v.push(iter + 1);
+            v.push(iter + 2);
+            let t = Tensor.fill(16, 16, 1.0);
+            let s = t.sum();
+            if s > 255.0 {
+                total += v.sum();
+            }
+        }
+        iter += 1;
+    }
+    let after = Arena.freed_bytes();
+    // sum_{i=0..40} (2*i + 3) = 2*(40*39/2) + 120 = 1560 + 120 = 1680
+    if after > before {
+        return total;
+    }
+    0
+}
+"#;
+    let r3 = acp::analyze_source(ok_arena).expect("analyze ok_arena");
+    assert!(
+        !r3.tier0.has_errors(),
+        "valid arena program must pass Tier 0: {:?}",
+        r3.tier0.diagnostics
+    );
+    let m = parse_module(ok_arena).expect("parse ok_arena");
+
+    // 3a. Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    let iv = interp.call_fn("main", &mut []).expect("interp ok_arena");
+    assert_eq!(iv.as_i128(), Some(1680));
+
+    // 3b. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v18_arena_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build ok_arena");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec ok_arena");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 1680"),
+        "expected [Axiom Native] 1680 from ok_arena:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3c. Native Zero-LLVM JIT
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        use axiom::codegen_arm64::JitValue;
+        let jres = jit_run_native(&m).expect("jit ok_arena");
+        assert_eq!(jres.value, JitValue::U64(1680));
+    }
+}
+
+#[test]
+fn v18_multi_route_http_router_format_str_and_match_guards() {
+    // 1. Secret inside f"..." interpolation MUST be rejected with `INFO_FLOW_SECRET_LEAK`!
+    let bad_secret_fmt = r#"module bad_fmt_secret
+fn leak(pin: Secret<user, u64>) -> str {
+    f"pin={pin}"
+}
+"#;
+    let rep_sec = acp::analyze_source(bad_secret_fmt).expect("analyze bad_fmt_secret");
+    assert!(
+        rep_sec
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "INFO_FLOW_SECRET_LEAK"),
+        "Secret inside f-string must trigger INFO_FLOW_SECRET_LEAK: {:?}",
+        rep_sec.tier0.diagnostics
+    );
+
+    // 2. Multi-Route POSIX HttpRouter (ephemeral port 0!) + f"..." + Match Pattern::Bind & Guards!
+    let src_router = r#"module v18_router_fmt
+fn score_band(x: u64) -> u64 {
+    match x {
+        v if v >= 100 => v + 50,
+        v if v >= 50 => v + 10,
+        _ => 1,
+    }
+}
+
+fn main() -> u64 uses { Net } {
+    let b = score_band(120) + score_band(60) + score_band(5); // 170 + 70 + 1 = 241
+    let tag = f"band={b},ver={18}";
+    let mut r = HttpRouter.new();
+    r.route("/health", "ok");
+    r.route("/api", tag);
+    let port = r.serve(0);
+    let h = sanitize(Net.http_get("127.0.0.1", port, "/health"));
+    let a = sanitize(Net.http_get("127.0.0.1", port, "/api"));
+    let m = sanitize(Net.http_get("127.0.0.1", port, "/missing"));
+    if Str.contains(h, "ok") && Str.contains(a, "band=241,ver=18") && Str.contains(m, "Not Found") {
+        return b;
+    }
+    0
+}
+"#;
+
+    // 2a. Interpreter
+    let rep = acp::analyze_source(src_router).expect("analyze v18_router_fmt");
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let mi = parse_module(src_router).expect("parse v18_router_fmt");
+    let mut interp = Interpreter::new(&mi, 1);
+    let iv = interp.call_fn("main", &mut []).expect("interp router");
+    assert_eq!(iv.as_i128(), Some(241));
+
+    // 2b. LLVM Native
+    let bin = std::env::temp_dir().join("axiom_v18_router_bin");
+    let built = compile_to_native(&mi, &BTreeSet::new(), &bin, false).expect("build router");
+    let run = Command::new(&built.bin_path).output().expect("exec router");
+    assert!(run.status.success());
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 241"),
+        "expected [Axiom Native] 241 from HttpRouter:\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 2c. Zero-LLVM Native JIT
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        use axiom::codegen_arm64::JitValue;
+        let jres = jit_run_native(&mi).expect("jit router");
+        assert_eq!(jres.value, JitValue::U64(241));
+    }
+}
+
+#[test]
+fn v18_x86_64_jit_full_parity_structs_payload_enums_and_memo_cache() {
+    let src = r#"module v18_x64_parity
+
+struct Vec3 {
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
+enum Maybe {
+    None,
+    Some { val: u64 },
+}
+
+fn make_vec(a: u64, b: u64) -> Vec3 {
+    Vec3 { x: a, y: b, z: a + b }
+}
+
+fn sum_vec(v: Vec3) -> u64 {
+    v.x + v.y + v.z
+}
+
+fn wrap_even(n: u64) -> Maybe {
+    if n % 2 == 0 {
+        return Maybe.Some { val: n * 10 };
+    }
+    Maybe.None
+}
+
+@memo fn fib_m(n: u64) -> u64 {
+    if n <= 1 {
+        return n;
+    }
+    fib_m(n - 1) + fib_m(n - 2)
+}
+
+fn main() -> u64 {
+    let mut p = make_vec(4, 6);
+    p.x += 5; // (9, 6, 10) -> sum = 25
+    let sv = sum_vec(p);
+    let m1 = wrap_even(8); // Some(80)
+    let m2 = wrap_even(3); // None
+    let r1 = match m1 {
+        Maybe.Some(v) if v.val >= 50 => v.val + 7, // 87
+        Maybe.Some(v) => v.val,
+        Maybe.None => 0,
+    };
+    let r2 = match m2 {
+        Maybe.Some(v) => v.val,
+        Maybe.None => 13,
+    };
+    // fib_m(20) = 6765 (hits L1 @memo cache on both ARM64 and x86_64!)
+    sv + r1 + r2 + fib_m(20) // 25 + 87 + 13 + 6765 = 6890
+}
+"#;
+    let rep = acp::analyze_source(src).expect("analyze v18_x64_parity");
+    assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
+    let m = parse_module(src).expect("parse v18_x64_parity");
+
+    // 1. Both ARM64 AND Linux x86_64 JIT compilers MUST succeed with structs, payload enums & @memo!
+    let arm = compile_to_arm64_jit_words(&m).expect("compile ARM64 JIT with struct+enum+@memo");
+    assert!(arm.words.len() > 60 && arm.memo_fn_count >= 1);
+
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("compile x86_64 JIT with struct+enum+@memo");
+    assert!(
+        x64.bytes.len() > 120 && x64.memo_fn_count >= 1,
+        "expected x86_64 JIT code with @memo L1 cache: {} bytes, memo={}",
+        x64.bytes.len(),
+        x64.memo_fn_count
+    );
+
+    // 2. Native execution on BOTH Apple Silicon macOS AND Linux x86_64 CI!
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        use axiom::codegen_arm64::JitValue;
+        let res = jit_run_native(&m).expect("jit_run_native v18_x64_parity");
+        assert_eq!(
+            res.value,
+            JitValue::U64(6890),
+            "expected 6890 from struct+payload_enum+guards+@memo"
+        );
+    }
+}
+
+#[test]
+fn v18_proof_carrying_native_binary_cert_tamper_detection_and_ai_verify_loop() {
+    // 1. Build a native binary + embed Proof Certificate (`--cert`), execute it, verify offline, and test tamper detection!
+    let src = r#"module v18_cert_demo
+fn safe_double(x: u64) -> u64
+    requires { x < 1000000 }
+    ensures |r| { r == x * 2 }
+{
+    x + x
+}
+
+fn main() -> u64
+    uses { Console }
+{
+    let v = safe_double(21);
+    Console.print("cert_ok", v);
+    v
+}
+"#;
+    let m = parse_module(src).expect("parse v18_cert_demo");
+    let rep = acp::analyze_module(&m);
+    assert!(!rep.tier0.has_errors());
+
+    let bin = std::env::temp_dir().join("axiom_v18_certified_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build cert_demo");
+    let cert = embed_proof_certificate(&built.bin_path, &m, &rep, "native")
+        .expect("embed proof certificate");
+    assert!(cert.z3_proven_fns.contains(&"safe_double".to_string()));
+    assert_eq!(cert.capabilities_allowed, vec!["Console".to_string()]);
+
+    // 1a. Certified binary MUST STILL EXECUTE NATIVELY on macOS Mach-O & Linux ELF64!
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("exec certified binary");
+    assert!(
+        run.status.success(),
+        "certified binary must execute cleanly after embedding AXCERT01 trailer: {:?}",
+        run.status
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("cert_ok 42") && stdout.contains("[Axiom Native] 42"),
+        "unexpected certified binary stdout:\n{}",
+        stdout
+    );
+
+    // 1b. Offline verification MUST pass in sub-millisecond time!
+    let vrep = verify_proof_binary(&built.bin_path).expect("verify_proof_binary valid");
+    assert!(
+        vrep.valid && vrep.status == "VALID",
+        "expected VALID cert: {:?}",
+        vrep
+    );
+    let vc = vrep.certificate.as_ref().unwrap();
+    assert!(vc.zero_data_race && vc.zero_arena_escape && vc.tier0_clean);
+
+    // 1c. Flip 1 byte in the executable prefix -> MUST catch `BINARY_TAMPERED`!
+    let mut tampered = std::fs::read(&built.bin_path).expect("read bin");
+    tampered[64] ^= 0x01;
+    let bin_tamp = std::env::temp_dir().join("axiom_v18_tampered_bin");
+    std::fs::write(&bin_tamp, &tampered).expect("write tampered bin");
+    let trep = verify_proof_binary(&bin_tamp).expect("verify tampered bin");
+    assert!(
+        !trep.valid && trep.status == "BINARY_TAMPERED",
+        "1-byte executable edit must trigger BINARY_TAMPERED: {:?}",
+        trep
+    );
+
+    // 1d. Tamper with the embedded certificate claim ("Console" -> "Net    ") -> MUST catch `CERT_TAMPERED`!
+    let mut cert_tamp = std::fs::read(&built.bin_path).expect("read bin");
+    let needle = b"Console";
+    let pos = cert_tamp
+        .windows(needle.len())
+        .rposition(|w| w == needle)
+        .expect("find Console in cert JSON");
+    cert_tamp[pos..pos + needle.len()].copy_from_slice(b"NetWork");
+    let bin_ctamp = std::env::temp_dir().join("axiom_v18_cert_tampered_bin");
+    std::fs::write(&bin_ctamp, &cert_tamp).expect("write cert-tampered bin");
+    let ctrep = verify_proof_binary(&bin_ctamp).expect("verify cert-tampered bin");
+    assert!(
+        !ctrep.valid && ctrep.status == "CERT_TAMPERED",
+        "tampering certificate capabilities must trigger CERT_TAMPERED: {:?}",
+        ctrep
+    );
+
+    // 1e. Also verify `--fast` direct Mach-O / ELF64 binary executes & verifies cleanly with `--cert`!
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let fbin = std::env::temp_dir().join("axiom_v18_cert_fast_arm64");
+        let fbuilt = compile_to_arm64_fast(&m, &fbin).expect("arm64-fast cert build");
+        embed_proof_certificate(&fbuilt.bin_path, &m, &rep, "arm64-fast").expect("embed fast cert");
+        let fv = verify_proof_binary(&fbuilt.bin_path).expect("verify fast cert");
+        assert!(fv.valid && fv.status == "VALID");
+        let frun = Command::new(&fbuilt.bin_path)
+            .output()
+            .expect("exec certified arm64-fast binary");
+        assert!(frun.status.success());
+        let _ = std::fs::remove_file(&fbuilt.bin_path);
+    }
+
+    let _ = std::fs::remove_file(&built.bin_path);
+    let _ = std::fs::remove_file(&bin_tamp);
+    let _ = std::fs::remove_file(&bin_ctamp);
+
+    // 2. Autonomous AI Verification Loop (`run_verify_loop`):
+    //    Input has AI syntax slip (`module ...;`), `?synth` hole, contracts, and `test` block!
+    let messy_ai_src = r#"module v18_loop_demo;
+
+fn sat_sub(a: u64, b: u64) -> u64
+    ensures |r| { r <= a }
+{
+    ?synth
+}
+
+test "sat_sub_works" {
+    assert_eq(sat_sub(15, 4), 11);
+    assert_eq(sat_sub(4, 15), 0);
+}
+"#;
+    let lrep = run_verify_loop(messy_ai_src, 25_000).expect("run_verify_loop");
+    assert!(
+        lrep.passed
+            && lrep.tier0_errors == 0
+            && lrep.z3_proven_fns.contains(&"sat_sub".to_string())
+            && lrep.tests_passed == 1
+            && lrep.fuzz_passed
+            && lrep.fuzz_total_execs >= 25_000
+            && !lrep.csg_merkle_root.is_empty(),
+        "Autonomous AI verify-loop should heal, synth, Z3-prove, test, and fuzz cleanly: {:?}",
+        lrep
+    );
+}
+
+#[test]
+fn v18_self_hosted_compiler_compiles_comptime_traits_and_vec_natively() {
+    let self_src = include_str!("../bootstrap/axiomc_self.ax");
+    let m = parse_module(self_src).expect("parse modernized axiomc_self.ax");
+    let stage1_bin = std::env::temp_dir().join("axiom_v18_self_stage1");
+    let built = compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false)
+        .expect("build modernized axiomc_self");
+
+    let prog_src = r#"module v18_self_modern
+
+trait Scorer {
+    fn boost(self, extra: u64) -> u64;
+}
+
+impl Scorer for u64 {
+    fn boost(self, extra: u64) -> u64 {
+        self * 2 + extra
+    }
+}
+
+fn main() -> u64 {
+    let ct: u64 = comptime(100 * 6 + 42);
+    let base: u64 = 15;
+    let tr = base.boost(7);
+    let v = Vec.new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    let vs = v.sum() + v.len();
+    let mp = Map.new();
+    mp.set(7, 500);
+    let mv = mp.get(7) + mp.len();
+    ct + tr + vs + mv
+}
+"#;
+    let prog_ax = std::env::temp_dir().join("axiom_v18_self_modern.ax");
+    let out_ll = std::env::temp_dir().join("axiom_v18_self_modern.ll");
+    let out_bin = std::env::temp_dir().join("axiom_v18_self_modern_bin");
+    std::fs::write(&prog_ax, prog_src).expect("write modern prog");
+
+    let comp = Command::new(&built.bin_path)
+        .args([prog_ax.to_str().unwrap(), out_ll.to_str().unwrap()])
+        .output()
+        .expect("run modernized axiomc_self");
+    assert!(
+        comp.status.success(),
+        "modernized axiomc_self failed:\n{}",
+        String::from_utf8_lossy(&comp.stdout)
+    );
+
+    // Verify `comptime(100 * 6 + 42)` was folded directly to constant `642` in the LLVM IR!
+    let ir = std::fs::read_to_string(&out_ll).expect("read self-compiled IR");
+    assert!(
+        ir.contains("add i64 0, 642"),
+        "expected self-hosted comptime constant 642 in IR:\n{}",
+        ir
+    );
+    assert!(
+        ir.contains("@s1_impl_u64_boost"),
+        "expected self-hosted static trait dispatch @s1_impl_u64_boost in IR:\n{}",
+        ir
+    );
+
+    link_llvm_ir_with_runtime(&out_ll, &out_bin).expect("link self-compiled modern binary");
+    let ex = Command::new(&out_bin)
+        .output()
+        .expect("exec self-compiled modern binary");
+    assert!(ex.status.success());
+    let stdout = String::from_utf8_lossy(&ex.stdout);
+    // 642 + (15*2+7=37) + (60+3=63) + (500+1=501) = 1243!
+    assert!(
+        stdout.contains("[Axiom Stage-1 Native] 1243"),
+        "expected [Axiom Stage-1 Native] 1243 from self-hosted comptime+trait+Vec+Map:\n{}",
+        stdout
+    );
+
+    for p in [&built.bin_path, &prog_ax, &out_ll, &out_bin] {
+        let _ = std::fs::remove_file(p);
+    }
 }

@@ -22,6 +22,107 @@ uint64_t axiom_timer_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
+// === v1.8 Deterministic O(1) Scoped Bump Arena (`arena { ... }`) ===
+static const size_t AXIOM_PORTABLE_PAGE = 16384;
+
+static size_t align_page_portable(size_t bytes) {
+    if (bytes == 0) return AXIOM_PORTABLE_PAGE;
+    return (bytes + AXIOM_PORTABLE_PAGE - 1) & ~(AXIOM_PORTABLE_PAGE - 1);
+}
+
+typedef struct AxArenaSlab {
+    uint8_t* raw;
+    uint8_t* base;
+    size_t cap;
+    size_t off;
+    struct AxArenaSlab* next;
+} AxArenaSlab;
+
+typedef struct AxArenaFrame {
+    AxArenaSlab* head;
+    struct AxArenaFrame* prev;
+} AxArenaFrame;
+
+static __thread AxArenaFrame* tl_arena = NULL;
+static __thread AxArenaSlab* tl_arena_slab_cache = NULL;
+static uint64_t g_arena_freed_bytes = 0;
+
+static AxArenaSlab* ax_arena_new_slab(size_t min_cap) {
+    size_t cap = min_cap > (4 * 1024 * 1024) ? align_page_portable(min_cap) : (4 * 1024 * 1024);
+    if (cap == (4 * 1024 * 1024) && tl_arena_slab_cache != NULL) {
+        AxArenaSlab* s = tl_arena_slab_cache;
+        tl_arena_slab_cache = NULL;
+        s->off = 0;
+        s->next = NULL;
+        return s;
+    }
+    AxArenaSlab* s = (AxArenaSlab*)calloc(1, sizeof(AxArenaSlab));
+    if (!s) return NULL;
+    s->raw = (uint8_t*)malloc(cap + AXIOM_PORTABLE_PAGE);
+    if (!s->raw) { free(s); return NULL; }
+    uintptr_t p = (uintptr_t)s->raw;
+    uintptr_t aligned = (p + AXIOM_PORTABLE_PAGE - 1) & ~(uintptr_t)(AXIOM_PORTABLE_PAGE - 1);
+    s->base = (uint8_t*)aligned;
+    s->cap = cap;
+    s->off = 0;
+    s->next = NULL;
+    return s;
+}
+
+static void* ax_arena_alloc_aligned(size_t bytes, size_t align) {
+    if (!tl_arena) return NULL;
+    if (align < 8) align = 8;
+    AxArenaSlab* s = tl_arena->head;
+    size_t aligned_off = (s->off + align - 1) & ~(align - 1);
+    if (aligned_off + bytes > s->cap) {
+        AxArenaSlab* ns = ax_arena_new_slab(bytes + align);
+        if (!ns) return NULL;
+        ns->next = s;
+        tl_arena->head = ns;
+        s = ns;
+        aligned_off = 0;
+    }
+    void* out = s->base + aligned_off;
+    s->off = aligned_off + bytes;
+    memset(out, 0, bytes);
+    return out;
+}
+
+void axiom_arena_enter(void) {
+    AxArenaFrame* f = (AxArenaFrame*)malloc(sizeof(AxArenaFrame));
+    if (!f) return;
+    f->head = ax_arena_new_slab(4 * 1024 * 1024);
+    f->prev = tl_arena;
+    tl_arena = f;
+}
+
+void axiom_arena_exit(void) {
+    if (!tl_arena) return;
+    AxArenaFrame* f = tl_arena;
+    tl_arena = f->prev;
+    AxArenaSlab* s = f->head;
+    uint64_t reclaimed = 0;
+    while (s) {
+        AxArenaSlab* nxt = s->next;
+        reclaimed += (uint64_t)s->off;
+        if (s->cap == (4 * 1024 * 1024) && tl_arena_slab_cache == NULL) {
+            s->off = 0;
+            s->next = NULL;
+            tl_arena_slab_cache = s;
+        } else {
+            free(s->raw);
+            free(s);
+        }
+        s = nxt;
+    }
+    __atomic_fetch_add(&g_arena_freed_bytes, reclaimed, __ATOMIC_RELAXED);
+    free(f);
+}
+
+uint64_t axiom_arena_freed_bytes(void) {
+    return __atomic_load_n(&g_arena_freed_bytes, __ATOMIC_RELAXED);
+}
+
 typedef void (*axiom_par_chunk_fn)(uint64_t lo, uint64_t hi, void* ctx);
 typedef void (*axiom_par_task_fn)(void* ctx);
 
@@ -563,9 +664,15 @@ typedef struct {
     uint64_t* data;
     uint64_t len;
     uint64_t cap;
+    uint8_t is_arena;
 } AxVec;
 
 void* axiom_vec_new(void) {
+    AxVec* v = (AxVec*)ax_arena_alloc_aligned(sizeof(AxVec), 8);
+    if (v) {
+        v->is_arena = 1;
+        return v;
+    }
     return calloc(1, sizeof(AxVec));
 }
 
@@ -574,8 +681,17 @@ void axiom_vec_push(void* vp, uint64_t val) {
     if (!v) return;
     if (v->len == v->cap) {
         uint64_t nc = v->cap == 0 ? 16 : v->cap * 2;
-        v->data = (uint64_t*)realloc(v->data, (size_t)nc * sizeof(uint64_t));
-        v->cap = nc;
+        if (v->is_arena && tl_arena != NULL) {
+            uint64_t* nd = (uint64_t*)ax_arena_alloc_aligned((size_t)nc * sizeof(uint64_t), 8);
+            if (nd) {
+                if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(uint64_t));
+                v->data = nd;
+                v->cap = nc;
+            }
+        } else {
+            v->data = (uint64_t*)realloc(v->data, (size_t)nc * sizeof(uint64_t));
+            v->cap = nc;
+        }
     }
     v->data[v->len++] = val;
 }
@@ -1447,11 +1563,23 @@ typedef struct {
 } AxTensor;
 
 static AxTensor* ax_tensor_alloc(uint64_t rows, uint64_t cols) {
-    AxTensor* t = (AxTensor*)calloc(1, sizeof(AxTensor));
-    if (!t) return NULL;
-    t->rows = rows;
-    t->cols = cols;
     size_t n = (size_t)(rows * cols);
+    size_t bytes = (n > 0 ? n : 1) * sizeof(float);
+    AxTensor* t = (AxTensor*)ax_arena_alloc_aligned(sizeof(AxTensor), 8);
+    if (t) {
+        t->rows = rows;
+        t->cols = cols;
+        void* amem = ax_arena_alloc_aligned(bytes, 64);
+        if (amem) {
+            t->data = (float*)amem;
+            return t;
+        }
+    } else {
+        t = (AxTensor*)calloc(1, sizeof(AxTensor));
+        if (!t) return NULL;
+        t->rows = rows;
+        t->cols = cols;
+    }
     t->data = (float*)calloc(n > 0 ? n : 1, sizeof(float));
     return t;
 }
@@ -1605,4 +1733,308 @@ void axiom_tensor_sgd_step(void* param_p, void* grad_p, double lr) {
     uint64_t n = p->rows * p->cols;
     float lrf = (float)lr;
     for (uint64_t i = 0; i < n; i++) p->data[i] -= lrf * g->data[i];
+}
+
+// === v1.8 Native GGUF v3 Binary Model Save/Load & Autoregressive KvCache ===
+uint64_t axiom_tensor_save_gguf(void* tp, const char* path) {
+    AxTensor* t = (AxTensor*)tp;
+    if (!t || !path) return 0;
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    const char magic[4] = {'G', 'G', 'U', 'F'};
+    uint32_t version = 3;
+    uint64_t tensor_cnt = 1;
+    uint64_t kv_cnt = 0;
+    const char* tname = "weight";
+    uint64_t name_len = 6;
+    uint32_t n_dims = 2;
+    uint64_t dim0 = t->cols;
+    uint64_t dim1 = t->rows;
+    uint32_t ggml_type_f32 = 0;
+    uint64_t offset = 0;
+    int ok = 1;
+    ok &= fwrite(magic, 1, 4, f) == 4;
+    ok &= fwrite(&version, sizeof(uint32_t), 1, f) == 1;
+    ok &= fwrite(&tensor_cnt, sizeof(uint64_t), 1, f) == 1;
+    ok &= fwrite(&kv_cnt, sizeof(uint64_t), 1, f) == 1;
+    ok &= fwrite(&name_len, sizeof(uint64_t), 1, f) == 1;
+    ok &= fwrite(tname, 1, (size_t)name_len, f) == (size_t)name_len;
+    ok &= fwrite(&n_dims, sizeof(uint32_t), 1, f) == 1;
+    ok &= fwrite(&dim0, sizeof(uint64_t), 1, f) == 1;
+    ok &= fwrite(&dim1, sizeof(uint64_t), 1, f) == 1;
+    ok &= fwrite(&ggml_type_f32, sizeof(uint32_t), 1, f) == 1;
+    ok &= fwrite(&offset, sizeof(uint64_t), 1, f) == 1;
+    long pos = ftell(f);
+    size_t pad = (pos >= 0 && (pos % 32) != 0) ? (size_t)(32 - (pos % 32)) : 0;
+    uint8_t zeros[32];
+    memset(zeros, 0, sizeof(zeros));
+    if (pad > 0) ok &= fwrite(zeros, 1, pad, f) == pad;
+    size_t n = (size_t)(t->rows * t->cols);
+    if (n > 0) ok &= fwrite(t->data, sizeof(float), n, f) == n;
+    fclose(f);
+    return ok ? 1 : 0;
+}
+
+void* axiom_tensor_load_gguf(const char* path) {
+    if (!path) return ax_tensor_alloc(0, 0);
+    FILE* f = fopen(path, "rb");
+    if (!f) return ax_tensor_alloc(0, 0);
+    char magic[4];
+    uint32_t version = 0;
+    uint64_t tensor_cnt = 0, kv_cnt = 0;
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0 ||
+        fread(&version, sizeof(uint32_t), 1, f) != 1 || version < 2 ||
+        fread(&tensor_cnt, sizeof(uint64_t), 1, f) != 1 || tensor_cnt == 0 ||
+        fread(&kv_cnt, sizeof(uint64_t), 1, f) != 1 || kv_cnt != 0) {
+        fclose(f);
+        return ax_tensor_alloc(0, 0);
+    }
+    uint64_t name_len = 0;
+    if (fread(&name_len, sizeof(uint64_t), 1, f) != 1 || name_len > 4096) {
+        fclose(f);
+        return ax_tensor_alloc(0, 0);
+    }
+    fseek(f, (long)name_len, SEEK_CUR);
+    uint32_t n_dims = 0;
+    if (fread(&n_dims, sizeof(uint32_t), 1, f) != 1 || n_dims == 0 || n_dims > 4) {
+        fclose(f);
+        return ax_tensor_alloc(0, 0);
+    }
+    uint64_t dims[4] = {1, 1, 1, 1};
+    if (fread(dims, sizeof(uint64_t), n_dims, f) != n_dims) {
+        fclose(f);
+        return ax_tensor_alloc(0, 0);
+    }
+    uint32_t ggml_type = 0;
+    uint64_t offset = 0;
+    if (fread(&ggml_type, sizeof(uint32_t), 1, f) != 1 ||
+        fread(&offset, sizeof(uint64_t), 1, f) != 1 || ggml_type != 0) {
+        fclose(f);
+        return ax_tensor_alloc(0, 0);
+    }
+    long pos = ftell(f);
+    long data_start = (pos >= 0) ? ((pos + 31) & ~31L) : 0;
+    fseek(f, data_start + (long)offset, SEEK_SET);
+    uint64_t cols = dims[0];
+    uint64_t rows = n_dims >= 2 ? dims[1] : 1;
+    AxTensor* t = ax_tensor_alloc(rows, cols);
+    size_t n = (size_t)(rows * cols);
+    if (t && n > 0) {
+        size_t got = fread(t->data, sizeof(float), n, f);
+        (void)got;
+    }
+    fclose(f);
+    return t;
+}
+
+typedef struct {
+    float* k_data;
+    float* v_data;
+    uint64_t max_seq;
+    uint64_t head_dim;
+    uint64_t len;
+} AxKvCache;
+
+void* axiom_kv_new(uint64_t max_seq, uint64_t head_dim) {
+    AxKvCache* kv = (AxKvCache*)calloc(1, sizeof(AxKvCache));
+    if (!kv) return NULL;
+    kv->max_seq = max_seq > 0 ? max_seq : 1;
+    kv->head_dim = head_dim > 0 ? head_dim : 1;
+    size_t n = (size_t)(kv->max_seq * kv->head_dim);
+    kv->k_data = (float*)calloc(n, sizeof(float));
+    kv->v_data = (float*)calloc(n, sizeof(float));
+    kv->len = 0;
+    return kv;
+}
+
+void axiom_kv_append(void* kvp, void* kp, void* vp) {
+    AxKvCache* kv = (AxKvCache*)kvp;
+    AxTensor* kt = (AxTensor*)kp;
+    AxTensor* vt = (AxTensor*)vp;
+    if (!kv || !kt || !vt || kt->cols != kv->head_dim || vt->cols != kv->head_dim) return;
+    uint64_t add = kt->rows < vt->rows ? kt->rows : vt->rows;
+    if (kv->len + add > kv->max_seq) add = kv->max_seq - kv->len;
+    if (add == 0) return;
+    size_t floats = (size_t)(add * kv->head_dim);
+    memcpy(kv->k_data + kv->len * kv->head_dim, kt->data, floats * sizeof(float));
+    memcpy(kv->v_data + kv->len * kv->head_dim, vt->data, floats * sizeof(float));
+    kv->len += add;
+}
+
+uint64_t axiom_kv_len(void* kvp) {
+    AxKvCache* kv = (AxKvCache*)kvp;
+    return kv ? kv->len : 0;
+}
+
+void* axiom_kv_attend(void* kvp, void* qp) {
+    AxKvCache* kv = (AxKvCache*)kvp;
+    AxTensor* q = (AxTensor*)qp;
+    if (!kv || !q || kv->len == 0 || q->cols != kv->head_dim) return ax_tensor_alloc(0, 0);
+    uint64_t Q = q->rows, S = kv->len, D = kv->head_dim;
+    AxTensor* out = ax_tensor_alloc(Q, D);
+    float inv_sqrt_d = 1.0f / sqrtf((float)D);
+    float* scores = (float*)malloc((size_t)S * sizeof(float));
+    if (!scores) return out;
+    for (uint64_t qi = 0; qi < Q; qi++) {
+        const float* qr = q->data + qi * D;
+        float mx = -1e30f;
+        for (uint64_t si = 0; si < S; si++) {
+            const float* kr = kv->k_data + si * D;
+            float dot = 0.0f;
+            for (uint64_t d = 0; d < D; d++) dot += qr[d] * kr[d];
+            float sc = dot * inv_sqrt_d;
+            scores[si] = sc;
+            if (sc > mx) mx = sc;
+        }
+        float denom = 0.0f;
+        for (uint64_t si = 0; si < S; si++) {
+            scores[si] = expf(scores[si] - mx);
+            denom += scores[si];
+        }
+        float inv_den = denom > 0.0f ? 1.0f / denom : 0.0f;
+        float* orow = out->data + qi * D;
+        for (uint64_t si = 0; si < S; si++) {
+            float w = scores[si] * inv_den;
+            const float* vr = kv->v_data + si * D;
+            for (uint64_t d = 0; d < D; d++) orow[d] += w * vr[d];
+        }
+    }
+    free(scores);
+    return out;
+}
+
+// === v1.8 Multi-Route POSIX Socket `HttpRouter` & String Formatting Helpers ===
+typedef struct {
+    char* paths[64];
+    char* bodies[64];
+    uint64_t count;
+} AxHttpRouter;
+
+void* axiom_http_router_new(void) {
+    return calloc(1, sizeof(AxHttpRouter));
+}
+
+void axiom_http_router_route(void* rp, const char* path, const char* body) {
+    AxHttpRouter* r = (AxHttpRouter*)rp;
+    if (!r || !path || !body || r->count >= 64) return;
+    r->paths[r->count] = ax_strdup(path);
+    r->bodies[r->count] = ax_strdup(body);
+    r->count++;
+}
+
+typedef struct {
+    int listen_fd;
+    AxHttpRouter* router;
+    uint64_t max_reqs;
+} AxHttpRouterSrvArg;
+
+static void* ax_http_router_loop(void* raw) {
+    AxHttpRouterSrvArg* a = (AxHttpRouterSrvArg*)raw;
+    for (uint64_t handled = 0; handled < a->max_reqs; handled++) {
+        int cfd = accept(a->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        char req_buf[1024];
+        ssize_t n = recv(cfd, req_buf, sizeof(req_buf) - 1, 0);
+        char req_path[256] = "/";
+        if (n > 0) {
+            req_buf[n] = '\0';
+            char* sp1 = strchr(req_buf, ' ');
+            if (sp1) {
+                char* sp2 = strchr(sp1 + 1, ' ');
+                size_t plen = sp2 ? (size_t)(sp2 - (sp1 + 1)) : 0;
+                if (plen > 0 && plen < sizeof(req_path)) {
+                    memcpy(req_path, sp1 + 1, plen);
+                    req_path[plen] = '\0';
+                }
+            }
+        }
+        const char* body = "Not Found";
+        const char* status = "404 Not Found";
+        for (uint64_t i = 0; i < a->router->count; i++) {
+            if (strcmp(a->router->paths[i], req_path) == 0) {
+                body = a->router->bodies[i];
+                status = "200 OK";
+                break;
+            }
+        }
+        size_t blen = strlen(body);
+        char hdr[256];
+        int hlen = snprintf(
+            hdr, sizeof(hdr),
+            "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+            status, blen
+        );
+        ssize_t _w1 = send(cfd, hdr, (size_t)hlen, 0);
+        ssize_t _w2 = send(cfd, body, blen, 0);
+        (void)_w1; (void)_w2;
+        close(cfd);
+    }
+    close(a->listen_fd);
+    free(a);
+    return NULL;
+}
+
+uint64_t axiom_http_router_serve(void* rp, uint64_t port) {
+    AxHttpRouter* r = (AxHttpRouter*)rp;
+    if (!r) return 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) {
+        close(fd);
+        return 0;
+    }
+    socklen_t alen = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr*)&addr, &alen) != 0) {
+        close(fd);
+        return 0;
+    }
+    uint64_t bound_port = (uint64_t)ntohs(addr.sin_port);
+    AxHttpRouterSrvArg* a = (AxHttpRouterSrvArg*)malloc(sizeof(AxHttpRouterSrvArg));
+    a->listen_fd = fd;
+    a->router = r;
+    a->max_reqs = 64;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&th, &attr, ax_http_router_loop, a);
+    pthread_attr_destroy(&attr);
+    return bound_port;
+}
+
+static char* ax_alloc_str_buf(size_t n) {
+    char* p = (char*)ax_arena_alloc_aligned(n, 8);
+    return p ? p : (char*)malloc(n);
+}
+
+const char* axiom_u64_to_str(uint64_t v) {
+    char* buf = ax_alloc_str_buf(32);
+    if (!buf) return "";
+    snprintf(buf, 32, "%llu", (unsigned long long)v);
+    return buf;
+}
+
+const char* axiom_i64_to_str(int64_t v) {
+    char* buf = ax_alloc_str_buf(32);
+    if (!buf) return "";
+    snprintf(buf, 32, "%lld", (long long)v);
+    return buf;
+}
+
+const char* axiom_f64_to_str(double v) {
+    char* buf = ax_alloc_str_buf(48);
+    if (!buf) return "";
+    snprintf(buf, 48, "%.6g", v);
+    return buf;
+}
+
+const char* axiom_bool_to_str(uint64_t v) {
+    return v ? "true" : "false";
 }

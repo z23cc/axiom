@@ -809,6 +809,17 @@ impl Parser {
                     let body = self.parse_block()?;
                     stmts.push(Stmt::Spawn { body, span: sp });
                 }
+                TokenKind::Ident(ref kw)
+                    if kw == "arena"
+                        && self
+                            .tokens
+                            .get(self.pos + 1)
+                            .is_some_and(|t| t.kind == TokenKind::LBrace) =>
+                {
+                    let sp = self.bump().span;
+                    let body = self.parse_block()?;
+                    stmts.push(Stmt::Arena { body, span: sp });
+                }
                 TokenKind::If => {
                     // If followed by RBrace at end of block with an else, treat as tail IfExpr;
                     // otherwise parse as statement.
@@ -1520,6 +1531,19 @@ impl Parser {
                         span: tok.span,
                     });
                 }
+                if name == "f" {
+                    if let TokenKind::Str(raw) = self.peek().kind.clone() {
+                        let s_span = self.peek().span;
+                        if s_span.line == tok.span.line && s_span.col == tok.span.col + 1 {
+                            self.bump();
+                            let parts = parse_format_string_parts(&raw, s_span)?;
+                            return Ok(Expr::FormatStr {
+                                parts,
+                                span: tok.span,
+                            });
+                        }
+                    }
+                }
                 // Function call
                 if self.check(&TokenKind::LParen) {
                     let args = self.parse_call_args()?;
@@ -1610,10 +1634,16 @@ impl Parser {
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let aspan = self.peek().span;
             let pattern = self.parse_pattern()?;
+            let guard = if self.eat(&TokenKind::If) {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
             self.expect(&TokenKind::FatArrow, "'=>'")?;
             let body = self.parse_expr()?;
             arms.push(MatchArm {
                 pattern,
+                guard,
                 body,
                 span: aspan,
             });
@@ -1648,6 +1678,9 @@ impl Parser {
             }
             TokenKind::Ident(ts) => {
                 self.bump();
+                if self.check(&TokenKind::If) || self.check(&TokenKind::FatArrow) {
+                    return Ok(Pattern::Bind(ts));
+                }
                 let variant = if self.eat(&TokenKind::Lt) {
                     let (v, _) = self.expect_ident("state variant")?;
                     self.expect(&TokenKind::Gt, "'>'")?;
@@ -1676,4 +1709,58 @@ impl Parser {
             }),
         }
     }
+}
+
+fn parse_format_string_parts(raw: &str, span: Span) -> Result<Vec<FormatPart>, ParseError> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if i + 1 < chars.len() && chars[i + 1] == '{' {
+                cur.push('{');
+                i += 2;
+                continue;
+            }
+            if !cur.is_empty() {
+                parts.push(FormatPart::Lit(std::mem::take(&mut cur)));
+            }
+            i += 1;
+            let mut expr_src = String::new();
+            let mut depth = 1usize;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '{' {
+                    depth += 1;
+                    expr_src.push(chars[i]);
+                } else if chars[i] == '}' {
+                    depth -= 1;
+                    if depth > 0 {
+                        expr_src.push(chars[i]);
+                    }
+                } else {
+                    expr_src.push(chars[i]);
+                }
+                i += 1;
+            }
+            if depth != 0 {
+                return Err(ParseError {
+                    message: "unterminated '{...}' inside format string".into(),
+                    span,
+                });
+            }
+            let e = parse_expr_str(&expr_src)?;
+            parts.push(FormatPart::Expr(e));
+        } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+            cur.push('}');
+            i += 2;
+        } else {
+            cur.push(chars[i]);
+            i += 1;
+        }
+    }
+    if !cur.is_empty() || parts.is_empty() {
+        parts.push(FormatPart::Lit(cur));
+    }
+    Ok(parts)
 }

@@ -33,14 +33,18 @@ pub struct X86FastBuildResult {
     pub opt_stats: OptStats,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct X86JitCompiled {
     pub bytes: Vec<u8>,
     pub pinned_strings: Vec<std::ffi::CString>,
+    pub pinned_memo_tables: Vec<Box<[u64]>>,
+    pub memo_fn_count: usize,
     pub main_kind_tag: u8, // 0=u64, 1=i64, 2=f64, 3=bool
     pub compile_us: u128,
     pub opt_stats: OptStats,
 }
+
+type X86StructSlotBinding = (String, Vec<(String, usize, ValKind)>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ValKind {
@@ -69,72 +73,156 @@ impl ValKind {
     }
 }
 
-fn count_slots_expr(e: &Expr) -> usize {
+fn count_slots_expr(
+    e: &Expr,
+    struct_defs: &BTreeMap<String, Vec<(String, ValKind)>>,
+    payload_enums: &BTreeSet<String>,
+) -> usize {
     match e {
         Expr::IfExpr {
             cond,
             then_blk,
             else_blk,
             ..
-        } => count_slots_expr(cond) + count_slots_block(then_blk) + count_slots_block(else_blk),
+        } => {
+            count_slots_expr(cond, struct_defs, payload_enums)
+                + count_slots_block(then_blk, struct_defs, payload_enums)
+                + count_slots_block(else_blk, struct_defs, payload_enums)
+        }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            1 + count_slots_expr(scrutinee)
+            2 + count_slots_expr(scrutinee, struct_defs, payload_enums)
                 + arms
                     .iter()
                     .map(|a| {
-                        let b =
-                            matches!(&a.pattern, Pattern::Variant { bind: Some(_), .. }) as usize;
-                        b + count_slots_expr(&a.body)
+                        let b = match &a.pattern {
+                            Pattern::Variant { bind: Some(_), .. } => 1,
+                            Pattern::Bind(_) => 2,
+                            _ => 0,
+                        };
+                        let g = a
+                            .guard
+                            .as_ref()
+                            .map_or(0, |ge| count_slots_expr(ge, struct_defs, payload_enums));
+                        b + g + count_slots_expr(&a.body, struct_defs, payload_enums)
                     })
                     .sum::<usize>()
         }
-        Expr::Binary { lhs, rhs, .. } => count_slots_expr(lhs) + count_slots_expr(rhs),
-        Expr::Unary { expr, .. } | Expr::Declassify { expr, .. } | Expr::Sanitize { expr, .. } => {
-            count_slots_expr(expr)
+        Expr::StructLit { fields, .. } => fields
+            .iter()
+            .map(|(_, v)| count_slots_expr(v, struct_defs, payload_enums))
+            .sum(),
+        Expr::VariantLit { fields, .. } => fields
+            .iter()
+            .map(|(_, v)| count_slots_expr(v, struct_defs, payload_enums))
+            .sum(),
+        Expr::FieldAccess { expr: base, .. } => count_slots_expr(base, struct_defs, payload_enums),
+        Expr::FormatStr { parts, .. } => parts
+            .iter()
+            .map(|p| match p {
+                FormatPart::Lit(_) => 0,
+                FormatPart::Expr(ex) => count_slots_expr(ex, struct_defs, payload_enums),
+            })
+            .sum(),
+        Expr::Binary { lhs, rhs, .. } => {
+            count_slots_expr(lhs, struct_defs, payload_enums)
+                + count_slots_expr(rhs, struct_defs, payload_enums)
         }
-        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
-            args.iter().map(|a| count_slots_expr(&a.expr)).sum()
-        }
+        Expr::Unary { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Comptime { expr, .. }
+        | Expr::Try { expr, .. } => count_slots_expr(expr, struct_defs, payload_enums),
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => args
+            .iter()
+            .map(|a| count_slots_expr(&a.expr, struct_defs, payload_enums))
+            .sum(),
         _ => 0,
     }
 }
 
-fn count_slots_block(blk: &Block) -> usize {
+fn slot_width_for_type(
+    ty: &TypeExpr,
+    struct_defs: &BTreeMap<String, Vec<(String, ValKind)>>,
+    payload_enums: &BTreeSet<String>,
+) -> usize {
+    if let TypeExpr::Named(n) = ty {
+        if let Some(fields) = struct_defs.get(n) {
+            return fields.len().max(1);
+        }
+        if payload_enums.contains(n) {
+            return 2;
+        }
+    }
+    1
+}
+
+fn count_slots_block(
+    blk: &Block,
+    struct_defs: &BTreeMap<String, Vec<(String, ValKind)>>,
+    payload_enums: &BTreeSet<String>,
+) -> usize {
     let mut n = 0usize;
     for s in &blk.stmts {
         match s {
-            Stmt::Let { value, .. } => n += 1 + count_slots_expr(value),
-            Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
-                n += count_slots_expr(value)
+            Stmt::Let { ty, value, .. } => {
+                let w = if let Some(t) = ty {
+                    slot_width_for_type(t, struct_defs, payload_enums)
+                } else {
+                    match value {
+                        Expr::StructLit { name, .. } => {
+                            struct_defs.get(name).map_or(1, |f| f.len().max(1))
+                        }
+                        Expr::VariantLit { typestate, .. } if payload_enums.contains(typestate) => {
+                            2
+                        }
+                        _ => 4, // conservative upper bound for struct-returning calls
+                    }
+                };
+                n += w + count_slots_expr(value, struct_defs, payload_enums);
             }
-            Stmt::Return { value: Some(v), .. } => n += count_slots_expr(v),
+            Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                n += count_slots_expr(value, struct_defs, payload_enums);
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                n += count_slots_expr(v, struct_defs, payload_enums);
+            }
             Stmt::If {
                 cond,
                 then_blk,
                 else_blk,
                 ..
             } => {
-                n += count_slots_expr(cond)
-                    + count_slots_block(then_blk)
-                    + else_blk.as_ref().map_or(0, count_slots_block);
+                n += count_slots_expr(cond, struct_defs, payload_enums)
+                    + count_slots_block(then_blk, struct_defs, payload_enums)
+                    + else_blk
+                        .as_ref()
+                        .map_or(0, |eb| count_slots_block(eb, struct_defs, payload_enums));
             }
-            Stmt::While { cond, body, .. } => n += count_slots_expr(cond) + count_slots_block(body),
+            Stmt::While { cond, body, .. } => {
+                n += count_slots_expr(cond, struct_defs, payload_enums)
+                    + count_slots_block(body, struct_defs, payload_enums);
+            }
             Stmt::ForRange {
                 start, end, body, ..
             }
             | Stmt::ParFor {
                 start, end, body, ..
-            } => n += 2 + count_slots_expr(start) + count_slots_expr(end) + count_slots_block(body),
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
-                n += count_slots_block(body);
+            } => {
+                n += 2
+                    + count_slots_expr(start, struct_defs, payload_enums)
+                    + count_slots_expr(end, struct_defs, payload_enums)
+                    + count_slots_block(body, struct_defs, payload_enums);
+            }
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+                n += count_slots_block(body, struct_defs, payload_enums);
             }
             _ => {}
         }
     }
     if let Some(t) = &blk.tail {
-        n += count_slots_expr(t);
+        n += count_slots_expr(t, struct_defs, payload_enums);
     }
     n
 }
@@ -143,20 +231,32 @@ struct X86Emitter {
     code: Vec<u8>,
     fn_offsets: HashMap<String, usize>,
     fn_ret_kind: BTreeMap<String, ValKind>,
+    fn_ret_type: BTreeMap<String, TypeExpr>,
     fn_param_counts: HashMap<String, usize>,
+    struct_defs: BTreeMap<String, Vec<(String, ValKind)>>,
     variant_tags: BTreeMap<(String, String), i64>,
+    variant_payload_field: BTreeMap<(String, String), Option<(String, ValKind)>>,
+    payload_enums: BTreeSet<String>,
     call_patches: Vec<(usize, String)>, // offset of rel32 inside E8 rel32
     str_patches: Vec<(usize, Vec<u8>)>, // offset of rel32 inside 48 8D 35 rel32 (LEA RSI)
     needs_print_u64: bool,
     needs_print_i64: bool,
     jit_mode: bool,
     pinned_strings: Vec<std::ffi::CString>,
+    pinned_memo_tables: Vec<Box<[u64]>>,
+    memo_fn_count: usize,
 
     // Per-function state
     cur_fn_name: String,
     cur_fn_body_start: usize,
     cur_fn_default_kind: ValKind,
+    cur_fn_ret_struct: Option<String>,
+    cur_fn_ret_payload_enum: Option<String>,
+    cur_fn_has_aggregate_param: bool,
+    cur_fn_memo_ptr: Option<u64>,
     scopes: Vec<HashMap<String, (usize, ValKind)>>,
+    struct_scopes: Vec<HashMap<String, X86StructSlotBinding>>,
+    enum_scopes: Vec<HashMap<String, (String, usize, usize)>>,
     vec_vars: BTreeSet<String>,
     vec_f64_vars: BTreeSet<String>,
     vec_str_vars: BTreeSet<String>,
@@ -164,14 +264,22 @@ struct X86Emitter {
     smap_vars: BTreeSet<String>,
     chan_vars: BTreeSet<String>,
     tensor_vars: BTreeSet<String>,
+    kv_vars: BTreeSet<String>,
+    router_vars: BTreeSet<String>,
+    str_vars: BTreeSet<String>,
+    arena_depth: usize,
     next_slot: usize,
 }
 
 impl X86Emitter {
     fn new(m: &Module) -> Result<Self, String> {
         let mut fn_ret_kind = BTreeMap::new();
+        let mut fn_ret_type = BTreeMap::new();
         let mut fn_param_counts = HashMap::new();
+        let mut struct_defs = BTreeMap::new();
         let mut variant_tags = BTreeMap::new();
+        let mut variant_payload_field = BTreeMap::new();
+        let mut payload_enums = BTreeSet::new();
 
         for item in &m.items {
             match item {
@@ -187,15 +295,45 @@ impl X86Emitter {
                         ef.name
                     ));
                 }
+                Item::Struct(sd) => {
+                    if sd.fields.len() > 4 {
+                        return Err(format!(
+                            "`x86_64-fast` supports structs up to 4 fields (`{}` has {}) — use `axiom build`",
+                            sd.name,
+                            sd.fields.len()
+                        ));
+                    }
+                    let fields = sd
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.clone(), ValKind::from_type(&f.ty)))
+                        .collect();
+                    struct_defs.insert(sd.name.clone(), fields);
+                }
                 Item::Typestate(ts) => {
+                    let mut has_payload = false;
                     for (idx, v) in ts.variants.iter().enumerate() {
-                        if !v.fields.is_empty() {
+                        if v.fields.len() > 1 {
                             return Err(format!(
-                                "`x86_64-fast` backend supports fieldless enum variants (`{}::{}` has payload) — use `axiom build`",
-                                ts.name, v.name
+                                "`x86_64-fast` supports up to 1 payload field per enum variant (`{}::{}` has {}) — use `axiom build`",
+                                ts.name,
+                                v.name,
+                                v.fields.len()
                             ));
                         }
                         variant_tags.insert((ts.name.clone(), v.name.clone()), idx as i64);
+                        if let Some(f) = v.fields.first() {
+                            has_payload = true;
+                            variant_payload_field.insert(
+                                (ts.name.clone(), v.name.clone()),
+                                Some((f.name.clone(), ValKind::from_type(&f.ty))),
+                            );
+                        } else {
+                            variant_payload_field.insert((ts.name.clone(), v.name.clone()), None);
+                        }
+                    }
+                    if has_payload {
+                        payload_enums.insert(ts.name.clone());
                     }
                 }
                 Item::Fn(f) => {
@@ -203,6 +341,7 @@ impl X86Emitter {
                         continue;
                     }
                     fn_ret_kind.insert(f.name.clone(), ValKind::from_type(&f.ret_ty));
+                    fn_ret_type.insert(f.name.clone(), f.ret_ty.clone());
                     fn_param_counts.insert(f.name.clone(), f.params.len());
                 }
                 _ => {}
@@ -210,21 +349,33 @@ impl X86Emitter {
         }
 
         Ok(Self {
-            code: Vec::with_capacity(1024),
+            code: Vec::with_capacity(2048),
             fn_offsets: HashMap::new(),
             fn_ret_kind,
+            fn_ret_type,
             fn_param_counts,
+            struct_defs,
             variant_tags,
+            variant_payload_field,
+            payload_enums,
             call_patches: Vec::new(),
             str_patches: Vec::new(),
             needs_print_u64: false,
             needs_print_i64: false,
             jit_mode: false,
             pinned_strings: Vec::new(),
+            pinned_memo_tables: Vec::new(),
+            memo_fn_count: 0,
             cur_fn_name: String::new(),
             cur_fn_body_start: 0,
             cur_fn_default_kind: ValKind::Unsigned,
+            cur_fn_ret_struct: None,
+            cur_fn_ret_payload_enum: None,
+            cur_fn_has_aggregate_param: false,
+            cur_fn_memo_ptr: None,
             scopes: Vec::new(),
+            struct_scopes: Vec::new(),
+            enum_scopes: Vec::new(),
             vec_vars: BTreeSet::new(),
             vec_f64_vars: BTreeSet::new(),
             vec_str_vars: BTreeSet::new(),
@@ -232,6 +383,10 @@ impl X86Emitter {
             smap_vars: BTreeSet::new(),
             chan_vars: BTreeSet::new(),
             tensor_vars: BTreeSet::new(),
+            kv_vars: BTreeSet::new(),
+            router_vars: BTreeSet::new(),
+            str_vars: BTreeSet::new(),
+            arena_depth: 0,
             next_slot: 0,
         })
     }
@@ -317,6 +472,71 @@ impl X86Emitter {
         self.emit(&[0x59, 0x48, 0x83, 0xc4, 0x08]); // POP RCX; ADD RSP, 8
     }
 
+    fn emit_mov_rax_from_retreg(&mut self, reg: usize) {
+        match reg {
+            0 => {}
+            1 => self.emit(&[0x48, 0x89, 0xd0]), // MOV RAX, RDX
+            2 => self.emit(&[0x48, 0x89, 0xc8]), // MOV RAX, RCX
+            3 => self.emit(&[0x4c, 0x89, 0xc0]), // MOV RAX, R8
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_pop_aligned_retreg(&mut self, reg: usize) {
+        match reg {
+            0 => self.emit(&[0x58, 0x48, 0x83, 0xc4, 0x08]), // POP RAX; ADD RSP, 8
+            1 => self.emit(&[0x5a, 0x48, 0x83, 0xc4, 0x08]), // POP RDX; ADD RSP, 8
+            2 => self.emit(&[0x59, 0x48, 0x83, 0xc4, 0x08]), // POP RCX; ADD RSP, 8
+            3 => self.emit(&[0x41, 0x58, 0x48, 0x83, 0xc4, 0x08]), // POP R8; ADD RSP, 8
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_return_epilogue(&mut self) -> Result<(), String> {
+        // Exit any active lexical arenas before returning (preserving RAX/RDX/RCX/R8!)
+        if self.jit_mode && self.arena_depth > 0 {
+            let ret_words = if let Some(ref sname) = self.cur_fn_ret_struct {
+                self.struct_defs.get(sname).map_or(1, |f| f.len().max(1))
+            } else if self.cur_fn_ret_payload_enum.is_some() {
+                2
+            } else {
+                1
+            };
+            for r in 0..ret_words {
+                match r {
+                    0 => self.emit_push_aligned_rax(),
+                    1 => self.emit(&[0x48, 0x83, 0xec, 0x08, 0x52]), // SUB RSP, 8; PUSH RDX
+                    2 => self.emit(&[0x48, 0x83, 0xec, 0x08, 0x51]), // SUB RSP, 8; PUSH RCX
+                    3 => self.emit(&[0x48, 0x83, 0xec, 0x08, 0x41, 0x50]), // SUB RSP, 8; PUSH R8
+                    _ => unreachable!(),
+                }
+            }
+            for _ in 0..self.arena_depth {
+                self.emit_jit_c_call("axiom_arena_exit", &[])?;
+            }
+            for r in (0..ret_words).rev() {
+                self.emit_pop_aligned_retreg(r);
+            }
+        }
+        if let Some(table_ptr) = self.cur_fn_memo_ptr {
+            // Store [valid=1, key=RBX, val=RAX] into direct-mapped 2048-slot L1 cache!
+            self.emit(&[0x48, 0x89, 0xc1]); // MOV RCX, RAX
+            self.emit(&[0x48, 0x89, 0xd8]); // MOV RAX, RBX
+            self.emit(&[0x48, 0x25, 0xff, 0x07, 0x00, 0x00]); // AND RAX, 0x7ff
+            self.emit(&[0x48, 0x8d, 0x04, 0x40]); // LEA RAX, [RAX + RAX*2]
+            self.emit(&[0x48, 0xc1, 0xe0, 0x03]); // SHL RAX, 3
+            self.emit(&[0x49, 0xba]); // MOV R10, imm64
+            self.emit_u64(table_ptr);
+            self.emit(&[0x49, 0x01, 0xc2]); // ADD R10, RAX
+            self.emit(&[0x49, 0xc7, 0x02, 0x01, 0x00, 0x00, 0x00]); // MOV QWORD [R10], 1
+            self.emit(&[0x49, 0x89, 0x5a, 0x08]); // MOV [R10 + 8], RBX
+            self.emit(&[0x49, 0x89, 0x4a, 0x10]); // MOV [R10 + 16], RCX
+            self.emit(&[0x48, 0x89, 0xc8]); // MOV RAX, RCX
+        }
+        self.emit_epilogue();
+        Ok(())
+    }
+
     fn emit_epilogue(&mut self) {
         // Restore callee-saved hardware registers RBX, R12..R15 saved at [RBP - 8..-40]
         self.emit(&[0x48, 0x8b, 0x5d, 0xf8]); // MOV RBX, [RBP - 8]
@@ -325,6 +545,297 @@ impl X86Emitter {
         self.emit(&[0x4c, 0x8b, 0x75, 0xe0]); // MOV R14, [RBP - 32]
         self.emit(&[0x4c, 0x8b, 0x7d, 0xd8]); // MOV R15, [RBP - 40]
         self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]); // MOV RSP, RBP; POP RBP; RET
+    }
+
+    fn lookup_struct_var(&self, name: &str) -> Option<X86StructSlotBinding> {
+        for sc in self.struct_scopes.iter().rev() {
+            if let Some(info) = sc.get(name) {
+                return Some(info.clone());
+            }
+        }
+        None
+    }
+
+    fn lookup_enum_var(&self, name: &str) -> Option<(String, usize, usize)> {
+        for sc in self.enum_scopes.iter().rev() {
+            if let Some(info) = sc.get(name) {
+                return Some(info.clone());
+            }
+        }
+        None
+    }
+
+    fn infer_expr_struct(&self, e: &Expr) -> Option<String> {
+        match e {
+            Expr::StructLit { name, .. } if self.struct_defs.contains_key(name) => {
+                Some(name.clone())
+            }
+            Expr::Var(n, _) => self.lookup_struct_var(n).map(|(s, _)| s),
+            Expr::Call { callee, .. } => match self.fn_ret_type.get(callee) {
+                Some(TypeExpr::Named(n)) if self.struct_defs.contains_key(n) => Some(n.clone()),
+                _ => None,
+            },
+            Expr::IfExpr { then_blk, .. } => then_blk
+                .tail
+                .as_deref()
+                .and_then(|t| self.infer_expr_struct(t)),
+            Expr::Match { arms, .. } => arms.first().and_then(|a| self.infer_expr_struct(&a.body)),
+            _ => None,
+        }
+    }
+
+    fn infer_expr_payload_enum(&self, e: &Expr) -> Option<String> {
+        match e {
+            Expr::VariantLit { typestate, .. } if self.payload_enums.contains(typestate) => {
+                Some(typestate.clone())
+            }
+            Expr::Var(n, _) => self.lookup_enum_var(n).map(|(en, _, _)| en),
+            Expr::Call { callee, .. } => match self.fn_ret_type.get(callee) {
+                Some(TypeExpr::Named(n)) if self.payload_enums.contains(n) => Some(n.clone()),
+                _ => None,
+            },
+            Expr::IfExpr { then_blk, .. } => then_blk
+                .tail
+                .as_deref()
+                .and_then(|t| self.infer_expr_payload_enum(t)),
+            Expr::Match { arms, .. } => arms
+                .first()
+                .and_then(|a| self.infer_expr_payload_enum(&a.body)),
+            _ => None,
+        }
+    }
+
+    fn is_str_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::StrLit(_, _) | Expr::FormatStr { .. } => true,
+            Expr::Var(n, _) => self.str_vars.contains(n),
+            Expr::Sanitize { expr, .. }
+            | Expr::Declassify { expr, .. }
+            | Expr::Try { expr, .. }
+            | Expr::Comptime { expr, .. } => self.is_str_expr(expr),
+            Expr::MethodCall {
+                receiver, method, ..
+            } => {
+                (receiver == "Str" && method == "concat")
+                    || (receiver == "Fs" && method == "read_text")
+                    || (receiver == "Json" && method == "get_str")
+                    || (receiver == "Net" && method == "http_get")
+                    || (self.vec_str_vars.contains(receiver) && method == "get")
+            }
+            _ => false,
+        }
+    }
+
+    fn emit_struct_expr_into_retregs(&mut self, e: &Expr) -> Result<String, String> {
+        match e {
+            Expr::StructLit { name, fields, .. } => {
+                let def = self
+                    .struct_defs
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown struct `{}` in x86_64 backend", name))?;
+                for (fname, _) in &def {
+                    let fexpr = fields
+                        .iter()
+                        .find(|(k, _)| k == fname)
+                        .map(|(_, v)| v)
+                        .ok_or_else(|| format!("missing field `{}.{}`", name, fname))?;
+                    self.emit_expr(fexpr)?;
+                    self.emit_push_aligned_rax();
+                }
+                for ri in (0..def.len()).rev() {
+                    self.emit_pop_aligned_retreg(ri);
+                }
+                Ok(name.clone())
+            }
+            Expr::Var(n, _) => {
+                let (sname, slots) = self
+                    .lookup_struct_var(n)
+                    .ok_or_else(|| format!("undefined struct var `{}`", n))?;
+                for (_, slot, _) in &slots {
+                    self.emit_load_slot(*slot);
+                    self.emit_push_aligned_rax();
+                }
+                for ri in (0..slots.len()).rev() {
+                    self.emit_pop_aligned_retreg(ri);
+                }
+                Ok(sname)
+            }
+            Expr::Call { callee, args, .. } => {
+                let sname = self
+                    .infer_expr_struct(e)
+                    .ok_or_else(|| format!("call `{}` does not return struct", callee))?;
+                self.emit_call_expr(callee, args)?;
+                Ok(sname)
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                let sname = self
+                    .infer_expr_struct(e)
+                    .ok_or_else(|| "if-expr does not return struct".to_string())?;
+                self.emit_expr(cond)?;
+                let j_else = self.emit_je_zero_placeholder();
+                self.emit_block_stmts_only(then_blk)?;
+                if let Some(t) = &then_blk.tail {
+                    self.emit_struct_expr_into_retregs(t)?;
+                }
+                let j_end = self.emit_jmp_placeholder();
+                let else_pos = self.code.len();
+                self.patch_rel32(j_else, else_pos);
+                self.emit_block_stmts_only(else_blk)?;
+                if let Some(t) = &else_blk.tail {
+                    self.emit_struct_expr_into_retregs(t)?;
+                }
+                let end_pos = self.code.len();
+                self.patch_rel32(j_end, end_pos);
+                Ok(sname)
+            }
+            _ => Err("unsupported struct expression in x86_64 backend".into()),
+        }
+    }
+
+    fn emit_enum_expr_into_retregs(&mut self, e: &Expr) -> Result<String, String> {
+        match e {
+            Expr::VariantLit {
+                typestate,
+                variant,
+                fields,
+                ..
+            } => {
+                let tag = self
+                    .variant_tags
+                    .get(&(typestate.clone(), variant.clone()))
+                    .copied()
+                    .ok_or_else(|| format!("unknown variant `{}::{}`", typestate, variant))?;
+                self.emit_imm64_rax(tag as u64);
+                self.emit_push_aligned_rax();
+                if let Some((_, val_expr)) = fields.first() {
+                    self.emit_expr(val_expr)?;
+                } else {
+                    self.emit_imm64_rax(0);
+                }
+                self.emit(&[0x48, 0x89, 0xc2]); // MOV RDX, RAX (payload -> RDX)
+                self.emit_pop_aligned_retreg(0); // POP RAX (tag -> RAX)
+                Ok(typestate.clone())
+            }
+            Expr::Var(n, _) => {
+                let (ename, tslot, pslot) = self
+                    .lookup_enum_var(n)
+                    .ok_or_else(|| format!("undefined payload enum var `{}`", n))?;
+                self.emit_load_slot(pslot);
+                self.emit(&[0x48, 0x89, 0xc2]); // MOV RDX, RAX
+                self.emit_load_slot(tslot); // RAX = tag
+                Ok(ename)
+            }
+            Expr::Call { callee, args, .. } => {
+                let ename = self
+                    .infer_expr_payload_enum(e)
+                    .ok_or_else(|| format!("call `{}` does not return payload enum", callee))?;
+                self.emit_call_expr(callee, args)?;
+                Ok(ename)
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                let ename = self
+                    .infer_expr_payload_enum(e)
+                    .ok_or_else(|| "if-expr does not return payload enum".to_string())?;
+                self.emit_expr(cond)?;
+                let j_else = self.emit_je_zero_placeholder();
+                self.emit_block_stmts_only(then_blk)?;
+                if let Some(t) = &then_blk.tail {
+                    self.emit_enum_expr_into_retregs(t)?;
+                }
+                let j_end = self.emit_jmp_placeholder();
+                let else_pos = self.code.len();
+                self.patch_rel32(j_else, else_pos);
+                self.emit_block_stmts_only(else_blk)?;
+                if let Some(t) = &else_blk.tail {
+                    self.emit_enum_expr_into_retregs(t)?;
+                }
+                let end_pos = self.code.len();
+                self.patch_rel32(j_end, end_pos);
+                Ok(ename)
+            }
+            _ => Err("unsupported payload enum expression in x86_64 backend".into()),
+        }
+    }
+
+    fn emit_block_stmts_only(&mut self, blk: &Block) -> Result<(), String> {
+        let copy = Block {
+            stmts: blk.stmts.clone(),
+            tail: None,
+            span: blk.span,
+        };
+        self.emit_block_stmts(&copy)
+    }
+
+    fn emit_call_expr(&mut self, callee: &str, args: &[CallArg]) -> Result<(), String> {
+        let Some(&arity) = self.fn_param_counts.get(callee) else {
+            return Err(format!(
+                "`x86_64-fast` backend cannot call unknown fn `{}`",
+                callee
+            ));
+        };
+        if arity != args.len() {
+            return Err(format!(
+                "`x86_64-fast` backend argument mismatch calling `{}`",
+                callee
+            ));
+        }
+        // Flatten struct & payload-enum args into consecutive System V ABI registers (up to 6).
+        let mut flat_count = 0usize;
+        for a in args {
+            if let Some(sname) = self.infer_expr_struct(&a.expr) {
+                let nfields = self.struct_defs.get(&sname).map_or(0, |f| f.len());
+                self.emit_struct_expr_into_retregs(&a.expr)?;
+                for fi in 0..nfields {
+                    self.emit_mov_rax_from_retreg(fi);
+                    self.emit_push_aligned_rax();
+                    flat_count += 1;
+                }
+            } else if self.infer_expr_payload_enum(&a.expr).is_some() {
+                self.emit_enum_expr_into_retregs(&a.expr)?;
+                self.emit_push_aligned_rax(); // tag
+                self.emit(&[0x48, 0x89, 0xd0]); // MOV RAX, RDX
+                self.emit_push_aligned_rax(); // payload
+                flat_count += 2;
+            } else {
+                self.emit_expr(&a.expr)?;
+                self.emit_push_aligned_rax();
+                flat_count += 1;
+            }
+        }
+        if flat_count > 6 {
+            return Err(format!(
+                "`x86_64-fast` backend supports up to 6 flattened register args (`{}` has {})",
+                callee, flat_count
+            ));
+        }
+        for ri in (0..flat_count).rev() {
+            match ri {
+                0 => self.emit(&[0x5f]),       // POP RDI
+                1 => self.emit(&[0x5e]),       // POP RSI
+                2 => self.emit(&[0x5a]),       // POP RDX
+                3 => self.emit(&[0x59]),       // POP RCX
+                4 => self.emit(&[0x41, 0x58]), // POP R8
+                5 => self.emit(&[0x41, 0x59]), // POP R9
+                _ => unreachable!(),
+            }
+            self.emit(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
+        }
+        self.emit(&[0xe8]); // CALL callee
+        let p = self.code.len();
+        self.emit_i32(0);
+        self.call_patches.push((p, callee.to_string()));
+        Ok(())
     }
 
     fn emit_jmp_placeholder(&mut self) -> usize {
@@ -423,6 +934,18 @@ impl X86Emitter {
                 } else {
                     ValKind::Unsigned
                 }
+            }
+            Expr::FieldAccess {
+                expr: base, field, ..
+            } => {
+                if let Expr::Var(vname, _) = base.as_ref() {
+                    if let Some((_, slots)) = self.lookup_struct_var(vname) {
+                        if let Some((_, _, k)) = slots.iter().find(|(fnm, _, _)| fnm == field) {
+                            return *k;
+                        }
+                    }
+                }
+                self.cur_fn_default_kind
             }
             Expr::MethodCall {
                 receiver, method, ..
@@ -622,6 +1145,75 @@ impl X86Emitter {
                 self.emit_imm64_rax(ptr);
                 Ok(())
             }
+            Expr::FormatStr { parts, .. } if self.jit_mode => {
+                let empty = std::ffi::CString::new("").unwrap_or_default();
+                let empty_ptr = empty.as_ptr() as usize as u64;
+                self.pinned_strings.push(empty);
+                self.emit_imm64_rax(empty_ptr);
+                self.emit_push_aligned_rax(); // acc on stack
+                let concat_addr =
+                    crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_str_concat")
+                        .map(|(a, _)| a)
+                        .ok_or_else(|| "missing axiom_str_concat in x86_64 JIT".to_string())?;
+                for part in parts {
+                    match part {
+                        FormatPart::Lit(s) => {
+                            if s.is_empty() {
+                                continue;
+                            }
+                            let cs = std::ffi::CString::new(s.as_str()).unwrap_or_default();
+                            let ptr = cs.as_ptr() as usize as u64;
+                            self.pinned_strings.push(cs);
+                            self.emit_imm64_rax(ptr);
+                        }
+                        FormatPart::Expr(ex) => {
+                            if self.is_str_expr(ex) {
+                                self.emit_expr(ex)?;
+                            } else {
+                                match self.expr_kind(ex) {
+                                    ValKind::Float => {
+                                        self.emit_jit_c_call_f64_last("axiom_f64_to_str", &[], ex)?;
+                                    }
+                                    ValKind::Signed => {
+                                        self.emit_jit_c_call("axiom_i64_to_str", &[ex])?;
+                                    }
+                                    ValKind::Bool => {
+                                        self.emit_jit_c_call("axiom_bool_to_str", &[ex])?;
+                                    }
+                                    ValKind::Unsigned => {
+                                        self.emit_jit_c_call("axiom_u64_to_str", &[ex])?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // RDI = acc (popped), RSI = part (RAX), call axiom_str_concat
+                    self.emit(&[0x5f, 0x48, 0x83, 0xc4, 0x08]); // POP RDI; ADD RSP, 8
+                    self.emit(&[0x48, 0x89, 0xc6]); // MOV RSI, RAX
+                    self.emit(&[0x49, 0xbb]); // MOV R11, concat_addr
+                    self.emit_u64(concat_addr);
+                    self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+                    self.emit_push_aligned_rax(); // push updated acc
+                }
+                self.emit(&[0x58, 0x48, 0x83, 0xc4, 0x08]); // POP RAX; ADD RSP, 8
+                Ok(())
+            }
+            Expr::FieldAccess {
+                expr: base, field, ..
+            } => {
+                if let Expr::Var(vname, _) = base.as_ref() {
+                    if let Some((_, slots)) = self.lookup_struct_var(vname) {
+                        if let Some((_, slot, _)) = slots.iter().find(|(fnm, _, _)| fnm == field) {
+                            self.emit_load_slot(*slot);
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(format!(
+                    "`x86_64-fast` cannot resolve field access `.{}`",
+                    field
+                ))
+            }
             Expr::Var(name, _) => {
                 let (slot, _) = self
                     .lookup_var(name)
@@ -635,9 +1227,13 @@ impl X86Emitter {
                 fields,
                 ..
             } => {
+                if self.payload_enums.contains(typestate) {
+                    self.emit_enum_expr_into_retregs(expr)?;
+                    return Ok(());
+                }
                 if !fields.is_empty() {
                     return Err(format!(
-                        "`x86_64-fast` does not support payload variant `{}::{}`",
+                        "`x86_64-fast` does not support multi-field variant `{}::{}`",
                         typestate, variant
                     ));
                 }
@@ -793,43 +1389,7 @@ impl X86Emitter {
                 args,
                 ..
             } if self.jit_mode => self.emit_jit_runtime_method(receiver, method, args),
-            Expr::Call { callee, args, .. } => {
-                let Some(&arity) = self.fn_param_counts.get(callee) else {
-                    return Err(format!(
-                        "`x86_64-fast` backend cannot call unknown fn `{}`",
-                        callee
-                    ));
-                };
-                if arity != args.len() || args.len() > 6 {
-                    return Err(format!(
-                        "`x86_64-fast` backend supports up to 6 arguments (`{}` has {})",
-                        callee,
-                        args.len()
-                    ));
-                }
-                // Evaluate args pushing each onto 16-byte-aligned slots, then pop into System V regs!
-                for a in args {
-                    self.emit_expr(&a.expr)?;
-                    self.emit_push_aligned_rax();
-                }
-                for ri in (0..args.len()).rev() {
-                    match ri {
-                        0 => self.emit(&[0x5f]),       // POP RDI
-                        1 => self.emit(&[0x5e]),       // POP RSI
-                        2 => self.emit(&[0x5a]),       // POP RDX
-                        3 => self.emit(&[0x59]),       // POP RCX
-                        4 => self.emit(&[0x41, 0x58]), // POP R8
-                        5 => self.emit(&[0x41, 0x59]), // POP R9
-                        _ => unreachable!(),
-                    }
-                    self.emit(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
-                }
-                self.emit(&[0xe8]); // CALL callee
-                let p = self.code.len();
-                self.emit_i32(0);
-                self.call_patches.push((p, callee.clone()));
-                Ok(())
-            }
+            Expr::Call { callee, args, .. } => self.emit_call_expr(callee, args),
             Expr::IfExpr {
                 cond,
                 then_blk,
@@ -850,6 +1410,125 @@ impl X86Emitter {
             Expr::Match {
                 scrutinee, arms, ..
             } => {
+                if let Some(ename) = self.infer_expr_payload_enum(scrutinee) {
+                    let tslot = self.alloc_slot(None, ValKind::Signed);
+                    let pslot = self.alloc_slot(None, ValKind::Unsigned);
+                    self.emit_enum_expr_into_retregs(scrutinee)?;
+                    self.emit_store_slot(tslot); // RAX = tag
+                    self.emit(&[0x48, 0x89, 0xd0]); // MOV RAX, RDX (payload)
+                    self.emit_store_slot(pslot);
+                    let mut end_jmps = Vec::new();
+                    for arm in arms {
+                        match &arm.pattern {
+                            Pattern::Wildcard => {
+                                if let Some(guard) = &arm.guard {
+                                    self.emit_expr(guard)?;
+                                    let j_next = self.emit_je_zero_placeholder();
+                                    self.emit_expr(&arm.body)?;
+                                    end_jmps.push(self.emit_jmp_placeholder());
+                                    let next_pos = self.code.len();
+                                    self.patch_rel32(j_next, next_pos);
+                                } else {
+                                    self.emit_expr(&arm.body)?;
+                                    end_jmps.push(self.emit_jmp_placeholder());
+                                    break;
+                                }
+                            }
+                            Pattern::Bind(bname) => {
+                                self.scopes.push(HashMap::new());
+                                self.enum_scopes.push(HashMap::new());
+                                if let Some(etop) = self.enum_scopes.last_mut() {
+                                    etop.insert(bname.clone(), (ename.clone(), tslot, pslot));
+                                }
+                                let j_guard = if let Some(guard) = &arm.guard {
+                                    self.emit_expr(guard)?;
+                                    Some(self.emit_je_zero_placeholder())
+                                } else {
+                                    None
+                                };
+                                self.emit_expr(&arm.body)?;
+                                self.enum_scopes.pop();
+                                self.scopes.pop();
+                                end_jmps.push(self.emit_jmp_placeholder());
+                                if let Some(jg) = j_guard {
+                                    let next_pos = self.code.len();
+                                    self.patch_rel32(jg, next_pos);
+                                } else {
+                                    break;
+                                }
+                            }
+                            Pattern::Variant {
+                                typestate,
+                                variant,
+                                bind,
+                            } => {
+                                let tag = self
+                                    .variant_tags
+                                    .get(&(typestate.clone(), variant.clone()))
+                                    .copied()
+                                    .ok_or_else(|| {
+                                        format!("unknown variant `{}::{}`", typestate, variant)
+                                    })?;
+                                let payload_field = self
+                                    .variant_payload_field
+                                    .get(&(typestate.clone(), variant.clone()))
+                                    .cloned()
+                                    .flatten();
+                                self.emit_load_slot(tslot);
+                                self.emit_push_aligned_rax();
+                                self.emit_imm64_rax(tag as u64);
+                                self.emit_pop_aligned_rcx();
+                                self.emit(&[0x48, 0x39, 0xc1, 0x0f, 0x85]); // CMP RCX, RAX; JNE next
+                                let j_next = self.code.len();
+                                self.emit_i32(0);
+                                self.scopes.push(HashMap::new());
+                                self.struct_scopes.push(HashMap::new());
+                                if let Some(bname) = bind {
+                                    if let Some((fname, payload_kind)) = payload_field {
+                                        let bslot = self.alloc_slot(Some(bname), payload_kind);
+                                        self.emit_load_slot(pslot);
+                                        self.emit_store_slot(bslot);
+                                        if let Some(stop) = self.struct_scopes.last_mut() {
+                                            stop.insert(
+                                                bname.clone(),
+                                                (
+                                                    format!("{}::{}", typestate, variant),
+                                                    vec![(fname, bslot, payload_kind)],
+                                                ),
+                                            );
+                                        }
+                                    } else {
+                                        let bslot = self.alloc_slot(Some(bname), ValKind::Unsigned);
+                                        self.emit_load_slot(pslot);
+                                        self.emit_store_slot(bslot);
+                                    }
+                                }
+                                let j_guard = if let Some(guard) = &arm.guard {
+                                    self.emit_expr(guard)?;
+                                    Some(self.emit_je_zero_placeholder())
+                                } else {
+                                    None
+                                };
+                                self.emit_expr(&arm.body)?;
+                                self.struct_scopes.pop();
+                                self.scopes.pop();
+                                end_jmps.push(self.emit_jmp_placeholder());
+                                let next_pos = self.code.len();
+                                self.patch_rel32(j_next, next_pos);
+                                if let Some(jg) = j_guard {
+                                    self.patch_rel32(jg, next_pos);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let end_pos = self.code.len();
+                    for j in end_jmps {
+                        self.patch_rel32(j, end_pos);
+                    }
+                    return Ok(());
+                }
+
                 let sk = self.expr_kind(scrutinee);
                 let sslot = self.alloc_slot(None, sk);
                 self.emit_expr(scrutinee)?;
@@ -858,9 +1537,39 @@ impl X86Emitter {
                 for arm in arms {
                     match &arm.pattern {
                         Pattern::Wildcard => {
+                            if let Some(guard) = &arm.guard {
+                                self.emit_expr(guard)?;
+                                let j_next = self.emit_je_zero_placeholder();
+                                self.emit_expr(&arm.body)?;
+                                end_jmps.push(self.emit_jmp_placeholder());
+                                let next_pos = self.code.len();
+                                self.patch_rel32(j_next, next_pos);
+                            } else {
+                                self.emit_expr(&arm.body)?;
+                                end_jmps.push(self.emit_jmp_placeholder());
+                                break;
+                            }
+                        }
+                        Pattern::Bind(bname) => {
+                            self.scopes.push(HashMap::new());
+                            let bslot = self.alloc_slot(Some(bname), sk);
+                            self.emit_load_slot(sslot);
+                            self.emit_store_slot(bslot);
+                            let j_guard = if let Some(guard) = &arm.guard {
+                                self.emit_expr(guard)?;
+                                Some(self.emit_je_zero_placeholder())
+                            } else {
+                                None
+                            };
                             self.emit_expr(&arm.body)?;
+                            self.scopes.pop();
                             end_jmps.push(self.emit_jmp_placeholder());
-                            break;
+                            if let Some(jg) = j_guard {
+                                let next_pos = self.code.len();
+                                self.patch_rel32(jg, next_pos);
+                            } else {
+                                break;
+                            }
                         }
                         Pattern::Int(v) => {
                             self.emit_load_slot(sslot);
@@ -870,20 +1579,38 @@ impl X86Emitter {
                             self.emit(&[0x48, 0x39, 0xc1, 0x0f, 0x85]); // CMP RCX, RAX; JNE next
                             let j_next = self.code.len();
                             self.emit_i32(0);
+                            let j_guard = if let Some(guard) = &arm.guard {
+                                self.emit_expr(guard)?;
+                                Some(self.emit_je_zero_placeholder())
+                            } else {
+                                None
+                            };
                             self.emit_expr(&arm.body)?;
                             end_jmps.push(self.emit_jmp_placeholder());
                             let next_pos = self.code.len();
                             self.patch_rel32(j_next, next_pos);
+                            if let Some(jg) = j_guard {
+                                self.patch_rel32(jg, next_pos);
+                            }
                         }
                         Pattern::Bool(b) => {
                             self.emit_load_slot(sslot);
                             self.emit(&[0x48, 0x83, 0xf8, u8::from(*b), 0x0f, 0x85]);
                             let j_next = self.code.len();
                             self.emit_i32(0);
+                            let j_guard = if let Some(guard) = &arm.guard {
+                                self.emit_expr(guard)?;
+                                Some(self.emit_je_zero_placeholder())
+                            } else {
+                                None
+                            };
                             self.emit_expr(&arm.body)?;
                             end_jmps.push(self.emit_jmp_placeholder());
                             let next_pos = self.code.len();
                             self.patch_rel32(j_next, next_pos);
+                            if let Some(jg) = j_guard {
+                                self.patch_rel32(jg, next_pos);
+                            }
                         }
                         Pattern::Variant {
                             typestate,
@@ -910,11 +1637,20 @@ impl X86Emitter {
                                 self.emit_load_slot(sslot);
                                 self.emit_store_slot(bslot);
                             }
+                            let j_guard = if let Some(guard) = &arm.guard {
+                                self.emit_expr(guard)?;
+                                Some(self.emit_je_zero_placeholder())
+                            } else {
+                                None
+                            };
                             self.emit_expr(&arm.body)?;
                             self.scopes.pop();
                             end_jmps.push(self.emit_jmp_placeholder());
                             let next_pos = self.code.len();
                             self.patch_rel32(j_next, next_pos);
+                            if let Some(jg) = j_guard {
+                                self.patch_rel32(jg, next_pos);
+                            }
                         }
                     }
                 }
@@ -935,6 +1671,14 @@ impl X86Emitter {
     }
 
     fn try_emit_tail_call(&mut self, expr: &Expr) -> Result<bool, String> {
+        if self.cur_fn_memo_ptr.is_some()
+            || self.cur_fn_has_aggregate_param
+            || self.cur_fn_ret_struct.is_some()
+            || self.cur_fn_ret_payload_enum.is_some()
+            || self.arena_depth > 0
+        {
+            return Ok(false);
+        }
         if let Expr::Call { callee, args, .. } = expr {
             if callee == &self.cur_fn_name && args.len() <= 6 {
                 for a in args {
@@ -959,6 +1703,48 @@ impl X86Emitter {
         ty: Option<&TypeExpr>,
         value: &Expr,
     ) -> Result<(), String> {
+        // Struct binding flattened into hardware slots!
+        let struct_ty = match ty {
+            Some(TypeExpr::Named(n)) if self.struct_defs.contains_key(n) => Some(n.clone()),
+            _ => self.infer_expr_struct(value),
+        };
+        if let Some(sname) = struct_ty {
+            let def = self
+                .struct_defs
+                .get(&sname)
+                .cloned()
+                .ok_or_else(|| format!("unknown struct `{}`", sname))?;
+            self.emit_struct_expr_into_retregs(value)?;
+            let mut bindings = Vec::with_capacity(def.len());
+            for (fi, (fname, fk)) in def.iter().enumerate() {
+                let fslot = self.alloc_slot(None, *fk);
+                self.emit_mov_rax_from_retreg(fi);
+                self.emit_store_slot(fslot);
+                bindings.push((fname.clone(), fslot, *fk));
+            }
+            if let Some(stop) = self.struct_scopes.last_mut() {
+                stop.insert(name.to_string(), (sname, bindings));
+            }
+            return Ok(());
+        }
+        // Payload enum binding flattened into (tag_slot, payload_slot)!
+        let enum_ty = match ty {
+            Some(TypeExpr::Named(n)) if self.payload_enums.contains(n) => Some(n.clone()),
+            _ => self.infer_expr_payload_enum(value),
+        };
+        if let Some(ename) = enum_ty {
+            let tslot = self.alloc_slot(None, ValKind::Signed);
+            let pslot = self.alloc_slot(None, ValKind::Unsigned);
+            self.emit_enum_expr_into_retregs(value)?;
+            self.emit_store_slot(tslot); // RAX = tag
+            self.emit(&[0x48, 0x89, 0xd0]); // MOV RAX, RDX (payload)
+            self.emit_store_slot(pslot);
+            if let Some(etop) = self.enum_scopes.last_mut() {
+                etop.insert(name.to_string(), (ename, tslot, pslot));
+            }
+            return Ok(());
+        }
+
         let kind = ty
             .map(ValKind::from_type)
             .unwrap_or_else(|| self.expr_kind(value));
@@ -976,7 +1762,13 @@ impl X86Emitter {
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Channel" && method == "new");
         let is_tensor = matches!(ty, Some(TypeExpr::Named(n)) if n == "Tensor")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tensor")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w"));
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w"))
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.kv_vars.contains(receiver) && method == "attend");
+        let is_kv = matches!(ty, Some(TypeExpr::Named(n)) if n == "KvCache")
+            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "KvCache");
+        let is_router = matches!(ty, Some(TypeExpr::Named(n)) if n == "HttpRouter")
+            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "HttpRouter");
+        let is_str = matches!(ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
         self.emit_expr(value)?;
         let slot = self.alloc_slot(Some(name), kind);
         if is_vec_f64 {
@@ -993,13 +1785,60 @@ impl X86Emitter {
             self.chan_vars.insert(name.to_string());
         } else if is_tensor {
             self.tensor_vars.insert(name.to_string());
+        } else if is_kv {
+            self.kv_vars.insert(name.to_string());
+        } else if is_router {
+            self.router_vars.insert(name.to_string());
+        }
+        if is_str {
+            self.str_vars.insert(name.to_string());
         }
         self.emit_store_slot(slot);
         Ok(())
     }
 
+    fn emit_assign_slot(
+        &mut self,
+        slot: usize,
+        kind: ValKind,
+        op: &AssignOp,
+        value: &Expr,
+    ) -> Result<(), String> {
+        match op {
+            AssignOp::Assign => {
+                self.emit_expr(value)?;
+                self.emit_store_slot(slot);
+            }
+            AssignOp::AddAssign | AssignOp::SubAssign => {
+                let is_add = *op == AssignOp::AddAssign;
+                self.emit_load_slot(slot);
+                self.emit_push_aligned_rax();
+                self.emit_expr(value)?;
+                self.emit_pop_aligned_rcx();
+                if kind.is_float() {
+                    self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc1]);
+                    self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc8]);
+                    self.emit(if is_add {
+                        &[0xf2, 0x0f, 0x58, 0xc1]
+                    } else {
+                        &[0xf2, 0x0f, 0x5c, 0xc1]
+                    });
+                    self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+                } else if is_add {
+                    self.emit(&[0x48, 0x01, 0xc8]);
+                } else {
+                    self.emit(&[0x48, 0x29, 0xc1, 0x48, 0x89, 0xc8]);
+                }
+                self.emit_store_slot(slot);
+            }
+        }
+        Ok(())
+    }
+
     fn emit_block_stmts(&mut self, blk: &Block) -> Result<(), String> {
         self.scopes.push(HashMap::new());
+        self.struct_scopes.push(HashMap::new());
+        self.enum_scopes.push(HashMap::new());
         for stmt in &blk.stmts {
             match stmt {
                 Stmt::Let {
@@ -1009,51 +1848,63 @@ impl X86Emitter {
                 }
                 Stmt::Assign {
                     target, op, value, ..
-                } => {
-                    let LValue::Var(name, _) = target else {
-                        return Err("`x86_64-fast` only supports local variable assignment".into());
-                    };
-                    let (slot, kind) = self
-                        .lookup_var(name)
-                        .ok_or_else(|| format!("undefined variable `{}`", name))?;
-                    match op {
-                        AssignOp::Assign => {
-                            self.emit_expr(value)?;
-                            self.emit_store_slot(slot);
-                        }
-                        AssignOp::AddAssign | AssignOp::SubAssign => {
-                            let is_add = *op == AssignOp::AddAssign;
-                            self.emit_load_slot(slot);
-                            self.emit_push_aligned_rax();
-                            self.emit_expr(value)?;
-                            self.emit_pop_aligned_rcx();
-                            if kind.is_float() {
-                                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc1]);
-                                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc8]);
-                                self.emit(if is_add {
-                                    &[0xf2, 0x0f, 0x58, 0xc1]
-                                } else {
-                                    &[0xf2, 0x0f, 0x5c, 0xc1]
-                                });
-                                self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
-                            } else if is_add {
-                                self.emit(&[0x48, 0x01, 0xc8]);
-                            } else {
-                                self.emit(&[0x48, 0x29, 0xc1, 0x48, 0x89, 0xc8]);
+                } => match target {
+                    LValue::Var(name, _) => {
+                        if let Some((_, slots)) = self.lookup_struct_var(name) {
+                            self.emit_struct_expr_into_retregs(value)?;
+                            for (fi, (_, fslot, _)) in slots.iter().enumerate() {
+                                self.emit_mov_rax_from_retreg(fi);
+                                self.emit_store_slot(*fslot);
                             }
-                            self.emit_store_slot(slot);
+                        } else if let Some((_, tslot, pslot)) = self.lookup_enum_var(name) {
+                            self.emit_enum_expr_into_retregs(value)?;
+                            self.emit_store_slot(tslot);
+                            self.emit(&[0x48, 0x89, 0xd0]);
+                            self.emit_store_slot(pslot);
+                        } else {
+                            let (slot, kind) = self
+                                .lookup_var(name)
+                                .ok_or_else(|| format!("undefined variable `{}`", name))?;
+                            self.emit_assign_slot(slot, kind, op, value)?;
                         }
                     }
-                }
+                    LValue::Field { base, field, .. } => {
+                        if let Some((_, slots)) = self.lookup_struct_var(base) {
+                            let (fslot, fkind) = slots
+                                .iter()
+                                .find(|(fnm, _, _)| fnm == field)
+                                .map(|(_, s, k)| (*s, *k))
+                                .ok_or_else(|| format!("unknown field `{}.{}`", base, field))?;
+                            self.emit_assign_slot(fslot, fkind, op, value)?;
+                        } else {
+                            return Err(format!(
+                                "`x86_64-fast` undefined struct `{}` in field assignment",
+                                base
+                            ));
+                        }
+                    }
+                    LValue::TableField { .. } => {
+                        return Err(
+                            "`x86_64-fast` does not support SoA table field assignment — use `axiom build`"
+                                .into(),
+                        );
+                    }
+                },
                 Stmt::Return { value, .. } => {
                     if let Some(v) = value {
-                        if !self.try_emit_tail_call(v)? {
+                        if self.cur_fn_ret_struct.is_some() {
+                            self.emit_struct_expr_into_retregs(v)?;
+                            self.emit_return_epilogue()?;
+                        } else if self.cur_fn_ret_payload_enum.is_some() {
+                            self.emit_enum_expr_into_retregs(v)?;
+                            self.emit_return_epilogue()?;
+                        } else if !self.try_emit_tail_call(v)? {
                             self.emit_expr(v)?;
-                            self.emit_epilogue();
+                            self.emit_return_epilogue()?;
                         }
                     } else {
                         self.emit_imm64_rax(0);
-                        self.emit_epilogue();
+                        self.emit_return_epilogue()?;
                     }
                 }
                 Stmt::If {
@@ -1148,6 +1999,20 @@ impl X86Emitter {
                 Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
                     self.emit_block_stmts(body)?;
                 }
+                Stmt::Arena { body, .. } => {
+                    if self.jit_mode {
+                        self.emit_jit_c_call("axiom_arena_enter", &[])?;
+                        self.arena_depth += 1;
+                    }
+                    self.emit_block_stmts(body)?;
+                    if let Some(t) = &body.tail {
+                        self.emit_expr(t)?;
+                    }
+                    if self.jit_mode {
+                        self.arena_depth -= 1;
+                        self.emit_jit_c_call("axiom_arena_exit", &[])?;
+                    }
+                }
                 Stmt::ExprStmt { expr, .. } => {
                     self.emit_expr(expr)?;
                 }
@@ -1159,12 +2024,16 @@ impl X86Emitter {
                 }
             }
         }
+        self.enum_scopes.pop();
+        self.struct_scopes.pop();
         self.scopes.pop();
         Ok(())
     }
 
     fn emit_block_value(&mut self, blk: &Block) -> Result<(), String> {
         self.scopes.push(HashMap::new());
+        self.struct_scopes.push(HashMap::new());
+        self.enum_scopes.push(HashMap::new());
         for stmt in &blk.stmts {
             if let Stmt::Let {
                 name, ty, value, ..
@@ -1185,23 +2054,56 @@ impl X86Emitter {
         } else {
             self.emit_imm64_rax(0);
         }
+        self.enum_scopes.pop();
+        self.struct_scopes.pop();
         self.scopes.pop();
         Ok(())
     }
 
+    fn emit_abi_param_to_rax(&mut self, pi: usize) {
+        match pi {
+            0 => self.emit(&[0x48, 0x89, 0xf8]), // MOV RAX, RDI
+            1 => self.emit(&[0x48, 0x89, 0xf0]), // MOV RAX, RSI
+            2 => self.emit(&[0x48, 0x89, 0xd0]), // MOV RAX, RDX
+            3 => self.emit(&[0x48, 0x89, 0xc8]), // MOV RAX, RCX
+            4 => self.emit(&[0x4c, 0x89, 0xc0]), // MOV RAX, R8
+            5 => self.emit(&[0x4c, 0x89, 0xc8]), // MOV RAX, R9
+            _ => unreachable!(),
+        }
+    }
+
     fn emit_function(&mut self, f: &FnDef) -> Result<(), String> {
-        if f.params.len() > 6 {
+        let flat_params: usize = f
+            .params
+            .iter()
+            .map(|p| slot_width_for_type(&p.ty, &self.struct_defs, &self.payload_enums))
+            .sum();
+        if flat_params > 6 {
             return Err(format!(
-                "`x86_64-fast` supports up to 6 parameters (`{}` has {})",
-                f.name,
-                f.params.len()
+                "`x86_64-fast` supports up to 6 flattened register parameters (`{}` has {})",
+                f.name, flat_params
             ));
         }
         let f_off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), f_off);
 
-        let max_slot = (f.params.len() + count_slots_block(&f.body)).max(5);
+        let max_slot = (flat_params
+            + count_slots_block(&f.body, &self.struct_defs, &self.payload_enums))
+        .max(5);
         let frame_bytes = (max_slot * 8).div_ceil(16) * 16;
+
+        let ret_struct = match &f.ret_ty {
+            TypeExpr::Named(n) if self.struct_defs.contains_key(n) => Some(n.clone()),
+            _ => None,
+        };
+        let ret_payload_enum = match &f.ret_ty {
+            TypeExpr::Named(n) if self.payload_enums.contains(n) => Some(n.clone()),
+            _ => None,
+        };
+        let has_agg_param = f
+            .params
+            .iter()
+            .any(|p| slot_width_for_type(&p.ty, &self.struct_defs, &self.payload_enums) > 1);
 
         self.cur_fn_name = f.name.clone();
         self.cur_fn_default_kind = if matches!(f.ret_ty, TypeExpr::F64) {
@@ -1213,8 +2115,16 @@ impl X86Emitter {
         } else {
             ValKind::Unsigned
         };
+        self.cur_fn_ret_struct = ret_struct;
+        self.cur_fn_ret_payload_enum = ret_payload_enum;
+        self.cur_fn_has_aggregate_param = has_agg_param;
+        self.cur_fn_memo_ptr = None;
         self.scopes.clear();
         self.scopes.push(HashMap::new());
+        self.struct_scopes.clear();
+        self.struct_scopes.push(HashMap::new());
+        self.enum_scopes.clear();
+        self.enum_scopes.push(HashMap::new());
         self.vec_vars.clear();
         self.vec_f64_vars.clear();
         self.vec_str_vars.clear();
@@ -1222,6 +2132,10 @@ impl X86Emitter {
         self.smap_vars.clear();
         self.chan_vars.clear();
         self.tensor_vars.clear();
+        self.kv_vars.clear();
+        self.router_vars.clear();
+        self.str_vars.clear();
+        self.arena_depth = 0;
         self.next_slot = 0;
 
         // Prologue: PUSH RBP; MOV RBP, RSP; SUB RSP, frame_bytes; save RBX/R12..R15!
@@ -1235,10 +2149,37 @@ impl X86Emitter {
         self.emit(&[0x4c, 0x89, 0x7d, 0xd8]); // MOV [RBP - 40], R15
 
         // Load System V ABI register parameters into hardware-allocated slots 0..k
-        for (pi, p) in f.params.iter().enumerate() {
-            let kind = ValKind::from_type(&p.ty);
-            let slot = self.alloc_slot(Some(&p.name), kind);
+        let mut abi_idx = 0usize;
+        for p in &f.params {
             if let TypeExpr::Named(n) = &p.ty {
+                if let Some(sdef) = self.struct_defs.get(n).cloned() {
+                    let mut bindings = Vec::with_capacity(sdef.len());
+                    for (fname, fk) in sdef {
+                        let fslot = self.alloc_slot(None, fk);
+                        self.emit_abi_param_to_rax(abi_idx);
+                        abi_idx += 1;
+                        self.emit_store_slot(fslot);
+                        bindings.push((fname, fslot, fk));
+                    }
+                    if let Some(stop) = self.struct_scopes.last_mut() {
+                        stop.insert(p.name.clone(), (n.clone(), bindings));
+                    }
+                    continue;
+                }
+                if self.payload_enums.contains(n) {
+                    let tslot = self.alloc_slot(None, ValKind::Signed);
+                    let pslot = self.alloc_slot(None, ValKind::Unsigned);
+                    self.emit_abi_param_to_rax(abi_idx);
+                    abi_idx += 1;
+                    self.emit_store_slot(tslot);
+                    self.emit_abi_param_to_rax(abi_idx);
+                    abi_idx += 1;
+                    self.emit_store_slot(pslot);
+                    if let Some(etop) = self.enum_scopes.last_mut() {
+                        etop.insert(p.name.clone(), (n.clone(), tslot, pslot));
+                    }
+                    continue;
+                }
                 match n.as_str() {
                     "Vec" => {
                         self.vec_vars.insert(p.name.clone());
@@ -1261,19 +2202,60 @@ impl X86Emitter {
                     "Tensor" => {
                         self.tensor_vars.insert(p.name.clone());
                     }
+                    "KvCache" => {
+                        self.kv_vars.insert(p.name.clone());
+                    }
+                    "HttpRouter" => {
+                        self.router_vars.insert(p.name.clone());
+                    }
                     _ => {}
                 }
             }
-            match pi {
-                0 => self.emit(&[0x48, 0x89, 0xf8]), // MOV RAX, RDI
-                1 => self.emit(&[0x48, 0x89, 0xf0]), // MOV RAX, RSI
-                2 => self.emit(&[0x48, 0x89, 0xd0]), // MOV RAX, RDX
-                3 => self.emit(&[0x48, 0x89, 0xc8]), // MOV RAX, RCX
-                4 => self.emit(&[0x4c, 0x89, 0xc0]), // MOV RAX, R8
-                5 => self.emit(&[0x4c, 0x89, 0xc8]), // MOV RAX, R9
-                _ => unreachable!(),
+            if matches!(p.ty, TypeExpr::Str) {
+                self.str_vars.insert(p.name.clone());
             }
+            let kind = ValKind::from_type(&p.ty);
+            let slot = self.alloc_slot(Some(&p.name), kind);
+            self.emit_abi_param_to_rax(abi_idx);
+            abi_idx += 1;
             self.emit_store_slot(slot);
+        }
+
+        // Direct-Mapped 2048-Slot L1 Memoization Cache (`@memo`) in x86_64 `--jit` mode!
+        if self.jit_mode
+            && f.memo
+            && flat_params == 1
+            && !has_agg_param
+            && self.cur_fn_ret_struct.is_none()
+            && self.cur_fn_ret_payload_enum.is_none()
+        {
+            let table = vec![0u64; 2048 * 3].into_boxed_slice();
+            let table_ptr = table.as_ptr() as usize as u64;
+            self.pinned_memo_tables.push(table);
+            self.memo_fn_count += 1;
+            self.cur_fn_memo_ptr = Some(table_ptr);
+
+            // Key is in slot 0 (RBX). Index = (RBX & 0x7ff) * 24 bytes!
+            self.emit(&[0x48, 0x89, 0xd8]); // MOV RAX, RBX
+            self.emit(&[0x48, 0x25, 0xff, 0x07, 0x00, 0x00]); // AND RAX, 0x7ff
+            self.emit(&[0x48, 0x8d, 0x04, 0x40]); // LEA RAX, [RAX + RAX*2]
+            self.emit(&[0x48, 0xc1, 0xe0, 0x03]); // SHL RAX, 3
+            self.emit(&[0x49, 0xba]); // MOV R10, table_ptr
+            self.emit_u64(table_ptr);
+            self.emit(&[0x49, 0x01, 0xc2]); // ADD R10, RAX
+            self.emit(&[0x49, 0x83, 0x3a, 0x00]); // CMP QWORD [R10], 0
+            self.emit(&[0x0f, 0x84]); // JE miss
+            let j_miss1 = self.code.len();
+            self.emit_i32(0);
+            self.emit(&[0x49, 0x39, 0x5a, 0x08]); // CMP [R10 + 8], RBX
+            self.emit(&[0x0f, 0x85]); // JNE miss
+            let j_miss2 = self.code.len();
+            self.emit_i32(0);
+            self.emit(&[0x49, 0x8b, 0x42, 0x10]); // MOV RAX, [R10 + 16]
+            self.emit_epilogue();
+            let miss_pos = self.code.len();
+            self.patch_rel32(j_miss1, miss_pos);
+            self.patch_rel32(j_miss2, miss_pos);
         }
 
         self.cur_fn_body_start = self.code.len();
@@ -1294,13 +2276,19 @@ impl X86Emitter {
             }
         }
         if let Some(tail) = &f.body.tail {
-            if !self.try_emit_tail_call(tail)? {
+            if self.cur_fn_ret_struct.is_some() {
+                self.emit_struct_expr_into_retregs(tail)?;
+                self.emit_return_epilogue()?;
+            } else if self.cur_fn_ret_payload_enum.is_some() {
+                self.emit_enum_expr_into_retregs(tail)?;
+                self.emit_return_epilogue()?;
+            } else if !self.try_emit_tail_call(tail)? {
                 self.emit_expr(tail)?;
-                self.emit_epilogue();
+                self.emit_return_epilogue()?;
             }
         } else {
             self.emit_imm64_rax(0);
-            self.emit_epilogue();
+            self.emit_return_epilogue()?;
         }
         Ok(())
     }
@@ -1468,6 +2456,10 @@ impl X86Emitter {
                 self.emit_jit_c_call_f64_last("axiom_tensor_fill", &exprs[0..2], exprs[2])
             }
             ("Tensor", "arange") => self.emit_jit_c_call("axiom_tensor_arange", &exprs),
+            ("Tensor", "load_gguf") => self.emit_jit_c_call("axiom_tensor_load_gguf", &exprs),
+            ("KvCache", "new") => self.emit_jit_c_call("axiom_kv_new", &exprs),
+            ("HttpRouter", "new") => self.emit_jit_c_call("axiom_http_router_new", &[]),
+            ("Arena", "freed_bytes") => self.emit_jit_c_call("axiom_arena_freed_bytes", &[]),
             ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
             ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
             ("Gpu", "matmul_f16_relu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_relu", &exprs),
@@ -1586,6 +2578,7 @@ impl X86Emitter {
                         "mse_loss" => "axiom_tensor_mse_loss",
                         "backward_mse" => "axiom_tensor_backward_mse",
                         "linear_backward_w" => "axiom_tensor_linear_backward_w",
+                        "save_gguf" => "axiom_tensor_save_gguf",
                         _ => {
                             return Err(format!(
                                 "unknown Tensor method `{}.{}` in x86_64 --jit",
@@ -1596,6 +2589,33 @@ impl X86Emitter {
                     self.emit_jit_c_handle_method(sym, r, args)
                 }
             },
+            (r, m) if self.kv_vars.contains(r) => {
+                let sym = match m {
+                    "append" => "axiom_kv_append",
+                    "len" => "axiom_kv_len",
+                    "attend" => "axiom_kv_attend",
+                    _ => {
+                        return Err(format!(
+                            "unknown KvCache method `{}.{}` in x86_64 --jit",
+                            r, m
+                        ))
+                    }
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.router_vars.contains(r) => {
+                let sym = match m {
+                    "route" => "axiom_http_router_route",
+                    "serve" => "axiom_http_router_serve",
+                    _ => {
+                        return Err(format!(
+                            "unknown HttpRouter method `{}.{}` in x86_64 --jit",
+                            r, m
+                        ))
+                    }
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
             _ => Err(format!(
                 "`x86_64` JIT does not support method `{}.{}` — use default `axiom build`",
                 receiver, method
@@ -1770,6 +2790,8 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
     Ok(X86JitCompiled {
         bytes: emitter.code,
         pinned_strings: emitter.pinned_strings,
+        pinned_memo_tables: emitter.pinned_memo_tables,
+        memo_fn_count: emitter.memo_fn_count,
         main_kind_tag,
         compile_us: t0.elapsed().as_micros(),
         opt_stats,
@@ -1847,7 +2869,7 @@ pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
         exec_ns,
         total_us: t_total.elapsed().as_micros(),
         opt_stats: compiled.opt_stats,
-        memo_fn_count: 0,
+        memo_fn_count: compiled.memo_fn_count,
         inlined_calls: 0,
         fn_cache_hits: 0,
     })

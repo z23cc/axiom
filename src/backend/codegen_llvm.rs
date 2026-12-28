@@ -101,6 +101,7 @@ pub fn emit_llvm_ir_full(
         guarded_checks: 0,
         current_fn_proven: false,
         current_fn_ret: TypeExpr::Unit,
+        arena_depth: 0,
     };
 
     let mut body_ir = String::new();
@@ -246,6 +247,22 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare ptr @axiom_tensor_backward_mse(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_tensor_linear_backward_w(ptr, ptr)\n");
     header.push_str("declare void @axiom_tensor_sgd_step(ptr, ptr, double)\n");
+    header.push_str("declare i64 @axiom_tensor_save_gguf(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_tensor_load_gguf(ptr)\n");
+    header.push_str("declare ptr @axiom_kv_new(i64, i64)\n");
+    header.push_str("declare void @axiom_kv_append(ptr, ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_kv_len(ptr)\n");
+    header.push_str("declare ptr @axiom_kv_attend(ptr, ptr)\n");
+    header.push_str("declare void @axiom_arena_enter()\n");
+    header.push_str("declare void @axiom_arena_exit()\n");
+    header.push_str("declare i64 @axiom_arena_freed_bytes()\n");
+    header.push_str("declare ptr @axiom_http_router_new()\n");
+    header.push_str("declare void @axiom_http_router_route(ptr, ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_http_router_serve(ptr, i64)\n");
+    header.push_str("declare ptr @axiom_u64_to_str(i64)\n");
+    header.push_str("declare ptr @axiom_i64_to_str(i64)\n");
+    header.push_str("declare ptr @axiom_f64_to_str(double)\n");
+    header.push_str("declare ptr @axiom_bool_to_str(i64)\n");
     header.push_str("declare i64 @axiom_str_eq(ptr, ptr)\n");
     header.push_str("declare i64 @axiom_str_contains(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_str_concat(ptr, ptr)\n");
@@ -477,6 +494,7 @@ struct LlvmCodegen {
     guarded_checks: usize,
     current_fn_proven: bool,
     current_fn_ret: TypeExpr,
+    arena_depth: usize,
 }
 
 impl LlvmCodegen {
@@ -509,7 +527,15 @@ impl LlvmCodegen {
             TypeExpr::Named(n) => {
                 if matches!(
                     n.as_str(),
-                    "Vec" | "Vec<f64>" | "Vec<str>" | "Map" | "Map<str,u64>" | "Channel" | "Tensor"
+                    "Vec"
+                        | "Vec<f64>"
+                        | "Vec<str>"
+                        | "Map"
+                        | "Map<str,u64>"
+                        | "Channel"
+                        | "Tensor"
+                        | "KvCache"
+                        | "HttpRouter"
                 ) {
                     "ptr".into()
                 } else if self.structs.contains_key(n) {
@@ -918,8 +944,14 @@ impl LlvmCodegen {
                 if let Some(vexpr) = value {
                     let v = self.emit_expr(vexpr, env, ir)?;
                     let c = self.coerce_val(v, &rty, ir);
+                    for _ in 0..self.arena_depth {
+                        ir.push_str("  call void @axiom_arena_exit()\n");
+                    }
                     ir.push_str(&format!("  ret {} {}\n", rlty, c.reg));
                 } else {
+                    for _ in 0..self.arena_depth {
+                        ir.push_str("  call void @axiom_arena_exit()\n");
+                    }
                     ir.push_str("  ret i64 0\n");
                 }
                 Ok(true)
@@ -1335,6 +1367,17 @@ impl LlvmCodegen {
                     wname, ctx_ptr
                 ));
                 Ok(false)
+            }
+            Stmt::Arena { body, .. } => {
+                ir.push_str("  call void @axiom_arena_enter()\n");
+                self.arena_depth += 1;
+                let mut aenv = env.clone();
+                let (term, _) = self.emit_block(body, &mut aenv, ir)?;
+                self.arena_depth -= 1;
+                if !term {
+                    ir.push_str("  call void @axiom_arena_exit()\n");
+                }
+                Ok(term)
             }
             Stmt::ExprStmt { expr, .. } => {
                 let _ = self.emit_expr(expr, env, ir)?;
@@ -2449,6 +2492,50 @@ impl LlvmCodegen {
                         ty: TypeExpr::Named("Tensor".into()),
                     })
                 }
+                ("Tensor", "load_gguf") => {
+                    let p = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_tensor_load_gguf(ptr {})\n",
+                        out, p.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Tensor".into()),
+                    })
+                }
+                ("KvCache", "new") => {
+                    let ms = self.emit_expr(&args[0].expr, env, ir)?;
+                    let hd = self.emit_expr(&args[1].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call ptr @axiom_kv_new(i64 {}, i64 {})\n",
+                        out, ms.reg, hd.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("KvCache".into()),
+                    })
+                }
+                ("HttpRouter", "new") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @axiom_http_router_new()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("HttpRouter".into()),
+                    })
+                }
+                ("Arena", "freed_bytes") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call i64 @axiom_arena_freed_bytes()\n",
+                        out
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::U64,
+                    })
+                }
                 ("Console", "print") => {
                     for (idx, a) in args.iter().enumerate() {
                         if idx > 0 {
@@ -3266,7 +3353,101 @@ impl LlvmCodegen {
                                 ty: TypeExpr::Unit,
                             })
                         }
+                        "save_gguf" => {
+                            let p = self.emit_expr(&args[0].expr, env, ir)?;
+                            let raw = self.tmp();
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_tensor_save_gguf(ptr {}, ptr {})\n  {} = icmp ne i64 {}, 0\n",
+                                raw, h, p.reg, out, raw
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Bool,
+                            })
+                        }
                         _ => Err(format!("codegen: unknown Tensor method '{}'", method)),
+                    }
+                }
+                _ if env
+                    .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("KvCache".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "append" => {
+                            let kt = self.emit_expr(&args[0].expr, env, ir)?;
+                            let vt = self.emit_expr(&args[1].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_kv_append(ptr {}, ptr {}, ptr {})\n",
+                                h, kt.reg, vt.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "len" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_kv_len(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "attend" => {
+                            let qt = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_kv_attend(ptr {}, ptr {})\n",
+                                out, h, qt.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Named("Tensor".into()),
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown KvCache method '{}'", method)),
+                    }
+                }
+                _ if env
+                    .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("HttpRouter".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "route" => {
+                            let path = self.emit_expr(&args[0].expr, env, ir)?;
+                            let body = self.emit_expr(&args[1].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_http_router_route(ptr {}, ptr {}, ptr {})\n",
+                                h, path.reg, body.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "serve" => {
+                            let port = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_http_router_serve(ptr {}, i64 {})\n",
+                                out, h, port.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown HttpRouter method '{}'", method)),
                     }
                 }
                 _ => Err(format!(
@@ -3321,6 +3502,21 @@ impl LlvmCodegen {
                         Pattern::Wildcard => {
                             ir.push_str(&format!("  br label %{}\n\n{}:\n", l_body, l_body));
                         }
+                        Pattern::Bind(bname) => {
+                            ir.push_str(&format!("  br label %{}\n\n{}:\n", l_body, l_body));
+                            let bslot = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = alloca {}\n  store {} {}, ptr {}\n",
+                                bslot, sv_lty, sv_lty, sv.reg, bslot
+                            ));
+                            arm_env.insert(
+                                bname.clone(),
+                                LocalSlot {
+                                    ptr_reg: bslot,
+                                    ty: sv.ty.clone(),
+                                },
+                            );
+                        }
                         Pattern::Int(n) => {
                             let cmp = self.tmp();
                             ir.push_str(&format!(
@@ -3371,6 +3567,14 @@ impl LlvmCodegen {
                                 );
                             }
                         }
+                    }
+                    if let Some(ref g) = arm.guard {
+                        let gv = self.emit_expr(g, &mut arm_env, ir)?;
+                        let l_guarded = self.lbl("match_guard_ok");
+                        ir.push_str(&format!(
+                            "  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                            gv.reg, l_guarded, l_next, l_guarded
+                        ));
                     }
                     let aval = self.emit_expr(&arm.body, &mut arm_env, ir)?;
                     res_ty = aval.ty.clone();
@@ -3433,6 +3637,66 @@ impl LlvmCodegen {
                 Ok(LlvmVal {
                     reg: out,
                     ty: tv_val.ty,
+                })
+            }
+            Expr::FormatStr { parts, .. } => {
+                let mut acc_reg: Option<String> = None;
+                for p in parts {
+                    let chunk = match p {
+                        FormatPart::Lit(s) => self.intern_str(s),
+                        FormatPart::Expr(pe) => {
+                            let v = self.emit_expr(pe, env, ir)?;
+                            let lty = self.llvm_ty(&v.ty);
+                            if lty == "ptr" {
+                                v.reg
+                            } else if lty == "double" {
+                                let out = self.tmp();
+                                ir.push_str(&format!(
+                                    "  {} = call ptr @axiom_f64_to_str(double {})\n",
+                                    out, v.reg
+                                ));
+                                out
+                            } else if lty == "i1" {
+                                let ext = self.tmp();
+                                let out = self.tmp();
+                                ir.push_str(&format!(
+                                    "  {} = zext i1 {} to i64\n  {} = call ptr @axiom_bool_to_str(i64 {})\n",
+                                    ext, v.reg, out, ext
+                                ));
+                                out
+                            } else if v.ty == TypeExpr::I64 {
+                                let out = self.tmp();
+                                ir.push_str(&format!(
+                                    "  {} = call ptr @axiom_i64_to_str(i64 {})\n",
+                                    out, v.reg
+                                ));
+                                out
+                            } else {
+                                let out = self.tmp();
+                                ir.push_str(&format!(
+                                    "  {} = call ptr @axiom_u64_to_str(i64 {})\n",
+                                    out, v.reg
+                                ));
+                                out
+                            }
+                        }
+                    };
+                    acc_reg = Some(match acc_reg {
+                        None => chunk,
+                        Some(prev) => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call ptr @axiom_str_concat(ptr {}, ptr {})\n",
+                                out, prev, chunk
+                            ));
+                            out
+                        }
+                    });
+                }
+                let final_reg = acc_reg.unwrap_or_else(|| self.intern_str(""));
+                Ok(LlvmVal {
+                    reg: final_reg,
+                    ty: TypeExpr::Str,
                 })
             }
             other => Err(format!("codegen: unsupported expr {:?}", other)),

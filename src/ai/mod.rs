@@ -2,6 +2,7 @@
 pub mod acp;
 pub mod autofix;
 pub mod bindgen;
+pub mod cert;
 pub mod fuzzer;
 pub mod lsp;
 pub mod migrate;

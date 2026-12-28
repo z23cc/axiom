@@ -19,6 +19,8 @@ pub enum Value {
     StrMapHandle(usize),
     ChanHandle(usize),
     TensorPtr(usize),
+    KvCachePtr(usize),
+    HttpRouterPtr(usize),
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
 }
@@ -40,6 +42,8 @@ impl Value {
             Value::StrMapHandle(id) => format!("Map<str,u64>#{}", id),
             Value::ChanHandle(id) => format!("Channel#{}", id),
             Value::TensorPtr(p) => format!("Tensor@0x{:x}", p),
+            Value::KvCachePtr(p) => format!("KvCache@0x{:x}", p),
+            Value::HttpRouterPtr(p) => format!("HttpRouter@0x{:x}", p),
             Value::Struct(n, fs) => {
                 let parts: Vec<String> = fs
                     .iter()
@@ -610,6 +614,14 @@ impl<'a> Interpreter<'a> {
                         return Ok(ControlFlow::Return(v));
                     }
                 }
+                Stmt::Arena { body, .. } => {
+                    unsafe { crate::backend::jit_rt::axiom_arena_enter() };
+                    let res = self.exec_block(body, env);
+                    unsafe { crate::backend::jit_rt::axiom_arena_exit() };
+                    if let ControlFlow::Return(v) = res? {
+                        return Ok(ControlFlow::Return(v));
+                    }
+                }
                 Stmt::ExprStmt { expr, .. } => {
                     let _ = self.eval_expr(expr, env, None, None)?;
                 }
@@ -752,8 +764,13 @@ impl<'a> Interpreter<'a> {
             } => {
                 let sv = self.eval_expr(scrutinee, env, old_env, old_tables)?;
                 for arm in arms {
+                    let mut arm_env = env.clone();
                     let matched = match (&arm.pattern, &sv) {
                         (Pattern::Wildcard, _) => true,
+                        (Pattern::Bind(b), _) => {
+                            arm_env.insert(b.clone(), sv.clone());
+                            true
+                        }
                         (Pattern::Bool(b), Value::Bool(vb)) => b == vb,
                         (Pattern::Int(n), _) => sv.as_i128() == Some(*n),
                         (
@@ -765,14 +782,20 @@ impl<'a> Interpreter<'a> {
                             Value::Variant(st, svar, _),
                         ) if typestate == st && variant == svar => {
                             if let Some(b) = bind {
-                                env.insert(b.clone(), sv.clone());
+                                arm_env.insert(b.clone(), sv.clone());
                             }
                             true
                         }
                         _ => false,
                     };
                     if matched {
-                        return self.eval_expr(&arm.body, env, old_env, old_tables);
+                        if let Some(ref g) = arm.guard {
+                            let gv = self.eval_expr(g, &mut arm_env, old_env, old_tables)?;
+                            if gv.as_bool() != Some(true) {
+                                continue;
+                            }
+                        }
+                        return self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
                     }
                 }
                 Err(RuntimeFault::RuntimeError("non-exhaustive match".into()))
@@ -804,6 +827,23 @@ impl<'a> Interpreter<'a> {
             Expr::Closure { .. } => Ok(Value::Unit),
             Expr::Comptime { expr: inner, .. } | Expr::Try { expr: inner, .. } => {
                 self.eval_expr(inner, env, old_env, old_tables)
+            }
+            Expr::FormatStr { parts, .. } => {
+                let mut out = String::new();
+                for p in parts {
+                    match p {
+                        FormatPart::Lit(s) => out.push_str(s),
+                        FormatPart::Expr(pe) => {
+                            let v = self.eval_expr(pe, env, old_env, old_tables)?;
+                            match v {
+                                Value::Str(s) => out.push_str(&s),
+                                Value::F64(f) => out.push_str(&format!("{}", f)),
+                                other => out.push_str(&other.display()),
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Str(out))
             }
         }
     }
@@ -1799,6 +1839,28 @@ impl<'a> Interpreter<'a> {
                 let p = unsafe { crate::backend::jit_rt::axiom_tensor_arange(r, c) };
                 Ok(Value::TensorPtr(p as usize))
             }
+            ("Tensor", "load_gguf") => {
+                let path = match eval_args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let cp = CString::new(path).unwrap_or_default();
+                let p = unsafe { crate::backend::jit_rt::axiom_tensor_load_gguf(cp.as_ptr()) };
+                Ok(Value::TensorPtr(p as usize))
+            }
+            ("KvCache", "new") => {
+                let ms = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(64) as u64;
+                let hd = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(64) as u64;
+                let p = unsafe { crate::backend::jit_rt::axiom_kv_new(ms, hd) };
+                Ok(Value::KvCachePtr(p as usize))
+            }
+            ("HttpRouter", "new") => {
+                let p = unsafe { crate::backend::jit_rt::axiom_http_router_new() };
+                Ok(Value::HttpRouterPtr(p as usize))
+            }
+            ("Arena", "freed_bytes") => Ok(Value::U64(unsafe {
+                crate::backend::jit_rt::axiom_arena_freed_bytes()
+            })),
             _ => {
                 if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
                     let vec =
@@ -2090,8 +2152,88 @@ impl<'a> Interpreter<'a> {
                             unsafe { crate::backend::jit_rt::axiom_tensor_sgd_step(p, g, lr) };
                             Ok(Value::Unit)
                         }
+                        "save_gguf" => {
+                            let path = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let cp = CString::new(path).unwrap_or_default();
+                            let ok = unsafe {
+                                crate::backend::jit_rt::axiom_tensor_save_gguf(p, cp.as_ptr())
+                            };
+                            Ok(Value::Bool(ok != 0))
+                        }
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Tensor method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::KvCachePtr(kp)) = env.get(receiver).cloned() {
+                    let p = kp as *mut c_void;
+                    return match method {
+                        "append" => {
+                            let kt = match eval_args.first() {
+                                Some(Value::TensorPtr(tp)) => *tp as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            let vt = match eval_args.get(1) {
+                                Some(Value::TensorPtr(tp)) => *tp as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            unsafe { crate::backend::jit_rt::axiom_kv_append(p, kt, vt) };
+                            Ok(Value::Unit)
+                        }
+                        "len" => Ok(Value::U64(unsafe {
+                            crate::backend::jit_rt::axiom_kv_len(p)
+                        })),
+                        "attend" => {
+                            let qt = match eval_args.first() {
+                                Some(Value::TensorPtr(tp)) => *tp as *mut c_void,
+                                _ => std::ptr::null_mut(),
+                            };
+                            Ok(Value::TensorPtr(unsafe {
+                                crate::backend::jit_rt::axiom_kv_attend(p, qt) as usize
+                            }))
+                        }
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown KvCache method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::HttpRouterPtr(rp)) = env.get(receiver).cloned() {
+                    let p = rp as *mut c_void;
+                    return match method {
+                        "route" => {
+                            let path = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "/",
+                            };
+                            let body = match eval_args.get(1) {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let cp = CString::new(path).unwrap_or_default();
+                            let cb = CString::new(body).unwrap_or_default();
+                            unsafe {
+                                crate::backend::jit_rt::axiom_http_router_route(
+                                    p,
+                                    cp.as_ptr(),
+                                    cb.as_ptr(),
+                                )
+                            };
+                            Ok(Value::Unit)
+                        }
+                        "serve" => {
+                            let port =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            Ok(Value::U64(unsafe {
+                                crate::backend::jit_rt::axiom_http_router_serve(p, port)
+                            }))
+                        }
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown HttpRouter method '{}'",
                             method
                         ))),
                     };

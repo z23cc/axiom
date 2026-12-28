@@ -71,6 +71,28 @@ extern "C" {
     pub fn axiom_tensor_backward_mse(pred: *mut c_void, tgt: *mut c_void) -> *mut c_void;
     pub fn axiom_tensor_linear_backward_w(x: *mut c_void, dy: *mut c_void) -> *mut c_void;
     pub fn axiom_tensor_sgd_step(param: *mut c_void, grad: *mut c_void, lr: f64);
+    pub fn axiom_tensor_save_gguf(t: *mut c_void, path: *const i8) -> u64;
+    pub fn axiom_tensor_load_gguf(path: *const i8) -> *mut c_void;
+
+    // Autoregressive KvCache
+    pub fn axiom_kv_new(max_seq: u64, head_dim: u64) -> *mut c_void;
+    pub fn axiom_kv_append(kv: *mut c_void, k: *mut c_void, v: *mut c_void);
+    pub fn axiom_kv_len(kv: *mut c_void) -> u64;
+    pub fn axiom_kv_attend(kv: *mut c_void, q: *mut c_void) -> *mut c_void;
+
+    // O(1) Scoped Bump Arena
+    pub fn axiom_arena_enter();
+    pub fn axiom_arena_exit();
+    pub fn axiom_arena_freed_bytes() -> u64;
+
+    // Multi-Route POSIX Socket HttpRouter & String Interpolation Helpers
+    pub fn axiom_http_router_new() -> *mut c_void;
+    pub fn axiom_http_router_route(r: *mut c_void, path: *const i8, body: *const i8);
+    pub fn axiom_http_router_serve(r: *mut c_void, port: u64) -> u64;
+    pub fn axiom_u64_to_str(v: u64) -> *const i8;
+    pub fn axiom_i64_to_str(v: i64) -> *const i8;
+    pub fn axiom_f64_to_str(v: f64) -> *const i8;
+    pub fn axiom_bool_to_str(v: u64) -> *const i8;
 
     // Native Str / Fs / Json helpers
     pub fn axiom_str_len(s: *const i8) -> u64;
@@ -156,6 +178,22 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
             false,
         ),
         "axiom_tensor_sgd_step" => (axiom_tensor_sgd_step as *const () as usize as u64, false),
+        "axiom_tensor_save_gguf" => (axiom_tensor_save_gguf as *const () as usize as u64, false),
+        "axiom_tensor_load_gguf" => (axiom_tensor_load_gguf as *const () as usize as u64, false),
+        "axiom_kv_new" => (axiom_kv_new as *const () as usize as u64, false),
+        "axiom_kv_append" => (axiom_kv_append as *const () as usize as u64, false),
+        "axiom_kv_len" => (axiom_kv_len as *const () as usize as u64, false),
+        "axiom_kv_attend" => (axiom_kv_attend as *const () as usize as u64, false),
+        "axiom_arena_enter" => (axiom_arena_enter as *const () as usize as u64, false),
+        "axiom_arena_exit" => (axiom_arena_exit as *const () as usize as u64, false),
+        "axiom_arena_freed_bytes" => (axiom_arena_freed_bytes as *const () as usize as u64, false),
+        "axiom_http_router_new" => (axiom_http_router_new as *const () as usize as u64, false),
+        "axiom_http_router_route" => (axiom_http_router_route as *const () as usize as u64, false),
+        "axiom_http_router_serve" => (axiom_http_router_serve as *const () as usize as u64, false),
+        "axiom_u64_to_str" => (axiom_u64_to_str as *const () as usize as u64, false),
+        "axiom_i64_to_str" => (axiom_i64_to_str as *const () as usize as u64, false),
+        "axiom_f64_to_str" => (axiom_f64_to_str as *const () as usize as u64, false),
+        "axiom_bool_to_str" => (axiom_bool_to_str as *const () as usize as u64, false),
         "axiom_str_len" => (axiom_str_len as *const () as usize as u64, false),
         "axiom_str_eq" => (axiom_str_eq as *const () as usize as u64, false),
         "axiom_str_contains" => (axiom_str_contains as *const () as usize as u64, false),

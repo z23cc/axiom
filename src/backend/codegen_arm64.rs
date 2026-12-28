@@ -826,9 +826,15 @@ fn count_slots_in_expr(
                 + arms
                     .iter()
                     .map(|a| {
-                        let bind_slot =
-                            matches!(&a.pattern, Pattern::Variant { bind: Some(_), .. }) as usize;
-                        bind_slot + count_slots_in_expr(&a.body, struct_defs, payload_enums)
+                        let bind_slot = matches!(
+                            &a.pattern,
+                            Pattern::Variant { bind: Some(_), .. } | Pattern::Bind(_)
+                        ) as usize;
+                        bind_slot
+                            + a.guard
+                                .as_ref()
+                                .map_or(0, |g| count_slots_in_expr(g, struct_defs, payload_enums))
+                            + count_slots_in_expr(&a.body, struct_defs, payload_enums)
                     })
                     .sum::<usize>()
         }
@@ -947,7 +953,7 @@ fn count_slots_in_block_with_ret(
                     + count_slots_in_expr(end, struct_defs, payload_enums)
                     + count_slots_in_block_with_ret(body, struct_defs, payload_enums, fn_ret_type);
             }
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 n += count_slots_in_block_with_ret(body, struct_defs, payload_enums, fn_ret_type);
             }
             Stmt::ExprStmt { expr, .. } => {
@@ -1009,6 +1015,10 @@ struct Arm64Emitter {
     smap_vars: BTreeSet<String>,
     chan_vars: BTreeSet<String>,
     tensor_vars: BTreeSet<String>,
+    kv_vars: BTreeSet<String>,
+    router_vars: BTreeSet<String>,
+    str_vars: BTreeSet<String>,
+    arena_depth: usize,
     next_slot: usize,
 }
 
@@ -1138,6 +1148,10 @@ impl Arm64Emitter {
             smap_vars: BTreeSet::new(),
             chan_vars: BTreeSet::new(),
             tensor_vars: BTreeSet::new(),
+            kv_vars: BTreeSet::new(),
+            router_vars: BTreeSet::new(),
+            str_vars: BTreeSet::new(),
+            arena_depth: 0,
             next_slot: 0,
         })
     }
@@ -1408,6 +1422,7 @@ impl Arm64Emitter {
             Expr::MethodCall {
                 receiver, method, ..
             } if (receiver == "Str" && (method == "eq" || method == "contains"))
+                || (self.tensor_vars.contains(receiver) && method == "save_gguf")
                 || ((self.map_vars.contains(receiver) || self.smap_vars.contains(receiver))
                     && method == "has") =>
             {
@@ -2245,27 +2260,71 @@ impl Arm64Emitter {
                 for arm in arms {
                     match &arm.pattern {
                         Pattern::Wildcard => {
-                            self.emit_expr(&arm.body)?;
-                            let j = self.emit(0);
-                            end_jumps.push(j);
-                            break;
+                            if let Some(ref g) = arm.guard {
+                                let (j_next, fcond) = self.emit_branch_if_false(g)?;
+                                self.emit_expr(&arm.body)?;
+                                let j_end = self.emit(0);
+                                end_jumps.push(j_end);
+                                let next_pos = self.words.len();
+                                self.patch_branch_false(j_next, fcond, next_pos);
+                            } else {
+                                self.emit_expr(&arm.body)?;
+                                let j = self.emit(0);
+                                end_jumps.push(j);
+                                break;
+                            }
+                        }
+                        Pattern::Bind(bname) => {
+                            self.push_scope();
+                            let bslot = self.alloc_slot(Some(bname), scrut_kind);
+                            self.emit_load_slot(scrut_slot);
+                            self.emit_store_slot(bslot, 0);
+                            if let Some(ref g) = arm.guard {
+                                let (j_next, fcond) = self.emit_branch_if_false(g)?;
+                                self.emit_expr(&arm.body)?;
+                                self.pop_scope();
+                                let j_end = self.emit(0);
+                                end_jumps.push(j_end);
+                                let next_pos = self.words.len();
+                                self.patch_branch_false(j_next, fcond, next_pos);
+                            } else {
+                                self.emit_expr(&arm.body)?;
+                                self.pop_scope();
+                                let j = self.emit(0);
+                                end_jumps.push(j);
+                                break;
+                            }
                         }
                         Pattern::Int(v) => {
                             let j_next = self.emit_compare_slot_eq(scrut_slot, *v as u64);
+                            let mut g_fail = None;
+                            if let Some(ref g) = arm.guard {
+                                g_fail = Some(self.emit_branch_if_false(g)?);
+                            }
                             self.emit_expr(&arm.body)?;
                             let j_end = self.emit(0);
                             end_jumps.push(j_end);
                             let next_pos = self.words.len();
                             self.words[j_next] = enc_b_cond(j_next, next_pos, COND_NE);
+                            if let Some((jg, fc)) = g_fail {
+                                self.patch_branch_false(jg, fc, next_pos);
+                            }
                         }
                         Pattern::Bool(b) => {
                             let j_next =
                                 self.emit_compare_slot_eq(scrut_slot, if *b { 1 } else { 0 });
+                            let mut g_fail = None;
+                            if let Some(ref g) = arm.guard {
+                                g_fail = Some(self.emit_branch_if_false(g)?);
+                            }
                             self.emit_expr(&arm.body)?;
                             let j_end = self.emit(0);
                             end_jumps.push(j_end);
                             let next_pos = self.words.len();
                             self.words[j_next] = enc_b_cond(j_next, next_pos, COND_NE);
+                            if let Some((jg, fc)) = g_fail {
+                                self.patch_branch_false(jg, fc, next_pos);
+                            }
                         }
                         Pattern::Variant {
                             typestate,
@@ -2308,12 +2367,19 @@ impl Arm64Emitter {
                                     self.emit_store_slot(bslot, 0);
                                 }
                             }
+                            let mut g_fail = None;
+                            if let Some(ref g) = arm.guard {
+                                g_fail = Some(self.emit_branch_if_false(g)?);
+                            }
                             self.emit_expr(&arm.body)?;
                             self.pop_scope();
                             let j_end = self.emit(0);
                             end_jumps.push(j_end);
                             let next_pos = self.words.len();
                             self.words[j_next] = enc_b_cond(j_next, next_pos, COND_NE);
+                            if let Some((jg, fc)) = g_fail {
+                                self.patch_branch_false(jg, fc, next_pos);
+                            }
                         }
                     }
                 }
@@ -2325,6 +2391,56 @@ impl Arm64Emitter {
             }
             Expr::Comptime { expr: inner, .. } | Expr::Try { expr: inner, .. } => {
                 self.emit_expr(inner)
+            }
+            Expr::FormatStr { parts, span } if self.jit_mode => {
+                let mut has_acc = false;
+                for p in parts {
+                    if has_acc {
+                        self.emit(0xf81f_0fe0); // STR X0 (prev str ptr), [SP, #-16]!
+                    }
+                    match p {
+                        FormatPart::Lit(s) => {
+                            self.emit_expr(&Expr::StrLit(s.clone(), *span))?;
+                        }
+                        FormatPart::Expr(pe) => {
+                            if self.is_str_expr(pe) {
+                                self.emit_expr(pe)?;
+                            } else {
+                                match self.expr_kind(pe) {
+                                    ValKind::Float => {
+                                        self.emit_jit_c_call_f64_last("axiom_f64_to_str", &[], pe)?;
+                                    }
+                                    ValKind::Signed => {
+                                        self.emit_jit_c_call("axiom_i64_to_str", &[pe])?;
+                                    }
+                                    ValKind::Bool => {
+                                        self.emit_jit_c_call("axiom_bool_to_str", &[pe])?;
+                                    }
+                                    ValKind::Unsigned => {
+                                        self.emit_jit_c_call("axiom_u64_to_str", &[pe])?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if has_acc {
+                        self.emit(enc_mov_reg(1, 0)); // X1 = rhs chunk
+                        self.emit(0xf841_07e0); // LDR X0, [SP], #16 (lhs acc)
+                        let Some((addr, _)) =
+                            crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_str_concat")
+                        else {
+                            return Err("missing axiom_str_concat in JIT".into());
+                        };
+                        self.emit_imm64_reg(16, addr);
+                        self.emit(0xd63f_0200); // BLR X16
+                    } else {
+                        has_acc = true;
+                    }
+                }
+                if !has_acc {
+                    self.emit_expr(&Expr::StrLit(String::new(), *span))?;
+                }
+                Ok(())
             }
             other => Err(format!(
                 "`--fast` direct ARM64 backend does not support expression `{:?}` — use default `axiom build`",
@@ -2447,7 +2563,13 @@ impl Arm64Emitter {
             || matches!(value, Expr::MethodCall { receiver, method, .. } if receiver == "Channel" && method == "new");
         let is_tensor = matches!(ty, Some(TypeExpr::Named(n)) if n == "Tensor")
             || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "Tensor")
-            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w"));
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.tensor_vars.contains(receiver) && matches!(method.as_str(), "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse" | "linear_backward_w"))
+            || matches!(value, Expr::MethodCall { receiver, method, .. } if self.kv_vars.contains(receiver) && method == "attend");
+        let is_kv = matches!(ty, Some(TypeExpr::Named(n)) if n == "KvCache")
+            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "KvCache");
+        let is_router = matches!(ty, Some(TypeExpr::Named(n)) if n == "HttpRouter")
+            || matches!(value, Expr::MethodCall { receiver, .. } if receiver == "HttpRouter");
+        let is_str = matches!(ty, Some(TypeExpr::Str)) || self.is_str_expr(value);
         self.emit_expr(value)?;
         let slot = self.alloc_slot(Some(name), kind);
         if is_vec_f64 {
@@ -2464,9 +2586,37 @@ impl Arm64Emitter {
             self.chan_vars.insert(name.to_string());
         } else if is_tensor {
             self.tensor_vars.insert(name.to_string());
+        } else if is_kv {
+            self.kv_vars.insert(name.to_string());
+        } else if is_router {
+            self.router_vars.insert(name.to_string());
+        }
+        if is_str {
+            self.str_vars.insert(name.to_string());
         }
         self.emit_store_slot(slot, 0);
         Ok(())
+    }
+
+    fn is_str_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::StrLit(_, _) | Expr::FormatStr { .. } => true,
+            Expr::Var(n, _) => self.str_vars.contains(n),
+            Expr::Sanitize { expr, .. }
+            | Expr::Declassify { expr, .. }
+            | Expr::Try { expr, .. }
+            | Expr::Comptime { expr, .. } => self.is_str_expr(expr),
+            Expr::MethodCall {
+                receiver, method, ..
+            } => {
+                (receiver == "Str" && method == "concat")
+                    || (receiver == "Fs" && method == "read_text")
+                    || (receiver == "Json" && method == "get_str")
+                    || (receiver == "Net" && method == "http_get")
+                    || (self.vec_str_vars.contains(receiver) && method == "get")
+            }
+            _ => false,
+        }
     }
 
     fn emit_jit_c_call_f64_last(
@@ -2606,6 +2756,10 @@ impl Arm64Emitter {
                 self.emit_jit_c_call_f64_last("axiom_tensor_fill", &exprs[0..2], exprs[2])
             }
             ("Tensor", "arange") => self.emit_jit_c_call("axiom_tensor_arange", &exprs),
+            ("Tensor", "load_gguf") => self.emit_jit_c_call("axiom_tensor_load_gguf", &exprs),
+            ("KvCache", "new") => self.emit_jit_c_call("axiom_kv_new", &exprs),
+            ("HttpRouter", "new") => self.emit_jit_c_call("axiom_http_router_new", &[]),
+            ("Arena", "freed_bytes") => self.emit_jit_c_call("axiom_arena_freed_bytes", &[]),
             ("Gpu", "matmul_f32") => self.emit_jit_c_call("axiom_gpu_matmul_f32", &exprs),
             ("Gpu", "matmul_f16") => self.emit_jit_c_call("axiom_gpu_matmul_f16", &exprs),
             ("Gpu", "matmul_f16_relu") => self.emit_jit_c_call("axiom_gpu_matmul_f16_relu", &exprs),
@@ -2714,11 +2868,29 @@ impl Arm64Emitter {
                         "mse_loss" => "axiom_tensor_mse_loss",
                         "backward_mse" => "axiom_tensor_backward_mse",
                         "linear_backward_w" => "axiom_tensor_linear_backward_w",
+                        "save_gguf" => "axiom_tensor_save_gguf",
                         _ => return Err(format!("unknown Tensor method `{}.{}` in --jit", r, m)),
                     };
                     self.emit_jit_c_handle_method(sym, r, args)
                 }
             },
+            (r, m) if self.kv_vars.contains(r) => {
+                let sym = match m {
+                    "append" => "axiom_kv_append",
+                    "len" => "axiom_kv_len",
+                    "attend" => "axiom_kv_attend",
+                    _ => return Err(format!("unknown KvCache method `{}.{}` in --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
+            (r, m) if self.router_vars.contains(r) => {
+                let sym = match m {
+                    "route" => "axiom_http_router_route",
+                    "serve" => "axiom_http_router_serve",
+                    _ => return Err(format!("unknown HttpRouter method `{}.{}` in --jit", r, m)),
+                };
+                self.emit_jit_c_handle_method(sym, r, args)
+            }
             _ => Err(format!(
                 "`--jit` ARM64 backend does not support method `{}.{}` — use default `axiom build`",
                 receiver, method
@@ -2842,14 +3014,21 @@ impl Arm64Emitter {
                 },
                 Stmt::Return { value, .. } => {
                     if let Some(v) = value {
-                        if !self.try_emit_tail_call(v)? {
-                            self.emit_expr(v)?;
-                            self.emit_return_epilogue();
+                        if self.arena_depth == 0 && self.try_emit_tail_call(v)? {
+                            continue;
                         }
+                        self.emit_expr(v)?;
                     } else {
                         self.emit_imm64(0);
-                        self.emit_return_epilogue();
                     }
+                    if self.arena_depth > 0 && self.jit_mode {
+                        self.emit(0xf81f_0fe0); // preserve X0 across arena exits
+                        for _ in 0..self.arena_depth {
+                            self.emit_jit_c_call("axiom_arena_exit", &[])?;
+                        }
+                        self.emit(0xf841_07e0); // restore X0
+                    }
+                    self.emit_return_epilogue();
                 }
                 Stmt::If {
                     cond,
@@ -2949,6 +3128,17 @@ impl Arm64Emitter {
                 }
                 Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
                     self.emit_block_stmts(body)?;
+                }
+                Stmt::Arena { body, .. } => {
+                    if self.jit_mode {
+                        self.emit_jit_c_call("axiom_arena_enter", &[])?;
+                    }
+                    self.arena_depth += 1;
+                    self.emit_block_stmts(body)?;
+                    self.arena_depth -= 1;
+                    if self.jit_mode {
+                        self.emit_jit_c_call("axiom_arena_exit", &[])?;
+                    }
                 }
                 Stmt::ExprStmt { expr, .. } => {
                     self.emit_expr(expr)?;
@@ -3306,7 +3496,14 @@ impl Arm64Emitter {
         self.smap_vars.clear();
         self.chan_vars.clear();
         self.tensor_vars.clear();
+        self.kv_vars.clear();
+        self.router_vars.clear();
+        self.str_vars.clear();
+        self.arena_depth = 0;
         for p in &f.params {
+            if p.ty == TypeExpr::Str {
+                self.str_vars.insert(p.name.clone());
+            }
             if let TypeExpr::Named(n) = &p.ty {
                 match n.as_str() {
                     "Vec" => {
@@ -3329,6 +3526,12 @@ impl Arm64Emitter {
                     }
                     "Tensor" => {
                         self.tensor_vars.insert(p.name.clone());
+                    }
+                    "KvCache" => {
+                        self.kv_vars.insert(p.name.clone());
+                    }
+                    "HttpRouter" => {
+                        self.router_vars.insert(p.name.clone());
                     }
                     _ => {}
                 }
@@ -4025,7 +4228,7 @@ pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
 
 fn expr_uses_jit_trampoline(e: &Expr) -> bool {
     match e {
-        Expr::StrLit(_, _) => true,
+        Expr::StrLit(_, _) | Expr::FormatStr { .. } => true,
         Expr::MethodCall { receiver, args, .. } => {
             receiver != "Console" || args.iter().any(|a| expr_uses_jit_trampoline(&a.expr))
         }
@@ -4106,9 +4309,7 @@ fn block_uses_jit_trampoline(b: &Block) -> bool {
                     return true;
                 }
             }
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. }
-                if block_uses_jit_trampoline(body) =>
-            {
+            Stmt::Parallel { .. } | Stmt::Spawn { .. } | Stmt::Arena { .. } => {
                 return true;
             }
             _ => {}

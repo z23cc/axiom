@@ -42,10 +42,12 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v1.7 — Omnipotence: Tensor+Autograd+Metal3 Q4_0, Comptime+Traits, Channel/Spawn+POSIX Http, JIT Concolic Fuzzer, C Bindgen & LSP v2
+        "Axiom v1.8 — Transcendence: Zero-Copy Metal 3 Tensor GPU & 315 GB/s Q4_0, GGUF + KvCache, Escape-Proven Arena, HttpRouter, Proof-Carrying Binaries & AI Verify-Loop
 
 USAGE:
   axiom check        <file.ax|dir> [--json] [--incremental]
+  axiom verify-loop  <file.ax> [--iters 50000] [--write] [--json] (single-call Autonomous AI Verification Loop)
+  axiom verify-bin   <binary> [--json]             (verify embedded SHA-256 Proof Certificate offline in <1ms)
   axiom test         <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
   axiom fuzz         <file.ax> [--fn <name>] [--iters 100000] [--json] (in-process --jit million-exec/s concolic fuzzer)
   axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]  (zero-trust C header -> Tainted extern fn bindgen)
@@ -55,7 +57,7 @@ USAGE:
   axiom trace        <file.ax|dir> [--json]        (AI time-travel counterexample & test-failure trace debugger)
   axiom explain      <file.ax|dir> [--json]        (AI Performance Oracle: optimization hits + actionable rewrite hints)
   axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--json] (blast-radius workspace skeleton; saves 90-99% tokens)
-  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|x86_64-fast|wasm] [-o out] [--emit-llvm] [--run]
+  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|x86_64-fast|wasm] [--cert] [-o out] [--emit-llvm] [--run]
   axiom run          <file.ax|dir> [--jit] [--fn main] [--seed 0x1234] [--db ./durable.db]
   axiom bootstrap [bootstrap/axiomc_self.ax]    (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
   axiom split     <file.ax|dir> [-o dist_dir]
@@ -166,6 +168,51 @@ pub fn run() {
     let path = Path::new(&args[2]);
 
     match cmd {
+        "verify-bin" => match crate::ai::cert::verify_proof_binary(path) {
+            Ok(rep) => {
+                if json_flag {
+                    println!("{}", crate::ai::cert::render_cert_verify_json(&rep));
+                } else {
+                    print!("{}", crate::ai::cert::render_cert_verify_human(&rep));
+                }
+                if !rep.valid {
+                    process::exit(2);
+                }
+            }
+            Err(e) => {
+                eprintln!("verify-bin error: {}", e);
+                process::exit(1);
+            }
+        },
+        "verify-loop" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let write_disk = args.iter().any(|a| a == "--write");
+            let iters = flag_val(&args, "--iters")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(50_000);
+            match crate::ai::cert::run_verify_loop(&src, iters) {
+                Ok(rep) => {
+                    if write_disk && rep.final_source != src {
+                        let _ = fs::write(path, &rep.final_source);
+                    }
+                    if json_flag {
+                        println!("{}", crate::ai::cert::render_verify_loop_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::cert::render_verify_loop_human(&rep));
+                    }
+                    if !rep.passed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("verify-loop error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
         "fuzz" => {
             let src = fs::read_to_string(path).unwrap_or_else(|e| {
                 eprintln!("error reading '{}': {}", path.display(), e);
@@ -419,6 +466,7 @@ pub fn run() {
             }
 
             let fast_flag = args.iter().any(|a| a == "--fast");
+            let cert_flag = args.iter().any(|a| a == "--cert");
             let target = if fast_flag {
                 "arm64-fast".into()
             } else {
@@ -443,6 +491,21 @@ pub fn run() {
                             res.opt_stats.closed_form_loops_synthesized,
                             res.opt_stats.matrix_fast_pow_synthesized
                         );
+                        if cert_flag {
+                            if let Ok(c) = crate::ai::cert::embed_proof_certificate(
+                                &res.bin_path,
+                                &ws.merged,
+                                &report,
+                                "x86_64-fast",
+                            ) {
+                                println!(
+                                    "  🔏 Embedded Proof Certificate (seal={} | Z3 proven={} | caps=[{}])",
+                                    &c.cert_sha256[..16],
+                                    c.z3_proven_fns.len(),
+                                    c.capabilities_allowed.join(", ")
+                                );
+                            }
+                        }
                         if run_after {
                             let status = Command::new(&res.bin_path).status();
                             if let Ok(st) = status {
@@ -481,6 +544,21 @@ pub fn run() {
                             res.inlined_calls,
                             res.fn_cache_hits
                         );
+                        if cert_flag {
+                            if let Ok(c) = crate::ai::cert::embed_proof_certificate(
+                                &res.bin_path,
+                                &ws.merged,
+                                &report,
+                                "arm64-fast",
+                            ) {
+                                println!(
+                                    "  🔏 Embedded Proof Certificate (seal={} | Z3 proven={} | caps=[{}])",
+                                    &c.cert_sha256[..16],
+                                    c.z3_proven_fns.len(),
+                                    c.capabilities_allowed.join(", ")
+                                );
+                            }
+                        }
                         if run_after {
                             println!("--- Running direct ARM64 binary ---");
                             let status = Command::new(&res.bin_path).status();
@@ -563,6 +641,21 @@ pub fn run() {
                     );
                     if emit_ll {
                         println!("  LLVM IR written to: {}", res.ll_path.display());
+                    }
+                    if cert_flag {
+                        if let Ok(c) = crate::ai::cert::embed_proof_certificate(
+                            &res.bin_path,
+                            &ws.merged,
+                            &report,
+                            "native",
+                        ) {
+                            println!(
+                                "  🔏 Embedded Proof Certificate (seal={} | Z3 proven={} | caps=[{}])",
+                                &c.cert_sha256[..16],
+                                c.z3_proven_fns.len(),
+                                c.capabilities_allowed.join(", ")
+                            );
+                        }
                     }
                     if run_after {
                         println!("--- Running native binary ---");

@@ -191,7 +191,9 @@ fn collect_concolic_literals(f: &FnDef) -> Vec<u64> {
                     scan_expr(end, set);
                     scan_block(body, set);
                 }
-                Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => scan_block(body, set),
+                Stmt::Parallel { body, .. }
+                | Stmt::Spawn { body, .. }
+                | Stmt::Arena { body, .. } => scan_block(body, set),
                 _ => {}
             }
         }

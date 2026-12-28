@@ -104,6 +104,8 @@ pub fn check_module(m: &Module) -> CheckResult {
         impl_methods,
         handled_effects: Vec::new(),
         active_type_params: BTreeSet::new(),
+        arena_depth: 0,
+        arena_vars: BTreeMap::new(),
         diagnostics: Vec::new(),
         holes: Vec::new(),
         hole_counter: 0,
@@ -202,6 +204,8 @@ struct Checker {
     impl_methods: BTreeMap<(String, String), FnDef>,
     handled_effects: Vec<String>,
     active_type_params: BTreeSet<String>,
+    arena_depth: usize,
+    arena_vars: BTreeMap<String, usize>,
     diagnostics: Vec<Diagnostic>,
     holes: Vec<TypedHoleInfo>,
     hole_counter: usize,
@@ -423,6 +427,10 @@ impl Checker {
                     vty
                 };
                 let linear = self.is_linear_type(&final_ty);
+                if self.arena_depth > 0 && is_heap_handle_ty(&final_ty) {
+                    let src_depth = self.expr_arena_depth(value).max(self.arena_depth);
+                    self.arena_vars.insert(name.clone(), src_depth);
+                }
                 env.insert(
                     name.clone(),
                     VarInfo {
@@ -547,6 +555,25 @@ impl Checker {
                     }
                 };
                 let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
+                if self.arena_depth > 0 && is_heap_handle_ty(&vty) {
+                    if let LValue::Var(tname, _) = target {
+                        let t_depth = self.arena_vars.get(tname).copied().unwrap_or(0);
+                        let v_depth = self.expr_arena_depth(value);
+                        if v_depth > t_depth {
+                            self.error(
+                                "ARENA_ESCAPE_VIOLATION",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "cannot assign arena-scoped value ({}) to outer variable '{}' (compile-time escape rejected!)",
+                                    vty.display(),
+                                    tname
+                                ),
+                                vec!["extract scalar values before exiting `arena { ... }` or allocate outside the arena".into()],
+                            );
+                        }
+                    }
+                }
                 if vty.is_tainted() && !target_ty.is_tainted() {
                     self.error(
                         "INFO_FLOW_TAINTED_SINK",
@@ -578,6 +605,22 @@ impl Checker {
                     Some(v) => self.check_expr(v, f, active_tier, env, Some(&f.ret_ty), false),
                     None => TypeExpr::Unit,
                 };
+                if self.arena_depth > 0 && is_heap_handle_ty(&rty) {
+                    if let Some(v) = value {
+                        if self.expr_arena_depth(v) > 0 {
+                            self.error(
+                                "ARENA_ESCAPE_VIOLATION",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "cannot return arena-scoped value ({}) out of `arena {{ ... }}` (prevents dangling pointer!)",
+                                    rty.display()
+                                ),
+                                vec!["return a scalar/copy value or allocate outside the arena block".into()],
+                            );
+                        }
+                    }
+                }
                 if !self.type_assignable(&rty, &f.ret_ty) {
                     self.error(
                         "RETURN_TYPE_MISMATCH",
@@ -795,6 +838,14 @@ impl Checker {
                 self.check_spawn_race_freedom(body, &outer_vars, &mut inner_vars, env, &f.name);
                 let mut spawn_env = env.clone();
                 self.check_block(body, f, active_tier, &mut spawn_env, None);
+            }
+            Stmt::Arena { body, .. } => {
+                let saved_vars = self.arena_vars.clone();
+                self.arena_depth += 1;
+                let mut arena_env = env.clone();
+                self.check_block(body, f, active_tier, &mut arena_env, None);
+                self.arena_depth -= 1;
+                self.arena_vars = saved_vars;
             }
             Stmt::ExprStmt { expr, .. } => {
                 self.check_expr(expr, f, active_tier, env, None, false);
@@ -1737,10 +1788,31 @@ impl Checker {
                         TypeExpr::Named("Channel".into())
                     }
                     "Tensor" => {
+                        if method == "load_gguf" {
+                            self.require_effect("Fs", f, *span);
+                        }
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
                         TypeExpr::Named("Tensor".into())
+                    }
+                    "KvCache" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        TypeExpr::Named("KvCache".into())
+                    }
+                    "HttpRouter" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        TypeExpr::Named("HttpRouter".into())
+                    }
+                    "Arena" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        TypeExpr::U64
                     }
                     other => {
                         if let Some(vinfo) = env.get(other).cloned() {
@@ -1968,6 +2040,9 @@ impl Checker {
                                 };
                             }
                             if vinfo.ty == TypeExpr::Named("Tensor".into()) {
+                                if method == "save_gguf" {
+                                    self.require_effect("Fs", f, *span);
+                                }
                                 for a in args {
                                     self.check_expr(
                                         &a.expr,
@@ -1980,6 +2055,7 @@ impl Checker {
                                 }
                                 return match method.as_str() {
                                     "rows" | "cols" => TypeExpr::U64,
+                                    "save_gguf" => TypeExpr::Bool,
                                     "get" | "sum" | "mse_loss" => TypeExpr::F64,
                                     "set" | "sgd_step" => TypeExpr::Unit,
                                     "add" | "matmul" | "gelu" | "softmax" | "rmsnorm"
@@ -1992,6 +2068,62 @@ impl Checker {
                                             &f.name,
                                             *span,
                                             format!("Tensor has no method '{}'", method),
+                                            vec![],
+                                        );
+                                        TypeExpr::Unit
+                                    }
+                                };
+                            }
+                            if vinfo.ty == TypeExpr::Named("KvCache".into()) {
+                                for a in args {
+                                    self.check_expr(
+                                        &a.expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        None,
+                                        in_contract,
+                                    );
+                                }
+                                return match method.as_str() {
+                                    "append" => TypeExpr::Unit,
+                                    "len" => TypeExpr::U64,
+                                    "attend" => TypeExpr::Named("Tensor".into()),
+                                    _ => {
+                                        self.error(
+                                            "UNKNOWN_METHOD",
+                                            &f.name,
+                                            *span,
+                                            format!("KvCache has no method '{}'", method),
+                                            vec![],
+                                        );
+                                        TypeExpr::Unit
+                                    }
+                                };
+                            }
+                            if vinfo.ty == TypeExpr::Named("HttpRouter".into()) {
+                                if method == "serve" {
+                                    self.require_effect("Net", f, *span);
+                                }
+                                for a in args {
+                                    self.check_expr(
+                                        &a.expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        None,
+                                        in_contract,
+                                    );
+                                }
+                                return match method.as_str() {
+                                    "route" => TypeExpr::Unit,
+                                    "serve" => TypeExpr::U64,
+                                    _ => {
+                                        self.error(
+                                            "UNKNOWN_METHOD",
+                                            &f.name,
+                                            *span,
+                                            format!("HttpRouter has no method '{}'", method),
                                             vec![],
                                         );
                                         TypeExpr::Unit
@@ -2275,13 +2407,34 @@ impl Checker {
                 for arm in arms {
                     let mut arm_env = env.clone();
                     match &arm.pattern {
-                        Pattern::Wildcard => has_wildcard = true,
+                        Pattern::Wildcard => {
+                            if arm.guard.is_none() {
+                                has_wildcard = true;
+                            }
+                        }
+                        Pattern::Bind(bname) => {
+                            if arm.guard.is_none() {
+                                has_wildcard = true;
+                            }
+                            arm_env.insert(
+                                bname.clone(),
+                                VarInfo {
+                                    ty: sty.clone(),
+                                    mutable: false,
+                                    linear: false,
+                                    moved: false,
+                                    moved_line: None,
+                                },
+                            );
+                        }
                         Pattern::Variant {
                             typestate,
                             variant,
                             bind,
                         } => {
-                            covered_variants.insert(variant.clone());
+                            if arm.guard.is_none() {
+                                covered_variants.insert(variant.clone());
+                            }
                             if let Some(bname) = bind {
                                 arm_env.insert(
                                     bname.clone(),
@@ -2296,6 +2449,25 @@ impl Checker {
                             }
                         }
                         _ => {}
+                    }
+                    if let Some(ref g) = arm.guard {
+                        let gty = self.check_expr(
+                            g,
+                            f,
+                            active_tier,
+                            &mut arm_env,
+                            Some(&TypeExpr::Bool),
+                            in_contract,
+                        );
+                        if gty != TypeExpr::Bool {
+                            self.error(
+                                "COND_NOT_BOOL",
+                                &f.name,
+                                g.span(),
+                                format!("match guard must be bool, found {}", gty.display()),
+                                vec![],
+                            );
+                        }
                     }
                     let t = self.check_expr(
                         &arm.body,
@@ -2526,6 +2698,58 @@ impl Checker {
             Expr::Try { expr: inner, .. } => {
                 self.check_expr(inner, f, active_tier, env, expected, in_contract)
             }
+            Expr::FormatStr { parts, span } => {
+                let mut any_tainted = false;
+                for p in parts {
+                    if let FormatPart::Expr(pe) = p {
+                        let pty = self.check_expr(pe, f, active_tier, env, None, in_contract);
+                        if pty.is_secret() {
+                            self.error(
+                                "INFO_FLOW_SECRET_LEAK",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "cannot interpolate Secret value ({}) into format string without `audit declassify(...)`",
+                                    pty.display()
+                                ),
+                                vec![],
+                            );
+                        }
+                        if pty.is_tainted() {
+                            any_tainted = true;
+                        }
+                    }
+                }
+                if any_tainted {
+                    TypeExpr::Tainted(Box::new(TypeExpr::Str))
+                } else {
+                    TypeExpr::Str
+                }
+            }
+        }
+    }
+
+    fn expr_arena_depth(&self, e: &Expr) -> usize {
+        match e {
+            Expr::Var(n, _) => self.arena_vars.get(n).copied().unwrap_or(0),
+            Expr::FormatStr { .. } => self.arena_depth,
+            Expr::MethodCall {
+                receiver, method, ..
+            } => {
+                if matches!(
+                    receiver.as_str(),
+                    "Vec" | "Map" | "StrMap" | "Tensor" | "KvCache" | "HttpRouter"
+                ) || (receiver == "Str" && method == "concat")
+                {
+                    self.arena_depth
+                } else {
+                    self.arena_vars.get(receiver).copied().unwrap_or(0)
+                }
+            }
+            Expr::Declassify { expr, .. }
+            | Expr::Sanitize { expr, .. }
+            | Expr::Try { expr, .. } => self.expr_arena_depth(expr),
+            _ => 0,
         }
     }
 
@@ -2777,7 +3001,9 @@ impl Checker {
                     iv.insert(var.clone());
                     self.check_spawn_race_freedom(body, outer_vars, &mut iv, env, fn_name);
                 }
-                Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+                Stmt::Parallel { body, .. }
+                | Stmt::Spawn { body, .. }
+                | Stmt::Arena { body, .. } => {
                     self.check_spawn_race_freedom(
                         body,
                         outer_vars,
@@ -3196,6 +3422,25 @@ impl Checker {
             | Expr::Sanitize { expr, .. } => self.collect_expr_rw(expr, writes, reads),
             _ => {}
         }
+    }
+}
+
+fn is_heap_handle_ty(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Str => true,
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_heap_handle_ty(inner),
+        TypeExpr::Named(n) => matches!(
+            n.as_str(),
+            "Vec"
+                | "Vec<f64>"
+                | "Vec<str>"
+                | "Map"
+                | "Map<str,u64>"
+                | "Tensor"
+                | "KvCache"
+                | "HttpRouter"
+        ),
+        _ => false,
     }
 }
 

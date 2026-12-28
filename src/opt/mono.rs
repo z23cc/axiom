@@ -155,7 +155,7 @@ fn rewrite_trait_calls_block(
                 rewrite_trait_calls_expr(end, var_tys, impl_methods);
                 rewrite_trait_calls_block(body, &mut var_tys.clone(), impl_methods, fn_ret_types);
             }
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 rewrite_trait_calls_block(body, &mut var_tys.clone(), impl_methods, fn_ret_types);
             }
             _ => {}
@@ -281,7 +281,7 @@ fn fold_comptime_block(blk: &mut Block, snapshot: &Module, stats: &mut MonoStats
                 fold_comptime_expr(end, snapshot, stats);
                 fold_comptime_block(body, snapshot, stats);
             }
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 fold_comptime_block(body, snapshot, stats);
             }
             _ => {}

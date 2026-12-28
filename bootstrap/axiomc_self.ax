@@ -132,6 +132,17 @@ table StrPool {
     tok_idx: u64,
 }
 
+table ImplMethods {
+    ty_tok: u64,
+    meth_tok: u64,
+    fn_id: u64,
+}
+
+table SymMeta {
+    kind: u64,
+    ty_tok: u64,
+}
+
 // ============================================================================
 // SECTION 1: Z3-PROVEN LEXER
 // ============================================================================
@@ -235,6 +246,18 @@ fn classify_kw(src: str, st: u64, ln: u64) -> u64 {
     }
     if Str.eq_slice(src, st, ln, "ensures") {
         return 15;
+    }
+    if Str.eq_slice(src, st, ln, "trait") {
+        return 16;
+    }
+    if Str.eq_slice(src, st, ln, "impl") {
+        return 17;
+    }
+    if Str.eq_slice(src, st, ln, "for") {
+        return 18;
+    }
+    if Str.eq_slice(src, st, ln, "comptime") {
+        return 19;
     }
     20
 }
@@ -385,7 +408,7 @@ fn lex_source(src: str) -> u64
 // ============================================================================
 
 fn init_parser()
-    uses { ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols }
+    uses { ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, ImplMethods }
 {
     ParserState.clear();
     AstNodes.clear();
@@ -394,6 +417,7 @@ fn init_parser()
     Fns.clear();
     Tables.clear();
     TableCols.clear();
+    ImplMethods.clear();
     let _s = ParserState.insert(0, 0);
     let _n0 = AstNodes.insert(0, 0, 0, 0, 0, 0);
     let _l0 = ListItems.insert(0, 0);
@@ -508,10 +532,109 @@ fn parse_arg_list() -> u64
     new_node(99, head, count, 0, 0, 0)
 }
 
+fn eval_comptime_node(nid: u64) -> u64
+    uses { AstNodes }
+{
+    let k = AstNodes[nid].kind;
+    if k == 1 {
+        return AstNodes[nid].a;
+    }
+    if k == 6 {
+        let v = eval_comptime_node(AstNodes[nid].a);
+        if v == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if k == 3 {
+        let op = AstNodes[nid].a;
+        let l = eval_comptime_node(AstNodes[nid].b);
+        let r = eval_comptime_node(AstNodes[nid].c);
+        if op == 40 {
+            return l + r;
+        }
+        if op == 41 {
+            return l - r;
+        }
+        if op == 42 {
+            return l * r;
+        }
+        if op == 43 {
+            if r == 0 {
+                return 0;
+            }
+            return l / r;
+        }
+        if op == 44 {
+            if r == 0 {
+                return 0;
+            }
+            return l % r;
+        }
+        if op == 60 {
+            if l == r {
+                return 1;
+            }
+            return 0;
+        }
+        if op == 61 {
+            if l != r {
+                return 1;
+            }
+            return 0;
+        }
+        if op == 62 {
+            if l < r {
+                return 1;
+            }
+            return 0;
+        }
+        if op == 63 {
+            if l <= r {
+                return 1;
+            }
+            return 0;
+        }
+        if op == 64 {
+            if l > r {
+                return 1;
+            }
+            return 0;
+        }
+        if op == 65 {
+            if l >= r {
+                return 1;
+            }
+            return 0;
+        }
+        if op == 70 {
+            if l != 0 && r != 0 {
+                return 1;
+            }
+            return 0;
+        }
+        if op == 71 {
+            if l != 0 || r != 0 {
+                return 1;
+            }
+            return 0;
+        }
+    }
+    0
+}
+
 fn parse_primary() -> u64
     uses { Tokens, ParserState, AstNodes, ListItems }
 {
     let k = peek_k();
+    if k == 19 {
+        let _ck = bump();
+        let _lp = expect(30);
+        let inner = parse_expr();
+        let _rp = expect(31);
+        let cval = eval_comptime_node(inner);
+        return new_node(1, cval, 0, 0, 0, 0);
+    }
     if k == 21 {
         let t = bump();
         return new_node(1, Tokens[t].int_val, 0, 0, 0, 0);
@@ -673,13 +796,14 @@ fn parse_block() -> u64
                 is_mut = 1;
             }
             let name_t = expect(20);
+            let mut ty_t: u64 = 0;
             if eat(35) {
-                let _ty = expect(20);
+                ty_t = expect(20);
             }
             let _eq = expect(50);
             let val = parse_expr();
             let _sc = expect(36);
-            stmt_node = new_node(10, is_mut, name_t, val, 0, 0);
+            stmt_node = new_node(10, is_mut, name_t, val, ty_t, 0);
         } else if k == 8 {
             let _rk = bump();
             let mut val: u64 = 0;
@@ -785,7 +909,7 @@ fn parse_contract_list() -> u64
     head
 }
 
-fn parse_fn_def() -> u64
+fn parse_fn_def_with_self(self_ty_tok: u64) -> u64
     uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns }
 {
     let _fk = expect(2);
@@ -796,8 +920,10 @@ fn parse_fn_def() -> u64
     let mut p_count: u64 = 0;
     while peek_k() != 31 && peek_k() != 99 {
         let pn = expect(20);
-        let _col = expect(35);
-        let pt = expect(20);
+        let mut pt: u64 = self_ty_tok;
+        if eat(35) {
+            pt = expect(20);
+        }
         let pid = Params.len();
         let _pk = Params.insert(pn, pt, 0);
         if p_head == 0 {
@@ -845,8 +971,36 @@ fn parse_fn_def() -> u64
     fid
 }
 
+fn parse_fn_def() -> u64
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns }
+{
+    parse_fn_def_with_self(0)
+}
+
+fn parse_impl_block()
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, ImplMethods }
+{
+    let _ik = expect(17);
+    let first_ty = expect(20);
+    let mut target_ty = first_ty;
+    if eat(18) {
+        target_ty = expect(20);
+    }
+    let _lb = expect(32);
+    while peek_k() != 33 && peek_k() != 99 {
+        if peek_k() == 2 {
+            let fid = parse_fn_def_with_self(target_ty);
+            let _im = ImplMethods.insert(target_ty, Fns[fid].name_tok, fid);
+        } else {
+            ParserState[0].errors += 1;
+            let _sk = bump();
+        }
+    }
+    let _rb = expect(33);
+}
+
 fn parse_all() -> u64
-    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols }
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, Tables, TableCols, ImplMethods }
 {
     init_parser();
     while peek_k() != 99 {
@@ -863,6 +1017,12 @@ fn parse_all() -> u64
             let _fid = parse_fn_def();
         } else if k == 12 {
             let _tid = parse_table_def();
+        } else if k == 16 {
+            let _tk = bump();
+            let _tn = expect(20);
+            skip_balanced_braces();
+        } else if k == 17 {
+            parse_impl_block();
         } else {
             ParserState[0].errors += 1;
             let _skip = bump();
@@ -909,8 +1069,101 @@ fn tok_hash512(src: str, tok_idx: u64) -> u64
     h % 512
 }
 
+fn impl_method_for_fn(fi: u64) -> u64
+    uses { ImplMethods }
+{
+    let n = ImplMethods.len();
+    let mut i: u64 = 0;
+    while i < n {
+        if ImplMethods[i].fn_id == fi {
+            return i + 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn impl_method_lookup(src: str, ty_tok: u64, meth_tok: u64) -> u64
+    uses { Tokens, ImplMethods }
+{
+    let ms = Tokens[meth_tok].start;
+    let ml = Tokens[meth_tok].len;
+    let n = ImplMethods.len();
+    if ty_tok != 0 {
+        let ts = Tokens[ty_tok].start;
+        let tl = Tokens[ty_tok].len;
+        let mut i: u64 = 0;
+        while i < n {
+            let it = ImplMethods[i].ty_tok;
+            let im = ImplMethods[i].meth_tok;
+            if Str.slice_eq(src, ts, tl, Tokens[it].start, Tokens[it].len)
+                && Str.slice_eq(src, ms, ml, Tokens[im].start, Tokens[im].len)
+            {
+                return i + 1;
+            }
+            i += 1;
+        }
+    }
+    // Fallback for untyped `let x = 5; x.method(...)`: match by method name!
+    let mut j: u64 = 0;
+    while j < n {
+        let im = ImplMethods[j].meth_tok;
+        if Str.slice_eq(src, ms, ml, Tokens[im].start, Tokens[im].len) {
+            return j + 1;
+        }
+        j += 1;
+    }
+    0
+}
+
+fn classify_ty_tok(src: str, ty_tok: u64) -> u64
+    uses { Tokens }
+{
+    if ty_tok == 0 {
+        return 0;
+    }
+    let st = Tokens[ty_tok].start;
+    let ln = Tokens[ty_tok].len;
+    if Str.eq_slice(src, st, ln, "Vec") {
+        return 1;
+    }
+    if Str.eq_slice(src, st, ln, "Map") {
+        return 2;
+    }
+    if Str.eq_slice(src, st, ln, "f64") {
+        return 3;
+    }
+    0
+}
+
+fn infer_val_kind(src: str, val_nid: u64) -> u64
+    uses { Tokens, AstNodes }
+{
+    if val_nid == 0 {
+        return 0;
+    }
+    if AstNodes[val_nid].kind == 7 {
+        let rt = AstNodes[val_nid].a;
+        let mt = AstNodes[val_nid].b;
+        if Str.eq_slice(src, Tokens[rt].start, Tokens[rt].len, "Vec")
+            && Str.eq_slice(src, Tokens[mt].start, Tokens[mt].len, "new")
+        {
+            return 1;
+        }
+        if Str.eq_slice(src, Tokens[rt].start, Tokens[rt].len, "Map")
+            && Str.eq_slice(src, Tokens[mt].start, Tokens[mt].len, "new")
+        {
+            return 2;
+        }
+    }
+    if AstNodes[val_nid].d == 1 {
+        return 3;
+    }
+    0
+}
+
 fn fn_hash_build(src: str)
-    uses { Tokens, Fns, FnHash }
+    uses { Tokens, Fns, FnHash, ImplMethods }
 {
     FnHash.clear();
     let mut zi: u64 = 0;
@@ -921,15 +1174,17 @@ fn fn_hash_build(src: str)
     let n = Fns.len();
     let mut fi: u64 = 0;
     while fi < n {
-        let mut slot = tok_hash512(src, Fns[fi].name_tok);
-        let mut probes: u64 = 0;
-        while probes < 512 {
-            if FnHash[slot].fn_p1 == 0 {
-                FnHash[slot].fn_p1 = fi + 1;
-                probes = 512;
-            } else {
-                slot = (slot + 1) % 512;
-                probes += 1;
+        if impl_method_for_fn(fi) == 0 {
+            let mut slot = tok_hash512(src, Fns[fi].name_tok);
+            let mut probes: u64 = 0;
+            while probes < 512 {
+                if FnHash[slot].fn_p1 == 0 {
+                    FnHash[slot].fn_p1 = fi + 1;
+                    probes = 512;
+                } else {
+                    slot = (slot + 1) % 512;
+                    probes += 1;
+                }
             }
         }
         fi += 1;
@@ -987,7 +1242,7 @@ fn tbl_lookup(src: str, tok_idx: u64) -> u64
 }
 
 fn verify_expr(src: str, fn_id: u64, nid: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, FnHash, SymTab, VerifyState, Console }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, SymTab, SymMeta, VerifyState, Console }
 {
     if nid == 0 {
         return;
@@ -1001,10 +1256,19 @@ fn verify_expr(src: str, fn_id: u64, nid: u64)
             Console.print("Stage-1 Verify Error: undefined var at byte", Tokens[tok].start);
         } else {
             AstNodes[nid].e = SymTab[sy].slot_id;
+            if SymMeta[sy].kind == 3 {
+                AstNodes[nid].d = 1;
+            }
         }
     } else if k == 3 {
-        verify_expr(src, fn_id, AstNodes[nid].b);
-        verify_expr(src, fn_id, AstNodes[nid].c);
+        let lhs = AstNodes[nid].b;
+        let rhs = AstNodes[nid].c;
+        verify_expr(src, fn_id, lhs);
+        verify_expr(src, fn_id, rhs);
+        let op = AstNodes[nid].a;
+        if op >= 40 && op <= 43 && (AstNodes[lhs].d == 1 || AstNodes[rhs].d == 1) {
+            AstNodes[nid].d = 1;
+        }
     } else if k == 4 {
         let ctok = AstNodes[nid].a;
         let fp1 = fn_lookup(src, ctok);
@@ -1014,6 +1278,11 @@ fn verify_expr(src: str, fn_id: u64, nid: u64)
         } else if Fns[fp1 - 1].param_count != AstNodes[nid].c {
             VerifyState[0].errors += 1;
             Console.print("Stage-1 Verify Error: arity mismatch at byte", Tokens[ctok].start);
+        } else {
+            let rty = Fns[fp1 - 1].ret_ty_tok;
+            if classify_ty_tok(src, rty) == 3 {
+                AstNodes[nid].d = 1;
+            }
         }
         let mut cur = AstNodes[nid].b;
         while cur != 0 {
@@ -1023,6 +1292,10 @@ fn verify_expr(src: str, fn_id: u64, nid: u64)
     } else if k == 6 {
         verify_expr(src, fn_id, AstNodes[nid].a);
     } else if k == 7 {
+        let sy = sym_lookup(src, AstNodes[nid].a);
+        if sy != 0 {
+            AstNodes[nid].e = sy;
+        }
         let mut cur = AstNodes[nid].c;
         while cur != 0 {
             verify_expr(src, fn_id, ListItems[cur].node_id);
@@ -1034,7 +1307,7 @@ fn verify_expr(src: str, fn_id: u64, nid: u64)
 }
 
 fn verify_block(src: str, fn_id: u64, blk_id: u64)
-    uses { Tokens, AstNodes, ListItems, Fns, FnHash, SymTab, VerifyState, Console }
+    uses { Tokens, AstNodes, ListItems, Fns, FnHash, SymTab, SymMeta, VerifyState, Console }
 {
     if blk_id == 0 {
         return;
@@ -1049,6 +1322,12 @@ fn verify_block(src: str, fn_id: u64, blk_id: u64)
             let slot = VerifyState[0].next_slot;
             VerifyState[0].next_slot = slot + 1;
             let _sy = SymTab.insert(fn_id, AstNodes[sid].b, AstNodes[sid].a, slot, 1);
+            let ty_tok = AstNodes[sid].d;
+            let mut vkind = classify_ty_tok(src, ty_tok);
+            if vkind == 0 {
+                vkind = infer_val_kind(src, AstNodes[sid].c);
+            }
+            let _sm = SymMeta.insert(vkind, ty_tok);
             AstNodes[sid].e = slot;
         } else if sk == 11 {
             let ntok = AstNodes[sid].b;
@@ -1091,12 +1370,14 @@ fn verify_block(src: str, fn_id: u64, blk_id: u64)
 }
 
 fn verify_all(src: str) -> u64
-    uses { Tokens, AstNodes, ListItems, Params, Fns, FnHash, SymTab, VerifyState, Console }
+    uses { Tokens, AstNodes, ListItems, Params, Fns, FnHash, ImplMethods, SymTab, SymMeta, VerifyState, Console }
 {
     fn_hash_build(src);
     SymTab.clear();
+    SymMeta.clear();
     VerifyState.clear();
     let _s0 = SymTab.insert(999999, 0, 0, 0, 0);
+    let _m0 = SymMeta.insert(0, 0);
     let _vs = VerifyState.insert(0, 0, 1);
 
     let fn_count = Fns.len();
@@ -1109,6 +1390,8 @@ fn verify_all(src: str) -> u64
             let slot = VerifyState[0].next_slot;
             VerifyState[0].next_slot = slot + 1;
             let _sy = SymTab.insert(fi, Params[pcur].name_tok, 0, slot, 1);
+            let pt = Params[pcur].ty_tok;
+            let _sm = SymMeta.insert(classify_ty_tok(src, pt), pt);
             pcur = Params[pcur].next;
         }
         verify_block(src, fi, Fns[fi].body_node);
@@ -1309,7 +1592,7 @@ fn emit_ptr_from_i64(val_tmp: u64) -> u64
 }
 
 fn emit_method_call(src: str, fn_id: u64, nid: u64) -> u64
-    uses { Tokens, AstNodes, ListItems, Tables, SymTab, CgState, CallTmps, StrPool, Out }
+    uses { Tokens, AstNodes, ListItems, Tables, ImplMethods, SymTab, SymMeta, CgState, CallTmps, StrPool, Out }
 {
     let rtok = AstNodes[nid].a;
     let mtok = AstNodes[nid].b;
@@ -1618,6 +1901,189 @@ fn emit_method_call(src: str, fn_id: u64, nid: u64) -> u64
         return z;
     }
 
+    // `Vec.new()` & `Map.new()`
+    if Str.eq_slice(src, rs, rl, "Vec") && Str.eq_slice(src, ms, ml, "new") {
+        let p = next_tmp();
+        let out = next_tmp();
+        Out.str("  %t");
+        Out.u64(p);
+        Out.str(" = call ptr @axiom_vec_new()\n  %t");
+        Out.u64(out);
+        Out.str(" = ptrtoint ptr %t");
+        Out.u64(p);
+        Out.str(" to i64\n");
+        return out;
+    }
+    if Str.eq_slice(src, rs, rl, "Map") && Str.eq_slice(src, ms, ml, "new") {
+        let p = next_tmp();
+        let out = next_tmp();
+        Out.str("  %t");
+        Out.u64(p);
+        Out.str(" = call ptr @axiom_map_new()\n  %t");
+        Out.u64(out);
+        Out.str(" = ptrtoint ptr %t");
+        Out.u64(p);
+        Out.str(" to i64\n");
+        return out;
+    }
+
+    // Local receiver methods: `Vec`, `Map`, and zero-cost `trait`/`impl` static dispatch!
+    let recv_sy = AstNodes[nid].e;
+    if recv_sy != 0 {
+        let rslot = SymTab[recv_sy].slot_id;
+        let rval = next_tmp();
+        Out.str("  %t");
+        Out.u64(rval);
+        Out.str(" = load i64, ptr %slot_");
+        Out.u64(rslot);
+        Out.str("\n");
+        let rkind = SymMeta[recv_sy].kind;
+        if rkind == 1 {
+            let rp = emit_ptr_from_i64(rval);
+            if Str.eq_slice(src, ms, ml, "push") {
+                let a0 = CallTmps[head].tmp_id;
+                Out.str("  call void @axiom_vec_push(ptr %t");
+                Out.u64(rp);
+                Out.str(", i64 %t");
+                Out.u64(a0);
+                Out.str(")\n");
+                return rval;
+            }
+            if Str.eq_slice(src, ms, ml, "get") {
+                let a0 = CallTmps[head].tmp_id;
+                let out = next_tmp();
+                Out.str("  %t");
+                Out.u64(out);
+                Out.str(" = call i64 @axiom_vec_get(ptr %t");
+                Out.u64(rp);
+                Out.str(", i64 %t");
+                Out.u64(a0);
+                Out.str(")\n");
+                return out;
+            }
+            if Str.eq_slice(src, ms, ml, "set") {
+                let a0 = CallTmps[head].tmp_id;
+                let n1 = CallTmps[head].next;
+                let a1 = CallTmps[n1].tmp_id;
+                Out.str("  call void @axiom_vec_set(ptr %t");
+                Out.u64(rp);
+                Out.str(", i64 %t");
+                Out.u64(a0);
+                Out.str(", i64 %t");
+                Out.u64(a1);
+                Out.str(")\n");
+                return rval;
+            }
+            if Str.eq_slice(src, ms, ml, "len") {
+                let out = next_tmp();
+                Out.str("  %t");
+                Out.u64(out);
+                Out.str(" = call i64 @axiom_vec_len(ptr %t");
+                Out.u64(rp);
+                Out.str(")\n");
+                return out;
+            }
+            if Str.eq_slice(src, ms, ml, "pop") {
+                let out = next_tmp();
+                Out.str("  %t");
+                Out.u64(out);
+                Out.str(" = call i64 @axiom_vec_pop(ptr %t");
+                Out.u64(rp);
+                Out.str(")\n");
+                return out;
+            }
+            let out = next_tmp();
+            Out.str("  %t");
+            Out.u64(out);
+            Out.str(" = call i64 @axiom_vec_sum(ptr %t");
+            Out.u64(rp);
+            Out.str(")\n");
+            return out;
+        }
+        if rkind == 2 {
+            let rp = emit_ptr_from_i64(rval);
+            if Str.eq_slice(src, ms, ml, "set") {
+                let a0 = CallTmps[head].tmp_id;
+                let n1 = CallTmps[head].next;
+                let a1 = CallTmps[n1].tmp_id;
+                Out.str("  call void @axiom_map_set(ptr %t");
+                Out.u64(rp);
+                Out.str(", i64 %t");
+                Out.u64(a0);
+                Out.str(", i64 %t");
+                Out.u64(a1);
+                Out.str(")\n");
+                return rval;
+            }
+            if Str.eq_slice(src, ms, ml, "get") {
+                let a0 = CallTmps[head].tmp_id;
+                let out = next_tmp();
+                Out.str("  %t");
+                Out.u64(out);
+                Out.str(" = call i64 @axiom_map_get(ptr %t");
+                Out.u64(rp);
+                Out.str(", i64 %t");
+                Out.u64(a0);
+                Out.str(")\n");
+                return out;
+            }
+            if Str.eq_slice(src, ms, ml, "has") {
+                let a0 = CallTmps[head].tmp_id;
+                let raw = next_tmp();
+                let out = next_tmp();
+                Out.str("  %t");
+                Out.u64(raw);
+                Out.str(" = call i8 @axiom_map_has(ptr %t");
+                Out.u64(rp);
+                Out.str(", i64 %t");
+                Out.u64(a0);
+                Out.str(")\n  %t");
+                Out.u64(out);
+                Out.str(" = zext i8 %t");
+                Out.u64(raw);
+                Out.str(" to i64\n");
+                return out;
+            }
+            if Str.eq_slice(src, ms, ml, "remove") {
+                let a0 = CallTmps[head].tmp_id;
+                Out.str("  call void @axiom_map_remove(ptr %t");
+                Out.u64(rp);
+                Out.str(", i64 %t");
+                Out.u64(a0);
+                Out.str(")\n");
+                return rval;
+            }
+            let out = next_tmp();
+            Out.str("  %t");
+            Out.u64(out);
+            Out.str(" = call i64 @axiom_map_len(ptr %t");
+            Out.u64(rp);
+            Out.str(")\n");
+            return out;
+        }
+        let im1 = impl_method_lookup(src, SymMeta[recv_sy].ty_tok, mtok);
+        if im1 != 0 {
+            let im = im1 - 1;
+            let out = next_tmp();
+            Out.str("  %t");
+            Out.u64(out);
+            Out.str(" = call i64 @s1_impl_");
+            emit_tok(src, ImplMethods[im].ty_tok);
+            Out.str("_");
+            emit_tok(src, ImplMethods[im].meth_tok);
+            Out.str("(i64 %t");
+            Out.u64(rval);
+            let mut ccur2 = head;
+            while ccur2 != 0 {
+                Out.str(", i64 %t");
+                Out.u64(CallTmps[ccur2].tmp_id);
+                ccur2 = CallTmps[ccur2].next;
+            }
+            Out.str(")\n");
+            return out;
+        }
+    }
+
     // `Table.clear()` / `Table.len()` / `Table.insert(...)`
     if Str.eq_slice(src, ms, ml, "clear") {
         Out.str("  store i64 0, ptr @tbl_");
@@ -1660,7 +2126,7 @@ fn emit_method_call(src: str, fn_id: u64, nid: u64) -> u64
 }
 
 fn emit_expr(src: str, fn_id: u64, nid: u64) -> u64
-    uses { Tokens, AstNodes, ListItems, Tables, SymTab, CgState, CallTmps, StrPool, Out }
+    uses { Tokens, AstNodes, ListItems, Tables, ImplMethods, SymTab, SymMeta, CgState, CallTmps, StrPool, Out }
 {
     let k = AstNodes[nid].kind;
     if k == 1 {
@@ -1804,6 +2270,70 @@ fn emit_expr(src: str, fn_id: u64, nid: u64) -> u64
         }
         let lt = emit_expr(src, fn_id, AstNodes[nid].b);
         let rt = emit_expr(src, fn_id, AstNodes[nid].c);
+        // Hardware IEEE-754 f64 arithmetic/comparison when either operand is f64!
+        if AstNodes[AstNodes[nid].b].d == 1 || AstNodes[AstNodes[nid].c].d == 1 {
+            let fl = next_tmp();
+            let fr = next_tmp();
+            Out.str("  %t");
+            Out.u64(fl);
+            Out.str(" = bitcast i64 %t");
+            Out.u64(lt);
+            Out.str(" to double\n  %t");
+            Out.u64(fr);
+            Out.str(" = bitcast i64 %t");
+            Out.u64(rt);
+            Out.str(" to double\n");
+            if op >= 40 && op <= 43 {
+                let fd = next_tmp();
+                let out = next_tmp();
+                Out.str("  %t");
+                Out.u64(fd);
+                if op == 40 {
+                    Out.str(" = fadd double %t");
+                } else if op == 41 {
+                    Out.str(" = fsub double %t");
+                } else if op == 42 {
+                    Out.str(" = fmul double %t");
+                } else {
+                    Out.str(" = fdiv double %t");
+                }
+                Out.u64(fl);
+                Out.str(", %t");
+                Out.u64(fr);
+                Out.str("\n  %t");
+                Out.u64(out);
+                Out.str(" = bitcast double %t");
+                Out.u64(fd);
+                Out.str(" to i64\n");
+                return out;
+            }
+            let fc = next_tmp();
+            let out = next_tmp();
+            Out.str("  %t");
+            Out.u64(fc);
+            if op == 60 {
+                Out.str(" = fcmp oeq double %t");
+            } else if op == 61 {
+                Out.str(" = fcmp one double %t");
+            } else if op == 62 {
+                Out.str(" = fcmp olt double %t");
+            } else if op == 63 {
+                Out.str(" = fcmp ole double %t");
+            } else if op == 64 {
+                Out.str(" = fcmp ogt double %t");
+            } else {
+                Out.str(" = fcmp oge double %t");
+            }
+            Out.u64(fl);
+            Out.str(", %t");
+            Out.u64(fr);
+            Out.str("\n  %t");
+            Out.u64(out);
+            Out.str(" = zext i1 %t");
+            Out.u64(fc);
+            Out.str(" to i64\n");
+            return out;
+        }
         if op >= 40 && op <= 44 {
             let t = next_tmp();
             Out.str("  %t");
@@ -1893,7 +2423,7 @@ fn emit_expr(src: str, fn_id: u64, nid: u64) -> u64
 }
 
 fn emit_block(src: str, fn_id: u64, blk_id: u64) -> u64
-    uses { Tokens, AstNodes, ListItems, Tables, SymTab, CgState, CallTmps, StrPool, Out }
+    uses { Tokens, AstNodes, ListItems, Tables, ImplMethods, SymTab, SymMeta, CgState, CallTmps, StrPool, Out }
 {
     let mut cur = AstNodes[blk_id].a;
     while cur != 0 {
@@ -2089,7 +2619,7 @@ fn emit_block(src: str, fn_id: u64, blk_id: u64) -> u64
 }
 
 fn emit_llvm_module(src: str) -> u64
-    uses { Tokens, AstNodes, ListItems, Fns, Tables, TableCols, SymTab, CgState, CallTmps, StrPool, Out }
+    uses { Tokens, AstNodes, ListItems, Fns, Tables, TableCols, ImplMethods, SymTab, SymMeta, CgState, CallTmps, StrPool, Out }
 {
     Out.reset();
     CgState.clear();
@@ -2101,6 +2631,19 @@ fn emit_llvm_module(src: str) -> u64
     Out.str("; Emitted by Axiom Self-Hosting Compiler (axiomc_self.ax)\n");
     Out.str("declare i32 @printf(ptr, ...)\n");
     Out.str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
+    Out.str("declare ptr @axiom_vec_new()\n");
+    Out.str("declare void @axiom_vec_push(ptr, i64)\n");
+    Out.str("declare i64 @axiom_vec_get(ptr, i64)\n");
+    Out.str("declare void @axiom_vec_set(ptr, i64, i64)\n");
+    Out.str("declare i64 @axiom_vec_len(ptr)\n");
+    Out.str("declare i64 @axiom_vec_pop(ptr)\n");
+    Out.str("declare i64 @axiom_vec_sum(ptr)\n");
+    Out.str("declare ptr @axiom_map_new()\n");
+    Out.str("declare void @axiom_map_set(ptr, i64, i64)\n");
+    Out.str("declare i64 @axiom_map_get(ptr, i64)\n");
+    Out.str("declare i8 @axiom_map_has(ptr, i64)\n");
+    Out.str("declare i64 @axiom_map_len(ptr)\n");
+    Out.str("declare void @axiom_map_remove(ptr, i64)\n");
     Out.str("declare void @axiom_io_set_args(i32, ptr)\n");
     Out.str("declare i64 @axiom_io_argc()\n");
     Out.str("declare ptr @axiom_io_arg(i64)\n");
@@ -2137,11 +2680,20 @@ fn emit_llvm_module(src: str) -> u64
 
     while fi < fn_count {
         let name_tok = Fns[fi].name_tok;
-        if Str.eq_slice(src, Tokens[name_tok].start, Tokens[name_tok].len, "main") {
+        let im1 = impl_method_for_fn(fi);
+        if im1 == 0 && Str.eq_slice(src, Tokens[name_tok].start, Tokens[name_tok].len, "main") {
             has_main = 1;
         }
-        Out.str("define i64 @s1_fn_");
-        emit_tok(src, name_tok);
+        if im1 != 0 {
+            let im = im1 - 1;
+            Out.str("define i64 @s1_impl_");
+            emit_tok(src, ImplMethods[im].ty_tok);
+            Out.str("_");
+            emit_tok(src, ImplMethods[im].meth_tok);
+        } else {
+            Out.str("define i64 @s1_fn_");
+            emit_tok(src, name_tok);
+        }
         Out.str("(");
         let pcount = Fns[fi].param_count;
         let mut pi: u64 = 0;
@@ -4692,7 +5244,7 @@ fn emit_x86_64_elf(src: str) -> u64
 // ============================================================================
 
 fn compile_file(mode: u64, in_path: str, out_path: str) -> u64
-    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, FnHash, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, A64FnCtx, Io, Out, Console }
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, FnHash, Tables, TableCols, ImplMethods, SymTab, SymMeta, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, A64FnCtx, Io, Out, Console }
 {
     let src = load_workspace_src(in_path);
     if Str.len(src) == 0 {
@@ -4803,7 +5355,7 @@ fn compile_file(mode: u64, in_path: str, out_path: str) -> u64
 }
 
 fn main() -> u64
-    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, FnHash, Tables, TableCols, SymTab, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, A64FnCtx, Io, Out, Console }
+    uses { Tokens, ParserState, AstNodes, ListItems, Params, Fns, FnHash, Tables, TableCols, ImplMethods, SymTab, SymMeta, VerifyState, CgState, CallTmps, StrPool, LoadedMods, WasmBuf, A64Words, A64FnOff, A64Calls, A64FnCtx, Io, Out, Console }
 {
     let ac = Io.argc();
     if ac < 3 {
