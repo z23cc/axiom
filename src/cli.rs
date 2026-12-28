@@ -5,15 +5,19 @@ use crate::bench;
 use crate::cluster_sim::{
     render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
 };
-use crate::codegen_arm64::{compile_to_arm64_fast, jit_run_arm64};
+use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::codegen_llvm::{compile_to_native, link_llvm_ir_with_runtime};
 use crate::codegen_wasm::emit_wasm_module;
+use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native};
 use crate::compare_bench;
 use crate::csg::SemanticGraph;
 use crate::durable_sqlite::SqliteStore;
 use crate::fmt;
 use crate::incremental::IncrementalDb;
 use crate::lsp;
+use crate::migrate::{
+    migrate_to_axiom, render_migrate_json, render_pkg_audit_json, verify_package_manifest,
+};
 use crate::oracle::{
     build_context_pack, build_workspace_context_pack, explain_module_perf,
     render_context_pack_json, render_debug_trace_human, render_debug_trace_json,
@@ -38,16 +42,18 @@ use std::process::{self, Command};
 
 fn usage() {
     eprintln!(
-        "Axiom v1.4 — AI-Native, Proof-Carrying, Zero-Latency ARM64 MAP_JIT + CEGIS + Metal 3 AI-Inference Language
+        "Axiom v1.5 — Apex Domination: Cross-Platform Zero-Disk JIT (ARM64+x86_64), Zero-Data-Race Concurrency, Vec/Map, FlashAttention, & Supply-Chain Sandbox
 
 USAGE:
   axiom check        <file.ax|dir> [--json] [--incremental]
   axiom test         <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
   axiom fix          <file.ax> [--write] [--json]  (AI syntax normalize + Z3 CEGIS branched synthesis + auto-guards)
+  axiom migrate      <file> [--from auto|python|go|rust|blood] [--json] (translate to verified, optimized Axiom)
+  axiom pkg          <dir> [--json]                (audit axiom.toml capability sandbox & CSG dependency hashes)
   axiom trace        <file.ax|dir> [--json]        (AI time-travel counterexample & test-failure trace debugger)
   axiom explain      <file.ax|dir> [--json]        (AI Performance Oracle: optimization hits + actionable rewrite hints)
-  axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--json] (blast-radius workspace skeleton; saves 90-98% tokens)
-  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|wasm] [-o out] [--emit-llvm] [--run]
+  axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--json] (blast-radius workspace skeleton; saves 90-99% tokens)
+  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|x86_64-fast|wasm] [-o out] [--emit-llvm] [--run]
   axiom run          <file.ax|dir> [--jit] [--fn main] [--seed 0x1234] [--db ./durable.db]
   axiom bootstrap [bootstrap/axiomc_self.ax]    (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
   axiom split     <file.ax|dir> [-o dist_dir]
@@ -295,6 +301,41 @@ pub fn run() {
             } else {
                 flag_val(&args, "--target").unwrap_or_else(|| "native".into())
             };
+            if target == "x86_64-fast" {
+                let out_bin = flag_val(&args, "-o")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(format!("./{}_x64", ws.merged.name)));
+                let run_after = args.iter().any(|a| a == "--run");
+                match compile_to_x86_64_fast(&ws.merged, &out_bin) {
+                    Ok(res) => {
+                        println!(
+                            "⚡ Built Direct Linux x86_64 ELF64 `{}` in {:.3} ms (ZERO LLVM/gcc/ld/libc!)",
+                            res.bin_path.display(),
+                            res.compile_us as f64 / 1000.0
+                        );
+                        println!(
+                            "  Code: {} bytes | ELF64: {} bytes | Z3 O(1) loops: {} | O(log n) fast-pow: {}",
+                            res.code_bytes,
+                            res.elf_bytes,
+                            res.opt_stats.closed_form_loops_synthesized,
+                            res.opt_stats.matrix_fast_pow_synthesized
+                        );
+                        if run_after {
+                            let status = Command::new(&res.bin_path).status();
+                            if let Ok(st) = status {
+                                if !st.success() {
+                                    process::exit(st.code().unwrap_or(1));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("x86_64-fast build error: {}", e);
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
             if target == "arm64-fast" {
                 let out_bin = flag_val(&args, "-o")
                     .map(PathBuf::from)
@@ -652,10 +693,10 @@ pub fn run() {
                 process::exit(2);
             }
             if jit_flag {
-                match jit_run_arm64(&ws.merged) {
+                match jit_run_native(&ws.merged) {
                     Ok(res) => {
                         println!(
-                            "⚡ [Axiom ARM64 MAP_JIT | compile={:.3} ms | exec={:.3} µs | total={:.3} ms | insns={} | fn-cache hits={}] => {}",
+                            "⚡ [Axiom Native Zero-Disk JIT | compile={:.3} ms | exec={:.3} µs | total={:.3} ms | insns={} | fn-cache hits={}] => {}",
                             res.compile_us as f64 / 1000.0,
                             res.exec_ns as f64 / 1000.0,
                             res.total_us as f64 / 1000.0,
@@ -665,7 +706,7 @@ pub fn run() {
                         );
                     }
                     Err(e) => {
-                        eprintln!("MAP_JIT error: {}", e);
+                        eprintln!("JIT error: {}", e);
                         process::exit(1);
                     }
                 }
@@ -773,6 +814,75 @@ pub fn run() {
                 }
                 Err(e) => {
                     eprintln!("cluster-sim error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "migrate" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let from = flag_val(&args, "--from").unwrap_or_else(|| "auto".into());
+            match migrate_to_axiom(&src, &from) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", render_migrate_json(&rep));
+                    } else {
+                        println!(
+                            "=== Axiom Migrator: {} -> Axiom (clean={} | proven={}) ===",
+                            rep.detected_lang, rep.fully_clean, rep.fully_proven
+                        );
+                        for n in &rep.migration_notes {
+                            println!("  ✨ {}", n);
+                        }
+                        println!("\n{}", rep.axiom_source);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("migrate error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "pkg" => {
+            let target_dir = if args.get(2).map(|s| s.as_str()) == Some("check") {
+                args.get(3).map(Path::new).unwrap_or_else(|| Path::new("."))
+            } else {
+                path
+            };
+            match verify_package_manifest(target_dir) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", render_pkg_audit_json(&rep));
+                    } else {
+                        println!(
+                            "=== Axiom Capability-Sandboxed Package Audit: `{}` ({}) ===",
+                            rep.package_name, rep.package_csg_hash
+                        );
+                        println!(
+                            "  Files: {} | Deps: {} | Status: {}",
+                            rep.files_checked,
+                            rep.deps_checked,
+                            if rep.passed {
+                                "✓ SANDBOX PASSED"
+                            } else {
+                                "✗ SANDBOX VIOLATED"
+                            }
+                        );
+                        for v in &rep.violations {
+                            println!(
+                                "  ✗ [{}] {}::{}: {}",
+                                v.code, v.package, v.symbol, v.message
+                            );
+                        }
+                    }
+                    if !rep.passed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("pkg error: {}", e);
                     process::exit(1);
                 }
             }

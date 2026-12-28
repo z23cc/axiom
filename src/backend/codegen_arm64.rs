@@ -2540,6 +2540,13 @@ impl Arm64Emitter {
                     end,
                     body,
                     ..
+                }
+                | Stmt::ParFor {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
                 } => {
                     let signed =
                         self.expr_kind(start).is_signed() || self.expr_kind(end).is_signed();
@@ -2584,6 +2591,9 @@ impl Arm64Emitter {
                     let end_pos = self.words.len();
                     self.words[j_exit] = enc_b_cond(j_exit, end_pos, false_cond);
                     self.pop_scope();
+                }
+                Stmt::Parallel { body, .. } => {
+                    self.emit_block_stmts(body)?;
                 }
                 Stmt::ExprStmt { expr, .. } => {
                     self.emit_expr(expr)?;

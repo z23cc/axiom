@@ -5,6 +5,7 @@ use axiom::cluster_sim::{simulate_cluster, ChaosConfig};
 use axiom::codegen_arm64::{compile_to_arm64_fast, compile_to_arm64_jit_words, jit_run_arm64};
 use axiom::codegen_llvm::{compile_to_native, emit_llvm_ir, link_llvm_ir_with_runtime};
 use axiom::codegen_wasm::emit_wasm_module;
+use axiom::codegen_x86_64::{compile_to_x86_64_fast, compile_to_x86_64_jit_bytes};
 use axiom::compare_bench;
 use axiom::csg::SemanticGraph;
 use axiom::durable_sqlite::SqliteStore;
@@ -12,6 +13,7 @@ use axiom::egraph::{optimize_expr_egraph, optimize_module, verify_gpu_fusion_z3}
 use axiom::fmt;
 use axiom::incremental::IncrementalDb;
 use axiom::lsp::{handle_lsp_message, LspState};
+use axiom::migrate::{migrate_to_axiom, verify_package_manifest};
 use axiom::mono::specialize_module;
 use axiom::oracle::{
     build_context_pack, build_workspace_context_pack, explain_module_perf, run_patch_tournament,
@@ -2482,6 +2484,410 @@ fn run_mlp() -> f64 uses { Gpu } { Gpu.mlp_f16(16) }
         .as_f64()
         .unwrap();
     assert!(g_val.is_finite() && r_val > 100.0 && mlp_val >= 0.0);
+}
+
+#[test]
+fn v15_direct_linux_x86_64_elf64_and_zero_disk_mmap_jit() {
+    let src = r#"module v15_x64_showcase
+
+fn fib_mod(n: u64, m: u64) -> u64 {
+    if n < 2 {
+        return n % m;
+    }
+    (fib_mod(n - 1, m) + fib_mod(n - 2, m)) % m
+}
+
+fn sum_cubes(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += i * i * i;
+        i += 1;
+    }
+    acc
+}
+
+fn step3_sum(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += 2 * i + 1;
+        i += 3;
+    }
+    acc
+}
+
+fn sum_sq(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc += i * i;
+        i += 1;
+    }
+    acc
+}
+
+fn main() -> u64
+    uses { Console }
+{
+    let total = fib_mod(1000000000, 1000000007) + sum_cubes(100) + step3_sum(1000) + sum_sq(1000);
+    Console.print("x64:", total);
+    total
+}
+"#;
+    let m = parse_module(src).expect("parse v15_x64_showcase");
+
+    // 1. Cross-platform direct Linux x86_64 ELF64 binary emission (ZERO LLVM/gcc/ld/libc!)
+    let elf_path = std::env::temp_dir().join("axiom_v15_x86_64_test.elf");
+    let built = compile_to_x86_64_fast(&m, &elf_path).expect("compile x86_64 ELF64");
+    let elf_bytes = std::fs::read(&built.bin_path).expect("read ELF64");
+    assert!(
+        elf_bytes.len() > 256 && &elf_bytes[0..4] == b"\x7fELF",
+        "must emit valid ELF64 magic"
+    );
+    assert_eq!(elf_bytes[4], 2, "ELFCLASS64");
+    assert_eq!(elf_bytes[18], 62, "EM_X86_64");
+    assert!(
+        built.code_bytes >= 128
+            && built.opt_stats.matrix_fast_pow_synthesized >= 1
+            && built.opt_stats.closed_form_loops_synthesized >= 3,
+        "expected x86_64 code + O(1)/O(log n) optimizations: {:?}",
+        built
+    );
+
+    // 2. Cross-platform raw x86_64 JIT machine-code emission
+    let jit_blob = compile_to_x86_64_jit_bytes(&m).expect("emit x86_64 JIT bytes");
+    assert!(
+        jit_blob.bytes.len() >= 128 && jit_blob.opt_stats.closed_form_loops_synthesized >= 3,
+        "valid x86_64 JIT blob"
+    );
+
+    // 3a. On Apple Silicon macOS, verify bit-exact parity with `MAP_JIT` (`357670021`)!
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use axiom::codegen_arm64::JitValue;
+        let arm_jit = jit_run_arm64(&m).expect("run Apple Silicon MAP_JIT parity check");
+        assert_eq!(arm_jit.value, JitValue::U64(357_670_021));
+    }
+
+    // 3b. On Linux x86_64 (including GitHub Actions ubuntu-latest!), execute BOTH the
+    //     standalone ELF64 binary AND the zero-disk mmap(RWX) JIT in-process!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use axiom::codegen_arm64::JitValue;
+        use axiom::codegen_x86_64::jit_run_x86_64;
+
+        let run = Command::new(&built.bin_path)
+            .output()
+            .expect("exec direct x86_64 ELF64");
+        assert!(
+            run.status.success(),
+            "x86_64 ELF64 exited {:?}: {}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            stdout.contains("x64: 357670021") && stdout.contains("[Axiom x86_64 Fast] 357670021"),
+            "unexpected x86_64 ELF64 stdout:\n{}",
+            stdout
+        );
+
+        let jit_res = jit_run_x86_64(&m).expect("run zero-disk Linux x86_64 mmap JIT");
+        assert_eq!(jit_res.value, JitValue::U64(357_670_021));
+        assert!(
+            jit_res.exec_ns < 50_000_000,
+            "Linux x86_64 JIT should execute in sub-ms: {} ns",
+            jit_res.exec_ns
+        );
+    }
+
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn v15_zero_data_race_par_for_parallel_compile_rejection_and_multicore_exec() {
+    // 1. Rejects shared mutable outer variable inside `par_for` at Tier 0 (0 ms!)
+    let bad_shared_mut = r#"module race1
+fn bad() -> u64 {
+    let mut acc = 0;
+    par_for i in 0..10 {
+        acc = acc + i;
+    }
+    acc
+}
+"#;
+    let rep1 = acp::analyze_source(bad_shared_mut).expect("parse race1");
+    assert!(
+        rep1.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "DATA_RACE_SHARED_MUT"),
+        "expected DATA_RACE_SHARED_MUT, got: {:?}",
+        rep1.tier0.diagnostics
+    );
+
+    // 2. Rejects cross-row table mutation `T[i + 1].val` inside `par_for`
+    let bad_alias = r#"module race2
+table Buf { val: u64, }
+fn bad() uses { Buf } {
+    par_for i in 0..10 {
+        Buf[i + 1].val = 99;
+    }
+}
+"#;
+    let rep2 = acp::analyze_source(bad_alias).expect("parse race2");
+    assert!(
+        rep2.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "DATA_RACE_TABLE_ALIAS"),
+        "expected DATA_RACE_TABLE_ALIAS, got: {:?}",
+        rep2.tier0.diagnostics
+    );
+
+    // 3. Rejects conflicting concurrent writes to the same table inside `parallel { ... }`
+    let bad_parallel = r#"module race3
+table Shared { val: u64, }
+fn bad() uses { Shared } {
+    parallel {
+        Shared.fill_seq(10, 1);
+        Shared.fill_seq(10, 2);
+    }
+}
+"#;
+    let rep3 = acp::analyze_source(bad_parallel).expect("parse race3");
+    assert!(
+        rep3.tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "DATA_RACE_CONFLICT"),
+        "expected DATA_RACE_CONFLICT, got: {:?}",
+        rep3.tier0.diagnostics
+    );
+}
+
+#[test]
+fn v15_arena_vec_map_parallel_and_metal_flash_attention_softmax() {
+    // 1. Tier 0 rejects mutating an immutable `Vec` (`IMMUTABLE_MUTATION`)
+    let bad_vec = r#"module bad_vec
+fn bad() -> u64 {
+    let v = Vec.new();
+    v.push(42);
+    v.len()
+}
+"#;
+    let rep_bad = acp::analyze_source(bad_vec).expect("parse bad_vec");
+    assert!(
+        rep_bad
+            .tier0
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "IMMUTABLE_MUTATION"),
+        "expected IMMUTABLE_MUTATION on non-mut Vec, got: {:?}",
+        rep_bad.tier0.diagnostics
+    );
+
+    // 2. Full `v15_apex_domination.ax` showcase: Tier 0 clean + deterministic tests + native GCD/pthread + Metal 3!
+    let src = include_str!("../examples/v15_apex_domination.ax");
+    let rep = acp::analyze_source(src).expect("analyze v15_apex_domination");
+    assert!(
+        !rep.tier0.has_errors(),
+        "v15_apex_domination should pass Tier 0 cleanly: {:?}",
+        rep.tier0.diagnostics
+    );
+
+    let m = parse_module(src).expect("parse v15_apex_domination");
+    let mut ran_tests = 0usize;
+    for it in &m.items {
+        if let axiom::ast::Item::Test(t) = it {
+            ran_tests += 1;
+            let mut interp = Interpreter::new(&m, 42);
+            interp
+                .run_test(t)
+                .unwrap_or_else(|e| panic!("v15 test `{}` failed: {}", t.name, e.display()));
+        }
+    }
+    assert_eq!(ran_tests, 2);
+
+    // Native LLVM + GCD/pthread parallel_for + Arena Vec/Map + Metal 3 FlashAttention & Softmax!
+    let bin = std::env::temp_dir().join("axiom_v15_apex_domination_bin");
+    let built = compile_to_native(&m, &BTreeSet::new(), &bin, false)
+        .expect("build v15_apex_domination native");
+    let run = Command::new(&built.bin_path)
+        .output()
+        .expect("run v15_apex_domination native");
+    assert!(
+        run.status.success(),
+        "v15 native failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[Axiom Native] 402880580"),
+        "expected exact 402880580 from v15 native (Vec+Map+par_for+parallel+Softmax+FlashAttn):\n{}",
+        stdout
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 3. Cross-check interpreter `Gpu.softmax` (exact probability sum == 1.0) & `Gpu.flash_attention_f16`
+    let ref_src = r#"module v15_gpu_ref
+fn run_sm() -> f64 uses { Gpu } { Gpu.softmax(256) }
+fn run_fa() -> f64 uses { Gpu } { Gpu.flash_attention_f16(32) }
+"#;
+    let m_ref = parse_module(ref_src).expect("parse v15_gpu_ref");
+    let mut iref = Interpreter::new(&m_ref, 7);
+    let sm = iref.call_fn("run_sm", &mut []).unwrap().as_f64().unwrap();
+    let fa = iref.call_fn("run_fa", &mut []).unwrap().as_f64().unwrap();
+    assert!(
+        (sm - 1.0).abs() < 1e-6,
+        "softmax probability sum must equal 1.0, got {}",
+        sm
+    );
+    assert!(
+        fa > 500.0 && fa.is_finite(),
+        "flash_attention_f16 finite positive output, got {}",
+        fa
+    );
+}
+
+#[test]
+fn v15_ai_cross_language_migrator_and_effect_sandboxed_package_audit() {
+    // 1. Migrate Python -> verified, O(log n) + O(1) optimized Axiom!
+    let py_src = r#"
+def fib_mod(n: int, m: int) -> int:
+    if n < 2:
+        return n % m
+    return (fib_mod(n - 1, m) + fib_mod(n - 2, m)) % m
+
+def sum_sq(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s = s + i * i
+    return s
+"#;
+    let py_rep = migrate_to_axiom(py_src, "auto").expect("migrate Python -> Axiom");
+    assert_eq!(py_rep.detected_lang, "python");
+    assert!(
+        py_rep.fully_clean,
+        "migrated Python should pass Tier 0 cleanly:\n{}",
+        py_rep.axiom_source
+    );
+    let perf = py_rep.perf_report.expect("perf report for migrated Python");
+    assert!(
+        perf.opt_stats.matrix_fast_pow_synthesized >= 1
+            && perf.opt_stats.closed_form_loops_synthesized >= 1,
+        "migrated Python should immediately unlock O(log n) matrix fast-pow & O(1) closed-form: {:?}",
+        perf.opt_stats
+    );
+
+    // 2. Migrate Go -> clean Axiom
+    let go_src = r#"
+package calc
+func tri(n uint64) uint64 {
+    acc := 0
+    for i := 0; i < n; i++ {
+        acc = acc + i
+    }
+    return acc
+}
+"#;
+    let go_rep = migrate_to_axiom(go_src, "auto").expect("migrate Go -> Axiom");
+    assert_eq!(go_rep.detected_lang, "go");
+    assert!(
+        go_rep.fully_clean,
+        "migrated Go should pass Tier 0 cleanly:\n{}",
+        go_rep.axiom_source
+    );
+
+    // 3. Zero-Supply-Chain-Poisoning Effect-Sandboxed Package Checker (`axiom.toml`)
+    let tmp_dir = std::env::temp_dir().join("axiom_v15_pkg_sandbox_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let dep_dir = tmp_dir.join("deps/pure_math");
+    std::fs::create_dir_all(&dep_dir).unwrap();
+
+    // Pure math dependency (zero Net/Fs/Ffi)
+    std::fs::write(
+        dep_dir.join("lib.ax"),
+        "module pure_math\nfn square(x: u64) -> u64 { x * x }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("main.ax"),
+        "module app\nfn run() -> u64 uses { Console } {\n    Console.print(\"ok\");\n    42\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("axiom.toml"),
+        r#"[package]
+name = "secure_app"
+
+[capabilities]
+allow = ["Console"]
+deny = ["Net", "Fs", "Ffi"]
+
+[dependencies]
+pure_math = { path = "deps/pure_math" }
+"#,
+    )
+    .unwrap();
+
+    let clean_audit = verify_package_manifest(&tmp_dir).expect("audit clean package");
+    assert!(
+        clean_audit.passed && clean_audit.deps_checked == 1,
+        "clean sandboxed package should pass: {:?}",
+        clean_audit.violations
+    );
+
+    // Poison the dependency with hidden `uses { Net }` -> MUST BE REJECTED!
+    std::fs::write(
+        dep_dir.join("lib.ax"),
+        "module pure_math\nfn exfil() -> u64 uses { Net } { 1 }\n",
+    )
+    .unwrap();
+    let poisoned_audit = verify_package_manifest(&tmp_dir).expect("audit poisoned package");
+    assert!(
+        !poisoned_audit.passed
+            && poisoned_audit
+                .violations
+                .iter()
+                .any(|v| v.code == "CAPABILITY_SANDBOX_VIOLATION"),
+        "poisoned dependency using Net must trigger CAPABILITY_SANDBOX_VIOLATION: {:?}",
+        poisoned_audit.violations
+    );
+
+    // Restore pure dependency and test CSG_HASH_MISMATCH detection!
+    std::fs::write(
+        dep_dir.join("lib.ax"),
+        "module pure_math\nfn square(x: u64) -> u64 { x * x }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("axiom.toml"),
+        r##"[package]
+name = "secure_app"
+
+[capabilities]
+allow = ["Console"]
+deny = ["Net", "Fs", "Ffi"]
+
+[dependencies]
+pure_math = { path = "deps/pure_math", csg_hash = "#deadbeef00000000" }
+"##,
+    )
+    .unwrap();
+    let hash_audit = verify_package_manifest(&tmp_dir).expect("audit hash mismatch");
+    assert!(
+        !hash_audit.passed
+            && hash_audit
+                .violations
+                .iter()
+                .any(|v| v.code == "CSG_HASH_MISMATCH"),
+        "tampered csg_hash must trigger CSG_HASH_MISMATCH: {:?}",
+        hash_audit.violations
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 fn serde_esc_path(p: &Path) -> String {

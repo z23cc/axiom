@@ -311,6 +311,17 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    ParFor {
+        var: String,
+        start: Expr,
+        end: Expr,
+        body: Block,
+        span: Span,
+    },
+    Parallel {
+        body: Block,
+        span: Span,
+    },
     ExprStmt {
         expr: Expr,
         span: Span,

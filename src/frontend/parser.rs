@@ -590,6 +590,16 @@ impl Parser {
                 TokenKind::Fail => stmts.push(self.parse_fail()?),
                 TokenKind::While => stmts.push(self.parse_while()?),
                 TokenKind::For => stmts.push(self.parse_for_range()?),
+                TokenKind::Ident(ref kw) if kw == "par_for" => stmts.push(self.parse_par_for()?),
+                TokenKind::Ident(ref kw)
+                    if kw == "parallel"
+                        && self
+                            .tokens
+                            .get(self.pos + 1)
+                            .is_some_and(|t| t.kind == TokenKind::LBrace) =>
+                {
+                    stmts.push(self.parse_parallel()?);
+                }
                 TokenKind::If => {
                     // If followed by RBrace at end of block with an else, treat as tail IfExpr;
                     // otherwise parse as statement.
@@ -806,6 +816,29 @@ impl Parser {
             body,
             span,
         })
+    }
+
+    fn parse_par_for(&mut self) -> Result<Stmt, ParseError> {
+        let span = self.bump().span; // consume contextual `par_for`
+        let (var, _) = self.expect_ident("parallel loop variable")?;
+        self.expect(&TokenKind::In, "'in'")?;
+        let start = self.parse_expr()?;
+        self.expect(&TokenKind::DotDot, "'..'")?;
+        let end = self.parse_expr()?;
+        let body = self.parse_block()?;
+        Ok(Stmt::ParFor {
+            var,
+            start,
+            end,
+            body,
+            span,
+        })
+    }
+
+    fn parse_parallel(&mut self) -> Result<Stmt, ParseError> {
+        let span = self.bump().span; // consume contextual `parallel`
+        let body = self.parse_block()?;
+        Ok(Stmt::Parallel { body, span })
     }
 
     // Expressions with precedence climbing

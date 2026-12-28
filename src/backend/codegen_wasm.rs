@@ -358,6 +358,13 @@ impl<'a> FnWasmCompiler<'a> {
                 end,
                 body,
                 ..
+            }
+            | Stmt::ParFor {
+                var,
+                start,
+                end,
+                body,
+                ..
             } => {
                 let _ = self.emit_expr(start, out)?;
                 let idx_var = self.alloc_local(var, TypeExpr::U64);
@@ -391,6 +398,10 @@ impl<'a> FnWasmCompiler<'a> {
                 write_u32_leb(out, 0);
                 out.push(0x0B);
                 out.push(0x0B);
+                Ok(false)
+            }
+            Stmt::Parallel { body, .. } => {
+                let _ = self.emit_block(body, out)?;
                 Ok(false)
             }
             Stmt::ExprStmt { expr, .. } => {

@@ -1,0 +1,76 @@
+module v15_apex_domination
+
+// Axiom v1.5 "Apex Domination" Showcase:
+//   - Compile-time zero-data-race structured concurrency (`parallel { ... }` + `par_for`)
+//     dispatched across Apple Silicon GCD / Linux POSIX pthreads with ZERO mutexes or `Arc`!
+//   - Zero-GC, zero-lifetime Arena-backed `Vec` & open-addressed `Map` collections
+//   - Apple Silicon Metal 3 Online-Softmax `Gpu.flash_attention_f16` (O(N) DRAM!) & `Gpu.softmax`
+
+table LaneA {
+    val: u64,
+}
+
+table LaneB {
+    val: u64,
+}
+
+fn demo_collections() -> u64 {
+    let mut v = Vec.new();
+    for i in 0..100 {
+        v.push(i + 1);
+    }
+    v.set(0, 1000);
+    let last = v.pop();
+    let vsum = v.sum();
+
+    let mut m = Map.new();
+    for i in 0..64 {
+        m.set(i * 7 + 3, i * 10);
+    }
+    let has_hit = m.has(73);
+    let hit_val = m.get(73);
+    let _removed = m.remove(3);
+    let mlen = m.len();
+    let bonus = if has_hit { hit_val } else { 0 };
+    // last = 100; vsum = (5050 - 1 - 100 + 1000) = 5949; hit_val = 100 (i=10); mlen = 63
+    last + vsum + bonus + mlen
+}
+
+test "zero-gc vec and open-addressed map exact" {
+    assert_eq(demo_collections(), 6212);
+}
+
+test "zero-data-race parallel and par_for deterministic" {
+    parallel {
+        LaneA.fill_seq(64, 1);
+        LaneB.fill_seq(64, 10);
+    }
+    par_for i in 0..LaneA.len() {
+        LaneA[i].val = LaneA[i].val * 2 + 1;
+    }
+    // sum_{i=1}^{64} (2*i + 1) = 2*2080 + 64 = 4224; LaneB = 64*10 + 63*64/2 = 640 + 2016 = 2656
+    assert_eq(LaneA.sum(val), 4224);
+    assert_eq(LaneB.sum(val), 2656);
+}
+
+fn main() -> u64
+    uses { LaneA, LaneB, Console, Gpu }
+{
+    let col_chk = demo_collections();
+    parallel {
+        LaneA.fill_seq(16384, 1);
+        LaneB.fill_seq(16384, 10);
+    }
+    par_for i in 0..LaneA.len() {
+        LaneA[i].val = LaneA[i].val * 2 + 3;
+    }
+    let sa = LaneA.sum(val);
+    let sb = LaneB.sum(val);
+    let sm = Gpu.softmax(2048);
+    let fa = Gpu.flash_attention_f16(64);
+    Console.print("col:", col_chk, "sa:", sa, "sb:", sb, "softmax:", sm, "flash_attn:", fa);
+    if sm > 0.999 && sm < 1.001 && fa > 1000.0 {
+        return col_chk + sa + sb;
+    }
+    0
+}

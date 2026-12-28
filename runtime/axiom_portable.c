@@ -1,6 +1,7 @@
 // Portable C runtime fallback for non-macOS targets (Linux / x86_64 / aarch64 CI)
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,90 @@ uint64_t axiom_timer_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+typedef void (*axiom_par_chunk_fn)(uint64_t lo, uint64_t hi, void* ctx);
+typedef void (*axiom_par_task_fn)(void* ctx);
+
+typedef struct {
+    axiom_par_chunk_fn fn;
+    uint64_t lo;
+    uint64_t hi;
+    void* ctx;
+} AxParForJob;
+
+static void* ax_parfor_trampoline(void* arg) {
+    AxParForJob* j = (AxParForJob*)arg;
+    j->fn(j->lo, j->hi, j->ctx);
+    return NULL;
+}
+
+void axiom_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx) {
+    if (fn == NULL || start >= end) return;
+    uint64_t total = end - start;
+    if (total < 4096) {
+        fn(start, end, ctx);
+        return;
+    }
+    const size_t nthreads = 4;
+    pthread_t tids[4];
+    AxParForJob jobs[4];
+    uint64_t chunk_sz = (total + nthreads - 1) / nthreads;
+    size_t spawned = 0;
+    for (size_t t = 0; t < nthreads; t++) {
+        uint64_t lo = start + (uint64_t)t * chunk_sz;
+        if (lo >= end) break;
+        uint64_t hi = lo + chunk_sz;
+        if (hi > end) hi = end;
+        jobs[spawned].fn = fn;
+        jobs[spawned].lo = lo;
+        jobs[spawned].hi = hi;
+        jobs[spawned].ctx = ctx;
+        if (pthread_create(&tids[spawned], NULL, ax_parfor_trampoline, &jobs[spawned]) != 0) {
+            fn(lo, hi, ctx);
+        } else {
+            spawned++;
+        }
+    }
+    for (size_t t = 0; t < spawned; t++) {
+        pthread_join(tids[t], NULL);
+    }
+}
+
+typedef struct {
+    axiom_par_task_fn fn;
+    void* ctx;
+} AxParTaskJob;
+
+static void* ax_partask_trampoline(void* arg) {
+    AxParTaskJob* j = (AxParTaskJob*)arg;
+    if (j->fn) j->fn(j->ctx);
+    return NULL;
+}
+
+void axiom_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs) {
+    if (count == 0 || fns == NULL) return;
+    if (count == 1) {
+        if (fns[0]) fns[0](ctxs ? ctxs[0] : NULL);
+        return;
+    }
+    size_t n = (size_t)(count > 16 ? 16 : count);
+    pthread_t tids[16];
+    AxParTaskJob jobs[16];
+    size_t spawned = 0;
+    for (size_t i = 0; i < n; i++) {
+        jobs[i].fn = fns[i];
+        jobs[i].ctx = ctxs ? ctxs[i] : NULL;
+        if (pthread_create(&tids[spawned], NULL, ax_partask_trampoline, &jobs[i]) != 0) {
+            if (jobs[i].fn) jobs[i].fn(jobs[i].ctx);
+        } else {
+            spawned++;
+        }
+    }
+    for (size_t i = 0; i < spawned; i++) pthread_join(tids[i], NULL);
+    for (size_t i = n; i < (size_t)count; i++) {
+        if (fns[i]) fns[i](ctxs ? ctxs[i] : NULL);
+    }
 }
 
 void* axiom_realloc_aligned(void* old_ptr, uint64_t old_bytes, uint64_t new_bytes) {
@@ -241,6 +326,231 @@ double axiom_gpu_mlp_f16(uint64_t n) {
     }
     free(h);
     return total;
+}
+
+double axiom_gpu_softmax(uint64_t n) {
+    if (n == 0) return 0.0;
+    double mx = -1e30;
+    for (uint64_t i = 0; i < n; i++) {
+        double v = ((double)(i % 17) - 8.0) * 0.25;
+        if (v > mx) mx = v;
+    }
+    double denom = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        double v = ((double)(i % 17) - 8.0) * 0.25;
+        denom += exp(v - mx);
+    }
+    double prob_sum = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        double v = ((double)(i % 17) - 8.0) * 0.25;
+        prob_sum += exp(v - mx) / denom;
+    }
+    return prob_sum;
+}
+
+double axiom_gpu_flash_attention_f16(uint64_t n) {
+    if (n == 0) return 0.0;
+    const uint64_t D = 64;
+    double total = 0.0;
+    for (uint64_t i = 0; i < n; i++) {
+        double m_i = -1e30;
+        double l_i = 0.0;
+        double o_row[64];
+        for (uint64_t d = 0; d < D; d++) o_row[d] = 0.0;
+        for (uint64_t j = 0; j < n; j++) {
+            double dot = 0.0;
+            for (uint64_t d = 0; d < D; d++) {
+                double qv = (double)((i + d) % 7) * 0.125;
+                double kv = (double)((j * 2 + d) % 5) * 0.125;
+                dot += qv * kv;
+            }
+            double s = dot * 0.125;
+            double m_new = s > m_i ? s : m_i;
+            double alpha = exp(m_i - m_new);
+            double beta = exp(s - m_new);
+            l_i = l_i * alpha + beta;
+            for (uint64_t d = 0; d < D; d++) {
+                double vv = (double)((j + d * 3) % 9) * 0.125;
+                o_row[d] = o_row[d] * alpha + beta * vv;
+            }
+            m_i = m_new;
+        }
+        if (l_i > 0.0) {
+            for (uint64_t d = 0; d < D; d++) total += o_row[d] / l_i;
+        }
+    }
+    return total;
+}
+
+typedef struct {
+    uint64_t* data;
+    uint64_t len;
+    uint64_t cap;
+} AxVec;
+
+void* axiom_vec_new(void) {
+    return calloc(1, sizeof(AxVec));
+}
+
+void axiom_vec_push(void* vp, uint64_t val) {
+    AxVec* v = (AxVec*)vp;
+    if (!v) return;
+    if (v->len == v->cap) {
+        uint64_t nc = v->cap == 0 ? 16 : v->cap * 2;
+        v->data = (uint64_t*)realloc(v->data, (size_t)nc * sizeof(uint64_t));
+        v->cap = nc;
+    }
+    v->data[v->len++] = val;
+}
+
+uint64_t axiom_vec_get(void* vp, uint64_t idx) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || idx >= v->len) {
+        fprintf(stderr, "[Axiom Panic] Vec index %llu out of bounds (len=%llu)\n",
+                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
+        exit(102);
+    }
+    return v->data[idx];
+}
+
+void axiom_vec_set(void* vp, uint64_t idx, uint64_t val) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || idx >= v->len) {
+        fprintf(stderr, "[Axiom Panic] Vec set index %llu out of bounds (len=%llu)\n",
+                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
+        exit(102);
+    }
+    v->data[idx] = val;
+}
+
+uint64_t axiom_vec_len(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    return v ? v->len : 0;
+}
+
+uint64_t axiom_vec_pop(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || v->len == 0) return 0;
+    return v->data[--v->len];
+}
+
+uint64_t axiom_vec_sum(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || v->len == 0) return 0;
+    return axiom_parallel_sum_u64(v->data, v->len);
+}
+
+typedef struct {
+    uint64_t* keys;
+    uint64_t* vals;
+    uint8_t* states;
+    uint64_t len;
+    uint64_t cap;
+} AxMap;
+
+static inline uint64_t ax_hash_u64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static void ax_map_grow(AxMap* m, uint64_t new_cap) {
+    uint64_t* nk = (uint64_t*)calloc((size_t)new_cap, sizeof(uint64_t));
+    uint64_t* nv = (uint64_t*)calloc((size_t)new_cap, sizeof(uint64_t));
+    uint8_t* ns = (uint8_t*)calloc((size_t)new_cap, sizeof(uint8_t));
+    uint64_t mask = new_cap - 1;
+    for (uint64_t i = 0; i < m->cap; i++) {
+        if (m->states[i] == 1) {
+            uint64_t slot = ax_hash_u64(m->keys[i]) & mask;
+            while (ns[slot] == 1) slot = (slot + 1) & mask;
+            nk[slot] = m->keys[i];
+            nv[slot] = m->vals[i];
+            ns[slot] = 1;
+        }
+    }
+    free(m->keys);
+    free(m->vals);
+    free(m->states);
+    m->keys = nk;
+    m->vals = nv;
+    m->states = ns;
+    m->cap = new_cap;
+}
+
+void* axiom_map_new(void) {
+    AxMap* m = (AxMap*)calloc(1, sizeof(AxMap));
+    ax_map_grow(m, 32);
+    return m;
+}
+
+void axiom_map_set(void* mp, uint64_t key, uint64_t val) {
+    AxMap* m = (AxMap*)mp;
+    if (!m) return;
+    if ((m->len + 1) * 10 >= m->cap * 7) ax_map_grow(m, m->cap * 2);
+    uint64_t mask = m->cap - 1;
+    uint64_t slot = ax_hash_u64(key) & mask;
+    uint64_t first_tomb = UINT64_MAX;
+    while (m->states[slot] != 0) {
+        if (m->states[slot] == 1 && m->keys[slot] == key) {
+            m->vals[slot] = val;
+            return;
+        }
+        if (m->states[slot] == 2 && first_tomb == UINT64_MAX) first_tomb = slot;
+        slot = (slot + 1) & mask;
+    }
+    uint64_t dst = first_tomb != UINT64_MAX ? first_tomb : slot;
+    m->keys[dst] = key;
+    m->vals[dst] = val;
+    m->states[dst] = 1;
+    m->len++;
+}
+
+uint64_t axiom_map_get(void* mp, uint64_t key) {
+    AxMap* m = (AxMap*)mp;
+    if (!m || m->cap == 0) return 0;
+    uint64_t mask = m->cap - 1;
+    uint64_t slot = ax_hash_u64(key) & mask;
+    while (m->states[slot] != 0) {
+        if (m->states[slot] == 1 && m->keys[slot] == key) return m->vals[slot];
+        slot = (slot + 1) & mask;
+    }
+    return 0;
+}
+
+int8_t axiom_map_has(void* mp, uint64_t key) {
+    AxMap* m = (AxMap*)mp;
+    if (!m || m->cap == 0) return 0;
+    uint64_t mask = m->cap - 1;
+    uint64_t slot = ax_hash_u64(key) & mask;
+    while (m->states[slot] != 0) {
+        if (m->states[slot] == 1 && m->keys[slot] == key) return 1;
+        slot = (slot + 1) & mask;
+    }
+    return 0;
+}
+
+uint64_t axiom_map_len(void* mp) {
+    AxMap* m = (AxMap*)mp;
+    return m ? m->len : 0;
+}
+
+int8_t axiom_map_remove(void* mp, uint64_t key) {
+    AxMap* m = (AxMap*)mp;
+    if (!m || m->cap == 0) return 0;
+    uint64_t mask = m->cap - 1;
+    uint64_t slot = ax_hash_u64(key) & mask;
+    while (m->states[slot] != 0) {
+        if (m->states[slot] == 1 && m->keys[slot] == key) {
+            m->states[slot] = 2;
+            m->len--;
+            return 1;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return 0;
 }
 
 static int g_axiom_argc = 0;

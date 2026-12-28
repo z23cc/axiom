@@ -274,6 +274,20 @@ fn format_stmt(s: &Stmt, level: usize) -> String {
             format_expr(end),
             format_block(body, level)
         ),
+        Stmt::ParFor {
+            var,
+            start,
+            end,
+            body,
+            ..
+        } => format!(
+            "par_for {} in {}..{} {}",
+            var,
+            format_expr(start),
+            format_expr(end),
+            format_block(body, level)
+        ),
+        Stmt::Parallel { body, .. } => format!("parallel {}", format_block(body, level)),
         Stmt::ExprStmt { expr, .. } => format!("{};", format_expr(expr)),
     }
 }

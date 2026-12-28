@@ -339,11 +339,15 @@ fn collect_block_deps(b: &Block, all: &BTreeSet<String>, out: &mut BTreeSet<Stri
             }
             Stmt::ForRange {
                 start, end, body, ..
+            }
+            | Stmt::ParFor {
+                start, end, body, ..
             } => {
                 collect_expr_deps(start, all, out);
                 collect_expr_deps(end, all, out);
                 collect_block_deps(body, all, out);
             }
+            Stmt::Parallel { body, .. } => collect_block_deps(body, all, out),
             Stmt::ExprStmt { expr, .. } => collect_expr_deps(expr, all, out),
         }
     }

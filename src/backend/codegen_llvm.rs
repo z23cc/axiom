@@ -89,6 +89,8 @@ pub fn emit_llvm_ir_full(
         proven_fns: proven_fns.clone(),
         str_lits: Vec::new(),
         metal_kernels: Vec::new(),
+        extra_fn_ir: String::new(),
+        par_counter: 0,
         tmp_counter: 0,
         lbl_counter: 0,
         elided_checks: 0,
@@ -148,6 +150,10 @@ pub fn emit_llvm_ir_full(
         body_ir.push_str(&cg.emit_fn(f)?);
         body_ir.push('\n');
     }
+    if !cg.extra_fn_ir.is_empty() {
+        body_ir.push_str(&cg.extra_fn_ir);
+        body_ir.push('\n');
+    }
 
     // 4. Emit C entry point `main(argc, argv)` if Axiom module defines `fn main()`
     if has_main {
@@ -188,6 +194,8 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
     header.push_str("declare void @axiom_parallel_fill_seq(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_parallel_sum_u64(ptr, i64)\n");
+    header.push_str("declare void @axiom_parallel_for(i64, i64, ptr, ptr)\n");
+    header.push_str("declare void @axiom_parallel_tasks(i64, ptr, ptr)\n");
     header.push_str("declare void @axiom_gpu_map_u64(ptr, i64, i64, i64)\n");
     header.push_str("declare i64 @axiom_gpu_map_reduce_sum_u64(ptr, i64, i64, i64)\n");
     header.push_str("declare void @axiom_gpu_run_custom_msl(ptr, i64, i64, ptr, ptr, ptr)\n");
@@ -197,6 +205,21 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare double @axiom_gpu_matmul_f16_gelu(i64)\n");
     header.push_str("declare double @axiom_gpu_rmsnorm(i64)\n");
     header.push_str("declare double @axiom_gpu_mlp_f16(i64)\n");
+    header.push_str("declare double @axiom_gpu_softmax(i64)\n");
+    header.push_str("declare double @axiom_gpu_flash_attention_f16(i64)\n");
+    header.push_str("declare ptr @axiom_vec_new()\n");
+    header.push_str("declare void @axiom_vec_push(ptr, i64)\n");
+    header.push_str("declare i64 @axiom_vec_get(ptr, i64)\n");
+    header.push_str("declare void @axiom_vec_set(ptr, i64, i64)\n");
+    header.push_str("declare i64 @axiom_vec_len(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_pop(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_sum(ptr)\n");
+    header.push_str("declare ptr @axiom_map_new()\n");
+    header.push_str("declare void @axiom_map_set(ptr, i64, i64)\n");
+    header.push_str("declare i64 @axiom_map_get(ptr, i64)\n");
+    header.push_str("declare i8 @axiom_map_has(ptr, i64)\n");
+    header.push_str("declare i64 @axiom_map_len(ptr)\n");
+    header.push_str("declare i8 @axiom_map_remove(ptr, i64)\n");
     header.push_str("declare void @axiom_io_set_args(i32, ptr)\n");
     header.push_str("declare i64 @axiom_io_argc()\n");
     header.push_str("declare ptr @axiom_io_arg(i64)\n");
@@ -338,7 +361,7 @@ pub fn link_llvm_ir_with_runtime(ll_path: &Path, out_bin: &Path) -> Result<(), S
         if cfg!(target_os = "macos") {
             cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
         } else {
-            cmd.arg("-lm");
+            cmd.args(["-lm", "-lpthread"]);
         }
     }
     cmd.args(["-o", out_bin.to_str().unwrap()]);
@@ -399,6 +422,8 @@ struct LlvmCodegen {
     proven_fns: BTreeSet<String>,
     str_lits: Vec<String>,
     metal_kernels: Vec<String>,
+    extra_fn_ir: String,
+    par_counter: usize,
     tmp_counter: usize,
     lbl_counter: usize,
     elided_checks: usize,
@@ -435,7 +460,9 @@ impl LlvmCodegen {
             TypeExpr::Str => "ptr".into(),
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.llvm_ty(inner),
             TypeExpr::Named(n) => {
-                if self.structs.contains_key(n) {
+                if n == "Vec" || n == "Map" {
+                    "ptr".into()
+                } else if self.structs.contains_key(n) {
                     format!("%struct.{}", n)
                 } else if self.typestates.contains_key(n) {
                     format!("%ts.{}", n)
@@ -958,6 +985,235 @@ impl LlvmCodegen {
                     ir.push_str(&format!("  br label %{}\n", l_cond));
                 }
                 ir.push_str(&format!("\n{}:\n", l_end));
+                Ok(false)
+            }
+            Stmt::ParFor {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                // Outline `par_for` body into `@__axiom_parfor_K(i64 %lo, i64 %hi, ptr %ctx)` and
+                // dispatch across Apple Silicon GCD / Linux POSIX pthreads via `@axiom_parallel_for`!
+                let sv = self.emit_expr(start, env, ir)?;
+                let ev = self.emit_expr(end, env, ir)?;
+
+                let mut captured: Vec<(String, TypeExpr, String)> = Vec::new();
+                for (name, slot) in env.iter() {
+                    let lty = self.llvm_ty(&slot.ty);
+                    if name != var && matches!(lty.as_str(), "i64" | "double" | "i1" | "ptr") {
+                        captured.push((name.clone(), slot.ty.clone(), slot.ptr_reg.clone()));
+                    }
+                }
+
+                let ctx_ptr = if captured.is_empty() {
+                    "null".to_string()
+                } else {
+                    let arr = self.tmp();
+                    ir.push_str(&format!("  {} = alloca [{} x i64]\n", arr, captured.len()));
+                    for (idx, (_, ty, ptr_reg)) in captured.iter().enumerate() {
+                        let lty = self.llvm_ty(ty);
+                        let raw = self.tmp();
+                        ir.push_str(&format!("  {} = load {}, ptr {}\n", raw, lty, ptr_reg));
+                        let boxed = self.box_ty_to_i64(&raw, ty, ir);
+                        let gep = self.tmp();
+                        ir.push_str(&format!(
+                            "  {} = getelementptr [{} x i64], ptr {}, i64 0, i64 {}\n",
+                            gep,
+                            captured.len(),
+                            arr,
+                            idx
+                        ));
+                        ir.push_str(&format!("  store i64 {}, ptr {}\n", boxed, gep));
+                    }
+                    arr
+                };
+
+                self.par_counter += 1;
+                let wname = format!("@__axiom_parfor_{}", self.par_counter);
+                let mut wir = String::new();
+                wir.push_str(&format!(
+                    "define internal void {}(i64 %lo, i64 %hi, ptr %ctx) {{\nentry:\n",
+                    wname
+                ));
+                let mut wenv: BTreeMap<String, LocalSlot> = BTreeMap::new();
+                for (idx, (name, ty, _)) in captured.iter().enumerate() {
+                    let gep = self.tmp();
+                    let raw = self.tmp();
+                    let slot = self.tmp();
+                    let lty = self.llvm_ty(ty);
+                    wir.push_str(&format!(
+                        "  {} = getelementptr i64, ptr %ctx, i64 {}\n",
+                        gep, idx
+                    ));
+                    wir.push_str(&format!("  {} = load i64, ptr {}\n", raw, gep));
+                    let unboxed = self.unbox_i64_to_ty(&raw, ty, &mut wir);
+                    wir.push_str(&format!("  {} = alloca {}\n", slot, lty));
+                    wir.push_str(&format!("  store {} {}, ptr {}\n", lty, unboxed, slot));
+                    wenv.insert(
+                        name.clone(),
+                        LocalSlot {
+                            ptr_reg: slot,
+                            ty: ty.clone(),
+                        },
+                    );
+                }
+
+                let islot = self.tmp();
+                wir.push_str(&format!("  {} = alloca i64\n", islot));
+                wir.push_str(&format!("  store i64 %lo, ptr {}\n", islot));
+                let l_cond = self.lbl("pf_cond");
+                let l_body = self.lbl("pf_body");
+                let l_end = self.lbl("pf_end");
+                wir.push_str(&format!("  br label %{}\n\n{}:\n", l_cond, l_cond));
+                let cur = self.tmp();
+                let cmp = self.tmp();
+                wir.push_str(&format!("  {} = load i64, ptr {}\n", cur, islot));
+                wir.push_str(&format!("  {} = icmp ult i64 {}, %hi\n", cmp, cur));
+                wir.push_str(&format!(
+                    "  br i1 {}, label %{}, label %{}\n\n{}:\n",
+                    cmp, l_body, l_end, l_body
+                ));
+                wenv.insert(
+                    var.clone(),
+                    LocalSlot {
+                        ptr_reg: islot.clone(),
+                        ty: TypeExpr::U64,
+                    },
+                );
+                let (b_term, _) = self.emit_block(body, &mut wenv, &mut wir)?;
+                if !b_term {
+                    let cur2 = self.tmp();
+                    let next = self.tmp();
+                    wir.push_str(&format!("  {} = load i64, ptr {}\n", cur2, islot));
+                    wir.push_str(&format!("  {} = add nuw i64 {}, 1\n", next, cur2));
+                    wir.push_str(&format!("  store i64 {}, ptr {}\n", next, islot));
+                    wir.push_str(&format!("  br label %{}\n", l_cond));
+                }
+                wir.push_str(&format!("\n{}:\n  ret void\n}}\n\n", l_end));
+                self.extra_fn_ir.push_str(&wir);
+
+                ir.push_str(&format!(
+                    "  call void @axiom_parallel_for(i64 {}, i64 {}, ptr {}, ptr {})\n",
+                    sv.reg, ev.reg, wname, ctx_ptr
+                ));
+                Ok(false)
+            }
+            Stmt::Parallel { body, .. } => {
+                // Outline disjoint statement branches into concurrent GCD / pthread tasks!
+                let can_outline = body.stmts.len() >= 2
+                    && body.stmts.len() <= 16
+                    && body.stmts.iter().all(|s| {
+                        !matches!(
+                            s,
+                            Stmt::Let { .. }
+                                | Stmt::Return { .. }
+                                | Stmt::Fail { .. }
+                                | Stmt::Assign {
+                                    target: LValue::Var(_, _) | LValue::Field { .. },
+                                    ..
+                                }
+                        )
+                    });
+                if !can_outline {
+                    let (term, _) = self.emit_block(body, env, ir)?;
+                    return Ok(term);
+                }
+
+                let mut captured: Vec<(String, TypeExpr, String)> = Vec::new();
+                for (name, slot) in env.iter() {
+                    let lty = self.llvm_ty(&slot.ty);
+                    if matches!(lty.as_str(), "i64" | "double" | "i1" | "ptr") {
+                        captured.push((name.clone(), slot.ty.clone(), slot.ptr_reg.clone()));
+                    }
+                }
+                let ctx_ptr = if captured.is_empty() {
+                    "null".to_string()
+                } else {
+                    let arr = self.tmp();
+                    ir.push_str(&format!("  {} = alloca [{} x i64]\n", arr, captured.len()));
+                    for (idx, (_, ty, ptr_reg)) in captured.iter().enumerate() {
+                        let lty = self.llvm_ty(ty);
+                        let raw = self.tmp();
+                        ir.push_str(&format!("  {} = load {}, ptr {}\n", raw, lty, ptr_reg));
+                        let boxed = self.box_ty_to_i64(&raw, ty, ir);
+                        let gep = self.tmp();
+                        ir.push_str(&format!(
+                            "  {} = getelementptr [{} x i64], ptr {}, i64 0, i64 {}\n",
+                            gep,
+                            captured.len(),
+                            arr,
+                            idx
+                        ));
+                        ir.push_str(&format!("  store i64 {}, ptr {}\n", boxed, gep));
+                    }
+                    arr
+                };
+
+                let n = body.stmts.len();
+                let fn_arr = self.tmp();
+                let ctx_arr = self.tmp();
+                ir.push_str(&format!("  {} = alloca [{} x ptr]\n", fn_arr, n));
+                ir.push_str(&format!("  {} = alloca [{} x ptr]\n", ctx_arr, n));
+
+                for (bi, stmt) in body.stmts.iter().enumerate() {
+                    self.par_counter += 1;
+                    let tname = format!("@__axiom_partask_{}", self.par_counter);
+                    let mut tir = String::new();
+                    tir.push_str(&format!(
+                        "define internal void {}(ptr %ctx) {{\nentry:\n",
+                        tname
+                    ));
+                    let mut tenv: BTreeMap<String, LocalSlot> = BTreeMap::new();
+                    for (idx, (name, ty, _)) in captured.iter().enumerate() {
+                        let gep = self.tmp();
+                        let raw = self.tmp();
+                        let slot = self.tmp();
+                        let lty = self.llvm_ty(ty);
+                        tir.push_str(&format!(
+                            "  {} = getelementptr i64, ptr %ctx, i64 {}\n",
+                            gep, idx
+                        ));
+                        tir.push_str(&format!("  {} = load i64, ptr {}\n", raw, gep));
+                        let unboxed = self.unbox_i64_to_ty(&raw, ty, &mut tir);
+                        tir.push_str(&format!("  {} = alloca {}\n", slot, lty));
+                        tir.push_str(&format!("  store {} {}, ptr {}\n", lty, unboxed, slot));
+                        tenv.insert(
+                            name.clone(),
+                            LocalSlot {
+                                ptr_reg: slot,
+                                ty: ty.clone(),
+                            },
+                        );
+                    }
+                    let single = Block {
+                        stmts: vec![stmt.clone()],
+                        tail: None,
+                        span: body.span,
+                    };
+                    let _ = self.emit_block(&single, &mut tenv, &mut tir)?;
+                    tir.push_str("  ret void\n}\n\n");
+                    self.extra_fn_ir.push_str(&tir);
+
+                    let fgep = self.tmp();
+                    let cgep = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = getelementptr [{} x ptr], ptr {}, i64 0, i64 {}\n",
+                        fgep, n, fn_arr, bi
+                    ));
+                    ir.push_str(&format!("  store ptr {}, ptr {}\n", tname, fgep));
+                    ir.push_str(&format!(
+                        "  {} = getelementptr [{} x ptr], ptr {}, i64 0, i64 {}\n",
+                        cgep, n, ctx_arr, bi
+                    ));
+                    ir.push_str(&format!("  store ptr {}, ptr {}\n", ctx_ptr, cgep));
+                }
+
+                ir.push_str(&format!(
+                    "  call void @axiom_parallel_tasks(i64 {}, ptr {}, ptr {})\n",
+                    n, fn_arr, ctx_arr
+                ));
                 Ok(false)
             }
             Stmt::ExprStmt { expr, .. } => {
@@ -1804,6 +2060,46 @@ impl LlvmCodegen {
                         ty: TypeExpr::F64,
                     })
                 }
+                ("Gpu", "softmax") => {
+                    let n = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call double @axiom_gpu_softmax(i64 {})\n",
+                        out, n.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::F64,
+                    })
+                }
+                ("Gpu", "flash_attention_f16") => {
+                    let n = self.emit_expr(&args[0].expr, env, ir)?;
+                    let out = self.tmp();
+                    ir.push_str(&format!(
+                        "  {} = call double @axiom_gpu_flash_attention_f16(i64 {})\n",
+                        out, n.reg
+                    ));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::F64,
+                    })
+                }
+                ("Vec", "new") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @axiom_vec_new()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Vec".into()),
+                    })
+                }
+                ("Map", "new") => {
+                    let out = self.tmp();
+                    ir.push_str(&format!("  {} = call ptr @axiom_map_new()\n", out));
+                    Ok(LlvmVal {
+                        reg: out,
+                        ty: TypeExpr::Named("Map".into()),
+                    })
+                }
                 ("Console", "print") => {
                     for (idx, a) in args.iter().enumerate() {
                         if idx > 0 {
@@ -2019,6 +2315,157 @@ impl LlvmCodegen {
                         reg: "0".into(),
                         ty: TypeExpr::Unit,
                     })
+                }
+                _ if env
+                    .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("Vec".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "push" => {
+                            let v = self.emit_expr(&args[0].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_vec_push(ptr {}, i64 {})\n",
+                                h, v.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "get" => {
+                            let idx = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_vec_get(ptr {}, i64 {})\n",
+                                out, h, idx.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "set" => {
+                            let idx = self.emit_expr(&args[0].expr, env, ir)?;
+                            let val = self.emit_expr(&args[1].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_vec_set(ptr {}, i64 {}, i64 {})\n",
+                                h, idx.reg, val.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "len" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_vec_len(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "pop" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_vec_pop(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "sum" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_vec_sum(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown Vec method '{}'", method)),
+                    }
+                }
+                _ if env
+                    .get(receiver)
+                    .is_some_and(|s| s.ty == TypeExpr::Named("Map".into())) =>
+                {
+                    let slot_ptr = env[receiver].ptr_reg.clone();
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {} = load ptr, ptr {}\n", h, slot_ptr));
+                    match method.as_str() {
+                        "set" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let v = self.emit_expr(&args[1].expr, env, ir)?;
+                            ir.push_str(&format!(
+                                "  call void @axiom_map_set(ptr {}, i64 {}, i64 {})\n",
+                                h, k.reg, v.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: "0".into(),
+                                ty: TypeExpr::Unit,
+                            })
+                        }
+                        "get" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_map_get(ptr {}, i64 {})\n",
+                                out, h, k.reg
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "has" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let b8 = self.tmp();
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i8 @axiom_map_has(ptr {}, i64 {})\n  {} = icmp ne i8 {}, 0\n",
+                                b8, h, k.reg, out, b8
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Bool,
+                            })
+                        }
+                        "len" => {
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i64 @axiom_map_len(ptr {})\n",
+                                out, h
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::U64,
+                            })
+                        }
+                        "remove" => {
+                            let k = self.emit_expr(&args[0].expr, env, ir)?;
+                            let b8 = self.tmp();
+                            let out = self.tmp();
+                            ir.push_str(&format!(
+                                "  {} = call i8 @axiom_map_remove(ptr {}, i64 {})\n  {} = icmp ne i8 {}, 0\n",
+                                b8, h, k.reg, out, b8
+                            ));
+                            Ok(LlvmVal {
+                                reg: out,
+                                ty: TypeExpr::Bool,
+                            })
+                        }
+                        _ => Err(format!("codegen: unknown Map method '{}'", method)),
+                    }
                 }
                 _ => Err(format!(
                     "codegen: unsupported method {}.{}",

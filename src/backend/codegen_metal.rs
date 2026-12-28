@@ -148,6 +148,13 @@ fn emit_msl_block(
                 end,
                 body,
                 ..
+            }
+            | Stmt::ParFor {
+                var,
+                start,
+                end,
+                body,
+                ..
             } => {
                 out.push_str(&format!(
                     "{}for (ulong {v} = {s}; {v} < {e}; {v}++) {{\n",
@@ -158,6 +165,9 @@ fn emit_msl_block(
                 ));
                 emit_msl_block(body, out, indent + 1, false)?;
                 out.push_str(&format!("{}}}\n", pad));
+            }
+            Stmt::Parallel { body, .. } => {
+                emit_msl_block(body, out, indent, false)?;
             }
             Stmt::ExprStmt { expr, .. } => {
                 out.push_str(&format!("{}{};\n", pad, emit_msl_expr(expr)?));

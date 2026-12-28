@@ -104,15 +104,19 @@ pub fn check_module(m: &Module) -> CheckResult {
                     type_params: Vec::new(),
                     params: Vec::new(),
                     ret_ty: TypeExpr::Unit,
-                    uses: vec![
-                        "Console".into(),
-                        "Clock".into(),
-                        "Rand".into(),
-                        "AuditLog".into(),
-                        "Io".into(),
-                        "Out".into(),
-                        "Gpu".into(),
-                    ],
+                    uses: {
+                        let mut u = vec![
+                            "Console".into(),
+                            "Clock".into(),
+                            "Rand".into(),
+                            "AuditLog".into(),
+                            "Io".into(),
+                            "Out".into(),
+                            "Gpu".into(),
+                        ];
+                        u.extend(checker.tables.keys().cloned());
+                        u
+                    },
                     fails: Vec::new(),
                     requires: Vec::new(),
                     ensures_bind: None,
@@ -653,6 +657,80 @@ impl Checker {
                     },
                 );
                 self.check_block(body, f, active_tier, &mut body_env, None);
+            }
+            Stmt::ParFor {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let st = self.check_expr(start, f, active_tier, env, Some(&TypeExpr::U64), false);
+                let en = self.check_expr(end, f, active_tier, env, Some(&TypeExpr::U64), false);
+                if !st.is_numeric() || !en.is_numeric() {
+                    self.error(
+                        "TYPE_MISMATCH",
+                        &f.name,
+                        start.span(),
+                        "par_for range bounds must be numeric".into(),
+                        vec![],
+                    );
+                }
+                let outer_vars: BTreeSet<String> = env.keys().cloned().collect();
+                let mut inner_vars = BTreeSet::new();
+                inner_vars.insert(var.clone());
+                self.check_par_for_race_freedom(body, var, &outer_vars, &mut inner_vars, &f.name);
+
+                let mut body_env = env.clone();
+                body_env.insert(
+                    var.clone(),
+                    VarInfo {
+                        ty: TypeExpr::U64,
+                        mutable: false,
+                        linear: false,
+                        moved: false,
+                        moved_line: None,
+                    },
+                );
+                self.check_block(body, f, active_tier, &mut body_env, None);
+            }
+            Stmt::Parallel { body, span } => {
+                // Static Zero-Data-Race Disjointness Proof across all concurrent branches!
+                let mut branch_rw: Vec<(BTreeSet<String>, BTreeSet<String>)> = Vec::new();
+                for s in &body.stmts {
+                    let mut writes = BTreeSet::new();
+                    let mut reads = BTreeSet::new();
+                    self.collect_stmt_rw(s, &mut writes, &mut reads);
+                    branch_rw.push((writes, reads));
+                }
+                for i in 0..branch_rw.len() {
+                    for j in (i + 1)..branch_rw.len() {
+                        let (ref wi, ref ri) = branch_rw[i];
+                        let (ref wj, ref rj) = branch_rw[j];
+                        if let Some(conflict) = wi
+                            .iter()
+                            .find(|k| wj.contains(*k) || rj.contains(*k))
+                            .or_else(|| wj.iter().find(|k| ri.contains(*k)))
+                        {
+                            self.error(
+                                "DATA_RACE_CONFLICT",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "parallel branches #{} and #{} conflict on shared state '{}' (compile-time data race rejected!)",
+                                    i + 1,
+                                    j + 1,
+                                    conflict
+                                ),
+                                vec![format!(
+                                    "separate writes to '{}' into distinct tables/variables or run sequentially",
+                                    conflict
+                                )],
+                            );
+                        }
+                    }
+                }
+                self.check_block(body, f, active_tier, env, None);
             }
             Stmt::ExprStmt { expr, .. } => {
                 self.check_expr(expr, f, active_tier, env, None, false);
@@ -1495,12 +1573,111 @@ impl Checker {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
                         match method.as_str() {
-                            "matmul_f32" | "matmul_f16" | "matmul_f16_relu" | "matmul_f16_gelu"
-                            | "rmsnorm" | "mlp_f16" => TypeExpr::F64,
+                            "matmul_f32"
+                            | "matmul_f16"
+                            | "matmul_f16_relu"
+                            | "matmul_f16_gelu"
+                            | "rmsnorm"
+                            | "mlp_f16"
+                            | "softmax"
+                            | "flash_attention_f16" => TypeExpr::F64,
                             _ => TypeExpr::U64,
                         }
                     }
+                    "Vec" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        TypeExpr::Named("Vec".into())
+                    }
+                    "Map" => {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        TypeExpr::Named("Map".into())
+                    }
                     other => {
+                        if let Some(vinfo) = env.get(other).cloned() {
+                            if vinfo.ty == TypeExpr::Named("Vec".into()) {
+                                for a in args {
+                                    self.check_expr(
+                                        &a.expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        Some(&TypeExpr::U64),
+                                        in_contract,
+                                    );
+                                }
+                                if matches!(method.as_str(), "push" | "set" | "pop")
+                                    && !vinfo.mutable
+                                {
+                                    self.error(
+                                        "IMMUTABLE_MUTATION",
+                                        &f.name,
+                                        *span,
+                                        format!(
+                                            "cannot call mutating method '{}.{}' on immutable Vec",
+                                            other, method
+                                        ),
+                                        vec![format!("declare `let mut {} = Vec.new();`", other)],
+                                    );
+                                }
+                                return match method.as_str() {
+                                    "push" | "set" => TypeExpr::Unit,
+                                    "get" | "len" | "pop" | "sum" => TypeExpr::U64,
+                                    _ => {
+                                        self.error(
+                                            "UNKNOWN_METHOD",
+                                            &f.name,
+                                            *span,
+                                            format!("Vec has no method '{}'", method),
+                                            vec![],
+                                        );
+                                        TypeExpr::Unit
+                                    }
+                                };
+                            }
+                            if vinfo.ty == TypeExpr::Named("Map".into()) {
+                                for a in args {
+                                    self.check_expr(
+                                        &a.expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        Some(&TypeExpr::U64),
+                                        in_contract,
+                                    );
+                                }
+                                if matches!(method.as_str(), "set" | "remove") && !vinfo.mutable {
+                                    self.error(
+                                        "IMMUTABLE_MUTATION",
+                                        &f.name,
+                                        *span,
+                                        format!(
+                                            "cannot call mutating method '{}.{}' on immutable Map",
+                                            other, method
+                                        ),
+                                        vec![format!("declare `let mut {} = Map.new();`", other)],
+                                    );
+                                }
+                                return match method.as_str() {
+                                    "set" => TypeExpr::Unit,
+                                    "get" | "len" => TypeExpr::U64,
+                                    "has" | "remove" => TypeExpr::Bool,
+                                    _ => {
+                                        self.error(
+                                            "UNKNOWN_METHOD",
+                                            &f.name,
+                                            *span,
+                                            format!("Map has no method '{}'", method),
+                                            vec![],
+                                        );
+                                        TypeExpr::Unit
+                                    }
+                                };
+                            }
+                        }
                         if let Some(eff_def) = self.effects.get(other).cloned() {
                             self.require_effect(other, f, *span);
                             if let Some(op) = eff_def.ops.iter().find(|o| o.name == *method) {
@@ -2037,6 +2214,333 @@ impl Checker {
         }
         // Allow numeric literal flexibility between u64 and i64 only if not secret/tainted
         matches!((got, expected), (TypeExpr::U64, TypeExpr::I64))
+    }
+
+    fn check_par_for_race_freedom(
+        &mut self,
+        blk: &Block,
+        loop_var: &str,
+        outer_vars: &BTreeSet<String>,
+        inner_vars: &mut BTreeSet<String>,
+        fn_name: &str,
+    ) {
+        for s in &blk.stmts {
+            match s {
+                Stmt::Let { name, value, .. } => {
+                    self.check_par_for_expr_races(value, outer_vars, inner_vars, fn_name);
+                    inner_vars.insert(name.clone());
+                }
+                Stmt::Assign {
+                    target,
+                    value,
+                    span,
+                    ..
+                } => {
+                    self.check_par_for_expr_races(value, outer_vars, inner_vars, fn_name);
+                    match target {
+                        LValue::Var(v, _) | LValue::Field { base: v, .. } => {
+                            if outer_vars.contains(v) && !inner_vars.contains(v) {
+                                self.error(
+                                    "DATA_RACE_SHARED_MUT",
+                                    fn_name,
+                                    *span,
+                                    format!(
+                                        "par_for cannot mutate outer variable '{}' across parallel threads (compile-time data race rejected!)",
+                                        v
+                                    ),
+                                    vec![format!(
+                                        "write per-lane outputs to `Table[{}].col` or use `Table.sum(col)` after `par_for`",
+                                        loop_var
+                                    )],
+                                );
+                            }
+                        }
+                        LValue::TableField { table, key, .. } => {
+                            let disjoint = matches!(key.as_ref(), Expr::Var(v, _) if v == loop_var);
+                            if !disjoint {
+                                self.error(
+                                    "DATA_RACE_TABLE_ALIAS",
+                                    fn_name,
+                                    *span,
+                                    format!(
+                                        "par_for table write on '{}' must index strictly by loop variable '{}' to guarantee disjoint lanes",
+                                        table, loop_var
+                                    ),
+                                    vec![format!("index `{table}[{loop_var}].col` instead")],
+                                );
+                            }
+                        }
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_blk,
+                    else_blk,
+                    ..
+                } => {
+                    self.check_par_for_expr_races(cond, outer_vars, inner_vars, fn_name);
+                    self.check_par_for_race_freedom(
+                        then_blk,
+                        loop_var,
+                        outer_vars,
+                        &mut inner_vars.clone(),
+                        fn_name,
+                    );
+                    if let Some(eb) = else_blk {
+                        self.check_par_for_race_freedom(
+                            eb,
+                            loop_var,
+                            outer_vars,
+                            &mut inner_vars.clone(),
+                            fn_name,
+                        );
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    self.check_par_for_expr_races(cond, outer_vars, inner_vars, fn_name);
+                    self.check_par_for_race_freedom(
+                        body,
+                        loop_var,
+                        outer_vars,
+                        &mut inner_vars.clone(),
+                        fn_name,
+                    );
+                }
+                Stmt::ForRange { var, body, .. } | Stmt::ParFor { var, body, .. } => {
+                    let mut iv = inner_vars.clone();
+                    iv.insert(var.clone());
+                    self.check_par_for_race_freedom(body, loop_var, outer_vars, &mut iv, fn_name);
+                }
+                Stmt::Parallel { body, .. } => {
+                    self.check_par_for_race_freedom(
+                        body,
+                        loop_var,
+                        outer_vars,
+                        &mut inner_vars.clone(),
+                        fn_name,
+                    );
+                }
+                Stmt::ExprStmt { expr, .. } => {
+                    self.check_par_for_expr_races(expr, outer_vars, inner_vars, fn_name);
+                }
+                Stmt::Return { value: Some(v), .. } => {
+                    self.check_par_for_expr_races(v, outer_vars, inner_vars, fn_name);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_par_for_expr_races(
+        &mut self,
+        e: &Expr,
+        outer_vars: &BTreeSet<String>,
+        inner_vars: &BTreeSet<String>,
+        fn_name: &str,
+    ) {
+        match e {
+            Expr::Call { args, .. } => {
+                for a in args {
+                    if a.mode == ParamMode::Mut {
+                        if let Some(root) = expr_root_var(&a.expr) {
+                            if outer_vars.contains(&root) && !inner_vars.contains(&root) {
+                                self.error(
+                                    "DATA_RACE_SHARED_MUT",
+                                    fn_name,
+                                    a.span,
+                                    format!(
+                                        "par_for cannot pass outer variable '{}' as `mut` across parallel threads",
+                                        root
+                                    ),
+                                    vec![],
+                                );
+                            }
+                        }
+                    }
+                    self.check_par_for_expr_races(&a.expr, outer_vars, inner_vars, fn_name);
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                span,
+            } => {
+                if self.tables.contains_key(receiver)
+                    && matches!(
+                        method.as_str(),
+                        "insert"
+                            | "fill_seq"
+                            | "add_all"
+                            | "map_gpu"
+                            | "map_reduce_sum_gpu"
+                            | "gpu_apply"
+                    )
+                {
+                    self.error(
+                        "DATA_RACE_TABLE_ALIAS",
+                        fn_name,
+                        *span,
+                        format!(
+                            "par_for cannot invoke whole-table mutator '{}.{}' inside parallel loop",
+                            receiver, method
+                        ),
+                        vec![],
+                    );
+                }
+                for a in args {
+                    self.check_par_for_expr_races(&a.expr, outer_vars, inner_vars, fn_name);
+                }
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.check_par_for_expr_races(lhs, outer_vars, inner_vars, fn_name);
+                self.check_par_for_expr_races(rhs, outer_vars, inner_vars, fn_name);
+            }
+            Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
+                self.check_par_for_expr_races(expr, outer_vars, inner_vars, fn_name);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_stmt_rw(
+        &self,
+        s: &Stmt,
+        writes: &mut BTreeSet<String>,
+        reads: &mut BTreeSet<String>,
+    ) {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                self.collect_expr_rw(value, writes, reads);
+                writes.insert(name.clone());
+            }
+            Stmt::Assign { target, value, .. } => {
+                self.collect_expr_rw(value, writes, reads);
+                match target {
+                    LValue::Var(v, _) | LValue::Field { base: v, .. } => {
+                        writes.insert(v.clone());
+                    }
+                    LValue::TableField { table, key, .. } => {
+                        writes.insert(format!("table:{}", table));
+                        self.collect_expr_rw(key, writes, reads);
+                    }
+                }
+            }
+            Stmt::ExprStmt { expr, .. } => self.collect_expr_rw(expr, writes, reads),
+            Stmt::Return { value: Some(v), .. } => self.collect_expr_rw(v, writes, reads),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.collect_expr_rw(cond, writes, reads);
+                for st in &then_blk.stmts {
+                    self.collect_stmt_rw(st, writes, reads);
+                }
+                if let Some(eb) = else_blk {
+                    for st in &eb.stmts {
+                        self.collect_stmt_rw(st, writes, reads);
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                self.collect_expr_rw(cond, writes, reads);
+                for st in &body.stmts {
+                    self.collect_stmt_rw(st, writes, reads);
+                }
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            }
+            | Stmt::ParFor {
+                start, end, body, ..
+            } => {
+                self.collect_expr_rw(start, writes, reads);
+                self.collect_expr_rw(end, writes, reads);
+                for st in &body.stmts {
+                    self.collect_stmt_rw(st, writes, reads);
+                }
+            }
+            Stmt::Parallel { body, .. } => {
+                for st in &body.stmts {
+                    self.collect_stmt_rw(st, writes, reads);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_expr_rw(
+        &self,
+        e: &Expr,
+        writes: &mut BTreeSet<String>,
+        reads: &mut BTreeSet<String>,
+    ) {
+        match e {
+            Expr::Var(v, _) => {
+                reads.insert(v.clone());
+            }
+            Expr::TableIndex { table, key, .. } => {
+                reads.insert(format!("table:{}", table));
+                self.collect_expr_rw(key, writes, reads);
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                if self.tables.contains_key(receiver) {
+                    if matches!(
+                        method.as_str(),
+                        "insert"
+                            | "fill_seq"
+                            | "add_all"
+                            | "map_gpu"
+                            | "map_reduce_sum_gpu"
+                            | "gpu_apply"
+                    ) {
+                        writes.insert(format!("table:{}", receiver));
+                    } else {
+                        reads.insert(format!("table:{}", receiver));
+                    }
+                } else if matches!(method.as_str(), "push" | "pop" | "set" | "remove") {
+                    writes.insert(receiver.clone());
+                } else {
+                    reads.insert(receiver.clone());
+                }
+                for a in args {
+                    self.collect_expr_rw(&a.expr, writes, reads);
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                if let Some(fdef) = self.fns.get(callee) {
+                    for u in &fdef.uses {
+                        if self.tables.contains_key(u) {
+                            writes.insert(format!("table:{}", u));
+                        }
+                    }
+                }
+                for a in args {
+                    if a.mode == ParamMode::Mut {
+                        if let Some(root) = expr_root_var(&a.expr) {
+                            writes.insert(root);
+                        }
+                    }
+                    self.collect_expr_rw(&a.expr, writes, reads);
+                }
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.collect_expr_rw(lhs, writes, reads);
+                self.collect_expr_rw(rhs, writes, reads);
+            }
+            Expr::Unary { expr, .. }
+            | Expr::FieldAccess { expr, .. }
+            | Expr::Declassify { expr, .. }
+            | Expr::Sanitize { expr, .. } => self.collect_expr_rw(expr, writes, reads),
+            _ => {}
+        }
     }
 }
 

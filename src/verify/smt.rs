@@ -1152,9 +1152,9 @@ impl<'a> SmtBuilder<'a> {
                 }
                 self.exec_stmts(rest, tail, post_loop, initial, out_paths);
             }
-            Stmt::ForRange { .. } => {
+            Stmt::ForRange { .. } | Stmt::ParFor { .. } | Stmt::Parallel { .. } => {
                 self.unsupported_reason = Some(
-                    "for-range loop verification deferred to Tier 2 Deterministic Simulation"
+                    "loop/parallel block verification deferred to Tier 0 race-freedom + Tier 2 Simulation"
                         .into(),
                 );
             }

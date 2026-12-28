@@ -11,6 +11,8 @@ pub enum Value {
     Str(String),
     Unit,
     Key(String, u64),
+    VecHandle(usize),
+    MapHandle(usize),
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
 }
@@ -25,6 +27,8 @@ impl Value {
             Value::Str(s) => format!("\"{}\"", s),
             Value::Unit => "()".into(),
             Value::Key(t, id) => format!("Key<{}>#{}", t, id),
+            Value::VecHandle(id) => format!("Vec#{}", id),
+            Value::MapHandle(id) => format!("Map#{}", id),
             Value::Struct(n, fs) => {
                 let parts: Vec<String> = fs
                     .iter()
@@ -127,6 +131,8 @@ pub struct VirtualWorld {
     pub outbox: Vec<NetMessage>,
     pub next_msg_id: u64,
     pub tables: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    pub vecs: Vec<Vec<u64>>,
+    pub maps: Vec<BTreeMap<u64, u64>>,
     pub audit_log: Vec<String>,
     pub console_out: Vec<String>,
     pub out_buf: String,
@@ -148,6 +154,8 @@ impl VirtualWorld {
             outbox: Vec::new(),
             next_msg_id: 1,
             tables: BTreeMap::new(),
+            vecs: Vec::new(),
+            maps: Vec::new(),
             audit_log: Vec::new(),
             console_out: Vec::new(),
             out_buf: String::new(),
@@ -551,6 +559,13 @@ impl<'a> Interpreter<'a> {
                     end,
                     body,
                     ..
+                }
+                | Stmt::ParFor {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
                 } => {
                     let s = self
                         .eval_expr(start, env, None, None)?
@@ -563,6 +578,12 @@ impl<'a> Interpreter<'a> {
                         if let ControlFlow::Return(v) = self.exec_block(body, env)? {
                             return Ok(ControlFlow::Return(v));
                         }
+                    }
+                }
+                Stmt::Parallel { body, .. } => {
+                    // Deterministic sequential execution preserves Tier 2 replay & exact semantics!
+                    if let ControlFlow::Return(v) = self.exec_block(body, env)? {
+                        return Ok(ControlFlow::Return(v));
                     }
                 }
                 Stmt::ExprStmt { expr, .. } => {
@@ -1391,7 +1412,153 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(Value::F64(sum))
             }
+            ("Gpu", "softmax") => {
+                let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                if n == 0 {
+                    return Ok(Value::F64(0.0));
+                }
+                let mut mx = f64::NEG_INFINITY;
+                for i in 0..n {
+                    let v = ((i % 17) as f64 - 8.0) * 0.25;
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                let mut denom = 0.0f64;
+                for i in 0..n {
+                    let v = ((i % 17) as f64 - 8.0) * 0.25;
+                    denom += (v - mx).exp();
+                }
+                let mut psum = 0.0f64;
+                for i in 0..n {
+                    let v = ((i % 17) as f64 - 8.0) * 0.25;
+                    psum += (v - mx).exp() / denom;
+                }
+                Ok(Value::F64(psum))
+            }
+            ("Gpu", "flash_attention_f16") => {
+                let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as usize;
+                let d_dim = 64usize;
+                let mut total = 0.0f64;
+                for i in 0..n {
+                    let mut m_i = -1e30f64;
+                    let mut l_i = 0.0f64;
+                    let mut o_row = [0.0f64; 64];
+                    for j in 0..n {
+                        let mut dot = 0.0f64;
+                        for d in 0..d_dim {
+                            let qv = ((i + d) % 7) as f64 * 0.125;
+                            let kv = ((j * 2 + d) % 5) as f64 * 0.125;
+                            dot += qv * kv;
+                        }
+                        let s = dot * 0.125;
+                        let m_new = s.max(m_i);
+                        let alpha = (m_i - m_new).exp();
+                        let beta = (s - m_new).exp();
+                        l_i = l_i * alpha + beta;
+                        for (d, slot) in o_row.iter_mut().enumerate() {
+                            let vv = ((j + d * 3) % 9) as f64 * 0.125;
+                            *slot = *slot * alpha + beta * vv;
+                        }
+                        m_i = m_new;
+                    }
+                    if l_i > 0.0 {
+                        for &ov in &o_row {
+                            total += ov / l_i;
+                        }
+                    }
+                }
+                Ok(Value::F64(total))
+            }
+            ("Vec", "new") => {
+                let id = self.world.vecs.len();
+                self.world.vecs.push(Vec::new());
+                Ok(Value::VecHandle(id))
+            }
+            ("Map", "new") => {
+                let id = self.world.maps.len();
+                self.world.maps.push(BTreeMap::new());
+                Ok(Value::MapHandle(id))
+            }
             _ => {
+                if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
+                    let vec =
+                        self.world.vecs.get_mut(vid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Vec handle".into())
+                        })?;
+                    return match method {
+                        "push" => {
+                            let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            vec.push(v);
+                            Ok(Value::Unit)
+                        }
+                        "get" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            let val = *vec.get(idx).ok_or_else(|| {
+                                RuntimeFault::RuntimeError(format!(
+                                    "Vec index {} out of bounds (len={})",
+                                    idx,
+                                    vec.len()
+                                ))
+                            })?;
+                            Ok(Value::U64(val))
+                        }
+                        "set" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            let val =
+                                eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let vlen = vec.len();
+                            let slot = vec.get_mut(idx).ok_or_else(|| {
+                                RuntimeFault::RuntimeError(format!(
+                                    "Vec set index {} out of bounds (len={})",
+                                    idx, vlen
+                                ))
+                            })?;
+                            *slot = val;
+                            Ok(Value::Unit)
+                        }
+                        "len" => Ok(Value::U64(vec.len() as u64)),
+                        "pop" => Ok(Value::U64(vec.pop().unwrap_or(0))),
+                        "sum" => Ok(Value::U64(vec.iter().copied().sum())),
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Vec method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::MapHandle(mid)) = env.get(receiver).cloned() {
+                    let map =
+                        self.world.maps.get_mut(mid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Map handle".into())
+                        })?;
+                    return match method {
+                        "set" => {
+                            let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let v = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            map.insert(k, v);
+                            Ok(Value::Unit)
+                        }
+                        "get" => {
+                            let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            Ok(Value::U64(map.get(&k).copied().unwrap_or(0)))
+                        }
+                        "has" => {
+                            let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            Ok(Value::Bool(map.contains_key(&k)))
+                        }
+                        "len" => Ok(Value::U64(map.len() as u64)),
+                        "remove" => {
+                            let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            Ok(Value::Bool(map.remove(&k).is_some()))
+                        }
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Map method '{}'",
+                            method
+                        ))),
+                    };
+                }
                 // Dynamic Algebraic Effect Handler dispatch!
                 let matched_arm = self.handlers.iter().rev().find_map(|(eff, arms)| {
                     if eff == receiver {

@@ -1337,7 +1337,7 @@ fn make_map_reduce_expr(tbl: &str, col: &str, mul: i128, add: i128, span: Span) 
 ///
 /// Every closed-form polynomial is inductively verified by Z3 before replacing the loop!
 fn try_synthesize_closed_form_loop(stmt: &Stmt, prev_stmts: &[Stmt]) -> Option<Vec<Stmt>> {
-    // Handle `for i in 0..n { acc += poly(i); }` directly!
+    // Handle `for i in 0..n { acc += poly(i); }` AND `for i in 0..n { acc = acc + poly(i); }` directly!
     if let Stmt::ForRange {
         var,
         start: Expr::IntLit(0, _),
@@ -1351,17 +1351,39 @@ fn try_synthesize_closed_form_loop(stmt: &Stmt, prev_stmts: &[Stmt]) -> Option<V
         }
         let Stmt::Assign {
             target: LValue::Var(acc_var, _),
-            op: AssignOp::AddAssign,
+            op,
             value,
             ..
         } = &body.stmts[0]
         else {
             return None;
         };
+        let term_expr: &Expr = match op {
+            AssignOp::AddAssign => value,
+            AssignOp::Assign => {
+                let Expr::Binary {
+                    op: BinOp::Add,
+                    lhs,
+                    rhs,
+                    ..
+                } = value
+                else {
+                    return None;
+                };
+                if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_var) {
+                    rhs.as_ref()
+                } else if matches!(rhs.as_ref(), Expr::Var(v, _) if v == acc_var) {
+                    lhs.as_ref()
+                } else {
+                    return None;
+                }
+            }
+            AssignOp::SubAssign => return None,
+        };
         if acc_var == var || expr_mentions_var(end, var) || expr_mentions_var(end, acc_var) {
             return None;
         }
-        if let Some((a3, a2, a1, a0)) = match_poly3_in_var(value, var) {
+        if let Some((a3, a2, a1, a0)) = match_poly3_in_var(term_expr, var) {
             return build_poly3_closed_form(acc_var, None, end, false, a3, a2, a1, a0, *span);
         }
         return None;

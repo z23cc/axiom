@@ -2,6 +2,7 @@
 pub mod acp;
 pub mod autofix;
 pub mod lsp;
+pub mod migrate;
 pub mod oracle;
 pub mod patch;
 pub mod studio;
