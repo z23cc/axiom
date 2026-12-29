@@ -856,10 +856,10 @@ fn lower_ergo_block(
                 {
                     if receiver == "Vec" {
                         let k = match method.as_str() {
-                            "new_f64" => "Vec<f64>",
-                            "new_str" => "Vec<str>",
-                            "new_u8" => "Vec<u8>",
-                            "new_f32" => "Vec<f32>",
+                            "new_f64" | "with_capacity_f64" => "Vec<f64>",
+                            "new_str" | "with_capacity_str" => "Vec<str>",
+                            "new_u8" | "with_capacity_u8" => "Vec<u8>",
+                            "new_f32" | "with_capacity_f32" => "Vec<f32>",
                             _ => "Vec",
                         };
                         vec_kinds.insert(name.clone(), k.into());

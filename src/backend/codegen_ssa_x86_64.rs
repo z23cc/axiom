@@ -105,7 +105,8 @@ pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bo
                     args.len(),
                 ) {
                     (false, "Vec", "new" | "new_f64", 0)
-                    | (true, _, "push", 1)
+                    | (false, "Vec", "with_capacity" | "with_capacity_f64", 1)
+                    | (true, _, "push" | "push_unchecked" | "reserve", 1)
                     | (true, _, "pop" | "sum" | "__drop", 0) => {}
                     _ => return false,
                 },
@@ -899,8 +900,40 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                     if let Some(dst) = dst_opt {
                         store_gpr(code, dst, RAX);
                     }
+                } else if receiver_val.is_none()
+                    && receiver_name == "Vec"
+                    && matches!(method.as_str(), "with_capacity" | "with_capacity_f64")
+                    && args.len() == 1
+                {
+                    let rcap = mat_gpr(code, args[0].1, RDI)?;
+                    if rcap != RDI {
+                        emit_mov_rr(code, RDI, rcap);
+                    }
+                    let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
+                        "axiom_vec_with_capacity",
+                    )?;
+                    emit_mov_ri64(code, RAX, addr);
+                    code.extend_from_slice(&[0xff, 0xd0]);
+                    if let Some(dst) = dst_opt {
+                        store_gpr(code, dst, RAX);
+                    }
                 } else if let Some(v_id) = receiver_val {
                     match method.as_str() {
+                        "reserve" if args.len() == 1 => {
+                            let rv = mat_gpr(code, *v_id, RDI)?;
+                            let rcap = mat_gpr(code, args[0].1, RSI)?;
+                            let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
+                                "axiom_vec_reserve",
+                            )?;
+                            if rcap != RSI {
+                                emit_mov_rr(code, RSI, rcap);
+                            }
+                            if rv != RDI {
+                                emit_mov_rr(code, RDI, rv);
+                            }
+                            emit_mov_ri64(code, RAX, addr);
+                            code.extend_from_slice(&[0xff, 0xd0]);
+                        }
                         "push" if args.len() == 1 => {
                             let rv = mat_gpr(code, *v_id, RDI)?;
                             let av = args[0].1;
@@ -942,6 +975,22 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                             let r_done = (done_pos as isize) - ((j_done + 4) as isize);
                             code[j_done..j_done + 4]
                                 .copy_from_slice(&(r_done as i32).to_le_bytes());
+                        }
+                        "push_unchecked" if args.len() == 1 => {
+                            let rv = mat_gpr(code, *v_id, RDI)?;
+                            let av = args[0].1;
+                            let rval = if val_types.get(&av) == Some(&SsaType::F64) {
+                                let x = mat_fpr(code, av, 0, RSI)?;
+                                emit_movq_gpr_xmm(code, RSI, x);
+                                RSI
+                            } else {
+                                mat_gpr(code, av, RSI)?
+                            };
+                            emit_load_mem_off(code, RCX, rv, 8);
+                            emit_load_mem_off(code, RAX, rv, 0);
+                            emit_store_rax_rcx8(code, rval);
+                            emit_alu_ri32(code, 0, RCX, 1);
+                            emit_store_mem_off(code, rv, 8, RCX);
                         }
                         "pop" | "sum" | "__drop" => {
                             let sym = match (method.as_str(), &inst.ty) {

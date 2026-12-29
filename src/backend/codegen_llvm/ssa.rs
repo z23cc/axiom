@@ -232,11 +232,29 @@ impl LlvmCodegen {
                     } => {
                         let dst = self.tmp();
                         match (receiver_val, method.as_str(), args.as_slice()) {
-                            (None, "new", []) => {
+                            (None, "new" | "new_f64", []) => {
                                 writeln!(body, "  {dst} = call ptr @axiom_vec_new()").ok()?
                             }
+                            (None, "with_capacity" | "with_capacity_f64", [(_, cap)]) => writeln!(
+                                body,
+                                "  {dst} = call ptr @axiom_vec_with_capacity(i64 {})",
+                                reg(cap)?
+                            )
+                            .ok()?,
+                            (Some(v), "reserve", [(_, cap)]) => writeln!(
+                                body,
+                                "  call void @axiom_vec_reserve(ptr {}, i64 {})",
+                                reg(v)?,
+                                reg(cap)?
+                            )
+                            .ok()?,
                             (Some(v), "push", [(_, a)]) if values.get(a)?.ty == TypeExpr::U64 => {
                                 self.emit_inline_vec_push(reg(v)?, reg(a)?, body)
+                            }
+                            (Some(v), "push_unchecked", [(_, a)])
+                                if values.get(a)?.ty == TypeExpr::U64 =>
+                            {
+                                self.emit_inline_vec_push_unchecked(reg(v)?, reg(a)?, body)
                             }
                             (Some(v), "sum" | "pop", []) if ty == TypeExpr::U64 => writeln!(
                                 body,
@@ -963,6 +981,18 @@ impl LlvmCodegen {
                         let v = get(vh)?;
                         return Ok(self.emit_inline_vec_len(&v.reg, ir));
                     }
+                    ("axiom_vec_u8_push", [(_, vh), (_, val)]) => {
+                        let v = get(vh)?;
+                        let vv = get(val)?;
+                        self.emit_inline_vec_u8_push(&v.reg, &vv.reg, ir);
+                        return Ok("0".into());
+                    }
+                    ("axiom_vec_f32_push", [(_, vh), (_, val)]) => {
+                        let v = get(vh)?;
+                        let vv = get(val)?;
+                        self.emit_inline_vec_f32_push(&v.reg, &vv.reg, ir);
+                        return Ok("0".into());
+                    }
                     ("axiom_vec_u8_get_unchecked", [(_, vh), (_, idx)]) => {
                         let v = get(vh)?;
                         let iv = get(idx)?;
@@ -971,9 +1001,9 @@ impl LlvmCodegen {
                         let byte_val = self.tmp();
                         let out = self.tmp();
                         ir.push_str(&format!(
-                            "  {dp} = load ptr, ptr {}\n\
+                            "  {dp} = load ptr, ptr {}, !tbaa !9\n\
                              \x20 {ep} = getelementptr inbounds i8, ptr {dp}, i64 {}\n\
-                             \x20 {byte_val} = load i8, ptr {ep}\n\
+                             \x20 {byte_val} = load i8, ptr {ep}, !tbaa !10\n\
                              \x20 {out} = zext i8 {byte_val} to i64\n",
                             v.reg, iv.reg
                         ));
@@ -987,10 +1017,10 @@ impl LlvmCodegen {
                         let ep = self.tmp();
                         let byte_val = self.tmp();
                         ir.push_str(&format!(
-                            "  {dp} = load ptr, ptr {}\n\
+                            "  {dp} = load ptr, ptr {}, !tbaa !9\n\
                              \x20 {ep} = getelementptr inbounds i8, ptr {dp}, i64 {}\n\
                              \x20 {byte_val} = trunc i64 {} to i8\n\
-                             \x20 store i8 {byte_val}, ptr {ep}\n",
+                             \x20 store i8 {byte_val}, ptr {ep}, !tbaa !10\n",
                             v.reg, iv.reg, vv.reg
                         ));
                         return Ok("0".into());
@@ -1003,9 +1033,9 @@ impl LlvmCodegen {
                         let fval = self.tmp();
                         let out = self.tmp();
                         ir.push_str(&format!(
-                            "  {dp} = load ptr, ptr {}\n\
+                            "  {dp} = load ptr, ptr {}, !tbaa !9\n\
                              \x20 {ep} = getelementptr inbounds float, ptr {dp}, i64 {}\n\
-                             \x20 {fval} = load float, ptr {ep}\n\
+                             \x20 {fval} = load float, ptr {ep}, !tbaa !10\n\
                              \x20 {out} = fpext float {fval} to double\n",
                             v.reg, iv.reg
                         ));
@@ -1019,10 +1049,10 @@ impl LlvmCodegen {
                         let ep = self.tmp();
                         let fval = self.tmp();
                         ir.push_str(&format!(
-                            "  {dp} = load ptr, ptr {}\n\
+                            "  {dp} = load ptr, ptr {}, !tbaa !9\n\
                              \x20 {ep} = getelementptr inbounds float, ptr {dp}, i64 {}\n\
                              \x20 {fval} = fptrunc double {} to float\n\
-                             \x20 store float {fval}, ptr {ep}\n",
+                             \x20 store float {fval}, ptr {ep}, !tbaa !10\n",
                             v.reg, iv.reg, vv.reg
                         ));
                         return Ok("0".into());
@@ -1088,6 +1118,17 @@ impl LlvmCodegen {
                 let vh = get(rv)?;
                 let av = get(&args[0].1)?;
                 self.emit_inline_vec_push(&vh.reg, &av.reg, ir);
+                Ok("0".into())
+            }
+            SsaOp::MethodCall {
+                receiver_val: Some(rv),
+                method,
+                args,
+                ..
+            } if method == "push_unchecked" => {
+                let vh = get(rv)?;
+                let av = get(&args[0].1)?;
+                self.emit_inline_vec_push_unchecked(&vh.reg, &av.reg, ir);
                 Ok("0".into())
             }
             SsaOp::Print { args } => {

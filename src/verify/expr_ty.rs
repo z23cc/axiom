@@ -726,9 +726,10 @@ impl<'e> Typer<'_, 'e> {
         if types.tables.contains(receiver) {
             return Some(table_method_ty(receiver, method));
         }
-        // `Vec<Point>.new()`
+        // `Vec<Point>.new()` / `Vec<Point>.with_capacity(n)`
         let is_container = container_method_ty(receiver, "len").is_some();
-        (method == "new" && is_container)
+        ((method == "new" || (method == "with_capacity" && receiver.starts_with("Vec<")))
+            && is_container)
             .then(|| subst_type_expr(&TypeExpr::Named(receiver.into()), &Subst::new()))
     }
 
@@ -832,10 +833,10 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
             | "gemv_q4_f16",
         ) => TypeExpr::F64,
         ("Gpu", _) => TypeExpr::U64,
-        ("Vec", "new_f64") => named("Vec<f64>"),
-        ("Vec", "new_str") => named("Vec<str>"),
-        ("Vec", "new_u8") => named("Vec<u8>"),
-        ("Vec", "new_f32") => named("Vec<f32>"),
+        ("Vec", "new_f64" | "with_capacity_f64") => named("Vec<f64>"),
+        ("Vec", "new_str" | "with_capacity_str") => named("Vec<str>"),
+        ("Vec", "new_u8" | "with_capacity_u8") => named("Vec<u8>"),
+        ("Vec", "new_f32" | "with_capacity_f32") => named("Vec<f32>"),
         ("Vec", _) => named("Vec"),
         ("Map", "new_str") | ("StrMap", _) => named("Map<str,u64>"),
         ("Map", _) => named("Map"),
@@ -864,7 +865,7 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
     }
     if let Some(elem) = vec_elem_ty(container) {
         return Some(match (container, method) {
-            (_, "push" | "set") => TypeExpr::Unit,
+            (_, "push" | "set" | "reserve") => TypeExpr::Unit,
             (_, "get") => elem,
             (_, "len") => TypeExpr::U64,
             ("Vec<str>", _) => return None,

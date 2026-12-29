@@ -162,10 +162,10 @@ impl Checker {
                     self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                 }
                 match method.as_str() {
-                    "new_f64" => TypeExpr::Named("Vec<f64>".into()),
-                    "new_str" => TypeExpr::Named("Vec<str>".into()),
-                    "new_u8" => TypeExpr::Named("Vec<u8>".into()),
-                    "new_f32" => TypeExpr::Named("Vec<f32>".into()),
+                    "new_f64" | "with_capacity_f64" => TypeExpr::Named("Vec<f64>".into()),
+                    "new_str" | "with_capacity_str" => TypeExpr::Named("Vec<str>".into()),
+                    "new_u8" | "with_capacity_u8" => TypeExpr::Named("Vec<u8>".into()),
+                    "new_f32" | "with_capacity_f32" => TypeExpr::Named("Vec<f32>".into()),
                     _ => {
                         if let Some(TypeExpr::Named(n)) = expected {
                             if n.starts_with("Vec<") && n.ends_with('>') {
@@ -288,7 +288,9 @@ impl Checker {
                                 in_contract,
                             );
                         }
-                        if matches!(method.as_str(), "push" | "set" | "pop") && !vinfo.mutable {
+                        if matches!(method.as_str(), "push" | "set" | "pop" | "reserve")
+                            && !vinfo.mutable
+                        {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -331,7 +333,7 @@ impl Checker {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
-                        if matches!(method.as_str(), "push" | "set") && !vinfo.mutable {
+                        if matches!(method.as_str(), "push" | "set" | "reserve") && !vinfo.mutable {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -349,7 +351,7 @@ impl Checker {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
-                        if matches!(method.as_str(), "push" | "set") && !vinfo.mutable {
+                        if matches!(method.as_str(), "push" | "set" | "reserve") && !vinfo.mutable {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -367,8 +369,10 @@ impl Checker {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
-                        if matches!(method.as_str(), "push" | "set" | "set_unchecked" | "pop")
-                            && !vinfo.mutable
+                        if matches!(
+                            method.as_str(),
+                            "push" | "set" | "set_unchecked" | "pop" | "reserve"
+                        ) && !vinfo.mutable
                         {
                             self.error(
                                 "IMMUTABLE_MUTATION",
@@ -387,8 +391,10 @@ impl Checker {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
-                        if matches!(method.as_str(), "push" | "set" | "set_unchecked" | "pop")
-                            && !vinfo.mutable
+                        if matches!(
+                            method.as_str(),
+                            "push" | "set" | "set_unchecked" | "pop" | "reserve"
+                        ) && !vinfo.mutable
                         {
                             self.error(
                                 "IMMUTABLE_MUTATION",
@@ -414,8 +420,10 @@ impl Checker {
                             for a in args {
                                 self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                             }
-                            if matches!(method.as_str(), "push" | "set" | "set_unchecked")
-                                && !vinfo.mutable
+                            if matches!(
+                                method.as_str(),
+                                "push" | "set" | "set_unchecked" | "reserve"
+                            ) && !vinfo.mutable
                             {
                                 self.error(
                                     "IMMUTABLE_MUTATION",
@@ -953,7 +961,10 @@ impl Checker {
                         }
                     }
                     table_method_ty(other, method)
-                } else if other.starts_with("Vec<") && other.ends_with('>') && method == "new" {
+                } else if other.starts_with("Vec<")
+                    && other.ends_with('>')
+                    && (method == "new" || method == "with_capacity")
+                {
                     for a in args {
                         self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                     }
@@ -1033,7 +1044,10 @@ impl Checker {
                         in_contract,
                     );
                 }
-                if matches!(method.as_str(), "push" | "set" | "set_unchecked" | "pop") && !root_mut
+                if matches!(
+                    method.as_str(),
+                    "push" | "set" | "set_unchecked" | "pop" | "reserve"
+                ) && !root_mut
                 {
                     self.error(
                         "IMMUTABLE_MUTATION",
@@ -1052,7 +1066,10 @@ impl Checker {
                 for a in args {
                     self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                 }
-                if matches!(method.as_str(), "push" | "set" | "set_unchecked" | "pop") && !root_mut
+                if matches!(
+                    method.as_str(),
+                    "push" | "set" | "set_unchecked" | "pop" | "reserve"
+                ) && !root_mut
                 {
                     self.error(
                         "IMMUTABLE_MUTATION",

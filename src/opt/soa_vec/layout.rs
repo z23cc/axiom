@@ -100,6 +100,16 @@ pub(super) fn col_vec_ctor_and_ty(field_ty: &TypeExpr) -> (&'static str, &'stati
     }
 }
 
+pub(super) fn col_vec_with_cap_ctor_and_ty(field_ty: &TypeExpr) -> (&'static str, &'static str) {
+    match field_ty {
+        TypeExpr::F64 => ("with_capacity_f64", "Vec<f64>"),
+        TypeExpr::Str => ("with_capacity_str", "Vec<str>"),
+        TypeExpr::Named(n) if n == "u8" => ("with_capacity_u8", "Vec<u8>"),
+        TypeExpr::Named(n) if n == "f32" => ("with_capacity_f32", "Vec<f32>"),
+        _ => ("with_capacity", "Vec"),
+    }
+}
+
 pub(super) fn encode_field_for_col(field_ty: &TypeExpr, val: Expr, span: Span) -> Expr {
     if *field_ty == TypeExpr::Bool {
         Expr::IfExpr {
@@ -147,7 +157,7 @@ pub(super) fn extract_vec_struct_name(
     match value {
         Expr::MethodCall {
             receiver, method, ..
-        } if method == "new" => {
+        } if method == "new" || method == "with_capacity" => {
             if let Some(inner) = receiver
                 .strip_prefix("Vec<")
                 .and_then(|r| r.strip_suffix('>'))

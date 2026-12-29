@@ -329,13 +329,21 @@ fn expr_is_ssa_eligible(e: &Expr) -> bool {
             {
                 return false;
             }
-            if receiver == "Vec" && !matches!(method.as_str(), "new" | "new_f64") {
+            if receiver == "Vec"
+                && !matches!(
+                    method.as_str(),
+                    "new" | "new_f64" | "with_capacity" | "with_capacity_f64"
+                )
+            {
                 return false;
             }
             if !matches!(
                 method.as_str(),
                 "new"
                     | "new_f64"
+                    | "with_capacity"
+                    | "with_capacity_f64"
+                    | "reserve"
                     | "push"
                     | "pop"
                     | "get"
@@ -824,13 +832,19 @@ impl<'a> CfgBuilder<'a> {
             } => {
                 if receiver == "Vec" {
                     let ret_ty = match method.as_str() {
-                        "new_f64" => SsaType::Ptr("Vec<f64>".into()),
+                        "new_f64" | "with_capacity_f64" => SsaType::Ptr("Vec<f64>".into()),
                         _ => SsaType::Ptr("Vec".into()),
                     };
-                    let lowered_args: Vec<(ParamMode, ValueId)> = args
-                        .iter()
-                        .map(|a| (a.mode, self.lower_expr(&a.expr).0))
-                        .collect();
+                    let mut lowered_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        let (v, ty) = self.lower_expr(&a.expr);
+                        if matches!(method.as_str(), "with_capacity" | "with_capacity_f64")
+                            && !matches!(ty, SsaType::U64 | SsaType::I64)
+                        {
+                            self.ok = false;
+                        }
+                        lowered_args.push((a.mode, v));
+                    }
                     return (
                         self.emit(
                             ret_ty.clone(),
@@ -909,6 +923,9 @@ impl<'a> CfgBuilder<'a> {
                         for a in args {
                             let (v, ty) = self.lower_expr(&a.expr);
                             if method == "push" && ty != elem_ty {
+                                self.ok = false;
+                            }
+                            if method == "reserve" && !matches!(ty, SsaType::U64 | SsaType::I64) {
                                 self.ok = false;
                             }
                             lowered_args.push((a.mode, v));

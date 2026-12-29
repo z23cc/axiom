@@ -13,6 +13,8 @@ extern "C" {
 
     // Arena Vec
     pub fn axiom_vec_new() -> *mut c_void;
+    pub fn axiom_vec_with_capacity(cap: u64) -> *mut c_void;
+    pub fn axiom_vec_reserve(v: *mut c_void, cap: u64);
     pub fn axiom_vec_push(v: *mut c_void, val: u64);
     pub fn axiom_vec_get(v: *mut c_void, idx: u64) -> u64;
     pub fn axiom_vec_set(v: *mut c_void, idx: u64, val: u64);
@@ -24,6 +26,8 @@ extern "C" {
     pub fn axiom_vec_bytes(v: *mut c_void) -> u64;
     // Truly packed Vec<u8> (1 byte/elem) and Vec<f32> (4 bytes/elem)
     pub fn axiom_vec_u8_new() -> *mut c_void;
+    pub fn axiom_vec_u8_with_capacity(cap: u64) -> *mut c_void;
+    pub fn axiom_vec_u8_reserve(v: *mut c_void, cap: u64);
     pub fn axiom_vec_u8_drop(v: *mut c_void);
     pub fn axiom_vec_u8_push(v: *mut c_void, val: u64);
     pub fn axiom_vec_u8_get(v: *mut c_void, idx: u64) -> u64;
@@ -35,6 +39,8 @@ extern "C" {
     pub fn axiom_vec_u8_sum(v: *mut c_void) -> u64;
     pub fn axiom_vec_u8_bytes(v: *mut c_void) -> u64;
     pub fn axiom_vec_f32_new() -> *mut c_void;
+    pub fn axiom_vec_f32_with_capacity(cap: u64) -> *mut c_void;
+    pub fn axiom_vec_f32_reserve(v: *mut c_void, cap: u64);
     pub fn axiom_vec_f32_drop(v: *mut c_void);
     pub fn axiom_vec_f32_push(v: *mut c_void, val: f64);
     pub fn axiom_vec_f32_get(v: *mut c_void, idx: u64) -> f64;
@@ -225,6 +231,8 @@ extern "C" {
 pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
     let pair = match sym {
         "axiom_vec_new" => (axiom_vec_new as *const () as usize as u64, false),
+        "axiom_vec_with_capacity" => (axiom_vec_with_capacity as *const () as usize as u64, false),
+        "axiom_vec_reserve" => (axiom_vec_reserve as *const () as usize as u64, false),
         "axiom_vec_push" => (axiom_vec_push as *const () as usize as u64, false),
         "axiom_vec_get" => (axiom_vec_get as *const () as usize as u64, false),
         "axiom_vec_set" => (axiom_vec_set as *const () as usize as u64, false),
@@ -235,6 +243,11 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_sum" => (axiom_vec_sum as *const () as usize as u64, false),
         "axiom_vec_bytes" => (axiom_vec_bytes as *const () as usize as u64, false),
         "axiom_vec_u8_new" => (axiom_vec_u8_new as *const () as usize as u64, false),
+        "axiom_vec_u8_with_capacity" => (
+            axiom_vec_u8_with_capacity as *const () as usize as u64,
+            false,
+        ),
+        "axiom_vec_u8_reserve" => (axiom_vec_u8_reserve as *const () as usize as u64, false),
         "axiom_vec_u8_drop" => (axiom_vec_u8_drop as *const () as usize as u64, false),
         "axiom_vec_u8_push" => (axiom_vec_u8_push as *const () as usize as u64, false),
         "axiom_vec_u8_get" => (axiom_vec_u8_get as *const () as usize as u64, false),
@@ -252,6 +265,11 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_u8_sum" => (axiom_vec_u8_sum as *const () as usize as u64, false),
         "axiom_vec_u8_bytes" => (axiom_vec_u8_bytes as *const () as usize as u64, false),
         "axiom_vec_f32_new" => (axiom_vec_f32_new as *const () as usize as u64, false),
+        "axiom_vec_f32_with_capacity" => (
+            axiom_vec_f32_with_capacity as *const () as usize as u64,
+            false,
+        ),
+        "axiom_vec_f32_reserve" => (axiom_vec_f32_reserve as *const () as usize as u64, false),
         "axiom_vec_f32_drop" => (axiom_vec_f32_drop as *const () as usize as u64, false),
         "axiom_vec_f32_push" => (axiom_vec_f32_push as *const () as usize as u64, false),
         "axiom_vec_f32_get" => (axiom_vec_f32_get as *const () as usize as u64, true),

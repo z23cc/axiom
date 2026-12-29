@@ -827,13 +827,58 @@ impl X86Emitter {
                 args,
                 ..
             } if method == "push" && args.len() == 1 => {
-                self.emit_x86_c_runtime_call(
-                    "axiom_vec_push",
-                    &[*rv, args[0].1],
-                    layout,
-                    false,
-                    None,
-                )?;
+                if !self.jit_mode {
+                    return Err(
+                        "`x86_64-fast` standalone cannot call runtime `axiom_vec_push` — use `--jit` or `axiom build`"
+                            .into(),
+                    );
+                }
+                let (push_addr, _) =
+                    crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_push")
+                        .ok_or_else(|| {
+                            "`x86_64` JIT does not support runtime symbol `axiom_vec_push`"
+                                .to_string()
+                        })?;
+                // Inline fast path: if len < cap { data[len++] = val; } else { axiom_vec_push(h, val) }
+                self.emit_load_val_word_r11(layout, *rv, 0); // R11 = AxVec* h
+                self.emit_load_val_word_rax(layout, args[0].1, 0); // RAX = u64 val
+                self.emit(&[0x49, 0x8b, 0x4b, 0x08]); // MOV RCX, [R11 + 8]  (len)
+                self.emit(&[0x49, 0x3b, 0x4b, 0x10]); // CMP RCX, [R11 + 16] (cap)
+                self.emit(&[0x0f, 0x83]); // JAE slow (unsigned len >= cap)
+                let j_slow = self.code.len();
+                self.emit_i32(0);
+                self.emit(&[0x49, 0x8b, 0x13]); // MOV RDX, [R11]      (data)
+                self.emit(&[0x48, 0x89, 0x04, 0xca]); // MOV [RDX + RCX*8], RAX
+                self.emit(&[0x48, 0xff, 0xc1]); // INC RCX
+                self.emit(&[0x49, 0x89, 0x4b, 0x08]); // MOV [R11 + 8], RCX  (len = len + 1)
+                let j_done = self.emit_jmp_placeholder();
+                let slow_pos = self.code.len();
+                self.patch_rel32(j_slow, slow_pos);
+                self.emit_mov_rr(7, 11); // MOV RDI, R11 (h)
+                self.emit_mov_rr(6, 0); // MOV RSI, RAX (val)
+                self.emit(&[0x49, 0xbb]); // MOV R11, imm64
+                let rt_site = self.code.len();
+                self.emit_u64(push_addr);
+                self.jit_rt_patches
+                    .push((rt_site, "axiom_vec_push".to_string()));
+                self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+                let done_pos = self.code.len();
+                self.patch_rel32(j_done, done_pos);
+            }
+            SsaOp::MethodCall {
+                receiver_val: Some(rv),
+                method,
+                args,
+                ..
+            } if method == "push_unchecked" && args.len() == 1 => {
+                // Proven-capacity 5-instruction fast path (no cap check, no slow C call!)
+                self.emit_load_val_word_r11(layout, *rv, 0); // R11 = AxVec* h
+                self.emit_load_val_word_rax(layout, args[0].1, 0); // RAX = u64 val
+                self.emit(&[0x49, 0x8b, 0x4b, 0x08]); // MOV RCX, [R11 + 8]  (len)
+                self.emit(&[0x49, 0x8b, 0x13]); // MOV RDX, [R11]      (data)
+                self.emit(&[0x48, 0x89, 0x04, 0xca]); // MOV [RDX + RCX*8], RAX
+                self.emit(&[0x48, 0xff, 0xc1]); // INC RCX
+                self.emit(&[0x49, 0x89, 0x4b, 0x08]); // MOV [R11 + 8], RCX  (len = len + 1)
             }
             SsaOp::Print { args } => {
                 for (idx, a) in args.iter().enumerate() {

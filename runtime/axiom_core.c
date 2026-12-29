@@ -210,6 +210,44 @@ void* axiom_vec_new(void) {
     return hv;
 }
 
+void* axiom_vec_with_capacity(uint64_t cap) {
+    AxVec* v = (AxVec*)axiom_vec_new();
+    if (!v || cap == 0) return v;
+    if (v->is_arena && tl_arena != NULL) {
+        uint64_t* nd = (uint64_t*)ax_arena_alloc_aligned((size_t)cap * sizeof(uint64_t), 8);
+        if (nd) {
+            v->data = nd;
+            v->cap = cap;
+        }
+    } else {
+        uint64_t* nd = (uint64_t*)malloc((size_t)cap * sizeof(uint64_t));
+        if (nd) {
+            v->data = nd;
+            v->cap = cap;
+        }
+    }
+    return v;
+}
+
+void axiom_vec_reserve(void* vp, uint64_t cap) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || cap <= v->cap) return;
+    if (v->is_arena && tl_arena != NULL) {
+        uint64_t* nd = (uint64_t*)ax_arena_alloc_aligned((size_t)cap * sizeof(uint64_t), 8);
+        if (nd) {
+            if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(uint64_t));
+            v->data = nd;
+            v->cap = cap;
+        }
+    } else {
+        uint64_t* nd = (uint64_t*)realloc(v->data, (size_t)cap * sizeof(uint64_t));
+        if (nd) {
+            v->data = nd;
+            v->cap = cap;
+        }
+    }
+}
+
 void axiom_vec_drop(void* vp) {
     AxVec* v = (AxVec*)vp;
     if (!v || v->is_arena) return;
@@ -305,6 +343,44 @@ void* axiom_vec_u8_new(void) {
     AxVecU8* hv = (AxVecU8*)calloc(1, sizeof(AxVecU8));
     if (hv) ax_mem_track_alloc();
     return hv;
+}
+
+void* axiom_vec_u8_with_capacity(uint64_t cap) {
+    AxVecU8* v = (AxVecU8*)axiom_vec_u8_new();
+    if (!v || cap == 0) return v;
+    if (v->is_arena && tl_arena != NULL) {
+        uint8_t* nd = (uint8_t*)ax_arena_alloc_aligned((size_t)cap, 8);
+        if (nd) {
+            v->data = nd;
+            v->cap = cap;
+        }
+    } else {
+        uint8_t* nd = (uint8_t*)malloc((size_t)cap);
+        if (nd) {
+            v->data = nd;
+            v->cap = cap;
+        }
+    }
+    return v;
+}
+
+void axiom_vec_u8_reserve(void* vp, uint64_t cap) {
+    AxVecU8* v = (AxVecU8*)vp;
+    if (!v || cap <= v->cap) return;
+    if (v->is_arena && tl_arena != NULL) {
+        uint8_t* nd = (uint8_t*)ax_arena_alloc_aligned((size_t)cap, 8);
+        if (nd) {
+            if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len);
+            v->data = nd;
+            v->cap = cap;
+        }
+    } else {
+        uint8_t* nd = (uint8_t*)realloc(v->data, (size_t)cap);
+        if (nd) {
+            v->data = nd;
+            v->cap = cap;
+        }
+    }
 }
 
 void axiom_vec_u8_drop(void* vp) {
@@ -406,6 +482,44 @@ void* axiom_vec_f32_new(void) {
     AxVecF32* hv = (AxVecF32*)calloc(1, sizeof(AxVecF32));
     if (hv) ax_mem_track_alloc();
     return hv;
+}
+
+void* axiom_vec_f32_with_capacity(uint64_t cap) {
+    AxVecF32* v = (AxVecF32*)axiom_vec_f32_new();
+    if (!v || cap == 0) return v;
+    if (v->is_arena && tl_arena != NULL) {
+        float* nd = (float*)ax_arena_alloc_aligned((size_t)cap * sizeof(float), 8);
+        if (nd) {
+            v->data = nd;
+            v->cap = cap;
+        }
+    } else {
+        float* nd = (float*)malloc((size_t)cap * sizeof(float));
+        if (nd) {
+            v->data = nd;
+            v->cap = cap;
+        }
+    }
+    return v;
+}
+
+void axiom_vec_f32_reserve(void* vp, uint64_t cap) {
+    AxVecF32* v = (AxVecF32*)vp;
+    if (!v || cap <= v->cap) return;
+    if (v->is_arena && tl_arena != NULL) {
+        float* nd = (float*)ax_arena_alloc_aligned((size_t)cap * sizeof(float), 8);
+        if (nd) {
+            if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(float));
+            v->data = nd;
+            v->cap = cap;
+        }
+    } else {
+        float* nd = (float*)realloc(v->data, (size_t)cap * sizeof(float));
+        if (nd) {
+            v->data = nd;
+            v->cap = cap;
+        }
+    }
 }
 
 void axiom_vec_f32_drop(void* vp) {

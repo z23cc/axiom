@@ -407,15 +407,24 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
             ..
         } => {
             let static_owned = !ip.interpreter
-                && ((method == "new"
+                && ((matches!(method.as_str(), "new" | "with_capacity")
                     && (matches!(receiver.as_str(), "Vec" | "Map" | "StrMap" | "Channel")
                         || receiver.starts_with("Vec<")
                         || receiver.starts_with("Map<")
                         || receiver.starts_with("Channel<")))
                     || matches!(
                         (receiver.as_str(), method.as_str()),
-                        ("Vec", "new_f64" | "new_str")
-                            | ("Map", "new_str")
+                        (
+                            "Vec",
+                            "new_f64"
+                                | "new_str"
+                                | "new_u8"
+                                | "new_f32"
+                                | "with_capacity_f64"
+                                | "with_capacity_str"
+                                | "with_capacity_u8"
+                                | "with_capacity_f32"
+                        ) | ("Map", "new_str")
                             | ("Tensor", "zeros" | "fill" | "arange" | "load_gguf")
                     )
                     || matches!(

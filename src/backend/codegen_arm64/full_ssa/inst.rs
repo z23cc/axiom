@@ -773,13 +773,59 @@ impl Arm64Emitter {
                 args,
                 ..
             } if method == "push" && args.len() == 1 => {
-                self.emit_arm64_c_runtime_call(
-                    "axiom_vec_push",
-                    &[*rv, args[0].1],
-                    layout,
-                    false,
-                    None,
-                )?;
+                if !self.jit_mode {
+                    return Err(
+                        "`--fast` standalone ARM64 cannot call runtime `axiom_vec_push` — use `--jit` or `axiom build`"
+                            .into(),
+                    );
+                }
+                let (push_addr, _) =
+                    crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_push")
+                        .ok_or_else(|| {
+                            "`--jit` ARM64 does not support runtime symbol `axiom_vec_push`"
+                                .to_string()
+                        })?;
+                // Inline 8-instruction fast path: if len < cap { data[len++] = val; } else { axiom_vec_push(h, val) }
+                // Eliminates millions of C FFI calls when pushing into pre-allocated / growing `Vec`s & SoA columns.
+                self.emit_load_val_word(layout, *rv, 0, 9); // X9  = AxVec* h
+                self.emit_load_val_word(layout, args[0].1, 0, 10); // X10 = u64 val
+                self.emit(0xf940_052b); // LDR X11, [X9, #8]  (len)
+                self.emit(0xf940_092c); // LDR X12, [X9, #16] (cap)
+                self.emit(enc_cmp_reg(11, 12)); // CMP X11, X12
+                let j_slow = self.emit(0); // B.HS slow
+                self.emit(0xf940_012d); // LDR X13, [X9]      (data)
+                self.emit(0xf82b_79aa); // STR X10, [X13, X11, LSL #3]
+                self.emit(0x9100_056b); // ADD X11, X11, #1
+                self.emit(0xf900_052b); // STR X11, [X9, #8]  (len = len + 1)
+                let j_done = self.emit(0); // B done
+                let slow_pos = self.words.len();
+                self.words[j_slow] = enc_b_cond(j_slow, slow_pos, COND_HS);
+                self.emit(enc_mov_reg(0, 9)); // X0 = h
+                self.emit(enc_mov_reg(1, 10)); // X1 = val
+                let rt_site = self.words.len();
+                for w in encode_imm64_fixed4(16, push_addr) {
+                    self.emit(w);
+                }
+                self.jit_rt_patches
+                    .push((rt_site, "axiom_vec_push".to_string()));
+                self.emit(0xd63f_0200); // BLR X16
+                let done_pos = self.words.len();
+                self.words[j_done] = enc_b(j_done, done_pos);
+            }
+            SsaOp::MethodCall {
+                receiver_val: Some(rv),
+                method,
+                args,
+                ..
+            } if method == "push_unchecked" && args.len() == 1 => {
+                // Proven-capacity 5-instruction fast path (no cap check, no slow C call!)
+                self.emit_load_val_word(layout, *rv, 0, 9); // X9  = AxVec* h
+                self.emit_load_val_word(layout, args[0].1, 0, 10); // X10 = u64 val
+                self.emit(0xf940_052b); // LDR X11, [X9, #8]  (len)
+                self.emit(0xf940_012d); // LDR X13, [X9]      (data)
+                self.emit(0xf82b_79aa); // STR X10, [X13, X11, LSL #3]
+                self.emit(0x9100_056b); // ADD X11, X11, #1
+                self.emit(0xf900_052b); // STR X11, [X9, #8]  (len = len + 1)
             }
             SsaOp::Print { args } => {
                 for (idx, a) in args.iter().enumerate() {

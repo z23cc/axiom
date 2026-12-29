@@ -185,7 +185,7 @@ struct Particle {{
 }}
 fn bench() -> u64 {{
     let n: u64 = {n};
-    let mut pts: Vec<Particle> = Vec<Particle>.new();
+    let mut pts: Vec<Particle> = Vec<Particle>.with_capacity(n);
     let mut i: u64 = 0;
     while i < n {{
         pts.push(Particle {{
@@ -204,7 +204,7 @@ fn bench() -> u64 {{
     let mut p: u64 = 0;
     while p < {passes} {{
         for pt in pts {{
-            acc = acc + pt.x + pt.vx * 0.5;
+            acc += pt.x + pt.vx * 0.5;
         }}
         p = p + 1;
     }}
@@ -348,7 +348,7 @@ fn sum_proven(v: Vec, n: u64) -> u64
 }}
 fn bench() -> u64 {{
     let n: u64 = {n};
-    let mut v: Vec = Vec.new();
+    let mut v: Vec = Vec.with_capacity(n);
     let mut i: u64 = 0;
     while i < n {{
         v.push((i * 7 + 3) & 1023);
@@ -464,7 +464,7 @@ print(f"ARENA {{total}} {{us}}")
             r#"module arena_fused_iter
 fn bench() -> u64 {{
     let n: u64 = {n};
-    let mut v: Vec = Vec.new();
+    let mut v: Vec = Vec.with_capacity(n);
     let mut i: u64 = 0;
     while i < n {{
         v.push((i * 5 + 1) & 1023);

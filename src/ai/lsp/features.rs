@@ -276,11 +276,11 @@ pub(super) fn infer_inlay_expr_ty(m: &Module, e: &crate::ast::Expr) -> Option<St
         Expr::MethodCall {
             receiver, method, ..
         } => match (receiver.as_str(), method.as_str()) {
-            ("Vec", "new") => Some("Vec".into()),
-            ("Vec", "new_f64") => Some("Vec<f64>".into()),
-            ("Vec", "new_str") => Some("Vec<str>".into()),
-            ("Vec", "new_u8") => Some("Vec<u8>".into()),
-            ("Vec", "new_f32") => Some("Vec<f32>".into()),
+            ("Vec", "new" | "with_capacity") => Some("Vec".into()),
+            ("Vec", "new_f64" | "with_capacity_f64") => Some("Vec<f64>".into()),
+            ("Vec", "new_str" | "with_capacity_str") => Some("Vec<str>".into()),
+            ("Vec", "new_u8" | "with_capacity_u8") => Some("Vec<u8>".into()),
+            ("Vec", "new_f32" | "with_capacity_f32") => Some("Vec<f32>".into()),
             ("Map", "new") => Some("Map".into()),
             ("Map", "new_str") | ("StrMap", "new") => Some("StrMap".into()),
             ("Bytes", "new" | "from_str") => Some("Bytes".into()),

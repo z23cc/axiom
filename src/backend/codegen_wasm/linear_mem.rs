@@ -127,7 +127,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     method,
                     args,
                     ..
-                } if method == "push" && args.len() == 1 => {
+                } if matches!(method.as_str(), "push" | "push_unchecked") && args.len() == 1 => {
                     needs_heap = true;
                 }
                 SsaOp::RuntimeCall { callee, args } => match callee.as_str() {
@@ -792,7 +792,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     method,
                     args,
                     ..
-                } if method == "push" && args.len() == 1 => {
+                } if matches!(method.as_str(), "push" | "push_unchecked") && args.len() == 1 => {
                     has_result = false;
                     let v = args[0].1;
                     let vty = val_tys.get(&v)?;

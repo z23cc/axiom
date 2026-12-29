@@ -87,6 +87,7 @@ impl SsaFn {
             self.run_gvn();
             self.run_licm();
             self.run_ssa_bounds_elision();
+            self.run_proven_capacity_push_elision();
             self.run_copy_prop_and_dce();
             let after = (
                 self.stats.constants_folded,
@@ -126,6 +127,7 @@ impl SsaFn {
             if self.blocks.len() > 1 {
                 self.run_licm();
                 self.run_ssa_bounds_elision();
+                self.run_proven_capacity_push_elision();
                 self.if_convert_diamonds();
             }
             self.run_copy_prop_and_dce();
@@ -740,7 +742,7 @@ impl SsaFn {
                         ..
                     } = &inst.op
                     {
-                        if matches!(method.as_str(), "push" | "pop") {
+                        if matches!(method.as_str(), "push" | "push_unchecked" | "pop") {
                             resized_vecs.insert(receiver_name.clone());
                         }
                     }
@@ -897,15 +899,20 @@ impl SsaFn {
                         receiver_val,
                         method,
                         ..
-                    } if matches!(method.as_str(), "push" | "pop")
-                        && (receiver_name == &vname || *receiver_val == Some(len_vec_val)) =>
+                    } if matches!(
+                        method.as_str(),
+                        "push" | "push_unchecked" | "pop" | "reserve"
+                    ) && (receiver_name == &vname || *receiver_val == Some(len_vec_val)) =>
                     {
                         true
                     }
                     SsaOp::RuntimeCall { callee, args }
                         if matches!(
                             callee.as_str(),
-                            "axiom_vec_push" | "axiom_vec_pop" | "axiom_vec_drop"
+                            "axiom_vec_push"
+                                | "axiom_vec_pop"
+                                | "axiom_vec_reserve"
+                                | "axiom_vec_drop"
                         ) && (self.is_full_ssa
                             || args.iter().any(|(_, v)| *v == len_vec_val)) =>
                     {
@@ -951,6 +958,275 @@ impl SsaFn {
                         }
                         _ => {}
                     }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // PASS 4b: PROVEN-CAPACITY `Vec.push` ELISION (`with_capacity(n)` + `0..n`)
+    // ========================================================================
+
+    /// Prove at compile time that `v.push(x)` inside a `0..limit` counting loop cannot exceed
+    /// `v`'s pre-allocated capacity (`Vec.with_capacity(limit)`), rewriting `push` -> `push_unchecked`.
+    /// This eliminates the per-push grow branch & C runtime call so LLVM hoists `data`/`len`
+    /// out of the loop and auto-vectorizes initialization loops identically to raw C `v[i] = ...`.
+    pub fn run_proven_capacity_push_elision(&mut self) {
+        if self.blocks.len() <= 1 {
+            return;
+        }
+        if self.idom.len() != self.blocks.len() {
+            self.rebuild_cfg_edges();
+            self.compute_dominators();
+        }
+        let loops = self.detect_natural_loops();
+        if loops.is_empty() {
+            return;
+        }
+        let all_loop_headers: BTreeSet<BlockId> = loops.iter().map(|&(_, h, _)| h).collect();
+
+        let mut def_ops: HashMap<ValueId, SsaOp> = HashMap::new();
+        let mut vec_cap_defs: HashMap<ValueId, (BlockId, usize, ValueId)> = HashMap::new();
+        for bb in &self.blocks {
+            for (idx, inst) in bb.insts.iter().enumerate() {
+                def_ops.insert(inst.id, inst.op.clone());
+                match &inst.op {
+                    SsaOp::MethodCall {
+                        receiver_val: None,
+                        receiver_name,
+                        method,
+                        args,
+                        ..
+                    } if receiver_name == "Vec"
+                        && matches!(method.as_str(), "with_capacity" | "with_capacity_f64")
+                        && args.len() == 1 =>
+                    {
+                        vec_cap_defs.insert(inst.id, (bb.id, idx, args[0].1));
+                    }
+                    SsaOp::RuntimeCall { callee, args }
+                        if callee == "axiom_vec_with_capacity" && args.len() == 1 =>
+                    {
+                        vec_cap_defs.insert(inst.id, (bb.id, idx, args[0].1));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if vec_cap_defs.is_empty() {
+            return;
+        }
+
+        let peel = |mut v: ValueId| -> ValueId {
+            for _ in 0..8 {
+                match def_ops.get(&v) {
+                    Some(SsaOp::Copy(inner)) | Some(SsaOp::Coerce { val: inner, .. }) => {
+                        v = *inner;
+                    }
+                    _ => break,
+                }
+            }
+            v
+        };
+        let const_int = |v: ValueId| -> Option<i128> {
+            match def_ops.get(&peel(v)) {
+                Some(SsaOp::ConstInt(c)) => Some(*c),
+                _ => None,
+            }
+        };
+        let same_bound = |a: ValueId, b: ValueId| -> bool {
+            peel(a) == peel(b)
+                || matches!((const_int(a), const_int(b)), (Some(ca), Some(cb)) if ca == cb)
+        };
+
+        let is_mutating_or_escaping_use = |op: &SsaOp, v: ValueId| -> bool {
+            match op {
+                SsaOp::VecLen { .. } | SsaOp::VecGet { .. } | SsaOp::VecSet { .. } => false,
+                SsaOp::MethodCall {
+                    receiver_val: Some(rv),
+                    method,
+                    args,
+                    ..
+                } if *rv == v && !args.iter().any(|(_, a)| *a == v) => !matches!(
+                    method.as_str(),
+                    "len" | "get" | "get_unchecked" | "set" | "set_unchecked" | "sum" | "__drop"
+                ),
+                SsaOp::RuntimeCall { callee, args } if args.len() == 1 && args[0].1 == v => {
+                    !matches!(
+                        callee.as_str(),
+                        "axiom_vec_len"
+                            | "axiom_vec_sum"
+                            | "axiom_vec_sum_f64"
+                            | "axiom_vec_bytes"
+                            | "axiom_vec_drop"
+                    )
+                }
+                _ => op.operands().contains(&v),
+            }
+        };
+
+        let mut to_rewrite: Vec<(BlockId, usize)> = Vec::new();
+
+        for (li, &(_preheader, header, ref loop_blocks)) in loops.iter().enumerate() {
+            // Require single backedge and no nested inner loops inside `loop_blocks`.
+            let backedge_count = self.blocks[header]
+                .preds
+                .iter()
+                .filter(|p| loop_blocks.contains(p))
+                .count();
+            if backedge_count != 1 {
+                continue;
+            }
+            if loop_blocks
+                .iter()
+                .any(|&b| b != header && all_loop_headers.contains(&b))
+            {
+                continue;
+            }
+
+            // Header must branch on `iv < limit` with `then_bb` inside loop and `else_bb` outside.
+            let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = self.blocks[header].term
+            else {
+                continue;
+            };
+            if !loop_blocks.contains(&then_bb) || loop_blocks.contains(&else_bb) {
+                continue;
+            }
+            let Some(SsaOp::BinOp {
+                op: BinOp::Lt,
+                lhs,
+                rhs,
+            }) = def_ops.get(&cond)
+            else {
+                continue;
+            };
+            let limit = *rhs;
+
+            // Verify `lhs` is a header phi starting at 0 and incrementing by +1 on the backedge.
+            let is_zero_to_limit_iv = self.blocks[header].phis.iter().any(|phi| {
+                if phi.id != *lhs {
+                    return false;
+                }
+                let mut has_zero = false;
+                let mut has_step1 = false;
+                for &(pred, v) in &phi.incoming {
+                    if !loop_blocks.contains(&pred) {
+                        if const_int(v) == Some(0) {
+                            has_zero = true;
+                        }
+                    } else if let Some(SsaOp::BinOp {
+                        op: BinOp::Add | BinOp::WrapAdd,
+                        lhs: a,
+                        rhs: b,
+                    }) = def_ops.get(&peel(v))
+                    {
+                        if (peel(*a) == phi.id && const_int(*b) == Some(1))
+                            || (peel(*b) == phi.id && const_int(*a) == Some(1))
+                        {
+                            has_step1 = true;
+                        }
+                    }
+                }
+                has_zero && has_step1
+            });
+            if !is_zero_to_limit_iv {
+                continue;
+            }
+
+            // Collect all `push` instructions inside `loop_blocks` grouped by receiver Vec ValueId.
+            let mut loop_pushes: HashMap<ValueId, Vec<(BlockId, usize)>> = HashMap::new();
+            for &lb in loop_blocks {
+                for (idx, inst) in self.blocks[lb].insts.iter().enumerate() {
+                    if let SsaOp::MethodCall {
+                        receiver_val: Some(rv),
+                        method,
+                        args,
+                        ..
+                    } = &inst.op
+                    {
+                        if method == "push" && args.len() == 1 {
+                            loop_pushes.entry(*rv).or_default().push((lb, idx));
+                        }
+                    }
+                }
+            }
+
+            for (vec_v, sites) in loop_pushes {
+                // Exactly one push to `vec_v` per loop iteration.
+                if sites.len() != 1 {
+                    continue;
+                }
+                let Some(&(def_bb, def_idx, cap_val)) = vec_cap_defs.get(&vec_v) else {
+                    continue;
+                };
+                if !same_bound(cap_val, limit) {
+                    continue;
+                }
+                if loop_blocks.contains(&def_bb) || !self.dominates(def_bb, header) {
+                    continue;
+                }
+                // Every enclosing outer loop containing `header` must also contain `def_bb`
+                // so `with_capacity(limit)` runs fresh before every execution of this loop!
+                let same_outer_loops = loops.iter().enumerate().all(|(oi, (_, _, ob))| {
+                    oi == li || !ob.contains(&header) || ob.contains(&def_bb)
+                });
+                if !same_outer_loops {
+                    continue;
+                }
+
+                // Inside `loop_blocks`: no other mutating or escaping uses of `vec_v`.
+                let (push_bb, push_idx) = sites[0];
+                let bad_in_loop = loop_blocks.iter().any(|&lb| {
+                    self.blocks[lb].insts.iter().enumerate().any(|(ii, inst)| {
+                        !(lb == push_bb && ii == push_idx)
+                            && is_mutating_or_escaping_use(&inst.op, vec_v)
+                    })
+                });
+                if bad_in_loop {
+                    continue;
+                }
+
+                // Check all blocks on paths from `def_bb` to `header` (excluding `loop_blocks`):
+                // `vec_v` must remain empty & unescaped before entering `header`.
+                let mut pre_blocks: BTreeSet<BlockId> = BTreeSet::new();
+                let mut work: Vec<BlockId> = self.blocks[header]
+                    .preds
+                    .iter()
+                    .copied()
+                    .filter(|p| !loop_blocks.contains(p))
+                    .collect();
+                while let Some(cur) = work.pop() {
+                    if !pre_blocks.insert(cur) || cur == def_bb {
+                        continue;
+                    }
+                    for &p in &self.blocks[cur].preds {
+                        if !loop_blocks.contains(&p) {
+                            work.push(p);
+                        }
+                    }
+                }
+                let bad_before_loop = pre_blocks.iter().any(|&pb| {
+                    let start = if pb == def_bb { def_idx + 1 } else { 0 };
+                    self.blocks[pb].insts[start..]
+                        .iter()
+                        .any(|inst| is_mutating_or_escaping_use(&inst.op, vec_v))
+                });
+                if bad_before_loop {
+                    continue;
+                }
+
+                to_rewrite.push((push_bb, push_idx));
+            }
+        }
+
+        for (bb_id, idx) in to_rewrite {
+            if let SsaOp::MethodCall { method, .. } = &mut self.blocks[bb_id].insts[idx].op {
+                if method == "push" {
+                    *method = "push_unchecked".into();
+                    self.stats.bounds_elided += 1;
                 }
             }
         }

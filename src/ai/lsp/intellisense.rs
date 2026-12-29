@@ -24,10 +24,12 @@ pub(super) fn stdlib_member_completions(recv: &str) -> Vec<(&'static str, u8, &'
     match recv {
         "Vec" => vec![
             ("new", 2, "fn Vec.new() -> Vec"),
+            ("with_capacity", 2, "fn Vec.with_capacity(cap: u64) -> Vec"),
             ("new_f64", 2, "fn Vec.new_f64() -> Vec<f64>"),
             ("new_str", 2, "fn Vec.new_str() -> Vec<str>"),
             ("new_u8", 2, "fn Vec.new_u8() -> Vec<u8>"),
             ("new_f32", 2, "fn Vec.new_f32() -> Vec<f32>"),
+            ("reserve", 2, "fn reserve(mut self, cap: u64)"),
             ("push", 2, "fn push(mut self, val)"),
             ("pop", 2, "fn pop(mut self) -> u64"),
             ("get", 2, "fn get(self, idx: u64)"),

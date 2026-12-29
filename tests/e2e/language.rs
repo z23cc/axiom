@@ -2477,3 +2477,289 @@ fn wave8_c3_cross_language_benchmark_arena_checksum_verified() {
         "invalid arena JSON: {js}"
     );
 }
+
+#[test]
+fn wave9_vec_with_capacity_reserve_soa_prealloc_and_inline_push() {
+    let src = r#"
+module wave9_prealloc
+
+struct Particle {
+    id: u64,
+    x: f64,
+    vx: f64,
+    flags: u8,
+    weight: f32,
+}
+
+fn sum_prealloc_proven(n: u64) -> u64
+    requires { n <= 10000 }
+{
+    let mut v: Vec = Vec.with_capacity(n);
+    let mut i: u64 = 0;
+    while i < n
+        invariant { i <= n && v.len() == i }
+        decreases { n - i }
+    {
+        v.push(i * 3 + 1);
+        i = i + 1;
+    }
+    v.reserve(n + 16);
+    let mut acc: u64 = 0;
+    let mut k: u64 = 0;
+    while k < n
+        invariant { k <= n }
+        decreases { n - k }
+    {
+        acc = acc +% v.get(k);
+        k = k + 1;
+    }
+    acc
+}
+
+fn test_all_containers() -> u64 {
+    // 1. Pre-allocated u64 Vec + Z3 proven sum
+    let s_u64: u64 = sum_prealloc_proven(200);
+
+    // 2. Pre-allocated Vec<f64> + reserve
+    let mut vf: Vec<f64> = Vec<f64>.with_capacity(32);
+    vf.reserve(64);
+    let mut j: u64 = 0;
+    while j < 50 {
+        vf.push(1.5);
+        j = j + 1;
+    }
+    let fsum_ok: u64 = if vf.sum() > 74.9 && vf.sum() < 75.1 { 1 } else { 0 };
+
+    // 3. Packed Vec<u8> & Vec<f32> with_capacity + reserve
+    let mut vu8: Vec<u8> = Vec<u8>.with_capacity(128);
+    vu8.reserve(256);
+    let mut b: u64 = 0;
+    while b < 100 {
+        vu8.push((b & 255));
+        b = b + 1;
+    }
+    let u8_ok: u64 = if vu8.bytes() == 100 && vu8.sum() == 4950 { 1 } else { 0 };
+
+    let mut vf32: Vec<f32> = Vec<f32>.with_capacity(64);
+    vf32.reserve(128);
+    let mut m: u64 = 0;
+    while m < 80 {
+        vf32.push(2.0);
+        m = m + 1;
+    }
+    let f32_ok: u64 = if vf32.bytes() == 320 && vf32.sum() > 159.9 && vf32.sum() < 160.1 { 1 } else { 0 };
+
+    // 4. Auto-SoA Vec<Particle>.with_capacity(n) + pts.reserve(n * 2) across all 5 heterogeneous columns!
+    let mut pts: Vec<Particle> = Vec<Particle>.with_capacity(100);
+    pts.reserve(200);
+    let mut p: u64 = 0;
+    while p < 150 {
+        pts.push(Particle { id: p, x: 2.0, vx: 1.0, flags: 3, weight: 0.5 });
+        p = p + 1;
+    }
+    let mut p_acc: f64 = 0.0;
+    let mut p_flags: u64 = 0;
+    for pt in pts {
+        p_acc += pt.x + pt.vx * 0.5;
+        p_flags = p_flags +% pt.flags;
+    }
+    // 150 * 2.5 = 375.0, 150 * 3 = 450
+    let soa_ok: u64 = if p_acc > 374.9 && p_acc < 375.1 && p_flags == 450 { 1 } else { 0 };
+
+    s_u64 + fsum_ok * 1000000 + u8_ok * 10000000 + f32_ok * 100000000 + soa_ok * 1000000000
+}
+
+fn main() -> u64 {
+    let base: u64 = Mem.live_allocs();
+    let res: u64 = test_all_containers();
+    let after: u64 = Mem.live_allocs();
+    let leaked: u64 = if after > base { after - base } else { 0 };
+    res + leaked * 10000000000
+}
+"#;
+    // Expected s_u64 = sum_{i=0..199} (3i + 1) = 3 * 199 * 200 / 2 + 200 = 59700 + 200 = 59900
+    // All 4 ok flags = 1, leaked = 0 => 1_111_059_900
+    let expected: u64 = 1_111_059_900;
+
+    let m = parse_module(src).expect("parse wave9 module");
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "check errors: {:?}", chk.diagnostics);
+
+    // Z3 SMT proof must prove `sum_prealloc_proven` (requires + invariant + reserve preserves len!)
+    let vrep = axiom::smt::verify_module(&m);
+    let proven: std::collections::BTreeSet<String> = vrep
+        .iter()
+        .filter(|f| f.status == VerifyStatus::Proven)
+        .map(|f| f.fn_name.clone())
+        .collect();
+    assert!(
+        proven.contains("sum_prealloc_proven"),
+        "expected sum_prealloc_proven to be Z3 Proven, got: {:?}",
+        vrep
+    );
+
+    // 1. Interpreter parity
+    let mut interp = Interpreter::new(&m, 0);
+    let interp_val = interp.call_fn("main", &mut []).expect("interpreter wave9");
+    assert_eq!(interp_val, Value::U64(expected), "interpreter mismatch");
+
+    // 2. LLVM IR check (`noalias` allocators + pre-allocation + inline packed push) + native execution (0 leaks!)
+    let (ir, _, _, _) = emit_llvm_ir(&m, &proven).expect("emit llvm ir wave9");
+    assert!(
+        ir.contains("declare noalias ptr @axiom_vec_with_capacity(i64)"),
+        "expected noalias @axiom_vec_with_capacity in LLVM IR"
+    );
+    assert!(
+        ir.contains("call ptr @axiom_vec_with_capacity(i64"),
+        "expected call to @axiom_vec_with_capacity in LLVM IR"
+    );
+    assert!(
+        ir.contains("call ptr @axiom_vec_u8_with_capacity(i64"),
+        "expected call to @axiom_vec_u8_with_capacity in LLVM IR"
+    );
+    assert!(
+        ir.contains("call ptr @axiom_vec_f32_with_capacity(i64"),
+        "expected call to @axiom_vec_f32_with_capacity in LLVM IR"
+    );
+    assert!(
+        ir.contains("vu8push_fast") && ir.contains("vf32push_fast"),
+        "expected inline packed fast-path push in LLVM IR"
+    );
+    assert!(
+        ir.contains("!tbaa !9") && ir.contains("!tbaa !10"),
+        "expected AxVecHeader/AxVecElem TBAA metadata in LLVM IR"
+    );
+    // Verify proven-capacity `push_unchecked` elided the grow branch in `sum_prealloc_proven`!
+    let sp_start = ir
+        .find("define i64 @axiom_fn_sum_prealloc_proven")
+        .expect("missing sum_prealloc_proven in LLVM IR");
+    let sp_end = ir[sp_start..]
+        .find("\n}\n")
+        .map(|off| sp_start + off)
+        .unwrap_or(ir.len());
+    let sp_ir = &ir[sp_start..sp_end];
+    assert!(
+        !sp_ir.contains("vpush_grow"),
+        "expected proven-capacity push_unchecked to elide vpush_grow in sum_prealloc_proven:\n{sp_ir}"
+    );
+    let out_dir = std::env::temp_dir().join(format!("axiom_wave9_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let build = compile_to_native(&m, &proven, &out_dir, true).expect("llvm compile wave9");
+    let out = std::process::Command::new(&build.bin_path)
+        .output()
+        .expect("run native wave9");
+    assert!(
+        out.status.success(),
+        "native wave9 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let native_val = stdout
+        .split_whitespace()
+        .last()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("unexpected native stdout: {stdout:?}"));
+    assert_eq!(
+        native_val, expected,
+        "native LLVM result mismatch (or memory leak detected! stdout={stdout:?})"
+    );
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    // 3. ARM64 & x86_64 JIT compilation & execution (validates inline 8-instruction fast-path Vec.push!)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let jit = axiom::backend::codegen_arm64::jit_run_arm64_with_proofs(&m, &proven)
+            .expect("ARM64 JIT wave9 failed");
+        assert_eq!(
+            jit.value,
+            axiom::codegen_arm64::JitValue::U64(expected),
+            "ARM64 JIT wave9 mismatch (or leak!)"
+        );
+    }
+    let x86_art =
+        axiom::backend::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&m, &proven)
+            .expect("x86_64 JIT codegen wave9 failed");
+    assert!(!x86_art.bytes.is_empty());
+
+    // 4. Strict IEEE-754 bit-exact `VecAxpyReduce` (NEON/SSE2 4-wide lane compute + exact left-to-right acc)
+    let axpy_src = r#"
+module wave9_axpy_reduce
+struct Body { x: f64, vx: f64, mass: f64 }
+fn run_exact() -> f64 {
+    let n: u64 = 131; // non-multiple of 4 to exercise both NEON/SSE2 main loop + scalar tail
+    let mut bs: Vec<Body> = Vec<Body>.with_capacity(n);
+    let mut i: u64 = 0;
+    while i < n {
+        let fi: f64 = i * 0.1 + 0.3;
+        let fv: f64 = (i % 7) * 0.17 - 0.11;
+        bs.push(Body { x: fi, vx: fv, mass: 1.0 });
+        i = i + 1;
+    }
+    let mut acc: f64 = 0.0;
+    for b in bs {
+        acc += b.x + b.vx * 0.37;
+    }
+    acc
+}
+fn main() -> f64 { run_exact() }
+"#;
+    let am = parse_module(axpy_src).expect("parse wave9_axpy_reduce");
+    let achk = axiom::check::check_module(&am);
+    assert!(
+        !achk.has_errors(),
+        "axpy check errors: {:?}",
+        achk.diagnostics
+    );
+    let mut ainterp = Interpreter::new(&am, 0);
+    let Value::F64(interp_f64) = ainterp.call_fn("main", &mut []).expect("interp axpy") else {
+        panic!("expected F64 from axpy interpreter");
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let empty = std::collections::BTreeSet::new();
+        let ajit = axiom::backend::codegen_arm64::jit_run_arm64_with_proofs(&am, &empty)
+            .expect("ARM64 JIT axpy failed");
+        assert!(
+            ajit.simd_loops_vectorized >= 1,
+            "expected strict IEEE-754 VecAxpyReduce SIMD loop to fire, got simd_loops_vectorized={}",
+            ajit.simd_loops_vectorized
+        );
+        let axiom::codegen_arm64::JitValue::F64(jit_f64) = ajit.value else {
+            panic!("expected F64 from ARM64 JIT axpy");
+        };
+        assert_eq!(
+            jit_f64.to_bits(),
+            interp_f64.to_bits(),
+            "VecAxpyReduce MUST be 100% IEEE-754 bit-exact! jit={jit_f64} interp={interp_f64}"
+        );
+    }
+    let empty_set = std::collections::BTreeSet::new();
+    let ax86 =
+        axiom::backend::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&am, &empty_set)
+            .expect("x86_64 JIT axpy failed");
+    assert!(
+        ax86.simd_loops_vectorized >= 1,
+        "expected x86_64 SSE2 VecAxpyReduce SIMD loop to fire, got {}",
+        ax86.simd_loops_vectorized
+    );
+
+    // 5. Mutability check: calling `.reserve()` on immutable Vec must be rejected!
+    let bad_src = r#"
+module bad_reserve
+fn main() -> u64 {
+    let v: Vec = Vec.with_capacity(10);
+    v.reserve(20);
+    v.len()
+}
+"#;
+    let bad_m = parse_module(bad_src).expect("parse bad_reserve");
+    let bad_chk = axiom::check::check_module(&bad_m);
+    assert!(
+        bad_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "IMMUTABLE_MUTATION"),
+        "expected IMMUTABLE_MUTATION for reserve on immutable Vec, got: {:?}",
+        bad_chk.diagnostics
+    );
+}

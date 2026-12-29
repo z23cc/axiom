@@ -108,7 +108,8 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
                     args.len(),
                 ) {
                     (false, "Vec", "new" | "new_f64", 0)
-                    | (true, _, "push", 1)
+                    | (false, "Vec", "with_capacity" | "with_capacity_f64", 1)
+                    | (true, _, "push" | "push_unchecked" | "reserve", 1)
                     | (true, _, "pop" | "sum" | "__drop", 0) => {}
                     _ => return false,
                 },
@@ -787,8 +788,41 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                     if let Some(dst) = dst_opt {
                         store_gpr(words, dst, 0);
                     }
+                } else if receiver_val.is_none()
+                    && receiver_name == "Vec"
+                    && matches!(method.as_str(), "with_capacity" | "with_capacity_f64")
+                    && args.len() == 1
+                {
+                    let rcap = mat_gpr(words, args[0].1, 0)?;
+                    if rcap != 0 {
+                        words.push(enc_mov_reg(0, rcap));
+                    }
+                    let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
+                        "axiom_vec_with_capacity",
+                    )?;
+                    emit_imm64_reg(words, 16, addr);
+                    words.push(enc_blr(16));
+                    if let Some(dst) = dst_opt {
+                        store_gpr(words, dst, 0);
+                    }
                 } else if let Some(v_id) = receiver_val {
                     match method.as_str() {
+                        "reserve" if args.len() == 1 => {
+                            let rv = mat_gpr(words, *v_id, 15)?;
+                            let rcap = mat_gpr(words, args[0].1, 1)?;
+                            let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
+                                "axiom_vec_reserve",
+                            )?;
+                            if rv != 15 {
+                                words.push(enc_mov_reg(15, rv));
+                            }
+                            if rcap != 1 {
+                                words.push(enc_mov_reg(1, rcap));
+                            }
+                            words.push(enc_mov_reg(0, 15));
+                            emit_imm64_reg(words, 16, addr);
+                            words.push(enc_blr(16));
+                        }
                         "push" if args.len() == 1 => {
                             let rv = mat_gpr(words, *v_id, 15)?;
                             let av = args[0].1;
@@ -826,6 +860,22 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                             words.push(enc_blr(16));
                             let done_pos = words.len();
                             words[j_done] = enc_b(j_done, done_pos);
+                        }
+                        "push_unchecked" if args.len() == 1 => {
+                            let rv = mat_gpr(words, *v_id, 15)?;
+                            let av = args[0].1;
+                            let rval = if val_types.get(&av) == Some(&SsaType::F64) {
+                                let d = mat_fpr(words, av, 5, 16)?;
+                                words.push(enc_fmov_x_from_d(1, d));
+                                1
+                            } else {
+                                mat_gpr(words, av, 1)?
+                            };
+                            words.push(enc_ldr_x_uoff(16, rv, 1)); // X16 = len
+                            words.push(enc_ldr_x_uoff(17, rv, 0)); // X17 = data
+                            words.push(enc_str_x_reg_lsl3(rval, 17, 16)); // data[len] = val
+                            words.push(enc_add_imm(16, 16, 1)); // len + 1
+                            words.push(enc_str_x_uoff(16, rv, 1)); // vec->len = len + 1
                         }
                         "pop" | "sum" | "__drop" => {
                             let sym = match (method.as_str(), &inst.ty) {

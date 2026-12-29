@@ -110,7 +110,7 @@ pub fn emit_llvm_ir_with_debug(
         current_fn_proven: false,
         ssa_opt_stats: OptStats::default(),
         debug_info: debug_source.is_some(),
-        dbg_next_md: 6,
+        dbg_next_md: 11,
         dbg_metadata: String::new(),
     };
 
@@ -305,8 +305,10 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_rand_next_u64()\n");
     header.push_str("declare ptr @axiom_fs_read_text(ptr)\n");
     header.push_str("declare i64 @axiom_fs_write_text(ptr, ptr)\n");
-    header.push_str("declare ptr @axiom_vec_new()\n");
-    header.push_str("declare void @axiom_vec_push(ptr, i64)\n");
+    header.push_str("declare noalias ptr @axiom_vec_new()\n");
+    header.push_str("declare noalias ptr @axiom_vec_with_capacity(i64)\n");
+    header.push_str("declare void @axiom_vec_reserve(ptr, i64)\n");
+    header.push_str("declare void @axiom_vec_push(ptr, i64) cold\n");
     header.push_str("declare i64 @axiom_vec_get(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_set(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_vec_get_unchecked(ptr, i64)\n");
@@ -315,9 +317,11 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_vec_pop(ptr)\n");
     header.push_str("declare i64 @axiom_vec_sum(ptr)\n");
     header.push_str("declare i64 @axiom_vec_bytes(ptr)\n");
-    header.push_str("declare ptr @axiom_vec_u8_new()\n");
+    header.push_str("declare noalias ptr @axiom_vec_u8_new()\n");
+    header.push_str("declare noalias ptr @axiom_vec_u8_with_capacity(i64)\n");
+    header.push_str("declare void @axiom_vec_u8_reserve(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_u8_drop(ptr)\n");
-    header.push_str("declare void @axiom_vec_u8_push(ptr, i64)\n");
+    header.push_str("declare void @axiom_vec_u8_push(ptr, i64) cold\n");
     header.push_str("declare i64 @axiom_vec_u8_get(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_u8_set(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_vec_u8_get_unchecked(ptr, i64)\n");
@@ -326,9 +330,11 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_vec_u8_pop(ptr)\n");
     header.push_str("declare i64 @axiom_vec_u8_sum(ptr)\n");
     header.push_str("declare i64 @axiom_vec_u8_bytes(ptr)\n");
-    header.push_str("declare ptr @axiom_vec_f32_new()\n");
+    header.push_str("declare noalias ptr @axiom_vec_f32_new()\n");
+    header.push_str("declare noalias ptr @axiom_vec_f32_with_capacity(i64)\n");
+    header.push_str("declare void @axiom_vec_f32_reserve(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_f32_drop(ptr)\n");
-    header.push_str("declare void @axiom_vec_f32_push(ptr, double)\n");
+    header.push_str("declare void @axiom_vec_f32_push(ptr, double) cold\n");
     header.push_str("declare double @axiom_vec_f32_get(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_f32_set(ptr, i64, double)\n");
     header.push_str("declare double @axiom_vec_f32_get_unchecked(ptr, i64)\n");
@@ -484,6 +490,13 @@ pub fn emit_llvm_ir_with_debug(
         header.push_str("!5 = !{}\n");
         header.push_str(&cg.dbg_metadata);
     }
+    // TBAA metadata separating internal `AxVec` header ({data, len, cap}) from element storage (`data[i]`)
+    // so LLVM hoists `data` pointers out of loops and vectorizes `Vec` fills/reductions.
+    header.push_str("\n!6 = !{!\"Axiom TBAA\"}\n");
+    header.push_str("!7 = !{!\"AxVecHeader\", !6, i64 0}\n");
+    header.push_str("!8 = !{!\"AxVecElem\", !6, i64 0}\n");
+    header.push_str("!9 = !{!7, !7, i64 0}\n");
+    header.push_str("!10 = !{!8, !8, i64 0}\n");
     Ok((
         header,
         cg.elided_checks,

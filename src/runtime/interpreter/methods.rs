@@ -858,63 +858,95 @@ impl<'a> Interpreter<'a> {
                 let res = unsafe { crate::backend::jit_rt::axiom_gpu_gemv_q4_f16(rows, cols) };
                 Ok(Value::F64(res))
             }
-            ("Vec", "new") => {
+            ("Vec", "new" | "with_capacity") => {
+                let cap = eval_args
+                    .first()
+                    .and_then(|x| x.as_i128())
+                    .unwrap_or(0)
+                    .clamp(0, 16_777_216) as usize;
                 let id = self.world.vecs.len();
-                self.world.vecs.push(Vec::new());
+                self.world.vecs.push(Vec::with_capacity(cap));
                 Ok(Value::VecHandle(id))
             }
-            ("Vec", "new_f64") => {
+            ("Vec", "new_f64" | "with_capacity_f64") => {
+                let cap = eval_args
+                    .first()
+                    .and_then(|x| x.as_i128())
+                    .unwrap_or(0)
+                    .clamp(0, 16_777_216) as usize;
                 let id = self.world.vec_f64s.len();
-                self.world.vec_f64s.push(Vec::new());
+                self.world.vec_f64s.push(Vec::with_capacity(cap));
                 Ok(Value::VecF64Handle(id))
             }
-            ("Vec", "new_str") => {
+            ("Vec", "new_str" | "with_capacity_str") => {
+                let cap = eval_args
+                    .first()
+                    .and_then(|x| x.as_i128())
+                    .unwrap_or(0)
+                    .clamp(0, 16_777_216) as usize;
                 let id = self.world.vec_strs.len();
-                self.world.vec_strs.push(Vec::new());
+                self.world.vec_strs.push(Vec::with_capacity(cap));
                 Ok(Value::VecStrHandle(id))
             }
-            ("Vec", "new_u8") => {
+            ("Vec", "new_u8" | "with_capacity_u8") => {
+                let cap = eval_args
+                    .first()
+                    .and_then(|x| x.as_i128())
+                    .unwrap_or(0)
+                    .clamp(0, 16_777_216) as usize;
                 let id = self.world.vec_u8s.len();
-                self.world.vec_u8s.push(Vec::new());
+                self.world.vec_u8s.push(Vec::with_capacity(cap));
                 Ok(Value::VecU8Handle(id))
             }
-            ("Vec", "new_f32") => {
+            ("Vec", "new_f32" | "with_capacity_f32") => {
+                let cap = eval_args
+                    .first()
+                    .and_then(|x| x.as_i128())
+                    .unwrap_or(0)
+                    .clamp(0, 16_777_216) as usize;
                 let id = self.world.vec_f32s.len();
-                self.world.vec_f32s.push(Vec::new());
+                self.world.vec_f32s.push(Vec::with_capacity(cap));
                 Ok(Value::VecF32Handle(id))
             }
-            (recv, "new") if recv.starts_with("Vec<") && recv.ends_with('>') => match recv {
-                "Vec<u64>" => {
-                    let id = self.world.vecs.len();
-                    self.world.vecs.push(Vec::new());
-                    Ok(Value::VecHandle(id))
+            (recv, "new" | "with_capacity") if recv.starts_with("Vec<") && recv.ends_with('>') => {
+                let cap = eval_args
+                    .first()
+                    .and_then(|x| x.as_i128())
+                    .unwrap_or(0)
+                    .clamp(0, 16_777_216) as usize;
+                match recv {
+                    "Vec<u64>" => {
+                        let id = self.world.vecs.len();
+                        self.world.vecs.push(Vec::with_capacity(cap));
+                        Ok(Value::VecHandle(id))
+                    }
+                    "Vec<f64>" => {
+                        let id = self.world.vec_f64s.len();
+                        self.world.vec_f64s.push(Vec::with_capacity(cap));
+                        Ok(Value::VecF64Handle(id))
+                    }
+                    "Vec<str>" => {
+                        let id = self.world.vec_strs.len();
+                        self.world.vec_strs.push(Vec::with_capacity(cap));
+                        Ok(Value::VecStrHandle(id))
+                    }
+                    "Vec<u8>" => {
+                        let id = self.world.vec_u8s.len();
+                        self.world.vec_u8s.push(Vec::with_capacity(cap));
+                        Ok(Value::VecU8Handle(id))
+                    }
+                    "Vec<f32>" => {
+                        let id = self.world.vec_f32s.len();
+                        self.world.vec_f32s.push(Vec::with_capacity(cap));
+                        Ok(Value::VecF32Handle(id))
+                    }
+                    _ => {
+                        let id = self.world.vec_structs.len();
+                        self.world.vec_structs.push(Vec::with_capacity(cap));
+                        Ok(Value::VecStructHandle(id))
+                    }
                 }
-                "Vec<f64>" => {
-                    let id = self.world.vec_f64s.len();
-                    self.world.vec_f64s.push(Vec::new());
-                    Ok(Value::VecF64Handle(id))
-                }
-                "Vec<str>" => {
-                    let id = self.world.vec_strs.len();
-                    self.world.vec_strs.push(Vec::new());
-                    Ok(Value::VecStrHandle(id))
-                }
-                "Vec<u8>" => {
-                    let id = self.world.vec_u8s.len();
-                    self.world.vec_u8s.push(Vec::new());
-                    Ok(Value::VecU8Handle(id))
-                }
-                "Vec<f32>" => {
-                    let id = self.world.vec_f32s.len();
-                    self.world.vec_f32s.push(Vec::new());
-                    Ok(Value::VecF32Handle(id))
-                }
-                _ => {
-                    let id = self.world.vec_structs.len();
-                    self.world.vec_structs.push(Vec::new());
-                    Ok(Value::VecStructHandle(id))
-                }
-            },
+            }
             ("Map", "new") => {
                 let id = self.world.maps.len();
                 self.world.maps.push(BTreeMap::new());
@@ -1036,6 +1068,18 @@ impl<'a> Interpreter<'a> {
                         "pop" => Ok(Value::U64(vec.pop().unwrap_or(0))),
                         "sum" => Ok(Value::U64(vec.iter().copied().sum())),
                         "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
+                        "reserve" => {
+                            let cap = eval_args
+                                .first()
+                                .and_then(|x| x.as_i128())
+                                .unwrap_or(0)
+                                .clamp(0, 16_777_216)
+                                as usize;
+                            if cap > vec.len() {
+                                vec.reserve(cap - vec.len());
+                            }
+                            Ok(Value::Unit)
+                        }
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Vec method '{}'",
                             method
@@ -1101,6 +1145,18 @@ impl<'a> Interpreter<'a> {
                         "len" => Ok(Value::U64(vec.len() as u64)),
                         "sum" => Ok(Value::F64(vec.iter().copied().sum())),
                         "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
+                        "reserve" => {
+                            let cap = eval_args
+                                .first()
+                                .and_then(|x| x.as_i128())
+                                .unwrap_or(0)
+                                .clamp(0, 16_777_216)
+                                as usize;
+                            if cap > vec.len() {
+                                vec.reserve(cap - vec.len());
+                            }
+                            Ok(Value::Unit)
+                        }
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Vec<f64> method '{}'",
                             method
@@ -1147,6 +1203,18 @@ impl<'a> Interpreter<'a> {
                         "pop" => Ok(Value::U64(vec.pop().unwrap_or(0) as u64)),
                         "sum" => Ok(Value::U64(vec.iter().map(|&b| b as u64).sum())),
                         "bytes" => Ok(Value::U64(vec.len() as u64)),
+                        "reserve" => {
+                            let cap = eval_args
+                                .first()
+                                .and_then(|x| x.as_i128())
+                                .unwrap_or(0)
+                                .clamp(0, 16_777_216)
+                                as usize;
+                            if cap > vec.len() {
+                                vec.reserve(cap - vec.len());
+                            }
+                            Ok(Value::Unit)
+                        }
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Vec<u8> method '{}'",
                             method
@@ -1193,6 +1261,18 @@ impl<'a> Interpreter<'a> {
                         "pop" => Ok(Value::F64(vec.pop().unwrap_or(0.0) as f64)),
                         "sum" => Ok(Value::F64(vec.iter().map(|&x| x as f64).sum())),
                         "bytes" => Ok(Value::U64((vec.len() * 4) as u64)),
+                        "reserve" => {
+                            let cap = eval_args
+                                .first()
+                                .and_then(|x| x.as_i128())
+                                .unwrap_or(0)
+                                .clamp(0, 16_777_216)
+                                as usize;
+                            if cap > vec.len() {
+                                vec.reserve(cap - vec.len());
+                            }
+                            Ok(Value::Unit)
+                        }
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Vec<f32> method '{}'",
                             method
@@ -1230,6 +1310,18 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Unit)
                         }
                         "len" => Ok(Value::U64(vec.len() as u64)),
+                        "reserve" => {
+                            let cap = eval_args
+                                .first()
+                                .and_then(|x| x.as_i128())
+                                .unwrap_or(0)
+                                .clamp(0, 16_777_216)
+                                as usize;
+                            if cap > vec.len() {
+                                vec.reserve(cap - vec.len());
+                            }
+                            Ok(Value::Unit)
+                        }
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Vec<str> method '{}'",
                             method
@@ -1244,6 +1336,18 @@ impl<'a> Interpreter<'a> {
                         "push" => {
                             if let Some(v) = eval_args.first() {
                                 vec.push(v.clone());
+                            }
+                            Ok(Value::Unit)
+                        }
+                        "reserve" => {
+                            let cap = eval_args
+                                .first()
+                                .and_then(|x| x.as_i128())
+                                .unwrap_or(0)
+                                .clamp(0, 16_777_216)
+                                as usize;
+                            if cap > vec.len() {
+                                vec.reserve(cap - vec.len());
                             }
                             Ok(Value::Unit)
                         }

@@ -445,6 +445,7 @@ impl Arm64Emitter {
                 x_slot,
                 scalar_val,
                 scalar_slot,
+                scalar_const,
                 is_sub,
                 checked_dst,
                 checked_y,
@@ -473,7 +474,9 @@ impl Arm64Emitter {
 
                 // Store final IV value (`end`) and broadcast `scalar` into V0.2D (also sets D0 for tail!).
                 self.emit_store_fp_neg(11, iv_off);
-                if let Some(ss) = scalar_slot {
+                if let Some(bits) = scalar_const {
+                    self.emit_imm64(*bits);
+                } else if let Some(ss) = scalar_slot {
                     self.emit_load_fp_neg(0, layout.alloca_offs[ss]);
                 } else {
                     self.emit_load_val_word(layout, *scalar_val, 0, 0);
@@ -536,6 +539,124 @@ impl Arm64Emitter {
                 let done = self.words.len();
                 self.words[j_done] = enc_b_cond(j_done, done, false_cond);
                 self.words[j_skip_rem] = enc_cbz(11, j_skip_rem, done);
+            }
+            SsaSimdKind::VecAxpyReduce {
+                y_vec,
+                y_slot,
+                x_vec,
+                x_slot,
+                scalar_val,
+                scalar_slot,
+                scalar_const,
+                is_sub,
+                checked_y,
+                checked_x,
+            } => {
+                // Strict IEEE-754 bit-exact SoA AXPY reduction:
+                // Vectorizes `y[i] +/- x[i] * s` in 128-bit NEON (4 f64/iter) and accumulates
+                // into `D4` in strict left-to-right element order (zero ULP drift vs scalar!).
+                self.emit_load_fp_neg(10, iv_off);
+                self.emit_load_val_word(layout, sl.end_val, 0, 11);
+                self.emit(enc_cmp_reg(10, 11));
+                let j_done = self.emit(0);
+
+                self.emit_load_vec_handle(layout, *y_vec, *y_slot, 12);
+                self.emit_load_vec_handle(layout, *x_vec, *x_slot, 13);
+                if *checked_y {
+                    self.emit_arm64_vec_range_check(12);
+                }
+                if *checked_x {
+                    self.emit_arm64_vec_range_check(13);
+                }
+
+                // Store final IV (`end`), broadcast `scalar` -> V0.2D (D0), load initial `acc` -> D4.
+                self.emit_store_fp_neg(11, iv_off);
+                if let Some(bits) = scalar_const {
+                    self.emit_imm64(*bits);
+                } else if let Some(ss) = scalar_slot {
+                    self.emit_load_fp_neg(0, layout.alloca_offs[ss]);
+                } else {
+                    self.emit_load_val_word(layout, *scalar_val, 0, 0);
+                }
+                self.emit(0x4e08_0c00); // DUP V0.2D, X0
+
+                let acc_off = layout.alloca_offs[&sl.acc_slot];
+                self.emit_load_fp_neg(0, acc_off);
+                self.emit(enc_fmov_d_from_x(4, 0)); // D4 = acc
+
+                // Advance data pointers by start*8
+                self.emit(0xf940_018c); // LDR X12, [X12]
+                self.emit(0x8b0a_0d8c); // ADD X12, X12, X10, LSL #3
+                self.emit(0xf940_01ad); // LDR X13, [X13]
+                self.emit(0x8b0a_0dad); // ADD X13, X13, X10, LSL #3
+
+                // X10 = count >> 2, X11 = count & 3
+                self.emit(enc_sub_reg(11, 11, 10));
+                self.emit(0xd342_fd6a); // LSR X10, X11, #2
+                self.emit(0x9240_056b); // AND X11, X11, #3
+
+                let acc_d2 = if sl.rop == 4 {
+                    0x1e62_3884
+                } else {
+                    0x1e62_2884
+                }; // FSUB/FADD D4, D4, D2
+                let acc_d3 = if sl.rop == 4 {
+                    0x1e63_3884
+                } else {
+                    0x1e63_2884
+                }; // FSUB/FADD D4, D4, D3
+
+                let j_skip_vec = self.emit(0);
+                let vec_top = self.words.len();
+                self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32 (y)
+                self.emit(0xacc1_1da6); // LDP Q6, Q7, [X13], #32 (x)
+                self.emit(0x6e60_dcc6); // FMUL V6.2D, V6.2D, V0.2D
+                self.emit(0x6e60_dce7); // FMUL V7.2D, V7.2D, V0.2D
+                if *is_sub {
+                    self.emit(0x4ee6_d442); // FSUB V2.2D, V2.2D, V6.2D
+                    self.emit(0x4ee7_d463); // FSUB V3.2D, V3.2D, V7.2D
+                } else {
+                    self.emit(0x4e66_d442); // FADD V2.2D, V2.2D, V6.2D
+                    self.emit(0x4e67_d463); // FADD V3.2D, V3.2D, V7.2D
+                }
+                self.emit(acc_d2); // acc +/-= lane 0
+                self.emit(0x5e18_0442); // DUP D2, V2.D[1]
+                self.emit(acc_d2); // acc +/-= lane 1
+                self.emit(acc_d3); // acc +/-= lane 2
+                self.emit(0x5e18_0463); // DUP D3, V3.D[1]
+                self.emit(acc_d3); // acc +/-= lane 3
+                self.emit(0xf100_054a); // SUBS X10, X10, #1
+                let back = self.words.len();
+                self.emit(enc_b_cond(back, vec_top, COND_NE));
+
+                let skip_vec = self.words.len();
+                self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
+
+                // Scalar remainder tail (0..3 elements; D0 = scalar, D4 = running acc)
+                let j_skip_rem = self.emit(0);
+                let rem_top = self.words.len();
+                self.emit(0xf840_8580); // LDR X0, [X12], #8 (y)
+                self.emit(0xf840_85a1); // LDR X1, [X13], #8 (x)
+                self.emit(enc_fmov_d_from_x(2, 0));
+                self.emit(enc_fmov_d_from_x(3, 1));
+                self.emit(0x1e60_0863); // FMUL D3, D3, D0
+                if *is_sub {
+                    self.emit(0x1e63_3842); // FSUB D2, D2, D3
+                } else {
+                    self.emit(0x1e63_2842); // FADD D2, D2, D3
+                }
+                self.emit(acc_d2);
+                self.emit(0xf100_056b); // SUBS X11, X11, #1
+                let rback = self.words.len();
+                self.emit(enc_b_cond(rback, rem_top, COND_NE));
+
+                let store_acc = self.words.len();
+                self.words[j_skip_rem] = enc_cbz(11, j_skip_rem, store_acc);
+                self.emit(enc_fmov_x_from_d(0, 4));
+                self.emit_store_fp_neg(0, acc_off);
+
+                let done = self.words.len();
+                self.words[j_done] = enc_b_cond(j_done, done, false_cond);
             }
         }
         self.reg_cache.clear();

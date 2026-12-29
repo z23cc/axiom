@@ -317,14 +317,15 @@ impl LlvmCodegen {
     }
 
     /// Inline `AxVec { uint64_t* data; uint64_t len; uint64_t cap; uint8_t is_arena; }`
-    /// memory operations directly into LLVM IR so LLVM hoists `data`/`len` out of loops,
-    /// vectorizes `Vec` reductions into NEON/SSE2, and lowers binary search into `CSEL`!
+    /// memory operations directly into LLVM IR with `!tbaa !9` (header) vs `!tbaa !10` (elements)
+    /// so LLVM proves `data[i]` never aliases `AxVec` header fields, hoists `data`/`len` out of
+    /// loops, and vectorizes `Vec` fills & reductions into NEON/SSE2!
     pub(super) fn emit_inline_vec_len(&mut self, h: &str, ir: &mut String) -> String {
         let len_p = self.tmp();
         let out = self.tmp();
         ir.push_str(&format!(
             "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
-               {} = load i64, ptr {}\n",
+               {} = load i64, ptr {}, !tbaa !9\n",
             len_p, h, out, len_p
         ));
         out
@@ -345,7 +346,7 @@ impl LlvmCodegen {
             let l_oob = self.lbl("vget_oob");
             ir.push_str(&format!(
                 "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
-                   {} = load i64, ptr {}\n\
+                   {} = load i64, ptr {}, !tbaa !9\n\
                    {} = icmp ult i64 {}, {}\n\
                    br i1 {}, label %{}, label %{}\n\n\
                  {}:\n\
@@ -359,9 +360,9 @@ impl LlvmCodegen {
         let ep = self.tmp();
         let out = self.tmp();
         ir.push_str(&format!(
-            "  {} = load ptr, ptr {}\n\
+            "  {} = load ptr, ptr {}, !tbaa !9\n\
                {} = getelementptr inbounds i64, ptr {}, i64 {}\n\
-               {} = load i64, ptr {}\n",
+               {} = load i64, ptr {}, !tbaa !10\n",
             data, h, ep, data, idx, out, ep
         ));
         out
@@ -383,7 +384,7 @@ impl LlvmCodegen {
             let l_oob = self.lbl("vset_oob");
             ir.push_str(&format!(
                 "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
-                   {} = load i64, ptr {}\n\
+                   {} = load i64, ptr {}, !tbaa !9\n\
                    {} = icmp ult i64 {}, {}\n\
                    br i1 {}, label %{}, label %{}\n\n\
                  {}:\n\
@@ -396,10 +397,29 @@ impl LlvmCodegen {
         let data = self.tmp();
         let ep = self.tmp();
         ir.push_str(&format!(
-            "  {} = load ptr, ptr {}\n\
+            "  {} = load ptr, ptr {}, !tbaa !9\n\
                {} = getelementptr inbounds i64, ptr {}, i64 {}\n\
-               store i64 {}, ptr {}\n",
+               store i64 {}, ptr {}, !tbaa !10\n",
             data, h, ep, data, idx, val, ep
+        ));
+    }
+
+    /// Proven-capacity `Vec.push` (`with_capacity(n)` + `0..n` loop): no grow branch, TBAA-tagged
+    /// so LLVM hoists `data` out of the loop, sinks `len` store, and auto-vectorizes the fill!
+    pub(super) fn emit_inline_vec_push_unchecked(&mut self, h: &str, val: &str, ir: &mut String) {
+        let len_p = self.tmp();
+        let len = self.tmp();
+        let data = self.tmp();
+        let ep = self.tmp();
+        let nlen = self.tmp();
+        ir.push_str(&format!(
+            "  {len_p} = getelementptr inbounds i8, ptr {h}, i64 8\n\
+             \x20 {len} = load i64, ptr {len_p}, !tbaa !9\n\
+             \x20 {data} = load ptr, ptr {h}, !tbaa !9\n\
+             \x20 {ep} = getelementptr inbounds i64, ptr {data}, i64 {len}\n\
+             \x20 store i64 {val}, ptr {ep}, !tbaa !10\n\
+             \x20 {nlen} = add nuw i64 {len}, 1\n\
+             \x20 store i64 {nlen}, ptr {len_p}, !tbaa !9\n"
         ));
     }
 
@@ -417,17 +437,17 @@ impl LlvmCodegen {
         let nlen = self.tmp();
         ir.push_str(&format!(
             "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
-               {} = load i64, ptr {}\n\
+               {} = load i64, ptr {}, !tbaa !9\n\
                {} = getelementptr inbounds i8, ptr {}, i64 16\n\
-               {} = load i64, ptr {}\n\
+               {} = load i64, ptr {}, !tbaa !9\n\
                {} = icmp ult i64 {}, {}\n\
                br i1 {}, label %{}, label %{}\n\n\
              {}:\n\
-               {} = load ptr, ptr {}\n\
+               {} = load ptr, ptr {}, !tbaa !9\n\
                {} = getelementptr inbounds i64, ptr {}, i64 {}\n\
-               store i64 {}, ptr {}\n\
+               store i64 {}, ptr {}, !tbaa !10\n\
                {} = add nuw i64 {}, 1\n\
-               store i64 {}, ptr {}\n\
+               store i64 {}, ptr {}, !tbaa !9\n\
                br label %{}\n\n\
              {}:\n\
                call void @axiom_vec_push(ptr {}, i64 {})\n\
@@ -465,6 +485,76 @@ impl LlvmCodegen {
             val,
             l_done,
             l_done
+        ));
+    }
+
+    pub(super) fn emit_inline_vec_u8_push(&mut self, h: &str, val: &str, ir: &mut String) {
+        let len_p = self.tmp();
+        let len = self.tmp();
+        let cap_p = self.tmp();
+        let cap = self.tmp();
+        let ok = self.tmp();
+        let l_fast = self.lbl("vu8push_fast");
+        let l_grow = self.lbl("vu8push_grow");
+        let l_done = self.lbl("vu8push_done");
+        let data = self.tmp();
+        let ep = self.tmp();
+        let bval = self.tmp();
+        let nlen = self.tmp();
+        ir.push_str(&format!(
+            "  {len_p} = getelementptr inbounds i8, ptr {h}, i64 8\n\
+             \x20 {len} = load i64, ptr {len_p}, !tbaa !9\n\
+             \x20 {cap_p} = getelementptr inbounds i8, ptr {h}, i64 16\n\
+             \x20 {cap} = load i64, ptr {cap_p}, !tbaa !9\n\
+             \x20 {ok} = icmp ult i64 {len}, {cap}\n\
+             \x20 br i1 {ok}, label %{l_fast}, label %{l_grow}\n\n\
+             {l_fast}:\n\
+             \x20 {data} = load ptr, ptr {h}, !tbaa !9\n\
+             \x20 {ep} = getelementptr inbounds i8, ptr {data}, i64 {len}\n\
+             \x20 {bval} = trunc i64 {val} to i8\n\
+             \x20 store i8 {bval}, ptr {ep}, !tbaa !10\n\
+             \x20 {nlen} = add nuw i64 {len}, 1\n\
+             \x20 store i64 {nlen}, ptr {len_p}, !tbaa !9\n\
+             \x20 br label %{l_done}\n\n\
+             {l_grow}:\n\
+             \x20 call void @axiom_vec_u8_push(ptr {h}, i64 {val})\n\
+             \x20 br label %{l_done}\n\n\
+             {l_done}:\n"
+        ));
+    }
+
+    pub(super) fn emit_inline_vec_f32_push(&mut self, h: &str, val: &str, ir: &mut String) {
+        let len_p = self.tmp();
+        let len = self.tmp();
+        let cap_p = self.tmp();
+        let cap = self.tmp();
+        let ok = self.tmp();
+        let l_fast = self.lbl("vf32push_fast");
+        let l_grow = self.lbl("vf32push_grow");
+        let l_done = self.lbl("vf32push_done");
+        let data = self.tmp();
+        let ep = self.tmp();
+        let fval = self.tmp();
+        let nlen = self.tmp();
+        ir.push_str(&format!(
+            "  {len_p} = getelementptr inbounds i8, ptr {h}, i64 8\n\
+             \x20 {len} = load i64, ptr {len_p}, !tbaa !9\n\
+             \x20 {cap_p} = getelementptr inbounds i8, ptr {h}, i64 16\n\
+             \x20 {cap} = load i64, ptr {cap_p}, !tbaa !9\n\
+             \x20 {ok} = icmp ult i64 {len}, {cap}\n\
+             \x20 br i1 {ok}, label %{l_fast}, label %{l_grow}\n\n\
+             {l_fast}:\n\
+             \x20 {data} = load ptr, ptr {h}, !tbaa !9\n\
+             \x20 {ep} = getelementptr inbounds float, ptr {data}, i64 {len}\n\
+             \x20 {fval} = fptrunc double {val} to float\n\
+             \x20 store float {fval}, ptr {ep}, !tbaa !10\n\
+             \x20 {nlen} = add nuw i64 {len}, 1\n\
+             \x20 store i64 {nlen}, ptr {len_p}, !tbaa !9\n\
+             \x20 br label %{l_done}\n\n\
+             {l_grow}:\n\
+             \x20 call void @axiom_vec_f32_push(ptr {h}, double {val})\n\
+             \x20 br label %{l_done}\n\n\
+             {l_done}:\n"
         ));
     }
 }

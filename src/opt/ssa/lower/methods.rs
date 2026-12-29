@@ -455,6 +455,51 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 TypeExpr::Named("Vec<f32>".into()),
                 span,
             )),
+            ("Vec", "with_capacity") => {
+                let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_vec_with_capacity",
+                    &[cap],
+                    TypeExpr::Named("Vec".into()),
+                    span,
+                ))
+            }
+            ("Vec", "with_capacity_f64") => {
+                let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_vec_with_capacity",
+                    &[cap],
+                    TypeExpr::Named("Vec<f64>".into()),
+                    span,
+                ))
+            }
+            ("Vec", "with_capacity_str") => {
+                let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_vec_with_capacity",
+                    &[cap],
+                    TypeExpr::Named("Vec<str>".into()),
+                    span,
+                ))
+            }
+            ("Vec", "with_capacity_u8") => {
+                let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_vec_u8_with_capacity",
+                    &[cap],
+                    TypeExpr::Named("Vec<u8>".into()),
+                    span,
+                ))
+            }
+            ("Vec", "with_capacity_f32") => {
+                let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_vec_f32_with_capacity",
+                    &[cap],
+                    TypeExpr::Named("Vec<f32>".into()),
+                    span,
+                ))
+            }
             ("Map", "new") => {
                 Some(self.emit_rt("axiom_map_new", &[], TypeExpr::Named("Map".into()), span))
             }
@@ -635,6 +680,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "pop" => Ok(self.emit_rt("axiom_vec_pop", &[h], TypeExpr::U64, span)),
                         "sum" => Ok(self.emit_rt("axiom_vec_sum", &[h], TypeExpr::U64, span)),
                         "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
+                        "reserve" => {
+                            let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            Ok(self.emit_rt("axiom_vec_reserve", &[h, cap], TypeExpr::Unit, span))
+                        }
                         _ => Err(format!("ssa lower: unknown Vec method '{method}'")),
                     };
                 }
@@ -702,6 +751,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         )),
                         "sum" => Ok(self.emit_rt("axiom_vec_sum_f64", &[h], TypeExpr::F64, span)),
                         "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
+                        "reserve" => {
+                            let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            Ok(self.emit_rt("axiom_vec_reserve", &[h, cap], TypeExpr::Unit, span))
+                        }
                         _ => Err(format!("ssa lower: unknown Vec<f64> method '{method}'")),
                     };
                 }
@@ -736,6 +789,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "bytes" => {
                             Ok(self.emit_rt("axiom_vec_u8_bytes", &[h], TypeExpr::U64, span))
                         }
+                        "reserve" => {
+                            let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            Ok(self.emit_rt(
+                                "axiom_vec_u8_reserve",
+                                &[h, cap],
+                                TypeExpr::Unit,
+                                span,
+                            ))
+                        }
                         _ => Err(format!("ssa lower: unknown Vec<u8> method '{method}'")),
                     };
                 }
@@ -769,6 +831,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "sum" => Ok(self.emit_rt("axiom_vec_f32_sum", &[h], TypeExpr::F64, span)),
                         "bytes" => {
                             Ok(self.emit_rt("axiom_vec_f32_bytes", &[h], TypeExpr::U64, span))
+                        }
+                        "reserve" => {
+                            let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            Ok(self.emit_rt(
+                                "axiom_vec_f32_reserve",
+                                &[h, cap],
+                                TypeExpr::Unit,
+                                span,
+                            ))
                         }
                         _ => Err(format!("ssa lower: unknown Vec<f32> method '{method}'")),
                     };
@@ -835,6 +906,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             },
                             span,
                         )),
+                        "reserve" => {
+                            let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            Ok(self.emit_rt("axiom_vec_reserve", &[h, cap], TypeExpr::Unit, span))
+                        }
                         _ => Err(format!("ssa lower: unknown Vec<str> method '{method}'")),
                     };
                 }

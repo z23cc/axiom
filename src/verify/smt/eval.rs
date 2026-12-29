@@ -1448,6 +1448,35 @@ impl<'a> SmtBuilder<'a> {
                 args,
                 ..
             } => {
+                if !state.vars.contains_key(receiver) && args.len() == 1 {
+                    let cap_vec = match (receiver.as_str(), method.as_str()) {
+                        ("Vec", "with_capacity") | ("Vec<u64>", "with_capacity") => {
+                            Some(("((as const (Array Int Int)) 0)", "Vec", TypeExpr::U64))
+                        }
+                        ("Vec", "with_capacity_f64") | ("Vec<f64>", "with_capacity") => {
+                            Some(("", "Vec<f64>", TypeExpr::F64))
+                        }
+                        ("Vec", "with_capacity_str") | ("Vec<str>", "with_capacity") => {
+                            Some(("", "Vec<str>", TypeExpr::Str))
+                        }
+                        ("Vec", "with_capacity_u8") | ("Vec<u8>", "with_capacity") => {
+                            Some(("((as const (Array Int Int)) 0)", "Vec<u8>", TypeExpr::U64))
+                        }
+                        ("Vec", "with_capacity_f32") | ("Vec<f32>", "with_capacity") => {
+                            Some(("", "Vec<f32>", TypeExpr::F64))
+                        }
+                        _ => None,
+                    };
+                    if let Some((arr, ty_name, elem_ty)) = cap_vec {
+                        let _ = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                        return Some(SymVal::Vec {
+                            arr: arr.into(),
+                            len: "0".into(),
+                            ty_name: ty_name.into(),
+                            elem_ty,
+                        });
+                    }
+                }
                 if !state.vars.contains_key(receiver) && args.is_empty() {
                     if receiver == "Vec" && method == "new" {
                         return Some(SymVal::Vec {
@@ -1992,6 +2021,10 @@ impl<'a> SmtBuilder<'a> {
                 elem_ty,
             } => match method {
                 "len" if args.is_empty() => Some((SymVal::Int(len, TypeExpr::U64), None)),
+                "reserve" if args.len() == 1 => {
+                    let _ = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    Some((SymVal::Unit, None))
+                }
                 "bytes" if args.is_empty() => {
                     let b = match ty_name.as_str() {
                         "Vec<u8>" => len,
@@ -2132,6 +2165,10 @@ impl<'a> SmtBuilder<'a> {
                 val_ty,
             } => match method {
                 "len" if args.is_empty() => Some((SymVal::Int(len, TypeExpr::U64), None)),
+                "reserve" if args.len() == 1 => {
+                    let _ = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    Some((SymVal::Unit, None))
+                }
                 "has" if args.len() == 1 => {
                     let kv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
                     let ksmt = kv.smt_expr()?;

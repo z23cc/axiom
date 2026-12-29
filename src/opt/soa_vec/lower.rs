@@ -77,6 +77,7 @@ pub(super) fn lower_soa_block(
                     let layout = layouts[&sname].clone();
                     let s = *span;
                     let vname = name.clone();
+                    let mut cap_arg: Option<Expr> = None;
                     let init_elems: Vec<Expr> = match value {
                         Expr::VecLit { elems, .. } => {
                             let mut es = std::mem::take(elems);
@@ -94,11 +95,56 @@ pub(super) fn lower_soa_block(
                             }
                             es
                         }
+                        Expr::MethodCall { method, args, .. }
+                            if method == "with_capacity" && !args.is_empty() =>
+                        {
+                            let mut c = args[0].expr.clone();
+                            lower_soa_expr(
+                                &mut c,
+                                all_structs,
+                                layouts,
+                                sigs,
+                                soa_vars,
+                                &mut hoist,
+                                counter,
+                                lowered_count,
+                            );
+                            cap_arg = Some(c);
+                            Vec::new()
+                        }
                         _ => Vec::new(),
                     };
                     out.extend(hoist);
+                    let cap_var = if let Some(cap_e) = cap_arg {
+                        *counter += 1;
+                        let cname = format!("__soa_cap_{}", *counter);
+                        out.push(Stmt::Let {
+                            mutable: false,
+                            name: cname.clone(),
+                            ty: Some(TypeExpr::U64),
+                            value: cap_e,
+                            span: s,
+                        });
+                        Some(cname)
+                    } else {
+                        None
+                    };
                     for col in &layout.columns {
-                        let (ctor, vty) = col_vec_ctor_and_ty(&col.leaf_ty);
+                        let (ctor, vty, ctor_args) = if let Some(ref cname) = cap_var {
+                            let (wc, vt) = col_vec_with_cap_ctor_and_ty(&col.leaf_ty);
+                            (
+                                wc,
+                                vt,
+                                vec![CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: Expr::Var(cname.clone(), s),
+                                    span: s,
+                                }],
+                            )
+                        } else {
+                            let (nc, vt) = col_vec_ctor_and_ty(&col.leaf_ty);
+                            (nc, vt, Vec::new())
+                        };
                         out.push(Stmt::Let {
                             mutable: true,
                             name: col_var_name(&vname, &col.col_suffix),
@@ -106,7 +152,7 @@ pub(super) fn lower_soa_block(
                             value: Expr::MethodCall {
                                 receiver: "Vec".into(),
                                 method: ctor.into(),
-                                args: Vec::new(),
+                                args: ctor_args,
                                 span: s,
                             },
                             span: s,
@@ -156,6 +202,35 @@ pub(super) fn lower_soa_block(
                             );
                         }
                         match method.as_str() {
+                            "reserve" if !args.is_empty() => {
+                                let cap_e = args.remove(0).expr;
+                                out.extend(hoist);
+                                *counter += 1;
+                                let cname = format!("__soa_cap_{}", *counter);
+                                out.push(Stmt::Let {
+                                    mutable: false,
+                                    name: cname.clone(),
+                                    ty: Some(TypeExpr::U64),
+                                    value: cap_e,
+                                    span: s,
+                                });
+                                for col in &layout.columns {
+                                    out.push(Stmt::ExprStmt {
+                                        expr: Expr::MethodCall {
+                                            receiver: col_var_name(&vname, &col.col_suffix),
+                                            method: "reserve".into(),
+                                            args: vec![CallArg {
+                                                mode: ParamMode::Read,
+                                                expr: Expr::Var(cname.clone(), s),
+                                                span: s,
+                                            }],
+                                            span: s,
+                                        },
+                                        span: s,
+                                    });
+                                }
+                                continue;
+                            }
                             "push" if !args.is_empty() => {
                                 let arg = args.remove(0).expr;
                                 out.extend(hoist);
@@ -570,9 +645,12 @@ pub(super) fn lower_soa_expr(
     counter: &mut usize,
     lowered_count: &mut usize,
 ) {
-    // Normalize `Vec<u64>.new()` / `Vec<f64>.new()` / `Vec<str>.new()`
+    // Normalize `Vec<u64|f64|str|u8|f32>.new()` and `.with_capacity(n)`
     if let Expr::MethodCall {
-        receiver, method, ..
+        receiver,
+        method,
+        args,
+        ..
     } = e
     {
         if method == "new" {
@@ -602,6 +680,32 @@ pub(super) fn lower_soa_expr(
                     return;
                 }
                 _ => {}
+            }
+        } else if method == "with_capacity" {
+            let mapped = match receiver.as_str() {
+                "Vec<u64>" => Some("with_capacity"),
+                "Vec<f64>" => Some("with_capacity_f64"),
+                "Vec<str>" => Some("with_capacity_str"),
+                "Vec<u8>" => Some("with_capacity_u8"),
+                "Vec<f32>" => Some("with_capacity_f32"),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                for a in args.iter_mut() {
+                    lower_soa_expr(
+                        &mut a.expr,
+                        all_structs,
+                        layouts,
+                        sigs,
+                        soa_vars,
+                        hoist,
+                        counter,
+                        lowered_count,
+                    );
+                }
+                *receiver = "Vec".into();
+                *method = m.into();
+                return;
             }
         }
     }

@@ -64,6 +64,16 @@ pub(super) fn optimize_full_ssa(
                     simd_protected.insert(*s);
                 }
             }
+            crate::opt::ssa::simd::SsaSimdKind::VecAxpyReduce {
+                y_slot,
+                x_slot,
+                scalar_slot,
+                ..
+            } => {
+                for s in [y_slot, x_slot, scalar_slot].into_iter().flatten() {
+                    simd_protected.insert(*s);
+                }
+            }
             _ => {}
         }
     }
@@ -71,6 +81,10 @@ pub(super) fn optimize_full_ssa(
     if simd_loops.is_empty() {
         ssa.run_full_ssa_pipeline();
         ssa.merge_linear_blocks();
+    } else {
+        // Still elide proven-capacity `with_capacity(n)` pushes in non-SIMD init loops
+        // without touching any `Alloca`/CFG layout needed by `detect_ssa_simd_loops`.
+        ssa.run_proven_capacity_push_elision();
     }
 }
 
