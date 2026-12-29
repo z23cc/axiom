@@ -93,3 +93,25 @@ fn overlapping_impls_and_duplicate_methods_are_rejected() {
         "{out}"
     );
 }
+
+#[test]
+fn an_impl_that_clashes_with_the_library_is_reported_where_the_program_has_it() {
+    for (source, code) in [
+        (
+            "module m
+             impl Drop for JsonDoc { fn drop(self) {} }
+             fn main() -> u64 { let d = Json.parse(\"{}\"); 1 }",
+            "INVALID_DROP_IMPL",
+        ),
+        (
+            "module m
+             impl Bytes { fn len(self) -> u64 { 77 } }
+             fn main() -> u64 { let b = Bytes.from_str(\"abc\"); b.len() }",
+            "DUPLICATE_METHOD",
+        ),
+    ] {
+        let (out, _) = cli(source, &["check"], 2);
+        let line = out.lines().find(|line| line.contains(code)).unwrap_or("");
+        assert!(line.contains("2:"), "{source}\n{out}");
+    }
+}

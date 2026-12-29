@@ -1,5 +1,53 @@
 use super::*;
-use crate::verify::effects::collect_expr_calls;
+
+/// The functions that `e` calls whatever its values are. A call in `n == 0 || f(n - 1)` can come
+/// to an end.
+fn always_called<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            out.push(callee);
+            args.iter().for_each(|a| always_called(&a.expr, out));
+        }
+        Expr::MethodCall { args, .. } => {
+            args.iter().for_each(|a| always_called(&a.expr, out));
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            always_called(receiver, out);
+            args.iter().for_each(|a| always_called(&a.expr, out));
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            always_called(lhs, out);
+            if !matches!(op, BinOp::And | BinOp::Or) {
+                always_called(rhs, out);
+            }
+        }
+        Expr::Old(e, _)
+        | Expr::Unary { expr: e, .. }
+        | Expr::FieldAccess { expr: e, .. }
+        | Expr::TableIndex { key: e, .. }
+        | Expr::Declassify { expr: e, .. }
+        | Expr::Sanitize { expr: e, .. }
+        | Expr::Comptime { expr: e, .. }
+        | Expr::Try { expr: e, .. }
+        | Expr::IfExpr { cond: e, .. }
+        | Expr::Match { scrutinee: e, .. } => always_called(e, out),
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            fields.iter().for_each(|(_, e)| always_called(e, out));
+        }
+        Expr::VecLit { elems, .. } => elems.iter().for_each(|e| always_called(e, out)),
+        Expr::FormatStr { .. }
+        | Expr::TierRpc { .. }
+        | Expr::Handle { .. }
+        | Expr::Closure { .. }
+        | Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::UnitLit(_)
+        | Expr::Var(..)
+        | Expr::Hole { .. } => {}
+    }
+}
 
 /// The functions whose call needs, before it starts, that another call of the same function has
 /// ended, such as `g` in `type A = u64 where g(self); fn g(x: A) -> bool { true }`.
@@ -64,12 +112,10 @@ impl<'m> Search<'m> {
     }
 
     fn follow(&mut self, condition: &Expr, of_type: Option<&'m str>) {
-        let mut calls = BTreeSet::new();
-        collect_expr_calls(condition, &mut calls);
-        for call in &calls {
-            if let Some(name) = call.strip_prefix("fn:") {
-                self.visit(name, of_type);
-            }
+        let mut calls = Vec::new();
+        always_called(condition, &mut calls);
+        for name in calls {
+            self.visit(name, of_type);
         }
     }
 

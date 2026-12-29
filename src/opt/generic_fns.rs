@@ -110,8 +110,8 @@ struct GenericMonomorphizer {
     /// The copies being made, as function and `name<type arguments>`. Each one calls the next.
     copying: Vec<(String, String)>,
     endless: Vec<EndlessCall>,
-    /// The functions that an endless call goes through. In a copy of one of them, the calls of
-    /// all of them stay as they are: with two such calls, the copies would double every time.
+    /// The functions that an endless call goes through. A copy of one of them gets copies of them
+    /// only for names of types: with two such calls, the copies would double every time.
     endless_fns: BTreeSet<String>,
 }
 
@@ -432,6 +432,7 @@ impl GenericMonomorphizer {
         }
         if self.endless_fns.contains(callee)
             && (self.copying.iter()).any(|(f, _)| self.endless_fns.contains(f))
+            && size(&instance) > size("f<u64>")
         {
             return None;
         }
@@ -468,8 +469,6 @@ impl GenericMonomorphizer {
     /// The call of `callee` at `span` if its copy `instance` is too large, and is made for a
     /// smaller copy of the same function.
     fn endless_call(&self, callee: &str, instance: &str, span: Span) -> Option<EndlessCall> {
-        // A union can grow, too.
-        let size = |instance: &str| instance.matches(['<', '|']).count();
         if size(instance) <= MAX_TYPE_NESTING {
             return None;
         }
@@ -492,6 +491,11 @@ impl GenericMonomorphizer {
             path,
         })
     }
+}
+
+/// How much `name<type arguments>` holds. A union can grow, too.
+fn size(instance: &str) -> usize {
+    instance.matches(['<', '|']).count()
 }
 
 fn mangle_ty(ty: &TypeExpr) -> String {

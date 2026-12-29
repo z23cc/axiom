@@ -24,10 +24,16 @@ pub(super) fn duplicate_impls(m: &Module) -> Vec<Diagnostic> {
     let aliases = Aliases::of(m);
     let mut known: BTreeMap<(String, usize, Name), Vec<Given>> = BTreeMap::new();
     let mut found = Vec::new();
-    for item in &m.items {
-        let Item::Impl(im) = item else {
-            continue;
-        };
+    let impls = m.items.iter().filter_map(|item| match item {
+        Item::Impl(im) => Some(im),
+        _ => None,
+    });
+    // An error in the source of a library would not help.
+    let (of_library, own): (Vec<_>, Vec<_>) = impls.partition(|im| {
+        let modules = im.methods.iter().filter_map(|f| f.origin_module.as_ref());
+        modules.into_iter().any(|name| name.starts_with("<stdlib>"))
+    });
+    for im in of_library.into_iter().chain(own) {
         let mut target = im.target_ty.clone();
         // An impl of an alias is not one of the type behind it.
         if im.type_params.is_empty() && aliases.target(&target).is_none() {

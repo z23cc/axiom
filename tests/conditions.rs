@@ -15,6 +15,7 @@ fn circular_preconditions_and_refinements_are_rejected() {
          fn h(x: A) -> bool { true }",
         "type A = u64 where g(self);
          fn g(x: A) -> bool requires { x > 0 } { true }",
+        "fn f(x: u64) -> u64 requires { f(x) > 0 || x == 0 } { 1 }",
     ] {
         let source = format!("module m\n{items}\nfn main() -> u64 {{ 1 }}");
         let (out, _) = cli(&source, &["check"], 2);
@@ -47,6 +48,30 @@ fn circular_preconditions_and_refinements_are_rejected() {
          fn main() -> u64 { g(3) }",
     ] {
         cli(source, &["check"], 0);
+    }
+}
+
+#[test]
+fn a_condition_can_call_its_function_behind_a_guard() {
+    let slow = "fn slow(n: u64) -> bool { let mut i = 0; while i < n { i = i + 1; } i == n }";
+    for (items, value) in [
+        (
+            "fn f(n: u64) -> u64 requires { slow(n) && (n == 0 || f(n - 1) > 0) } { n + 1 }
+             fn main() -> u64 { f(3) }",
+            4,
+        ),
+        (
+            "type Down = u64 where slow(self) && (self == 0 || ok(self - 1));
+             fn ok(n: Down) -> bool { n < 100 }
+             fn main() -> u64 { if ok(3) { 1 } else { 0 } }",
+            1,
+        ),
+    ] {
+        let (out, _) = cli(&format!("module m\n{slow}\n{items}"), &["run"], 0);
+        assert!(
+            out.trim_end().ends_with(&format!("=> {value}")),
+            "{items}\n{out}"
+        );
     }
 }
 

@@ -86,7 +86,7 @@ pub fn check_module(m: &Module) -> CheckResult {
     let mut linked = m.clone();
     crate::stdlib::link_referenced_stdlib(&mut linked);
     let mut res = check_module_linked(&linked);
-    res.diagnostics.extend(impls::duplicate_impls(m));
+    res.diagnostics.extend(impls::duplicate_impls(&linked));
     res.diagnostics.extend(conditions::circular_conditions(m));
     res
 }
