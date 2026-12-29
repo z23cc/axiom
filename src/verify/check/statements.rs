@@ -517,7 +517,9 @@ impl Checker {
                     }
                 }
                 let mut body_env = env.clone();
+                self.loop_depth += 1;
                 self.check_block(body, f, active_tier, &mut body_env, None);
+                self.loop_depth -= 1;
                 let after_loop_moved = self.moved_bindings.clone();
                 self.check_loop_moves(
                     body,
@@ -557,7 +559,9 @@ impl Checker {
                 let mut body_env = env.clone();
                 let vi = self.new_var(elem_ty, false, false, true);
                 self.bind(&mut body_env, var, vi, f, *span);
+                self.loop_depth += 1;
                 self.check_block(body, f, active_tier, &mut body_env, None);
+                self.loop_depth -= 1;
                 let after_loop_moved = self.moved_bindings.clone();
                 self.check_loop_moves(body, f, env, &before_loop_moved, &after_loop_moved);
                 self.sync_env_moved(env);
@@ -585,7 +589,9 @@ impl Checker {
                 let mut body_env = env.clone();
                 let vi = self.new_var(TypeExpr::U64, false, false, true);
                 self.bind(&mut body_env, var, vi, f, *span);
+                self.loop_depth += 1;
                 self.check_block(body, f, active_tier, &mut body_env, None);
+                self.loop_depth -= 1;
                 let after_loop_moved = self.moved_bindings.clone();
                 self.check_loop_moves(body, f, env, &before_loop_moved, &after_loop_moved);
                 self.sync_env_moved(env);
@@ -746,6 +752,28 @@ impl Checker {
                 self.arena_depth -= 1;
                 self.arena_vars = saved_vars;
                 self.sync_env_moved(env);
+            }
+            Stmt::Break(span) => {
+                if self.loop_depth == 0 {
+                    self.error(
+                        "BREAK_OUTSIDE_LOOP",
+                        &f.name,
+                        *span,
+                        "`break` can only be used inside a `while` or `for` loop".into(),
+                        vec![],
+                    );
+                }
+            }
+            Stmt::Continue(span) => {
+                if self.loop_depth == 0 {
+                    self.error(
+                        "CONTINUE_OUTSIDE_LOOP",
+                        &f.name,
+                        *span,
+                        "`continue` can only be used inside a `while` or `for` loop".into(),
+                        vec![],
+                    );
+                }
             }
             Stmt::ExprStmt { expr, .. } => {
                 if let Expr::Match {

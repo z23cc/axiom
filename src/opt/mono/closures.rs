@@ -22,6 +22,7 @@ enum IterSink {
         body: Box<Expr>,
     },
     Sum,
+    Count,
     CollectVec,
 }
 
@@ -170,6 +171,8 @@ fn extract_iter_chain(expr: &Expr) -> Option<(Expr, Vec<IterStage>, IterSink, Sp
             body: body.clone(),
         },
         ("sum", []) => IterSink::Sum,
+        ("count", []) => IterSink::Count,
+        ("collect", []) => IterSink::CollectVec,
         (
             "map",
             [CallArg {
@@ -241,8 +244,12 @@ fn extract_iter_chain(expr: &Expr) -> Option<(Expr, Vec<IterStage>, IterSink, Sp
                 method: m,
                 args: a,
                 span: root_sp,
-            } => match (m.as_str(), a.as_slice()) {
+            } => match (root_name.as_str(), m.as_str(), a.as_slice()) {
+                ("Range", "new", [_, _]) => {
+                    break cur.clone();
+                }
                 (
+                    _,
                     "map",
                     [CallArg {
                         expr: Expr::Closure { params, body, .. },
@@ -256,6 +263,7 @@ fn extract_iter_chain(expr: &Expr) -> Option<(Expr, Vec<IterStage>, IterSink, Sp
                     break Expr::Var(root_name.clone(), *root_sp);
                 }
                 (
+                    _,
                     "filter",
                     [CallArg {
                         expr: Expr::Closure { params, body, .. },
@@ -274,7 +282,14 @@ fn extract_iter_chain(expr: &Expr) -> Option<(Expr, Vec<IterStage>, IterSink, Sp
         }
     };
 
-    if stages_rev.is_empty() || (stages_rev.len() < 2 && matches!(sink, IterSink::CollectVec)) {
+    let is_range = matches!(
+        &source_expr,
+        Expr::MethodCall { receiver, method, args, .. }
+            if receiver == "Range" && method == "new" && args.len() == 2
+    );
+    if !is_range
+        && (stages_rev.is_empty() || (stages_rev.len() < 2 && matches!(sink, IterSink::CollectVec)))
+    {
         return None;
     }
     stages_rev.reverse();
@@ -760,11 +775,272 @@ impl ClosureDefunc {
                 }
             }
 
-            // Inline Fold / Sum chains directly at the call site when `src_expr` is a local `Vec`
+            // Zero-allocation Range Iterator Fusion: `(lo..hi).filter(...).map(...).sum()/fold/count/collect`!
+            if let Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } = &src_expr
+            {
+                if receiver == "Range" && method == "new" && args.len() == 2 {
+                    let lo_e = args[0].expr.clone();
+                    let hi_e = args[1].expr.clone();
+                    if matches!(
+                        sink,
+                        IterSink::Fold { .. } | IterSink::Sum | IterSink::Count
+                    ) {
+                        let acc_name = format!("__fuse_acc_{chain_id}");
+                        let i_name = format!("__fuse_i_{chain_id}");
+                        let (init_expr, sink_stmt) = match sink {
+                            IterSink::Fold {
+                                init,
+                                acc_var,
+                                elem_var,
+                                body,
+                            } => {
+                                let b1 = subst_var_expr(&body, &elem_var, &final_var);
+                                let b2 = subst_var_expr(&b1, &acc_var, &acc_name);
+                                (
+                                    *init,
+                                    Stmt::Assign {
+                                        target: LValue::Var(acc_name.clone(), s),
+                                        op: AssignOp::Assign,
+                                        value: b2,
+                                        span: s,
+                                    },
+                                )
+                            }
+                            IterSink::Sum => (
+                                Expr::IntLit(0, s),
+                                Stmt::Assign {
+                                    target: LValue::Var(acc_name.clone(), s),
+                                    op: AssignOp::AddAssign,
+                                    value: Expr::Var(final_var.clone(), s),
+                                    span: s,
+                                },
+                            ),
+                            IterSink::Count => (
+                                Expr::IntLit(0, s),
+                                Stmt::Assign {
+                                    target: LValue::Var(acc_name.clone(), s),
+                                    op: AssignOp::AddAssign,
+                                    value: Expr::IntLit(1, s),
+                                    span: s,
+                                },
+                            ),
+                            IterSink::CollectVec => unreachable!(),
+                        };
+                        let mut loop_body_stmts = vec![Stmt::Let {
+                            mutable: false,
+                            name: v0_name.clone(),
+                            ty: Some(TypeExpr::U64),
+                            value: Expr::Var(i_name.clone(), s),
+                            span: s,
+                        }];
+                        loop_body_stmts.extend(build_fused_stage_stmts(
+                            &stages, &v0_name, chain_id, 0, sink_stmt, s,
+                        ));
+                        *expr = Expr::IfExpr {
+                            cond: Box::new(Expr::BoolLit(true, s)),
+                            then_blk: Block {
+                                stmts: vec![
+                                    Stmt::Let {
+                                        mutable: true,
+                                        name: acc_name.clone(),
+                                        ty: Some(TypeExpr::U64),
+                                        value: init_expr,
+                                        span: s,
+                                    },
+                                    Stmt::ForRange {
+                                        var: i_name,
+                                        start: lo_e,
+                                        end: hi_e,
+                                        body: Block {
+                                            stmts: loop_body_stmts,
+                                            tail: None,
+                                            span: s,
+                                        },
+                                        span: s,
+                                    },
+                                ],
+                                tail: Some(Box::new(Expr::Var(acc_name, s))),
+                                span: s,
+                            },
+                            else_blk: Block {
+                                stmts: Vec::new(),
+                                tail: Some(Box::new(Expr::IntLit(0, s))),
+                                span: s,
+                            },
+                            span: s,
+                        };
+                        return false;
+                    }
+                    // Range `.collect()` -> helper fn returning preallocated `Vec` (zero intermediate allocs)
+                    let fname = format!("__ax_range_fused_collect_{chain_id}");
+                    let mut fn_params = vec![
+                        Param {
+                            mode: ParamMode::Read,
+                            name: "__lo".into(),
+                            ty: TypeExpr::U64,
+                            span: s,
+                        },
+                        Param {
+                            mode: ParamMode::Read,
+                            name: "__hi".into(),
+                            ty: TypeExpr::U64,
+                            span: s,
+                        },
+                    ];
+                    let mut call_args = vec![
+                        CallArg {
+                            mode: ParamMode::Read,
+                            expr: lo_e,
+                            span: s,
+                        },
+                        CallArg {
+                            mode: ParamMode::Read,
+                            expr: hi_e,
+                            span: s,
+                        },
+                    ];
+                    for cap in &captures {
+                        let cty = var_tys.get(cap).cloned().unwrap_or(TypeExpr::U64);
+                        fn_params.push(Param {
+                            mode: ParamMode::Read,
+                            name: cap.clone(),
+                            ty: cty,
+                            span: s,
+                        });
+                        call_args.push(CallArg {
+                            mode: ParamMode::Read,
+                            expr: Expr::Var(cap.clone(), s),
+                            span: s,
+                        });
+                    }
+                    let sink_stmt = Stmt::ExprStmt {
+                        expr: Expr::MethodCall {
+                            receiver: "__fuse_out".into(),
+                            method: "push".into(),
+                            args: vec![CallArg {
+                                mode: ParamMode::Read,
+                                expr: Expr::Var(final_var.clone(), s),
+                                span: s,
+                            }],
+                            span: s,
+                        },
+                        span: s,
+                    };
+                    let mut loop_body_stmts = vec![Stmt::Let {
+                        mutable: false,
+                        name: v0_name.clone(),
+                        ty: Some(TypeExpr::U64),
+                        value: Expr::Var("__i".into(), s),
+                        span: s,
+                    }];
+                    loop_body_stmts.extend(build_fused_stage_stmts(
+                        &stages, &v0_name, chain_id, 0, sink_stmt, s,
+                    ));
+                    let fn_body = Block {
+                        stmts: vec![
+                            Stmt::Let {
+                                mutable: false,
+                                name: "__cap".into(),
+                                ty: Some(TypeExpr::U64),
+                                value: Expr::IfExpr {
+                                    cond: Box::new(Expr::Binary {
+                                        op: BinOp::Gt,
+                                        lhs: Box::new(Expr::Var("__hi".into(), s)),
+                                        rhs: Box::new(Expr::Var("__lo".into(), s)),
+                                        span: s,
+                                    }),
+                                    then_blk: Block {
+                                        stmts: Vec::new(),
+                                        tail: Some(Box::new(Expr::Binary {
+                                            op: BinOp::Sub,
+                                            lhs: Box::new(Expr::Var("__hi".into(), s)),
+                                            rhs: Box::new(Expr::Var("__lo".into(), s)),
+                                            span: s,
+                                        })),
+                                        span: s,
+                                    },
+                                    else_blk: Block {
+                                        stmts: Vec::new(),
+                                        tail: Some(Box::new(Expr::IntLit(0, s))),
+                                        span: s,
+                                    },
+                                    span: s,
+                                },
+                                span: s,
+                            },
+                            Stmt::Let {
+                                mutable: true,
+                                name: "__fuse_out".into(),
+                                ty: Some(TypeExpr::Named("Vec".into())),
+                                value: Expr::MethodCall {
+                                    receiver: "Vec".into(),
+                                    method: "with_capacity".into(),
+                                    args: vec![CallArg {
+                                        mode: ParamMode::Read,
+                                        expr: Expr::Var("__cap".into(), s),
+                                        span: s,
+                                    }],
+                                    span: s,
+                                },
+                                span: s,
+                            },
+                            Stmt::ForRange {
+                                var: "__i".into(),
+                                start: Expr::Var("__lo".into(), s),
+                                end: Expr::Var("__hi".into(), s),
+                                body: Block {
+                                    stmts: loop_body_stmts,
+                                    tail: None,
+                                    span: s,
+                                },
+                                span: s,
+                            },
+                        ],
+                        tail: Some(Box::new(Expr::Var("__fuse_out".into(), s))),
+                        span: s,
+                    };
+                    self.generated.push(FnDef {
+                        tier: Tier::Shared,
+                        reactive: false,
+                        memo: false,
+                        is_priv: false,
+                        origin_module: None,
+                        name: fname.clone(),
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        params: fn_params,
+                        ret_ty: TypeExpr::Named("Vec".into()),
+                        uses: Vec::new(),
+                        fails: Vec::new(),
+                        requires: Vec::new(),
+                        ensures_bind: None,
+                        ensures: Vec::new(),
+                        decreases: None,
+                        body: fn_body,
+                        span: s,
+                    });
+                    *expr = Expr::Call {
+                        callee: fname,
+                        args: call_args,
+                        span: s,
+                    };
+                    return true;
+                }
+            }
+
+            // Inline Fold / Sum / Count chains directly at the call site when `src_expr` is a local `Vec`
             // variable so SSA Value-Range Propagation (VRP) sees the Vec's element bounds, proves
             // inner map arithmetic overflow-free (`nuw`), and if-converts `filter` to branchless `Select`!
             if let Expr::Var(ref src_var, _) = src_expr {
-                if matches!(sink, IterSink::Fold { .. } | IterSink::Sum) {
+                if matches!(
+                    sink,
+                    IterSink::Fold { .. } | IterSink::Sum | IterSink::Count
+                ) {
                     let acc_name = format!("__fuse_acc_{chain_id}");
                     let n_name = format!("__fuse_n_{chain_id}");
                     let i_name = format!("__fuse_i_{chain_id}");
@@ -793,6 +1069,15 @@ impl ClosureDefunc {
                                 target: LValue::Var(acc_name.clone(), s),
                                 op: AssignOp::AddAssign,
                                 value: Expr::Var(final_var.clone(), s),
+                                span: s,
+                            },
+                        ),
+                        IterSink::Count => (
+                            Expr::IntLit(0, s),
+                            Stmt::Assign {
+                                target: LValue::Var(acc_name.clone(), s),
+                                op: AssignOp::AddAssign,
+                                value: Expr::IntLit(1, s),
                                 span: s,
                             },
                         ),
@@ -928,8 +1213,13 @@ impl ClosureDefunc {
                             false,
                         )
                     }
-                    IterSink::Sum => {
-                        let fname = format!("__ax_vec_fused_sum_{chain_id}");
+                    IterSink::Sum | IterSink::Count => {
+                        let is_count = matches!(sink, IterSink::Count);
+                        let fname = if is_count {
+                            format!("__ax_vec_fused_count_{chain_id}")
+                        } else {
+                            format!("__ax_vec_fused_sum_{chain_id}")
+                        };
                         let params = vec![Param {
                             mode: ParamMode::Read,
                             name: "__src".into(),
@@ -960,7 +1250,11 @@ impl ClosureDefunc {
                         let sstmt = Stmt::Assign {
                             target: LValue::Var("__fuse_acc".into(), s),
                             op: AssignOp::AddAssign,
-                            value: Expr::Var(final_var.clone(), s),
+                            value: if is_count {
+                                Expr::IntLit(1, s)
+                            } else {
+                                Expr::Var(final_var.clone(), s)
+                            },
                             span: s,
                         };
                         (

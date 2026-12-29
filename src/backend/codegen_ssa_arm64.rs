@@ -20,6 +20,7 @@ use std::collections::{BTreeSet, HashMap};
 pub struct SsaArm64Code {
     pub words: Vec<u32>,
     pub call_patches: Vec<(usize, String)>,
+    pub ext_call_patches: Vec<(usize, String)>,
     pub loops_unrolled: usize,
     pub regs_allocated: usize,
     pub reused_regs: usize,
@@ -91,7 +92,16 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
                 | SsaOp::UnaryOp { .. }
                 | SsaOp::Select { .. }
                 | SsaOp::Crc32Byte { .. } => {}
-                SsaOp::RuntimeCall { args, .. } if allow_jit_rt && args.len() <= 3 => {}
+                SsaOp::RuntimeCall { args, .. }
+                    if allow_jit_rt
+                        && args.len() <= 3
+                        && inst.ty != SsaType::F64
+                        && args.iter().all(|(_, a)| {
+                            ssa.blocks.iter().all(|b| {
+                                b.phis.iter().all(|p| p.id != *a || p.ty != SsaType::F64)
+                                    && b.insts.iter().all(|i| i.id != *a || i.ty != SsaType::F64)
+                            })
+                        }) => {}
                 SsaOp::Call { args, .. } if args.len() <= 8 => {}
                 SsaOp::VecGet { .. } | SsaOp::VecSet { .. } | SsaOp::VecLen { .. }
                     if allow_jit_rt => {}
@@ -128,6 +138,20 @@ pub fn emit_ssa_fn_arm64(ssa: &SsaFn) -> Option<SsaArm64Code> {
 /// Compile a verified `SsaFn` directly into 3-operand register-allocated AArch64 machine code,
 /// optionally inlining `AxVec` memory ops (`LDR/STR [data, idx, LSL #3]`) & JIT runtime helpers.
 pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaArm64Code> {
+    emit_ssa_fn_arm64_inner(ssa, allow_jit_rt, false)
+}
+
+/// Compile a verified `SsaFn` into relocatable Mach-O/ELF object machine code (`--fast`),
+/// emitting `BL` symbol relocations in `ext_call_patches` for external C runtime symbols.
+pub fn emit_ssa_fn_arm64_obj(ssa: &SsaFn) -> Option<SsaArm64Code> {
+    emit_ssa_fn_arm64_inner(ssa, true, true)
+}
+
+fn emit_ssa_fn_arm64_inner(
+    ssa: &SsaFn,
+    allow_jit_rt: bool,
+    obj_reloc: bool,
+) -> Option<SsaArm64Code> {
     if !is_ssa_direct_arm64_eligible_with_rt(ssa, allow_jit_rt) {
         return None;
     }
@@ -152,10 +176,11 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
         next_spill_slot,
         reused_regs,
         spills_avoided,
-        unroll_plan,
+        unroll_plans,
     } = allocate_arm64_regs(ssa, &rpo, allow_jit_rt)?;
     let mut words: Vec<u32> = Vec::with_capacity(160);
     let mut call_patches: Vec<(usize, String)> = Vec::new();
+    let mut ext_call_patches: Vec<(usize, String)> = Vec::new();
     let mut loops_unrolled = 0usize;
     let mut f64_ops = 0usize;
 
@@ -382,12 +407,28 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
     };
 
     // Emit a single SSA instruction (GPR or FPR, register or spilled!)
-    // Cold OOB traps `(bhs_site, trap_addr, rv, ri, opt_rval)` are deferred out-of-line after `RET`
+    // Cold OOB traps `(bhs_site, trap_sym, rv, ri, opt_rval)` are deferred out-of-line after `RET`
     // so hot Vec loops stay 100% straight-line with zero cold code polluting I-cache!
-    type ColdOobTrap = (usize, u64, u32, u32, Option<u32>);
+    type ColdOobTrap = (usize, &'static str, u32, u32, Option<u32>);
     let mut cold_oobs: Vec<ColdOobTrap> = Vec::new();
+    let emit_rt_call = |words: &mut Vec<u32>,
+                        ext_call_patches: &mut Vec<(usize, String)>,
+                        sym: &str|
+     -> Option<bool> {
+        if obj_reloc {
+            ext_call_patches.push((words.len(), sym.to_string()));
+            words.push(0x9400_0000); // BL <reloc>
+            Some(sym == "axiom_vec_sum_f64")
+        } else {
+            let (addr, ret_fp) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym)?;
+            emit_imm64_reg(words, 16, addr);
+            words.push(enc_blr(16));
+            Some(ret_fp)
+        }
+    };
     let mut emit_inst = |words: &mut Vec<u32>,
                          call_patches: &mut Vec<(usize, String)>,
+                         ext_call_patches: &mut Vec<(usize, String)>,
                          cold_oobs: &mut Vec<ColdOobTrap>,
                          inst: &SsaInst|
      -> Option<()> {
@@ -530,6 +571,17 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                         store_gpr(words, dst, rd);
                         return Some(());
                     }
+                    if matches!(op, BinOp::Mul | BinOp::WrapMul) && matches!(c, 3 | 5 | 9) {
+                        let rn = mat_gpr(words, *lhs, 15)?;
+                        let sh = match c {
+                            3 => 1,
+                            5 => 2,
+                            _ => 3,
+                        };
+                        words.push(enc_add_reg_lsl(rd, rn, rn, sh));
+                        store_gpr(words, dst, rd);
+                        return Some(());
+                    }
                     if *op == BinOp::Div && !is_signed && c > 0 && (c as u64).is_power_of_two() {
                         let rn = mat_gpr(words, *lhs, 15)?;
                         let sh = (c as u64).trailing_zeros();
@@ -621,9 +673,7 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                     words.push(0xf841_07e0 | (ai as u32)); // LDR X_ai, [SP], #16
                 }
                 if matches!(inst.op, SsaOp::RuntimeCall { .. }) {
-                    let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)?;
-                    emit_imm64_reg(words, 16, addr);
-                    words.push(enc_blr(16));
+                    emit_rt_call(words, ext_call_patches, callee)?;
                     if inst.ty == SsaType::Bool {
                         words.push(0x9240_0000);
                     } // AND X0, X0, #1 (C int8_t)
@@ -711,13 +761,14 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                 let rv = mat_gpr(words, *vec_val, 15)?;
                 let ri = mat_gpr(words, *idx, 16)?;
                 if !*unchecked {
-                    let (oob_addr, _) =
+                    if !obj_reloc {
                         crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")?;
+                    }
                     words.push(enc_ldr_x_uoff(17, rv, 1)); // X17 = vec->len
                     words.push(enc_cmp_reg(ri, 17)); // CMP idx, len
                     let j_oob = words.len();
                     words.push(0); // B.HS .cold_oob (NEVER taken on valid accesses!)
-                    cold_oobs.push((j_oob, oob_addr, rv, ri, None));
+                    cold_oobs.push((j_oob, "axiom_vec_get", rv, ri, None));
                 }
                 words.push(enc_ldr_x_uoff(17, rv, 0)); // X17 = vec->data
                 if let Some(dst) = dst_opt {
@@ -759,13 +810,14 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                     mat_gpr(words, *val, 0)?
                 };
                 if !*unchecked {
-                    let (oob_addr, _) =
+                    if !obj_reloc {
                         crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_set")?;
+                    }
                     words.push(enc_ldr_x_uoff(17, rv, 1)); // X17 = vec->len
                     words.push(enc_cmp_reg(ri, 17));
                     let j_oob = words.len();
                     words.push(0); // B.HS .cold_oob
-                    cold_oobs.push((j_oob, oob_addr, rv, ri, Some(rval)));
+                    cold_oobs.push((j_oob, "axiom_vec_set", rv, ri, Some(rval)));
                 }
                 words.push(enc_ldr_x_uoff(17, rv, 0)); // X17 = vec->data
                 words.push(enc_str_x_reg_lsl3(rval, 17, ri)); // STR X_val, [X17, X_idx, LSL #3]
@@ -781,10 +833,7 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                     && receiver_name == "Vec"
                     && matches!(method.as_str(), "new" | "new_f64")
                 {
-                    let (addr, _) =
-                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_new")?;
-                    emit_imm64_reg(words, 16, addr);
-                    words.push(enc_blr(16));
+                    emit_rt_call(words, ext_call_patches, "axiom_vec_new")?;
                     if let Some(dst) = dst_opt {
                         store_gpr(words, dst, 0);
                     }
@@ -797,11 +846,7 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                     if rcap != 0 {
                         words.push(enc_mov_reg(0, rcap));
                     }
-                    let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
-                        "axiom_vec_with_capacity",
-                    )?;
-                    emit_imm64_reg(words, 16, addr);
-                    words.push(enc_blr(16));
+                    emit_rt_call(words, ext_call_patches, "axiom_vec_with_capacity")?;
                     if let Some(dst) = dst_opt {
                         store_gpr(words, dst, 0);
                     }
@@ -810,9 +855,6 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                         "reserve" if args.len() == 1 => {
                             let rv = mat_gpr(words, *v_id, 15)?;
                             let rcap = mat_gpr(words, args[0].1, 1)?;
-                            let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
-                                "axiom_vec_reserve",
-                            )?;
                             if rv != 15 {
                                 words.push(enc_mov_reg(15, rv));
                             }
@@ -820,8 +862,7 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                                 words.push(enc_mov_reg(1, rcap));
                             }
                             words.push(enc_mov_reg(0, 15));
-                            emit_imm64_reg(words, 16, addr);
-                            words.push(enc_blr(16));
+                            emit_rt_call(words, ext_call_patches, "axiom_vec_reserve")?;
                         }
                         "push" if args.len() == 1 => {
                             let rv = mat_gpr(words, *v_id, 15)?;
@@ -833,9 +874,6 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                             } else {
                                 mat_gpr(words, av, 1)?
                             };
-                            let (push_addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
-                                "axiom_vec_push",
-                            )?;
                             // Inline fast path: if len < cap { data[len++] = val; } else { axiom_vec_push }
                             words.push(enc_ldr_x_uoff(16, rv, 1)); // X16 = len
                             words.push(enc_ldr_x_uoff(17, rv, 2)); // X17 = cap
@@ -856,8 +894,7 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                             if rv != 0 {
                                 words.push(enc_mov_reg(0, rv));
                             }
-                            emit_imm64_reg(words, 16, push_addr);
-                            words.push(enc_blr(16));
+                            emit_rt_call(words, ext_call_patches, "axiom_vec_push")?;
                             let done_pos = words.len();
                             words[j_done] = enc_b(j_done, done_pos);
                         }
@@ -890,14 +927,11 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                                 ("__drop", _) => "axiom_vec_drop",
                                 _ => return None,
                             };
-                            let (addr, ret_fp) =
-                                crate::backend::jit_rt::lookup_jit_runtime_symbol(sym)?;
                             let rv = mat_gpr(words, *v_id, 0)?;
                             if rv != 0 {
                                 words.push(enc_mov_reg(0, rv));
                             }
-                            emit_imm64_reg(words, 16, addr);
-                            words.push(enc_blr(16));
+                            let ret_fp = emit_rt_call(words, ext_call_patches, sym)?;
                             if let Some(dst) = dst_opt {
                                 if ret_fp {
                                     store_fpr(words, dst, 0);
@@ -957,8 +991,8 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
     for &bid in &rpo {
         bb_offsets.insert(bid, words.len());
 
-        if let Some(ref plan) = unroll_plan {
-            if plan.header == bid {
+        if let Some(plan) = unroll_plans.get(&bid) {
+            {
                 if let Some(&PhysLoc::Gpr(iv_reg)) = loc_of.get(&plan.iv_phi) {
                     let const_lim = const_ints.get(&plan.limit_val).copied();
                     let lim_reg_opt = match loc_of.get(&plan.limit_val) {
@@ -988,7 +1022,13 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                         for _copy in 0..4 {
                             for &lb in &plan.body_chain {
                                 for inst in &ssa.blocks[lb].insts {
-                                    emit_inst(&mut words, &mut call_patches, &mut cold_oobs, inst)?;
+                                    emit_inst(
+                                        &mut words,
+                                        &mut call_patches,
+                                        &mut ext_call_patches,
+                                        &mut cold_oobs,
+                                        inst,
+                                    )?;
                                 }
                             }
                             emit_phi_moves(&mut words, plan.latch, plan.header)?;
@@ -1018,7 +1058,13 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
 
         let bb = &ssa.blocks[bid];
         for inst in &bb.insts {
-            emit_inst(&mut words, &mut call_patches, &mut cold_oobs, inst)?;
+            emit_inst(
+                &mut words,
+                &mut call_patches,
+                &mut ext_call_patches,
+                &mut cold_oobs,
+                inst,
+            )?;
         }
 
         match bb.term {
@@ -1134,7 +1180,7 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
     }
 
     // Emit out-of-line cold Vec OOB trap stubs at the tail of the function (zero I-cache pollution!)
-    for (bhs_site, oob_addr, rv, ri, opt_rval) in cold_oobs {
+    for (bhs_site, oob_sym, rv, ri, opt_rval) in cold_oobs {
         let stub_pos = words.len();
         let delta = (stub_pos as isize) - (bhs_site as isize);
         if !(-(1 << 18)..(1 << 18)).contains(&delta) {
@@ -1155,13 +1201,20 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
         if rv != 0 {
             words.push(enc_mov_reg(0, rv));
         }
-        emit_imm64_reg(&mut words, 17, oob_addr);
-        words.push(enc_blr(17));
+        if obj_reloc {
+            ext_call_patches.push((words.len(), oob_sym.to_string()));
+            words.push(0x9400_0000);
+        } else {
+            let (oob_addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(oob_sym)?;
+            emit_imm64_reg(&mut words, 17, oob_addr);
+            words.push(enc_blr(17));
+        }
     }
 
     Some(SsaArm64Code {
         words,
         call_patches,
+        ext_call_patches,
         loops_unrolled,
         regs_allocated: loc_of.len(),
         reused_regs,

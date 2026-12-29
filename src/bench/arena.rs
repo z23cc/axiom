@@ -807,13 +807,11 @@ fn bench() -> u64 {{
         let mut pos: i64 = 0;
         while pos >= 0 {{
             let c1 = Str.find_byte(doc, 44, pos);
-            if c1 < 0 {{
-                pos = -1;
-            }} else {{
-                total = total +% Str.parse_u64_at(doc, c1 + 5);
-                let nl = Str.find_byte(doc, 10, c1 + 5);
-                pos = if nl < 0 {{ -1 }} else {{ nl + 1 }};
-            }}
+            if c1 < 0 {{ break; }}
+            total +%= Str.parse_u64_at(doc, c1 + 5);
+            let nl = Str.find_byte(doc, 10, c1 + 5);
+            if nl < 0 {{ break; }}
+            pos = nl + 1;
         }}
     }}
     total

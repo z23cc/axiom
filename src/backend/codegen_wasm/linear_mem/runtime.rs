@@ -642,14 +642,310 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x20);
             write_u32_leb(code, sc.f64a);
         }
+        SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_with_capacity" => {
+            // Allocate 16-byte header + optional `cap * 8` data buffer in linear memory.
+            get(&args[0].1, code)?;
+            code.push(0xA7); // i32.wrap_i64
+            code.push(0x21);
+            write_u32_leb(code, sc.len); // sc.len = cap (i32)
+            emit_wasm_bump_alloc(16, sc, code);
+            code.push(0x1A); // drop
+            code.push(0x20);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x21);
+            write_u32_leb(code, sc.aux); // sc.aux = hdr ptr
+                                         // Zero header [data=0, len=0, cap=0, pad=0]
+            code.push(0x20);
+            write_u32_leb(code, sc.aux);
+            code.push(0x42);
+            write_i64_sleb(code, 0);
+            code.push(0x37);
+            code.push(0x03);
+            write_u32_leb(code, 0);
+            code.push(0x20);
+            write_u32_leb(code, sc.aux);
+            code.push(0x42);
+            write_i64_sleb(code, 0);
+            code.push(0x37);
+            code.push(0x03);
+            write_u32_leb(code, 8);
+            // if cap > 0: alloc cap * 8 bytes and store data & cap
+            code.push(0x20);
+            write_u32_leb(code, sc.len);
+            code.push(0x41);
+            write_i64_sleb(code, 0);
+            code.push(0x4B); // i32.gt_u
+            code.push(0x04); // if (void)
+            code.push(0x40);
+            let bump_idx = rt_helpers.require(RtHelper::BumpAlloc, mem_pool);
+            code.push(0x20);
+            write_u32_leb(code, sc.len);
+            code.push(0x41);
+            write_i64_sleb(code, 3);
+            code.push(0x74); // i32.shl (* 8)
+            code.push(0x10); // call $bump_alloc
+            write_u32_leb(code, bump_idx);
+            code.push(0x21);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x20);
+            write_u32_leb(code, sc.aux);
+            code.push(0x20);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x36); // i32.store offset=0 (data)
+            code.push(0x02);
+            write_u32_leb(code, 0);
+            code.push(0x20);
+            write_u32_leb(code, sc.aux);
+            code.push(0x20);
+            write_u32_leb(code, sc.len);
+            code.push(0x36); // i32.store offset=8 (cap)
+            code.push(0x02);
+            write_u32_leb(code, 8);
+            code.push(0x0B); // end if
+            code.push(0x20);
+            write_u32_leb(code, sc.aux);
+            code.push(0xAD); // i64.extend_i32_u
+        }
+        SsaOp::RuntimeCall { callee, args } if callee == "axiom_str_find_byte" => {
+            // (s, byte, from) -> i64 index or -1
+            get(&args[0].1, code)?;
+            code.push(0xA7);
+            code.push(0x22);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x28); // len
+            code.push(0x02);
+            write_u32_leb(code, 0);
+            code.push(0x21);
+            write_u32_leb(code, sc.len);
+            get(&args[1].1, code)?;
+            code.push(0xA7);
+            code.push(0x41);
+            write_i64_sleb(code, 255);
+            code.push(0x71); // i32.and
+            code.push(0x21);
+            write_u32_leb(code, sc.aux); // target byte
+            get(&args[2].1, code)?;
+            code.push(0xA7);
+            code.push(0x21);
+            write_u32_leb(code, sc.idx); // i = from
+            code.push(0x42);
+            write_i64_sleb(code, -1);
+            code.push(0x21);
+            write_u32_leb(code, sc.i64a); // res = -1
+            code.push(0x02);
+            code.push(0x40);
+            code.push(0x03);
+            code.push(0x40);
+            code.push(0x20);
+            write_u32_leb(code, sc.idx);
+            code.push(0x20);
+            write_u32_leb(code, sc.len);
+            code.push(0x4F); // i32.ge_u
+            code.push(0x0D);
+            write_u32_leb(code, 1);
+            code.push(0x20);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x20);
+            write_u32_leb(code, sc.idx);
+            code.push(0x6A);
+            code.push(0x2D); // load8_u offset=4
+            code.push(0x00);
+            write_u32_leb(code, 4);
+            code.push(0x20);
+            write_u32_leb(code, sc.aux);
+            code.push(0x46); // i32.eq
+            code.push(0x04);
+            code.push(0x40);
+            code.push(0x20);
+            write_u32_leb(code, sc.idx);
+            code.push(0xAD);
+            code.push(0x21);
+            write_u32_leb(code, sc.i64a);
+            code.push(0x0C);
+            write_u32_leb(code, 2);
+            code.push(0x0B);
+            code.push(0x20);
+            write_u32_leb(code, sc.idx);
+            code.push(0x41);
+            write_i64_sleb(code, 1);
+            code.push(0x6A);
+            code.push(0x21);
+            write_u32_leb(code, sc.idx);
+            code.push(0x0C);
+            write_u32_leb(code, 0);
+            code.push(0x0B);
+            code.push(0x0B);
+            code.push(0x20);
+            write_u32_leb(code, sc.i64a);
+        }
+        SsaOp::RuntimeCall { callee, args } if callee == "axiom_str_count_byte" => {
+            get(&args[0].1, code)?;
+            code.push(0xA7);
+            code.push(0x22);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x28);
+            code.push(0x02);
+            write_u32_leb(code, 0);
+            code.push(0x21);
+            write_u32_leb(code, sc.len);
+            get(&args[1].1, code)?;
+            code.push(0xA7);
+            code.push(0x41);
+            write_i64_sleb(code, 255);
+            code.push(0x71);
+            code.push(0x21);
+            write_u32_leb(code, sc.aux);
+            code.push(0x41);
+            write_i64_sleb(code, 0);
+            code.push(0x21);
+            write_u32_leb(code, sc.idx);
+            code.push(0x42);
+            write_i64_sleb(code, 0);
+            code.push(0x21);
+            write_u32_leb(code, sc.i64a);
+            code.push(0x02);
+            code.push(0x40);
+            code.push(0x03);
+            code.push(0x40);
+            code.push(0x20);
+            write_u32_leb(code, sc.idx);
+            code.push(0x20);
+            write_u32_leb(code, sc.len);
+            code.push(0x4F);
+            code.push(0x0D);
+            write_u32_leb(code, 1);
+            code.push(0x20);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x20);
+            write_u32_leb(code, sc.idx);
+            code.push(0x6A);
+            code.push(0x2D);
+            code.push(0x00);
+            write_u32_leb(code, 4);
+            code.push(0x20);
+            write_u32_leb(code, sc.aux);
+            code.push(0x46);
+            code.push(0x04);
+            code.push(0x40);
+            code.push(0x20);
+            write_u32_leb(code, sc.i64a);
+            code.push(0x42);
+            write_i64_sleb(code, 1);
+            code.push(0x7C); // i64.add
+            code.push(0x21);
+            write_u32_leb(code, sc.i64a);
+            code.push(0x0B);
+            code.push(0x20);
+            write_u32_leb(code, sc.idx);
+            code.push(0x41);
+            write_i64_sleb(code, 1);
+            code.push(0x6A);
+            code.push(0x21);
+            write_u32_leb(code, sc.idx);
+            code.push(0x0C);
+            write_u32_leb(code, 0);
+            code.push(0x0B);
+            code.push(0x0B);
+            code.push(0x20);
+            write_u32_leb(code, sc.i64a);
+        }
+        SsaOp::RuntimeCall { callee, args } if callee == "axiom_str_parse_u64_at" => {
+            get(&args[0].1, code)?;
+            code.push(0xA7);
+            code.push(0x22);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x28);
+            code.push(0x02);
+            write_u32_leb(code, 0);
+            code.push(0x21);
+            write_u32_leb(code, sc.len);
+            get(&args[1].1, code)?;
+            code.push(0xA7);
+            code.push(0x21);
+            write_u32_leb(code, sc.idx);
+            code.push(0x42);
+            write_i64_sleb(code, 0);
+            code.push(0x21);
+            write_u32_leb(code, sc.i64a);
+            code.push(0x02);
+            code.push(0x40);
+            code.push(0x03);
+            code.push(0x40);
+            code.push(0x20);
+            write_u32_leb(code, sc.idx);
+            code.push(0x20);
+            write_u32_leb(code, sc.len);
+            code.push(0x4F);
+            code.push(0x0D);
+            write_u32_leb(code, 1);
+            code.push(0x20);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x20);
+            write_u32_leb(code, sc.idx);
+            code.push(0x6A);
+            code.push(0x2D);
+            code.push(0x00);
+            write_u32_leb(code, 4);
+            code.push(0x41);
+            write_i64_sleb(code, 48);
+            code.push(0x6B); // i32.sub ('0')
+            code.push(0x22);
+            write_u32_leb(code, sc.aux);
+            code.push(0x41);
+            write_i64_sleb(code, 10);
+            code.push(0x4F); // i32.ge_u (>= 10 -> stop)
+            code.push(0x0D);
+            write_u32_leb(code, 1);
+            code.push(0x20);
+            write_u32_leb(code, sc.i64a);
+            code.push(0x42);
+            write_i64_sleb(code, 10);
+            code.push(0x7E); // i64.mul
+            code.push(0x20);
+            write_u32_leb(code, sc.aux);
+            code.push(0xAD);
+            code.push(0x7C); // i64.add
+            code.push(0x21);
+            write_u32_leb(code, sc.i64a);
+            code.push(0x20);
+            write_u32_leb(code, sc.idx);
+            code.push(0x41);
+            write_i64_sleb(code, 1);
+            code.push(0x6A);
+            code.push(0x21);
+            write_u32_leb(code, sc.idx);
+            code.push(0x0C);
+            write_u32_leb(code, 0);
+            code.push(0x0B);
+            code.push(0x0B);
+            code.push(0x20);
+            write_u32_leb(code, sc.i64a);
+        }
         SsaOp::RuntimeCall { callee, .. }
             if matches!(
                 callee.as_str(),
-                "axiom_vec_drop" | "axiom_map_drop" | "axiom_smap_drop"
+                "axiom_vec_drop"
+                    | "axiom_map_drop"
+                    | "axiom_smap_drop"
+                    | "axiom_vec_reserve"
+                    | "axiom_map_reserve"
+                    | "axiom_smap_reserve"
+                    | "axiom_arena_enter"
+                    | "axiom_arena_exit"
             ) =>
         {
-            // Linear-memory bump arena: drop is a zero-cost no-op.
+            // Linear-memory bump arena: drop/reserve/arena markers are zero-cost no-ops.
             has_result = false;
+        }
+        SsaOp::RuntimeCall { callee, .. }
+            if matches!(
+                callee.as_str(),
+                "axiom_map_with_capacity" | "axiom_smap_with_capacity"
+            ) =>
+        {
+            let helper_idx = rt_helpers.require(RtHelper::MapNew, mem_pool);
+            code.push(0x10); // call $map_new
+            write_u32_leb(code, helper_idx);
         }
         SsaOp::RuntimeCall { callee, args }
             if matches!(callee.as_str(), "axiom_map_len" | "axiom_smap_len") =>

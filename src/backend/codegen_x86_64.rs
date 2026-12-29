@@ -750,24 +750,30 @@ impl X86Emitter {
 
         // Fast-path BEFORE `lower_full`: skip full lowering completely on non-SIMD SSA-Direct fns!
         let mut tried_direct = false;
-        if !self.obj_mode
-            && !f.memo
+        if !f.memo
             && !crate::opt::ssa::simd::fn_has_direct_self_call(f)
             && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
         {
             tried_direct = true;
             if let Some(ssa_fn) = lowering.for_codegen_with_proof(f, is_proven) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
-                if let Some(ssa_code) =
+                let ssa_code_opt = if self.obj_mode {
+                    crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj(&ssa_fn)
+                } else {
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
                         &ssa_fn,
                         self.jit_mode,
                     )
-                {
-                    let uses_rt = ssa_code.uses_jit_rt || is_proven;
+                };
+                if let Some(ssa_code) = ssa_code_opt {
+                    let uses_rt =
+                        ssa_code.uses_jit_rt || !ssa_code.ext_call_patches.is_empty() || is_proven;
                     self.code.extend_from_slice(&ssa_code.bytes);
                     for (rel, callee) in &ssa_code.call_patches {
                         self.call_patches.push((off + *rel, callee.clone()));
+                    }
+                    for (rel, sym) in &ssa_code.ext_call_patches {
+                        self.obj_ext_calls.push((off + *rel, sym.clone()));
                     }
                     self.ssa_direct_fns += 1;
                     self.ssa_loops_unrolled += ssa_code.loops_unrolled;
@@ -805,7 +811,6 @@ impl X86Emitter {
 
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
         if !tried_direct
-            && !self.obj_mode
             && !f.memo
             && !ssa_is_self_recursive(&full_ssa)
             && !has_simd
@@ -813,16 +818,23 @@ impl X86Emitter {
         {
             if let Some(ssa_fn) = lowering.for_codegen_with_proof(f, is_proven) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
-                if let Some(ssa_code) =
+                let ssa_code_opt = if self.obj_mode {
+                    crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj(&ssa_fn)
+                } else {
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
                         &ssa_fn,
                         self.jit_mode,
                     )
-                {
-                    let uses_rt = ssa_code.uses_jit_rt || is_proven;
+                };
+                if let Some(ssa_code) = ssa_code_opt {
+                    let uses_rt =
+                        ssa_code.uses_jit_rt || !ssa_code.ext_call_patches.is_empty() || is_proven;
                     self.code.extend_from_slice(&ssa_code.bytes);
                     for (rel, callee) in &ssa_code.call_patches {
                         self.call_patches.push((off + *rel, callee.clone()));
+                    }
+                    for (rel, sym) in &ssa_code.ext_call_patches {
+                        self.obj_ext_calls.push((off + *rel, sym.clone()));
                     }
                     self.ssa_direct_fns += 1;
                     self.ssa_loops_unrolled += ssa_code.loops_unrolled;

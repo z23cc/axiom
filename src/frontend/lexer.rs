@@ -31,6 +31,8 @@ pub enum TokenKind {
     While,
     For,
     In,
+    Break,
+    Continue,
     Match,
     Return,
     Fail,
@@ -80,6 +82,9 @@ pub enum TokenKind {
     Eq,
     PlusEq,
     MinusEq,
+    StarEq,
+    SlashEq,
+    PlusPctEq,
     EqEq,
     BangEq,
     Lt,
@@ -427,6 +432,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 "while" => TokenKind::While,
                 "for" => TokenKind::For,
                 "in" => TokenKind::In,
+                "break" => TokenKind::Break,
+                "continue" => TokenKind::Continue,
                 "match" => TokenKind::Match,
                 "return" => TokenKind::Return,
                 "fail" => TokenKind::Fail,
@@ -440,6 +447,22 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             };
             tokens.push(Token {
                 kind,
+                span: Span {
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: i,
+                },
+            });
+            continue;
+        }
+
+        // Three-character operator (`+%=`)
+        if ch == '+' && i + 2 < len && bytes[i + 1] == b'%' && bytes[i + 2] == b'=' {
+            i += 3;
+            col += 3;
+            tokens.push(Token {
+                kind: TokenKind::PlusPctEq,
                 span: Span {
                     line: start_line,
                     col: start_col,
@@ -470,6 +493,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             ('|', Some('|')) => Some(TokenKind::OrOr),
             ('+', Some('=')) => Some(TokenKind::PlusEq),
             ('-', Some('=')) => Some(TokenKind::MinusEq),
+            ('*', Some('=')) => Some(TokenKind::StarEq),
+            ('/', Some('=')) => Some(TokenKind::SlashEq),
             ('+', Some('%')) => Some(TokenKind::PlusPct),
             ('-', Some('%')) => Some(TokenKind::MinusPct),
             ('*', Some('%')) => Some(TokenKind::StarPct),

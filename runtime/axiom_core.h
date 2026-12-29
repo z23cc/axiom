@@ -81,6 +81,7 @@ uint64_t axiom_str_parse_u64_at(const char* s, uint64_t pos);
 void* axiom_strbuf_new(void);
 void* axiom_strbuf_with_capacity(uint64_t cap);
 void axiom_strbuf_push_str(void* sbp, const char* s);
+void axiom_strbuf_push_bytes(void* sbp, const char* s, uint64_t n);
 void axiom_strbuf_push_slice(void* sbp, const char* s, uint64_t start, uint64_t end);
 void axiom_strbuf_push_byte(void* sbp, uint64_t b);
 void axiom_strbuf_push_u64(void* sbp, uint64_t v);

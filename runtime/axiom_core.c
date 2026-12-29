@@ -41,6 +41,7 @@ typedef struct AxArenaFrame {
 
 static __thread AxArenaFrame* tl_arena = NULL;
 static __thread AxArenaSlab* tl_arena_slab_cache = NULL;
+static __thread AxArenaFrame* tl_arena_frame_cache = NULL;
 static uint64_t g_arena_freed_bytes = 0;
 
 static AxArenaSlab* ax_arena_new_slab(size_t min_cap) {
@@ -65,7 +66,7 @@ static AxArenaSlab* ax_arena_new_slab(size_t min_cap) {
     return s;
 }
 
-void* ax_arena_alloc_aligned(size_t bytes, size_t align) {
+void* ax_arena_alloc_uninit(size_t bytes, size_t align) {
     if (!tl_arena) return NULL;
     if (align < 8) align = 8;
     AxArenaSlab* s = tl_arena->head;
@@ -80,13 +81,23 @@ void* ax_arena_alloc_aligned(size_t bytes, size_t align) {
     }
     void* out = s->base + aligned_off;
     s->off = aligned_off + bytes;
-    memset(out, 0, bytes);
+    return out;
+}
+
+void* ax_arena_alloc_aligned(size_t bytes, size_t align) {
+    void* out = ax_arena_alloc_uninit(bytes, align);
+    if (out) memset(out, 0, bytes);
     return out;
 }
 
 void axiom_arena_enter(void) {
-    AxArenaFrame* f = (AxArenaFrame*)malloc(sizeof(AxArenaFrame));
-    if (!f) return;
+    AxArenaFrame* f = tl_arena_frame_cache;
+    if (f) {
+        tl_arena_frame_cache = NULL;
+    } else {
+        f = (AxArenaFrame*)malloc(sizeof(AxArenaFrame));
+        if (!f) return;
+    }
     f->head = ax_arena_new_slab(4 * 1024 * 1024);
     f->prev = tl_arena;
     tl_arena = f;
@@ -112,7 +123,13 @@ void axiom_arena_exit(void) {
         s = nxt;
     }
     __atomic_fetch_add(&g_arena_freed_bytes, reclaimed, __ATOMIC_RELAXED);
-    free(f);
+    if (tl_arena_frame_cache == NULL) {
+        f->head = NULL;
+        f->prev = NULL;
+        tl_arena_frame_cache = f;
+    } else {
+        free(f);
+    }
 }
 
 uint64_t axiom_arena_freed_bytes(void) {
@@ -337,7 +354,7 @@ static void ax_strbuf_reserve_impl(AxStrBuf* sb, uint64_t need) {
     uint64_t ncap = sb->cap < 64 ? 64 : sb->cap;
     while (ncap < need) ncap *= 2;
     if (sb->is_arena && tl_arena != NULL) {
-        char* nd = (char*)ax_arena_alloc_aligned((size_t)ncap, 8);
+        char* nd = (char*)ax_arena_alloc_uninit((size_t)ncap, 8);
         if (!nd) return;
         if (sb->data && sb->len > 0) memcpy(nd, sb->data, (size_t)sb->len);
         nd[sb->len] = '\0';
@@ -368,6 +385,16 @@ void* axiom_strbuf_with_capacity(uint64_t cap) {
     if (!sb) return NULL;
     if (cap > 0) ax_strbuf_reserve_impl(sb, cap + 1);
     return sb;
+}
+
+void axiom_strbuf_push_bytes(void* sbp, const char* s, uint64_t n) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    if (!sb || !s || n == 0) return;
+    ax_strbuf_reserve_impl(sb, sb->len + n + 1);
+    if (!sb->data) return;
+    memcpy(sb->data + sb->len, s, (size_t)n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
 }
 
 void axiom_strbuf_push_str(void* sbp, const char* s) {
@@ -406,23 +433,37 @@ void axiom_strbuf_push_byte(void* sbp, uint64_t b) {
 }
 
 void axiom_strbuf_push_u64(void* sbp, uint64_t v) {
+    static const char k_digits200[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
     AxStrBuf* sb = (AxStrBuf*)sbp;
     if (!sb) return;
     char tmp[24];
-    int n = 0;
-    if (v == 0) {
-        tmp[n++] = '0';
+    int pos = 24;
+    while (v >= 100u) {
+        uint64_t q = v / 100u;
+        uint64_t r = (v - q * 100u) * 2u;
+        v = q;
+        pos -= 2;
+        tmp[pos] = k_digits200[r];
+        tmp[pos + 1] = k_digits200[r + 1];
+    }
+    if (v >= 10u) {
+        uint64_t r = v * 2u;
+        pos -= 2;
+        tmp[pos] = k_digits200[r];
+        tmp[pos + 1] = k_digits200[r + 1];
     } else {
-        while (v > 0) {
-            tmp[n++] = (char)('0' + (v % 10u));
-            v /= 10u;
-        }
+        tmp[--pos] = (char)('0' + v);
     }
-    ax_strbuf_reserve_impl(sb, sb->len + (uint64_t)n + 1);
+    uint64_t n = (uint64_t)(24 - pos);
+    ax_strbuf_reserve_impl(sb, sb->len + n + 1);
     if (!sb->data) return;
-    for (int i = n - 1; i >= 0; i--) {
-        sb->data[sb->len++] = tmp[i];
-    }
+    memcpy(sb->data + sb->len, tmp + pos, (size_t)n);
+    sb->len += n;
     sb->data[sb->len] = '\0';
 }
 
@@ -528,7 +569,7 @@ void* axiom_vec_with_capacity(uint64_t cap) {
     AxVec* v = (AxVec*)axiom_vec_new();
     if (!v || cap == 0) return v;
     if (v->is_arena && tl_arena != NULL) {
-        uint64_t* nd = (uint64_t*)ax_arena_alloc_aligned((size_t)cap * sizeof(uint64_t), 8);
+        uint64_t* nd = (uint64_t*)ax_arena_alloc_uninit((size_t)cap * sizeof(uint64_t), 8);
         if (nd) {
             v->data = nd;
             v->cap = cap;
@@ -547,7 +588,7 @@ void axiom_vec_reserve(void* vp, uint64_t cap) {
     AxVec* v = (AxVec*)vp;
     if (!v || cap <= v->cap) return;
     if (v->is_arena && tl_arena != NULL) {
-        uint64_t* nd = (uint64_t*)ax_arena_alloc_aligned((size_t)cap * sizeof(uint64_t), 8);
+        uint64_t* nd = (uint64_t*)ax_arena_alloc_uninit((size_t)cap * sizeof(uint64_t), 8);
         if (nd) {
             if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(uint64_t));
             v->data = nd;
@@ -731,7 +772,7 @@ void* axiom_vec_u8_with_capacity(uint64_t cap) {
     AxVecU8* v = (AxVecU8*)axiom_vec_u8_new();
     if (!v || cap == 0) return v;
     if (v->is_arena && tl_arena != NULL) {
-        uint8_t* nd = (uint8_t*)ax_arena_alloc_aligned((size_t)cap, 8);
+        uint8_t* nd = (uint8_t*)ax_arena_alloc_uninit((size_t)cap, 8);
         if (nd) {
             v->data = nd;
             v->cap = cap;
@@ -750,7 +791,7 @@ void axiom_vec_u8_reserve(void* vp, uint64_t cap) {
     AxVecU8* v = (AxVecU8*)vp;
     if (!v || cap <= v->cap) return;
     if (v->is_arena && tl_arena != NULL) {
-        uint8_t* nd = (uint8_t*)ax_arena_alloc_aligned((size_t)cap, 8);
+        uint8_t* nd = (uint8_t*)ax_arena_alloc_uninit((size_t)cap, 8);
         if (nd) {
             if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len);
             v->data = nd;
@@ -870,7 +911,7 @@ void* axiom_vec_f32_with_capacity(uint64_t cap) {
     AxVecF32* v = (AxVecF32*)axiom_vec_f32_new();
     if (!v || cap == 0) return v;
     if (v->is_arena && tl_arena != NULL) {
-        float* nd = (float*)ax_arena_alloc_aligned((size_t)cap * sizeof(float), 8);
+        float* nd = (float*)ax_arena_alloc_uninit((size_t)cap * sizeof(float), 8);
         if (nd) {
             v->data = nd;
             v->cap = cap;
@@ -889,7 +930,7 @@ void axiom_vec_f32_reserve(void* vp, uint64_t cap) {
     AxVecF32* v = (AxVecF32*)vp;
     if (!v || cap <= v->cap) return;
     if (v->is_arena && tl_arena != NULL) {
-        float* nd = (float*)ax_arena_alloc_aligned((size_t)cap * sizeof(float), 8);
+        float* nd = (float*)ax_arena_alloc_uninit((size_t)cap * sizeof(float), 8);
         if (nd) {
             if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(float));
             v->data = nd;

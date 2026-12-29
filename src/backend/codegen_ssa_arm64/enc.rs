@@ -31,6 +31,10 @@ pub(super) fn enc_add_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0x8b00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
 #[inline]
+pub(super) fn enc_add_reg_lsl(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
+    0x8b00_0000 | ((rm & 31) << 16) | ((shift & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+#[inline]
 pub(super) fn enc_sub_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0xcb00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }

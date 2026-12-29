@@ -247,6 +247,7 @@ pub(crate) fn prune_unused_stdlib_fns(m: &mut Module) {
                 | Stmt::Arena { body, .. } => {
                     collect_calls_block(body, out);
                 }
+                Stmt::Break(_) | Stmt::Continue(_) => {}
             }
         }
         if let Some(t) = &blk.tail {

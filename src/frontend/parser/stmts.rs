@@ -17,6 +17,16 @@ impl Parser {
                 TokenKind::Fail => stmts.push(self.parse_fail()?),
                 TokenKind::While => stmts.push(self.parse_while()?),
                 TokenKind::For => stmts.push(self.parse_for_range()?),
+                TokenKind::Break => {
+                    let sp = self.bump().span;
+                    self.expect(&TokenKind::Semi, "';'")?;
+                    stmts.push(Stmt::Break(sp));
+                }
+                TokenKind::Continue => {
+                    let sp = self.bump().span;
+                    self.expect(&TokenKind::Semi, "';'")?;
+                    stmts.push(Stmt::Continue(sp));
+                }
                 TokenKind::Ident(ref kw) if kw == "par_for" => stmts.push(self.parse_par_for()?),
                 TokenKind::Ident(ref kw)
                     if kw == "parallel"
@@ -89,25 +99,57 @@ impl Parser {
                 }
                 _ => {
                     let expr = self.parse_expr()?;
-                    // Check assignment operator
+                    // Check assignment operator (`=`, `+=`, `-=`, `*=`, `/=`, `+%=`)
                     if matches!(
                         self.peek().kind,
-                        TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq
+                        TokenKind::Eq
+                            | TokenKind::PlusEq
+                            | TokenKind::MinusEq
+                            | TokenKind::StarEq
+                            | TokenKind::SlashEq
+                            | TokenKind::PlusPctEq
                     ) {
                         let op_tok = self.bump();
-                        let op = match op_tok.kind {
-                            TokenKind::Eq => AssignOp::Assign,
-                            TokenKind::PlusEq => AssignOp::AddAssign,
-                            TokenKind::MinusEq => AssignOp::SubAssign,
+                        let value = self.parse_expr()?;
+                        self.expect(&TokenKind::Semi, "';'")?;
+                        let (op, final_val) = match op_tok.kind {
+                            TokenKind::Eq => (AssignOp::Assign, value),
+                            TokenKind::PlusEq => (AssignOp::AddAssign, value),
+                            TokenKind::MinusEq => (AssignOp::SubAssign, value),
+                            TokenKind::StarEq => (
+                                AssignOp::Assign,
+                                Expr::Binary {
+                                    op: BinOp::Mul,
+                                    lhs: Box::new(expr.clone()),
+                                    rhs: Box::new(value),
+                                    span: op_tok.span,
+                                },
+                            ),
+                            TokenKind::SlashEq => (
+                                AssignOp::Assign,
+                                Expr::Binary {
+                                    op: BinOp::Div,
+                                    lhs: Box::new(expr.clone()),
+                                    rhs: Box::new(value),
+                                    span: op_tok.span,
+                                },
+                            ),
+                            TokenKind::PlusPctEq => (
+                                AssignOp::Assign,
+                                Expr::Binary {
+                                    op: BinOp::WrapAdd,
+                                    lhs: Box::new(expr.clone()),
+                                    rhs: Box::new(value),
+                                    span: op_tok.span,
+                                },
+                            ),
                             _ => unreachable!(),
                         };
                         let target = self.expr_to_lvalue(expr)?;
-                        let value = self.parse_expr()?;
-                        self.expect(&TokenKind::Semi, "';'")?;
                         stmts.push(Stmt::Assign {
                             target,
                             op,
-                            value,
+                            value: final_val,
                             span: op_tok.span,
                         });
                     } else if self.eat(&TokenKind::Semi) {

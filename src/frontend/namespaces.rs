@@ -688,6 +688,7 @@ fn rewrite_stmt(
         Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
             rewrite_block(body, local_map, qual_map, shadowed);
         }
+        Stmt::Break(_) | Stmt::Continue(_) => {}
         Stmt::ExprStmt { expr, .. } => {
             rewrite_expr(expr, local_map, qual_map, shadowed);
         }

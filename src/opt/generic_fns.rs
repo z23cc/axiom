@@ -260,6 +260,7 @@ impl GenericMonomorphizer {
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 self.rewrite_block(body, &mut env.clone());
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::ExprStmt { expr, .. } => self.rewrite_expr(expr, env),
         }
     }

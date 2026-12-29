@@ -222,6 +222,7 @@ impl Checker {
                         fn_name,
                     );
                 }
+                Stmt::Break(_) | Stmt::Continue(_) => {}
                 Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
                     if let Some(v) = value {
                         self.check_spawn_expr_races(

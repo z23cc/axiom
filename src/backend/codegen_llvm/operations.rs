@@ -14,9 +14,9 @@ impl LlvmCodegen {
             return match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                     let instr = match op {
-                        BinOp::Add => "fadd",
-                        BinOp::Sub => "fsub",
-                        BinOp::Mul => "fmul",
+                        BinOp::Add => "fadd contract",
+                        BinOp::Sub => "fsub contract",
+                        BinOp::Mul => "fmul contract",
                         BinOp::Div => "fdiv",
                         _ => "frem",
                     };
@@ -227,9 +227,9 @@ impl LlvmCodegen {
         let out = self.tmp();
         if matches!(ty, TypeExpr::F64) {
             let instr = if op == AssignOp::AddAssign {
-                "fadd"
+                "fadd contract"
             } else {
-                "fsub"
+                "fsub contract"
             };
             ir.push_str(&format!("  {} = {} double {}, {}\n", out, instr, lhs, rhs));
             return out;
@@ -325,7 +325,7 @@ impl LlvmCodegen {
         let out = self.tmp();
         ir.push_str(&format!(
             "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
-               {} = load i64, ptr {}, !tbaa !9\n",
+               {} = load i64, ptr {}, align 8, !tbaa !9\n",
             len_p, h, out, len_p
         ));
         out
@@ -346,7 +346,7 @@ impl LlvmCodegen {
             let l_oob = self.lbl("vget_oob");
             ir.push_str(&format!(
                 "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
-                   {} = load i64, ptr {}, !tbaa !9\n\
+                   {} = load i64, ptr {}, align 8, !tbaa !9\n\
                    {} = icmp ult i64 {}, {}\n\
                    br i1 {}, label %{}, label %{}\n\n\
                  {}:\n\
@@ -360,9 +360,9 @@ impl LlvmCodegen {
         let ep = self.tmp();
         let out = self.tmp();
         ir.push_str(&format!(
-            "  {} = load ptr, ptr {}, !tbaa !9\n\
+            "  {} = load ptr, ptr {}, align 8, !tbaa !9\n\
                {} = getelementptr inbounds i64, ptr {}, i64 {}\n\
-               {} = load i64, ptr {}, !tbaa !10\n",
+               {} = load i64, ptr {}, align 8, !tbaa !10\n",
             data, h, ep, data, idx, out, ep
         ));
         out
@@ -384,7 +384,7 @@ impl LlvmCodegen {
             let l_oob = self.lbl("vset_oob");
             ir.push_str(&format!(
                 "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
-                   {} = load i64, ptr {}, !tbaa !9\n\
+                   {} = load i64, ptr {}, align 8, !tbaa !9\n\
                    {} = icmp ult i64 {}, {}\n\
                    br i1 {}, label %{}, label %{}\n\n\
                  {}:\n\
@@ -397,9 +397,9 @@ impl LlvmCodegen {
         let data = self.tmp();
         let ep = self.tmp();
         ir.push_str(&format!(
-            "  {} = load ptr, ptr {}, !tbaa !9\n\
+            "  {} = load ptr, ptr {}, align 8, !tbaa !9\n\
                {} = getelementptr inbounds i64, ptr {}, i64 {}\n\
-               store i64 {}, ptr {}, !tbaa !10\n",
+               store i64 {}, ptr {}, align 8, !tbaa !10\n",
             data, h, ep, data, idx, val, ep
         ));
     }
@@ -408,7 +408,7 @@ impl LlvmCodegen {
         let len_p = self.tmp();
         ir.push_str(&format!(
             "  {len_p} = getelementptr inbounds i8, ptr {h}, i64 8\n\
-             \x20 store i64 {new_len}, ptr {len_p}, !tbaa !9\n"
+             \x20 store i64 {new_len}, ptr {len_p}, align 8, !tbaa !9\n"
         ));
     }
 
@@ -422,12 +422,12 @@ impl LlvmCodegen {
         let nlen = self.tmp();
         ir.push_str(&format!(
             "  {len_p} = getelementptr inbounds i8, ptr {h}, i64 8\n\
-             \x20 {len} = load i64, ptr {len_p}, !tbaa !9\n\
-             \x20 {data} = load ptr, ptr {h}, !tbaa !9\n\
+             \x20 {len} = load i64, ptr {len_p}, align 8, !tbaa !9\n\
+             \x20 {data} = load ptr, ptr {h}, align 8, !tbaa !9\n\
              \x20 {ep} = getelementptr inbounds i64, ptr {data}, i64 {len}\n\
-             \x20 store i64 {val}, ptr {ep}, !tbaa !10\n\
+             \x20 store i64 {val}, ptr {ep}, align 8, !tbaa !10\n\
              \x20 {nlen} = add nuw i64 {len}, 1\n\
-             \x20 store i64 {nlen}, ptr {len_p}, !tbaa !9\n"
+             \x20 store i64 {nlen}, ptr {len_p}, align 8, !tbaa !9\n"
         ));
     }
 
@@ -445,17 +445,17 @@ impl LlvmCodegen {
         let nlen = self.tmp();
         ir.push_str(&format!(
             "  {} = getelementptr inbounds i8, ptr {}, i64 8\n\
-               {} = load i64, ptr {}, !tbaa !9\n\
+               {} = load i64, ptr {}, align 8, !tbaa !9\n\
                {} = getelementptr inbounds i8, ptr {}, i64 16\n\
-               {} = load i64, ptr {}, !tbaa !9\n\
+               {} = load i64, ptr {}, align 8, !tbaa !9\n\
                {} = icmp ult i64 {}, {}\n\
                br i1 {}, label %{}, label %{}\n\n\
              {}:\n\
-               {} = load ptr, ptr {}, !tbaa !9\n\
+               {} = load ptr, ptr {}, align 8, !tbaa !9\n\
                {} = getelementptr inbounds i64, ptr {}, i64 {}\n\
-               store i64 {}, ptr {}, !tbaa !10\n\
+               store i64 {}, ptr {}, align 8, !tbaa !10\n\
                {} = add nuw i64 {}, 1\n\
-               store i64 {}, ptr {}, !tbaa !9\n\
+               store i64 {}, ptr {}, align 8, !tbaa !9\n\
                br label %{}\n\n\
              {}:\n\
                call void @axiom_vec_push(ptr {}, i64 {})\n\

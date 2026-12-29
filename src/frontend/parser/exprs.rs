@@ -476,6 +476,27 @@ impl Parser {
                     return Ok(Expr::UnitLit(tok.span));
                 }
                 let inner = self.parse_expr()?;
+                if self.eat(&TokenKind::DotDot) {
+                    let hi = self.parse_expr()?;
+                    self.expect(&TokenKind::RParen, "')'")?;
+                    return Ok(Expr::MethodCall {
+                        receiver: "Range".into(),
+                        method: "new".into(),
+                        args: vec![
+                            CallArg {
+                                mode: ParamMode::Read,
+                                expr: inner,
+                                span: tok.span,
+                            },
+                            CallArg {
+                                mode: ParamMode::Read,
+                                expr: hi,
+                                span: tok.span,
+                            },
+                        ],
+                        span: tok.span,
+                    });
+                }
                 self.expect(&TokenKind::RParen, "')'")?;
                 Ok(inner)
             }

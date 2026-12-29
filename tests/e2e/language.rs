@@ -3211,3 +3211,365 @@ fn build_str_map() -> u64 {
     );
     assert!(fix_rep.fixed_source.contains("let mut total"));
 }
+
+#[test]
+fn wave12_soa_dce_pure_licm_strbuf_inline_fast_ssa_auto_arena_break_range_wasm_autofix3() {
+    // 1. Pillar 1A: Auto-SoA Dead-Column Elimination (8 fields -> only 2 live columns!) + FMA `contract` + `align 8`
+    let soa_dce_src = r#"
+module wave12_soa_dce
+struct Particle {
+    id: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    mass: f64,
+}
+fn bench_soa() -> u64 {
+    let n = 100;
+    let mut pts = Vec<Particle>.with_capacity(n);
+    for i in 0..n {
+        pts.push(Particle { id: i, x: 1.5, y: 2.0, z: 3.0, vx: 0.5, vy: 0.25, vz: 0.125, mass: 4.0 });
+    }
+    let mut acc = 0.0;
+    for pt in pts {
+        acc += pt.x + pt.vx * 0.5;
+    }
+    if acc > 174.9 && acc < 175.1 { 175 } else { 0 }
+}
+fn main() -> u64 { bench_soa() }
+"#;
+    let soa_m = parse_module(soa_dce_src).expect("parse wave12 soa_dce");
+    let (soa_ir, _, _, _) =
+        axiom::backend::codegen_llvm::emit_llvm_ir(&soa_m, &BTreeSet::new()).expect("llvm soa_dce");
+    let bench_start = soa_ir
+        .find("define i64 @axiom_fn_bench_soa")
+        .expect("bench_soa in IR");
+    let bench_ir = &soa_ir[bench_start..];
+    let bench_end = bench_ir.find("\n}\n").unwrap_or(bench_ir.len());
+    let bench_fn_ir = &bench_ir[..bench_end];
+    let cap_calls = bench_fn_ir.matches("@axiom_vec_with_capacity(").count();
+    assert_eq!(
+        cap_calls, 2,
+        "SoA Dead-Column Elimination must allocate ONLY the 2 read columns (`x`, `vx`), found {cap_calls} calls!\n{bench_fn_ir}"
+    );
+    assert!(
+        bench_fn_ir.contains("fmul contract double")
+            || bench_fn_ir.contains("fadd contract double"),
+        "expected IEEE-754 FMA `contract` flag in LLVM IR"
+    );
+    assert!(
+        bench_fn_ir.contains("align 8"),
+        "expected explicit 8-byte alignment in LLVM IR"
+    );
+
+    // 2. Pillar 1A/1B + 2 + 3 + 4: Pure-Call LICM + StrBuf/Str inline LLVM IR + Auto-Arena +
+    //    `break`/`continue` + `*=`/`/=`/`+%=` + Range Iterator Fusion + `--fast` SSA-Direct!
+    let full_src = r#"
+module wave12_full
+
+fn sum_pure(v: Vec, n: u64) -> u64
+    requires { n <= v.len() && n <= 10000 }
+{
+    let mut i = 0;
+    let mut acc = 0;
+    while i < n
+        invariant { i <= n }
+        decreases { n - i }
+    {
+        acc +%= v.get(i);
+        i = i + 1;
+    }
+    acc
+}
+
+fn scratch_worker(k: u64) -> u64 {
+    let mut tmp = Vec.with_capacity(16);
+    for i in 0..8 {
+        tmp.push(i + k);
+    }
+    let mut s = 0;
+    for i in 0..8 {
+        s +%= tmp.get(i);
+    }
+    s
+}
+
+fn multi_loop_fast(n: u64) -> u64 {
+    let mut v = Vec.with_capacity(n);
+    for i in 0..n {
+        v.push(i * 3 + 1);
+    }
+    let mut acc = 0;
+    for i in 0..n {
+        acc +%= v.get(i);
+    }
+    acc
+}
+
+fn test_break_continue_compound() -> u64 {
+    let mut acc = 0;
+    for i in 0..20 {
+        if (i & 1) == 0 { continue; }
+        if i > 11 { break; }
+        let mut x = i;
+        x *= 2;
+        x /= 2;
+        acc +%= x;
+    }
+    // odd numbers <= 11: 1 + 3 + 5 + 7 + 9 + 11 = 36
+    let mut w = 0;
+    let mut j = 0;
+    while j < 100 {
+        j += 1;
+        if j == 3 { continue; }
+        if j == 6 { break; }
+        w +%= j;
+    }
+    // j = 1, 2, 4, 5 -> 12
+    acc + w
+}
+
+fn test_range_fusion() -> u64 {
+    let s = (0..10).filter(|x| (x & 1) == 1).map(|x| x * 2).sum();
+    // odd in 0..10: 1,3,5,7,9 -> *2 = 2,6,10,14,18 -> sum = 50
+    let c = (0..10).filter(|x| x >= 4).count();
+    // 4,5,6,7,8,9 -> count = 6
+    let v = (1..5).map(|x| x * 3).collect();
+    // [3, 6, 9, 12] -> sum = 30
+    s + c + v.sum()
+}
+
+fn test_strbuf_inline() -> u64 {
+    let mut sb = StrBuf.with_capacity(256);
+    for i in 0..6 {
+        sb.push_str("{\"k\":");
+        sb.push_u64(i * 10 + 7);
+        sb.push_str("}\n");
+    }
+    let doc = sb.as_str();
+    let lines = Str.count_byte(doc, 10);
+    let mut pos: i64 = 0;
+    let mut sum = 0;
+    while pos >= 0 {
+        let colon = Str.find_byte(doc, 58, pos);
+        if colon < 0 { break; }
+        sum +%= Str.parse_u64_at(doc, colon + 1);
+        let nl = Str.find_byte(doc, 10, colon + 1);
+        if nl < 0 { break; }
+        pos = nl + 1;
+    }
+    // values: 7, 17, 27, 37, 47, 57 -> sum = 192; lines = 6 -> 198
+    sum + lines
+}
+
+fn main() -> u64 {
+    let mut v = Vec.with_capacity(16);
+    for i in 0..16 {
+        v.push(i);
+    }
+    let mut licm_sum = 0;
+    for p in 0..5 {
+        licm_sum +%= sum_pure(v, 16);
+    }
+    // sum(0..16) = 120; * 5 = 600
+    let mut arena_sum = 0;
+    for k in 0..4 {
+        arena_sum +%= scratch_worker(k);
+    }
+    // k=0..3: sum(0..8)=28, + 8*k => 28 + 36 + 44 + 52 = 160
+    let ml = multi_loop_fast(10);
+    // sum_{i=0..9} (3i+1) = 3*45 + 10 = 145
+    let bc = test_break_continue_compound(); // 48
+    let rf = test_range_fusion(); // 86
+    let sb = test_strbuf_inline(); // 198
+    licm_sum + arena_sum + ml + bc + rf + sb
+}
+"#;
+    let m = parse_module(full_src).expect("parse wave12_full");
+    let chk = axiom::verify::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "wave12_full check errors: {:?}",
+        chk.diagnostics
+    );
+    let expected: u64 = 600 + 160 + 145 + 48 + 86 + 198;
+
+    // Verify Auto-Arena escape analysis promoted `scratch_worker`!
+    let mut m_spec = m.clone();
+    let mono_stats = axiom::opt::mono::specialize_module(&mut m_spec);
+    assert!(
+        mono_stats.auto_arenas_promoted >= 1,
+        "expected Auto-Arena to promote loop-called `scratch_worker`, stats={:?}",
+        mono_stats
+    );
+
+    // Verify Interpreter matches exact expected value
+    let mut interp = Interpreter::new(&m, 42);
+    let iv = interp.call_fn("main", &mut []).expect("interp wave12_full");
+    assert_eq!(iv, Value::U64(expected));
+
+    // Verify LLVM IR uses inline StrBuf/Str helpers + Effect purity attr on `sum_pure`
+    let mut proven = BTreeSet::new();
+    proven.insert("sum_pure".to_string());
+    let (ir, _, _, _) =
+        axiom::backend::codegen_llvm::emit_llvm_ir(&m, &proven).expect("emit llvm wave12_full");
+    assert!(
+        ir.contains("@__ax_strbuf_push_bytes_inline")
+            && ir.contains("@__ax_strbuf_push_u64_inline")
+            && ir.contains("@__ax_str_parse_u64_at_inline")
+            && ir.contains("@__ax_str_find_byte_inline"),
+        "expected inline StrBuf/Str LLVM helpers in wave12_full IR"
+    );
+    assert!(
+        ir.contains("define i64 @axiom_fn_sum_pure(") && ir.contains("memory(argmem: read)"),
+        "expected Effect+MVS-proven `memory(argmem: read)` on `sum_pure`"
+    );
+
+    // Native LLVM -O3 execution
+    let llvm_bin = std::env::temp_dir().join(format!("axiom_wave12_llvm_{}", std::process::id()));
+    let _ = axiom::backend::codegen_llvm::compile_to_native(&m, &proven, &llvm_bin, false)
+        .expect("llvm compile wave12_full");
+    let lout = Command::new(&llvm_bin).output().expect("run llvm wave12");
+    assert!(lout.status.success());
+    let llvm_val = String::from_utf8_lossy(&lout.stdout)
+        .split_whitespace()
+        .last()
+        .and_then(|s| s.parse::<u64>().ok())
+        .expect("parse llvm wave12 stdout");
+    assert_eq!(llvm_val, expected, "LLVM wave12_full mismatch");
+    let _ = std::fs::remove_file(&llvm_bin);
+
+    // ARM64 JIT + `--fast` linked Mach-O `.o` (verifying SSA-Direct & multi-loop unroll in `--fast`!)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let jit = jit_run_native(&m).expect("jit wave12_full");
+        assert_eq!(
+            jit.value,
+            axiom::codegen_arm64::JitValue::U64(expected),
+            "ARM64 JIT wave12_full mismatch"
+        );
+
+        let fast_bin =
+            std::env::temp_dir().join(format!("axiom_wave12_fast_{}", std::process::id()));
+        let fast_res =
+            axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &proven, &fast_bin)
+                .expect("ARM64 --fast wave12_full failed");
+        assert!(
+            fast_res.ssa_direct_fns >= 1,
+            "expected `--fast` `obj_mode` to engage SSA-Direct register allocation, got {}",
+            fast_res.ssa_direct_fns
+        );
+        assert!(
+            fast_res.ssa_loops_unrolled >= 2,
+            "expected multi-loop unrolling (`>= 2`) in `--fast`, got {}",
+            fast_res.ssa_loops_unrolled
+        );
+        let fout = Command::new(&fast_res.bin_path)
+            .output()
+            .expect("run fast wave12");
+        assert!(fout.status.success());
+        let fast_val = String::from_utf8_lossy(&fout.stdout)
+            .split_whitespace()
+            .last()
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("parse fast wave12 stdout");
+        assert_eq!(fast_val, expected, "ARM64 --fast wave12_full mismatch");
+        let _ = std::fs::remove_file(&fast_bin);
+    }
+
+    // 3. Pillar 4: WASM parity (`Vec.with_capacity`, `Map.with_capacity`, `Str.find_byte`, `count_byte`, `parse_u64_at`, `break`/`continue`)
+    let wasm_src = r#"
+module wave12_wasm
+fn run_wasm() -> u64 {
+    let mut v = Vec.with_capacity(8);
+    for i in 0..8 {
+        if i == 5 { break; }
+        if i == 2 { continue; }
+        v.push(i);
+    }
+    let mut mp = Map.with_capacity(8);
+    mp.set(1, 42);
+    let s = "a:123,b:456";
+    let p = Str.find_byte(s, 58, 0);
+    let val = Str.parse_u64_at(s, p + 1);
+    let cnt = Str.count_byte(s, 58);
+    v.sum() + mp.get(1) + val + cnt
+}
+"#;
+    let wm = parse_module(wasm_src).expect("parse wave12_wasm");
+    let wres = axiom::backend::codegen_wasm::emit_wasm_module(&wm, &BTreeMap::new())
+        .expect("wasm wave12 failed");
+    assert_eq!(&wres.bytes[0..4], b"\0asm", "expected valid WASM binary");
+
+    // 4. Pillar 5: AutoFix 3.0 (`TYPE_MISMATCH` int->f64, cross-fn contract propagation, `decreases` synthesis) + MCP `axiom_autofix_and_bench`
+    let af3_src = r#"
+module wave12_autofix3
+fn safe_div(a: u64, b: u64) -> u64
+    requires { b != 0 }
+{
+    a / b
+}
+fn caller(x: u64, y: u64) -> u64
+    requires { x <= 1000 }
+{
+    safe_div(x, y)
+}
+fn float_init() -> f64 {
+    let x: f64 = 0;
+    x + 1.5
+}
+fn count_down(n: u64) -> u64
+    requires { n <= 1000 }
+{
+    let mut i = n;
+    while i > 0
+        invariant { i <= n }
+    {
+        i = i - 1;
+    }
+    i
+}
+"#;
+    let af3 = auto_fix_source(af3_src).expect("autofix3 run");
+    assert!(
+        af3.fully_clean && af3.fully_proven,
+        "expected AutoFix 3.0 to produce clean + Z3-proven module, fixes={:?}\nsrc:\n{}",
+        af3.applied_fixes,
+        af3.fixed_source
+    );
+    assert!(
+        af3.applied_fixes
+            .iter()
+            .any(|s| s.contains("Contract Propagation")),
+        "expected cross-fn contract propagation fix: {:?}",
+        af3.applied_fixes
+    );
+    assert!(
+        af3.applied_fixes.iter().any(|s| s.contains("Termination")),
+        "expected loop decreases synthesis fix: {:?}",
+        af3.applied_fixes
+    );
+    assert!(
+        af3.fixed_source.contains("0.0") || af3.fixed_source.contains("0_f64"),
+        "expected int-to-f64 literal promotion in fixed_source:\n{}",
+        af3.fixed_source
+    );
+
+    // Verify MCP single-turn `axiom_autofix_and_bench` tool!
+    let mut mcp = axiom::ai::acp::McpState::default();
+    let mcp_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{{\"name\":\"axiom_autofix_and_bench\",\"arguments\":{{\"source\":{}}}}}}}",
+        axiom::util::json::esc(
+            "module mcp_af3\nfn main() -> u64 {\n  let x = 0;\n  x = x + 41;\n  x + 1\n}\n"
+        )
+    );
+    let resp = axiom::ai::acp::handle_mcp_message(&mut mcp, &mcp_req)
+        .expect("mcp autofix_and_bench response");
+    assert!(
+        resp.contains("fully_clean") && resp.contains("true") && resp.contains("42"),
+        "unexpected MCP axiom_autofix_and_bench reply: {resp}"
+    );
+}

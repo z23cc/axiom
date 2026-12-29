@@ -237,6 +237,7 @@ impl EffectScan<'_> {
                 self.block(body, out)
             }
             Stmt::ExprStmt { expr, .. } => self.expr(expr, out),
+            Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
 
@@ -471,6 +472,7 @@ fn collect_stmt_calls(stmt: &Stmt, out: &mut BTreeSet<String>) {
         Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
             collect_block_calls(body, out);
         }
+        Stmt::Break(_) | Stmt::Continue(_) => {}
     }
 }
 

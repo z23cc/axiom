@@ -11,15 +11,19 @@ pub(super) struct UnrollPlan {
     pub(super) uses_mod: bool,
 }
 
-pub(super) fn detect_unrollable_loop(
+pub(super) fn detect_unrollable_loops(
     ssa: &SsaFn,
     loops: &[(BlockId, BlockId, BTreeSet<BlockId>)],
     inst_by_id: &HashMap<ValueId, &SsaInst>,
     const_ints: &HashMap<ValueId, i128>,
     val_types: &HashMap<ValueId, SsaType>,
     fused_cmps: &BTreeSet<ValueId>,
-) -> Option<UnrollPlan> {
+) -> HashMap<BlockId, UnrollPlan> {
+    let mut plans = HashMap::new();
     for (_pre, header, lbody) in loops {
+        if plans.contains_key(header) {
+            continue;
+        }
         let Terminator::Branch {
             cond,
             then_bb,
@@ -129,14 +133,17 @@ pub(super) fn detect_unrollable_loop(
         if !step_is_one {
             continue;
         }
-        return Some(UnrollPlan {
-            header: *header,
-            latch,
-            body_chain: chain,
-            iv_phi: *iv_phi,
-            limit_val: *limit_val,
-            uses_mod,
-        });
+        plans.insert(
+            *header,
+            UnrollPlan {
+                header: *header,
+                latch,
+                body_chain: chain,
+                iv_phi: *iv_phi,
+                limit_val: *limit_val,
+                uses_mod,
+            },
+        );
     }
-    None
+    plans
 }

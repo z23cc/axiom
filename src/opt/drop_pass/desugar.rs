@@ -406,6 +406,7 @@ pub(super) fn block_may_produce_owned_temp(blk: &Block, ip: &InterprocInfo) -> b
         Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
             block_may_produce_owned_temp(body, ip)
         }
+        Stmt::Break(_) | Stmt::Continue(_) => false,
     }) || blk
         .tail
         .as_deref()

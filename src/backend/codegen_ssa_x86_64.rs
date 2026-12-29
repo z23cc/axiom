@@ -18,6 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 pub struct SsaX86Code {
     pub bytes: Vec<u8>,
     pub call_patches: Vec<(usize, String)>, // rel32 offset inside `bytes`
+    pub ext_call_patches: Vec<(usize, String)>,
     pub loops_unrolled: usize,
     pub regs_allocated: usize,
     pub reused_regs: usize,
@@ -88,7 +89,16 @@ pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bo
                 | SsaOp::UnaryOp { .. }
                 | SsaOp::Select { .. }
                 | SsaOp::Crc32Byte { .. } => {}
-                SsaOp::RuntimeCall { args, .. } if allow_jit_rt && args.len() <= 3 => {}
+                SsaOp::RuntimeCall { args, .. }
+                    if allow_jit_rt
+                        && args.len() <= 3
+                        && inst.ty != SsaType::F64
+                        && args.iter().all(|(_, a)| {
+                            ssa.blocks.iter().all(|b| {
+                                b.phis.iter().all(|p| p.id != *a || p.ty != SsaType::F64)
+                                    && b.insts.iter().all(|i| i.id != *a || i.ty != SsaType::F64)
+                            })
+                        }) => {}
                 SsaOp::Call { args, .. } if args.len() <= 6 => {}
                 SsaOp::VecGet { .. } | SsaOp::VecSet { .. } | SsaOp::VecLen { .. }
                     if allow_jit_rt => {}
@@ -122,6 +132,18 @@ pub fn emit_ssa_fn_x86_64(ssa: &SsaFn) -> Option<SsaX86Code> {
 }
 
 pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaX86Code> {
+    emit_ssa_fn_x86_64_inner(ssa, allow_jit_rt, false)
+}
+
+pub fn emit_ssa_fn_x86_64_obj(ssa: &SsaFn) -> Option<SsaX86Code> {
+    emit_ssa_fn_x86_64_inner(ssa, true, true)
+}
+
+fn emit_ssa_fn_x86_64_inner(
+    ssa: &SsaFn,
+    allow_jit_rt: bool,
+    obj_reloc: bool,
+) -> Option<SsaX86Code> {
     if !is_ssa_direct_x86_eligible_with_rt(ssa, allow_jit_rt) {
         return None;
     }
@@ -144,10 +166,11 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
         next_spill_slot,
         reused_regs,
         spills_avoided,
-        unroll_plan,
+        unroll_plans,
     } = allocate_x86_regs(ssa, &rpo, allow_jit_rt);
     let mut code: Vec<u8> = Vec::with_capacity(256);
     let mut call_patches: Vec<(usize, String)> = Vec::new();
+    let mut ext_call_patches: Vec<(usize, String)> = Vec::new();
     let mut loops_unrolled = 0usize;
     let mut f64_ops = 0usize;
 
@@ -384,8 +407,27 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
         Some(())
     };
 
+    let emit_rt_call = |code: &mut Vec<u8>,
+                        ext_call_patches: &mut Vec<(usize, String)>,
+                        sym: &str|
+     -> Option<bool> {
+        if obj_reloc {
+            code.push(0xe8);
+            let rel_pos = code.len();
+            code.extend_from_slice(&[0, 0, 0, 0]);
+            ext_call_patches.push((rel_pos, sym.to_string()));
+            Some(sym == "axiom_vec_sum_f64")
+        } else {
+            let (addr, ret_fp) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym)?;
+            emit_mov_ri64(code, RAX, addr);
+            code.extend_from_slice(&[0xff, 0xd0]);
+            Some(ret_fp)
+        }
+    };
+
     let mut emit_inst = |code: &mut Vec<u8>,
                          call_patches: &mut Vec<(usize, String)>,
+                         ext_call_patches: &mut Vec<(usize, String)>,
                          inst: &SsaInst|
      -> Option<()> {
         if fused_cmps.contains(&inst.id)
@@ -697,9 +739,7 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                     code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x08]); // ADD RSP, 8
                 }
                 if matches!(inst.op, SsaOp::RuntimeCall { .. }) {
-                    let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)?;
-                    emit_mov_ri64(code, RAX, addr);
-                    code.extend_from_slice(&[0xff, 0xd0]);
+                    emit_rt_call(code, ext_call_patches, callee)?;
                     if inst.ty == SsaType::Bool {
                         code.extend_from_slice(&[0x0f, 0xb6, 0xc0]);
                     } // MOVZX EAX, AL
@@ -803,8 +843,6 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                     emit_mov_rr(code, RCX, ri);
                 }
                 if !*unchecked {
-                    let (oob_addr, _) =
-                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")?;
                     emit_load_mem_off(code, RAX, rv, 8);
                     emit_cmp_rr(code, RCX, RAX);
                     code.extend_from_slice(&[0x0f, 0x80 | CC_B, 0, 0, 0, 0]);
@@ -814,8 +852,7 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                         emit_mov_rr(code, RDI, rv);
                     }
                     emit_mov_rr(code, RSI, RCX);
-                    emit_mov_ri64(code, RAX, oob_addr);
-                    code.extend_from_slice(&[0xff, 0xd0]);
+                    emit_rt_call(code, ext_call_patches, "axiom_vec_get")?;
                     let ok_pos = code.len();
                     let rel = (ok_pos as isize) - ((j_ok + 4) as isize);
                     code[j_ok..j_ok + 4].copy_from_slice(&(rel as i32).to_le_bytes());
@@ -859,8 +896,6 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                     mat_gpr(code, *val, RDX)?
                 };
                 if !*unchecked {
-                    let (oob_addr, _) =
-                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_set")?;
                     emit_load_mem_off(code, RAX, rv, 8);
                     emit_cmp_rr(code, RCX, RAX);
                     code.extend_from_slice(&[0x0f, 0x80 | CC_B, 0, 0, 0, 0]);
@@ -873,8 +908,7 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                         emit_mov_rr(code, RDI, rv);
                     }
                     emit_mov_rr(code, RSI, RCX);
-                    emit_mov_ri64(code, RAX, oob_addr);
-                    code.extend_from_slice(&[0xff, 0xd0]);
+                    emit_rt_call(code, ext_call_patches, "axiom_vec_set")?;
                     let ok_pos = code.len();
                     let rel = (ok_pos as isize) - ((j_ok + 4) as isize);
                     code[j_ok..j_ok + 4].copy_from_slice(&(rel as i32).to_le_bytes());
@@ -893,10 +927,7 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                     && receiver_name == "Vec"
                     && matches!(method.as_str(), "new" | "new_f64")
                 {
-                    let (addr, _) =
-                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_new")?;
-                    emit_mov_ri64(code, RAX, addr);
-                    code.extend_from_slice(&[0xff, 0xd0]);
+                    emit_rt_call(code, ext_call_patches, "axiom_vec_new")?;
                     if let Some(dst) = dst_opt {
                         store_gpr(code, dst, RAX);
                     }
@@ -909,11 +940,7 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                     if rcap != RDI {
                         emit_mov_rr(code, RDI, rcap);
                     }
-                    let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
-                        "axiom_vec_with_capacity",
-                    )?;
-                    emit_mov_ri64(code, RAX, addr);
-                    code.extend_from_slice(&[0xff, 0xd0]);
+                    emit_rt_call(code, ext_call_patches, "axiom_vec_with_capacity")?;
                     if let Some(dst) = dst_opt {
                         store_gpr(code, dst, RAX);
                     }
@@ -922,17 +949,13 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                         "reserve" if args.len() == 1 => {
                             let rv = mat_gpr(code, *v_id, RDI)?;
                             let rcap = mat_gpr(code, args[0].1, RSI)?;
-                            let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
-                                "axiom_vec_reserve",
-                            )?;
                             if rcap != RSI {
                                 emit_mov_rr(code, RSI, rcap);
                             }
                             if rv != RDI {
                                 emit_mov_rr(code, RDI, rv);
                             }
-                            emit_mov_ri64(code, RAX, addr);
-                            code.extend_from_slice(&[0xff, 0xd0]);
+                            emit_rt_call(code, ext_call_patches, "axiom_vec_reserve")?;
                         }
                         "push" if args.len() == 1 => {
                             let rv = mat_gpr(code, *v_id, RDI)?;
@@ -944,9 +967,6 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                             } else {
                                 mat_gpr(code, av, RSI)?
                             };
-                            let (push_addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
-                                "axiom_vec_push",
-                            )?;
                             emit_load_mem_off(code, RCX, rv, 8);
                             emit_load_mem_off(code, RAX, rv, 16);
                             emit_cmp_rr(code, RCX, RAX);
@@ -969,8 +989,7 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                             if rv != RDI {
                                 emit_mov_rr(code, RDI, rv);
                             }
-                            emit_mov_ri64(code, RAX, push_addr);
-                            code.extend_from_slice(&[0xff, 0xd0]);
+                            emit_rt_call(code, ext_call_patches, "axiom_vec_push")?;
                             let done_pos = code.len();
                             let r_done = (done_pos as isize) - ((j_done + 4) as isize);
                             code[j_done..j_done + 4]
@@ -1005,14 +1024,11 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                                 ("__drop", _) => "axiom_vec_drop",
                                 _ => return None,
                             };
-                            let (addr, ret_fp) =
-                                crate::backend::jit_rt::lookup_jit_runtime_symbol(sym)?;
                             let rv = mat_gpr(code, *v_id, RDI)?;
                             if rv != RDI {
                                 emit_mov_rr(code, RDI, rv);
                             }
-                            emit_mov_ri64(code, RAX, addr);
-                            code.extend_from_slice(&[0xff, 0xd0]);
+                            let ret_fp = emit_rt_call(code, ext_call_patches, sym)?;
                             if let Some(dst) = dst_opt {
                                 if ret_fp {
                                     store_fpr(code, dst, 0);
@@ -1071,8 +1087,8 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
     for &bid in &rpo {
         bb_offsets.insert(bid, code.len());
 
-        if let Some(ref plan) = unroll_plan {
-            if plan.header == bid {
+        if let Some(plan) = unroll_plans.get(&bid) {
+            {
                 if let Some(&PhysLoc::Gpr(iv_reg)) = loc_of.get(&plan.iv_phi) {
                     let const_lim = const_ints.get(&plan.limit_val).copied();
                     let lim_reg_opt = match loc_of.get(&plan.limit_val) {
@@ -1103,7 +1119,12 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                         for _copy in 0..4 {
                             for &lb in &plan.body_chain {
                                 for inst in &ssa.blocks[lb].insts {
-                                    emit_inst(&mut code, &mut call_patches, inst)?;
+                                    emit_inst(
+                                        &mut code,
+                                        &mut call_patches,
+                                        &mut ext_call_patches,
+                                        inst,
+                                    )?;
                                 }
                             }
                             emit_phi_moves(&mut code, plan.latch, plan.header)?;
@@ -1135,7 +1156,7 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
 
         let bb = &ssa.blocks[bid];
         for inst in &bb.insts {
-            emit_inst(&mut code, &mut call_patches, inst)?;
+            emit_inst(&mut code, &mut call_patches, &mut ext_call_patches, inst)?;
         }
 
         match bb.term {
@@ -1237,6 +1258,7 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
     Some(SsaX86Code {
         bytes: code,
         call_patches,
+        ext_call_patches,
         loops_unrolled,
         regs_allocated: loc_of.len(),
         reused_regs,

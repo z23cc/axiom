@@ -575,6 +575,8 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Break(Span),
+    Continue(Span),
     ExprStmt {
         expr: Expr,
         span: Span,

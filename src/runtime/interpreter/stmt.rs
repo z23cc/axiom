@@ -119,12 +119,14 @@ impl<'a> Interpreter<'a> {
                         );
                     }
                     if taken {
-                        if let ControlFlow::Return(v) = self.exec_block(then_blk, env)? {
-                            return Ok(ControlFlow::Return(v));
+                        match self.exec_block(then_blk, env)? {
+                            ControlFlow::Normal(_) => {}
+                            other => return Ok(other),
                         }
                     } else if let Some(eb) = else_blk {
-                        if let ControlFlow::Return(v) = self.exec_block(eb, env)? {
-                            return Ok(ControlFlow::Return(v));
+                        match self.exec_block(eb, env)? {
+                            ControlFlow::Normal(_) => {}
+                            other => return Ok(other),
                         }
                     }
                 }
@@ -141,8 +143,10 @@ impl<'a> Interpreter<'a> {
                                 env,
                             );
                         }
-                        if let ControlFlow::Return(v) = self.exec_block(body, env)? {
-                            return Ok(ControlFlow::Return(v));
+                        match self.exec_block(body, env)? {
+                            ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+                            ControlFlow::Break => break,
+                            ControlFlow::Continue | ControlFlow::Normal(_) => {}
                         }
                     }
                 }
@@ -169,9 +173,14 @@ impl<'a> Interpreter<'a> {
                         self.tick()?;
                         env.insert(var.clone(), Value::U64(i));
                         let flow = self.exec_block(body, env)?;
-                        // `par_for` runs its body in worker functions, so `return` stays there.
-                        if let (ControlFlow::Return(v), Stmt::ForRange { .. }) = (flow, stmt) {
-                            return Ok(ControlFlow::Return(v));
+                        match flow {
+                            ControlFlow::Return(v) if matches!(stmt, Stmt::ForRange { .. }) => {
+                                return Ok(ControlFlow::Return(v));
+                            }
+                            ControlFlow::Break => break,
+                            ControlFlow::Continue
+                            | ControlFlow::Normal(_)
+                            | ControlFlow::Return(_) => {}
                         }
                     }
                 }
@@ -193,10 +202,13 @@ impl<'a> Interpreter<'a> {
                     unsafe { crate::backend::jit_rt::axiom_arena_enter() };
                     let res = self.exec_block(body, env);
                     unsafe { crate::backend::jit_rt::axiom_arena_exit() };
-                    if let ControlFlow::Return(v) = res? {
-                        return Ok(ControlFlow::Return(v));
+                    match res? {
+                        ControlFlow::Normal(_) => {}
+                        other => return Ok(other),
                     }
                 }
+                Stmt::Break(_) => return Ok(ControlFlow::Break),
+                Stmt::Continue(_) => return Ok(ControlFlow::Continue),
                 Stmt::ExprStmt { expr, .. } => {
                     let _ = self.eval_expr(expr, env, None, None)?;
                 }
@@ -278,8 +290,10 @@ impl<'a> Interpreter<'a> {
         for item in items {
             self.tick()?;
             env.insert(var.to_string(), item);
-            if let ControlFlow::Return(v) = self.exec_block(body, env)? {
-                return Ok(ControlFlow::Return(v));
+            match self.exec_block(body, env)? {
+                ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+                ControlFlow::Break => break,
+                ControlFlow::Continue | ControlFlow::Normal(_) => {}
             }
         }
         Ok(ControlFlow::Normal(Value::Unit))

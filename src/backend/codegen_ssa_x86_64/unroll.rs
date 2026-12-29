@@ -10,15 +10,19 @@ pub(super) struct X86UnrollPlan {
     pub(super) limit_val: ValueId,
 }
 
-pub(super) fn detect_unrollable_loop_x86(
+pub(super) fn detect_unrollable_loops_x86(
     ssa: &SsaFn,
     loops: &[(BlockId, BlockId, BTreeSet<BlockId>)],
     inst_by_id: &HashMap<ValueId, &SsaInst>,
     const_ints: &HashMap<ValueId, i128>,
     val_types: &HashMap<ValueId, SsaType>,
     fused_cmps: &BTreeSet<ValueId>,
-) -> Option<X86UnrollPlan> {
+) -> HashMap<BlockId, X86UnrollPlan> {
+    let mut plans = HashMap::new();
     for (_pre, header, lbody) in loops {
+        if plans.contains_key(header) {
+            continue;
+        }
         let Terminator::Branch {
             cond,
             then_bb,
@@ -117,13 +121,16 @@ pub(super) fn detect_unrollable_loop_x86(
         if !step_is_one {
             continue;
         }
-        return Some(X86UnrollPlan {
-            header: *header,
-            latch,
-            body_chain: chain,
-            iv_phi: *iv_phi,
-            limit_val: *limit_val,
-        });
+        plans.insert(
+            *header,
+            X86UnrollPlan {
+                header: *header,
+                latch,
+                body_chain: chain,
+                iv_phi: *iv_phi,
+                limit_val: *limit_val,
+            },
+        );
     }
-    None
+    plans
 }

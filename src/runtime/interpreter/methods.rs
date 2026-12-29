@@ -15,11 +15,33 @@ impl<'a> Interpreter<'a> {
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
         let (method, merged) = merged_stage(method);
-        // Zero-cost higher-order Vec combinators (`v.map(|x| ...)`, `v.filter(|x| ...)`, `v.fold(init, |a, x| ...)`)
+        if receiver == "Range" && method == "new" {
+            let lo = args
+                .first()
+                .map(|a| self.eval_expr(&a.expr, env, old_env, old_tables))
+                .transpose()?
+                .and_then(|v| v.as_i128())
+                .unwrap_or(0) as u64;
+            let hi = args
+                .get(1)
+                .map(|a| self.eval_expr(&a.expr, env, old_env, old_tables))
+                .transpose()?
+                .and_then(|v| v.as_i128())
+                .unwrap_or(0) as u64;
+            let items: Vec<u64> = if lo < hi {
+                (lo..hi).collect()
+            } else {
+                Vec::new()
+            };
+            return Ok(self.world.stage_vec(items, true));
+        }
+        // Zero-cost higher-order Vec combinators (`v.map(|x| ...)`, `v.filter(|x| ...)`, `v.fold(init, |a, x| ...)`, `.count()`, `.collect()`)
         if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
-            if matches!(method, "map" | "filter" | "fold") {
+            if matches!(method, "map" | "filter" | "fold" | "count" | "collect") {
                 let items = self.world.vecs.get(vid).cloned().unwrap_or_default();
                 return match method {
+                    "count" => Ok(Value::U64(items.len() as u64)),
+                    "collect" => Ok(self.world.stage_vec(items, false)),
                     "map" => {
                         let Some(Expr::Closure { params, body, .. }) =
                             args.first().map(|a| &a.expr)

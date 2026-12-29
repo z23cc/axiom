@@ -291,6 +291,8 @@ impl VirtualWorld {
 enum ControlFlow {
     Normal(Value),
     Return(Value),
+    Break,
+    Continue,
 }
 
 pub struct Interpreter<'a> {
@@ -442,6 +444,7 @@ impl<'a> Interpreter<'a> {
 
         let ret_val = match self.exec_block(&f.body, &mut env) {
             Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => self.conform(v, &f.ret_ty),
+            Ok(ControlFlow::Break | ControlFlow::Continue) => self.conform(Value::Unit, &f.ret_ty),
             Err(fault) => {
                 self.world
                     .record_trace(f.span.line, "fault", fault.display(), &env);

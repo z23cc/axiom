@@ -71,13 +71,37 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
                             }
                         }
                     }
-                    "IMMUTABLE_MUTATION" => {
+                    "IMMUTABLE_MUTATION" | "MVS_IMMUTABLE_WRITE" => {
                         if let Some(var_name) = extract_immutable_var_name(&diag.message) {
                             if let Some(f) = find_fn_mut(&mut m, &diag.symbol) {
                                 if promote_let_to_mut_in_block(&mut f.body, &var_name) {
                                     applied_fixes.push(format!(
                                         "[Tier 0] Upgraded `let {}` to `let mut {}` in `fn {}`",
                                         var_name, var_name, f.name
+                                    ));
+                                    changed = true;
+                                } else if let Some(p) = f
+                                    .params
+                                    .iter_mut()
+                                    .find(|p| p.name == var_name && p.mode == ParamMode::Read)
+                                {
+                                    p.mode = ParamMode::Mut;
+                                    applied_fixes.push(format!(
+                                        "[Tier 0] Upgraded parameter `{}` to `mut {}` in `fn {}`",
+                                        var_name, var_name, f.name
+                                    ));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    "TYPE_MISMATCH" => {
+                        if diag.message.contains("f64") && diag.message.contains("u64") {
+                            if let Some(f) = find_fn_mut(&mut m, &diag.symbol) {
+                                if fix_int_lit_to_f64_in_block(&mut f.body, &f.ret_ty) {
+                                    applied_fixes.push(format!(
+                                        "[Tier 0 AutoFix 3.0] Promoted integer literal to `f64` float literal in `fn {}`",
+                                        f.name
                                     ));
                                     changed = true;
                                 }
@@ -216,7 +240,7 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
             }
         }
 
-        // Pass D: Automatic Inductive Loop Invariant Synthesis (Postcondition Generalization + Z3 Proof!)
+        // Pass D: Automatic Inductive Loop Invariant & Termination (`decreases`) Synthesis!
         if !changed {
             let fallback_fn = report
                 .tier1
@@ -235,6 +259,14 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
                     cur_src = new_src;
                     changed = true;
                 }
+            }
+        }
+        // Pass D2: Synthesize missing `decreases { ... }` termination measure on verified `while` loops!
+        if !changed {
+            if let Some((new_src, desc)) = synthesize_missing_loop_decreases(&m) {
+                applied_fixes.push(desc);
+                cur_src = new_src;
+                changed = true;
             }
         }
 
@@ -1134,6 +1166,46 @@ fn synthesize_overflow_guard(
     fault: &str,
     suggestions: &[String],
 ) -> Option<String> {
+    // AutoFix 3.0 Cross-Function Contract Propagation:
+    // If `caller` failed a callee's `requires { ... }`, instantiate the callee's preconditions
+    // at the call site and propagate them into `caller.requires`!
+    if let Some(callee_name) = fault
+        .strip_prefix("callee_precondition_violated(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let callee_fn = m.items.iter().find_map(|it| match it {
+            Item::Fn(cf) if cf.name == callee_name => Some(cf.clone()),
+            _ => None,
+        })?;
+        let caller = find_fn_mut(m, fn_name)?;
+        if let Some(call_args) = find_first_call_args(&caller.body, callee_name) {
+            let mut added = Vec::new();
+            for req in &callee_fn.requires {
+                let mut inst = req.clone();
+                for (p, a) in callee_fn.params.iter().zip(call_args.iter()) {
+                    subst_var_with_expr(&mut inst, &p.name, &a.expr);
+                }
+                let s_inst = fmt::format_expr(&inst);
+                let dup = caller
+                    .requires
+                    .iter()
+                    .any(|r| fmt::format_expr(r) == s_inst);
+                if !dup {
+                    caller.requires.push(inst);
+                    added.push(s_inst);
+                }
+            }
+            if !added.is_empty() {
+                return Some(format!(
+                    "[Tier 1 AutoFix 3.0 Contract Propagation] Propagated callee `{}` precondition(s) `{{ {} }}` into `fn {}`",
+                    callee_name,
+                    added.join(" && "),
+                    fn_name
+                ));
+            }
+        }
+    }
+
     let f = find_fn_mut(m, fn_name)?;
     if let Some(expr_part) = fault.strip_prefix("div_by_zero on ") {
         let stripped = expr_part
@@ -1394,4 +1466,230 @@ fn subst_var_in_expr(e: &mut Expr, from: &str, to: &str) {
         }
         _ => {}
     }
+}
+
+fn subst_var_with_expr(e: &mut Expr, from: &str, replacement: &Expr) {
+    match e {
+        Expr::Var(n, _) if n == from => {
+            *e = replacement.clone();
+        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::Old(expr, _)
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. } => subst_var_with_expr(expr, from, replacement),
+        Expr::Binary { lhs, rhs, .. } => {
+            subst_var_with_expr(lhs, from, replacement);
+            subst_var_with_expr(rhs, from, replacement);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                subst_var_with_expr(&mut a.expr, from, replacement);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            if receiver == from {
+                if let Expr::Var(rn, _) = replacement {
+                    *receiver = rn.clone();
+                }
+            }
+            for a in args {
+                subst_var_with_expr(&mut a.expr, from, replacement);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_first_call_args_in_expr(e: &Expr, target: &str) -> Option<Vec<CallArg>> {
+    match e {
+        Expr::Call { callee, args, .. } if callee == target => Some(args.clone()),
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => args
+            .iter()
+            .find_map(|a| find_first_call_args_in_expr(&a.expr, target)),
+        Expr::Binary { lhs, rhs, .. } => find_first_call_args_in_expr(lhs, target)
+            .or_else(|| find_first_call_args_in_expr(rhs, target)),
+        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
+            find_first_call_args_in_expr(expr, target)
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => find_first_call_args_in_expr(cond, target)
+            .or_else(|| find_first_call_args(then_blk, target))
+            .or_else(|| find_first_call_args(else_blk, target)),
+        _ => None,
+    }
+}
+
+fn find_first_call_args(blk: &Block, target: &str) -> Option<Vec<CallArg>> {
+    for st in &blk.stmts {
+        let found = match st {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt { expr: value, .. } => find_first_call_args_in_expr(value, target),
+            Stmt::Return { value: Some(v), .. } => find_first_call_args_in_expr(v, target),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => find_first_call_args_in_expr(cond, target)
+                .or_else(|| find_first_call_args(then_blk, target))
+                .or_else(|| {
+                    else_blk
+                        .as_ref()
+                        .and_then(|eb| find_first_call_args(eb, target))
+                }),
+            Stmt::While { cond, body, .. } => find_first_call_args_in_expr(cond, target)
+                .or_else(|| find_first_call_args(body, target)),
+            Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::ParFor { body, .. }
+            | Stmt::Parallel { body, .. }
+            | Stmt::Spawn { body, .. }
+            | Stmt::Arena { body, .. } => find_first_call_args(body, target),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    blk.tail
+        .as_deref()
+        .and_then(|t| find_first_call_args_in_expr(t, target))
+}
+
+fn fix_int_lit_to_f64_in_block(blk: &mut Block, ret_ty: &TypeExpr) -> bool {
+    let mut fixed = false;
+    let promote = |e: &mut Expr| -> bool {
+        if let Expr::IntLit(n, sp) = *e {
+            *e = Expr::FloatLit((n as f64).to_bits(), sp);
+            true
+        } else {
+            false
+        }
+    };
+    for st in &mut blk.stmts {
+        match st {
+            Stmt::Let {
+                ty: Some(TypeExpr::F64),
+                value,
+                ..
+            } => {
+                if promote(value) {
+                    fixed = true;
+                }
+            }
+            Stmt::Return { value: Some(v), .. } if *ret_ty == TypeExpr::F64 => {
+                if promote(v) {
+                    fixed = true;
+                }
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                fixed |= fix_int_lit_to_f64_in_block(then_blk, ret_ty);
+                if let Some(eb) = else_blk {
+                    fixed |= fix_int_lit_to_f64_in_block(eb, ret_ty);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::ParFor { body, .. }
+            | Stmt::Arena { body, .. } => {
+                fixed |= fix_int_lit_to_f64_in_block(body, ret_ty);
+            }
+            _ => {}
+        }
+    }
+    if *ret_ty == TypeExpr::F64 {
+        if let Some(t) = blk.tail.as_deref_mut() {
+            if promote(t) {
+                fixed = true;
+            }
+        }
+    }
+    fixed
+}
+
+/// AutoFix 3.0: Synthesize missing `decreases { ... }` termination measures for `while` loops
+/// that already carry invariants and verify with Z3 that termination holds!
+fn synthesize_missing_loop_decreases(m: &Module) -> Option<(String, String)> {
+    for item in &m.items {
+        let Item::Fn(f) = item else { continue };
+        for (idx, st) in f.body.stmts.iter().enumerate() {
+            let Stmt::While {
+                cond,
+                invariants,
+                decreases: None,
+                ..
+            } = st
+            else {
+                continue;
+            };
+            if invariants.is_empty() {
+                continue;
+            }
+            let cand = match cond {
+                Expr::Binary {
+                    op: BinOp::Lt | BinOp::Le,
+                    lhs,
+                    rhs,
+                    span,
+                } => Some(Expr::Binary {
+                    op: BinOp::Sub,
+                    lhs: rhs.clone(),
+                    rhs: lhs.clone(),
+                    span: *span,
+                }),
+                Expr::Binary {
+                    op: BinOp::Gt,
+                    lhs,
+                    rhs,
+                    span,
+                } => {
+                    if matches!(rhs.as_ref(), Expr::IntLit(0, _)) {
+                        Some((**lhs).clone())
+                    } else {
+                        Some(Expr::Binary {
+                            op: BinOp::Sub,
+                            lhs: lhs.clone(),
+                            rhs: rhs.clone(),
+                            span: *span,
+                        })
+                    }
+                }
+                _ => None,
+            };
+            let Some(dec_expr) = cand else { continue };
+            let mut trial = m.clone();
+            if let Some(tf) = find_fn_mut(&mut trial, &f.name) {
+                if let Some(Stmt::While { decreases, .. }) = tf.body.stmts.get_mut(idx) {
+                    *decreases = Some(dec_expr.clone());
+                }
+            }
+            let trial_src = fmt::format_module(&trial);
+            let Ok(check) = acp::analyze_source(&trial_src) else {
+                continue;
+            };
+            let proved = check
+                .tier1
+                .iter()
+                .find(|v| v.fn_name == f.name)
+                .is_some_and(|v| v.status == VerifyStatus::Proven);
+            if proved {
+                let desc = format!(
+                    "[Tier 1 AutoFix 3.0 Termination] Synthesized & Z3-proved `decreases {{ {} }}` in `fn {}`",
+                    fmt::format_expr(&dec_expr),
+                    f.name
+                );
+                return Some((trial_src, desc));
+            }
+        }
+    }
+    None
 }

@@ -530,7 +530,9 @@ impl<'a> SmtBuilder<'a> {
             | Stmt::ParFor { .. }
             | Stmt::Parallel { .. }
             | Stmt::Spawn { .. }
-            | Stmt::Arena { .. } => {
+            | Stmt::Arena { .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_) => {
                 self.unsupported_reason = Some(
                     "loop/parallel block verification deferred to Tier 0 race-freedom + Tier 2 Simulation"
                         .into(),

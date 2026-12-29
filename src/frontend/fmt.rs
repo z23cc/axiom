@@ -387,6 +387,8 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
         Stmt::Parallel { body, .. } => format!("parallel {}", format_block(body, level)),
         Stmt::Spawn { body, .. } => format!("spawn {}", format_block(body, level)),
         Stmt::Arena { body, .. } => format!("arena {}", format_block(body, level)),
+        Stmt::Break(_) => "break;".into(),
+        Stmt::Continue(_) => "continue;".into(),
         Stmt::ExprStmt { expr, .. } => format!("{};", format_expr(expr)),
     }
 }

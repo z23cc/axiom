@@ -202,10 +202,26 @@ pub fn emit_llvm_ir_with_debug(
         opt_stats.exprs_optimized, opt_stats.gpu_kernels_fused, opt_stats.map_reduce_fusions
     ));
     header.push_str(&format!(
-        "; SoA Columnar Tables: [{}] | Custom Metal Kernels: [{}]\n\n",
+        "; SoA Columnar Tables: [{}] | Custom Metal Kernels: [{}]\n",
         soa_tables.join(", "),
         cg.metal_kernels.join(", ")
     ));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    header.push_str("target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\"\n\n");
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    header.push_str(
+        "target datalayout = \"e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128\"\n\n",
+    );
+    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    header.push_str(
+        "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128\"\n\n",
+    );
+    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+    header.push_str(
+        "target datalayout = \"e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128\"\n\n",
+    );
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    header.push('\n');
     header.push_str("declare void @llvm.assume(i1)\n");
     header.push_str("declare ptr @realloc(ptr, i64)\n");
     header.push_str("declare ptr @malloc(i64)\n");
@@ -230,14 +246,14 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare double @axiom_gpu_flash_attention_f16(i64)\n");
     header.push_str("declare double @axiom_gpu_transformer_block_f16(i64)\n");
     header.push_str("declare double @axiom_gpu_gemv_q4_f16(i64, i64)\n");
-    header.push_str("declare double @axiom_vec_sum_f64(ptr)\n");
+    header.push_str("declare double @axiom_vec_sum_f64(ptr) readonly nounwind willreturn\n");
     header.push_str("declare noalias ptr @axiom_smap_new()\n");
     header.push_str("declare noalias ptr @axiom_smap_with_capacity(i64)\n");
     header.push_str("declare void @axiom_smap_reserve(ptr, i64)\n");
     header.push_str("declare void @axiom_smap_set(ptr, ptr, i64)\n");
-    header.push_str("declare i64 @axiom_smap_get(ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_smap_has(ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_smap_len(ptr)\n");
+    header.push_str("declare i64 @axiom_smap_get(ptr, ptr) readonly nounwind willreturn\n");
+    header.push_str("declare i64 @axiom_smap_has(ptr, ptr) readonly nounwind willreturn\n");
+    header.push_str("declare i64 @axiom_smap_len(ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_smap_remove(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_chan_new()\n");
     header.push_str("declare void @axiom_chan_retain(ptr)\n");
@@ -294,16 +310,19 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare noalias ptr @axiom_strbuf_new()\n");
     header.push_str("declare noalias ptr @axiom_strbuf_with_capacity(i64)\n");
     header.push_str("declare void @axiom_strbuf_push_str(ptr, ptr)\n");
+    header.push_str("declare void @axiom_strbuf_push_bytes(ptr, ptr, i64)\n");
     header.push_str("declare void @axiom_strbuf_push_slice(ptr, ptr, i64, i64)\n");
     header.push_str("declare void @axiom_strbuf_push_byte(ptr, i64)\n");
     header.push_str("declare void @axiom_strbuf_push_u64(ptr, i64)\n");
-    header.push_str("declare i64 @axiom_strbuf_len(ptr)\n");
+    header.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n");
+    header.push_str("declare i64 @axiom_strbuf_len(ptr) readonly nounwind willreturn\n");
     header.push_str("declare void @axiom_strbuf_clear(ptr)\n");
-    header.push_str("declare ptr @axiom_strbuf_as_str(ptr)\n");
+    header.push_str("declare ptr @axiom_strbuf_as_str(ptr) readonly nounwind willreturn\n");
     header.push_str("declare void @axiom_strbuf_drop(ptr)\n");
-    header.push_str("declare i64 @axiom_str_find_byte(ptr, i64, i64)\n");
-    header.push_str("declare i64 @axiom_str_count_byte(ptr, i64)\n");
-    header.push_str("declare i64 @axiom_str_parse_u64_at(ptr, i64)\n");
+    header
+        .push_str("declare i64 @axiom_str_find_byte(ptr, i64, i64) readonly nounwind willreturn\n");
+    header.push_str("declare i64 @axiom_str_count_byte(ptr, i64) readonly nounwind willreturn\n");
+    header.push_str("declare i64 @axiom_str_parse_u64_at(ptr, i64) readonly nounwind willreturn\n");
     header.push_str("declare void @axiom_arena_enter()\n");
     header.push_str("declare void @axiom_arena_exit()\n");
     header.push_str("declare i64 @axiom_arena_freed_bytes()\n");
@@ -311,14 +330,14 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare ptr @axiom_i64_to_str(i64)\n");
     header.push_str("declare ptr @axiom_f64_to_str(double)\n");
     header.push_str("declare ptr @axiom_bool_to_str(i64)\n");
-    header.push_str("declare i64 @axiom_str_eq(ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_str_contains(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_str_eq(ptr, ptr) readonly nounwind willreturn\n");
+    header.push_str("declare i64 @axiom_str_contains(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare ptr @axiom_str_concat(ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_str_to_u64(ptr)\n");
+    header.push_str("declare i64 @axiom_str_to_u64(ptr) readonly nounwind willreturn\n");
     header.push_str("declare ptr @axiom_str_slice(ptr, i64, i64)\n");
     header.push_str("declare ptr @axiom_str_trim(ptr)\n");
-    header.push_str("declare i64 @axiom_str_starts_with(ptr, ptr)\n");
-    header.push_str("declare i64 @axiom_str_ends_with(ptr, ptr)\n");
+    header.push_str("declare i64 @axiom_str_starts_with(ptr, ptr) readonly nounwind willreturn\n");
+    header.push_str("declare i64 @axiom_str_ends_with(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare ptr @axiom_str_replace(ptr, ptr, ptr)\n");
     header.push_str("declare i64 @axiom_time_now_ms()\n");
     header.push_str("declare i64 @axiom_time_now_ns()\n");
@@ -334,10 +353,10 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @axiom_vec_set(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_vec_get_unchecked(ptr, i64)\n");
     header.push_str("declare void @axiom_vec_set_unchecked(ptr, i64, i64)\n");
-    header.push_str("declare i64 @axiom_vec_len(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_len(ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_vec_pop(ptr)\n");
-    header.push_str("declare i64 @axiom_vec_sum(ptr)\n");
-    header.push_str("declare i64 @axiom_vec_bytes(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_sum(ptr) readonly nounwind willreturn\n");
+    header.push_str("declare i64 @axiom_vec_bytes(ptr) readonly nounwind willreturn\n");
     header.push_str("declare noalias ptr @axiom_vec_u8_new()\n");
     header.push_str("declare noalias ptr @axiom_vec_u8_with_capacity(i64)\n");
     header.push_str("declare void @axiom_vec_u8_reserve(ptr, i64)\n");
@@ -368,9 +387,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare noalias ptr @axiom_map_with_capacity(i64)\n");
     header.push_str("declare void @axiom_map_reserve(ptr, i64)\n");
     header.push_str("declare void @axiom_map_set(ptr, i64, i64)\n");
-    header.push_str("declare i64 @axiom_map_get(ptr, i64)\n");
-    header.push_str("declare i8 @axiom_map_has(ptr, i64)\n");
-    header.push_str("declare i64 @axiom_map_len(ptr)\n");
+    header.push_str("declare i64 @axiom_map_get(ptr, i64) readonly nounwind willreturn\n");
+    header.push_str("declare i8 @axiom_map_has(ptr, i64) readonly nounwind willreturn\n");
+    header.push_str("declare i64 @axiom_map_len(ptr) readonly nounwind willreturn\n");
     header.push_str("declare i8 @axiom_map_remove(ptr, i64)\n");
     header.push_str("declare void @axiom_io_set_args(i32, ptr)\n");
     header.push_str("declare i64 @axiom_io_argc()\n");
@@ -378,10 +397,14 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare ptr @axiom_io_read_file(ptr)\n");
     header.push_str("declare ptr @axiom_io_read_sibling(ptr, ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_io_check_z3_buf()\n");
-    header.push_str("declare i64 @axiom_str_len(ptr)\n");
-    header.push_str("declare i64 @axiom_str_byte_at(ptr, i64)\n");
-    header.push_str("declare i8 @axiom_str_eq_slice(ptr, i64, i64, ptr)\n");
-    header.push_str("declare i8 @axiom_str_slice_eq(ptr, i64, i64, i64, i64)\n");
+    header.push_str("declare i64 @axiom_str_len(ptr) readonly nounwind willreturn\n");
+    header.push_str("declare i64 @axiom_str_byte_at(ptr, i64) readonly nounwind willreturn\n");
+    header.push_str(
+        "declare i8 @axiom_str_eq_slice(ptr, i64, i64, ptr) readonly nounwind willreturn\n",
+    );
+    header.push_str(
+        "declare i8 @axiom_str_slice_eq(ptr, i64, i64, i64, i64) readonly nounwind willreturn\n",
+    );
     header.push_str("declare void @axiom_out_reset()\n");
     header.push_str("declare void @axiom_out_str(ptr)\n");
     header.push_str("declare void @axiom_out_u64(i64)\n");
@@ -478,6 +501,180 @@ pub fn emit_llvm_ir_with_debug(
            store i64 %n, ptr @__axiom_audit_seq\n\
            ret i64 %n\n\
          }\n\n",
+    );
+
+    header.push_str(
+        "@__ax_digits200 = private unnamed_addr constant [200 x i8] c\"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899\"\n\n\
+define internal void @__ax_strbuf_push_bytes_inline(ptr %sb, ptr %src, i64 %n) {\n\
+entry:\n\
+  %is_z = icmp eq i64 %n, 0\n\
+  br i1 %is_z, label %done, label %chk\n\
+chk:\n\
+  %lp = getelementptr inbounds i8, ptr %sb, i64 8\n\
+  %len = load i64, ptr %lp, align 8, !tbaa !9\n\
+  %cp = getelementptr inbounds i8, ptr %sb, i64 16\n\
+  %cap = load i64, ptr %cp, align 8, !tbaa !9\n\
+  %avail = sub i64 %cap, %len\n\
+  %ok = icmp ugt i64 %avail, %n\n\
+  br i1 %ok, label %fast, label %slow\n\
+fast:\n\
+  %data = load ptr, ptr %sb, align 8, !tbaa !9\n\
+  %dst = getelementptr inbounds i8, ptr %data, i64 %len\n\
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)\n\
+  %nlen = add nuw i64 %len, %n\n\
+  %nul = getelementptr inbounds i8, ptr %data, i64 %nlen\n\
+  store i8 0, ptr %nul, align 1, !tbaa !10\n\
+  store i64 %nlen, ptr %lp, align 8, !tbaa !9\n\
+  ret void\n\
+slow:\n\
+  call void @axiom_strbuf_push_bytes(ptr %sb, ptr %src, i64 %n)\n\
+  ret void\n\
+done:\n\
+  ret void\n\
+}\n\n\
+define internal void @__ax_strbuf_push_byte_inline(ptr %sb, i64 %b) {\n\
+entry:\n\
+  %lp = getelementptr inbounds i8, ptr %sb, i64 8\n\
+  %len = load i64, ptr %lp, align 8, !tbaa !9\n\
+  %cp = getelementptr inbounds i8, ptr %sb, i64 16\n\
+  %cap = load i64, ptr %cp, align 8, !tbaa !9\n\
+  %avail = sub i64 %cap, %len\n\
+  %ok = icmp ugt i64 %avail, 1\n\
+  br i1 %ok, label %fast, label %slow\n\
+fast:\n\
+  %data = load ptr, ptr %sb, align 8, !tbaa !9\n\
+  %dst = getelementptr inbounds i8, ptr %data, i64 %len\n\
+  %b8 = trunc i64 %b to i8\n\
+  store i8 %b8, ptr %dst, align 1, !tbaa !10\n\
+  %nlen = add nuw i64 %len, 1\n\
+  %nul = getelementptr inbounds i8, ptr %data, i64 %nlen\n\
+  store i8 0, ptr %nul, align 1, !tbaa !10\n\
+  store i64 %nlen, ptr %lp, align 8, !tbaa !9\n\
+  ret void\n\
+slow:\n\
+  call void @axiom_strbuf_push_byte(ptr %sb, i64 %b)\n\
+  ret void\n\
+}\n\n\
+define internal void @__ax_strbuf_push_u64_inline(ptr %sb, i64 %v) {\n\
+entry:\n\
+  %lp = getelementptr inbounds i8, ptr %sb, i64 8\n\
+  %len = load i64, ptr %lp, align 8, !tbaa !9\n\
+  %cp = getelementptr inbounds i8, ptr %sb, i64 16\n\
+  %cap = load i64, ptr %cp, align 8, !tbaa !9\n\
+  %avail = sub i64 %cap, %len\n\
+  %ok = icmp uge i64 %avail, 21\n\
+  br i1 %ok, label %fast, label %slow\n\
+fast:\n\
+  %buf = alloca [24 x i8], align 8\n\
+  br label %loop\n\
+loop:\n\
+  %cur = phi i64 [ %v, %fast ], [ %q, %loop2 ]\n\
+  %idx = phi i64 [ 24, %fast ], [ %idx2, %loop2 ]\n\
+  %ge100 = icmp uge i64 %cur, 100\n\
+  br i1 %ge100, label %loop2, label %tail\n\
+loop2:\n\
+  %q = udiv i64 %cur, 100\n\
+  %r = urem i64 %cur, 100\n\
+  %r2 = shl nuw i64 %r, 1\n\
+  %idx2 = sub nuw i64 %idx, 2\n\
+  %tp = getelementptr inbounds [200 x i8], ptr @__ax_digits200, i64 0, i64 %r2\n\
+  %d16 = load i16, ptr %tp, align 1\n\
+  %bp = getelementptr inbounds [24 x i8], ptr %buf, i64 0, i64 %idx2\n\
+  store i16 %d16, ptr %bp, align 1\n\
+  br label %loop\n\
+tail:\n\
+  %ge10 = icmp uge i64 %cur, 10\n\
+  br i1 %ge10, label %two, label %one\n\
+two:\n\
+  %t2 = shl nuw i64 %cur, 1\n\
+  %idx_t2 = sub nuw i64 %idx, 2\n\
+  %tp2 = getelementptr inbounds [200 x i8], ptr @__ax_digits200, i64 0, i64 %t2\n\
+  %d16_2 = load i16, ptr %tp2, align 1\n\
+  %bp2 = getelementptr inbounds [24 x i8], ptr %buf, i64 0, i64 %idx_t2\n\
+  store i16 %d16_2, ptr %bp2, align 1\n\
+  br label %copy\n\
+one:\n\
+  %idx_t1 = sub nuw i64 %idx, 1\n\
+  %ch = add nuw i64 %cur, 48\n\
+  %ch8 = trunc i64 %ch to i8\n\
+  %bp1 = getelementptr inbounds [24 x i8], ptr %buf, i64 0, i64 %idx_t1\n\
+  store i8 %ch8, ptr %bp1, align 1\n\
+  br label %copy\n\
+copy:\n\
+  %start = phi i64 [ %idx_t2, %two ], [ %idx_t1, %one ]\n\
+  %cnt = sub nuw i64 24, %start\n\
+  %data = load ptr, ptr %sb, align 8, !tbaa !9\n\
+  %dst = getelementptr inbounds i8, ptr %data, i64 %len\n\
+  %src = getelementptr inbounds [24 x i8], ptr %buf, i64 0, i64 %start\n\
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %cnt, i1 false)\n\
+  %nlen = add nuw i64 %len, %cnt\n\
+  %nul = getelementptr inbounds i8, ptr %data, i64 %nlen\n\
+  store i8 0, ptr %nul, align 1, !tbaa !10\n\
+  store i64 %nlen, ptr %lp, align 8, !tbaa !9\n\
+  ret void\n\
+slow:\n\
+  call void @axiom_strbuf_push_u64(ptr %sb, i64 %v)\n\
+  ret void\n\
+}\n\n\
+define internal i64 @__ax_str_parse_u64_at_inline(ptr %s, i64 %pos) readonly nounwind willreturn {\n\
+entry:\n\
+  %isnull = icmp eq ptr %s, null\n\
+  br i1 %isnull, label %ret0, label %pre\n\
+ret0:\n\
+  ret i64 0\n\
+pre:\n\
+  %p0 = getelementptr inbounds i8, ptr %s, i64 %pos\n\
+  br label %loop\n\
+loop:\n\
+  %p = phi ptr [ %p0, %pre ], [ %pn, %body ]\n\
+  %acc = phi i64 [ 0, %pre ], [ %acc2, %body ]\n\
+  %c = load i8, ptr %p, align 1, !tbaa !10\n\
+  %d = sub i8 %c, 48\n\
+  %isd = icmp ult i8 %d, 10\n\
+  br i1 %isd, label %body, label %done\n\
+body:\n\
+  %d64 = zext i8 %d to i64\n\
+  %mul10 = mul i64 %acc, 10\n\
+  %acc2 = add i64 %mul10, %d64\n\
+  %pn = getelementptr inbounds i8, ptr %p, i64 1\n\
+  br label %loop\n\
+done:\n\
+  ret i64 %acc\n\
+}\n\n\
+define internal i64 @__ax_str_find_byte_inline(ptr %s, i64 %byte, i64 %from) readonly nounwind willreturn {\n\
+entry:\n\
+  %isnull = icmp eq ptr %s, null\n\
+  br i1 %isnull, label %notfound, label %pre\n\
+pre:\n\
+  %ch = trunc i64 %byte to i8\n\
+  %limit = add i64 %from, 16\n\
+  br label %loop\n\
+loop:\n\
+  %i = phi i64 [ %from, %pre ], [ %inext, %step ]\n\
+  %p = getelementptr inbounds i8, ptr %s, i64 %i\n\
+  %c = load i8, ptr %p, align 1, !tbaa !10\n\
+  %eq = icmp eq i8 %c, %ch\n\
+  br i1 %eq, label %found, label %chk_nul\n\
+chk_nul:\n\
+  %is0 = icmp eq i8 %c, 0\n\
+  br i1 %is0, label %notfound, label %step\n\
+step:\n\
+  %inext = add nuw i64 %i, 1\n\
+  %cont = icmp ult i64 %inext, %limit\n\
+  br i1 %cont, label %loop, label %simd\n\
+found:\n\
+  ret i64 %i\n\
+notfound:\n\
+  ret i64 -1\n\
+simd:\n\
+  %res = tail call i64 @axiom_str_find_byte(ptr %s, i64 %byte, i64 %limit)\n\
+  ret i64 %res\n\
+}\n\n",
     );
 
     opt_stats.merge_ssa_stats(&cg.ssa_opt_stats);
@@ -984,6 +1181,60 @@ impl LlvmCodegen {
         } else {
             format!("axiom_fn_{}", f.name)
         };
+        // Emit Z3-proven entry `@llvm.assume(i1 ...)` facts from `requires { ... }` so LLVM's
+        // LoopVectorize, IndVarSimplify, and GVN exploit mathematically proven bounds & ranges!
+        let assume_prefix = if self.current_fn_proven && !f.requires.is_empty() {
+            self.emit_proven_requires_assumes(f)
+        } else {
+            String::new()
+        };
+
+        // Emit 100% of functions directly from Middle-End SSA IR (ZERO AST fallback!):
+        // 1. Promoted scalar/vector fast path (`; SSA direct`).
+        // 2. Complete full-SSA lowering (`; SSA full`) covering all aggregates, tables, mut params, etc.
+        let (fn_body, purity_attr) =
+            if let Some(ssa) = lowering.promoted_optimized_with_proof(f, self.current_fn_proven) {
+                let saved = (
+                    self.tmp_counter,
+                    self.lbl_counter,
+                    self.elided_checks,
+                    self.guarded_checks,
+                );
+                if let Some(body) = self.emit_ssa_body(f, &ssa) {
+                    self.ssa_opt_stats.record_ssa_fn_stats(&ssa);
+                    let pattr = self.effect_purity_llvm_attrs(f, &ssa, is_memo_u64);
+                    (format!("{assume_prefix}{body}"), pattr)
+                } else {
+                    (
+                        self.tmp_counter,
+                        self.lbl_counter,
+                        self.elided_checks,
+                        self.guarded_checks,
+                    ) = saved;
+                    let (full_ssa, workers) =
+                        lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
+                    self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
+                    for w in &workers {
+                        let wir = self.emit_worker_ssa_fn(w)?;
+                        self.extra_fn_ir.push_str(&wir);
+                    }
+                    let pattr = self.effect_purity_llvm_attrs(f, &full_ssa, is_memo_u64);
+                    let body = self.emit_full_ssa_body(f, &full_ssa)?;
+                    (format!("{assume_prefix}{body}"), pattr)
+                }
+            } else {
+                let (full_ssa, workers) =
+                    lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
+                self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
+                for w in &workers {
+                    let wir = self.emit_worker_ssa_fn(w)?;
+                    self.extra_fn_ir.push_str(&wir);
+                }
+                let pattr = self.effect_purity_llvm_attrs(f, &full_ssa, is_memo_u64);
+                let body = self.emit_full_ssa_body(f, &full_ssa)?;
+                (format!("{assume_prefix}{body}"), pattr)
+            };
+
         let dbg_loc = if self.debug_info {
             let sp_id = self.dbg_next_md;
             let loc_id = sp_id + 1;
@@ -996,76 +1247,109 @@ impl LlvmCodegen {
                 llvm_escape_dbg_str(&f.name)
             ));
             ir.push_str(&format!(
-                "define {} @{}({}){} !dbg !{} {{\nentry:\n",
+                "define {} @{}({}){}{} !dbg !{} {{\nentry:\n",
                 ret_ty,
                 fn_sym,
                 param_sigs.join(", "),
                 inline_attr,
+                purity_attr,
                 sp_id
             ));
             Some(loc_id)
         } else {
             ir.push_str(&format!(
-                "define {} @{}({}){} {{\nentry:\n",
+                "define {} @{}({}){}{} {{\nentry:\n",
                 ret_ty,
                 fn_sym,
                 param_sigs.join(", "),
-                inline_attr
+                inline_attr,
+                purity_attr
             ));
             None
         };
 
-        // Emit Z3-proven entry `@llvm.assume(i1 ...)` facts from `requires { ... }` so LLVM's
-        // LoopVectorize, IndVarSimplify, and GVN exploit mathematically proven bounds & ranges!
-        let assume_prefix = if self.current_fn_proven && !f.requires.is_empty() {
-            self.emit_proven_requires_assumes(f)
-        } else {
-            String::new()
-        };
-
-        // Emit 100% of functions directly from Middle-End SSA IR (ZERO AST fallback!):
-        // 1. Promoted scalar/vector fast path (`; SSA direct`).
-        // 2. Complete full-SSA lowering (`; SSA full`) covering all aggregates, tables, mut params, etc.
-        if let Some(ssa) = lowering.promoted_optimized_with_proof(f, self.current_fn_proven) {
-            let saved = (
-                self.tmp_counter,
-                self.lbl_counter,
-                self.elided_checks,
-                self.guarded_checks,
-            );
-            if let Some(body) = self.emit_ssa_body(f, &ssa) {
-                self.ssa_opt_stats.record_ssa_fn_stats(&ssa);
-                let combined = format!("{assume_prefix}{body}");
-                if let Some(loc_id) = dbg_loc {
-                    ir.push_str(&attach_dbg_locations(&combined, loc_id));
-                } else {
-                    ir.push_str(&combined);
-                }
-                ir.push_str("}\n");
-                return Ok(ir);
-            }
-            (
-                self.tmp_counter,
-                self.lbl_counter,
-                self.elided_checks,
-                self.guarded_checks,
-            ) = saved;
-        }
-        let (full_ssa, workers) =
-            lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
-        self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
-        for w in &workers {
-            let wir = self.emit_worker_ssa_fn(w)?;
-            self.extra_fn_ir.push_str(&wir);
-        }
-        let body = format!("{assume_prefix}{}", self.emit_full_ssa_body(f, &full_ssa)?);
         if let Some(loc_id) = dbg_loc {
-            ir.push_str(&attach_dbg_locations(&body, loc_id));
+            ir.push_str(&attach_dbg_locations(&fn_body, loc_id));
         } else {
-            ir.push_str(&body);
+            ir.push_str(&fn_body);
         }
         ir.push_str("}\n");
         Ok(ir)
+    }
+
+    /// Derive sound LLVM memory/purity attributes directly from Axiom's Effect + MVS + Z3 proof
+    /// system and verified lowered SSA ops.
+    fn effect_purity_llvm_attrs(
+        &self,
+        f: &FnDef,
+        ssa: &crate::ssa::SsaFn,
+        is_memo_u64: bool,
+    ) -> &'static str {
+        if f.name == "main"
+            || is_memo_u64
+            || !self.current_fn_proven
+            || !f.uses.is_empty()
+            || !f.fails.is_empty()
+            || f.params.iter().any(|p| p.mode != ParamMode::Read)
+        {
+            return "";
+        }
+        let mut reads_mem = false;
+        let mut local_allocas = BTreeSet::new();
+        for bb in &ssa.blocks {
+            for inst in &bb.insts {
+                if matches!(inst.op, crate::ssa::SsaOp::Alloca(_)) {
+                    local_allocas.insert(inst.id);
+                }
+            }
+        }
+        for bb in &ssa.blocks {
+            for inst in &bb.insts {
+                match &inst.op {
+                    crate::ssa::SsaOp::Param(_, _)
+                    | crate::ssa::SsaOp::ConstInt(_)
+                    | crate::ssa::SsaOp::ConstFloat(_)
+                    | crate::ssa::SsaOp::ConstBool(_)
+                    | crate::ssa::SsaOp::ConstStr(_)
+                    | crate::ssa::SsaOp::ConstUnit
+                    | crate::ssa::SsaOp::BinOp { .. }
+                    | crate::ssa::SsaOp::UnaryOp { .. }
+                    | crate::ssa::SsaOp::Copy(_)
+                    | crate::ssa::SsaOp::Select { .. }
+                    | crate::ssa::SsaOp::Crc32Byte { .. }
+                    | crate::ssa::SsaOp::Alloca(_)
+                    | crate::ssa::SsaOp::StructInit { .. }
+                    | crate::ssa::SsaOp::FieldGet { .. }
+                    | crate::ssa::SsaOp::VariantInit { .. }
+                    | crate::ssa::SsaOp::VariantTag { .. } => {}
+                    crate::ssa::SsaOp::Load { ptr, .. } => {
+                        if !local_allocas.contains(ptr) {
+                            reads_mem = true;
+                        }
+                    }
+                    crate::ssa::SsaOp::Store { ptr, .. } => {
+                        if !local_allocas.contains(ptr) {
+                            return "";
+                        }
+                    }
+                    crate::ssa::SsaOp::VecGet { unchecked, .. } => {
+                        if !*unchecked {
+                            return "";
+                        }
+                        reads_mem = true;
+                    }
+                    crate::ssa::SsaOp::VecLen { .. } => {
+                        reads_mem = true;
+                    }
+                    _ => return "",
+                }
+            }
+        }
+        if reads_mem {
+            " memory(argmem: read) nofree nounwind"
+        } else {
+            " memory(none) nofree nounwind"
+        }
     }
 
     /// Lower pure scalar/container-length preconditions from `requires { ... }` into LLVM

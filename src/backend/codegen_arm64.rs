@@ -12,7 +12,8 @@ pub use fn_cache::fn_cache_disk_path;
 
 use crate::ast::*;
 use crate::backend::codegen_ssa_arm64::{
-    emit_ssa_fn_arm64_with_rt, is_ssa_direct_arm64_eligible_with_rt as is_direct_eligible,
+    emit_ssa_fn_arm64_obj, emit_ssa_fn_arm64_with_rt,
+    is_ssa_direct_arm64_eligible_with_rt as is_direct_eligible,
 };
 use crate::backend::layout::NativeTypeLayout;
 use crate::egraph::{optimize_module_for_codegen, OptStats};
@@ -1033,12 +1034,20 @@ impl Arm64Emitter {
         };
 
         let is_proven = self.proven_fns.contains(&f.name);
-        // Look up before lowering: a hit skips all per-function work (skip disk cache for
-        // proof-guided elided builds and relocatable `.o` builds).
-        if !is_proven && !self.obj_mode {
+        // Look up before lowering: a hit skips all per-function work (in `obj_mode`, only
+        // accept pure position-independent entries with no embedded JIT/ADRP/string patches).
+        if !is_proven {
             if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
-                self.append_cached(f_off, memo_idx, hit);
-                return Ok(());
+                let obj_safe = !self.obj_mode
+                    || (hit.ssa_direct
+                        && hit.jit_rt_patches.is_empty()
+                        && hit.str_patches.is_empty()
+                        && hit.adrp_patches.is_empty()
+                        && hit.jit_str_patches.is_empty());
+                if obj_safe {
+                    self.append_cached(f_off, memo_idx, hit);
+                    return Ok(());
+                }
             }
         }
 
@@ -1056,18 +1065,22 @@ impl Arm64Emitter {
         let is_proven = self.proven_fns.contains(&f.name);
 
         // Fast-path BEFORE `lower_full`: when `f` has no memo, no self-recursion, and no SIMD
-        // reduction candidate, try SSA-Direct immediately and skip `lower_full` completely!
+        // reduction candidate, try SSA-Direct immediately (including `--fast` `obj_mode`!).
         let mut tried_direct = false;
-        if !self.obj_mode
-            && memo_idx.is_none()
+        if memo_idx.is_none()
             && !crate::opt::ssa::simd::fn_has_direct_self_call(f)
             && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
         {
             tried_direct = true;
             if let Some(ssa_fn) = lowering.for_codegen_with_proof(f, is_proven) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
-                if let Some(ssa_code) = emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode) {
-                    let used_jit_rt = ssa_code.uses_jit_rt;
+                let ssa_code_opt = if self.obj_mode {
+                    emit_ssa_fn_arm64_obj(&ssa_fn)
+                } else {
+                    emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode)
+                };
+                if let Some(ssa_code) = ssa_code_opt {
+                    let used_jit_rt = ssa_code.uses_jit_rt || !ssa_code.ext_call_patches.is_empty();
                     let use_fn_cache =
                         !is_proven && (!self.jit_mode || !ssa_uses_jit_trampoline(&ssa_fn));
                     let direct_in_one_mode =
@@ -1080,6 +1093,14 @@ impl Arm64Emitter {
                     self.words.extend_from_slice(&ssa_code.words);
                     for (rel, callee) in &ssa_code.call_patches {
                         self.call_patches.push((f_off + *rel, callee.clone()));
+                    }
+                    for (rel, sym) in &ssa_code.ext_call_patches {
+                        let msym = if sym.starts_with('_') {
+                            sym.clone()
+                        } else {
+                            format!("_{sym}")
+                        };
+                        self.obj_ext_calls.push((f_off + *rel, msym));
                     }
                     self.ssa_direct_fns += 1;
                     self.ssa_loops_unrolled += ssa_code.loops_unrolled;
@@ -1123,8 +1144,7 @@ impl Arm64Emitter {
 
         // Fast-path for SIMD-candidate functions that turned out not to vectorize
         let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode).is_empty();
-        let direct_ssa = if !self.obj_mode
-            && !tried_direct
+        let direct_ssa = if !tried_direct
             && memo_idx.is_none()
             && !ssa_is_self_recursive(&full_ssa)
             && !has_simd
@@ -1144,11 +1164,24 @@ impl Arm64Emitter {
         };
         if let Some(ssa_fn) = direct_ssa {
             self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
-            if let Some(ssa_code) = emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode) {
-                let used_jit_rt = ssa_code.uses_jit_rt;
+            let ssa_code_opt = if self.obj_mode {
+                emit_ssa_fn_arm64_obj(&ssa_fn)
+            } else {
+                emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode)
+            };
+            if let Some(ssa_code) = ssa_code_opt {
+                let used_jit_rt = ssa_code.uses_jit_rt || !ssa_code.ext_call_patches.is_empty();
                 self.words.extend_from_slice(&ssa_code.words);
                 for (rel, callee) in &ssa_code.call_patches {
                     self.call_patches.push((f_off + *rel, callee.clone()));
+                }
+                for (rel, sym) in &ssa_code.ext_call_patches {
+                    let msym = if sym.starts_with('_') {
+                        sym.clone()
+                    } else {
+                        format!("_{sym}")
+                    };
+                    self.obj_ext_calls.push((f_off + *rel, msym));
                 }
                 self.ssa_direct_fns += 1;
                 self.ssa_loops_unrolled += ssa_code.loops_unrolled;

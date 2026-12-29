@@ -151,7 +151,9 @@ fn is_straight_line_accum_body(body: &Block) -> bool {
             | Stmt::Spawn { .. }
             | Stmt::Arena { .. }
             | Stmt::Return { .. }
-            | Stmt::Fail { .. } => return false,
+            | Stmt::Fail { .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_) => return false,
         }
     }
     writes >= 1
@@ -196,6 +198,7 @@ fn stmt_calls_fn(st: &Stmt, name: &str) -> bool {
         Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
             block_calls_fn(body, name)
         }
+        Stmt::Break(_) | Stmt::Continue(_) => false,
     }
 }
 

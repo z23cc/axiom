@@ -1064,6 +1064,62 @@ impl LlvmCodegen {
                         ));
                         return Ok("0".into());
                     }
+                    ("axiom_strbuf_push_str", [(_, sb), (_, s_arg)]) => {
+                        let sbv = get(sb)?;
+                        let sv = get(s_arg)?;
+                        if let Some(lit_len) = sv
+                            .reg
+                            .strip_prefix("@.str.")
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .and_then(|idx| self.str_lits.get(idx))
+                            .map(|s| s.len())
+                        {
+                            ir.push_str(&format!(
+                                "  call void @__ax_strbuf_push_bytes_inline(ptr {}, ptr {}, i64 {lit_len})\n",
+                                sbv.reg, sv.reg
+                            ));
+                            return Ok("0".into());
+                        }
+                    }
+                    ("axiom_strbuf_push_byte", [(_, sb), (_, b)]) => {
+                        let sbv = get(sb)?;
+                        let bv = get(b)?;
+                        ir.push_str(&format!(
+                            "  call void @__ax_strbuf_push_byte_inline(ptr {}, i64 {})\n",
+                            sbv.reg, bv.reg
+                        ));
+                        return Ok("0".into());
+                    }
+                    ("axiom_strbuf_push_u64", [(_, sb), (_, val)]) => {
+                        let sbv = get(sb)?;
+                        let vv = get(val)?;
+                        ir.push_str(&format!(
+                            "  call void @__ax_strbuf_push_u64_inline(ptr {}, i64 {})\n",
+                            sbv.reg, vv.reg
+                        ));
+                        return Ok("0".into());
+                    }
+                    ("axiom_str_parse_u64_at", [(_, s), (_, pos)]) => {
+                        let sv = get(s)?;
+                        let pv = get(pos)?;
+                        let out = self.tmp();
+                        ir.push_str(&format!(
+                            "  {out} = call i64 @__ax_str_parse_u64_at_inline(ptr {}, i64 {})\n",
+                            sv.reg, pv.reg
+                        ));
+                        return Ok(out);
+                    }
+                    ("axiom_str_find_byte", [(_, s), (_, ch), (_, from)]) => {
+                        let sv = get(s)?;
+                        let cv = get(ch)?;
+                        let fv = get(from)?;
+                        let out = self.tmp();
+                        ir.push_str(&format!(
+                            "  {out} = call i64 @__ax_str_find_byte_inline(ptr {}, i64 {}, i64 {})\n",
+                            sv.reg, cv.reg, fv.reg
+                        ));
+                        return Ok(out);
+                    }
                     _ => {}
                 }
                 let mut operands = Vec::with_capacity(args.len());

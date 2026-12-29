@@ -23,6 +23,7 @@ pub struct MonoStats {
     pub bounds_checks_elided: usize,
     pub auto_drops_inserted: usize,
     pub ownership_moves_tracked: usize,
+    pub auto_arenas_promoted: usize,
     pub channel_structs_lowered: usize,
     pub spawns_outlined: usize,
 }
@@ -49,6 +50,7 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
     let (drops, moves) = crate::opt::drop_pass::insert_deterministic_drops(m);
     stats.auto_drops_inserted = drops;
     stats.ownership_moves_tracked = moves;
+    stats.auto_arenas_promoted = crate::opt::auto_arena::promote_non_escaping_arenas(m);
     stats.spawns_outlined = crate::opt::concurrent::outline_spawns(m);
     stats
 }

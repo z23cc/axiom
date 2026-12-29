@@ -606,6 +606,9 @@ pub(super) fn lower_soa_block(
                 );
                 out.push(stmt);
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {
+                out.push(stmt);
+            }
         }
     }
     if let Some(ref mut tail) = blk.tail {

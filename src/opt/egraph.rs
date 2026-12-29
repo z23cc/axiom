@@ -848,6 +848,12 @@ fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool) -> OptStat
         }
     }
 
+    // Phase 1b: Interprocedural Pure-Call Loop-Invariant Code Motion (Effect+MVS driven!)
+    // Hoists provably pure read-only scalar function calls with loop-invariant arguments out of
+    // `for` loops BEFORE inlining so LLVM, ARM64 JIT, x86_64, and WASM all eliminate redundant
+    // full-pass recomputations soundly!
+    stats.ssa_licm_hoisted += hoist_pure_loop_invariant_calls(m);
+
     // Phase 2: Cross-function pure inlining (+ optional SSA->AST round-trip for AST consumers)
     if run_ssa_ast_roundtrip {
         let ssa_stats = crate::opt::ssa::optimize_module_ssa(m);
@@ -857,7 +863,7 @@ fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool) -> OptStat
         stats.ssa_constants_folded = ssa_stats.constants_folded;
         stats.ssa_branches_pruned = ssa_stats.branches_pruned;
         stats.ssa_gvn_eliminated = ssa_stats.gvn_eliminated;
-        stats.ssa_licm_hoisted = ssa_stats.licm_hoisted;
+        stats.ssa_licm_hoisted += ssa_stats.licm_hoisted;
         stats.ssa_bounds_elided = ssa_stats.bounds_elided;
         stats.ssa_dce_removed = ssa_stats.dce_removed;
         stats.copies_propagated += ssa_stats.constants_folded + ssa_stats.gvn_eliminated;
@@ -876,4 +882,495 @@ fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool) -> OptStat
         }
     }
     stats
+}
+
+fn is_readonly_method(method: &str) -> bool {
+    matches!(
+        method,
+        "len"
+            | "get"
+            | "get_unchecked"
+            | "sum"
+            | "has"
+            | "bytes"
+            | "find_byte"
+            | "count_byte"
+            | "parse_u64_at"
+            | "contains"
+            | "starts_with"
+            | "ends_with"
+            | "byte_at"
+            | "eq_slice"
+            | "slice_eq"
+    )
+}
+
+fn expr_is_readonly_pure(e: &Expr, pure_fns: &BTreeMap<String, TypeExpr>) -> bool {
+    match e {
+        Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::BoolLit(_, _)
+        | Expr::StrLit(_, _)
+        | Expr::Var(_, _) => true,
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_is_readonly_pure(lhs, pure_fns) && expr_is_readonly_pure(rhs, pure_fns)
+        }
+        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
+            expr_is_readonly_pure(expr, pure_fns)
+        }
+        Expr::Call { callee, args, .. } => {
+            pure_fns.contains_key(callee)
+                && args
+                    .iter()
+                    .all(|a| a.mode == ParamMode::Read && expr_is_readonly_pure(&a.expr, pure_fns))
+        }
+        Expr::MethodCall { method, args, .. } => {
+            is_readonly_method(method)
+                && args
+                    .iter()
+                    .all(|a| a.mode == ParamMode::Read && expr_is_readonly_pure(&a.expr, pure_fns))
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            expr_is_readonly_pure(cond, pure_fns)
+                && block_is_readonly_pure(then_blk, pure_fns)
+                && block_is_readonly_pure(else_blk, pure_fns)
+        }
+        _ => false,
+    }
+}
+
+fn block_is_readonly_pure(blk: &Block, pure_fns: &BTreeMap<String, TypeExpr>) -> bool {
+    for s in &blk.stmts {
+        let ok = match s {
+            Stmt::Let { value, .. } => expr_is_readonly_pure(value, pure_fns),
+            Stmt::Assign { target, value, .. } => {
+                matches!(target, LValue::Var(_, _) | LValue::Field { .. })
+                    && expr_is_readonly_pure(value, pure_fns)
+            }
+            Stmt::ExprStmt { expr, .. } => expr_is_readonly_pure(expr, pure_fns),
+            Stmt::Return { value, .. } => value
+                .as_ref()
+                .is_none_or(|v| expr_is_readonly_pure(v, pure_fns)),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                expr_is_readonly_pure(cond, pure_fns)
+                    && block_is_readonly_pure(then_blk, pure_fns)
+                    && else_blk
+                        .as_ref()
+                        .is_none_or(|eb| block_is_readonly_pure(eb, pure_fns))
+            }
+            Stmt::While { cond, body, .. } => {
+                expr_is_readonly_pure(cond, pure_fns) && block_is_readonly_pure(body, pure_fns)
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                expr_is_readonly_pure(start, pure_fns)
+                    && expr_is_readonly_pure(end, pure_fns)
+                    && block_is_readonly_pure(body, pure_fns)
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    blk.tail
+        .as_ref()
+        .is_none_or(|t| expr_is_readonly_pure(t, pure_fns))
+}
+
+fn collect_pure_scalar_fns(m: &Module) -> BTreeMap<String, TypeExpr> {
+    let mut pure = BTreeMap::new();
+    for item in &m.items {
+        if let Item::Fn(f) = item {
+            if f.type_params.is_empty()
+                && f.uses.is_empty()
+                && f.fails.is_empty()
+                && f.tier != Tier::Gpu
+                && matches!(
+                    f.ret_ty,
+                    TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool
+                )
+                && f.params.iter().all(|p| p.mode == ParamMode::Read)
+            {
+                pure.insert(f.name.clone(), f.ret_ty.clone());
+            }
+        }
+    }
+    // Greatest fixed-point: remove any candidate whose body is not provably read-only pure.
+    loop {
+        let mut removed = false;
+        let snapshot = pure.clone();
+        for item in &m.items {
+            if let Item::Fn(f) = item {
+                if pure.contains_key(&f.name) && !block_is_readonly_pure(&f.body, &snapshot) {
+                    pure.remove(&f.name);
+                    removed = true;
+                }
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+    pure
+}
+
+fn collect_loop_mutated_vars(blk: &Block, mutated: &mut BTreeSet<String>) {
+    for s in &blk.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                mutated.insert(name.clone());
+                collect_expr_mutated_vars(value, mutated);
+            }
+            Stmt::Assign { target, value, .. } => {
+                match target {
+                    LValue::Var(v, _)
+                    | LValue::Field { base: v, .. }
+                    | LValue::Index { base: v, .. } => {
+                        mutated.insert(v.clone());
+                    }
+                    LValue::TableField { key, .. } => collect_expr_mutated_vars(key, mutated),
+                }
+                if let LValue::Index { index, .. } = target {
+                    collect_expr_mutated_vars(index, mutated);
+                }
+                collect_expr_mutated_vars(value, mutated);
+            }
+            Stmt::ExprStmt { expr, .. } => collect_expr_mutated_vars(expr, mutated),
+            Stmt::Return { value: Some(v), .. }
+            | Stmt::Fail {
+                message: Some(v), ..
+            } => collect_expr_mutated_vars(v, mutated),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                collect_expr_mutated_vars(cond, mutated);
+                collect_loop_mutated_vars(then_blk, mutated);
+                if let Some(eb) = else_blk {
+                    collect_loop_mutated_vars(eb, mutated);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_expr_mutated_vars(cond, mutated);
+                collect_loop_mutated_vars(body, mutated);
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            }
+            | Stmt::ParFor {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                mutated.insert(var.clone());
+                collect_expr_mutated_vars(start, mutated);
+                collect_expr_mutated_vars(end, mutated);
+                collect_loop_mutated_vars(body, mutated);
+            }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                mutated.insert(var.clone());
+                collect_expr_mutated_vars(iter, mutated);
+                collect_loop_mutated_vars(body, mutated);
+            }
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+                collect_loop_mutated_vars(body, mutated);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_expr_mutated_vars(t, mutated);
+    }
+}
+
+fn collect_expr_mutated_vars(e: &Expr, mutated: &mut BTreeSet<String>) {
+    match e {
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            if !is_readonly_method(method) {
+                mutated.insert(receiver.clone());
+            }
+            for a in args {
+                if a.mode != ParamMode::Read {
+                    if let Expr::Var(v, _) = &a.expr {
+                        mutated.insert(v.clone());
+                    }
+                }
+                collect_expr_mutated_vars(&a.expr, mutated);
+            }
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                if a.mode != ParamMode::Read {
+                    if let Expr::Var(v, _) = &a.expr {
+                        mutated.insert(v.clone());
+                    }
+                }
+                collect_expr_mutated_vars(&a.expr, mutated);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_mutated_vars(lhs, mutated);
+            collect_expr_mutated_vars(rhs, mutated);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. } => collect_expr_mutated_vars(expr, mutated),
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_expr_mutated_vars(cond, mutated);
+            collect_loop_mutated_vars(then_blk, mutated);
+            collect_loop_mutated_vars(else_blk, mutated);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_mutated_vars(scrutinee, mutated);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_mutated_vars(g, mutated);
+                }
+                collect_expr_mutated_vars(&arm.body, mutated);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expr_is_pure_loop_invariant(
+    e: &Expr,
+    mutated: &BTreeSet<String>,
+    pure_fns: &BTreeMap<String, TypeExpr>,
+) -> bool {
+    match e {
+        Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) | Expr::StrLit(_, _) => {
+            true
+        }
+        Expr::Var(v, _) => !mutated.contains(v),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_is_pure_loop_invariant(lhs, mutated, pure_fns)
+                && expr_is_pure_loop_invariant(rhs, mutated, pure_fns)
+        }
+        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
+            expr_is_pure_loop_invariant(expr, mutated, pure_fns)
+        }
+        Expr::Call { callee, args, .. } => {
+            pure_fns.contains_key(callee)
+                && args.iter().all(|a| {
+                    a.mode == ParamMode::Read
+                        && expr_is_pure_loop_invariant(&a.expr, mutated, pure_fns)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn hoist_pure_calls_in_expr(
+    e: &mut Expr,
+    mutated: &BTreeSet<String>,
+    pure_fns: &BTreeMap<String, TypeExpr>,
+    hoisted: &mut Vec<Stmt>,
+    counter: &mut usize,
+) {
+    match e {
+        Expr::Call { callee, args, span } => {
+            if let Some(rty) = pure_fns.get(callee).cloned() {
+                if args.iter().all(|a| {
+                    a.mode == ParamMode::Read
+                        && expr_is_pure_loop_invariant(&a.expr, mutated, pure_fns)
+                }) {
+                    *counter += 1;
+                    let tmp = format!("__licm_pure_{}", *counter);
+                    let s = *span;
+                    let call_expr = std::mem::replace(e, Expr::Var(tmp.clone(), s));
+                    hoisted.push(Stmt::Let {
+                        mutable: false,
+                        name: tmp,
+                        ty: Some(rty),
+                        value: call_expr,
+                        span: s,
+                    });
+                    return;
+                }
+            }
+            for a in args {
+                hoist_pure_calls_in_expr(&mut a.expr, mutated, pure_fns, hoisted, counter);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            hoist_pure_calls_in_expr(lhs, mutated, pure_fns, hoisted, counter);
+            hoist_pure_calls_in_expr(rhs, mutated, pure_fns, hoisted, counter);
+        }
+        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
+            hoist_pure_calls_in_expr(expr, mutated, pure_fns, hoisted, counter);
+        }
+        Expr::MethodCall { args, .. } => {
+            for a in args {
+                hoist_pure_calls_in_expr(&mut a.expr, mutated, pure_fns, hoisted, counter);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn hoist_pure_calls_in_block(
+    blk: &mut Block,
+    pure_fns: &BTreeMap<String, TypeExpr>,
+    counter: &mut usize,
+    total_hoisted: &mut usize,
+) {
+    let orig = std::mem::take(&mut blk.stmts);
+    let mut out = Vec::with_capacity(orig.len());
+    for mut s in orig {
+        match &mut s {
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                span,
+            } => {
+                hoist_pure_calls_in_block(body, pure_fns, counter, total_hoisted);
+                let mut mutated = BTreeSet::new();
+                mutated.insert(var.clone());
+                collect_loop_mutated_vars(body, &mut mutated);
+                let mut hoisted = Vec::new();
+                // Only hoist from unconditional prefix statements before any early exit / branch.
+                for bs in &mut body.stmts {
+                    match bs {
+                        Stmt::Let { value, .. }
+                        | Stmt::Assign { value, .. }
+                        | Stmt::ExprStmt { expr: value, .. } => {
+                            hoist_pure_calls_in_expr(
+                                value,
+                                &mutated,
+                                pure_fns,
+                                &mut hoisted,
+                                counter,
+                            );
+                        }
+                        _ => break,
+                    }
+                }
+                if !hoisted.is_empty() {
+                    *total_hoisted += hoisted.len();
+                    let sp = *span;
+                    let statically_non_empty = matches!(
+                        (&*start, &*end),
+                        (Expr::IntLit(a, _), Expr::IntLit(b, _)) if a < b
+                    );
+                    if statically_non_empty {
+                        out.extend(hoisted);
+                        out.push(s);
+                    } else {
+                        *counter += 1;
+                        let lo_name = format!("__licm_lo_{}", *counter);
+                        let hi_name = format!("__licm_hi_{}", *counter);
+                        let lo_e = std::mem::replace(start, Expr::Var(lo_name.clone(), sp));
+                        let hi_e = std::mem::replace(end, Expr::Var(hi_name.clone(), sp));
+                        out.push(Stmt::Let {
+                            mutable: false,
+                            name: lo_name.clone(),
+                            ty: Some(TypeExpr::U64),
+                            value: lo_e,
+                            span: sp,
+                        });
+                        out.push(Stmt::Let {
+                            mutable: false,
+                            name: hi_name.clone(),
+                            ty: Some(TypeExpr::U64),
+                            value: hi_e,
+                            span: sp,
+                        });
+                        let mut then_stmts = hoisted;
+                        then_stmts.push(s);
+                        out.push(Stmt::If {
+                            cond: Expr::Binary {
+                                op: BinOp::Lt,
+                                lhs: Box::new(Expr::Var(lo_name, sp)),
+                                rhs: Box::new(Expr::Var(hi_name, sp)),
+                                span: sp,
+                            },
+                            then_blk: Block {
+                                stmts: then_stmts,
+                                tail: None,
+                                span: sp,
+                            },
+                            else_blk: None,
+                            span: sp,
+                        });
+                    }
+                    continue;
+                }
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                hoist_pure_calls_in_block(then_blk, pure_fns, counter, total_hoisted);
+                if let Some(eb) = else_blk {
+                    hoist_pure_calls_in_block(eb, pure_fns, counter, total_hoisted);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::ParFor { body, .. }
+            | Stmt::Parallel { body, .. }
+            | Stmt::Spawn { body, .. }
+            | Stmt::Arena { body, .. } => {
+                hoist_pure_calls_in_block(body, pure_fns, counter, total_hoisted);
+            }
+            _ => {}
+        }
+        out.push(s);
+    }
+    blk.stmts = out;
+}
+
+fn hoist_pure_loop_invariant_calls(m: &mut Module) -> usize {
+    let pure_fns = collect_pure_scalar_fns(m);
+    if pure_fns.is_empty() {
+        return 0;
+    }
+    let mut counter = 0usize;
+    let mut total = 0usize;
+    for item in &mut m.items {
+        if let Item::Fn(f) = item {
+            if f.type_params.is_empty() && f.tier != Tier::Gpu {
+                hoist_pure_calls_in_block(&mut f.body, &pure_fns, &mut counter, &mut total);
+            }
+        }
+    }
+    total
 }

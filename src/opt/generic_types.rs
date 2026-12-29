@@ -454,6 +454,7 @@ impl GenericMonoCtx {
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 self.rewrite_block(body);
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::ExprStmt { expr, .. } => self.rewrite_expr(expr),
         }
     }
@@ -1077,6 +1078,7 @@ fn subst_block_types(blk: &mut Block, subst: TypeMap<'_>) {
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 subst_block_types(body, subst);
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     if let Some(ref mut t) = blk.tail {

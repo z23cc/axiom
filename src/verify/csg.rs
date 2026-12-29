@@ -385,6 +385,7 @@ fn collect_block_deps(b: &Block, all: &BTreeSet<String>, out: &mut BTreeSet<Stri
                 collect_block_deps(body, all, out)
             }
             Stmt::ExprStmt { expr, .. } => collect_expr_deps(expr, all, out),
+            Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     if let Some(tail) = &b.tail {

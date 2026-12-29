@@ -1162,6 +1162,7 @@ pub(crate) fn fn_uses_outlined_workers(f: &crate::ast::FnDef) -> bool {
                 start, end, body, ..
             } => expr_has(start) || expr_has(end) || block_has(body),
             Stmt::ForIn { body, .. } | Stmt::Arena { body, .. } => block_has(body),
+            Stmt::Break(_) | Stmt::Continue(_) => false,
             Stmt::Fail { message, .. } => message.as_ref().is_some_and(expr_has),
         }
     }

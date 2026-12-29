@@ -40,6 +40,8 @@ struct FullLowerCtx<'m, 'c> {
     proven_ops: BTreeSet<ValueId>,
     strictly_lt_max: BTreeSet<String>,
     arena_depth: usize,
+    /// `(continue_bb, break_bb, arena_depth_at_entry)` stack for `break`/`continue` lowering.
+    loop_stack: Vec<(BlockId, BlockId, usize)>,
     current_ret_ty: TypeExpr,
 }
 
@@ -152,6 +154,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             proven_ops: BTreeSet::new(),
             strictly_lt_max: BTreeSet::new(),
             arena_depth: 0,
+            loop_stack: Vec::new(),
             current_ret_ty: unwrap_ty(&ret_ty),
         }
     }

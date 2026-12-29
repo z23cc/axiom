@@ -139,7 +139,10 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_str_contains"
                     | "axiom_str_starts_with"
                     | "axiom_str_ends_with"
+                    | "axiom_str_count_byte"
+                    | "axiom_str_parse_u64_at"
                         if args.len() == 2 => {}
+                    "axiom_str_find_byte" if args.len() == 3 => {}
                     "axiom_str_eq_slice" if args.len() == 4 => {}
                     "axiom_str_slice_eq" if args.len() == 5 => {}
                     "axiom_str_trim" if args.len() == 1 => {
@@ -154,6 +157,16 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_vec_new" | "axiom_map_new" | "axiom_smap_new" if args.is_empty() => {
                         needs_heap = true;
                     }
+                    "axiom_vec_with_capacity"
+                    | "axiom_map_with_capacity"
+                    | "axiom_smap_with_capacity"
+                        if args.len() == 1 =>
+                    {
+                        needs_heap = true;
+                    }
+                    "axiom_vec_reserve" | "axiom_map_reserve" | "axiom_smap_reserve"
+                        if args.len() == 2 => {}
+                    "axiom_arena_enter" | "axiom_arena_exit" if args.is_empty() => {}
                     "axiom_vec_push" if args.len() == 2 => {
                         needs_heap = true;
                     }

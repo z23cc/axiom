@@ -219,6 +219,19 @@ impl Checker {
                 }
                 TypeExpr::Named("Tensor".into())
             }
+            "Range" => {
+                for a in args {
+                    self.check_expr(
+                        &a.expr,
+                        f,
+                        active_tier,
+                        env,
+                        Some(&TypeExpr::U64),
+                        in_contract,
+                    );
+                }
+                TypeExpr::Named("Vec".into())
+            }
             "StrBuf" => {
                 for a in args {
                     self.check_expr(

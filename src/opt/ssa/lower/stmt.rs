@@ -359,7 +359,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
 
                 self.cur_bb = body_bb;
                 let mut b_env = env.clone();
+                self.loop_stack.push((cond_bb, end_bb, self.arena_depth));
                 let (b_term, _) = self.lower_block(body, &mut b_env)?;
+                self.loop_stack.pop();
                 if !b_term && !self.is_terminated(self.cur_bb) {
                     self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
                 }
@@ -392,8 +394,14 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 self.invalidate_mutated_in_block(body);
                 let before_lt = self.strictly_lt_max.clone();
 
+                let has_continue = block_contains_continue(body);
                 let cond_bb = self.new_block("for_cond");
                 let body_bb = self.new_block("for_body");
+                let step_bb = if has_continue {
+                    Some(self.new_block("for_step"))
+                } else {
+                    None
+                };
                 let end_bb = self.new_block("for_end");
                 self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
 
@@ -431,9 +439,32 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 } else {
                     self.strictly_lt_max.remove(var);
                 }
+                let cont_target = step_bb.unwrap_or(cond_bb);
+                self.loop_stack
+                    .push((cont_target, end_bb, self.arena_depth));
                 let (b_term, _) = self.lower_block(body, &mut b_env)?;
+                self.loop_stack.pop();
                 self.strictly_lt_max = before_lt;
-                if !b_term && !self.is_terminated(self.cur_bb) {
+                if let Some(sbb) = step_bb {
+                    if !b_term && !self.is_terminated(self.cur_bb) {
+                        self.set_term(self.cur_bb, Terminator::Jump(sbb));
+                    }
+                    self.cur_bb = sbb;
+                    let cur2 = self.emit_load(iv_slot, &idx_ty, *span);
+                    let one = self.emit_ty(idx_ty.clone(), SsaOp::ConstInt(1), *span);
+                    let next = self.emit_ty(
+                        idx_ty.clone(),
+                        SsaOp::BinOp {
+                            op: BinOp::Add,
+                            lhs: cur2,
+                            rhs: one,
+                        },
+                        *span,
+                    );
+                    self.proven_ops.insert(next);
+                    self.emit_store(iv_slot, next, *span);
+                    self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
+                } else if !b_term && !self.is_terminated(self.cur_bb) {
                     let cur2 = self.emit_load(iv_slot, &idx_ty, *span);
                     let one = self.emit_ty(idx_ty.clone(), SsaOp::ConstInt(1), *span);
                     let next = self.emit_ty(
@@ -658,6 +689,40 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     );
                 }
                 Ok(term)
+            }
+            Stmt::Break(span) => {
+                let Some(&(_, break_bb, loop_arena)) = self.loop_stack.last() else {
+                    return Err("ssa lower: `break` outside of loop".into());
+                };
+                for _ in loop_arena..self.arena_depth {
+                    self.emit_ty(
+                        TypeExpr::Unit,
+                        SsaOp::RuntimeCall {
+                            callee: "axiom_arena_exit".into(),
+                            args: Vec::new(),
+                        },
+                        *span,
+                    );
+                }
+                self.set_term(self.cur_bb, Terminator::Jump(break_bb));
+                Ok(true)
+            }
+            Stmt::Continue(span) => {
+                let Some(&(cont_bb, _, loop_arena)) = self.loop_stack.last() else {
+                    return Err("ssa lower: `continue` outside of loop".into());
+                };
+                for _ in loop_arena..self.arena_depth {
+                    self.emit_ty(
+                        TypeExpr::Unit,
+                        SsaOp::RuntimeCall {
+                            callee: "axiom_arena_exit".into(),
+                            args: Vec::new(),
+                        },
+                        *span,
+                    );
+                }
+                self.set_term(self.cur_bb, Terminator::Jump(cont_bb));
+                Ok(true)
             }
             Stmt::ExprStmt { expr, .. } => {
                 let _ = self.lower_expr(expr, env)?;
@@ -925,7 +990,22 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             proven_ops: BTreeSet::new(),
             strictly_lt_max: BTreeSet::new(),
             arena_depth: 0,
+            loop_stack: Vec::new(),
             current_ret_ty: ret_ty,
         }
     }
+}
+
+fn block_contains_continue(blk: &Block) -> bool {
+    blk.stmts.iter().any(|st| match st {
+        Stmt::Continue(_) => true,
+        Stmt::If {
+            then_blk, else_blk, ..
+        } => {
+            block_contains_continue(then_blk)
+                || else_blk.as_ref().is_some_and(block_contains_continue)
+        }
+        Stmt::Arena { body, .. } | Stmt::Parallel { body, .. } => block_contains_continue(body),
+        _ => false,
+    })
 }

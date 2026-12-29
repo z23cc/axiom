@@ -138,6 +138,7 @@ impl<'a> Interpreter<'a> {
             }
             Expr::TierRpc { body, .. } => match self.exec_block(body, env)? {
                 ControlFlow::Normal(v) | ControlFlow::Return(v) => Ok(v),
+                ControlFlow::Break | ControlFlow::Continue => Ok(Value::Unit),
             },
             Expr::Match {
                 scrutinee, arms, ..
@@ -157,6 +158,7 @@ impl<'a> Interpreter<'a> {
                 match self.exec_block(blk, env)? {
                     ControlFlow::Normal(v) => Ok(self.join_if(v, other, env)),
                     ControlFlow::Return(v) => Err(RuntimeFault::ReturnFromExpr(Box::new(v))),
+                    ControlFlow::Break | ControlFlow::Continue => Ok(Value::Unit),
                 }
             }
             Expr::Handle {

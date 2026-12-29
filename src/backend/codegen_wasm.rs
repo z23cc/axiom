@@ -449,6 +449,7 @@ fn block_has_tier_rpc(blk: &Block) -> bool {
         Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
             block_has_tier_rpc(body)
         }
+        Stmt::Break(_) | Stmt::Continue(_) => false,
     }) || blk.tail.as_deref().is_some_and(expr_has_tier_rpc)
 }
 
@@ -1355,6 +1356,9 @@ impl<'a> FnWasmCompiler<'a> {
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 let _ = self.emit_block(body, out)?;
                 Ok(false)
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {
+                Err("`break`/`continue` in Wasm requires Full-SSA path".into())
             }
             Stmt::ExprStmt { expr, .. } => {
                 let _ = self.emit_expr(expr, out)?;

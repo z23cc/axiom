@@ -165,6 +165,7 @@ pub(super) fn collect_cond_moved_in_block(
             Stmt::Parallel { body, .. } | Stmt::Arena { body, .. } => {
                 collect_cond_moved_in_block(body, ip, var_types, in_branch, false, out);
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     if let Some(t) = &blk.tail {
@@ -365,6 +366,7 @@ pub(super) fn collect_escaped_in_block(
             Stmt::Arena { body, .. } => {
                 collect_escaped_in_block(body, ip, var_types, false, cond_moved, escaped);
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     if let Some(t) = &blk.tail {
@@ -820,6 +822,7 @@ pub(super) fn collect_all_vars_in_block(blk: &Block, out: &mut BTreeSet<String>)
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 collect_all_vars_in_block(body, out);
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     if let Some(t) = &blk.tail {
@@ -974,6 +977,7 @@ pub(super) fn collect_uncond_moved_in_block(
             Stmt::Parallel { body, .. } | Stmt::Arena { body, .. } => {
                 collect_uncond_moved_in_block(body, ip, var_types, moved);
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     if let Some(t) = &blk.tail {
@@ -1043,6 +1047,7 @@ pub(super) fn collect_moved_in_block(
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 collect_moved_in_block(body, ip, var_types, moved);
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
     if let Some(t) = &blk.tail {

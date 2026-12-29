@@ -172,6 +172,9 @@ fn block_max_line(b: &Block, acc: &mut usize) {
                 *acc = (*acc).max(span.line);
                 block_max_line(body, acc);
             }
+            Stmt::Break(span) | Stmt::Continue(span) => {
+                *acc = (*acc).max(span.line);
+            }
         }
     }
     if let Some(tail) = &b.tail {

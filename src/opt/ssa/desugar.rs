@@ -183,7 +183,7 @@ fn default_zero_for_ty(ty: Option<&TypeExpr>, span: Span) -> Expr {
 
 fn block_has_early_exit(blk: &Block) -> bool {
     blk.stmts.iter().any(|s| match s {
-        Stmt::Return { .. } | Stmt::Fail { .. } => true,
+        Stmt::Return { .. } | Stmt::Fail { .. } | Stmt::Break(_) | Stmt::Continue(_) => true,
         Stmt::If {
             then_blk, else_blk, ..
         } => block_has_early_exit(then_blk) || else_blk.as_ref().is_some_and(block_has_early_exit),

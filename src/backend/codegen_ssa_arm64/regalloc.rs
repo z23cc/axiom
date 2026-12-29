@@ -19,7 +19,7 @@ pub(super) struct Arm64RegAlloc<'a> {
     pub(super) next_spill_slot: usize,
     pub(super) reused_regs: usize,
     pub(super) spills_avoided: usize,
-    pub(super) unroll_plan: Option<UnrollPlan>,
+    pub(super) unroll_plans: HashMap<BlockId, UnrollPlan>,
 }
 
 pub(super) fn allocate_arm64_regs<'a>(
@@ -402,7 +402,7 @@ pub(super) fn allocate_arm64_regs<'a>(
     let reused_regs = total_intervals.saturating_sub(unique_phys_regs.len() + next_spill_slot);
     let spills_avoided = total_intervals.saturating_sub(8 + next_spill_slot);
 
-    let unroll_plan = detect_unrollable_loop(
+    let unroll_plans = detect_unrollable_loops(
         ssa,
         &loops,
         &inst_by_id,
@@ -427,6 +427,6 @@ pub(super) fn allocate_arm64_regs<'a>(
         next_spill_slot,
         reused_regs,
         spills_avoided,
-        unroll_plan,
+        unroll_plans,
     })
 }

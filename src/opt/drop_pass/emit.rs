@@ -997,6 +997,14 @@ pub(super) fn process_block(
                 }
                 out.push(stmt);
             }
+            Stmt::Break(_) | Stmt::Continue(_) => {
+                for (v, dsp) in local_owned.iter().rev() {
+                    out.push(make_guarded_drop_stmt(v, *dsp, var_kinds, &flags, ip));
+                    *inserted += 1;
+                }
+                local_owned.clear();
+                out.push(stmt);
+            }
             _ => out.push(stmt),
         }
     }

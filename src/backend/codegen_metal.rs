@@ -232,6 +232,12 @@ fn emit_msl_block(
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 emit_msl_block(body, out, indent, false)?;
             }
+            Stmt::Break(_) => {
+                out.push_str(&format!("{pad}break;\n"));
+            }
+            Stmt::Continue(_) => {
+                out.push_str(&format!("{pad}continue;\n"));
+            }
             Stmt::ExprStmt { expr, .. } => {
                 out.push_str(&format!("{}{};\n", pad, emit_msl_expr(expr)?));
             }
