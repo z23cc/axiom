@@ -953,7 +953,7 @@ pub fn profile_memory_module(m: &Module, measure_live: bool) -> Result<MemProfil
 
     if stats.vector_fills_presized > 0 {
         global_hints.push(format!(
-            "Compiler applied Vec.with_capacity to {} fixed-size fill loop(s)",
+            "Compiler applied Vec.with_capacity to {} bounded fill loop(s)",
             stats.vector_fills_presized
         ));
     }

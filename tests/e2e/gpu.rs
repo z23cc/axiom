@@ -974,3 +974,53 @@ fn main() -> u64 uses {{ Fs }} {{
 
     let _ = std::fs::remove_file(&gguf_path);
 }
+
+#[test]
+fn custom_gpu_dispatch_reports_only_completed_work_and_matches_cpu() {
+    let src = r#"module dispatch
+table Data { a: u64, b: u64 }
+@gpu fn bump(x: u64, k: u64) -> u64 { x + k }
+@gpu fn add_col(x: u64, y: u64, k: u64) -> u64 { x + y + k }
+fn main() -> u64 uses { Data, Gpu } {
+    Data.fill_seq(65537, 1);
+    Data.gpu_apply(a, bump, 2);
+    Data.gpu_apply2(a, b, add_col, 3);
+    Data.gpu_apply2(a, b, add_col, 7);
+    Data.sum(a)
+}
+"#;
+    let module = parse_module(src).unwrap();
+    let bin = std::env::temp_dir().join(format!("axiom_gpu_trace_{}", std::process::id()));
+    let built = compile_to_native(&module, &BTreeSet::new(), &bin, false).unwrap();
+    let n = 65537_u64;
+    for mode in ["cpu", "auto"] {
+        let run = Command::new(&built.bin_path)
+            .env("AXIOM_GPU_DEVICE", mode)
+            .env("AXIOM_GPU_TRACE", "1")
+            .env("AXIOM_GPU_THREADS", "128")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{trace}");
+        assert!(String::from_utf8_lossy(&run.stdout)
+            .contains(&format!("[Axiom Native] {}", 3 * n * (n + 1) / 2 + 12 * n)));
+        let lines: Vec<_> = trace
+            .lines()
+            .filter(|s| s.starts_with("[axiom-gpu]"))
+            .collect();
+        assert_eq!(lines.len(), 3, "{trace}");
+        for line in &lines {
+            assert!(line.contains("rows=65537"));
+            if mode == "cpu" || !cfg!(target_os = "macos") {
+                assert!(line.contains("device=cpu"), "{trace}");
+            }
+            if line.contains("device=metal") {
+                assert!(line.contains("reason=completed") && line.contains("threads=128"));
+            }
+        }
+        if lines[1].contains("device=metal") {
+            assert!(lines[1].contains("cache=miss") && lines[2].contains("cache=hit"));
+        }
+    }
+    let _ = std::fs::remove_file(&built.bin_path);
+}

@@ -23,6 +23,7 @@ use crate::runtime::Interpreter;
 use crate::sim::FnSimReport;
 use crate::smt::{verify_module, FnVerification, VerifyStatus};
 use crate::synth::strength;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 
@@ -34,69 +35,83 @@ pub struct FullCheckReport {
     pub tier1: Vec<FnVerification>,
 }
 
+fn allows_codegen(tier0: &CheckResult, tier1: &[FnVerification]) -> bool {
+    !tier0.has_errors() && !tier1.iter().any(|v| v.status.blocks_codegen())
+}
+
 impl FullCheckReport {
     pub fn allows_codegen(&self) -> bool {
-        !self.tier0.has_errors() && !self.tier1.iter().any(|v| v.status.blocks_codegen())
+        allows_codegen(&self.tier0, &self.tier1)
     }
 
-    /// A caller without a proof may never have entered the SMT encoder. Guard its
-    /// callees after binding the arguments, before the body can rely on them.
-    pub(crate) fn for_codegen<'a>(&self, module: &'a Module) -> std::borrow::Cow<'a, Module> {
-        use crate::verify::effects::collect_block_calls;
-        use std::borrow::Cow;
-        if !module
-            .items
-            .iter()
-            .any(|it| matches!(it, Item::Fn(f) if !f.requires.is_empty()))
-        {
-            return Cow::Borrowed(module);
-        }
-        let proven: BTreeSet<_> = self
-            .tier1
-            .iter()
-            .filter(|v| v.status == VerifyStatus::Proven)
-            .map(|v| v.fn_name.as_str())
-            .collect();
-        let mut calls = BTreeSet::from(["fn:main".to_string()]);
-        for item in &module.items {
-            match item {
-                Item::Fn(f) if !proven.contains(f.name.as_str()) => {
-                    collect_block_calls(&f.body, &mut calls)
-                }
-                Item::Impl(i) => {
-                    for method in &i.methods {
-                        collect_block_calls(&method.body, &mut calls);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut lowered = module.clone();
-        for item in &mut lowered.items {
-            let Item::Fn(f) = item else { continue };
-            if f.requires.is_empty() || !calls.contains(&format!("fn:{}", f.name)) {
-                continue;
-            }
-            // Move, don't copy. An llvm.assume before the assertion could erase the guard.
-            let guards = std::mem::take(&mut f.requires).into_iter().map(|expr| {
-                let span = expr.span();
-                Stmt::ExprStmt {
-                    expr: Expr::Call {
-                        callee: "assert".into(),
-                        args: vec![CallArg {
-                            mode: ParamMode::Read,
-                            expr,
-                            span,
-                        }],
-                        span,
-                    },
-                    span,
-                }
-            });
-            f.body.stmts.splice(0..0, guards);
-        }
-        Cow::Owned(lowered)
+    pub(crate) fn for_codegen<'a>(&self, module: &'a Module) -> Cow<'a, Module> {
+        guarded_module(&self.tier1, Cow::Borrowed(module))
     }
+}
+
+/// A caller without a proof may never have entered the SMT encoder. Guard its
+/// callees after binding the arguments, before the body can rely on them.
+pub(crate) fn guarded_module<'a>(
+    tier1: &[FnVerification],
+    mut module: Cow<'a, Module>,
+) -> Cow<'a, Module> {
+    use crate::verify::effects::collect_block_calls;
+    if !module
+        .items
+        .iter()
+        .any(|it| matches!(it, Item::Fn(f) if !f.requires.is_empty()))
+    {
+        return module;
+    }
+    let proven: BTreeSet<_> = tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.as_str())
+        .collect();
+    let mut calls = BTreeSet::from(["fn:main".to_string()]);
+    for item in &module.items {
+        match item {
+            Item::Fn(f) if !proven.contains(f.name.as_str()) => {
+                collect_block_calls(&f.body, &mut calls)
+            }
+            Item::Impl(i) => {
+                for method in &i.methods {
+                    collect_block_calls(&method.body, &mut calls);
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..module.items.len() {
+        let Item::Fn(f) = &module.items[i] else {
+            continue;
+        };
+        if f.requires.is_empty() || !calls.contains(&format!("fn:{}", f.name)) {
+            continue;
+        }
+        // Delay cloning a borrowed AST until a guard is actually necessary.
+        let Item::Fn(f) = &mut module.to_mut().items[i] else {
+            unreachable!()
+        };
+        // Move, don't copy. An llvm.assume before the assertion could erase the guard.
+        let guards = std::mem::take(&mut f.requires).into_iter().map(|expr| {
+            let span = expr.span();
+            Stmt::ExprStmt {
+                expr: Expr::Call {
+                    callee: "assert".into(),
+                    args: vec![CallArg {
+                        mode: ParamMode::Read,
+                        expr,
+                        span,
+                    }],
+                    span,
+                },
+                span,
+            }
+        });
+        f.body.stmts.splice(0..0, guards);
+    }
+    module
 }
 
 pub fn analyze_source(src: &str) -> Result<FullCheckReport, String> {
@@ -109,20 +124,41 @@ pub fn analyze_source(src: &str) -> Result<FullCheckReport, String> {
     Ok(analyze_module(&m))
 }
 
-pub fn analyze_module(m: &Module) -> FullCheckReport {
-    let csg = SemanticGraph::build(m);
-    let tier0 = check_module(m);
-    let tier1 = if !tier0.has_errors() {
-        verify_module(m)
-    } else {
-        Vec::new()
-    };
-    FullCheckReport {
-        module_name: m.name.clone(),
-        csg,
-        tier0,
-        tier1,
+/// A successful run or unsigned build does not need the formatted text,
+/// dependencies or content hashes of each symbol. Keep identical checks and
+/// materialize the graph only for reports and certificates.
+pub(crate) struct Verification {
+    pub tier0: CheckResult,
+    pub tier1: Vec<FnVerification>,
+}
+
+impl Verification {
+    pub(crate) fn check(m: &Module) -> Self {
+        let tier0 = check_module(m);
+        let tier1 = if !tier0.has_errors() {
+            verify_module(m)
+        } else {
+            Vec::new()
+        };
+        Self { tier0, tier1 }
     }
+
+    pub(crate) fn allows_codegen(&self) -> bool {
+        allows_codegen(&self.tier0, &self.tier1)
+    }
+
+    pub(crate) fn into_report(self, m: &Module) -> FullCheckReport {
+        FullCheckReport {
+            module_name: m.name.clone(),
+            csg: SemanticGraph::build(m),
+            tier0: self.tier0,
+            tier1: self.tier1,
+        }
+    }
+}
+
+pub fn analyze_module(m: &Module) -> FullCheckReport {
+    Verification::check(m).into_report(m)
 }
 
 /// Incremental analysis backed by a warm `IncrementalDb` Z3 early-cutoff proof cache.

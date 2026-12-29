@@ -1,0 +1,45 @@
+module proof_views
+
+fn first(v: Vec) -> u64
+    requires { v.view().len() > 0 }
+    ensures |r| { r == v.view().get(0) }
+{
+    v.get(0)
+}
+
+fn filled(n: u64, j: u64) -> u64
+    requires { j < n, n <= 1000 }
+    ensures |r| { r == j }
+{
+    let mut v = Vec.new();
+    let mut i: u64 = 0;
+    while i < n {
+        v.push(i);
+        i += 1;
+    }
+    v.get(j)
+}
+
+fn choose(a: u64, b: u64, left: bool) -> u64
+    requires { a >= 5, b >= 5 }
+    ensures |r| { r >= 5 }
+{
+    if left { return a; }
+    b
+}
+
+fn public_value(x: u64, s: Secret<owner, u64>) -> u64 {
+    let k = audit declassify(s);
+    if k == 0 { x } else { x +% 0 }
+}
+
+fn invoke(cb: fn(u64) -> u64, x: u64) -> u64 {
+    cb(x)
+}
+
+fn twice(x: u64) -> u64 { x +% x }
+
+fn main() -> u64 {
+    let v = [5, 6, 7];
+    invoke(twice, choose(first(v), filled(10, 8), false))
+}

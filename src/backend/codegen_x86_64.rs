@@ -18,6 +18,7 @@ use crate::opt::ssa::{
     detect_ssa_simd_loops, BasicBlock, BlockId, SsaFn, SsaInst, SsaLowering, SsaOp, SsaSimdKind,
     SsaSimdLoop, SsaType, Terminator, ValueId, VecSimdOp,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -807,13 +808,13 @@ impl X86Emitter {
         }
 
         let (full_ssa, extra_workers) = lowering.lower_full(f, is_proven, &mut self.par_counter)?;
-        let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode).is_empty();
+        let mut simd_loops = detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode);
 
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
         if !tried_direct
             && !f.memo
             && !ssa_is_self_recursive(&full_ssa)
-            && !has_simd
+            && simd_loops.is_empty()
             && extra_workers.is_empty()
         {
             if let Some(ssa_fn) = lowering.for_codegen_with_proof(f, is_proven) {
@@ -908,7 +909,13 @@ impl X86Emitter {
         self.needs_print_i64 = false;
         self.cur_fn_used_abs_addr = memo_ptr.is_some();
 
-        self.emit_full_ssa_fn(&full_ssa, memo_ptr)?;
+        // Object mode uses the runtime-enabled matcher for Direct selection only.
+        // Its additional patterns all require VecGet/VecSet, which PureCompute
+        // rejects. Filtering leaves exactly the non-JIT matches.
+        if self.obj_mode && !self.jit_mode {
+            simd_loops.retain(|_, sl| matches!(sl.kind, SsaSimdKind::PureCompute { .. }));
+        }
+        self.emit_full_ssa_with_simd(&full_ssa, memo_ptr, &simd_loops)?;
 
         let fn_u64 = self.needs_print_u64;
         let fn_i64 = self.needs_print_i64;
@@ -1372,16 +1379,16 @@ pub fn compile_to_x86_64_jit_bytes_with_proofs(
     module: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<X86JitCompiled, String> {
-    compile_x86_64_jit_entry(module, "main", proven_fns)
+    compile_x86_64_jit_entry(Cow::Borrowed(module), "main", proven_fns)
 }
 
 fn compile_x86_64_jit_entry(
-    module: &Module,
+    module: Cow<'_, Module>,
     entry: &str,
     proven_fns: &BTreeSet<String>,
 ) -> Result<X86JitCompiled, String> {
     let t0 = Instant::now();
-    let mut m = module.clone();
+    let mut m = module.into_owned();
     let _mono = specialize_module(&mut m);
     crate::stdlib::prune_unused_stdlib_fns(&mut m);
     let mut opt_stats = optimize_module_for_codegen(&mut m);
@@ -1418,11 +1425,11 @@ fn compile_x86_64_jit_entry(
 /// Zero-Disk In-Process Linux x86_64 `mmap(RWX)` JIT compilation & execution!
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
-    jit_run_x86_64_entry(module, "main")
+    jit_run_x86_64_entry(Cow::Borrowed(module), "main")
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn jit_run_x86_64_entry(module: &Module, entry: &str) -> Result<Arm64JitResult, String> {
+fn jit_run_x86_64_entry(module: Cow<'_, Module>, entry: &str) -> Result<Arm64JitResult, String> {
     use crate::codegen_arm64::JitValue;
     use std::ffi::c_void;
 
@@ -1518,6 +1525,15 @@ pub fn jit_run_native(module: &Module) -> Result<Arm64JitResult, String> {
 
 /// Bind the JIT stub to a named entry without rewriting calls or cached function bodies.
 pub fn jit_run_native_entry(module: &Module, entry: &str) -> Result<Arm64JitResult, String> {
+    jit_run_native_input(Cow::Borrowed(module), entry)
+}
+
+/// A one-shot CLI invocation can transfer its checked AST directly to
+/// specialization. Library callers can keep their original module.
+pub(crate) fn jit_run_native_input(
+    module: Cow<'_, Module>,
+    entry: &str,
+) -> Result<Arm64JitResult, String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         crate::codegen_arm64::jit_run_arm64_entry(module, entry, &BTreeSet::new())

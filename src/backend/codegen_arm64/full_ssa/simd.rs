@@ -567,6 +567,20 @@ impl Arm64Emitter {
                 self.emit_load_vec_handle(layout, *b_vec, *b_slot, 13);
                 self.emit_load_vec_handle(layout, *dst_vec, *dst_slot, 14);
 
+                if sl.checked_arithmetic {
+                    // Keep the range intact. The runtime checks only the valid
+                    // prefix before evaluating the first invalid iteration.
+                    self.emit_store_fp_neg(11, iv_off);
+                    for (dst, src) in [(0, 12), (1, 13), (2, 14), (3, 10), (4, 11)] {
+                        self.emit(enc_mov_reg(dst, src));
+                    }
+                    let flags = op.checked_map_flags(*checked_a, *checked_b, *checked_dst);
+                    self.emit_imm64_reg(5, u64::from(flags));
+                    self.emit_ext_rt_call("axiom_checked_map_range")?;
+                    self.words[j_done] = enc_b_cond(j_done, self.words.len(), false_cond);
+                    return Ok(());
+                }
+
                 if *checked_a {
                     self.emit_arm64_vec_range_check(12);
                 }
@@ -590,15 +604,6 @@ impl Arm64Emitter {
 
                 // X10 = (end - start) >> 2, X11 = (end - start) & 3
                 self.emit(enc_sub_reg(11, 11, 10));
-                if sl.checked_arithmetic {
-                    for (dst, src) in [(0, 12), (1, 13), (2, 14), (3, 11)] {
-                        self.emit(enc_mov_reg(dst, src));
-                    }
-                    self.emit_imm64_reg(4, u64::from(*op == VecSimdOp::Sub));
-                    self.emit_ext_rt_call("axiom_checked_map")?;
-                    self.words[j_done] = enc_b_cond(j_done, self.words.len(), false_cond);
-                    return Ok(());
-                }
                 self.emit(0xd342_fd6a); // LSR X10, X11, #2
                 self.emit(0x9240_056b); // AND X11, X11, #3
 

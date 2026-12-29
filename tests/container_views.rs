@@ -1,0 +1,162 @@
+use axiom::{
+    check::check_module,
+    parser::parse_module,
+    runtime::interpreter::Interpreter,
+    smt::{verify_single_fn, VerifyStatus::*},
+};
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+
+fn verify(source: &str, cases: &[(&str, axiom::smt::VerifyStatus)]) {
+    let m = parse_module(source).unwrap();
+    let check = check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+    for (name, expected) in cases {
+        let proof = verify_single_fn(&m, name).unwrap();
+        assert_eq!(proof.status, *expected, "{name}: {proof:?}");
+    }
+}
+
+#[test]
+fn exact_sums_use_the_current_length() {
+    verify(
+        r#"module sums
+        fn one(x: u64) -> u64 ensures |r| { r == x } {
+            let mut v = Vec.new(); v.push(x); v.sum()
+        }
+        fn input(v: Vec) -> u64 requires { v.len() == 1 } ensures |r| { r == v.get(0) } { v.sum() }
+        fn reversed(v: Vec) -> u64 requires { 2 == v.len() }
+            ensures |r| { r == v.get(0) +% v.get(1) } { v.sum() }
+        fn bad(v: Vec) -> u64 requires { v.len() == 1 }
+            ensures |r| { r == 42 } { v.sum() }
+        fn unknown(v: Vec) -> u64 requires { v.len() <= 1 }
+            ensures |r| { r == 0 } { v.sum() }
+        fn changed(mut v: Vec) -> u64 requires { v.len() == 0 }
+            ensures |r| { r == 0 } { v.push(7); v.sum() }
+        fn bounded(v: Vec<u8>) -> u64 requires { v.len() == 16 }
+            ensures |r| { r <= 4080 } { v.sum() }
+        fn too_big(v: Vec<u8>) -> u64 requires { v.len() == 17 }
+            ensures |r| { r <= 4335 } { v.sum() }
+        "#,
+        &[
+            ("one", Proven),
+            ("input", Proven),
+            ("reversed", Proven),
+            ("bad", ProofFailed),
+            ("unknown", FallbackSim),
+            ("changed", FallbackSim),
+            ("bounded", Proven),
+            ("too_big", FallbackSim),
+        ],
+    );
+}
+
+#[test]
+fn sum_matches_wrapping_runtime_arithmetic() {
+    let source = r#"module wrapping
+        fn main() -> u64 ensures |r| { r == 0 } {
+            let mut v = Vec.new(); v.push(18446744073709551615); v.push(1); v.sum()
+        }"#;
+    verify(source, &[("main", Proven)]);
+    let module = parse_module(source).unwrap();
+    let mut interp = Interpreter::new(&module, 1);
+    assert_eq!(interp.call_fn("main", &mut []).unwrap().as_i128(), Some(0));
+}
+
+#[test]
+fn induction_proves_only_the_requested_identity_fill() {
+    let source = r#"module fill
+        fn element(n: u64, j: u64) -> u64
+            requires { j < n, n <= 1000 } ensures |r| { r == j }
+        {
+            let mut v = Vec.new();
+            let mut i: u64 = 0;
+            while i < n { v.push(i); i = i + 1; }
+            v.get(j)
+        }"#;
+    verify(source, &[("element", Proven)]);
+    verify(&source.replace("v.get(j)", "v[j]"), &[("element", Proven)]);
+    for bad in [
+        source.replace("r == j", "r != j"),
+        source.replace("j < n", "j <= n"),
+        source.replace("v.push(i)", "v.push(42)"),
+    ] {
+        verify(&bad, &[("element", ProofFailed)]);
+    }
+}
+
+#[test]
+fn integer_views_are_read_only_array_projections() {
+    let source = r#"module projections
+        fn make(x: u64) -> Vec ensures |r| { r.view().len() == 1, r.view().get(0) == x }
+        { let mut v = Vec.new(); v.push(x); v }
+        fn first(v: Vec) -> u64 requires { v.view().len() > 0 }
+            ensures |r| { r == v.view().get(0) } { v.get(0) }
+        fn lookup(m: Map, k: u64) -> u64 requires { m.view().has(k) }
+            ensures |r| { m.view().len() > 0, r == m.view().get(k) } { m.get(k) }
+        fn main() -> u64 {
+            let v = make(99);
+            let mut m = Map.new();
+            m.set(1, first(v));
+            lookup(m, 1)
+        }"#;
+    verify(
+        source,
+        &[("make", Proven), ("first", Proven), ("lookup", Proven)],
+    );
+    // main is unchecked, so compilation inserts executable precondition guards.
+    engines::runs(source, engines::ENGINES, "99");
+}
+
+#[test]
+fn byte_and_signed_map_views_preserve_the_element_type() {
+    verify(
+        r#"module typed_views
+        fn byte(v: Vec<u8>) -> u64 requires { v.view().len() == 1 }
+            ensures |r| { r == v.view().get(0), r < 256 } { v.get(0) }
+        fn signed(m: Map<u64,i64>, k: u64) -> i64
+            ensures |r| { r == m.view().get(k) } { m.get(k) }
+        fn missing(m: Map, k: u64) -> u64 requires { !m.view().has(k) }
+            ensures |r| { r == 0 } { m.get(k) }
+        "#,
+        &[("byte", Proven), ("signed", Proven), ("missing", Proven)],
+    );
+}
+
+#[test]
+fn view_get_must_have_a_valid_index_on_each_reachable_path() {
+    verify(
+        r#"module checked
+        fn guarded(v: Vec) -> u64
+            ensures |r| { v.view().len() == 0 || r == v.view().get(0) }
+            { if v.len() == 0 { 0 } else { v.get(0) } }
+        fn bad(v: Vec) -> u64 ensures |r| { v.view().get(0) >= 0 } { 0 }
+        fn wrong(v: Vec) -> u64 requires { v.view().len() == 1 }
+            ensures |r| { r != v.view().get(0) } { v.get(0) }
+        "#,
+        &[
+            ("guarded", Proven),
+            ("bad", ProofFailed),
+            ("wrong", ProofFailed),
+        ],
+    );
+}
+
+#[test]
+fn views_never_escape_into_executable_code_or_mutation() {
+    for item in [
+        "fn f(v: Vec) -> u64 { v.view().get(0) }",
+        "fn f(v: Vec) -> Vec { v.view() }",
+        "fn f(v: Vec) -> u64 ensures |r| { v.view().push(7) == r } { 0 }",
+        "fn f(v: Vec) -> u64 ensures |r| { v.view(0).len() == r } { 0 }",
+        "fn f(v: Vec) -> u64 ensures |r| { v.view().get(true) == r } { 0 }",
+        "fn f(v: Vec) -> u64 ensures |r| { v.view().get() == r } { 0 }",
+        "fn f(v: Vec<str>) -> u64 ensures |r| { v.view().len() == r } { 0 }",
+        "fn f(m: Map<str,u64>) -> u64 ensures |r| { m.view().len() == r } { 0 }",
+        "fn f(mut v: Vec) -> u64 ensures |r| { v.view().len() == r } { 0 }",
+    ] {
+        let m = parse_module(&format!("module reject\n{item}")).unwrap();
+        assert!(check_module(&m).has_errors(), "{item}");
+    }
+}

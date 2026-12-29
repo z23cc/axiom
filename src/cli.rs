@@ -2,6 +2,7 @@
 
 mod ai;
 mod build;
+mod proof;
 mod runner;
 
 use crate::acp;
@@ -27,6 +28,9 @@ USAGE:
   axiom ship         <spec.ax> [-o out] [--iters 50000] [--fast] [--write] [--json] (Spec -> Synth -> Z3 -> Fuzz-Heal -> Certified Binary)
   axiom impact       <file.ax|dir> <symbol> [--json] (whole-repo semantic blast-radius, affected Z3 theorems, tests & token savings)
   axiom check        <file.ax|dir> [--strength] [--json] [--incremental]
+  axiom captures     <file.ax|dir> [--json]
+  axiom prove        <file.ax|dir> --fn NAME [--noninterference] [--alethe NEW_DIR] [--json]
+  axiom replay-proof <dir> --digest MANIFEST_SHA256 [--json]
   axiom verify-loop  <file.ax> [--iters 50000] [--write] [--json] (single-call Autonomous AI Verification Loop)
   axiom verify-bin   <binary> (--trusted-key public.bin | --integrity-only) [--json]
   axiom test         <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
@@ -283,6 +287,21 @@ pub fn run() {
     }
     let path = Path::new(&args[2]);
 
+    if matches!(cmd, "captures" | "prove" | "replay-proof") {
+        match proof::run(cmd, path, &args) {
+            Ok(report) if json_flag => println!("{report}"),
+            Ok(report) => println!("{report:#}"),
+            Err(error) => {
+                if json_flag {
+                    println!("{}", serde_json::json!({"status":"ERROR","error":error}));
+                } else {
+                    eprintln!("{cmd}: {error}");
+                }
+                process::exit(2);
+            }
+        }
+        return;
+    }
     if build::dispatch_build(cmd, path, &args, json_flag) {
         return;
     }

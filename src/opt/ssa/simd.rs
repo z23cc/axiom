@@ -17,6 +17,14 @@ pub enum VecSimdOp {
     BitOr,
 }
 
+impl VecSimdOp {
+    /// ABI of axiom_checked_map_range. Keep the mask in sync with axiom_core.c.
+    pub(crate) fn checked_map_flags(self, a: bool, b: bool, dst: bool) -> u8 {
+        debug_assert!(matches!(self, Self::Add | Self::Sub));
+        u8::from(self == Self::Sub) | (u8::from(a) << 1) | (u8::from(b) << 2) | (u8::from(dst) << 3)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SsaSimdKind {
     /// Direct contiguous `AxVec` memory streaming reduction (`LDP Q2, Q3` / `MOVDQU XMM2/XMM3`).
@@ -259,6 +267,20 @@ fn expr_calls_fn(e: &Expr, name: &str) -> bool {
 
 /// Detect all NEON/SSE2 vectorizable reduction loops directly on a lowered `SsaFn`.
 pub fn detect_ssa_simd_loops(ssa: &SsaFn, jit_mode: bool) -> HashMap<BlockId, SsaSimdLoop> {
+    // A candidate header contains just the IV load and the comparison.
+    // Do not scan instructions or allocate a slot set for straight-line code.
+    let mut candidates = ssa
+        .blocks
+        .iter()
+        .filter(|bb| {
+            bb.insts.len() == 2
+                && bb.phis.is_empty()
+                && matches!(bb.term, Terminator::Branch { .. })
+        })
+        .peekable();
+    if candidates.peek().is_none() {
+        return HashMap::new();
+    }
     let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();
     for bb in &ssa.blocks {
         for inst in &bb.insts {
@@ -268,7 +290,7 @@ pub fn detect_ssa_simd_loops(ssa: &SsaFn, jit_mode: bool) -> HashMap<BlockId, Ss
         }
     }
     let mut out = HashMap::new();
-    for bb in &ssa.blocks {
+    for bb in candidates {
         if let Some(info) = match_simd_loop(ssa, bb.id, jit_mode, &alloca_ids) {
             out.insert(bb.id, info);
         }
@@ -1008,7 +1030,7 @@ fn try_match_vec_writeback(
     let match_vec_get = |mut v: ValueId,
                          expect_f64: bool,
                          used: &mut BTreeSet<usize>|
-     -> Option<(ValueId, Option<ValueId>, bool)> {
+     -> Option<(ValueId, Option<ValueId>, bool, usize)> {
         let mut unboxed = false;
         loop {
             let &idx = def_idx.get(&v)?;
@@ -1044,7 +1066,7 @@ fn try_match_vec_writeback(
         used.insert(vg_idx);
         match_iv(elem_idx, used)?;
         let (vh, vs) = match_invariant_handle(vec_val, used)?;
-        Some((vh, vs, !unchecked))
+        Some((vh, vs, !unchecked, vg_idx))
     };
 
     // Pattern 1: `VecMap2` (`dst[i] = a[i] op b[i]`)
@@ -1067,11 +1089,16 @@ fn try_match_vec_writeback(
     };
     if let Some(op) = map_op {
         let mut u1 = used.clone();
-        if let (Some((a_vec, a_slot, checked_a)), Some((b_vec, b_slot, checked_b))) = (
+        if let (
+            Some((a_vec, a_slot, checked_a, read_a)),
+            Some((b_vec, b_slot, checked_b, read_b)),
+        ) = (
             match_vec_get(top_lhs, is_f64, &mut u1),
             match_vec_get(top_rhs, is_f64, &mut u1),
         ) {
-            if u1.len() == prefix.len() {
+            // The checked kernel evaluates the left input first on failure.
+            // Keep reversed reads scalar so the first bounds fault is unchanged.
+            if read_a <= read_b && u1.len() == prefix.len() {
                 return Some(SsaSimdKind::VecMap2 {
                     dst_vec,
                     dst_slot,
@@ -1099,7 +1126,7 @@ fn try_match_vec_writeback(
         };
         for &(y_cand, mul_cand) in candidates {
             let mut u2 = used.clone();
-            let Some((y_vec, y_slot, checked_y)) = match_vec_get(y_cand, true, &mut u2) else {
+            let Some((y_vec, y_slot, checked_y, _)) = match_vec_get(y_cand, true, &mut u2) else {
                 continue;
             };
             let Some(&midx) = def_idx.get(&mul_cand) else {
@@ -1116,7 +1143,8 @@ fn try_match_vec_writeback(
             u2.insert(midx);
             for (x_cand, s_cand) in [(ml, mr), (mr, ml)] {
                 let mut u3 = u2.clone();
-                let Some((x_vec, x_slot, checked_x)) = match_vec_get(x_cand, true, &mut u3) else {
+                let Some((x_vec, x_slot, checked_x, _)) = match_vec_get(x_cand, true, &mut u3)
+                else {
                     continue;
                 };
                 // Scalar must be loop-invariant (defined outside body_bb, ConstFloat, or invariant alloca).

@@ -1251,26 +1251,81 @@ uint64_t axiom_checked_reduce(const uint64_t *src, uint64_t n, uint64_t acc, uin
     return acc;
 }
 
-void axiom_checked_map(const uint64_t *a, const uint64_t *b, uint64_t *dst,
-                       uint64_t n, uint64_t sub) {
+// Return the number of committed elements. VecMap2 passes disjoint buffers
+// or the same vector at the same index, never partially overlapping slices.
+static inline uint64_t ax_map_prefix(const uint64_t *a, const uint64_t *b, uint64_t *dst,
+                                     uint64_t n, int sub) {
     uint64_t i = 0;
-    for (; i + 1 < n; i += 2) {
-        AxU64x2 x, y;
-        memcpy(&x, a + i, sizeof(x));
-        memcpy(&y, b + i, sizeof(y));
-        AxU64x2 result = sub ? x - y : x + y;
-        AxU64x2 bad = sub ? (AxU64x2)(x < y) : (AxU64x2)(result < x);
-        // Replay this pair in order so stores preceding a fault still occur.
-        if (bad[0] | bad[1]) break;
-        memcpy(dst + i, &result, sizeof(result));
+    for (; n - i >= 8; i += 8) {
+        // One horizontal test and branch for four independent pairs. Do not
+        // commit any part of a failed batch. Replay it below in source order.
+        AxU64x2 result[4], bad = {0, 0};
+        for (unsigned j = 0; j < 4; ++j) {
+            AxU64x2 x, y;
+            memcpy(&x, a + i + 2 * j, sizeof(x));
+            memcpy(&y, b + i + 2 * j, sizeof(y));
+            result[j] = sub ? x - y : x + y;
+#if defined(__SSE2__) && !defined(__AVX512VL__)
+            // SSE2 lacks packed u64 comparison. Only the outgoing carry
+            // or borrow in bit 63 of each lane matters for the batch.
+            bad |= sub ? (~x & y) | (~(x ^ y) & result[j])
+                       : (x & y) | ((x | y) & ~result[j]);
+#else
+            bad |= sub ? (AxU64x2)(x < y) : (AxU64x2)(result[j] < x);
+#endif
+        }
+        if ((bad[0] | bad[1]) >> 63) break;
+        memcpy(dst + i, result, sizeof(result));
     }
     for (; i < n; ++i) {
         uint64_t value;
         if (sub ? __builtin_sub_overflow(a[i], b[i], &value)
                 : __builtin_add_overflow(a[i], b[i], &value))
-            axiom_integer_fault(sub ? 2 : 1);
+            break;
         dst[i] = value;
     }
+    return i;
+}
+
+uint64_t axiom_checked_map_prefix(const uint64_t *a, const uint64_t *b, uint64_t *dst,
+                                  uint64_t n, uint64_t sub) {
+    return sub ? ax_map_prefix(a, b, dst, n, 1) : ax_map_prefix(a, b, dst, n, 0);
+}
+
+void axiom_checked_map(const uint64_t *a, const uint64_t *b, uint64_t *dst,
+                       uint64_t n, uint64_t sub) {
+    if (axiom_checked_map_prefix(a, b, dst, n, sub) != n)
+        axiom_integer_fault(sub ? 2 : 1);
+}
+
+// Called only for nonempty ranges. A later bounds failure must not mask
+// earlier arithmetic faults or stores. Unchecked accesses may target
+// reserved storage whose logical length will be set after the loop.
+void axiom_checked_map_range(void *av, void *bv, void *dv,
+                             uint64_t start, uint64_t end, uint64_t flags) {
+    // See VecSimdOp::checked_map_flags in src/opt/ssa/simd.rs.
+    enum { SUB = 1, CHECK_A = 2, CHECK_B = 4, CHECK_DST = 8 };
+    AxVec *a = av, *b = bv, *dst = dv;
+    uint64_t limit = end;
+    if ((flags & CHECK_A) && axiom_vec_len(a) < limit) limit = axiom_vec_len(a);
+    if ((flags & CHECK_B) && axiom_vec_len(b) < limit) limit = axiom_vec_len(b);
+    if ((flags & CHECK_DST) && axiom_vec_len(dst) < limit) limit = axiom_vec_len(dst);
+    if (start < limit) {
+        axiom_checked_map(a->data + start, b->data + start, dst->data + start,
+                          limit - start, flags & SUB);
+        start = limit;
+    }
+    if (start == end) return;
+
+    // First invalid iteration, including a negative signed start. Check
+    // both reads, then arithmetic, then the destination, in scalar order.
+    uint64_t x = flags & CHECK_A ? axiom_vec_get(a, start) : a->data[start];
+    uint64_t y = flags & CHECK_B ? axiom_vec_get(b, start) : b->data[start];
+    uint64_t value;
+    if (flags & SUB ? __builtin_sub_overflow(x, y, &value)
+                    : __builtin_add_overflow(x, y, &value))
+        axiom_integer_fault(flags & SUB ? 2 : 1);
+    axiom_vec_set(dst, start, value);
 }
 
 uint64_t axiom_vec_sum(void* vp) {

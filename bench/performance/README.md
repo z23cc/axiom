@@ -4,7 +4,7 @@ Run from the repository root on a native JIT host with Python 3, Rust, Clang and
 
 ```sh
 baseline=$(mktemp -d)
-git archive f40f856 | tar -x -C "$baseline"
+git archive ab2295f | tar -x -C "$baseline"
 (cd "$baseline" && cargo build --locked --release)
 cargo build --locked --release
 python3 bench/performance/compare.py "$baseline/target/release/axiom" \
@@ -33,3 +33,6 @@ The last four CSV columns are wall time in milliseconds, peak resident memory in
 - `sparse` reserves four million Map entries and inserts 128. Skipping writes to unused pages reduces RSS but does not reduce the virtual address reservation. `threshold` updates an existing key at the 7/8 load limit. `dense` writes 750,000 keys with capacity reserved.
 
 Allocation counters can change with storage reuse. Map iteration order can change when the table rehashes at different times. Native Vec and Map capacity overflow and allocation failures now report a panic with exit code 102.
+
+
+The `dynamic_fill` AOT case takes a runtime bound and pushes one value per step of three, starting at seven. Check RSS and results around capacity cutoffs. The `checked_map` cold and warm JIT cases add two vectors over 1,024 different prefixes. Each prefix exercises the checked map kernel, including the scalar tail.

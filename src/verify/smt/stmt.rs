@@ -411,9 +411,19 @@ impl<'a> SmtBuilder<'a> {
                     // 2. Try automatic inductive accumulator/induction invariant synthesis,
                     // committing ONLY when every base/step/termination obligation is Z3-proven.
                     let effects = self.effects.of_loop(cond, body);
-                    if let Some((synth_invs, synth_dec)) =
-                        synthesize_while_invariants(cond, body, &cur, &effects, &self.symbols)
-                    {
+                    let next_read = match rest {
+                        [] => tail,
+                        [Stmt::Return { value, .. }, ..] => value.as_ref(),
+                        _ => None,
+                    };
+                    if let Some((synth_invs, synth_dec)) = synthesize_while_invariants(
+                        cond,
+                        body,
+                        &cur,
+                        &effects,
+                        &self.symbols,
+                        next_read,
+                    ) {
                         let saved_obs = self.obligations.len();
                         let saved_out = out_paths.len();
                         let saved_unsup = self.unsupported_reason.clone();
@@ -943,6 +953,23 @@ fn parse_const_i128(s: &str, symbols: &Symbols) -> Option<i128> {
     eval_smt(s, symbols, 0)
 }
 
+/// A small, *exact* length. Only use an unconditional equality about this
+/// particular SMT term. In particular, an entry fact about v!len does not
+/// constrain the new length after a push or a loop havoc.
+pub(super) fn known_vec_len(len: &str, state: &SymState, symbols: &Symbols) -> Option<usize> {
+    if let Some(n) = parse_const_i128(len, symbols) {
+        return usize::try_from(n).ok();
+    }
+    state.assumptions.iter().find_map(|a| {
+        let eq = a.strip_prefix("(= ")?.strip_suffix(')')?;
+        let other = eq
+            .strip_prefix(len)
+            .and_then(|s| s.strip_prefix(' '))
+            .or_else(|| eq.strip_suffix(len)?.strip_suffix(' '))?;
+        other.parse().ok()
+    })
+}
+
 fn eval_const_expr(expr: &Expr, state: &SymState, symbols: &Symbols) -> Option<ConstVal> {
     match expr {
         Expr::IntLit(n, _) => Some(ConstVal::Int(*n)),
@@ -1053,6 +1080,38 @@ fn syn_var(name: &str) -> Expr {
     Expr::Var(name.to_string(), Span::default())
 }
 
+fn fill_read_invariant(
+    read: Option<&Expr>,
+    vec_name: &str,
+    iv: &str,
+    state: &SymState,
+    effects: &Effects,
+) -> Option<Expr> {
+    let read = read?;
+    let index = match read {
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if receiver == vec_name && method == "get" && args.len() == 1 => &args[0].expr,
+        Expr::TableIndex { table, key, .. } if table == vec_name => key.as_ref(),
+        _ => return None,
+    };
+    match index {
+        Expr::Var(name, _)
+            if !effects.vars.contains(name)
+                && matches!(state.vars.get(name), Some(SymVal::Int(_, TypeExpr::U64))) => {}
+        Expr::IntLit(n, _) if u64::try_from(*n).is_ok() => {}
+        _ => return None,
+    }
+    Some(syn_bin(
+        BinOp::Or,
+        syn_bin(BinOp::Ge, index.clone(), syn_var(iv)),
+        syn_bin(BinOp::Eq, read.clone(), index.clone()),
+    ))
+}
+
 fn syn_int(v: i128) -> Expr {
     Expr::IntLit(v, Span::default())
 }
@@ -1155,6 +1214,7 @@ fn synthesize_while_invariants(
     cur: &SymState,
     effects: &Effects,
     symbols: &Symbols,
+    next_read: Option<&Expr>,
 ) -> Option<(Vec<Expr>, Option<Expr>)> {
     // Only synthesize for straight-line top-level loop updates (no nested loops or control escapes).
     if body.stmts.iter().any(|s| {
@@ -1257,7 +1317,7 @@ fn synthesize_while_invariants(
                             }
                         }
                     }
-                    Some(SymVal::Vec { len, .. }) => {
+                    Some(SymVal::Vec { len, ty_name, .. }) => {
                         let Some(l0) = parse_const_i128(len, symbols) else {
                             continue;
                         };
@@ -1305,6 +1365,25 @@ fn synthesize_while_invariants(
                                 syn_bin(BinOp::Add, syn_int(l0), syn_var(iv))
                             };
                             invs.push(syn_bin(BinOp::Eq, v_len, rhs_len));
+                            // For an identity fill followed by one indexed read,
+                            // prove the property at that index instead of adding
+                            // quantifiers (or extra work for length-only loops).
+                            if l0 == 0
+                                && ty_name == "Vec"
+                                && iv_step_pos == 1
+                                && body.stmts.len() == 2
+                                && body.tail.is_none()
+                                && matches!(&body.stmts[0], Stmt::ExprStmt {
+                                    expr: Expr::MethodCall { receiver, method, args, .. }, ..
+                                } if receiver == var && method == "push" && args.len() == 1
+                                    && matches!(&args[0].expr, Expr::Var(x, _) if x == iv))
+                            {
+                                if let Some(inv) =
+                                    fill_read_invariant(next_read, var, iv, cur, effects)
+                                {
+                                    invs.push(inv);
+                                }
+                            }
                         }
                     }
                     _ => {}

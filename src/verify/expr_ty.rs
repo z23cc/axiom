@@ -1116,6 +1116,47 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
     })
 }
 
+/// A specification view is a projection on a named container. Never give the
+/// intermediate view a first-class type or a runtime representation.
+pub(crate) fn view_receiver<'a>(
+    receiver: &'a Expr,
+    method: &str,
+    args: &[CallArg],
+) -> Option<&'a str> {
+    let Expr::MethodCall {
+        receiver: name,
+        method: view,
+        args: view_args,
+        ..
+    } = receiver
+    else {
+        return None;
+    };
+    (view == "view"
+        && view_args.is_empty()
+        && matches!((method, args), ("len", []) | ("get" | "has", [_])))
+    .then_some(name)
+}
+
+pub(crate) fn view_projection_ty(ty: &TypeExpr, method: &str) -> Option<TypeExpr> {
+    let TypeExpr::Named(name) = ty else {
+        return None;
+    };
+    if !matches!(name.as_str(), "Vec" | "Vec<u8>") && tracked_map_val_ty(name).is_none() {
+        return None;
+    }
+    container_method_ty(name, method)
+}
+
+pub(crate) fn tracked_map_val_ty(name: &str) -> Option<TypeExpr> {
+    let (kty, vty) = parse_map_kv_tys(name)?;
+    if kty == TypeExpr::U64 && matches!(vty, TypeExpr::U64 | TypeExpr::I64) {
+        Some(vty)
+    } else {
+        None
+    }
+}
+
 /// What a method of a value of the built-in type `container` returns, or `None` if it has no
 /// such method.
 pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeExpr> {

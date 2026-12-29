@@ -19,6 +19,15 @@ impl X86Emitter {
         memo_ptr: Option<u64>,
     ) -> Result<(), String> {
         let simd_loops = detect_ssa_simd_loops(ssa, self.jit_mode);
+        self.emit_full_ssa_with_simd(ssa, memo_ptr, &simd_loops)
+    }
+
+    pub(super) fn emit_full_ssa_with_simd(
+        &mut self,
+        ssa: &SsaFn,
+        memo_ptr: Option<u64>,
+        simd_loops: &HashMap<BlockId, SsaSimdLoop>,
+    ) -> Result<(), String> {
         let skip_blocks: BTreeSet<BlockId> = simd_loops.values().map(|s| s.body_bb).collect();
         let layout = self.build_full_ssa_layout(ssa, memo_ptr.is_some(), !simd_loops.is_empty());
 

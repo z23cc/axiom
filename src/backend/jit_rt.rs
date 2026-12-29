@@ -16,6 +16,14 @@ extern "C" {
     // Arena Vec
     fn axiom_checked_reduce(src: *const u64, n: u64, acc: u64, sub: u64) -> u64;
     fn axiom_checked_map(a: *const u64, b: *const u64, dst: *mut u64, n: u64, sub: u64);
+    fn axiom_checked_map_range(
+        a: *mut c_void,
+        b: *mut c_void,
+        dst: *mut c_void,
+        start: u64,
+        end: u64,
+        flags: u64,
+    );
     pub fn axiom_vec_new() -> *mut c_void;
     pub fn axiom_vec_with_capacity(cap: u64) -> *mut c_void;
     pub fn axiom_vec_reserve(v: *mut c_void, cap: u64);
@@ -300,6 +308,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
     let pair = match sym {
         "axiom_checked_reduce" => (axiom_checked_reduce as *const () as usize as u64, false),
         "axiom_checked_map" => (axiom_checked_map as *const () as usize as u64, false),
+        "axiom_checked_map_range" => (axiom_checked_map_range as *const () as usize as u64, false),
         "axiom_integer_fault" => (axiom_integer_fault as *const () as usize as u64, false),
         "axiom_vec_new" => (axiom_vec_new as *const () as usize as u64, false),
         "axiom_vec_with_capacity" => (axiom_vec_with_capacity as *const () as usize as u64, false),

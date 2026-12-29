@@ -30,6 +30,21 @@ To inspect proof coverage, run `axiom check main.ax --json` and read each entry 
 
 `run --db` requires the interpreter and reports database initialization and write errors before printing a successful result.
 
+### Container contracts, captures and independent checks
+
+[Runnable example](examples/proof_views.ax) · [Offline evidence and trust boundaries](docs/certificates.md#per-function-alethe-evidence)
+
+```sh
+axiom check examples/proof_views.ax --json
+axiom captures examples/proof_views.ax --json
+axiom prove examples/proof_views.ax --fn public_value --noninterference --json
+```
+
+- In specifications, use `v.view().len()`, `v.view().get(i)` and `m.view().has(k)` on named read-only inputs, locals and results. The supported containers are `Vec` of u64, `Vec<u8>` and maps with u64 keys and u64 or i64 values. Use a u64 variable or literal for the index. A vector read adds a bounds obligation. A map read follows the existing missing-key semantics. Guards and interpreter contracts lower views to ordinary reads without materializing snapshots. Executable code cannot store a view.
+- Tier 1 can expand a vector sum with a known length through 16 elements, including a direct equality in `requires`. It tries an inductive element relationship for a zero-based identity fill followed by an indexed read. Z3 must prove the base and step before the relationship can be used.
+- `captures` summarizes declared effects, possible callback invocations in tasks or arenas, named callback effects and parameter memory that may be returned, shared or stored. Check `limitations` for unresolved generic code and merged origin bits. These are conservative summaries. An empty list does not establish purity.
+- `prove --noninterference` compares two runs with the same public inputs and independent `Secret` arguments. It checks the actual implementations, including explicit declassification, without assuming their postconditions. It requires an unrestricted, loop-free scalar function with no effects, calls or failure clauses. Only public return values and arithmetic safety are checked. Timing, resource use, I/O and concurrent observations remain outside this check.
+
 ### Inspect contract strength
 
 ```sh
@@ -83,7 +98,11 @@ For a release-to-release comparison, see [compiler and runtime benchmarks](bench
 
 The SSA optimizer reuses dominating values and recognizes small associative trees of wrapping and bitwise operations. It preserves checked arithmetic order, floating-point order and potentially faulting calls. The checked unsigned SIMD reduction accumulates four independent pairs of 32-bit limbs before widening the result. Tests check carry and fault equivalence with Z3 and compare the runtime kernel to scalar results across alignment offsets and tails.
 
-Inside explicit arenas, eligible loops with local numeric vectors can reclaim scratch storage after each iteration. Aliases, early exits, external references or observed memory counters inhibit this optimization. Adjacent vector constructors followed by a fixed-count fill can reserve for several destinations and pushes, up to 8 MiB of speculative capacity per fill. See the [comparison harness](bench/performance/README.md) to measure these workloads.
+Inside explicit arenas, eligible loops with local numeric vectors can reclaim scratch storage after each iteration. Aliases, early exits, external references or observed memory counters inhibit this optimization. Adjacent vector constructors followed by straight-line pushes can reserve for multiple destinations. For an exclusive, loop-invariant u64 bound (including a read-only parameter), a literal start and a positive constant stride, the compiler counts trips before allocation. A runtime guard retains ordinary growth for tiny or oversized fills and possible induction overflow. Speculative capacity is bounded at 8 MiB across the destinations. Modules observing allocation counters skip this optimization. See the [comparison harness](bench/performance/README.md) to measure these workloads.
+
+Native ARM64 and x86-64 reuse the SIMD candidates detected during function selection. The checked vector map handles eight u64 additions or subtractions per batch. It replays a failing batch in scalar order and preserves writes through the last successful element. Successful CLI execution can hand the checked module directly to the JIT. Full semantic graphs remain available for check reports, rejected programs and certificates.
+
+For custom single- and dual-column `@gpu` maps, `AXIOM_GPU_TRACE=1` writes one dispatch record to stderr with the device, reason, row count, pipeline cache status and threadgroup size. On macOS, `AXIOM_GPU_DEVICE=cpu` forces the CPU path and `AXIOM_GPU_DEVICE=metal` requests Metal even below 65,536 rows. Check the trace for fallback. `AXIOM_GPU_THREADS` accepts 64, 128 or 256 (default), capped by device limits. After a failed in-place Metal command the runtime stops to prevent duplicate writes.
 
 ## Ownership and native execution
 

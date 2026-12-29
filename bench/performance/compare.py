@@ -91,7 +91,8 @@ def measure(version, folder, case, mode, expected, trial):
     src = folder / f"{case}.ax"
     jit_ms = exec_ms = ""
     if mode == "aot":
-        out, wall, rss = run([folder / case], folder)
+        args = ["1572999"] if case == "dynamic_fill" else []
+        out, wall, rss = run([folder / case, *args], folder)
     elif mode == "build":
         _, wall, rss = run(
             [version, "build", src, "--no-cache", "-o", folder / "cc"], folder
@@ -133,6 +134,8 @@ def compare(root, versions, runs):
         "arena": HERE / "arena.ax",
         "reserve": HERE / "reserve.ax",
         "multi_fill": HERE / "multi_fill.ax",
+        "dynamic_fill": HERE / "dynamic_fill.ax",
+        "checked_map": HERE / "checked_map.ax",
         "reduction": HERE / "reduction.ax",
     }
     for folder in dirs:
@@ -159,6 +162,8 @@ def compare(root, versions, runs):
         ("chain", 1, ("cold", "warm")),
         ("v32", 2611, ("cold", "warm")),
         ("project", None, ("check",)),
+        ("dynamic_fill", 412387904493, ("aot",)),
+        ("checked_map", 301080591, ("cold", "warm")),
         ("ledger", 500014500000, ("aot",)),
         ("self", None, ("build",)),
         # A different prefix on every iteration keeps the checked reduction
