@@ -3,6 +3,7 @@ pub mod concurrent;
 pub mod drop_pass;
 pub mod egraph;
 pub mod generic_fns;
+pub(crate) mod generic_growth;
 pub mod generic_types;
 pub mod mono;
 pub mod soa_vec;

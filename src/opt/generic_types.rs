@@ -19,6 +19,7 @@
 //!    - Runs before `drop_pass`, so every SoA column vector is automatically MVS-dropped with zero leaks.
 
 use crate::ast::*;
+use crate::opt::generic_growth::endless_growth;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn has_generic_adts(m: &Module) -> bool {
@@ -51,6 +52,12 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
             }
             _ => {}
         }
+    }
+
+    // The checker rejects these, but some commands compile without it.
+    for endless in endless_growth(m) {
+        gen_structs.remove(endless.type_name);
+        gen_enums.remove(endless.type_name);
     }
 
     let mut ctx = GenericMonoCtx {
@@ -686,13 +693,13 @@ pub(crate) fn alias_cycles(m: &Module) -> Vec<Vec<&RefinementTypeDef>> {
 /// Tells the types in `Base<..>` from the other names there. A variant, a table or an owner may
 /// have the name of an alias, as in `type Open = Conn<Open>`, and does not stand for it.
 #[derive(Default)]
-struct Brackets {
+pub(super) struct Brackets {
     /// The enums and typestates without type parameters.
     plain_enums: BTreeSet<String>,
 }
 
 impl Brackets {
-    fn of(m: &Module) -> Self {
+    pub(super) fn of(m: &Module) -> Self {
         let plain_enum = |item: &Item| match item {
             Item::Typestate(ts) if ts.type_params.is_empty() => Some(ts.name.clone()),
             _ => None,
@@ -702,7 +709,7 @@ impl Brackets {
         }
     }
 
-    fn holds_type(&self, base: &str, index: usize) -> bool {
+    pub(super) fn holds_type(&self, base: &str, index: usize) -> bool {
         match base {
             "Key" => false,
             "Secret" => index > 0,
@@ -836,21 +843,25 @@ impl Aliases {
 }
 
 pub fn subst_fn_types(f: &mut FnDef, subst: &BTreeMap<String, TypeExpr>) {
-    for p in &mut f.params {
-        p.ty = subst_type_expr(&p.ty, subst);
-    }
-    f.ret_ty = subst_type_expr(&f.ret_ty, subst);
-    let subst = |ty: &TypeExpr| subst_type_expr(ty, subst);
-    for e in f.requires.iter_mut().chain(&mut f.ensures) {
-        subst_expr_types(e, &subst);
-    }
-    if let Some(ref mut d) = f.decreases {
-        subst_expr_types(d, &subst);
-    }
-    subst_block_types(&mut f.body, &subst);
+    map_fn_types(f, &|ty| subst_type_expr(ty, subst));
 }
 
 type TypeMap<'a> = &'a dyn Fn(&TypeExpr) -> TypeExpr;
+
+/// Replaces every type written in `f`.
+pub(super) fn map_fn_types(f: &mut FnDef, subst: TypeMap<'_>) {
+    for p in &mut f.params {
+        p.ty = subst(&p.ty);
+    }
+    f.ret_ty = subst(&f.ret_ty);
+    for e in f.requires.iter_mut().chain(&mut f.ensures) {
+        subst_expr_types(e, subst);
+    }
+    if let Some(ref mut d) = f.decreases {
+        subst_expr_types(d, subst);
+    }
+    subst_block_types(&mut f.body, subst);
+}
 
 /// Replaces a type that an expression holds by name.
 fn subst_name(name: &mut String, subst: TypeMap<'_>) {

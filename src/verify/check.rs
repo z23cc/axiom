@@ -5,6 +5,7 @@ mod statements;
 use crate::ast::*;
 use crate::fmt;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
+use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
 use crate::opt::generic_types::alias_cycles;
 use crate::verify::expr_ty::builtin_method_ty;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,15 +73,35 @@ struct VarInfo {
 pub fn check_module(m: &Module) -> CheckResult {
     let mut linked = m.clone();
     crate::stdlib::link_referenced_stdlib(&mut linked);
-    // Every other check, and the prover after them, follows aliases to their types.
+    // Every other check, and the prover after them, needs types that have an end.
     let cycles = alias_cycles(&linked);
-    if !cycles.is_empty() {
+    let mut diagnostics: Vec<_> = cycles.iter().map(|c| recursive_type_alias(c)).collect();
+    diagnostics.extend(endless_growth(&linked).iter().map(endless_generic_type));
+    if !diagnostics.is_empty() {
         return CheckResult {
-            diagnostics: cycles.iter().map(|c| recursive_type_alias(c)).collect(),
+            diagnostics,
             holes: Vec::new(),
         };
     }
     check_module_linked(&linked)
+}
+
+fn endless_generic_type(growth: &EndlessGrowth) -> Diagnostic {
+    Diagnostic {
+        code: "ENDLESS_GENERIC_TYPE".into(),
+        severity: "ERROR".into(),
+        symbol: growth.type_name.into(),
+        line: growth.span.line,
+        col: growth.span.col,
+        message: format!(
+            "{} of generic type '{}' needs a larger type every time: {} -> ...",
+            growth.place, growth.type_name, growth.path
+        ),
+        suggestions: vec![
+            "pass the type parameters on unchanged there, or name a concrete type".into(),
+        ],
+        auto_patches: Vec::new(),
+    }
 }
 
 fn recursive_type_alias(cycle: &[&RefinementTypeDef]) -> Diagnostic {
