@@ -57,7 +57,7 @@ pub(crate) fn endless_growth(m: &Module) -> Vec<EndlessGrowth<'_>> {
                 continue;
             }
             for (to, arg) in mention.args.iter().enumerate() {
-                if mentions_param(arg, param) {
+                if mentions_param(arg, param, &mention.params) {
                     let from = (mention.from, from);
                     edges.entry(from).or_default().push(Edge {
                         from,
@@ -142,17 +142,18 @@ fn display_cycle(cycle: &[Edge]) -> String {
     path
 }
 
-/// Whether `subst_type_expr` replaces `param` in `ty`.
-fn mentions_param(ty: &TypeExpr, param: &str) -> bool {
+/// Whether `subst_type_expr` replaces `param` in `ty`. It replaces all of `params`, and does not
+/// look into one: in `impl<R> Duo<R, Vec<R>>` they are `R` and `Vec<R>`.
+fn mentions_param(ty: &TypeExpr, param: &str, params: &[String]) -> bool {
+    let mentions = |ty: &TypeExpr| mentions_param(ty, param, params);
     match ty {
+        TypeExpr::Named(n) if params.contains(n) => n == param,
         TypeExpr::Named(n) => {
-            n == param
-                || parse_generic_inst_str(n)
-                    .is_some_and(|(_, args)| args.iter().any(|a| mentions_param(a, param)))
+            parse_generic_inst_str(n).is_some_and(|(_, args)| args.iter().any(mentions))
         }
         TypeExpr::Typestate(_, arg) => arg == param,
-        TypeExpr::Union(alts) => alts.iter().any(|a| mentions_param(a, param)),
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => mentions_param(inner, param),
+        TypeExpr::Union(alts) => alts.iter().any(mentions),
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => mentions(inner),
         _ => false,
     }
 }
@@ -226,6 +227,7 @@ impl<'m> Mentions<'m> {
 
     fn record(&mut self, ty: &TypeExpr, from: &str, params: &[String], place: &str, span: Span) {
         let (to, args) = match ty {
+            TypeExpr::Named(n) if params.contains(n) => return,
             TypeExpr::Named(n) => match parse_generic_inst_str(n) {
                 Some(instance) => instance,
                 None => return,

@@ -677,49 +677,55 @@ pub fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> Typ
 /// In each result an alias names the next one, and the last names the first. An alias starts at
 /// most one result, and every cycle of `m` goes through an alias that starts one.
 pub(crate) fn alias_cycles(m: &Module) -> Vec<Vec<&RefinementTypeDef>> {
-    let mut search = AliasSearch {
-        brackets: Brackets::of(m),
-        ..AliasSearch::default()
-    };
-    for item in &m.items {
-        if let Item::TypeAlias(td) = item {
-            search.aliases.insert(&td.name, td);
-        }
-    }
-    for item in &m.items {
-        if let Item::TypeAlias(td) = item {
-            search.visit(&td.name);
-        }
-    }
-    search.cycles
+    AliasSearch::of(m).cycles
 }
 
-/// Tells the types in `Base<..>` from the other names there. A variant, a table or an owner may
-/// have the name of an alias, as in `type Open = Conn<Open>`, and does not stand for it.
+/// Tells the types in `Base<..>` from the other names there. A variant or an owner may have the
+/// name of an alias, as in `type Open = Conn<Open>`, and does not stand for it.
 #[derive(Default)]
 pub(super) struct Brackets {
     generic_types: BTreeSet<String>,
+    /// The enums without type parameters. `Conn` is one if `type Open = Conn<Open>` is in the
+    /// module and `Conn` is not, because its import is not loaded.
+    enums: BTreeSet<String>,
 }
 
 impl Brackets {
     pub(super) fn of(m: &Module) -> Self {
-        let generic_type = |item: &Item| match item {
-            Item::Struct(s) if !s.type_params.is_empty() => Some(s.name.clone()),
-            Item::Typestate(ts) if !ts.type_params.is_empty() => Some(ts.name.clone()),
-            _ => None,
-        };
-        Brackets {
-            generic_types: m.items.iter().filter_map(generic_type).collect(),
+        AliasSearch::of(m).brackets
+    }
+
+    fn declared(m: &Module) -> Self {
+        let mut brackets = Brackets::default();
+        for item in &m.items {
+            match item {
+                Item::Struct(s) if !s.type_params.is_empty() => {
+                    brackets.generic_types.insert(s.name.clone());
+                }
+                Item::Typestate(ts) if ts.type_params.is_empty() => {
+                    brackets.enums.insert(ts.name.clone());
+                }
+                Item::Typestate(ts) => {
+                    brackets.generic_types.insert(ts.name.clone());
+                }
+                _ => {}
+            }
         }
+        brackets
     }
 
     pub(super) fn holds_type(&self, base: &str, index: usize) -> bool {
-        match base {
+        // In the brackets of another type, `str | Conn<Open>` is one text. Its `base` is `str | Conn`.
+        match base.rsplit('|').next().map_or(base, str::trim) {
             "Vec" | "Map" | "Channel" | "Tainted" => true,
             "Secret" => index > 0,
-            // An unknown `base` can be an enum from an import that is not loaded.
-            _ => self.generic_types.contains(base),
+            base => !self.enums.contains(base),
         }
+    }
+
+    fn can_be_enum(&self, base: &str) -> bool {
+        let built_in = matches!(base, "Vec" | "Map" | "Channel" | "Tainted" | "Secret");
+        !built_in && !self.generic_types.contains(base)
     }
 }
 
@@ -728,21 +734,54 @@ struct AliasSearch<'m> {
     aliases: BTreeMap<&'m str, &'m RefinementTypeDef>,
     brackets: Brackets,
     visited: BTreeSet<&'m str>,
-    path: Vec<&'m RefinementTypeDef>,
+    /// Each alias with the `Conn` of the `Conn<..>` that named it, if that can be an enum.
+    path: Vec<(&'m RefinementTypeDef, Option<String>)>,
     cycles: Vec<Vec<&'m RefinementTypeDef>>,
 }
 
-impl AliasSearch<'_> {
-    fn visit(&mut self, name: &str) {
+impl<'m> AliasSearch<'m> {
+    fn of(m: &'m Module) -> Self {
+        let mut search = AliasSearch {
+            brackets: Brackets::declared(m),
+            ..AliasSearch::default()
+        };
+        for item in &m.items {
+            if let Item::TypeAlias(td) = item {
+                search.aliases.insert(&td.name, td);
+            }
+        }
+        loop {
+            let enums = search.brackets.enums.len();
+            for item in &m.items {
+                if let Item::TypeAlias(td) = item {
+                    search.visit(&td.name, None);
+                }
+            }
+            if search.brackets.enums.len() == enums {
+                return search;
+            }
+            // A cycle through a new enum can have hidden another one.
+            search.visited.clear();
+            search.cycles.clear();
+        }
+    }
+
+    fn visit(&mut self, name: &str, in_brackets_of: Option<&str>) {
         let Some(&td) = self.aliases.get(name) else {
             return;
         };
-        if let Some(start) = self.path.iter().position(|on_path| on_path.name == name) {
-            if self.cycles.iter().all(|cycle| cycle[0].name != name) {
-                self.cycles.push(self.path[start..].to_vec());
+        let in_brackets_of = in_brackets_of.map(String::from);
+        if let Some(start) = self.path.iter().position(|(td, _)| td.name == name) {
+            let on_cycle = self.path[start + 1..].iter().map(|(_, base)| base);
+            let enums: Vec<_> = on_cycle.chain([&in_brackets_of]).flatten().collect();
+            if !enums.is_empty() {
+                self.brackets.enums.extend(enums.into_iter().cloned());
+            } else if self.cycles.iter().all(|cycle| cycle[0].name != name) {
+                let cycle = self.path[start..].iter().map(|(td, _)| *td);
+                self.cycles.push(cycle.collect());
             }
         } else if self.visited.insert(&td.name) {
-            self.path.push(td);
+            self.path.push((td, in_brackets_of));
             self.follow(&td.base_ty);
             self.path.pop();
         }
@@ -750,7 +789,7 @@ impl AliasSearch<'_> {
 
     fn follow(&mut self, ty: &TypeExpr) {
         match ty {
-            TypeExpr::Named(n) if self.aliases.contains_key(n.as_str()) => self.visit(n),
+            TypeExpr::Named(n) if self.aliases.contains_key(n.as_str()) => self.visit(n, None),
             TypeExpr::Named(n) => {
                 // A type in brackets is kept as text, so it can be a union here.
                 let alts = split_top_level(n, '|');
@@ -762,7 +801,7 @@ impl AliasSearch<'_> {
                     // `Vec<I>` is `Vec` if `I` is an alias of `u64`, and `Vec` can be an alias.
                     let args: Vec<_> = args.iter().map(|a| self.target(a).display()).collect();
                     if generic_instance(&base, &args.join(",")).display() == base {
-                        self.visit(&base);
+                        self.visit(&base, None);
                     }
                 }
             }
@@ -775,8 +814,15 @@ impl AliasSearch<'_> {
 
     fn follow_args(&mut self, base: &str, args: &[TypeExpr]) {
         for (i, arg) in args.iter().enumerate() {
-            if self.brackets.holds_type(base, i) {
-                self.follow(arg);
+            if !self.brackets.holds_type(base, i) {
+                continue;
+            }
+            match arg {
+                TypeExpr::Named(n) if self.aliases.contains_key(n.as_str()) => {
+                    let can_be_enum = args.len() == 1 && self.brackets.can_be_enum(base);
+                    self.visit(n, can_be_enum.then_some(base));
+                }
+                _ => self.follow(arg),
             }
         }
     }
@@ -806,16 +852,13 @@ pub(crate) struct Aliases {
 
 impl Aliases {
     pub(crate) fn of(m: &Module) -> Self {
+        let search = AliasSearch::of(m);
+        let target = |td: &&RefinementTypeDef| (td.name.clone(), td.base_ty.clone());
         let mut declared = Aliases {
-            targets: BTreeMap::new(),
-            brackets: Brackets::of(m),
+            targets: search.aliases.values().map(target).collect(),
+            brackets: search.brackets,
         };
-        for item in &m.items {
-            if let Item::TypeAlias(td) = item {
-                declared.targets.insert(td.name.clone(), td.base_ty.clone());
-            }
-        }
-        for td in alias_cycles(m).into_iter().flatten() {
+        for td in search.cycles.into_iter().flatten() {
             declared.targets.remove(&td.name);
         }
         let mut targets = declared.targets.clone();

@@ -124,6 +124,9 @@ fn finite_generic_types_are_checked_and_specialized() {
             "struct Box<T> { v: T }
              struct O<T> { b: Box<Box<Box<T>>> }
              fn f(b: O<u64>) -> u64 { b.b.v.v.v }",
+            "struct Duo<A, B> { x: A, y: Vec<Duo<B, u64>> }
+             impl<R> Duo<R, Vec<R>> { fn f(self) -> u64 { 1 } }
+             fn use0(d: Duo<u64, str>) -> u64 { 1 }",
         ] {
             let mut m = parse_module(&program(items)).unwrap();
             let check = check_module(&m);

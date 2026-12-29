@@ -84,6 +84,10 @@ fn acyclic_aliases_and_non_type_arguments_are_accepted() {
             "type o = Vec<Secret<o, u64>>;",
             "table T { k: Key<T>, n: u64 } type T2 = Vec<Key<T2>>;",
             "struct Box<A> { v: A } type A = u64; type B = Box<A>; fn f(c: B) -> u64 { c.v }",
+            "type I = Duo<u64>;
+             struct Duo<I> { f0: Vec<I | Opt<I>> }
+             struct Opt<I> { f0: Vec<Duo<I>> }
+             fn use4(x: Opt<Opt<u64>>) -> u64 { 1 }",
         ] {
             check_and_specialize(items);
         }
@@ -135,6 +139,35 @@ fn imported_and_nested_variant_names_do_not_form_alias_cycles() {
             let report = axiom::acp::analyze_source(source).unwrap();
             assert!(!report.tier0.has_errors(), "{source}\n{:?}", report.tier0);
         }
+    });
+}
+
+#[test]
+fn aliases_in_nested_type_arguments_resolve_without_loading_imports() {
+    within_minute(|| {
+        let mut failures = Vec::new();
+        for (imports, alias, target) in [
+            ("import box", "Box<Id>", "Box<u64>"),
+            ("import box", "str | P<Id>", "str | P<u64>"),
+            (
+                "import conn\ntype Open = Conn<Open>;",
+                "Box<Id>",
+                "Box<u64>",
+            ),
+        ] {
+            let source = program(&format!(
+                "{imports}
+                 type Id = u64;
+                 struct P<T> {{ v: T }}
+                 fn f(x: P<{alias}>) -> u64 {{ 1 }}
+                 fn g(x: P<{target}>) -> u64 {{ f(x) }}"
+            ));
+            let report = axiom::acp::analyze_source(&source).unwrap();
+            if report.tier0.has_errors() {
+                failures.push(format!("{source}\n{:?}", report.tier0.diagnostics));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     });
 }
 
