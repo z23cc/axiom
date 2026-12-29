@@ -269,3 +269,63 @@ fn fee(amount: u64) -> u64
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn smt_propagates_refinement_return_summaries_and_handles_method_call_expr() {
+    let src = r#"module ref_summary
+type Port = u64 where self >= 1 && self <= 65535;
+
+struct Holder { buf: Vec }
+
+fn safe_next_port(p: Port) -> Port {
+    if p < 65535 {
+        return p + 1;
+    }
+    1
+}
+
+fn double_step_and_div(p: Port) -> u64
+    ensures |r| { r <= 100000 }
+{
+    let p1: Port = safe_next_port(p);
+    let p2: Port = safe_next_port(p1);
+    100000 / p2
+}
+
+fn invalid_port_call() -> Port {
+    safe_next_port(0)
+}
+
+fn holder_len_guard(h: Holder, x: u64) -> u64
+    requires { x <= 100 }
+    ensures |r| { r == x + 1 }
+{
+    let _n = h.buf.len();
+    x + 1
+}
+"#;
+    let m = parse_module(src).unwrap();
+    let v_next = smt::verify_single_fn(&m, "safe_next_port").unwrap();
+    assert_eq!(v_next.status, VerifyStatus::Proven, "{v_next:?}");
+
+    let v_double = smt::verify_single_fn(&m, "double_step_and_div").unwrap();
+    assert_eq!(
+        v_double.status,
+        VerifyStatus::Proven,
+        "multi-path refinement summary should prove chained Port calls & non-zero divisor: {v_double:?}"
+    );
+
+    let v_bad = smt::verify_single_fn(&m, "invalid_port_call").unwrap();
+    assert_eq!(
+        v_bad.status,
+        VerifyStatus::ProofFailed,
+        "invalid argument 0 to Port must remain refuted: {v_bad:?}"
+    );
+
+    let v_holder = smt::verify_single_fn(&m, "holder_len_guard").unwrap();
+    assert_eq!(
+        v_holder.status,
+        VerifyStatus::Proven,
+        "MethodCallExpr (h.buf.len()) should translate soundly without Tier 2 fallback: {v_holder:?}"
+    );
+}

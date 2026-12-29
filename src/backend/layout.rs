@@ -864,6 +864,79 @@ pub(crate) fn assign_full_ssa_1word_slots(
     }
 }
 
+/// Returns true if `f` contains `par_for`, `parallel`, or `spawn`, which outline extra worker
+/// functions using a shared module-level `par_counter`. Such functions stay on the serial
+/// codegen path so worker names remain 100% deterministic across threads.
+pub(crate) fn fn_uses_outlined_workers(f: &crate::ast::FnDef) -> bool {
+    fn block_has(b: &crate::ast::Block) -> bool {
+        b.stmts.iter().any(stmt_has) || b.tail.as_deref().is_some_and(expr_has)
+    }
+    fn stmt_has(s: &crate::ast::Stmt) -> bool {
+        use crate::ast::Stmt;
+        match s {
+            Stmt::ParFor { .. } | Stmt::Parallel { .. } | Stmt::Spawn { .. } => true,
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt { expr: value, .. } => expr_has(value),
+            Stmt::Return { value, .. } => value.as_ref().is_some_and(expr_has),
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => expr_has(cond) || block_has(then_blk) || else_blk.as_ref().is_some_and(block_has),
+            Stmt::While { cond, body, .. } => expr_has(cond) || block_has(body),
+            Stmt::ForRange {
+                start, end, body, ..
+            } => expr_has(start) || expr_has(end) || block_has(body),
+            Stmt::ForIn { body, .. } | Stmt::Arena { body, .. } => block_has(body),
+            Stmt::Fail { message, .. } => message.as_ref().is_some_and(expr_has),
+        }
+    }
+    fn expr_has(e: &crate::ast::Expr) -> bool {
+        use crate::ast::Expr;
+        match e {
+            Expr::Unary { expr, .. }
+            | Expr::FieldAccess { expr, .. }
+            | Expr::Sanitize { expr, .. }
+            | Expr::Declassify { expr, .. }
+            | Expr::Comptime { expr, .. }
+            | Expr::Try { expr, .. }
+            | Expr::Closure { body: expr, .. } => expr_has(expr),
+            Expr::Binary { lhs, rhs, .. } => expr_has(lhs) || expr_has(rhs),
+            Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+                args.iter().any(|a| expr_has(&a.expr))
+            }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                expr_has(receiver) || args.iter().any(|a| expr_has(&a.expr))
+            }
+            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+                fields.iter().any(|(_, v)| expr_has(v))
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => expr_has(cond) || block_has(then_blk) || block_has(else_blk),
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                expr_has(scrutinee)
+                    || arms
+                        .iter()
+                        .any(|a| a.guard.as_ref().is_some_and(expr_has) || expr_has(&a.body))
+            }
+            Expr::TierRpc { body, .. } => block_has(body),
+            Expr::Handle { body, arms, .. } => {
+                expr_has(body) || arms.iter().any(|a| expr_has(&a.body))
+            }
+            _ => false,
+        }
+    }
+    block_has(&f.body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1124,6 +1197,53 @@ fn main() -> u64 {
         {
             let res = crate::codegen_x86_64::jit_run_native(&m).unwrap();
             assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(232));
+        }
+
+        // 3. Fused Cmp+Branch, immediate encoding (u64 imm12 & signed negative i64),
+        //    and zero-write-through pinned registers on ARM64 + x86_64.
+        let fused_src = r#"module fused_imm_test
+struct Bounds { lo: i64, hi: i64 }
+fn signed_loop(b: Bounds, limit: i64) -> i64 {
+    let mut i: i64 = -20;
+    let mut acc: i64 = 0;
+    while i < limit {
+        if i < -5 {
+            acc = acc + (i + 10);
+        } else if i >= 5 {
+            acc = acc + (i - 3);
+        } else {
+            acc = acc + b.lo + b.hi;
+        }
+        i = i + 1;
+    }
+    acc
+}
+fn main() -> i64 {
+    let b = Bounds { lo: -2, hi: 7 };
+    signed_loop(b, 15)
+}
+"#;
+        let fm = parse_module(fused_src).unwrap();
+        let mut finterp = crate::runtime::Interpreter::new(&fm, 0);
+        let expected = finterp.call_fn("main", &mut []).unwrap();
+        let a64_fused = crate::codegen_arm64::compile_to_arm64_jit_words(&fm).unwrap();
+        let x64_fused = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&fm).unwrap();
+        assert!(
+            a64_fused.words.len() < 160 && x64_fused.bytes.len() < 700,
+            "expected compact fused cmp+branch + immediate + zero-write-through codegen: arm64={} words, x86_64={} bytes",
+            a64_fused.words.len(),
+            x64_fused.bytes.len()
+        );
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        {
+            let res = crate::codegen_x86_64::jit_run_native(&fm).unwrap();
+            let crate::runtime::interpreter::Value::I64(exp_i) = expected else {
+                panic!("expected i64, got {expected:?}");
+            };
+            assert_eq!(res.value, crate::codegen_arm64::JitValue::I64(exp_i));
         }
     }
 }

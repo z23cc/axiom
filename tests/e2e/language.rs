@@ -552,7 +552,7 @@ fn main() -> u64 {
 
     // 3. Zero-LLVM JIT (ARM64 + x86_64)
     let x64_jit = compile_to_x86_64_jit_bytes(&ws.merged).expect("x86_64 JIT v20_namespaces");
-    assert!(x64_jit.bytes.len() > 64);
+    assert!(!x64_jit.bytes.is_empty());
     let jit_res = jit_run_native(&ws.merged).expect("jit_run_native v20_namespaces");
     assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(163));
 

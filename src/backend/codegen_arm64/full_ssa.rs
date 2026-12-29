@@ -19,6 +19,7 @@ use crate::opt::ssa::{
 enum BranchPatchKind {
     Uncond,
     Cbz(u32),
+    BCond(u32),
 }
 
 const ARM64_CALLEE_SAVE_BYTES: usize = 48; // X19..X24 saved at [X29 - 16/-32/-48]
@@ -43,6 +44,7 @@ struct FullSsaLayout {
     /// Byte distance BELOW X29 where word 0 of `Alloca` storage lives.
     alloca_offs: HashMap<ValueId, usize>,
     const_strs: HashMap<ValueId, String>,
+    const_ints: HashMap<ValueId, i128>,
     memo_key_off: Option<usize>,
     frame_bytes: usize,
 }
@@ -110,6 +112,7 @@ impl Arm64Emitter {
         let mut val_offs: HashMap<ValueId, usize> = HashMap::new();
         let mut alloca_offs: HashMap<ValueId, usize> = HashMap::new();
         let mut const_strs: HashMap<ValueId, String> = HashMap::new();
+        let mut const_ints: HashMap<ValueId, i128> = HashMap::new();
         let mut frame_bytes = ARM64_CALLEE_SAVE_BYTES;
 
         let memo_key_off = if has_memo {
@@ -148,6 +151,9 @@ impl Arm64Emitter {
                 if let SsaOp::ConstStr(ref s) = inst.op {
                     const_strs.insert(inst.id, s.clone());
                 }
+                if let SsaOp::ConstInt(v) = inst.op {
+                    const_ints.insert(inst.id, v);
+                }
                 if let SsaOp::Alloca(ref aty) = inst.op {
                     let aw = self.type_expr_word_width(aty).max(1);
                     frame_bytes += aw * 8;
@@ -180,6 +186,7 @@ impl Arm64Emitter {
             val_offs,
             alloca_offs,
             const_strs,
+            const_ints,
             memo_key_off,
             frame_bytes,
         }
@@ -238,6 +245,15 @@ impl Arm64Emitter {
     }
 
     fn emit_store_val_word(&mut self, layout: &FullSsaLayout, vid: ValueId, word: usize, rs: u32) {
+        // Pinned callee-saved values stay exclusively in their dedicated register (zero stack writes!).
+        if word == 0 {
+            if let Some(preg) = self.reg_cache.pin_on_def(vid) {
+                if preg != rs {
+                    self.emit(enc_mov_reg(preg, rs));
+                }
+                return;
+            }
+        }
         if let Some(&base) = layout.val_offs.get(&vid) {
             let neg_off = base - word * 8;
             self.emit_store_fp_neg(rs, neg_off);
@@ -342,6 +358,25 @@ impl Arm64Emitter {
             self.words[j_miss2] = enc_b_cond(j_miss2, miss_pos, COND_NE);
         }
 
+        let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+        for bb in &ssa.blocks {
+            for phi in &bb.phis {
+                for &(_, v) in &phi.incoming {
+                    *use_counts.entry(v).or_insert(0) += 1;
+                }
+            }
+            for inst in &bb.insts {
+                for v in inst.op.operands() {
+                    *use_counts.entry(v).or_insert(0) += 1;
+                }
+            }
+            match bb.term {
+                Terminator::Branch { cond, .. } => *use_counts.entry(cond).or_insert(0) += 1,
+                Terminator::Return(Some(v)) => *use_counts.entry(v).or_insert(0) += 1,
+                _ => {}
+            }
+        }
+
         let mut block_starts: Vec<usize> = vec![0; ssa.blocks.len()];
         let mut branch_patches: Vec<(usize, BlockId, BranchPatchKind)> = Vec::new();
 
@@ -381,7 +416,48 @@ impl Arm64Emitter {
                 None
             };
 
-            let inst_count = if tco_call_args.is_some() {
+            // Detect fused integer `Cmp + Branch` (eliminates CSET + stack store + CBZ!)
+            let fused_cmp: Option<(BinOp, ValueId, ValueId, bool)> = if tco_call_args.is_none() {
+                if let Terminator::Branch { cond, .. } = bb.term {
+                    if use_counts.get(&cond).copied() == Some(1) {
+                        bb.insts.last().and_then(|last| match last.op {
+                            SsaOp::BinOp { op, lhs, rhs }
+                                if last.id == cond
+                                    && matches!(
+                                        op,
+                                        BinOp::Eq
+                                            | BinOp::Ne
+                                            | BinOp::Lt
+                                            | BinOp::Le
+                                            | BinOp::Gt
+                                            | BinOp::Ge
+                                    ) =>
+                            {
+                                let lty =
+                                    layout.val_types.get(&lhs).cloned().unwrap_or(SsaType::U64);
+                                let rty =
+                                    layout.val_types.get(&rhs).cloned().unwrap_or(SsaType::U64);
+                                if matches!(lty, SsaType::F64 | SsaType::Str)
+                                    || matches!(rty, SsaType::F64 | SsaType::Str)
+                                {
+                                    None
+                                } else {
+                                    Some((op, lhs, rhs, lty == SsaType::I64 || rty == SsaType::I64))
+                                }
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let inst_count = if tco_call_args.is_some() || fused_cmp.is_some() {
                 bb.insts.len() - 1
             } else {
                 bb.insts.len()
@@ -402,7 +478,14 @@ impl Arm64Emitter {
                 let j_tco = self.words.len();
                 self.emit(enc_b(j_tco, param_store_start));
             } else {
-                self.emit_full_ssa_term(bb, ssa, &layout, memo_idx, &mut branch_patches)?;
+                self.emit_full_ssa_term(
+                    bb,
+                    ssa,
+                    &layout,
+                    memo_idx,
+                    fused_cmp,
+                    &mut branch_patches,
+                )?;
             }
         }
 
@@ -411,6 +494,7 @@ impl Arm64Emitter {
             self.words[site] = match kind {
                 BranchPatchKind::Uncond => checked_enc_b(site, tgt)?,
                 BranchPatchKind::Cbz(reg) => checked_enc_cbz(reg, site, tgt)?,
+                BranchPatchKind::BCond(cond) => checked_enc_b_cond(site, tgt, cond)?,
             };
         }
 
@@ -458,6 +542,7 @@ impl Arm64Emitter {
         ssa: &SsaFn,
         layout: &FullSsaLayout,
         memo_idx: Option<usize>,
+        fused_cmp: Option<(BinOp, ValueId, ValueId, bool)>,
         branch_patches: &mut Vec<(usize, BlockId, BranchPatchKind)>,
     ) -> Result<(), String> {
         match bb.term {
@@ -473,10 +558,31 @@ impl Arm64Emitter {
             } => {
                 let has_then_phi = !ssa.blocks[then_bb].phis.is_empty();
                 let has_else_phi = !ssa.blocks[else_bb].phis.is_empty();
-                self.emit_load_val_word(layout, cond, 0, 0);
+                let inv_cond_opt = if let Some((op, lhs, rhs, signed)) = fused_cmp {
+                    self.emit_load_val_word(layout, lhs, 0, 0);
+                    if let Some(&c) = layout.const_ints.get(&rhs) {
+                        if (0..4096).contains(&c) {
+                            self.emit(enc_cmp_imm(0, c as u32));
+                        } else {
+                            self.emit_load_val_word(layout, rhs, 0, 1);
+                            self.emit(enc_cmp_reg(0, 1));
+                        }
+                    } else {
+                        self.emit_load_val_word(layout, rhs, 0, 1);
+                        self.emit(enc_cmp_reg(0, 1));
+                    }
+                    Some(cmp_cond_true(op, signed) ^ 1)
+                } else {
+                    self.emit_load_val_word(layout, cond, 0, 0);
+                    None
+                };
                 if !has_then_phi && !has_else_phi {
                     let j_else = self.emit(0);
-                    branch_patches.push((j_else, else_bb, BranchPatchKind::Cbz(0)));
+                    let patch_kind = match inv_cond_opt {
+                        Some(ic) => BranchPatchKind::BCond(ic),
+                        None => BranchPatchKind::Cbz(0),
+                    };
+                    branch_patches.push((j_else, else_bb, patch_kind));
                     let j_then = self.emit(0);
                     branch_patches.push((j_then, then_bb, BranchPatchKind::Uncond));
                 } else {
@@ -486,7 +592,10 @@ impl Arm64Emitter {
                     let j_then = self.emit(0);
                     branch_patches.push((j_then, then_bb, BranchPatchKind::Uncond));
                     let else_tramp = self.words.len();
-                    self.words[j_to_else] = checked_enc_cbz(0, j_to_else, else_tramp)?;
+                    self.words[j_to_else] = match inv_cond_opt {
+                        Some(ic) => checked_enc_b_cond(j_to_else, else_tramp, ic)?,
+                        None => checked_enc_cbz(0, j_to_else, else_tramp)?,
+                    };
                     self.reg_cache = saved_cache;
                     self.emit_phi_moves(bb.id, else_bb, ssa, layout);
                     let j_else = self.emit(0);
@@ -826,6 +935,44 @@ impl Arm64Emitter {
 
                 let is_fp = lty == SsaType::F64 || rty == SsaType::F64 || inst.ty == SsaType::F64;
                 let signed = lty == SsaType::I64 || rty == SsaType::I64 || inst.ty == SsaType::I64;
+
+                // Fast immediate path for 12-bit integer Add/Sub/Cmp (`i + 1`, `b - 0x30`, `ch == 0x22`)
+                if !is_fp {
+                    let lc = layout.const_ints.get(lhs).copied();
+                    let rc = layout.const_ints.get(rhs).copied();
+                    match (op, lc, rc) {
+                        (BinOp::Add | BinOp::WrapAdd, _, Some(c)) if (0..4096).contains(&c) => {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            self.emit(enc_add_imm(0, 0, c as u32));
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Add | BinOp::WrapAdd, Some(c), _) if (0..4096).contains(&c) => {
+                            self.emit_load_val_word(layout, *rhs, 0, 0);
+                            self.emit(enc_add_imm(0, 0, c as u32));
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Sub | BinOp::WrapSub, _, Some(c)) if (0..4096).contains(&c) => {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            self.emit(enc_sub_imm(0, 0, c as u32));
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (
+                            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                            _,
+                            Some(c),
+                        ) if (0..4096).contains(&c) => {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            self.emit(enc_cmp_imm(0, c as u32));
+                            self.emit(enc_cset(0, cmp_cond_true(*op, signed)));
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
 
                 self.emit_load_val_word(layout, *lhs, 0, 0);
                 self.emit_load_val_word(layout, *rhs, 0, 1);

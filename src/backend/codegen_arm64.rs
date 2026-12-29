@@ -303,6 +303,18 @@ fn enc_b_cond(from: usize, to: usize, cond: u32) -> u32 {
 }
 
 #[inline]
+fn checked_enc_b_cond(from: usize, to: usize, cond: u32) -> Result<u32, String> {
+    let delta = (to as isize) - (from as isize);
+    if !(-(1 << 18)..(1 << 18)).contains(&delta) {
+        return Err(format!(
+            "ARM64 conditional branch offset ({} bytes) exceeds ±1MB architectural limit — use default `axiom build`",
+            delta * 4
+        ));
+    }
+    Ok(0x5400_0000 | (((delta as u32) & 0x0007_ffff) << 5) | (cond & 0xf))
+}
+
+#[inline]
 fn checked_enc_cbz(rt: u32, from: usize, to: usize) -> Result<u32, String> {
     let delta = (to as isize) - (from as isize);
     if !(-(1 << 18)..(1 << 18)).contains(&delta) {
@@ -401,6 +413,28 @@ fn ssa_uses_jit_trampoline(ssa: &SsaFn) -> bool {
 // ============================================================================
 // Direct ARM64 Compiler Context (100% Unified SSA)
 // ============================================================================
+
+struct CompiledArm64Fn {
+    name: String,
+    words: Vec<u32>,
+    call_patches: Vec<(usize, String)>,
+    fn_addr_patches: Vec<(usize, String)>,
+    adrp_patches: Vec<(usize, usize)>,
+    str_patches: Vec<(usize, Vec<u8>)>,
+    pinned_strings: Vec<std::ffi::CString>,
+    new_cache_entries: Vec<(Digest, Mode, CachedFnCode)>,
+    needs_print_u64: bool,
+    needs_print_i64: bool,
+    needs_print_f64: bool,
+    simd_loops_vectorized: usize,
+    regalloc_reused_regs: usize,
+    stack_spills_avoided: usize,
+    ssa_direct_fns: usize,
+    ssa_loops_unrolled: usize,
+    ssa_spills_used: usize,
+    ssa_f64_ops: usize,
+    ssa_opt_stats: OptStats,
+}
 
 struct Arm64Emitter {
     words: Vec<u32>,
@@ -679,19 +713,231 @@ impl Arm64Emitter {
         self.emit(0xd65f_03c0); // RET
     }
 
-    /// Compile every function, reusing cached code where the key matches.
+    fn new_scratch(layout: NativeTypeLayout, jit_mode: bool) -> Self {
+        Self {
+            words: Vec::with_capacity(256),
+            fn_offsets: HashMap::new(),
+            layout,
+            call_patches: Vec::new(),
+            fn_addr_patches: Vec::new(),
+            adrp_patches: Vec::new(),
+            str_patches: Vec::new(),
+            memo_fn_count: 0,
+            fn_cache_hits: 0,
+            simd_loops_vectorized: 0,
+            regalloc_reused_regs: 0,
+            stack_spills_avoided: 0,
+            ssa_direct_fns: 0,
+            ssa_loops_unrolled: 0,
+            ssa_spills_used: 0,
+            ssa_f64_ops: 0,
+            par_counter: 0,
+            new_cache_entries: Vec::new(),
+            needs_print_u64: false,
+            needs_print_i64: false,
+            needs_print_f64: false,
+            jit_mode,
+            cur_fn_used_abs_addr: false,
+            pinned_strings: Vec::new(),
+            reg_cache: crate::backend::layout::FullSsaRegCache::new(&[19, 20, 21, 22, 23, 24]),
+            ssa_opt_stats: OptStats::default(),
+        }
+    }
+
+    fn take_compiled_fn(&mut self, name: String) -> CompiledArm64Fn {
+        self.fn_offsets.clear();
+        CompiledArm64Fn {
+            name,
+            words: std::mem::take(&mut self.words),
+            call_patches: std::mem::take(&mut self.call_patches),
+            fn_addr_patches: std::mem::take(&mut self.fn_addr_patches),
+            adrp_patches: std::mem::take(&mut self.adrp_patches),
+            str_patches: std::mem::take(&mut self.str_patches),
+            pinned_strings: std::mem::take(&mut self.pinned_strings),
+            new_cache_entries: std::mem::take(&mut self.new_cache_entries),
+            needs_print_u64: std::mem::take(&mut self.needs_print_u64),
+            needs_print_i64: std::mem::take(&mut self.needs_print_i64),
+            needs_print_f64: std::mem::take(&mut self.needs_print_f64),
+            simd_loops_vectorized: std::mem::take(&mut self.simd_loops_vectorized),
+            regalloc_reused_regs: std::mem::take(&mut self.regalloc_reused_regs),
+            stack_spills_avoided: std::mem::take(&mut self.stack_spills_avoided),
+            ssa_direct_fns: std::mem::take(&mut self.ssa_direct_fns),
+            ssa_loops_unrolled: std::mem::take(&mut self.ssa_loops_unrolled),
+            ssa_spills_used: std::mem::take(&mut self.ssa_spills_used),
+            ssa_f64_ops: std::mem::take(&mut self.ssa_f64_ops),
+            ssa_opt_stats: std::mem::take(&mut self.ssa_opt_stats),
+        }
+    }
+
+    fn append_compiled_fn(&mut self, out: CompiledArm64Fn) {
+        let f_off = self.words.len();
+        self.fn_offsets.insert(out.name, f_off);
+        self.words.extend(out.words);
+        self.call_patches
+            .extend(out.call_patches.into_iter().map(|(at, c)| (f_off + at, c)));
+        self.fn_addr_patches.extend(
+            out.fn_addr_patches
+                .into_iter()
+                .map(|(at, c)| (f_off + at, c)),
+        );
+        self.adrp_patches
+            .extend(out.adrp_patches.into_iter().map(|(at, m)| (f_off + at, m)));
+        self.str_patches
+            .extend(out.str_patches.into_iter().map(|(at, b)| (f_off + at, b)));
+        self.pinned_strings.extend(out.pinned_strings);
+        self.new_cache_entries.extend(out.new_cache_entries);
+        self.needs_print_u64 |= out.needs_print_u64;
+        self.needs_print_i64 |= out.needs_print_i64;
+        self.needs_print_f64 |= out.needs_print_f64;
+        self.simd_loops_vectorized += out.simd_loops_vectorized;
+        self.regalloc_reused_regs += out.regalloc_reused_regs;
+        self.stack_spills_avoided += out.stack_spills_avoided;
+        self.ssa_direct_fns += out.ssa_direct_fns;
+        self.ssa_loops_unrolled += out.ssa_loops_unrolled;
+        self.ssa_spills_used += out.ssa_spills_used;
+        self.ssa_f64_ops += out.ssa_f64_ops;
+        self.ssa_opt_stats.merge_ssa_stats(&out.ssa_opt_stats);
+    }
+
+    /// Compile every function, reusing cached code where the key matches and parallelizing
+    /// large cold builds across CPU cores while preserving deterministic module order.
     fn emit_functions(&mut self, m: &Module) -> Result<(), String> {
         let lowering = SsaLowering::new(m);
         let keys = codegen_keys(m, |name| lowering.is_pure(name));
-        let fns = m.items.iter().filter_map(|item| match item {
-            Item::Fn(f) => Some(f),
-            _ => None,
-        });
-        for (f, k) in fns.zip(&keys) {
-            if f.type_params.is_empty() {
-                self.emit_function(f, &lowering, &k.key)?;
+        let eligible: Vec<(&FnDef, &Digest)> = m
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .zip(&keys)
+            .filter(|(f, _)| f.type_params.is_empty())
+            .map(|(f, k)| (f, &k.key))
+            .collect();
+
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+
+        if eligible.len() < 16 || max_threads <= 1 {
+            for (f, key) in eligible {
+                self.emit_function(f, &lowering, key)?;
+            }
+            fn_cache::store(&self.new_cache_entries);
+            return Ok(());
+        }
+
+        enum Slot<'a> {
+            Hit(String, CachedFnCode),
+            Miss(usize),
+            Serial(&'a FnDef, &'a Digest),
+        }
+
+        let mut slots: Vec<Slot<'_>> = Vec::with_capacity(eligible.len());
+        let mut misses: Vec<(&FnDef, &Digest)> = Vec::new();
+        for (f, key) in eligible {
+            if f.memo || crate::backend::layout::fn_uses_outlined_workers(f) {
+                slots.push(Slot::Serial(f, key));
+                continue;
+            }
+            let param_slots: usize = f
+                .params
+                .iter()
+                .map(|p| {
+                    if p.mode == ParamMode::Mut {
+                        1
+                    } else {
+                        self.layout.type_expr_word_width(&p.ty)
+                    }
+                })
+                .sum();
+            if param_slots > 8 {
+                return Err(format!(
+                    "`--fast` backend supports up to 8 flattened parameter registers (`{}` needs {})",
+                    f.name, param_slots
+                ));
+            }
+            if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
+                slots.push(Slot::Hit(f.name.clone(), hit));
+            } else {
+                let idx = misses.len();
+                misses.push((f, key));
+                slots.push(Slot::Miss(idx));
             }
         }
+
+        if misses.len() < 16 {
+            for slot in slots {
+                match slot {
+                    Slot::Hit(name, hit) => {
+                        let f_off = self.words.len();
+                        self.fn_offsets.insert(name, f_off);
+                        self.append_cached(f_off, None, hit);
+                    }
+                    Slot::Miss(idx) => {
+                        let (f, key) = misses[idx];
+                        self.emit_function(f, &lowering, key)?;
+                    }
+                    Slot::Serial(f, key) => {
+                        self.emit_function(f, &lowering, key)?;
+                    }
+                }
+            }
+            fn_cache::store(&self.new_cache_entries);
+            return Ok(());
+        }
+
+        let n_threads = max_threads.min(misses.len() / 4).max(1);
+        let chunk_len = misses.len().div_ceil(n_threads);
+        let layout_template = &self.layout;
+        let jit_mode = self.jit_mode;
+        let lowering_ref = &lowering;
+
+        let compiled_chunks: Vec<Result<Vec<CompiledArm64Fn>, String>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for chunk in misses.chunks(chunk_len) {
+                handles.push(s.spawn(move || {
+                    let mut scratch = Arm64Emitter::new_scratch(layout_template.clone(), jit_mode);
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &(f, key) in chunk {
+                        scratch.emit_function_uncached(f, lowering_ref, key, None)?;
+                        out.push(scratch.take_compiled_fn(f.name.clone()));
+                    }
+                    Ok(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("arm64 parallel codegen worker panicked"))
+                .collect()
+        });
+
+        let mut compiled_all: Vec<Option<CompiledArm64Fn>> = Vec::with_capacity(misses.len());
+        for chunk_res in compiled_chunks {
+            for item in chunk_res? {
+                compiled_all.push(Some(item));
+            }
+        }
+
+        for slot in slots {
+            match slot {
+                Slot::Hit(name, hit) => {
+                    let f_off = self.words.len();
+                    self.fn_offsets.insert(name, f_off);
+                    self.append_cached(f_off, None, hit);
+                }
+                Slot::Miss(idx) => {
+                    let out = compiled_all[idx].take().expect("compiled arm64 fn");
+                    self.append_compiled_fn(out);
+                }
+                Slot::Serial(f, key) => {
+                    self.emit_function(f, &lowering, key)?;
+                }
+            }
+        }
+
         fn_cache::store(&self.new_cache_entries);
         Ok(())
     }
@@ -778,6 +1024,18 @@ impl Arm64Emitter {
             self.append_cached(f_off, memo_idx, hit);
             return Ok(());
         }
+
+        self.emit_function_uncached(f, lowering, key, memo_idx)
+    }
+
+    fn emit_function_uncached(
+        &mut self,
+        f: &FnDef,
+        lowering: &SsaLowering,
+        key: &Digest,
+        memo_idx: Option<usize>,
+    ) -> Result<(), String> {
+        let f_off = self.words.len();
 
         // Fast-path BEFORE `lower_full`: when `f` has no memo, no self-recursion, and no SIMD
         // reduction candidate, try SSA-Direct immediately and skip `lower_full` completely!

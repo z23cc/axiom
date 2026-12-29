@@ -153,6 +153,33 @@ impl Normalize<'_> {
                             );
                             continue;
                         }
+                        Expr::Var(src, vsp)
+                            if !env.contains_key(name)
+                                && matches!(env.get(src), Some(Binding::Struct(_))) =>
+                        {
+                            let Some(Binding::Struct(fields)) = env.get(src).cloned() else {
+                                unreachable!()
+                            };
+                            let field_tys = ty.as_ref().and_then(|t| match t {
+                                TypeExpr::Named(sn) => self.fields(sn),
+                                _ => None,
+                            });
+                            for field in &fields {
+                                let fty = field_tys
+                                    .as_ref()
+                                    .and_then(|l| l.iter().find(|(k, _)| k == field))
+                                    .map(|(_, t)| t.clone());
+                                b.stmts.push(Stmt::Let {
+                                    name: format!("{name}.{field}"),
+                                    ty: fty,
+                                    mutable: *mutable,
+                                    value: Expr::Var(format!("{src}.{field}"), *vsp),
+                                    span: *span,
+                                });
+                            }
+                            env.insert(name.clone(), Binding::Struct(fields));
+                            continue;
+                        }
                         Expr::VariantLit {
                             typestate,
                             variant,

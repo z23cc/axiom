@@ -14,9 +14,30 @@ struct X86FullSsaLayout {
     /// Byte distance BELOW RBP where word 0 of `Alloca` storage lives.
     alloca_offs: HashMap<ValueId, usize>,
     const_strs: HashMap<ValueId, String>,
+    const_ints: HashMap<ValueId, i128>,
     memo_key_off: Option<usize>,
     simd_scratch_off: Option<usize>,
     frame_bytes: usize,
+}
+
+const X86_ARG_REGS: [u32; 6] = [7, 6, 2, 1, 8, 9]; // RDI, RSI, RDX, RCX, R8, R9
+const X86_RET_REGS: [u32; 4] = [0, 2, 1, 8]; // RAX, RDX, RCX, R8
+
+#[inline]
+fn x86_jcc_true(op: BinOp, signed: bool) -> u8 {
+    match (op, signed) {
+        (BinOp::Eq, _) => 0x84,     // JE
+        (BinOp::Ne, _) => 0x85,     // JNE
+        (BinOp::Lt, true) => 0x8c,  // JL
+        (BinOp::Le, true) => 0x8e,  // JLE
+        (BinOp::Gt, true) => 0x8f,  // JG
+        (BinOp::Ge, true) => 0x8d,  // JGE
+        (BinOp::Lt, false) => 0x82, // JB
+        (BinOp::Le, false) => 0x86, // JBE
+        (BinOp::Gt, false) => 0x87, // JA
+        (BinOp::Ge, false) => 0x83, // JAE
+        _ => unreachable!(),
+    }
 }
 
 impl X86Emitter {
@@ -31,6 +52,7 @@ impl X86Emitter {
         let mut val_offs: HashMap<ValueId, usize> = HashMap::new();
         let mut alloca_offs: HashMap<ValueId, usize> = HashMap::new();
         let mut const_strs: HashMap<ValueId, String> = HashMap::new();
+        let mut const_ints: HashMap<ValueId, i128> = HashMap::new();
         let mut frame_bytes = 40usize; // RBX, R12..R15 saved at [RBP - 8..-40]
 
         let memo_key_off = if has_memo {
@@ -75,6 +97,9 @@ impl X86Emitter {
                 if let SsaOp::ConstStr(ref s) = inst.op {
                     const_strs.insert(inst.id, s.clone());
                 }
+                if let SsaOp::ConstInt(v) = inst.op {
+                    const_ints.insert(inst.id, v);
+                }
                 if let SsaOp::Alloca(ref aty) = inst.op {
                     let aw = self.type_expr_word_width(aty).max(1);
                     frame_bytes += aw * 8;
@@ -107,6 +132,7 @@ impl X86Emitter {
             val_offs,
             alloca_offs,
             const_strs,
+            const_ints,
             memo_key_off,
             simd_scratch_off,
             frame_bytes,
@@ -273,13 +299,91 @@ impl X86Emitter {
         }
     }
 
+    fn emit_load_val_word_argreg(
+        &mut self,
+        layout: &X86FullSsaLayout,
+        vid: ValueId,
+        word: usize,
+        arg_idx: usize,
+    ) {
+        if let Some(cached) = self.reg_cache.lookup(vid, word) {
+            self.emit_mov_rr(X86_ARG_REGS[arg_idx], cached);
+            return;
+        }
+        if let Some(&base) = layout.val_offs.get(&vid) {
+            self.emit_load_rbp_neg_argreg(base - word * 8, arg_idx);
+        } else {
+            match arg_idx {
+                0 => self.emit(&[0x31, 0xff]),
+                1 => self.emit(&[0x31, 0xf6]),
+                2 => self.emit(&[0x31, 0xd2]),
+                3 => self.emit(&[0x31, 0xc9]),
+                4 => self.emit(&[0x45, 0x31, 0xc0]),
+                5 => self.emit(&[0x45, 0x31, 0xc9]),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn emit_load_val_word_retreg(
+        &mut self,
+        layout: &X86FullSsaLayout,
+        vid: ValueId,
+        word: usize,
+        ret_idx: usize,
+    ) {
+        if let Some(cached) = self.reg_cache.lookup(vid, word) {
+            self.emit_mov_rr(X86_RET_REGS[ret_idx], cached);
+            return;
+        }
+        if let Some(&base) = layout.val_offs.get(&vid) {
+            self.emit_load_rbp_neg_retreg(base - word * 8, ret_idx);
+        } else {
+            self.emit_imm64_rax(0);
+        }
+    }
+
     fn emit_store_val_word_rax(&mut self, layout: &X86FullSsaLayout, vid: ValueId, word: usize) {
+        // Pinned callee-saved values live exclusively in their dedicated register (zero stack writes!).
+        if word == 0 {
+            if let Some(preg) = self.reg_cache.pin_on_def(vid) {
+                self.emit_mov_rr(preg, 0);
+                return;
+            }
+        }
         if let Some(&base) = layout.val_offs.get(&vid) {
             let neg_off = base - word * 8;
             self.emit_store_rbp_neg_rax(neg_off);
             if let Some(cache_reg) = self.reg_cache.insert(vid, word, neg_off) {
                 self.emit_mov_rr(cache_reg, 0);
             }
+        }
+    }
+
+    fn emit_add_rax_imm32(&mut self, imm: i32) {
+        if let Ok(i8v) = i8::try_from(imm) {
+            self.emit(&[0x48, 0x83, 0xc0, i8v as u8]); // ADD RAX, imm8
+        } else {
+            self.emit(&[0x48, 0x05]); // ADD RAX, imm32
+            self.emit_i32(imm);
+        }
+    }
+
+    fn emit_sub_rax_imm32(&mut self, imm: i32) {
+        if let Ok(i8v) = i8::try_from(imm) {
+            self.emit(&[0x48, 0x83, 0xe8, i8v as u8]); // SUB RAX, imm8
+        } else {
+            self.emit(&[0x48, 0x2d]); // SUB RAX, imm32
+            self.emit_i32(imm);
+        }
+    }
+
+    fn emit_cmp_rax_imm32(&mut self, imm: i32) {
+        if let Ok(i8v) = i8::try_from(imm) {
+            self.emit(&[0x48, 0x83, 0xf8, i8v as u8]); // CMP RAX, imm8
+        } else {
+            self.emit(&[0x48, 0x3d]); // CMP RAX, imm32
+            self.emit_i32(imm);
         }
     }
 
@@ -329,7 +433,6 @@ impl X86Emitter {
         let hits_before = self.reg_cache.hits;
 
         // Store flattened parameter registers (RDI, RSI, RDX, RCX, R8, R9) into parameter slots
-        const X86_ARG_REGS: [u32; 6] = [7, 6, 2, 1, 8, 9];
         let param_store_start = self.code.len();
         self.reg_cache.clear();
         let mut arg_idx = 0usize;
@@ -349,12 +452,14 @@ impl X86Emitter {
             if w > 0 {
                 let base = layout.val_offs[pid];
                 for k in 0..w {
-                    self.emit_store_rbp_neg_argreg(base - k * 8, arg_idx);
                     if w == 1 && k == 0 {
                         if let Some(preg) = self.reg_cache.pin_on_def(*pid) {
                             self.emit_mov_rr(preg, X86_ARG_REGS[arg_idx]);
+                            arg_idx += 1;
+                            continue;
                         }
                     }
+                    self.emit_store_rbp_neg_argreg(base - k * 8, arg_idx);
                     arg_idx += 1;
                 }
             }
@@ -383,6 +488,25 @@ impl X86Emitter {
             let miss_pos = self.code.len();
             self.patch_rel32(j_miss1, miss_pos);
             self.patch_rel32(j_miss2, miss_pos);
+        }
+
+        let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+        for bb in &ssa.blocks {
+            for phi in &bb.phis {
+                for &(_, v) in &phi.incoming {
+                    *use_counts.entry(v).or_insert(0) += 1;
+                }
+            }
+            for inst in &bb.insts {
+                for v in inst.op.operands() {
+                    *use_counts.entry(v).or_insert(0) += 1;
+                }
+            }
+            match bb.term {
+                Terminator::Branch { cond, .. } => *use_counts.entry(cond).or_insert(0) += 1,
+                Terminator::Return(Some(v)) => *use_counts.entry(v).or_insert(0) += 1,
+                _ => {}
+            }
         }
 
         let mut block_starts: Vec<usize> = vec![0; ssa.blocks.len()];
@@ -423,7 +547,48 @@ impl X86Emitter {
                 None
             };
 
-            let inst_count = if tco_call_args.is_some() {
+            // Detect fused integer `Cmp + Branch` (eliminates SETcc + stack store + TEST/JE!)
+            let fused_cmp: Option<(BinOp, ValueId, ValueId, bool)> = if tco_call_args.is_none() {
+                if let Terminator::Branch { cond, .. } = bb.term {
+                    if use_counts.get(&cond).copied() == Some(1) {
+                        bb.insts.last().and_then(|last| match last.op {
+                            SsaOp::BinOp { op, lhs, rhs }
+                                if last.id == cond
+                                    && matches!(
+                                        op,
+                                        BinOp::Eq
+                                            | BinOp::Ne
+                                            | BinOp::Lt
+                                            | BinOp::Le
+                                            | BinOp::Gt
+                                            | BinOp::Ge
+                                    ) =>
+                            {
+                                let lty =
+                                    layout.val_types.get(&lhs).cloned().unwrap_or(SsaType::U64);
+                                let rty =
+                                    layout.val_types.get(&rhs).cloned().unwrap_or(SsaType::U64);
+                                if matches!(lty, SsaType::F64 | SsaType::Str)
+                                    || matches!(rty, SsaType::F64 | SsaType::Str)
+                                {
+                                    None
+                                } else {
+                                    Some((op, lhs, rhs, lty == SsaType::I64 || rty == SsaType::I64))
+                                }
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let inst_count = if tco_call_args.is_some() || fused_cmp.is_some() {
                 bb.insts.len() - 1
             } else {
                 bb.insts.len()
@@ -436,18 +601,22 @@ impl X86Emitter {
                 let mut reg_idx = 0usize;
                 for (_, av) in &args {
                     let w = layout.val_words.get(av).copied().unwrap_or(0);
-                    if w > 0 {
-                        let base = layout.val_offs[av];
-                        for k in 0..w {
-                            self.emit_load_rbp_neg_argreg(base - k * 8, reg_idx);
-                            reg_idx += 1;
-                        }
+                    for k in 0..w {
+                        self.emit_load_val_word_argreg(&layout, *av, k, reg_idx);
+                        reg_idx += 1;
                     }
                 }
                 let j_tco = self.emit_jmp_placeholder();
                 self.patch_rel32(j_tco, param_store_start);
             } else {
-                self.emit_full_ssa_term(bb, ssa, &layout, memo_ptr, &mut branch_patches)?;
+                self.emit_full_ssa_term(
+                    bb,
+                    ssa,
+                    &layout,
+                    memo_ptr,
+                    fused_cmp,
+                    &mut branch_patches,
+                )?;
             }
         }
 
@@ -502,6 +671,7 @@ impl X86Emitter {
         ssa: &SsaFn,
         layout: &X86FullSsaLayout,
         memo_ptr: Option<u64>,
+        fused_cmp: Option<(BinOp, ValueId, ValueId, bool)>,
         branch_patches: &mut Vec<(usize, BlockId)>,
     ) -> Result<(), String> {
         match bb.term {
@@ -517,24 +687,43 @@ impl X86Emitter {
             } => {
                 let has_then_phi = !ssa.blocks[then_bb].phis.is_empty();
                 let has_else_phi = !ssa.blocks[else_bb].phis.is_empty();
-                self.emit_load_val_word_rax(layout, cond, 0);
+                let j_else = if let Some((op, lhs, rhs, signed)) = fused_cmp {
+                    self.emit_load_val_word_rax(layout, lhs, 0);
+                    if let Some(&c) = layout.const_ints.get(&rhs) {
+                        if let Ok(imm32) = i32::try_from(c) {
+                            self.emit_cmp_rax_imm32(imm32);
+                        } else {
+                            self.emit_load_val_word_rcx(layout, rhs, 0);
+                            self.emit(&[0x48, 0x39, 0xc8]); // CMP RAX, RCX
+                        }
+                    } else {
+                        self.emit_load_val_word_rcx(layout, rhs, 0);
+                        self.emit(&[0x48, 0x39, 0xc8]); // CMP RAX, RCX
+                    }
+                    let inv_jcc = x86_jcc_true(op, signed) ^ 1;
+                    self.emit(&[0x0f, inv_jcc]);
+                    let p = self.code.len();
+                    self.emit_i32(0);
+                    p
+                } else {
+                    self.emit_load_val_word_rax(layout, cond, 0);
+                    self.emit_je_zero_placeholder()
+                };
                 if !has_then_phi && !has_else_phi {
-                    let j_else = self.emit_je_zero_placeholder();
                     branch_patches.push((j_else, else_bb));
                     let j_then = self.emit_jmp_placeholder();
                     branch_patches.push((j_then, then_bb));
                 } else {
-                    let j_to_else = self.emit_je_zero_placeholder();
                     let saved_cache = self.reg_cache.clone();
                     self.emit_phi_moves(bb.id, then_bb, ssa, layout);
                     let j_then = self.emit_jmp_placeholder();
                     branch_patches.push((j_then, then_bb));
                     let else_tramp = self.code.len();
-                    self.patch_rel32(j_to_else, else_tramp);
+                    self.patch_rel32(j_else, else_tramp);
                     self.reg_cache = saved_cache;
                     self.emit_phi_moves(bb.id, else_bb, ssa, layout);
-                    let j_else = self.emit_jmp_placeholder();
-                    branch_patches.push((j_else, else_bb));
+                    let j_else2 = self.emit_jmp_placeholder();
+                    branch_patches.push((j_else2, else_bb));
                 }
             }
             Terminator::Return(val) => {
@@ -548,12 +737,10 @@ impl X86Emitter {
                     }
                     if w == 0 {
                         self.emit_imm64_rax(0);
-                    } else if let Some(&base) = layout.val_offs.get(&rv) {
-                        for k in 0..w {
-                            self.emit_load_rbp_neg_retreg(base - k * 8, k);
-                        }
                     } else {
-                        self.emit_imm64_rax(0);
+                        for k in 0..w {
+                            self.emit_load_val_word_retreg(layout, rv, k, k);
+                        }
                     }
                 } else {
                     self.emit_imm64_rax(0);
@@ -866,6 +1053,45 @@ impl X86Emitter {
                 let is_fp = lty == SsaType::F64 || rty == SsaType::F64 || inst.ty == SsaType::F64;
                 let signed = lty == SsaType::I64 || rty == SsaType::I64 || inst.ty == SsaType::I64;
 
+                // Fast immediate path for i32 integer Add/Sub/Cmp (`i + 1`, `b - 0x30`, `ch == 0x22`)
+                if !is_fp {
+                    let lc = layout.const_ints.get(lhs).copied();
+                    let rc = layout.const_ints.get(rhs).copied();
+                    match (op, lc, rc) {
+                        (BinOp::Add | BinOp::WrapAdd, _, Some(c)) if i32::try_from(c).is_ok() => {
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            self.emit_add_rax_imm32(c as i32);
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Add | BinOp::WrapAdd, Some(c), _) if i32::try_from(c).is_ok() => {
+                            self.emit_load_val_word_rax(layout, *rhs, 0);
+                            self.emit_add_rax_imm32(c as i32);
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Sub | BinOp::WrapSub, _, Some(c)) if i32::try_from(c).is_ok() => {
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            self.emit_sub_rax_imm32(c as i32);
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (
+                            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                            _,
+                            Some(c),
+                        ) if i32::try_from(c).is_ok() => {
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            self.emit_cmp_rax_imm32(c as i32);
+                            let cc = x86_jcc_true(*op, signed) + 0x10; // Jcc 0x8x -> SETcc 0x9x
+                            self.emit(&[0x0f, cc, 0xc0, 0x48, 0x0f, 0xb6, 0xc0]);
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+
                 self.emit_load_val_word_rax(layout, *lhs, 0);
                 self.emit_load_val_word_rcx(layout, *rhs, 0);
 
@@ -1045,27 +1271,21 @@ impl X86Emitter {
                             "`x86_64-fast` call `{callee}` exceeds 6 flattened argument registers"
                         ));
                     }
-                    if w > 0 {
-                        let base = layout.val_offs[av];
-                        for k in 0..w {
-                            self.emit_load_rbp_neg_argreg(base - k * 8, reg_idx);
-                            reg_idx += 1;
-                        }
+                    for k in 0..w {
+                        self.emit_load_val_word_argreg(layout, *av, k, reg_idx);
+                        reg_idx += 1;
                     }
                 }
                 self.emit(&[0xe8]);
                 let p = self.code.len();
                 self.emit_i32(0);
                 self.call_patches.push((p, callee.clone()));
-                if ret_w > 0 {
+                if ret_w == 1 {
+                    self.emit_store_val_word_rax(layout, inst.id, 0);
+                } else if ret_w > 1 {
                     if let Some(&base) = layout.val_offs.get(&inst.id) {
                         for k in 0..ret_w {
                             self.emit_store_rbp_neg_retreg(base - k * 8, k);
-                            if ret_w == 1 && k == 0 {
-                                if let Some(preg) = self.reg_cache.pin_on_def(inst.id) {
-                                    self.emit_mov_rr(preg, 0);
-                                }
-                            }
                         }
                     }
                 }
@@ -1242,8 +1462,8 @@ impl X86Emitter {
                 } else {
                     self.emit(&[0x31, 0xd2]); // XOR EDX, EDX
                 }
-                self.emit_load_rbp_neg_argreg(layout.val_offs[start], 0); // RDI = start
-                self.emit_load_rbp_neg_argreg(layout.val_offs[end], 1); // RSI = end
+                self.emit_load_val_word_argreg(layout, *start, 0, 0); // RDI = start
+                self.emit_load_val_word_argreg(layout, *end, 0, 1); // RSI = end
                 self.emit(&[0xe8]);
                 let p = self.code.len();
                 self.emit_i32(0);
@@ -1399,20 +1619,7 @@ impl X86Emitter {
                 if gi >= 6 {
                     return Err(format!("`x86_64` JIT call `{callee}` exceeds 6 int args"));
                 }
-                if let Some(&base) = layout.val_offs.get(&av) {
-                    self.emit_load_rbp_neg_argreg(base, gi);
-                } else {
-                    // Materialize dummy 0 for zero-width (Unit) argument
-                    match gi {
-                        0 => self.emit(&[0x31, 0xff]),
-                        1 => self.emit(&[0x31, 0xf6]),
-                        2 => self.emit(&[0x31, 0xd2]),
-                        3 => self.emit(&[0x31, 0xc9]),
-                        4 => self.emit(&[0x45, 0x31, 0xc0]),
-                        5 => self.emit(&[0x45, 0x31, 0xc9]),
-                        _ => unreachable!(),
-                    }
-                }
+                self.emit_load_val_word_argreg(layout, av, 0, gi);
                 gi += 1;
             }
         }

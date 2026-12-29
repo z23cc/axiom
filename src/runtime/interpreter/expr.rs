@@ -1,0 +1,625 @@
+use super::*;
+
+impl<'a> Interpreter<'a> {
+    pub(super) fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        self.tick()?;
+        match expr {
+            Expr::IntLit(v, _) => {
+                if *v >= 0 && *v <= u64::MAX as i128 {
+                    Ok(Value::U64(*v as u64))
+                } else {
+                    Ok(Value::I64(*v as i64))
+                }
+            }
+            Expr::FloatLit(bits, _) => Ok(Value::F64(f64::from_bits(*bits))),
+            Expr::BoolLit(b, _) => Ok(Value::Bool(*b)),
+            Expr::StrLit(s, _) => Ok(Value::Str(s.clone())),
+            Expr::UnitLit(_) => Ok(Value::Unit),
+            Expr::Hole { name, .. } => Err(RuntimeFault::RuntimeError(format!(
+                "cannot execute incomplete typed hole `?{}`",
+                name.as_deref().unwrap_or("")
+            ))),
+            Expr::Var(n, _) => env
+                .get(n)
+                .cloned()
+                .or_else(|| self.fns.contains_key(n).then(|| Value::FnRef(n.clone())))
+                .ok_or_else(|| RuntimeFault::RuntimeError(format!("unknown var '{}'", n))),
+            Expr::Old(inner, _) => {
+                let mut oe = old_env.cloned().unwrap_or_else(|| env.clone());
+                let saved_tables = self.world.tables.clone();
+                if let Some(ot) = old_tables {
+                    self.world.tables = ot.clone();
+                }
+                let res = self.eval_expr(inner, &mut oe, old_env, old_tables);
+                self.world.tables = saved_tables;
+                res
+            }
+            Expr::Unary {
+                op, expr: inner, ..
+            } => {
+                let v = self.eval_expr(inner, env, old_env, old_tables)?;
+                match op {
+                    UnaryOp::Not => Ok(Value::Bool(!v.as_bool().unwrap_or(false))),
+                    UnaryOp::Neg => match v {
+                        Value::F64(f) => Ok(Value::F64(-f)),
+                        _ => {
+                            let n = v.as_i128().unwrap_or(0);
+                            Ok(Value::I64((-n) as i64))
+                        }
+                    },
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                self.eval_binary(*op, lhs, rhs, expr, env, old_env, old_tables)
+            }
+            Expr::FieldAccess {
+                expr: inner, field, ..
+            } => {
+                let base = self.eval_expr(inner, env, old_env, old_tables)?;
+                match base {
+                    Value::Struct(_, fs) | Value::Variant(_, _, fs) => {
+                        fs.get(field).cloned().ok_or_else(|| {
+                            RuntimeFault::RuntimeError(format!("missing field '{}'", field))
+                        })
+                    }
+                    _ => Err(RuntimeFault::RuntimeError(format!(
+                        "cannot read field '{}' on {}",
+                        field,
+                        base.display()
+                    ))),
+                }
+            }
+            Expr::TableIndex { table, key, .. } => {
+                self.eval_table_index(table, key, env, old_env, old_tables)
+            }
+            Expr::StructLit { name, fields, .. } => {
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    let v = self.eval_expr(v, env, old_env, old_tables)?;
+                    let ty = self.types.field(name, k).cloned();
+                    map.insert(k.clone(), self.conform_opt(v, ty.as_ref()));
+                }
+                Ok(Value::Struct(name.clone(), map))
+            }
+            Expr::VariantLit {
+                typestate,
+                variant,
+                fields,
+                ..
+            } => {
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    let v = self.eval_expr(v, env, old_env, old_tables)?;
+                    let ty = self.types.variant_field(typestate, variant, k).cloned();
+                    map.insert(k.clone(), self.conform_opt(v, ty.as_ref()));
+                }
+                Ok(Value::Variant(typestate.clone(), variant.clone(), map))
+            }
+            Expr::Call { callee, args, .. } => {
+                self.eval_call(callee, args, env, old_env, old_tables)
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => self.eval_method_call(receiver, method, args, env, old_env, old_tables),
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let recv_val = self.eval_expr(receiver, env, old_env, old_tables)?;
+                let tmp_name = format!("__ax_recv_expr_{}__", env.len());
+                let saved = env.insert(tmp_name.clone(), recv_val);
+                let res = self.eval_method_call(&tmp_name, method, args, env, old_env, old_tables);
+                let updated = env.remove(&tmp_name);
+                if let Some(prev) = saved {
+                    env.insert(tmp_name, prev);
+                }
+                if res.is_ok() {
+                    if let (Some((root, fields)), Some(new_val)) =
+                        (extract_mut_target(receiver), updated)
+                    {
+                        write_back_mut_target(env, &root, &fields, new_val);
+                    }
+                }
+                res
+            }
+            Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
+                self.eval_expr(inner, env, old_env, old_tables)
+            }
+            Expr::TierRpc { body, .. } => match self.exec_block(body, env)? {
+                ControlFlow::Normal(v) | ControlFlow::Return(v) => Ok(v),
+            },
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.eval_match(scrutinee, arms, env, old_env, old_tables),
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                let c = self.eval_expr(cond, env, old_env, old_tables)?;
+                let (blk, other) = if c.as_bool() == Some(true) {
+                    (then_blk, else_blk)
+                } else {
+                    (else_blk, then_blk)
+                };
+                match self.exec_block(blk, env)? {
+                    ControlFlow::Normal(v) => Ok(self.join_if(v, other, env)),
+                    ControlFlow::Return(v) => Err(RuntimeFault::ReturnFromExpr(Box::new(v))),
+                }
+            }
+            Expr::Handle {
+                body, effect, arms, ..
+            } => {
+                self.handlers.push((effect.clone(), arms.clone()));
+                let res = self.eval_expr(body, env, old_env, old_tables);
+                self.handlers.pop();
+                res
+            }
+            Expr::Closure { params, body, .. } => {
+                Ok(Value::ClosureVal(params.clone(), body.clone(), env.clone()))
+            }
+            Expr::Comptime { expr: inner, .. } => {
+                self.eval_own_body(inner, env, old_env, old_tables)
+            }
+            Expr::Try { expr: inner, .. } => self.eval_expr(inner, env, old_env, old_tables),
+            Expr::FormatStr { parts, .. } => self.eval_format_str(parts, env, old_env, old_tables),
+            Expr::VecLit { elems, .. } => self.eval_vec_lit(elems, env, old_env, old_tables),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_table_index(
+        &mut self,
+        table: &str,
+        key: &Expr,
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        let kv = self.eval_expr(key, env, old_env, old_tables)?;
+        if let Some(bval) = env.get(table).cloned() {
+            return match bval {
+                Value::VecHandle(vid) => {
+                    let idx = kv.as_i128().unwrap_or(0) as usize;
+                    let v =
+                        self.world.vecs.get(vid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Vec handle".into())
+                        })?;
+                    let val = *v.get(idx).ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!(
+                            "Vec index {} out of bounds (len={})",
+                            idx,
+                            v.len()
+                        ))
+                    })?;
+                    Ok(Value::U64(val))
+                }
+                Value::VecF64Handle(vid) => {
+                    let idx = kv.as_i128().unwrap_or(0) as usize;
+                    let v = self.world.vec_f64s.get(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<f64> handle".into())
+                    })?;
+                    let val = *v.get(idx).ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!(
+                            "Vec<f64> index {} out of bounds (len={})",
+                            idx,
+                            v.len()
+                        ))
+                    })?;
+                    Ok(Value::F64(val))
+                }
+                Value::VecStrHandle(vid) => {
+                    let idx = kv.as_i128().unwrap_or(0) as usize;
+                    let v = self.world.vec_strs.get(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<str> handle".into())
+                    })?;
+                    let val = v.get(idx).cloned().ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!(
+                            "Vec<str> index {} out of bounds (len={})",
+                            idx,
+                            v.len()
+                        ))
+                    })?;
+                    Ok(Value::Str(val))
+                }
+                Value::VecStructHandle(vid) => {
+                    let idx = kv.as_i128().unwrap_or(0) as usize;
+                    let v = self.world.vec_structs.get(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<struct> handle".into())
+                    })?;
+                    let val = v.get(idx).cloned().ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!(
+                            "Vec<struct> index {} out of bounds (len={})",
+                            idx,
+                            v.len()
+                        ))
+                    })?;
+                    Ok(val)
+                }
+                Value::MapHandle(mid) => {
+                    let k = kv.as_i128().unwrap_or(0) as u64;
+                    let m =
+                        self.world.maps.get(mid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Map handle".into())
+                        })?;
+                    Ok(self.world.element(Container::Map(mid), m.get(&k).cloned()))
+                }
+                Value::StrMapHandle(mid) => {
+                    let k = match kv {
+                        Value::Str(s) => s,
+                        o => o.display(),
+                    };
+                    let m = self.world.smaps.get(mid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Map<str,V> handle".into())
+                    })?;
+                    Ok(self
+                        .world
+                        .element(Container::StrMap(mid), m.get(&k).cloned()))
+                }
+                other => Err(RuntimeFault::RuntimeError(format!(
+                    "cannot index {}",
+                    other.display()
+                ))),
+            };
+        }
+        let idx = kv.row_index()?;
+        let row = self
+            .world
+            .tables
+            .get(table)
+            .and_then(|rows| rows.get(idx))
+            .cloned()
+            .ok_or_else(|| {
+                RuntimeFault::RuntimeError(format!("table '{}' missing key {}", table, idx))
+            })?;
+        Ok(Value::Struct(table.to_string(), row))
+    }
+
+    #[inline(never)]
+    fn eval_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        let sv = self.eval_expr(scrutinee, env, old_env, old_tables)?;
+        for arm in arms {
+            let mut arm_env = env.clone();
+            let mut bound_name: Option<String> = None;
+            let matched = match (&arm.pattern, &sv) {
+                (Pattern::Wildcard, _) => true,
+                (Pattern::Bind(b), _) => {
+                    arm_env.insert(b.clone(), sv.clone());
+                    bound_name = Some(b.clone());
+                    true
+                }
+                (Pattern::Bool(b), Value::Bool(vb)) => b == vb,
+                (Pattern::Int(n), _) => sv.as_i128() == Some(*n),
+                (
+                    Pattern::Variant {
+                        typestate,
+                        variant,
+                        bind,
+                    },
+                    Value::Variant(st, svar, _),
+                ) if (typestate == st || typestate.split('<').next() == st.split('<').next())
+                    && variant == svar =>
+                {
+                    if let Some(b) = bind {
+                        arm_env.insert(b.clone(), sv.clone());
+                        bound_name = Some(b.clone());
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if matched {
+                let sync_outer = |env: &mut BTreeMap<String, Value>,
+                                  arm_env: &BTreeMap<String, Value>,
+                                  bound: &Option<String>| {
+                    for (k, v) in env.iter_mut() {
+                        if bound.as_deref() != Some(k.as_str()) {
+                            if let Some(updated) = arm_env.get(k) {
+                                *v = updated.clone();
+                            }
+                        }
+                    }
+                };
+                if let Some(ref g) = arm.guard {
+                    let gv = self.eval_expr(g, &mut arm_env, old_env, old_tables);
+                    sync_outer(env, &arm_env, &bound_name);
+                    if gv?.as_bool() != Some(true) {
+                        continue;
+                    }
+                }
+                let res = self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
+                sync_outer(env, &arm_env, &bound_name);
+                return res.map(|v| self.join_match(v, scrutinee, arms, env));
+            }
+        }
+        Err(RuntimeFault::RuntimeError("non-exhaustive match".into()))
+    }
+
+    #[inline(never)]
+    fn eval_format_str(
+        &mut self,
+        parts: &[FormatPart],
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        let mut out = String::new();
+        for p in parts {
+            match p {
+                FormatPart::Lit(s) => out.push_str(s),
+                FormatPart::Expr(pe) => {
+                    let v = self.eval_expr(pe, env, old_env, old_tables)?;
+                    match v {
+                        Value::Str(s) => out.push_str(&s),
+                        Value::F64(f) => out.push_str(&format!("{}", f)),
+                        other => out.push_str(&other.display()),
+                    }
+                }
+            }
+        }
+        Ok(Value::Str(out))
+    }
+
+    #[inline(never)]
+    fn eval_vec_lit(
+        &mut self,
+        elems: &[Expr],
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        let mut vals = Vec::with_capacity(elems.len());
+        for el in elems {
+            vals.push(self.eval_expr(el, env, old_env, old_tables)?);
+        }
+        match vals.first() {
+            Some(Value::F64(_)) => {
+                let id = self.world.vec_f64s.len();
+                self.world.vec_f64s.push(
+                    vals.into_iter()
+                        .map(|v| v.as_f64().unwrap_or(0.0))
+                        .collect(),
+                );
+                Ok(Value::VecF64Handle(id))
+            }
+            Some(Value::Str(_)) => {
+                let id = self.world.vec_strs.len();
+                self.world.vec_strs.push(
+                    vals.into_iter()
+                        .map(|v| match v {
+                            Value::Str(s) => s,
+                            o => o.display(),
+                        })
+                        .collect(),
+                );
+                Ok(Value::VecStrHandle(id))
+            }
+            Some(Value::Struct(_, _)) | Some(Value::Variant(_, _, _)) => {
+                let id = self.world.vec_structs.len();
+                self.world.vec_structs.push(vals);
+                Ok(Value::VecStructHandle(id))
+            }
+            _ => {
+                let id = self.world.vecs.len();
+                self.world.vecs.push(
+                    vals.into_iter()
+                        .map(|v| v.as_i128().unwrap_or(0) as u64)
+                        .collect(),
+                );
+                Ok(Value::VecHandle(id))
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        expr: &Expr,
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        if op == BinOp::And {
+            let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+            if l.as_bool() == Some(false) {
+                return Ok(Value::Bool(false));
+            }
+            return self.eval_expr(rhs, env, old_env, old_tables);
+        }
+        if op == BinOp::Or {
+            let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+            if l.as_bool() == Some(true) {
+                return Ok(Value::Bool(true));
+            }
+            return self.eval_expr(rhs, env, old_env, old_tables);
+        }
+        let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+        let r = self.eval_expr(rhs, env, old_env, old_tables)?;
+        let is_float = matches!(l, Value::F64(_)) || matches!(r, Value::F64(_));
+        if is_float {
+            let lf = l.as_f64().unwrap_or(0.0);
+            let rf = r.as_f64().unwrap_or(0.0);
+            return match op {
+                BinOp::Eq => Ok(Value::Bool((lf - rf).abs() < 1e-12)),
+                BinOp::Ne => Ok(Value::Bool((lf - rf).abs() >= 1e-12)),
+                BinOp::Lt => Ok(Value::Bool(lf < rf)),
+                BinOp::Le => Ok(Value::Bool(lf <= rf)),
+                BinOp::Gt => Ok(Value::Bool(lf > rf)),
+                BinOp::Ge => Ok(Value::Bool(lf >= rf)),
+                BinOp::Add => Ok(Value::F64(lf + rf)),
+                BinOp::Sub => Ok(Value::F64(lf - rf)),
+                BinOp::Mul => Ok(Value::F64(lf * rf)),
+                BinOp::Div => Ok(Value::F64(lf / rf)),
+                BinOp::Mod => Ok(Value::F64(lf % rf)),
+                _ => Err(RuntimeFault::RuntimeError(format!(
+                    "unsupported float op {}",
+                    op.as_str()
+                ))),
+            };
+        }
+        let (l, r) = same_int_ty(l, r);
+        match op {
+            BinOp::Eq => Ok(Value::Bool(values_eq(&l, &r))),
+            BinOp::Ne => Ok(Value::Bool(!values_eq(&l, &r))),
+            BinOp::Lt => Ok(Value::Bool(l.as_i128() < r.as_i128())),
+            BinOp::Le => Ok(Value::Bool(l.as_i128() <= r.as_i128())),
+            BinOp::Gt => Ok(Value::Bool(l.as_i128() > r.as_i128())),
+            BinOp::Ge => Ok(Value::Bool(l.as_i128() >= r.as_i128())),
+            BinOp::Add => eval_arith_add(&l, &r, &fmt::format_expr(expr)),
+            BinOp::Sub => eval_arith_sub(&l, &r, &fmt::format_expr(expr)),
+            BinOp::Mul => eval_arith_mul(&l, &r, &fmt::format_expr(expr)),
+            BinOp::WrapAdd => {
+                let is_i64 = matches!(l, Value::I64(_)) || matches!(r, Value::I64(_));
+                if is_i64 {
+                    Ok(Value::I64(
+                        (l.as_i128().unwrap_or(0) as i64)
+                            .wrapping_add(r.as_i128().unwrap_or(0) as i64),
+                    ))
+                } else {
+                    Ok(Value::U64(
+                        (l.as_i128().unwrap_or(0) as u64)
+                            .wrapping_add(r.as_i128().unwrap_or(0) as u64),
+                    ))
+                }
+            }
+            BinOp::WrapSub => {
+                let is_i64 = matches!(l, Value::I64(_)) || matches!(r, Value::I64(_));
+                if is_i64 {
+                    Ok(Value::I64(
+                        (l.as_i128().unwrap_or(0) as i64)
+                            .wrapping_sub(r.as_i128().unwrap_or(0) as i64),
+                    ))
+                } else {
+                    Ok(Value::U64(
+                        (l.as_i128().unwrap_or(0) as u64)
+                            .wrapping_sub(r.as_i128().unwrap_or(0) as u64),
+                    ))
+                }
+            }
+            BinOp::WrapMul => {
+                let is_i64 = matches!(l, Value::I64(_)) || matches!(r, Value::I64(_));
+                if is_i64 {
+                    Ok(Value::I64(
+                        (l.as_i128().unwrap_or(0) as i64)
+                            .wrapping_mul(r.as_i128().unwrap_or(0) as i64),
+                    ))
+                } else {
+                    Ok(Value::U64(
+                        (l.as_i128().unwrap_or(0) as u64)
+                            .wrapping_mul(r.as_i128().unwrap_or(0) as u64),
+                    ))
+                }
+            }
+            BinOp::Div => eval_arith_div(&l, &r, &fmt::format_expr(expr)),
+            BinOp::Mod => eval_arith_mod(&l, &r, &fmt::format_expr(expr)),
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                Ok(eval_bitwise(op, &l, &r))
+            }
+            BinOp::And | BinOp::Or => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn eval_call(
+        &mut self,
+        callee: &str,
+        args: &[CallArg],
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        if (callee == "secret" || callee == "taint") && args.len() == 1 {
+            return self.eval_expr(&args[0].expr, env, old_env, old_tables);
+        }
+        if let Some(Value::ClosureVal(cparams, cbody, captured)) = env.get(callee).cloned() {
+            let mut eval_args = Vec::with_capacity(args.len());
+            for a in args {
+                eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+            }
+            let mut cenv = captured;
+            for (p, v) in cparams.into_iter().zip(eval_args) {
+                cenv.insert(p, v);
+            }
+            return self.eval_own_body(&cbody, &mut cenv, old_env, old_tables);
+        }
+        if callee == "assert" && args.len() == 1 {
+            let v = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
+            if v.as_bool() != Some(true) {
+                return Err(RuntimeFault::AssertionFailed(fmt::format_expr(
+                    &args[0].expr,
+                )));
+            }
+            return Ok(Value::Unit);
+        }
+        if callee == "assert_eq" && args.len() == 2 {
+            let a = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
+            let b = self.eval_expr(&args[1].expr, env, old_env, old_tables)?;
+            if !values_eq(&a, &b) {
+                return Err(RuntimeFault::AssertionFailed(format!(
+                    "assert_eq failed: left = {}, right = {}",
+                    a.display(),
+                    b.display()
+                )));
+            }
+            return Ok(Value::Unit);
+        }
+        let mut evaluated = Vec::with_capacity(args.len());
+        let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
+        for (idx, a) in args.iter().enumerate() {
+            evaluated.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+            if a.mode == ParamMode::Mut {
+                if let Some((root, fields)) = extract_mut_target(&a.expr) {
+                    mut_targets.push((idx, root, fields));
+                }
+            }
+        }
+        let extern_ret_ty = self
+            .types
+            .extern_fn(callee)
+            .filter(|ef| ef.trusted_stdlib || !self.fns.contains_key(callee))
+            .map(|ef| ef.ret_ty.clone());
+        if let Some(ret_ty) = extern_ret_ty {
+            if let Some(res) = crate::stdlib::call_extern_runtime(
+                callee,
+                &evaluated,
+                self.module,
+                &mut self.world,
+                &mut self.resources,
+            ) {
+                return res.map(|v| self.conform(v, &ret_ty));
+            }
+        }
+        if !self.fns.contains_key(callee) && (callee == "labs" || callee == "abs") {
+            let v = evaluated.first().and_then(|x| x.as_i128()).unwrap_or(0);
+            return Ok(Value::I64(v.unsigned_abs() as i64));
+        }
+        let res = self.call_fn(callee, &mut evaluated)?;
+        for (idx, root, fields) in mut_targets {
+            write_back_mut_target(env, &root, &fields, evaluated[idx].clone());
+        }
+        Ok(res)
+    }
+}

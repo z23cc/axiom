@@ -217,3 +217,135 @@ WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
         );
     }
 }
+
+#[test]
+fn wasm_linear_memory_str_ops_vec_and_payload_enum_match_run_in_v8() {
+    let src = r#"module wasm_rich_mem
+
+struct Pair { x: u64, y: u64 }
+
+impl Pair {
+    fn sum(self) -> u64 { self.x + self.y }
+    fn bump(mut self, d: u64) { self.x = self.x + d; }
+}
+
+enum ExprVal {
+    Zero,
+    Lit { val: u64 },
+    PairVal { p: Pair },
+}
+
+fn eval_val(v: ExprVal) -> u64 {
+    match v {
+        ExprVal.Zero => 0,
+        ExprVal.Lit(l) => l.val * 2,
+        ExprVal.PairVal(pv) => pv.p.sum(),
+    }
+}
+
+fn test_str_and_json() -> u64 {
+    let doc: str = "{\"host\":\"edge\",\"port\":8080,\"ok\":true}";
+    let port: u64 = sanitize(Json.get_u64(doc, "port"));
+    let host: str = sanitize(Json.get_str(doc, "host"));
+    let full: str = Str.concat(host, "-wasm");
+    let eq_ok: u64 = if Str.eq(full, "edge-wasm") { 100 } else { 0 };
+    let sl: str = Str.slice(full, 5, 9);
+    let sl_ok: u64 = if Str.eq(sl, "wasm") && Str.starts_with(full, "edge") && Str.ends_with(full, "wasm") {
+        10
+    } else {
+        0
+    };
+    port + eq_ok + sl_ok
+}
+
+fn test_vec_growth_and_ops(n: u64) -> u64 {
+    let mut v: Vec = Vec.new();
+    let mut i: u64 = 1;
+    while i <= n {
+        v.push(i * 10);
+        i = i + 1;
+    }
+    v.set(0, 100);
+    let popped: u64 = v.pop();
+    v.sum() + v.len() + v.get(1) + popped
+}
+
+fn test_enum_match_and_mut_method(x: u64) -> u64 {
+    let mut p = Pair { x: x, y: 7 };
+    p.bump(3);
+    let e0 = ExprVal.Zero;
+    let r0 = eval_val(e0);
+    let e1 = ExprVal.Lit { val: 15 };
+    let r1 = eval_val(e1);
+    let e2 = ExprVal.PairVal { p: p };
+    let r2 = eval_val(e2);
+    r0 + r1 + r2
+}
+"#;
+    let m = parse_module(src).unwrap();
+    let check = crate::check::check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+
+    let res = emit_wasm_module(&m, &BTreeMap::new()).unwrap();
+    assert!(
+        res.ssa_compiled_fns >= 7,
+        "expected exported fns + internal helpers (Json/Pair/eval_val) to compile via SSA, got ssa={} exported={:?}",
+        res.ssa_compiled_fns,
+        res.exported_fns
+    );
+    assert!(
+        res.exported_fns.contains(&"test_str_and_json".to_string())
+            && res
+                .exported_fns
+                .contains(&"test_vec_growth_and_ops".to_string())
+            && res
+                .exported_fns
+                .contains(&"test_enum_match_and_mut_method".to_string()),
+        "expected all 3 scalar entrypoints exported, got {:?}",
+        res.exported_fns
+    );
+
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let dir = std::env::temp_dir().join(format!("axiom-wasm-rich-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm_path = dir.join("rich.wasm");
+        std::fs::write(&wasm_path, &res.bytes).unwrap();
+        let js = format!(
+            r#"const fs = require('fs');
+const bytes = fs.readFileSync({:?});
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
+  const e = instance.exports;
+  console.log(
+    e.test_str_and_json().toString(),
+    e.test_vec_growth_and_ops(12n).toString(),
+    e.test_enum_match_and_mut_method(10n).toString()
+  );
+}});"#,
+            wasm_path.to_str().unwrap()
+        );
+        let out = std::process::Command::new("node")
+            .args(["-e", &js])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "V8 WebAssembly rich linear memory exec failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // test_str_and_json: 8080 + 100 + 10 = 8190
+        // test_vec_growth_and_ops(12): [100,20,30,40,50,60,70,80,90,100,110], popped=120
+        //   sum = 100 + (20+30+...+110 = 650) = 750; len=11; get(1)=20; popped=120 => 901
+        // test_enum_match_and_mut_method(10): 0 + 30 + (10+3+7) = 50
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "8190 901 50",
+            "unexpected live WASM results for Str/Json, Vec, and Enum/Match"
+        );
+    }
+}

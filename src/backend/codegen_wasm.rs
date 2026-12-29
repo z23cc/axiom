@@ -12,6 +12,11 @@ use crate::backend::layout::NativeTypeLayout;
 use crate::opt::ssa::{SsaFn, SsaLowering, SsaOp, SsaType, Terminator, ValueId};
 use std::collections::BTreeMap;
 
+mod linear_mem;
+use linear_mem::{
+    collect_reachable_internal_helpers, emit_wasm_body_from_full_ssa, wasm_param_val_ty,
+};
+
 const VAL_I32: u8 = 0x7F;
 const VAL_I64: u8 = 0x7E;
 const VAL_F64: u8 = 0x7C;
@@ -69,7 +74,7 @@ pub fn emit_wasm_module(
     let mut m_spec = m_in.clone();
     let _ = crate::mono::specialize_module(&mut m_spec);
     let m = &m_spec;
-    let fns: Vec<&FnDef> = m
+    let exported_candidates: Vec<&FnDef> = m
         .items
         .iter()
         .filter_map(|it| match it {
@@ -78,128 +83,178 @@ pub fn emit_wasm_module(
         })
         .collect();
 
-    if fns.is_empty() {
+    if exported_candidates.is_empty() {
         return Err("no WebAssembly-compatible functions found in module".into());
     }
 
-    // Build deduplicated Type section:
-    // Type 0: (i32, i64, i64, i64) -> (i64)  [env.rpc_call]
-    // Type 1: () -> (i64)                    [env.clock_now]
-    // Type 2: (i64) -> ()                    [env.console_i64]
-    let mut types: Vec<(Vec<u8>, Vec<u8>)> = vec![
-        (vec![VAL_I32, VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64]),
-        (vec![], vec![VAL_I64]),
-        (vec![VAL_I64], vec![]),
-    ];
-
-    let mut fn_indices: BTreeMap<String, u32> = BTreeMap::new();
-    let mut fn_type_indices: Vec<u32> = Vec::new();
-    let mut fn_defs_map: BTreeMap<String, &FnDef> = BTreeMap::new();
-
-    for (i, f) in fns.iter().enumerate() {
-        let idx = (3 + i) as u32; // after 3 host imports
-        fn_indices.insert(f.name.clone(), idx);
-        fn_defs_map.insert(f.name.clone(), *f);
-
-        let params: Vec<u8> = f.params.iter().map(|p| wasm_val_ty(&p.ty)).collect();
-        let results = vec![wasm_val_ty(&f.ret_ty)];
-        let sig = (params, results);
-        let tidx = if let Some(pos) = types.iter().position(|t| t == &sig) {
-            pos as u32
-        } else {
-            let pos = types.len() as u32;
-            types.push(sig);
-            pos
-        };
-        fn_type_indices.push(tidx);
-    }
-
-    // Compile each function body (SSA-first: promoted scalar SSA, then Full-SSA with linear-memory
-    // bump allocator for structs/strings, falling back to AST only for `@client` RPC/unsupported forms)
+    // Reachable non-scalar helpers (e.g. `str`/`Vec`/struct/enum/`mut` internal helpers) are
+    // compiled as internal (non-exported) WASM functions when Full-SSA accepts them.
     let lowering = SsaLowering::new(m);
     let type_layout = NativeTypeLayout::from_module(m, "wasm").ok();
-    let mut mem_pool = WasmMemPool::default();
-    let mut code_bodies: Vec<Vec<u8>> = Vec::new();
-    let mut total_rpc_calls = 0usize;
-    let mut ssa_compiled_fns = 0usize;
-    let mut exported_fns = Vec::new();
+    let (candidate_helpers, lowered_cache) = if type_layout.is_some() {
+        collect_reachable_internal_helpers(m, &exported_candidates, &lowering)
+    } else {
+        (Vec::new(), BTreeMap::new())
+    };
+    let export_count = exported_candidates.len();
 
-    for f in &fns {
-        let has_rpc = block_has_tier_rpc(&f.body);
-        if !has_rpc {
-            if let Some(ssa_fn) = lowering.promoted_optimized(f) {
-                if let Some(body) = emit_wasm_body_from_ssa(f, &ssa_fn, &fn_indices, &fn_defs_map) {
-                    code_bodies.push(body);
-                    ssa_compiled_fns += 1;
-                    exported_fns.push(f.name.clone());
-                    continue;
-                }
+    // Try compiling with internal helpers first; if any helper uses host-only ops unsupported
+    // in WASM, cleanly retry with exported scalar functions only (never leaving dangling calls).
+    let (
+        types,
+        fn_type_indices,
+        code_bodies,
+        mem_pool,
+        total_rpc_calls,
+        ssa_compiled_fns,
+        exported_fns,
+    ) = 'compile: {
+        for include_helpers in [true, false] {
+            if include_helpers && candidate_helpers.is_empty() {
+                continue;
             }
-            if let Some(ref tl) = type_layout {
-                let mut par_counter = 0usize;
-                if let Ok((full_ssa, extra)) = lowering.lower_full(f, false, &mut par_counter) {
-                    if extra.is_empty() {
-                        if let Some(body) = emit_wasm_body_from_full_ssa(
-                            f,
-                            &full_ssa,
-                            tl,
-                            &fn_indices,
-                            &fn_defs_map,
-                            &mut mem_pool,
-                        ) {
-                            code_bodies.push(body);
-                            ssa_compiled_fns += 1;
-                            exported_fns.push(f.name.clone());
-                            continue;
+            let mut fns: Vec<&FnDef> = exported_candidates.clone();
+            if include_helpers {
+                fns.extend(candidate_helpers.iter().copied());
+            }
+
+            // Build deduplicated Type section:
+            // Type 0: (i32, i64, i64, i64) -> (i64)  [env.rpc_call]
+            // Type 1: () -> (i64)                    [env.clock_now]
+            // Type 2: (i64) -> ()                    [env.console_i64]
+            let mut types: Vec<(Vec<u8>, Vec<u8>)> = vec![
+                (vec![VAL_I32, VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64]),
+                (vec![], vec![VAL_I64]),
+                (vec![VAL_I64], vec![]),
+            ];
+
+            let mut fn_indices: BTreeMap<String, u32> = BTreeMap::new();
+            let mut fn_type_indices: Vec<u32> = Vec::new();
+            let mut fn_defs_map: BTreeMap<String, &FnDef> = BTreeMap::new();
+
+            for (i, f) in fns.iter().enumerate() {
+                let idx = (3 + i) as u32; // after 3 host imports
+                fn_indices.insert(f.name.clone(), idx);
+                fn_defs_map.insert(f.name.clone(), *f);
+
+                let params: Vec<u8> = f.params.iter().map(wasm_param_val_ty).collect();
+                let results = vec![wasm_val_ty(&f.ret_ty)];
+                let sig = (params, results);
+                let tidx = if let Some(pos) = types.iter().position(|t| t == &sig) {
+                    pos as u32
+                } else {
+                    let pos = types.len() as u32;
+                    types.push(sig);
+                    pos
+                };
+                fn_type_indices.push(tidx);
+            }
+
+            let mut mem_pool = WasmMemPool::default();
+            let mut code_bodies: Vec<Vec<u8>> = Vec::new();
+            let mut total_rpc_calls = 0usize;
+            let mut ssa_compiled_fns = 0usize;
+            let mut exported_fns = Vec::new();
+            let mut helpers_ok = true;
+
+            for (idx, f) in fns.iter().enumerate() {
+                let is_export = idx < export_count;
+                let has_rpc = block_has_tier_rpc(&f.body);
+                if !has_rpc {
+                    if is_export {
+                        if let Some(ssa_fn) = lowering.promoted_optimized(f) {
+                            if let Some(body) =
+                                emit_wasm_body_from_ssa(f, &ssa_fn, &fn_indices, &fn_defs_map)
+                            {
+                                code_bodies.push(body);
+                                ssa_compiled_fns += 1;
+                                exported_fns.push(f.name.clone());
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(ref tl) = type_layout {
+                        if let Some(full_ssa) = lowered_cache.get(&f.name) {
+                            if let Some(body) = emit_wasm_body_from_full_ssa(
+                                f,
+                                full_ssa,
+                                tl,
+                                &fn_indices,
+                                &fn_defs_map,
+                                &mut mem_pool,
+                            ) {
+                                code_bodies.push(body);
+                                ssa_compiled_fns += 1;
+                                if is_export {
+                                    exported_fns.push(f.name.clone());
+                                }
+                                continue;
+                            }
                         }
                     }
                 }
+                if !is_export {
+                    helpers_ok = false;
+                    break;
+                }
+                let mut fc = FnWasmCompiler {
+                    fn_name: f.name.clone(),
+                    fn_indices: &fn_indices,
+                    fn_defs: &fn_defs_map,
+                    rpc_bindings,
+                    locals: BTreeMap::new(),
+                    extra_local_types: Vec::new(),
+                    next_local: 0,
+                    rpc_site_counter: 0,
+                    rpc_calls_emitted: 0,
+                };
+                for p in &f.params {
+                    let lidx = fc.next_local;
+                    fc.next_local += 1;
+                    fc.locals
+                        .insert(p.name.clone(), (lidx, wasm_val_ty(&p.ty), p.ty.clone()));
+                }
+
+                let mut expr_bytes = Vec::new();
+                let terminated = fc.emit_block(&f.body, &mut expr_bytes)?;
+                if !terminated && f.body.tail.is_none() {
+                    if wasm_val_ty(&f.ret_ty) == VAL_I32 {
+                        expr_bytes.push(0x41); // i32.const 0
+                        write_i64_sleb(&mut expr_bytes, 0);
+                    } else {
+                        expr_bytes.push(0x42); // i64.const 0
+                        write_i64_sleb(&mut expr_bytes, 0);
+                    }
+                }
+                expr_bytes.push(0x0B); // end function
+
+                let mut body = Vec::new();
+                write_u32_leb(&mut body, fc.extra_local_types.len() as u32);
+                for lty in &fc.extra_local_types {
+                    write_u32_leb(&mut body, 1);
+                    body.push(*lty);
+                }
+                body.extend_from_slice(&expr_bytes);
+
+                code_bodies.push(body);
+                total_rpc_calls += fc.rpc_calls_emitted;
+                exported_fns.push(f.name.clone());
+            }
+
+            if helpers_ok {
+                break 'compile (
+                    types,
+                    fn_type_indices,
+                    code_bodies,
+                    mem_pool,
+                    total_rpc_calls,
+                    ssa_compiled_fns,
+                    exported_fns,
+                );
             }
         }
-        let mut fc = FnWasmCompiler {
-            fn_name: f.name.clone(),
-            fn_indices: &fn_indices,
-            fn_defs: &fn_defs_map,
-            rpc_bindings,
-            locals: BTreeMap::new(),
-            extra_local_types: Vec::new(),
-            next_local: 0,
-            rpc_site_counter: 0,
-            rpc_calls_emitted: 0,
-        };
-        for p in &f.params {
-            let idx = fc.next_local;
-            fc.next_local += 1;
-            fc.locals
-                .insert(p.name.clone(), (idx, wasm_val_ty(&p.ty), p.ty.clone()));
-        }
-
-        let mut expr_bytes = Vec::new();
-        let terminated = fc.emit_block(&f.body, &mut expr_bytes)?;
-        if !terminated && f.body.tail.is_none() {
-            if wasm_val_ty(&f.ret_ty) == VAL_I32 {
-                expr_bytes.push(0x41); // i32.const 0
-                write_i64_sleb(&mut expr_bytes, 0);
-            } else {
-                expr_bytes.push(0x42); // i64.const 0
-                write_i64_sleb(&mut expr_bytes, 0);
-            }
-        }
-        expr_bytes.push(0x0B); // end function
-
-        // Assemble function body: locals decl + expr bytes
-        let mut body = Vec::new();
-        write_u32_leb(&mut body, fc.extra_local_types.len() as u32);
-        for lty in &fc.extra_local_types {
-            write_u32_leb(&mut body, 1);
-            body.push(*lty);
-        }
-        body.extend_from_slice(&expr_bytes);
-
-        code_bodies.push(body);
-        total_rpc_calls += fc.rpc_calls_emitted;
-        exported_fns.push(f.name.clone());
-    }
+        unreachable!("export-only compilation pass always completes or returns Err")
+    };
 
     // Assemble complete Wasm 1.0 binary
     let mut wasm = Vec::new();
@@ -253,11 +308,11 @@ pub fn emit_wasm_module(
         write_section(&mut wasm, 6, &sec6);
     }
 
-    // Section 7: Export ("memory" + all compiled functions)
+    // Section 7: Export ("memory" + exported scalar functions only)
     let mut sec7 = Vec::new();
-    write_u32_leb(&mut sec7, (1 + fns.len()) as u32);
+    write_u32_leb(&mut sec7, (1 + export_count) as u32);
     write_export(&mut sec7, "memory", 0x02, 0);
-    for (i, f) in fns.iter().enumerate() {
+    for (i, f) in exported_candidates.iter().enumerate() {
         write_export(&mut sec7, &f.name, 0x00, (3 + i) as u32);
     }
     write_section(&mut wasm, 7, &sec7);
@@ -360,586 +415,6 @@ fn expr_has_tier_rpc(e: &Expr) -> bool {
         }
         _ => false,
     }
-}
-
-fn full_ssa_wasm_val_ty(ty: &SsaType) -> Option<u8> {
-    match ty {
-        SsaType::U64
-        | SsaType::I64
-        | SsaType::Unit
-        | SsaType::Str
-        | SsaType::Ptr(_)
-        | SsaType::Agg(_) => Some(VAL_I64),
-        SsaType::F64 => Some(VAL_F64),
-        SsaType::Bool => Some(VAL_I32),
-    }
-}
-
-/// Emit bump-allocation of `nbytes` bytes from global 0 (`$heap_ptr`) leaving an `i32` base
-/// pointer in `ptr_tmp_local` and on the value stack as `i64`.
-fn emit_wasm_bump_alloc(nbytes: u32, ptr_tmp_local: u32, out: &mut Vec<u8>) {
-    let aligned = (nbytes + 7) & !7;
-    out.push(0x23); // global.get 0 ($heap_ptr)
-    write_u32_leb(out, 0);
-    out.push(0x22); // local.tee ptr_tmp_local
-    write_u32_leb(out, ptr_tmp_local);
-    out.push(0x41); // i32.const aligned
-    write_i64_sleb(out, aligned as i64);
-    out.push(0x6A); // i32.add
-    out.push(0x24); // global.set 0
-    write_u32_leb(out, 0);
-    out.push(0x20); // local.get ptr_tmp_local
-    write_u32_leb(out, ptr_tmp_local);
-    out.push(0xAD); // i64.extend_i32_u
-}
-
-/// Compile a Full-SSA `SsaFn` using WebAssembly Linear Memory (static UTF-8 strings +
-/// `$heap_ptr` bump allocator for `Alloca`, `StructInit`, `FieldGet`, `FieldAddr`, `Load`, `Store`).
-fn emit_wasm_body_from_full_ssa(
-    f: &FnDef,
-    ssa: &SsaFn,
-    layout: &NativeTypeLayout,
-    fn_indices: &BTreeMap<String, u32>,
-    fn_defs: &BTreeMap<String, &FnDef>,
-    mem_pool: &mut WasmMemPool,
-) -> Option<Vec<u8>> {
-    if ssa.params.len() != f.params.len() {
-        return None;
-    }
-
-    let mut val_tys: BTreeMap<ValueId, SsaType> = BTreeMap::new();
-    let mut param_map: BTreeMap<ValueId, u32> = BTreeMap::new();
-    let mut needs_heap = false;
-
-    for (idx, (_, pty, pid)) in ssa.params.iter().enumerate() {
-        full_ssa_wasm_val_ty(pty)?;
-        val_tys.insert(*pid, pty.clone());
-        param_map.insert(*pid, idx as u32);
-    }
-
-    // Pass 1: Validate every instruction BEFORE mutating `mem_pool`.
-    for bb in &ssa.blocks {
-        for phi in &bb.phis {
-            full_ssa_wasm_val_ty(&phi.ty)?;
-            val_tys.insert(phi.id, phi.ty.clone());
-        }
-        for inst in &bb.insts {
-            full_ssa_wasm_val_ty(&inst.ty)?;
-            val_tys.insert(inst.id, inst.ty.clone());
-            match &inst.op {
-                SsaOp::Param(..)
-                | SsaOp::ConstInt(_)
-                | SsaOp::ConstFloat(_)
-                | SsaOp::ConstBool(_)
-                | SsaOp::ConstStr(_)
-                | SsaOp::ConstUnit
-                | SsaOp::Copy(_)
-                | SsaOp::Coerce { .. }
-                | SsaOp::IntToBool(_)
-                | SsaOp::ByteToBool(_)
-                | SsaOp::Select { .. }
-                | SsaOp::GlobalClockNow
-                | SsaOp::UnaryOp { .. } => {}
-                SsaOp::Alloca(ty) => {
-                    if layout.type_expr_word_width(ty) == 0 {
-                        return None;
-                    }
-                    needs_heap = true;
-                }
-                SsaOp::StructInit { name, .. } => {
-                    layout.struct_widths.get(name)?;
-                    needs_heap = true;
-                }
-                SsaOp::FieldGet {
-                    struct_name,
-                    field_idx,
-                    ..
-                }
-                | SsaOp::FieldAddr {
-                    struct_name,
-                    field_idx,
-                    ..
-                } => {
-                    layout
-                        .struct_field_layouts
-                        .get(struct_name)?
-                        .get(*field_idx)?;
-                }
-                SsaOp::Load { ty, .. } => {
-                    if matches!(ty, TypeExpr::Named(n) if layout.struct_widths.contains_key(n)) {
-                        needs_heap = true;
-                    }
-                }
-                SsaOp::Store { .. } => {}
-                SsaOp::RuntimeCall { callee, args } => match callee.as_str() {
-                    "axiom_str_len" if args.len() == 1 => {}
-                    "axiom_str_byte_at" if args.len() == 2 => {}
-                    _ => return None,
-                },
-                SsaOp::BinOp { op, .. } => {
-                    if matches!(op, BinOp::And | BinOp::Or) {
-                        return None;
-                    }
-                }
-                SsaOp::Call { callee, args, .. } => {
-                    if !fn_indices.contains_key(callee) {
-                        return None;
-                    }
-                    if args.iter().any(|(m, _)| *m == ParamMode::Mut) {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    if needs_heap {
-        mem_pool.uses_heap = true;
-    }
-
-    let ret_wty = wasm_val_ty(&f.ret_ty);
-    let mut val_locals: BTreeMap<ValueId, u32> = param_map.clone();
-    let mut extra_local_types: Vec<u8> = Vec::new();
-    let mut next_local = f.params.len() as u32;
-
-    let alloc_local = |wty: u8, next: &mut u32, extras: &mut Vec<u8>| -> u32 {
-        let id = *next;
-        *next += 1;
-        extras.push(wty);
-        id
-    };
-
-    let pc_local = if ssa.blocks.len() > 1 {
-        Some(alloc_local(
-            VAL_I32,
-            &mut next_local,
-            &mut extra_local_types,
-        ))
-    } else {
-        None
-    };
-    let ptr_tmp = alloc_local(VAL_I32, &mut next_local, &mut extra_local_types);
-    let src_tmp = alloc_local(VAL_I32, &mut next_local, &mut extra_local_types);
-
-    for bb in &ssa.blocks {
-        for phi in &bb.phis {
-            if let std::collections::btree_map::Entry::Vacant(e) = val_locals.entry(phi.id) {
-                let wty = full_ssa_wasm_val_ty(&phi.ty)?;
-                e.insert(alloc_local(wty, &mut next_local, &mut extra_local_types));
-            }
-        }
-        for inst in &bb.insts {
-            if let SsaOp::Param(pi, _) = inst.op {
-                val_locals.insert(inst.id, pi as u32);
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(e) = val_locals.entry(inst.id) {
-                let wty = full_ssa_wasm_val_ty(&inst.ty)?;
-                e.insert(alloc_local(wty, &mut next_local, &mut extra_local_types));
-            }
-        }
-    }
-
-    let get = |v: &ValueId, o: &mut Vec<u8>| -> Option<()> {
-        let loc = *val_locals.get(v)?;
-        o.push(0x20);
-        write_u32_leb(o, loc);
-        Some(())
-    };
-
-    let mut code = Vec::new();
-    if let Some(pc) = pc_local {
-        code.push(0x41);
-        write_i64_sleb(&mut code, ssa.entry as i64);
-        code.push(0x21);
-        write_u32_leb(&mut code, pc);
-        code.push(0x03); // loop (void)
-        code.push(0x40);
-    }
-
-    for bb in &ssa.blocks {
-        if let Some(pc) = pc_local {
-            code.push(0x20);
-            write_u32_leb(&mut code, pc);
-            code.push(0x41);
-            write_i64_sleb(&mut code, bb.id as i64);
-            code.push(0x46); // i32.eq
-            code.push(0x04); // if (void)
-            code.push(0x40);
-        }
-
-        for inst in &bb.insts {
-            if matches!(inst.op, SsaOp::Param(..)) {
-                continue;
-            }
-            let mut has_result = true;
-            match &inst.op {
-                SsaOp::ConstStr(s) => {
-                    let addr = mem_pool.intern_str(s);
-                    code.push(0x42);
-                    write_i64_sleb(&mut code, addr as i64);
-                }
-                SsaOp::IntToBool(v) | SsaOp::ByteToBool(v) => {
-                    get(v, &mut code)?;
-                    if val_tys.get(v) != Some(&SsaType::Bool) {
-                        code.push(0x42);
-                        write_i64_sleb(&mut code, 0);
-                        code.push(0x52); // i64.ne -> i32
-                    }
-                }
-                SsaOp::Alloca(aty) => {
-                    let w = layout.type_expr_word_width(aty).max(1) as u32;
-                    emit_wasm_bump_alloc(w * 8, ptr_tmp, &mut code);
-                }
-                SsaOp::StructInit { name, fields } => {
-                    let total_w = *layout.struct_widths.get(name)? as u32;
-                    let flayout = layout.struct_field_layouts.get(name)?;
-                    emit_wasm_bump_alloc(total_w.max(1) * 8, ptr_tmp, &mut code);
-                    // Base i32 pointer is now in `ptr_tmp`, i64 copy on stack -> drop i64 copy after storing
-                    code.push(0x1A); // drop (we reload `ptr_tmp` at end)
-                    for (fi, fv) in fields.iter().enumerate() {
-                        let (_, ref fty, off_w, fw) = flayout[fi];
-                        let byte_off = (off_w * 8) as u32;
-                        if matches!(fty, TypeExpr::Named(n) if layout.struct_widths.contains_key(n))
-                        {
-                            // Nested struct value: copy `fw` 64-bit words from `fv` linear ptr
-                            get(fv, &mut code)?;
-                            code.push(0xA7); // i32.wrap_i64
-                            code.push(0x21); // local.set src_tmp
-                            write_u32_leb(&mut code, src_tmp);
-                            for k in 0..fw {
-                                code.push(0x20);
-                                write_u32_leb(&mut code, ptr_tmp);
-                                code.push(0x20);
-                                write_u32_leb(&mut code, src_tmp);
-                                code.push(0x29); // i64.load
-                                code.push(0x03);
-                                write_u32_leb(&mut code, (k * 8) as u32);
-                                code.push(0x37); // i64.store
-                                code.push(0x03);
-                                write_u32_leb(&mut code, byte_off + (k * 8) as u32);
-                            }
-                        } else {
-                            code.push(0x20);
-                            write_u32_leb(&mut code, ptr_tmp);
-                            get(fv, &mut code)?;
-                            match full_ssa_wasm_val_ty(val_tys.get(fv)?)? {
-                                VAL_F64 => {
-                                    code.push(0x39); // f64.store
-                                    code.push(0x03);
-                                    write_u32_leb(&mut code, byte_off);
-                                }
-                                VAL_I32 => {
-                                    code.push(0xAD); // i64.extend_i32_u
-                                    code.push(0x37); // i64.store
-                                    code.push(0x03);
-                                    write_u32_leb(&mut code, byte_off);
-                                }
-                                _ => {
-                                    code.push(0x37); // i64.store
-                                    code.push(0x03);
-                                    write_u32_leb(&mut code, byte_off);
-                                }
-                            }
-                        }
-                    }
-                    code.push(0x20);
-                    write_u32_leb(&mut code, ptr_tmp);
-                    code.push(0xAD); // i64.extend_i32_u
-                }
-                SsaOp::FieldAddr {
-                    ptr,
-                    struct_name,
-                    field_idx,
-                    ..
-                } => {
-                    let (_, _, off_w, _) =
-                        layout.struct_field_layouts.get(struct_name)?[*field_idx];
-                    get(ptr, &mut code)?;
-                    if off_w > 0 {
-                        code.push(0x42);
-                        write_i64_sleb(&mut code, (off_w * 8) as i64);
-                        code.push(0x7C); // i64.add
-                    }
-                }
-                SsaOp::FieldGet {
-                    base,
-                    struct_name,
-                    field_idx,
-                } => {
-                    let (_, ref fty, off_w, _) =
-                        layout.struct_field_layouts.get(struct_name)?[*field_idx];
-                    let byte_off = (off_w * 8) as u32;
-                    if matches!(fty, TypeExpr::Named(n) if layout.struct_widths.contains_key(n)) {
-                        get(base, &mut code)?;
-                        if byte_off > 0 {
-                            code.push(0x42);
-                            write_i64_sleb(&mut code, byte_off as i64);
-                            code.push(0x7C);
-                        }
-                    } else {
-                        get(base, &mut code)?;
-                        code.push(0xA7); // i32.wrap_i64
-                        match full_ssa_wasm_val_ty(&inst.ty)? {
-                            VAL_F64 => {
-                                code.push(0x2B); // f64.load
-                                code.push(0x03);
-                                write_u32_leb(&mut code, byte_off);
-                            }
-                            VAL_I32 => {
-                                code.push(0x29); // i64.load
-                                code.push(0x03);
-                                write_u32_leb(&mut code, byte_off);
-                                code.push(0x42);
-                                write_i64_sleb(&mut code, 0);
-                                code.push(0x52); // i64.ne
-                            }
-                            _ => {
-                                code.push(0x29); // i64.load
-                                code.push(0x03);
-                                write_u32_leb(&mut code, byte_off);
-                            }
-                        }
-                    }
-                }
-                SsaOp::Load { ptr, ty } => {
-                    if matches!(ty, TypeExpr::Named(n) if layout.struct_widths.contains_key(n)) {
-                        let w = layout.type_expr_word_width(ty).max(1);
-                        emit_wasm_bump_alloc((w * 8) as u32, ptr_tmp, &mut code);
-                        code.push(0x1A); // drop
-                        get(ptr, &mut code)?;
-                        code.push(0xA7);
-                        code.push(0x21);
-                        write_u32_leb(&mut code, src_tmp);
-                        for k in 0..w {
-                            let off = (k * 8) as u32;
-                            code.push(0x20);
-                            write_u32_leb(&mut code, ptr_tmp);
-                            code.push(0x20);
-                            write_u32_leb(&mut code, src_tmp);
-                            code.push(0x29);
-                            code.push(0x03);
-                            write_u32_leb(&mut code, off);
-                            code.push(0x37);
-                            code.push(0x03);
-                            write_u32_leb(&mut code, off);
-                        }
-                        code.push(0x20);
-                        write_u32_leb(&mut code, ptr_tmp);
-                        code.push(0xAD);
-                    } else {
-                        get(ptr, &mut code)?;
-                        code.push(0xA7);
-                        match full_ssa_wasm_val_ty(&inst.ty)? {
-                            VAL_F64 => {
-                                code.push(0x2B);
-                                code.push(0x03);
-                                write_u32_leb(&mut code, 0);
-                            }
-                            VAL_I32 => {
-                                code.push(0x29);
-                                code.push(0x03);
-                                write_u32_leb(&mut code, 0);
-                                code.push(0x42);
-                                write_i64_sleb(&mut code, 0);
-                                code.push(0x52);
-                            }
-                            _ => {
-                                code.push(0x29);
-                                code.push(0x03);
-                                write_u32_leb(&mut code, 0);
-                            }
-                        }
-                    }
-                }
-                SsaOp::Store { ptr, val } => {
-                    has_result = false;
-                    let vty = val_tys.get(val)?;
-                    if let SsaType::Agg(te) = vty {
-                        let w = layout.type_expr_word_width(te).max(1);
-                        get(ptr, &mut code)?;
-                        code.push(0xA7);
-                        code.push(0x21);
-                        write_u32_leb(&mut code, ptr_tmp);
-                        get(val, &mut code)?;
-                        code.push(0xA7);
-                        code.push(0x21);
-                        write_u32_leb(&mut code, src_tmp);
-                        for k in 0..w {
-                            let off = (k * 8) as u32;
-                            code.push(0x20);
-                            write_u32_leb(&mut code, ptr_tmp);
-                            code.push(0x20);
-                            write_u32_leb(&mut code, src_tmp);
-                            code.push(0x29);
-                            code.push(0x03);
-                            write_u32_leb(&mut code, off);
-                            code.push(0x37);
-                            code.push(0x03);
-                            write_u32_leb(&mut code, off);
-                        }
-                    } else {
-                        get(ptr, &mut code)?;
-                        code.push(0xA7);
-                        get(val, &mut code)?;
-                        match full_ssa_wasm_val_ty(vty)? {
-                            VAL_F64 => {
-                                code.push(0x39);
-                                code.push(0x03);
-                                write_u32_leb(&mut code, 0);
-                            }
-                            VAL_I32 => {
-                                code.push(0xAD);
-                                code.push(0x37);
-                                code.push(0x03);
-                                write_u32_leb(&mut code, 0);
-                            }
-                            _ => {
-                                code.push(0x37);
-                                code.push(0x03);
-                                write_u32_leb(&mut code, 0);
-                            }
-                        }
-                    }
-                }
-                SsaOp::RuntimeCall { callee, args } if callee == "axiom_str_len" => {
-                    get(&args[0].1, &mut code)?;
-                    code.push(0xA7); // i32.wrap_i64
-                    code.push(0x28); // i32.load align=2 offset=0
-                    code.push(0x02);
-                    write_u32_leb(&mut code, 0);
-                    code.push(0xAD); // i64.extend_i32_u
-                }
-                SsaOp::RuntimeCall { callee, args } if callee == "axiom_str_byte_at" => {
-                    // Bounds-checked byte load: if idx >= len { 0 } else { load8_u(addr + 4 + idx) }
-                    get(&args[1].1, &mut code)?; // idx (i64)
-                    get(&args[0].1, &mut code)?; // addr (i64)
-                    code.push(0xA7); // i32.wrap_i64
-                    code.push(0x22); // local.tee ptr_tmp
-                    write_u32_leb(&mut code, ptr_tmp);
-                    code.push(0x28); // i32.load len
-                    code.push(0x02);
-                    write_u32_leb(&mut code, 0);
-                    code.push(0xAD); // i64.extend_i32_u
-                    code.push(0x5A); // i64.ge_u
-                    code.push(0x04); // if (result i64)
-                    code.push(VAL_I64);
-                    code.push(0x42); // i64.const 0
-                    write_i64_sleb(&mut code, 0);
-                    code.push(0x05); // else
-                    code.push(0x20); // local.get ptr_tmp
-                    write_u32_leb(&mut code, ptr_tmp);
-                    get(&args[1].1, &mut code)?;
-                    code.push(0xA7); // i32.wrap_i64(idx)
-                    code.push(0x6A); // i32.add
-                    code.push(0x2D); // i32.load8_u align=0 offset=4
-                    code.push(0x00);
-                    write_u32_leb(&mut code, 4);
-                    code.push(0xAD); // i64.extend_i32_u
-                    code.push(0x0B); // end if
-                }
-                _ => {
-                    emit_wasm_ssa_inst(
-                        inst,
-                        &val_locals,
-                        &val_tys,
-                        fn_indices,
-                        fn_defs,
-                        &mut code,
-                    )?;
-                }
-            }
-            if has_result {
-                let dst = val_locals[&inst.id];
-                code.push(0x21);
-                write_u32_leb(&mut code, dst);
-            }
-        }
-
-        match bb.term {
-            Terminator::Jump(tgt) => {
-                emit_wasm_phi_copies(bb.id, tgt, ssa, &val_locals, &mut code);
-                if let Some(pc) = pc_local {
-                    code.push(0x41);
-                    write_i64_sleb(&mut code, tgt as i64);
-                    code.push(0x21);
-                    write_u32_leb(&mut code, pc);
-                    code.push(0x0C);
-                    write_u32_leb(&mut code, 1);
-                }
-            }
-            Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } => {
-                let pc = pc_local?;
-                let cloc = *val_locals.get(&cond)?;
-                code.push(0x20);
-                write_u32_leb(&mut code, cloc);
-                if val_tys.get(&cond) != Some(&SsaType::Bool) {
-                    code.push(0x42);
-                    write_i64_sleb(&mut code, 0);
-                    code.push(0x52);
-                }
-                code.push(0x04);
-                code.push(0x40);
-                emit_wasm_phi_copies(bb.id, then_bb, ssa, &val_locals, &mut code);
-                code.push(0x41);
-                write_i64_sleb(&mut code, then_bb as i64);
-                code.push(0x21);
-                write_u32_leb(&mut code, pc);
-                code.push(0x0C);
-                write_u32_leb(&mut code, 2);
-                code.push(0x05);
-                emit_wasm_phi_copies(bb.id, else_bb, ssa, &val_locals, &mut code);
-                code.push(0x41);
-                write_i64_sleb(&mut code, else_bb as i64);
-                code.push(0x21);
-                write_u32_leb(&mut code, pc);
-                code.push(0x0C);
-                write_u32_leb(&mut code, 2);
-                code.push(0x0B);
-            }
-            Terminator::Return(val) => {
-                if let Some(rv) = val {
-                    let rloc = *val_locals.get(&rv)?;
-                    code.push(0x20);
-                    write_u32_leb(&mut code, rloc);
-                    let src_wty = full_ssa_wasm_val_ty(val_tys.get(&rv)?)?;
-                    emit_wasm_coerce(src_wty, ret_wty, &mut code)?;
-                } else {
-                    emit_wasm_zero(ret_wty, &mut code);
-                }
-                if pc_local.is_some() {
-                    code.push(0x0F);
-                }
-            }
-            Terminator::Unreachable => {
-                code.push(0x00);
-            }
-        }
-
-        if pc_local.is_some() {
-            code.push(0x0B); // end if (pc == bb.id)
-        }
-    }
-
-    if pc_local.is_some() {
-        code.push(0x0B); // end loop
-        code.push(0x00); // unreachable
-    }
-    code.push(0x0B); // end function
-
-    let mut body = Vec::new();
-    write_u32_leb(&mut body, extra_local_types.len() as u32);
-    for lty in &extra_local_types {
-        write_u32_leb(&mut body, 1);
-        body.push(*lty);
-    }
-    body.extend_from_slice(&code);
-    Some(body)
 }
 
 fn ssa_wasm_val_ty(ty: &SsaType) -> Option<u8> {

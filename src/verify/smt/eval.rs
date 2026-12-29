@@ -472,6 +472,31 @@ impl<'a> SmtBuilder<'a> {
         )
     }
 
+    fn assume_ret_refinement(
+        &mut self,
+        ret_ty: &TypeExpr,
+        ret_val: &SymVal,
+        post_state: &mut SymState,
+        pre_snap: &SymState,
+        needs: &[String],
+    ) -> Option<()> {
+        let TypeExpr::Named(aname) = ret_ty else {
+            return Some(());
+        };
+        let Some(td) = self.refinements.get(aname).cloned() else {
+            return Some(());
+        };
+        let mut rstate = post_state.clone();
+        rstate.vars.insert("self".into(), ret_val.clone());
+        let rsmt = self.eval_scalar(&td.predicate, &mut rstate, pre_snap, false)?;
+        post_state.assumptions.push(if needs.is_empty() {
+            rsmt
+        } else {
+            format!("(=> (and {}) {rsmt})", needs.join(" "))
+        });
+        Some(())
+    }
+
     pub(super) fn eval_call_interprocedural(
         &mut self,
         callee: &str,
@@ -637,6 +662,13 @@ impl<'a> SmtBuilder<'a> {
                     format!("(=> (and {}) {esmt})", needs.join(" "))
                 });
             }
+            self.assume_ret_refinement(
+                &callee_fn.ret_ty,
+                &ret_val,
+                &mut post_state,
+                &pre_snap,
+                &needs,
+            )?;
 
             for a in post_state.assumptions {
                 if !state.assumptions.contains(&a) {
@@ -652,7 +684,7 @@ impl<'a> SmtBuilder<'a> {
         // Case 2: Pure contract-less helper -> bounded symbolic inlining
         if self.inline_depth < 4 {
             self.inline_depth += 1;
-            let sub_state = state.enter(entry_vars);
+            let sub_state = state.enter(entry_vars.clone());
             let sub_init = sub_state.clone();
             let mut sub_paths = Vec::new();
             let complete = self.exec_stmts(
@@ -674,6 +706,53 @@ impl<'a> SmtBuilder<'a> {
                 state.inspect_exprs = done.inspect_exprs;
                 return done.return_val.map(|v| self.conform(v, &callee_fn.ret_ty));
             }
+        }
+
+        // Case 3: Multi-path (or deep) callee with a verified Refinement return type ->
+        // modular refinement summary (callee's own return refinement is independently proven
+        // by `verify_module`, while its parameter refinements were checked above).
+        let has_ret_refinement = matches!(
+            &callee_fn.ret_ty,
+            TypeExpr::Named(aname) if self.refinements.contains_key(aname)
+        );
+        if has_ret_refinement && callee_fn.fails.is_empty() {
+            if check_safety
+                && self.cur_fn_decreases.is_some()
+                && callee != self.cur_fn_name
+                && self.call_graph.fn_can_reach(callee, &self.cur_fn_name)
+            {
+                self.unsupported_reason = Some(format!(
+                    "mutual recursion through `{}` cannot be proven terminating by single-function `decreases`; falling back to Tier 2 simulation",
+                    callee
+                ));
+                return None;
+            }
+            let effects = self.effects.of_signature(&callee_fn);
+            let mut post_state = state.enter(entry_vars);
+            let pre_snap = post_state.clone();
+            self.havoc(&effects, &format!("post_{callee}"), &mut post_state);
+            self.write_back(&callee_fn.params, args, &post_state, state)?;
+            let ret_val = self.fresh_val_for_type(
+                &format!("ret_{}", callee),
+                &callee_fn.ret_ty,
+                &mut post_state.assumptions,
+            );
+            self.assume_ret_refinement(
+                &callee_fn.ret_ty,
+                &ret_val,
+                &mut post_state,
+                &pre_snap,
+                &needs,
+            )?;
+            for a in post_state.assumptions {
+                if !state.assumptions.contains(&a) {
+                    state.assumptions.push(a);
+                }
+            }
+            for (k, v) in post_state.tables {
+                state.tables.insert(k, v);
+            }
+            return Some(ret_val);
         }
 
         self.unsupported_reason = Some(format!(
@@ -1110,6 +1189,44 @@ impl<'a> SmtBuilder<'a> {
                     self.unsupported_reason = Some(format!(
                         "indirect call `{}.{}` may re-enter `{}` and cannot be proven terminating by single-function `decreases`; falling back to Tier 2 simulation",
                         receiver, method, self.cur_fn_name
+                    ));
+                    return None;
+                }
+                self.untracked(|this| this.havoc(&effects, method, state));
+                self.fresh_val_of(method, expr, state)
+            }
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let recv_val = self.eval_expr(receiver, state, initial, check_safety)?;
+                for a in args {
+                    let _ = self.eval_expr(&a.expr, state, initial, check_safety);
+                }
+                let receiver_ty = recv_val.ty();
+                let mut root_expr = receiver.as_ref();
+                while let Expr::FieldAccess { expr: inner, .. } = root_expr {
+                    root_expr = inner;
+                }
+                let root = match root_expr {
+                    Expr::Var(name, _) => name.as_str(),
+                    _ => "",
+                };
+                let effects = self
+                    .effects
+                    .of_method_call(root, Some(&receiver_ty), method, args);
+                if check_safety
+                    && self.cur_fn_decreases.is_some()
+                    && (effects.runs_handler
+                        || self.call_graph.method_can_reach(method, &self.cur_fn_name))
+                {
+                    self.unsupported_reason = Some(format!(
+                        "indirect call `{}.{}` may re-enter `{}` and cannot be proven terminating by single-function `decreases`; falling back to Tier 2 simulation",
+                        fmt::format_expr(receiver),
+                        method,
+                        self.cur_fn_name
                     ));
                     return None;
                 }
