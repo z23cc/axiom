@@ -1,6 +1,7 @@
 //! Symbolic expression, contract, and interprocedural call evaluation for SMT proofs.
 
 use super::*;
+use crate::verify::expr_ty::{tracked_map_val_ty, view_receiver};
 
 pub(super) struct SmtBuilder<'a> {
     pub(super) structs: &'a BTreeMap<String, StructDef>,
@@ -1776,6 +1777,30 @@ impl<'a> SmtBuilder<'a> {
                 args,
                 ..
             } => {
+                // A specification view projects the current symbolic array.
+                // Unlike ordinary contract evaluation, vector reads must prove
+                // their bound (including on short-circuited paths).
+                if let Some(name) = view_receiver(receiver, method, args) {
+                    if let Some(
+                        recv @ (SymVal::Vec {
+                            elem_ty: TypeExpr::U64,
+                            ..
+                        }
+                        | SymVal::Map { .. }),
+                    ) = state.vars.get(name)
+                    {
+                        let (value, _) = self.eval_tracked_container_method(
+                            recv.clone(),
+                            name,
+                            method,
+                            args,
+                            state,
+                            initial,
+                            true,
+                        )?;
+                        return Some(value);
+                    }
+                }
                 let recv_val = self.eval_expr(receiver, state, initial, check_safety)?;
                 if matches!(recv_val, SymVal::Vec { .. } | SymVal::Map { .. }) {
                     let label = fmt::format_expr(receiver);
@@ -2324,7 +2349,7 @@ impl<'a> SmtBuilder<'a> {
                     if elem_ty != TypeExpr::U64 {
                         return Some((SymVal::Opaque(elem_ty), None));
                     }
-                    if let Ok(n) = len.trim().parse::<usize>() {
+                    if let Some(n) = stmt::known_vec_len(&len, state, &self.symbols) {
                         if n == 0 {
                             return Some((SymVal::Int("0".into(), TypeExpr::U64), None));
                         }
@@ -2332,7 +2357,13 @@ impl<'a> SmtBuilder<'a> {
                             let mut parts = Vec::with_capacity(n);
                             for i in 0..n {
                                 let el = format!("(select {arr} {i})");
-                                self.assume_int_domain(&el, &TypeExpr::U64, state);
+                                if ty_name == "Vec<u8>" {
+                                    state
+                                        .assumptions
+                                        .push(format!("(and (>= {el} 0) (<= {el} 255))"));
+                                } else {
+                                    self.assume_int_domain(&el, &TypeExpr::U64, state);
+                                }
                                 parts.push(el);
                             }
                             let sum = if n == 1 {
@@ -2435,15 +2466,6 @@ impl<'a> SmtBuilder<'a> {
             },
             _ => None,
         }
-    }
-}
-
-pub(super) fn tracked_map_val_ty(name: &str) -> Option<TypeExpr> {
-    let (kty, vty) = crate::verify::check::parse_map_kv_tys(name)?;
-    if kty == TypeExpr::U64 && matches!(vty, TypeExpr::U64 | TypeExpr::I64) {
-        Some(vty)
-    } else {
-        None
     }
 }
 

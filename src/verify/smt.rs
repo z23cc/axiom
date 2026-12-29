@@ -1,4 +1,5 @@
 mod eval;
+pub(crate) mod proof;
 mod stmt;
 mod symbols;
 mod z3;
@@ -133,7 +134,7 @@ pub(super) fn verify_pending(
             handles.push(spawn_prover(s, move || {
                 chunk
                     .iter()
-                    .map(|&(idx, f)| (idx, verify_fn(f, defs)))
+                    .map(|&(idx, f)| (idx, verify_fn(f, defs, None)))
                     .collect::<Vec<_>>()
             }));
         }
@@ -421,7 +422,11 @@ impl Definitions {
     }
 }
 
-fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
+fn verify_fn(
+    f: &FnDef,
+    defs: &Definitions,
+    export: Option<&mut Vec<proof::Query>>,
+) -> FnVerification {
     let Definitions {
         structs,
         tables,
@@ -646,6 +651,12 @@ fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
             counterexample: None,
             note: Some("no local proof obligations".into()),
         };
+    }
+    if let Some(queries) = export {
+        queries.extend(builder.obligations.iter().map(|ob| proof::Query {
+            clause: ob.clause_label.clone(),
+            problem: z3::proof_problem(&builder.symbols, ob),
+        }));
     }
     let mut proven = 0usize;
     let mut first_fallback: Option<String> = None;

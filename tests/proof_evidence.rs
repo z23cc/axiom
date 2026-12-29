@@ -1,0 +1,136 @@
+mod support;
+
+use serde_json::Value;
+use std::{fs, process::Command};
+
+fn prove(src: &str, flags: &[&str], code: i32) -> Value {
+    let mut args = vec!["prove", "--fn", "f", "--json"];
+    args.extend_from_slice(flags);
+    let (output, _) = support::cli(src, &args, code);
+    serde_json::from_str(&output).unwrap()
+}
+
+#[test]
+fn product_shares_public_inputs_and_checks_both_implementations() {
+    // Even an explicit release is subject to this stricter, opt-in policy.
+    let src = "module product
+        fn f(x: u64, a: Secret<owner, u64>, b: Secret<owner, u64>) -> u64
+        ensures |r| { r == x } {
+            let k = audit declassify(b);
+            if k == 0 { x } else { x +% 0 }
+        }";
+    let flags = ["--noninterference"];
+    let pass = prove(src, &flags, 0);
+    assert_eq!(pass["status"], "PROVEN");
+    assert_eq!(pass["property"], "public_return_independence");
+    // The unchanged postcondition is false here. Assuming it in both runs
+    // would incorrectly prove independence of the actual result.
+    let bad = src.replace("x +% 0", "x +% 1");
+    let fail = prove(&bad, &flags, 2);
+    assert!(fail["error"]
+        .as_str()
+        .unwrap()
+        .contains("postcondition_violated"));
+    let trap = src.replace("x +% 0", "x + 1");
+    let fail = prove(&trap, &flags, 2);
+    assert!(fail["error"].as_str().unwrap().contains("PROOF_FAILED"));
+    let restricted = src.replace("ensures", "requires { false } ensures");
+    assert!(prove(&restricted, &flags, 2)["error"]
+        .as_str()
+        .unwrap()
+        .contains("unrestricted"));
+    let io = src.replace("ensures", "uses { Console } ensures");
+    assert!(prove(&io, &flags, 2)["error"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported"));
+}
+
+#[test]
+fn proof_commands_fail_closed() {
+    let src = "module m fn f(x: u64) -> u64 ensures |r| { r == x } { x }";
+    assert_eq!(prove(src, &[], 0)["status"], "PROVEN");
+    for flags in [
+        &["--fn", "f"][..],
+        &["--non-interference"],
+        &["--alethe"],
+        &["--noninterference"],
+    ] {
+        assert_eq!(prove(src, flags, 2)["status"], "ERROR");
+    }
+    assert_eq!(
+        prove(&src.replace("r == x", "r != x"), &[], 2)["status"],
+        "ERROR"
+    );
+    let (out, _) = support::cli(
+        "module m fn f(x: u64) -> u64 { x }",
+        &["captures", "--json"],
+        0,
+    );
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["functions"][0]["name"], "f");
+}
+
+#[test]
+fn replay_rejects_empty_or_mismatched_evidence_before_starting_a_checker() {
+    let empty = r#"{"format":"axiom-alethe-1","compiler":"a","module":"m","function":"f","property":"tier1","sources":{"m":"s"},"cvc5":"c","carcara":"r","obligations":[]}"#;
+    let digest = axiom::sha256::sha256_hex(empty.as_bytes());
+    let root = std::env::temp_dir().join(format!("axiom-empty-proof-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("manifest.json"), empty).unwrap();
+    for (pin, message) in [
+        ("bad", "digest mismatch"),
+        (digest.as_str(), "empty evidence"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .arg("replay-proof")
+            .arg(&root)
+            .args(["--digest", pin, "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(message),
+            "{out:?}"
+        );
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+#[ignore = "requires cvc5 and carcara on PATH"]
+fn external_proof_round_trip_and_tamper_rejection() {
+    let root = std::env::temp_dir().join(format!("axiom-alethe-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let src = root.join("test.ax");
+    fs::write(
+        &src,
+        "module m fn f(a: bool, b: bool) -> bool requires { a, b } ensures |r| { r, b } { a }",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .current_dir(&root)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let out = run(&["prove", "test.ax", "--fn", "f", "--alethe", "bundle"]);
+    assert!(out.status.success(), "{out:?}");
+    let info: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["obligations"], 2);
+    let digest = info["manifest_sha256"].as_str().unwrap();
+    let args = ["replay-proof", "bundle", "--digest", digest];
+    assert!(run(&args).status.success());
+    assert!(
+        !run(&["prove", "test.ax", "--fn", "f", "--alethe", "bundle"])
+            .status
+            .success()
+    );
+    fs::write(root.join("bundle/1.alethe"), "changed").unwrap();
+    let tampered = run(&args);
+    assert!(!tampered.status.success());
+    assert!(String::from_utf8_lossy(&tampered.stdout).contains("digest mismatch"));
+    fs::remove_dir_all(root).unwrap();
+}

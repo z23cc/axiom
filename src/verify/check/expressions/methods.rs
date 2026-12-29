@@ -1,6 +1,7 @@
 use super::super::*;
 use crate::verify::expr_ty::{
     builtin_method_ty, is_pipeline_method, pipeline_elem_ty, pipeline_ty, table_method_ty,
+    view_projection_ty, view_receiver,
 };
 
 impl Checker {
@@ -980,6 +981,46 @@ impl Checker {
         _expected: Option<&TypeExpr>,
         in_contract: bool,
     ) -> TypeExpr {
+        if let Some(name) = view_receiver(receiver, method, args) {
+            if let Some(ret) = env
+                .get(name)
+                .and_then(|v| view_projection_ty(&v.ty, method))
+            {
+                // The interpreter snapshots handles, not their mutable storage.
+                let mutable_input = f
+                    .params
+                    .iter()
+                    .any(|p| p.name == name && p.mode != ParamMode::Read);
+                if !in_contract || mutable_input {
+                    self.error(
+                        "INVALID_SPEC_VIEW",
+                        &f.name,
+                        span,
+                        "use view() only in specifications on read-only inputs, results or locals"
+                            .into(),
+                        vec![],
+                    );
+                }
+                if let Some(arg) = args.first() {
+                    // Restrict indices to pure, total terms, including in requires.
+                    let index = match &arg.expr {
+                        Expr::Var(x, _) => env.get(x).is_some_and(|v| v.ty == TypeExpr::U64),
+                        Expr::IntLit(n, _) => u64::try_from(*n).is_ok(),
+                        _ => false,
+                    };
+                    if arg.mode != ParamMode::Read || !index {
+                        self.error(
+                            "VIEW_INDEX",
+                            &f.name,
+                            arg.span,
+                            "a view index must be a u64 variable or literal".into(),
+                            vec![],
+                        );
+                    }
+                }
+                return ret;
+            }
+        }
         let method = &method.to_string();
         let span = &span;
         let rty = if is_pipeline_method(method) {

@@ -9,7 +9,7 @@ use crate::cluster_sim::{
 use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::codegen_llvm::compile_to_native_with_debug;
 use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_with_str_abi};
-use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native_entry};
+use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native_input};
 use crate::durable_sqlite::SqliteStore;
 use crate::incremental::IncrementalDb;
 use crate::runtime::Interpreter;
@@ -18,6 +18,7 @@ use crate::sim::simulate_with_replay;
 use crate::smt::VerifyStatus;
 use crate::tier_split::{split_fullstack, write_split_bundle};
 use crate::workspace::load_workspace;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -206,13 +207,18 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
         "build" => {
             let ws = build_input(path);
             let no_cache = args.iter().any(|a| a == "--no-cache");
-            let report = if no_cache {
-                acp::analyze_module(&ws.merged)
+            let checks = if no_cache {
+                acp::Verification::check(&ws.merged)
             } else {
-                acp::analyze_module_with_disk_cache(&ws.merged, &ws.root_dir).0
+                let (tier0, tier1, _) =
+                    crate::incremental::verify_module_with_disk_cache(&ws.merged, &ws.root_dir);
+                acp::Verification { tier0, tier1 }
             };
-            if !report.allows_codegen() {
-                print!("{}", acp::render_check_human(&report));
+            if !checks.allows_codegen() {
+                print!(
+                    "{}",
+                    acp::render_check_human(&checks.into_report(&ws.merged))
+                );
                 eprintln!("Build aborted: resolve verification errors or run unsupported contracts in the interpreter.");
                 process::exit(2);
             }
@@ -232,12 +238,20 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             if cert_flag && !matches!(target.as_str(), "x86_64-fast" | "arm64-fast" | "native") {
                 cert_error("unsupported certificate target");
             }
+            let module = acp::guarded_module(&checks.tier1, Cow::Borrowed(&ws.merged));
+            let proven: BTreeSet<String> = checks
+                .tier1
+                .iter()
+                .filter(|v| v.status == VerifyStatus::Proven)
+                .map(|v| v.fn_name.clone())
+                .collect();
+            let certificate = cert_flag.then(|| checks.into_report(&ws.merged));
             let certify = |binary: &Path| {
-                if cert_flag {
+                if let Some(report) = &certificate {
                     let c = crate::ai::cert::embed_with_key(
                         binary,
                         &ws.merged,
-                        &report,
+                        report,
                         &target,
                         signing_key.as_ref(),
                     )
@@ -254,26 +268,17 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     );
                 }
             };
-            let module = report.for_codegen(&ws.merged);
             if target == "x86_64-fast" {
                 let out_bin = flag_val(args, "-o")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(format!("./{}_x64", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
                 let embed_debug = args.iter().any(|a| a == "--debug");
-                let proven_fns: BTreeSet<String> = report
-                    .tier1
-                    .iter()
-                    .filter(|v| v.status == VerifyStatus::Proven)
-                    .map(|v| v.fn_name.clone())
-                    .collect();
                 let (built_res, used_obj_link) = match compile_to_x86_64_fast(&module, &out_bin) {
                     Ok(res) => (Ok(res), false),
                     Err(_) => (
                         crate::backend::codegen_x86_64::compile_to_x86_64_fast_linked(
-                            &module,
-                            &proven_fns,
-                            &out_bin,
+                            &module, &proven, &out_bin,
                         ),
                         true,
                     ),
@@ -336,19 +341,11 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
                 let embed_debug = args.iter().any(|a| a == "--debug");
-                let proven_fns: BTreeSet<String> = report
-                    .tier1
-                    .iter()
-                    .filter(|v| v.status == VerifyStatus::Proven)
-                    .map(|v| v.fn_name.clone())
-                    .collect();
                 let (built_res, used_obj_link) = match compile_to_arm64_fast(&module, &out_bin) {
                     Ok(res) => (Ok(res), false),
                     Err(_) => (
                         crate::backend::codegen_arm64::compile_to_arm64_fast_linked(
-                            &module,
-                            &proven_fns,
-                            &out_bin,
+                            &module, &proven, &out_bin,
                         ),
                         true,
                     ),
@@ -448,13 +445,6 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 }
                 return true;
             }
-
-            let proven: BTreeSet<String> = report
-                .tier1
-                .iter()
-                .filter(|v| v.status == VerifyStatus::Proven)
-                .map(|v| v.fn_name.clone())
-                .collect();
 
             if args.iter().any(|a| a == "--emit-ssa") {
                 let mut m_ssa = module.into_owned();
@@ -587,7 +577,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let seed = explicit_seed.unwrap_or(0xA10_0000_0001);
             let db_opt = flag_val(args, "--db").map(PathBuf::from);
             let ws = build_input(path);
-            let report = acp::analyze_module(&ws.merged);
+            let report = acp::Verification::check(&ws.merged);
             let rejected = if jit_flag {
                 !report.allows_codegen()
             } else {
@@ -598,7 +588,10 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         .any(|v| v.status == VerifyStatus::ProofFailed)
             };
             if rejected {
-                print!("{}", acp::render_check_human(&report));
+                print!(
+                    "{}",
+                    acp::render_check_human(&report.into_report(&ws.merged))
+                );
                 process::exit(2);
             }
             if jit_flag && db_opt.is_some() {
@@ -616,13 +609,15 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 }
                 let _virtual_hal =
                     explicit_seed.map(crate::backend::jit_rt::VirtualHalGuard::enter);
-                match jit_run_native_entry(&report.for_codegen(&ws.merged), &fn_name) {
+                let unit = matches!(entry.ret_ty, TypeExpr::Unit)
+                    || matches!(entry.ret_ty, TypeExpr::Named(_))
+                        && crate::verify::expr_ty::DeclaredTypes::of(&ws.merged)
+                            .resolve(&entry.ret_ty)
+                            == &TypeExpr::Unit;
+                let module = acp::guarded_module(&report.tier1, Cow::Owned(ws.merged));
+                drop(report);
+                match jit_run_native_input(module, &fn_name) {
                     Ok(res) => {
-                        let unit = matches!(entry.ret_ty, TypeExpr::Unit)
-                            || matches!(entry.ret_ty, TypeExpr::Named(_))
-                                && crate::verify::expr_ty::DeclaredTypes::of(&ws.merged)
-                                    .resolve(&entry.ret_ty)
-                                    == &TypeExpr::Unit;
                         let seed_tag = explicit_seed
                             .map(|s| format!(" | virtual-hal=0x{s:016x}"))
                             .unwrap_or_default();

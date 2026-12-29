@@ -139,3 +139,21 @@ fn wasm_traps_on_an_unchecked_call_even_with_no_postcondition() {
     let output = result.unwrap();
     assert!(output.status.success(), "{output:?}");
 }
+
+#[test]
+fn deferred_symbol_graph_preserves_rejection_diagnostics() {
+    let src = "module rejection
+        fn wrong(n: u64) -> u64 ensures |r| { r != n } { n }
+        fn main() -> u64 { wrong(5) }";
+    let (check, _) = cli(src, &["check", "--no-cache"], 2);
+    assert!(check.contains("2 content-addressed symbols"));
+    for args in [
+        &["run"][..],
+        &["run", "--jit"],
+        &["build", "--no-cache"],
+        &["build"],
+    ] {
+        let (diagnostic, _) = cli(src, args, 2);
+        assert_eq!(diagnostic, check, "{args:?}");
+    }
+}

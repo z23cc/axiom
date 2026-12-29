@@ -1,0 +1,19 @@
+module checked_map
+fn add(mut out: Vec, a: Vec, b: Vec, n: u64) -> u64 {
+    for i in 0..n { out.set(i, a.get(i) + b.get(i)); }
+    out.get(n - 1)
+}
+fn main() -> u64 {
+    let n = 16387;
+    let mut a = Vec.with_capacity(n);
+    let mut b = Vec.with_capacity(n);
+    let mut out = Vec.with_capacity(n);
+    for i in 0..n {
+        a.push(i);
+        b.push(i + 3);
+        out.push(0);
+    }
+    let mut checksum: u64 = 0;
+    for k in 0..1024 { checksum += add(mut out, a, b, n - k); }
+    checksum + out.sum()
+}

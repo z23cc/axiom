@@ -26,6 +26,14 @@ uint64_t axiom_gpu_map_reduce_sum_u64(uint64_t* col, uint64_t len, uint64_t mul,
     return ax_cpu_map_reduce_sum_u64(col, len, mul, add);
 }
 
+static void custom_trace(const char* name, uint64_t len) {
+    const char* trace = getenv("AXIOM_GPU_TRACE");
+    if (trace && strcmp(trace, "1") == 0) {
+        fprintf(stderr, "[axiom-gpu] kernel=%s rows=%llu device=cpu reason=portable cache=none threads=0\n",
+                name ? name : "-", (unsigned long long)len);
+    }
+}
+
 void axiom_gpu_run_custom_msl(
     uint64_t* col,
     uint64_t len,
@@ -35,8 +43,8 @@ void axiom_gpu_run_custom_msl(
     axiom_gpu_cpu_fallback_fn fallback)
 {
     (void)msl_src;
-    (void)kernel_name;
     if (len == 0 || col == NULL || fallback == NULL) return;
+    custom_trace(kernel_name, len);
     for (uint64_t i = 0; i < len; i++) {
         col[i] = fallback(col[i], arg1);
     }
@@ -88,8 +96,8 @@ void axiom_gpu_run_custom_msl2(
     axiom_gpu_cpu_fallback2_fn fallback)
 {
     (void)msl_src;
-    (void)kernel_name;
     if (len == 0 || col_a == NULL || col_b == NULL || fallback == NULL) return;
+    custom_trace(kernel_name, len);
     for (uint64_t i = 0; i < len; i++) {
         col_a[i] = fallback(col_a[i], col_b[i], arg1);
     }

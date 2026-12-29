@@ -63,6 +63,29 @@ fn classify_preconditions(
 #[cfg(test)]
 mod tests;
 
+// The exported problem, batched precheck and individual model query must
+// ask for the same counterexample, including path-local assumptions.
+fn assert_counterexample(script: &mut String, ob: &Obligation) {
+    use std::fmt::Write;
+    for assumption in ob.extra_assumptions.iter().chain(&ob.path_conds) {
+        writeln!(script, "(assert {assumption})").unwrap();
+    }
+    writeln!(script, "(assert (not {}))", ob.assertion).unwrap();
+}
+
+pub(super) fn proof_problem(symbols: &Symbols, ob: &Obligation) -> String {
+    let mut script = String::from("(set-logic QF_LIA)\n");
+    let terms = ob
+        .extra_assumptions
+        .iter()
+        .chain(&ob.path_conds)
+        .chain([&ob.assertion]);
+    declare_terms(&mut script, symbols, terms);
+    assert_counterexample(&mut script, ob);
+    script.push_str("(check-sat)\n");
+    script
+}
+
 /// Batch-verify multiple obligations of one function using a single Z3 `(push 1)/(pop 1)`
 /// script sharing all symbol declarations. Returns per-obligation status strings (`"unsat"`,
 /// `"sat"`, `"unknown"`), letting the caller skip individual Z3 queries for every `"unsat"`.
@@ -84,15 +107,9 @@ pub(super) fn batch_precheck_obligations(
     declare_terms(&mut header, symbols, terms);
     let mut checks = Vec::with_capacity(obs.len());
     for ob in obs {
-        let mut c = String::new();
-        for a in &ob.extra_assumptions {
-            c.push_str(&format!("(assert {})\n", a));
-        }
-        for pc in &ob.path_conds {
-            c.push_str(&format!("(assert {})\n", pc));
-        }
-        c.push_str(&format!("(assert (not {}))\n", ob.assertion));
-        checks.push(c);
+        let mut check = String::new();
+        assert_counterexample(&mut check, ob);
+        checks.push(check);
     }
     z3_pool::query_z3_batch_statuses(&header, &checks).ok()
 }
@@ -121,14 +138,7 @@ pub(super) fn check_obligation_with_z3(symbols: &Symbols, ob: &Obligation) -> Z3
         .chain([&ob.assertion])
         .chain(ob.inspect_exprs.iter().map(|(_, term)| term));
     declare_terms(&mut script, symbols, terms);
-    for a in &ob.extra_assumptions {
-        script.push_str(&format!("(assert {})\n", a));
-    }
-    for pc in &ob.path_conds {
-        script.push_str(&format!("(assert {})\n", pc));
-    }
-    // Check negation of the obligation: UNSAT => Proven! SAT => Counterexample found!
-    script.push_str(&format!("(assert (not {}))\n", ob.assertion));
+    assert_counterexample(&mut script, ob);
     script.push_str("(check-sat)\n");
     let gv_cmd = if !ob.inspect_exprs.is_empty() {
         let exprs: Vec<&str> = ob.inspect_exprs.iter().map(|(_, e)| e.as_str()).collect();

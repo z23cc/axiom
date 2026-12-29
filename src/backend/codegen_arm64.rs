@@ -22,6 +22,7 @@ use crate::mono::specialize_module;
 use crate::opt::ssa::{detect_ssa_simd_loops, SsaFn, SsaLowering, SsaOp};
 use crate::sha256::sha256_bytes;
 use fn_cache::{CachedFnCode, Mode};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1087,13 +1088,6 @@ impl Arm64Emitter {
                     let used_jit_rt = ssa_code.uses_jit_rt || !ssa_code.ext_call_patches.is_empty();
                     let use_fn_cache =
                         !is_proven && (!self.jit_mode || !ssa_uses_jit_trampoline(&ssa_fn));
-                    let direct_in_one_mode =
-                        is_direct_eligible(&ssa_fn, true) != is_direct_eligible(&ssa_fn, false);
-                    let cache_mode = if ssa_is_mode_dependent(&ssa_fn) || direct_in_one_mode {
-                        Mode::of(self.jit_mode)
-                    } else {
-                        Mode::Shared
-                    };
                     self.words.extend_from_slice(&ssa_code.words);
                     for (rel, callee) in &ssa_code.call_patches {
                         self.call_patches.push((f_off + *rel, callee.clone()));
@@ -1113,6 +1107,14 @@ impl Arm64Emitter {
                     self.regalloc_reused_regs += ssa_code.reused_regs;
                     self.stack_spills_avoided += ssa_code.spills_avoided;
                     if use_fn_cache && !used_jit_rt {
+                        // Successful emission already checked eligibility in this mode.
+                        let cache_mode = if ssa_is_mode_dependent(&ssa_fn)
+                            || !is_direct_eligible(&ssa_fn, !(self.jit_mode || self.obj_mode))
+                        {
+                            Mode::of(self.jit_mode)
+                        } else {
+                            Mode::Shared
+                        };
                         let entry = CachedFnCode {
                             words: ssa_code.words,
                             call_patches: ssa_code.call_patches,
@@ -1149,36 +1151,34 @@ impl Arm64Emitter {
         // Fast-path for SIMD-candidate or promoted Full-SSA functions (`break`/`continue` loops, etc.)
         // that turned out not to vectorize: try `SSA-Direct` directly on promoted `full_ssa` first,
         // falling back to `for_codegen_with_proof` when not yet tried.
-        let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode).is_empty();
+        let with_rt = self.jit_mode || self.obj_mode;
+        let simd_loops = detect_ssa_simd_loops(&full_ssa, with_rt);
         let can_try_direct = memo_idx.is_none()
             && !ssa_is_self_recursive(&full_ssa)
-            && !has_simd
+            && simd_loops.is_empty()
             && extra_workers.is_empty();
-        let direct_candidate: Option<SsaFn> = if can_try_direct {
-            if is_direct_eligible(&full_ssa, self.jit_mode || self.obj_mode) {
-                Some(full_ssa.clone())
-            } else if !tried_direct {
-                lowering.for_codegen_with_proof(f, is_proven)
-            } else {
-                None
-            }
+        // Borrow the promoted IR. Keep the alternate lowering alive only when needed.
+        let promoted = can_try_direct && is_direct_eligible(&full_ssa, with_rt);
+        let alternate = if can_try_direct && !promoted && !tried_direct {
+            lowering.for_codegen_with_proof(f, is_proven)
         } else {
             None
         };
-        let direct_in_one_mode = direct_candidate
-            .as_ref()
-            .is_some_and(|s| is_direct_eligible(s, true) != is_direct_eligible(s, false));
-        let cache_mode = if ssa_is_mode_dependent(&full_ssa) || direct_in_one_mode {
+        let direct_candidate = promoted.then_some(&full_ssa).or(alternate.as_ref());
+        let cache_mode = if ssa_is_mode_dependent(&full_ssa)
+            || direct_candidate.is_some_and(|s| {
+                (promoted || is_direct_eligible(s, with_rt)) != is_direct_eligible(s, !with_rt)
+            }) {
             Mode::of(self.jit_mode)
         } else {
             Mode::Shared
         };
         if let Some(ssa_fn) = direct_candidate {
-            self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
+            self.ssa_opt_stats.record_ssa_fn_stats(ssa_fn);
             let ssa_code_opt = if self.obj_mode {
-                emit_ssa_fn_arm64_obj(&ssa_fn)
+                emit_ssa_fn_arm64_obj(ssa_fn)
             } else {
-                emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode)
+                emit_ssa_fn_arm64_with_rt(ssa_fn, self.jit_mode)
             };
             if let Some(ssa_code) = ssa_code_opt {
                 let used_jit_rt = ssa_code.uses_jit_rt || !ssa_code.ext_call_patches.is_empty();
@@ -1244,7 +1244,7 @@ impl Arm64Emitter {
         self.needs_print_f64 = false;
         self.cur_fn_used_abs_addr = false;
 
-        self.emit_full_ssa_fn(&full_ssa, memo_idx)?;
+        self.emit_full_ssa_with_simd(&full_ssa, memo_idx, &simd_loops)?;
 
         let fn_needs_u64 = self.needs_print_u64;
         let fn_needs_i64 = self.needs_print_i64;
@@ -1850,16 +1850,16 @@ pub fn compile_to_arm64_jit_words_with_proofs(
     module: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<Arm64JitCompiled, String> {
-    compile_arm64_jit_entry(module, "main", proven_fns)
+    compile_arm64_jit_entry(Cow::Borrowed(module), "main", proven_fns)
 }
 
 fn compile_arm64_jit_entry(
-    module: &Module,
+    module: Cow<'_, Module>,
     entry: &str,
     proven_fns: &BTreeSet<String>,
 ) -> Result<Arm64JitCompiled, String> {
     let t0 = Instant::now();
-    let mut m = module.clone();
+    let mut m = module.into_owned();
     let _mono_stats = specialize_module(&mut m);
     crate::stdlib::prune_unused_stdlib_fns(&mut m);
     let mut opt_stats = optimize_module_for_codegen(&mut m);
@@ -1908,12 +1908,12 @@ pub fn jit_run_arm64_with_proofs(
     module: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<Arm64JitResult, String> {
-    jit_run_arm64_entry(module, "main", proven_fns)
+    jit_run_arm64_entry(Cow::Borrowed(module), "main", proven_fns)
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) fn jit_run_arm64_entry(
-    module: &Module,
+    module: Cow<'_, Module>,
     entry: &str,
     proven_fns: &BTreeSet<String>,
 ) -> Result<Arm64JitResult, String> {

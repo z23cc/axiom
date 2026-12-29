@@ -33,3 +33,25 @@ axiom verify-bin app --integrity-only
 Unsigned builds, ship and self-hosted AXCERT01 outputs can be checked for consistency. A successful integrity check returns `INTEGRITY_ONLY` and `valid: false`. Anyone can recompute these checksums. This mode also skips signature verification for signed files. The keyless library function and MCP verifier perform only this check.
 
 The CLI exits with 0 for a successful requested mode, 2 for a failed verification or omitted trust mode, and 1 for usage or I/O errors. Do not distribute a build after any error. Certificate embedding occurs after compilation, so an output file may already exist.
+
+## Per-function Alethe evidence
+
+Use this optional path for small scalar contracts. It produces a separate directory and leaves the AXCERT02 binary format unchanged. Generation needs Z3, cvc5 and Carcara on PATH. The example has been tested with cvc5 1.5.0 and Carcara 1.2.0.
+
+```sh
+axiom prove examples/proof_views.ax --fn choose --alethe choose-evidence --json
+```
+
+Use a new directory. Each numbered pair contains the original SMT-LIB counterexample query and the corresponding Alethe refutation. The export uses QF_LIA for loop-free scalar arithmetic and Boolean conditions. Unsupported translations, timeouts and incomplete proofs can occur even for functions that pass the ordinary Z3 check. An error leaves intermediate files for inspection. Only a complete check of every obligation publishes `manifest.json`. The command accepts exactly `valid` from `carcara check`. A `holey` verdict never counts as checked evidence.
+
+The manifest records the function, property, compiler identifier, tool versions, source digests, clause names and digests of the problem and proof files. Keep the returned `manifest_sha256` with the trusted release metadata. Compare the source digests to the intended inputs. A digest supplied by the same untrusted sender as the directory provides no authentication.
+
+With only Carcara on PATH, pass the independently pinned digest to recheck all the stored refutations.
+
+```sh
+axiom replay-proof choose-evidence --digest "$TRUSTED_MANIFEST_SHA256" --json
+```
+
+A successful replay covers the stored formulas. It trusts the manifest for their provenance and completeness. Translation from source, satisfiability of entry assumptions (checked with Z3 during generation), correspondence to a binary and machine-code correctness remain separate trust obligations. Ordinary `check`, JIT and native builds do not launch these additional tools.
+
+Run the external integration test with `cargo test --release --test proof_evidence -- --include-ignored`.

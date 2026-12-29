@@ -382,6 +382,24 @@ impl X86Emitter {
 
                 // Pre-loop hoisted bounds checks (preserves RCX = start, R8 = end)
                 self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX (save end)
+                if sl.checked_arithmetic {
+                    // RCX and R8 already carry start and end for the SysV call.
+                    self.emit_store_rbp_neg_rax(iv_off);
+                    for (reg, vec, slot) in [
+                        (7, *a_vec, *a_slot),
+                        (6, *b_vec, *b_slot),
+                        (2, *dst_vec, *dst_slot),
+                    ] {
+                        self.emit_x86_load_vec_handle_rax(layout, vec, slot);
+                        self.emit_mov_rr(reg, 0);
+                    }
+                    let flags = op.checked_map_flags(*checked_a, *checked_b, *checked_dst);
+                    self.emit(&[0x41, 0xb9, flags, 0, 0, 0]); // MOV R9D, flags
+                    self.emit_x86_ext_rt_call("axiom_checked_map_range")?;
+                    self.patch_rel32(j_done, self.code.len());
+                    return Ok(());
+                }
+
                 if *checked_a {
                     self.emit_x86_vec_range_check(layout, *a_vec, *a_slot);
                 }
@@ -413,14 +431,6 @@ impl X86Emitter {
                 self.emit(&[0x4c, 0x8b, 0x00]); // MOV R8, [RAX]
                 self.emit(&[0x4d, 0x8d, 0x04, 0xc8]); // LEA R8, [R8 + RCX*8]
 
-                if sl.checked_arithmetic {
-                    self.emit_mov_rr(2, 8); // RDX = dst
-                    self.emit(&[0x4b, 0x8d, 0x0c, 0x91]); // RCX = R9 + R10*4
-                    self.emit(&[0x41, 0xb8, u8::from(*op == VecSimdOp::Sub), 0, 0, 0]);
-                    self.emit_x86_ext_rt_call("axiom_checked_map")?;
-                    self.patch_rel32(j_done, self.code.len());
-                    return Ok(());
-                }
                 self.emit(&[0x4d, 0x85, 0xd2]); // TEST R10, R10
                 self.emit(&[0x0f, 0x84]); // JZ skip_vec
                 let j_skip_vec = self.code.len();

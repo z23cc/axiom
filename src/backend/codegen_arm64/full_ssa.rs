@@ -30,6 +30,15 @@ impl Arm64Emitter {
         memo_idx: Option<usize>,
     ) -> Result<(), String> {
         let simd_loops = detect_ssa_simd_loops(ssa, self.jit_mode || self.obj_mode);
+        self.emit_full_ssa_with_simd(ssa, memo_idx, &simd_loops)
+    }
+
+    pub(super) fn emit_full_ssa_with_simd(
+        &mut self,
+        ssa: &SsaFn,
+        memo_idx: Option<usize>,
+        simd_loops: &HashMap<BlockId, SsaSimdLoop>,
+    ) -> Result<(), String> {
         let skip_blocks: BTreeSet<BlockId> = simd_loops.values().map(|s| s.body_bb).collect();
         let layout = self.build_full_ssa_layout(ssa, memo_idx.is_some());
 

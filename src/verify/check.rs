@@ -8,6 +8,8 @@ mod names;
 mod pipelines;
 mod statements;
 
+pub use arenas::{capture_report, CallbackCapture, CaptureReport, FunctionCaptures, NamedCallback};
+
 use crate::ast::*;
 use crate::fmt;
 use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns, OnUnknownType};

@@ -212,3 +212,91 @@ fn runtime_reduction_matches_scalar_for_unaligned_pairs_and_all_tails() {
         }
     }
 }
+
+/// Each lane produces the low word and a bit recording a lost carry/borrow.
+/// The kernel may store all four pairs only if their combined mask is clear.
+#[test]
+fn checked_map_lane_flags_and_batch_commit_match_scalar() {
+    for (op, bad, carries) in [
+        (
+            "bvadd",
+            "(bvult r x)",
+            "(bvor (bvand x y) (bvand (bvor x y) (bvnot r)))",
+        ),
+        (
+            "bvsub",
+            "(bvult x y)",
+            "(bvor (bvand (bvnot x) y) (bvand (bvnot (bvxor x y)) r))",
+        ),
+    ] {
+        check(
+            &format!(
+                "(define-fun wide () (_ BitVec 65)
+                    ({op} ((_ zero_extend 1) x) ((_ zero_extend 1) y)))
+                 (define-fun r () (_ BitVec 64) ({op} x y))
+                 (assert (or (distinct r ((_ extract 63 0) wide))
+                             (distinct ((_ extract 63 63) {carries}) ((_ extract 64 64) wide))
+                             (distinct {bad} (= ((_ extract 64 64) wide) #b1))))"
+            ),
+            "unsat",
+        );
+    }
+    // One 2-bit mask per pair. A lone nonzero lane must veto the entire
+    // batch, including pairs earlier than the one with a fault.
+    let masks = "(declare-const a (_ BitVec 2))
+                 (declare-const b (_ BitVec 2))
+                 (declare-const c (_ BitVec 2))
+                 (declare-const d (_ BitVec 2))
+                 (define-fun safe () Bool (= (concat a b c d) #x00))";
+    check(
+        &format!("{masks} (assert (distinct safe (= (bvor a b c d) #b00)))"),
+        "unsat",
+    );
+    check(
+        &format!("{masks} (assert (distinct safe (= (bvor a b c) #b00)))"),
+        "sat",
+    );
+}
+
+#[test]
+fn checked_map_commits_only_the_valid_prefix_in_place_or_out_of_place() {
+    extern "C" {
+        fn axiom_checked_map_prefix(
+            a: *const u64,
+            b: *const u64,
+            out: *mut u64,
+            count: u64,
+            sub: u64,
+        ) -> u64;
+    }
+    for sub in [false, true] {
+        for n in 0..=33 {
+            for first_bad in 0..=n {
+                // Include multiple faults, unaligned vector reads, and sentinels
+                // just outside the written range. first_bad == n means success.
+                let mut a = [u64::MAX - 32; 35];
+                let b = [31u64; 35];
+                a[1 + first_bad..1 + n].fill(if sub { 0 } else { u64::MAX });
+                let expected = if sub { a[0] - 31 } else { a[0] + 31 };
+                for in_place in [false, true] {
+                    let mut out = if in_place { a } else { [7; 35] };
+                    let mut reference = out;
+                    reference[1..1 + first_bad].fill(expected);
+                    let dst = out[1..].as_mut_ptr();
+                    let src = if in_place {
+                        dst.cast_const()
+                    } else {
+                        a[1..].as_ptr()
+                    };
+                    // Both inputs and the output have room for n elements.
+                    // Exact aliasing of one input and the output is allowed.
+                    let done = unsafe {
+                        axiom_checked_map_prefix(src, b[1..].as_ptr(), dst, n as u64, sub.into())
+                    };
+                    assert_eq!(done, first_bad as u64);
+                    assert_eq!(out, reference, "sub={sub}, len={n}, at={first_bad}");
+                }
+            }
+        }
+    }
+}

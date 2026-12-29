@@ -1256,7 +1256,7 @@ impl<'a> Interpreter<'a> {
                             };
                             Ok(self.world.stage_vec(sliced, false))
                         }
-                        "sum" => Ok(Value::U64(vec.iter().copied().sum())),
+                        "sum" => Ok(Value::U64(vec.iter().copied().fold(0, u64::wrapping_add))),
                         "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
                         "reserve" => {
                             let cap = eval_args

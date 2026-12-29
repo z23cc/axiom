@@ -50,6 +50,19 @@ fn scalar(e: &Expr, vars: &Vars<'_>) -> bool {
         Expr::Var(v, _) => vars.get(v.as_str()) == Some(&Kind::Scalar),
         Expr::Binary { lhs, rhs, .. } => scalar(lhs, vars) && scalar(rhs, vars),
         Expr::Unary { expr, .. } => scalar(expr, vars),
+        // Guarded preallocation passes an if-expression to with_capacity.
+        // A branch containing statements could store a reference outside the loop.
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            scalar(cond, vars)
+                && [then_blk, else_blk].iter().all(|b| {
+                    b.stmts.is_empty() && b.tail.as_deref().is_some_and(|e| scalar(e, vars))
+                })
+        }
         Expr::MethodCall {
             receiver,
             method,

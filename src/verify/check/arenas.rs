@@ -131,8 +131,18 @@ enum Callee<'m> {
 struct Function<'m> {
     name: String,
     params: &'m [Param],
-    ret_ty: Option<&'m TypeExpr>,
+    declaration: Option<&'m FnDef>,
     body: &'m Block,
+}
+
+impl Function<'_> {
+    fn ret_ty(&self) -> Option<&TypeExpr> {
+        self.declaration.map(|f| &f.ret_ty)
+    }
+
+    fn uses(&self) -> Vec<String> {
+        self.declaration.map(|f| f.uses.clone()).unwrap_or_default()
+    }
 }
 
 struct Program<'m> {
@@ -157,6 +167,8 @@ struct Known<'m> {
     /// What assignments add to a variable, by function, declaration and name.
     assigned: BTreeMap<(usize, usize, usize, &'m str), Memory>,
     to_walk: BTreeSet<usize>,
+    // Allocated only for an explicit capture report.
+    captures: Option<Box<CaptureLog>>,
 }
 
 #[derive(Clone, Copy)]
@@ -237,26 +249,192 @@ struct Walk<'a, 'm> {
     escapes: Vec<Diagnostic>,
 }
 
+/// A conservative may-analysis of memory origins and callback contexts.
+/// A missing entry is not a proof of purity, ownership or non-escape.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct CaptureReport {
+    pub functions: Vec<FunctionCaptures>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct FunctionCaptures {
+    pub name: String,
+    /// Declared effects, independent of whether a callback actually runs.
+    pub uses: Vec<String>,
+    /// Parameters invoked on some path, including through other functions.
+    pub callbacks: Vec<CallbackCapture>,
+    /// Resolved named functions passed to higher-order calls in this body.
+    pub named_callbacks: Vec<NamedCallback>,
+    /// Parameters whose memory may be reachable from the return value.
+    pub returned: Vec<String>,
+    /// Parameters whose memory may be shared with a table, channel or task.
+    pub shared: Vec<String>,
+    /// Destination parameter to the source parameters retained in it.
+    pub stored_in: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct CallbackCapture {
+    pub parameter: String,
+    pub in_arena: bool,
+    pub in_task: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct NamedCallback {
+    pub line: usize,
+    pub col: usize,
+    pub callee: String,
+    pub parameter: String,
+    pub callback: String,
+    pub uses: Vec<String>,
+    pub in_arena: bool,
+    pub in_task: bool,
+}
+
+#[derive(Default)]
+struct CaptureLog {
+    sites: BTreeMap<usize, BTreeSet<NamedCallback>>,
+    in_task: bool,
+}
+
+/// Report the same fixed point used by the arena checker, even for modules
+/// with no explicit arenas. This does not run or change the type checker.
+pub fn capture_report(m: &Module) -> CaptureReport {
+    let mut report = CaptureReport::default();
+    let mut m = crate::stdlib::with_referenced_stdlib(m);
+    let recursive = |m: &Module| !alias_cycles(m).is_empty() || !endless_growth(m).is_empty();
+    if recursive(&m) {
+        report
+            .limitations
+            .push("Recursive aliases or unbounded type growth prevent capture analysis.".into());
+        return report;
+    }
+    if crate::opt::generic_types::has_generic_adts(&m)
+        || m.items
+            .iter()
+            .any(|it| matches!(it, Item::Fn(f) if !f.type_params.is_empty()))
+    {
+        let copies = m.to_mut();
+        let generic = monomorphize_generic_fns(copies, OnUnknownType::KeepCall);
+        if !generic.endless.is_empty() {
+            report
+                .limitations
+                .push("Unbounded generic instantiation prevents capture analysis.".into());
+            return report;
+        }
+        crate::opt::generic_types::monomorphize_generic_types(copies);
+        if recursive(copies) {
+            report
+                .limitations
+                .push("Recursive types after specialization prevent capture analysis.".into());
+            return report;
+        }
+        report.limitations.push(
+            "Only concrete generic instances are analyzed. Unresolved calls may be missing.".into(),
+        );
+    }
+    let mut program = Program::of(&m, false);
+    for ((owner, method), indices) in &program.methods {
+        for &index in indices {
+            program.functions[index].name = format!("{owner}::{method}");
+        }
+    }
+    let mut known = Known {
+        captures: Some(Box::default()),
+        ..Known::default()
+    };
+    let mut invalid = false;
+    fixed_point(&program, &mut known, |_, errors| {
+        invalid |= !errors.is_empty()
+    });
+    if invalid {
+        report.limitations.push("Arena escape diagnostics were encountered. Run axiom check before relying on the summaries.".into());
+    }
+    let mut sites = known.captures.unwrap().sites;
+    for (index, f) in program.functions.iter().enumerate() {
+        let summary = known
+            .summaries
+            .remove(&Callee::Function(index))
+            .unwrap_or_default();
+        if f.params.len() > 64 {
+            report.limitations.push(format!(
+                "{}: parameters 64 and later share a memory-origin bit and are reported together.",
+                f.name
+            ));
+        }
+        let sources = |memory: Memory| {
+            f.params
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| memory.args & Place::of_param(*i).params != 0)
+                .map(|(_, p)| p.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut stored_in = BTreeMap::new();
+        for (i, dest) in f.params.iter().enumerate() {
+            // The last origin bit represents *all* parameters from index 63.
+            if let Some(&memory) = summary.stores.get(&i.min(63)) {
+                let retained = sources(memory);
+                if !retained.is_empty() {
+                    stored_in.insert(dest.name.clone(), retained);
+                }
+            }
+        }
+        let callbacks = summary
+            .calls
+            .iter()
+            .map(|call| CallbackCapture {
+                parameter: f.params[call.param].name.clone(),
+                in_arena: call.in_arena,
+                in_task: call.in_task,
+            })
+            .collect();
+        report.functions.push(FunctionCaptures {
+            name: f.name.clone(),
+            uses: f.uses(),
+            callbacks,
+            named_callbacks: sites
+                .remove(&index)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            returned: sources(summary.returns),
+            shared: sources(summary.shares),
+            stored_in,
+        });
+    }
+    report
+}
+
 /// One error for each value that can be used after its `arena` block ended. `m` has no generic
 /// functions: what a value of type `T` points into is only known in a copy.
 pub(super) fn escapes(m: &Module, has_errors: bool) -> Vec<Diagnostic> {
     let program = Program::of(m, has_errors);
-    let mut known = Known {
-        to_walk: (0..program.functions.len()).collect(),
-        ..Known::default()
-    };
     let mut found: Vec<Vec<Diagnostic>> = vec![Vec::new(); program.functions.len()];
-    // In rounds, or a caller of many functions would be walked again after each of them.
-    while !known.to_walk.is_empty() {
-        for function in std::mem::take(&mut known.to_walk) {
-            known.to_walk.remove(&function);
-            found[function] = Walk::new(&program, &mut known, function).run();
-        }
-    }
+    fixed_point(&program, &mut Known::default(), |function, errors| {
+        found[function] = errors
+    });
     let mut reported = BTreeSet::new();
     let mut found: Vec<_> = found.into_iter().flatten().collect();
     found.retain(|d| reported.insert((d.line, d.col)));
     found
+}
+
+fn fixed_point<'m>(
+    program: &Program<'m>,
+    known: &mut Known<'m>,
+    mut collect: impl FnMut(usize, Vec<Diagnostic>),
+) {
+    known.to_walk = (0..program.functions.len()).collect();
+    // In rounds, or a caller of many functions would be walked again after each of them.
+    while !known.to_walk.is_empty() {
+        for function in std::mem::take(&mut known.to_walk) {
+            known.to_walk.remove(&function);
+            collect(function, Walk::new(program, known, function).run());
+        }
+    }
 }
 
 impl<'m> Program<'m> {
@@ -290,7 +468,7 @@ impl<'m> Program<'m> {
                 Item::Test(t) => program.functions.push(Function {
                     name: format!("test::{}", t.name),
                     params: &[],
-                    ret_ty: None,
+                    declaration: None,
                     body: &t.body,
                 }),
                 Item::Table(t) => {
@@ -306,7 +484,7 @@ impl<'m> Program<'m> {
         self.functions.push(Function {
             name: f.name.clone(),
             params: &f.params,
-            ret_ty: Some(&f.ret_ty),
+            declaration: Some(f),
             body: &f.body,
         });
     }
@@ -387,7 +565,7 @@ impl<'a, 'm> Walk<'a, 'm> {
         }
         let result = self.block(f.body);
         if let Some(tail) = &f.body.tail {
-            self.give_back(result, f.ret_ty, tail.span());
+            self.give_back(result, f.ret_ty(), tail.span());
         }
         let params = self.frame.vars.split_off(0);
         for (var, p) in params.into_iter().zip(f.params) {
@@ -706,7 +884,7 @@ impl<'a, 'm> Walk<'a, 'm> {
             Stmt::Return { value, span } => {
                 if let Some(e) = value {
                     let value = self.expr(e);
-                    let ret_ty = self.program.functions[self.function].ret_ty;
+                    let ret_ty = self.program.functions[self.function].ret_ty();
                     self.give_back(value, ret_ty, *span);
                 }
             }
@@ -784,7 +962,16 @@ impl<'a, 'm> Walk<'a, 'm> {
         let frame = &mut self.frame;
         let outer = (frame.alloc, frame.outside_task);
         (frame.alloc, frame.outside_task) = (STATIC, frame.vars.len());
+        // A task can start before the first local binding (outside_task == 0).
+        let was_task = self
+            .known
+            .captures
+            .as_mut()
+            .map(|log| std::mem::replace(&mut log.in_task, true));
         run(self);
+        if let (Some(log), Some(previous)) = (&mut self.known.captures, was_task) {
+            log.in_task = previous;
+        }
         (self.frame.alloc, self.frame.outside_task) = outer;
     }
 
@@ -1116,6 +1303,26 @@ impl<'a, 'm> Walk<'a, 'm> {
         }
     }
 
+    fn record_callback(&mut self, code: Code<'m>, callee: &str, parameter: &str, span: Span) {
+        let (Some(log), Code::Function(index)) = (&mut self.known.captures, code) else {
+            return;
+        };
+        let callback = &self.program.functions[index];
+        log.sites
+            .entry(self.function)
+            .or_default()
+            .insert(NamedCallback {
+                line: span.line,
+                col: span.col,
+                callee: callee.into(),
+                parameter: parameter.into(),
+                callback: callback.name.clone(),
+                uses: callback.uses(),
+                in_arena: self.frame.alloc > CALL,
+                in_task: log.in_task,
+            });
+    }
+
     /// A call of `callee` with these arguments.
     fn apply(&mut self, callee: Callee<'m>, args: &[Arg<'m>], span: Span) -> Memory {
         let callers = self.known.callers.entry(callee).or_default();
@@ -1131,6 +1338,7 @@ impl<'a, 'm> Walk<'a, 'm> {
                 continue;
             };
             let run = |walk: &mut Self| {
+                walk.record_callback(code, name, &params[call.param].name, span);
                 let value = walk.fresh();
                 let given = |_| Arg {
                     name: "the value",
@@ -1227,7 +1435,14 @@ impl<'a, 'm> Walk<'a, 'm> {
         for arg in args {
             last = match self.code(&arg.expr) {
                 // `map`, `fold` and the like give it numbers.
-                Some(code) => self.run_code(code, &[], &[], span),
+                Some(code) => {
+                    if self.known.captures.is_some()
+                        && crate::verify::expr_ty::is_pipeline_method(method)
+                    {
+                        self.record_callback(code, method, "callback", span);
+                    }
+                    self.run_code(code, &[], &[], span)
+                }
                 None => self.expr(&arg.expr),
             };
         }

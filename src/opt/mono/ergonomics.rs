@@ -16,9 +16,29 @@ use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes, TryKind};
 // and engine after this one counts a range in `u64`. Pipelines have the same problem, and
 // `pipelines.rs` turns them into such loops first.
 
-pub(crate) fn lower_tries_and_ranges(m: &mut Module) {
+// Observe allocation counters during the existing traversal instead of
+// allocating a whole-module set of call names on the JIT path.
+#[derive(Default)]
+struct RangeLowering {
+    counter: usize,
+    has_push: bool,
+    observes_allocations: bool,
+}
+
+impl RangeLowering {
+    fn observe(&mut self, method: &str) {
+        match method {
+            "push" => self.has_push = true,
+            "live_allocs" | "freed_allocs" | "freed_bytes" => self.observes_allocations = true,
+            _ => {}
+        }
+    }
+}
+
+/// Whether fill preallocation is both useful and unobservable in this module.
+pub(crate) fn lower_tries_and_ranges(m: &mut Module) -> bool {
     let types = DeclaredTypes::of(m);
-    let mut counter = 0usize;
+    let mut pass = RangeLowering::default();
     for item in &mut m.items {
         let (fns, target) = match item {
             Item::Fn(f) => (std::slice::from_mut(f), None),
@@ -26,8 +46,19 @@ pub(crate) fn lower_tries_and_ranges(m: &mut Module) {
                 let target = TypeExpr::Named(im.target_ty.clone());
                 (im.methods.as_mut_slice(), Some(target))
             }
+            // Only unspecialized impls are skipped by this lowering.
+            Item::Impl(im) => {
+                let mut calls = BTreeSet::new();
+                for f in &im.methods {
+                    crate::verify::effects::collect_block_calls(&f.body, &mut calls);
+                }
+                for name in calls.iter().filter_map(|s| s.strip_prefix("method:")) {
+                    pass.observe(name);
+                }
+                continue;
+            }
             Item::Test(t) => {
-                lower_try_block(&mut t.body, None, &types, &mut Env::new(), &mut counter);
+                lower_try_block(&mut t.body, None, &types, &mut Env::new(), &mut pass);
                 continue;
             }
             _ => continue,
@@ -40,20 +71,21 @@ pub(crate) fn lower_tries_and_ranges(m: &mut Module) {
             }
             // The interpreter runs the contracts.
             for clause in &mut f.requires {
-                lower_try_expr(clause, None, &types, &mut locals, &mut counter);
+                lower_try_expr(clause, None, &types, &mut locals, &mut pass);
             }
             let result = f.ensures_bind.clone();
             let hidden = bind(&mut locals, result.map(|r| (r, Some(f.ret_ty.clone()))));
             for clause in &mut f.ensures {
-                lower_try_expr(clause, None, &types, &mut locals, &mut counter);
+                lower_try_expr(clause, None, &types, &mut locals, &mut pass);
             }
             unbind(&mut locals, hidden);
             let ret_kind = types.classify_try_ty(&f.ret_ty);
             // The generic functions that are left have no code of their own.
             let ret_kind = ret_kind.as_ref().filter(|_| f.type_params.is_empty());
-            lower_try_block(&mut f.body, ret_kind, &types, &mut locals, &mut counter);
+            lower_try_block(&mut f.body, ret_kind, &types, &mut locals, &mut pass);
         }
     }
+    pass.has_push && !pass.observes_allocations
 }
 
 /// Replaces a range over `i64` by a loop that every engine counts right.
@@ -211,7 +243,7 @@ fn lower_try_block(
     ret_kind: Option<&TryKind>,
     types: &DeclaredTypes,
     locals: &mut Env,
-    counter: &mut usize,
+    pass: &mut RangeLowering,
 ) {
     let mut hidden = Hidden::new();
     let mut stmts = Vec::with_capacity(blk.stmts.len());
@@ -221,7 +253,7 @@ fn lower_try_block(
             var, iter, body, ..
         } = &mut stmt
         {
-            if let Some(iter) = Pipeline::of_loop(iter, types, &lookup(locals), counter) {
+            if let Some(iter) = Pipeline::of_loop(iter, types, &lookup(locals), &mut pass.counter) {
                 stmt = iter.into_loop(|value, ty| {
                     let mut stmts = vec![Stmt::Let {
                         mutable: false,
@@ -243,28 +275,28 @@ fn lower_try_block(
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                lower_try_expr(value, ret_kind, types, locals, counter);
+                lower_try_expr(value, ret_kind, types, locals, pass);
                 let ty = ty.clone().or_else(|| types.expr_ty(value, &lookup(locals)));
                 hidden.extend(bind(locals, [(name.clone(), ty)]));
             }
             Stmt::Assign { target, value, .. } => {
                 match target {
                     LValue::TableField { key, .. } => {
-                        lower_try_expr(key, ret_kind, types, locals, counter);
+                        lower_try_expr(key, ret_kind, types, locals, pass);
                     }
                     LValue::Index { index, .. } => {
-                        lower_try_expr(index, ret_kind, types, locals, counter);
+                        lower_try_expr(index, ret_kind, types, locals, pass);
                     }
                     _ => {}
                 }
-                lower_try_expr(value, ret_kind, types, locals, counter);
+                lower_try_expr(value, ret_kind, types, locals, pass);
             }
             Stmt::Return { value: Some(v), .. }
             | Stmt::Fail {
                 message: Some(v), ..
             }
             | Stmt::ExprStmt { expr: v, .. } => {
-                lower_try_expr(v, ret_kind, types, locals, counter);
+                lower_try_expr(v, ret_kind, types, locals, pass);
             }
             Stmt::If {
                 cond,
@@ -272,15 +304,15 @@ fn lower_try_block(
                 else_blk,
                 ..
             } => {
-                lower_try_expr(cond, ret_kind, types, locals, counter);
-                lower_try_block(then_blk, ret_kind, types, locals, counter);
+                lower_try_expr(cond, ret_kind, types, locals, pass);
+                lower_try_block(then_blk, ret_kind, types, locals, pass);
                 if let Some(eb) = else_blk {
-                    lower_try_block(eb, ret_kind, types, locals, counter);
+                    lower_try_block(eb, ret_kind, types, locals, pass);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                lower_try_expr(cond, ret_kind, types, locals, counter);
-                lower_try_block(body, ret_kind, types, locals, counter);
+                lower_try_expr(cond, ret_kind, types, locals, pass);
+                lower_try_block(body, ret_kind, types, locals, pass);
             }
             Stmt::ForRange {
                 var,
@@ -289,12 +321,12 @@ fn lower_try_block(
                 body,
                 ..
             } => {
-                lower_try_expr(start, ret_kind, types, locals, counter);
-                lower_try_expr(end, ret_kind, types, locals, counter);
+                lower_try_expr(start, ret_kind, types, locals, pass);
+                lower_try_expr(end, ret_kind, types, locals, pass);
                 let var_ty = types.range_ty(start, end, &lookup(locals));
                 signed_range = var_ty == TypeExpr::I64;
                 let hidden = bind(locals, [(var.clone(), Some(var_ty))]);
-                lower_try_block(body, ret_kind, types, locals, counter);
+                lower_try_block(body, ret_kind, types, locals, pass);
                 unbind(locals, hidden);
             }
             Stmt::ParFor {
@@ -304,32 +336,32 @@ fn lower_try_block(
                 body,
                 ..
             } => {
-                lower_try_expr(start, ret_kind, types, locals, counter);
-                lower_try_expr(end, ret_kind, types, locals, counter);
+                lower_try_expr(start, ret_kind, types, locals, pass);
+                lower_try_expr(end, ret_kind, types, locals, pass);
                 let var_ty = types.range_ty(start, end, &lookup(locals));
                 signed_range = var_ty == TypeExpr::I64;
                 let hidden = bind(locals, [(var.clone(), Some(var_ty))]);
-                lower_try_block(body, None, types, locals, counter);
+                lower_try_block(body, None, types, locals, pass);
                 unbind(locals, hidden);
             }
             Stmt::ForIn {
                 var, iter, body, ..
             } => {
-                lower_try_expr(iter, ret_kind, types, locals, counter);
+                lower_try_expr(iter, ret_kind, types, locals, pass);
                 let elem = match types.expr_ty(iter, &lookup(locals)) {
                     Some(TypeExpr::Named(container)) => vec_elem_ty(&container),
                     _ => None,
                 };
                 let hidden = bind(locals, [(var.clone(), elem)]);
-                lower_try_block(body, ret_kind, types, locals, counter);
+                lower_try_block(body, ret_kind, types, locals, pass);
                 unbind(locals, hidden);
             }
             Stmt::Arena { body, .. } => {
-                lower_try_block(body, ret_kind, types, locals, counter);
+                lower_try_block(body, ret_kind, types, locals, pass);
             }
             // A `?` in a task has no function to return from.
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
-                lower_try_block(body, None, types, locals, counter);
+                lower_try_block(body, None, types, locals, pass);
             }
             Stmt::Return { value: None, .. }
             | Stmt::Fail { message: None, .. }
@@ -337,14 +369,14 @@ fn lower_try_block(
             | Stmt::Continue(_) => {}
         }
         if signed_range {
-            push_signed_range(stmt, counter, &mut stmts);
+            push_signed_range(stmt, &mut pass.counter, &mut stmts);
         } else {
             stmts.push(stmt);
         }
     }
     blk.stmts = stmts;
     if let Some(tail) = &mut blk.tail {
-        lower_try_expr(tail, ret_kind, types, locals, counter);
+        lower_try_expr(tail, ret_kind, types, locals, pass);
     }
     unbind(locals, hidden);
 }
@@ -355,14 +387,14 @@ fn lower_try_expr(
     ret_kind: Option<&TryKind>,
     types: &DeclaredTypes,
     locals: &mut Env,
-    counter: &mut usize,
+    pass: &mut RangeLowering,
 ) {
-    if let Some(typed) = typed_pipeline(e, types, &lookup(locals), counter) {
+    if let Some(typed) = typed_pipeline(e, types, &lookup(locals), &mut pass.counter) {
         *e = typed;
     }
     match e {
         Expr::Try { expr: inner, span } => {
-            lower_try_expr(inner, ret_kind, types, locals, counter);
+            lower_try_expr(inner, ret_kind, types, locals, pass);
             let Some(ret_kind) = ret_kind else {
                 return;
             };
@@ -385,8 +417,8 @@ fn lower_try_expr(
                         ..
                     },
                 ) => {
-                    *counter += 1;
-                    let bind_v = format!("__try_v_{}", *counter);
+                    pass.counter += 1;
+                    let bind_v = format!("__try_v_{}", pass.counter);
                     let ret_stmt = Stmt::Return {
                         value: Some(Expr::VariantLit {
                             typestate: ret_enum.clone(),
@@ -453,9 +485,9 @@ fn lower_try_expr(
                         ..
                     },
                 ) => {
-                    *counter += 1;
-                    let bind_v = format!("__try_v_{}", *counter);
-                    let bind_e = format!("__try_e_{}", *counter);
+                    pass.counter += 1;
+                    let bind_v = format!("__try_v_{}", pass.counter);
+                    let bind_e = format!("__try_e_{}", pass.counter);
                     let ret_stmt = Stmt::Return {
                         value: Some(Expr::VariantLit {
                             typestate: ret_enum.clone(),
@@ -520,8 +552,8 @@ fn lower_try_expr(
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            lower_try_expr(lhs, ret_kind, types, locals, counter);
-            lower_try_expr(rhs, ret_kind, types, locals, counter);
+            lower_try_expr(lhs, ret_kind, types, locals, pass);
+            lower_try_expr(rhs, ret_kind, types, locals, pass);
         }
         Expr::Unary { expr: x, .. }
         | Expr::FieldAccess { expr: x, .. }
@@ -529,17 +561,17 @@ fn lower_try_expr(
         | Expr::Declassify { expr: x, .. }
         | Expr::Sanitize { expr: x, .. }
         | Expr::Comptime { expr: x, .. }
-        | Expr::Old(x, _) => lower_try_expr(x, ret_kind, types, locals, counter),
+        | Expr::Old(x, _) => lower_try_expr(x, ret_kind, types, locals, pass),
         Expr::Call { callee, args, .. } => {
             for (nth, a) in args.iter_mut().enumerate() {
                 match (&mut a.expr, types.closure_params(callee, nth)) {
                     (Expr::Closure { params, body, .. }, Some(tys)) => {
                         let typed = params.iter().cloned().zip(tys.into_iter().map(Some));
                         let hidden = bind(locals, typed);
-                        lower_try_expr(body, None, types, locals, counter);
+                        lower_try_expr(body, None, types, locals, pass);
                         unbind(locals, hidden);
                     }
-                    (e, _) => lower_try_expr(e, ret_kind, types, locals, counter),
+                    (e, _) => lower_try_expr(e, ret_kind, types, locals, pass),
                 }
             }
         }
@@ -549,43 +581,64 @@ fn lower_try_expr(
             args,
             ..
         } => {
+            pass.observe(method);
             for a in &mut *args {
-                lower_try_expr(&mut a.expr, ret_kind, types, locals, counter);
+                lower_try_expr(&mut a.expr, ret_kind, types, locals, pass);
             }
             if let ("send", [message]) = (method.as_str(), args.as_mut_slice()) {
                 let channel = locals.get(receiver).cloned().flatten();
-                type_message(channel, &mut message.expr, counter);
+                type_message(channel, &mut message.expr, &mut pass.counter);
             }
         }
         Expr::MethodCallExpr {
             receiver,
             method,
             args,
-            ..
+            span,
         } => {
-            lower_try_expr(receiver, ret_kind, types, locals, counter);
+            // Both interpreter contracts and guards inserted for unchecked
+            // callers execute ordinary reads. No view handle is materialized.
+            use crate::verify::expr_ty::{view_projection_ty, view_receiver};
+            if let Some(name) = view_receiver(receiver, method, args) {
+                if locals
+                    .get(name)
+                    .and_then(Option::as_ref)
+                    .and_then(|ty| view_projection_ty(ty, method))
+                    .is_some()
+                {
+                    *e = Expr::MethodCall {
+                        receiver: name.to_owned(),
+                        method: std::mem::take(method),
+                        args: std::mem::take(args),
+                        span: *span,
+                    };
+                    return;
+                }
+            }
+            lower_try_expr(receiver, ret_kind, types, locals, pass);
+            pass.observe(method);
             for a in &mut *args {
-                lower_try_expr(&mut a.expr, ret_kind, types, locals, counter);
+                lower_try_expr(&mut a.expr, ret_kind, types, locals, pass);
             }
             if let ("send", [message]) = (method.as_str(), args.as_mut_slice()) {
                 let channel = types.expr_ty(receiver, &lookup(locals));
-                type_message(channel, &mut message.expr, counter);
+                type_message(channel, &mut message.expr, &mut pass.counter);
             }
         }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
             for (_, v) in fields {
-                lower_try_expr(v, ret_kind, types, locals, counter);
+                lower_try_expr(v, ret_kind, types, locals, pass);
             }
         }
         Expr::VecLit { elems, .. } => {
             for el in elems {
-                lower_try_expr(el, ret_kind, types, locals, counter);
+                lower_try_expr(el, ret_kind, types, locals, pass);
             }
         }
         Expr::FormatStr { parts, .. } => {
             for p in parts {
                 if let FormatPart::Expr(ex) = p {
-                    lower_try_expr(ex, ret_kind, types, locals, counter);
+                    lower_try_expr(ex, ret_kind, types, locals, pass);
                 }
             }
         }
@@ -595,34 +648,34 @@ fn lower_try_expr(
             else_blk,
             ..
         } => {
-            lower_try_expr(cond, ret_kind, types, locals, counter);
-            lower_try_block(then_blk, ret_kind, types, locals, counter);
-            lower_try_block(else_blk, ret_kind, types, locals, counter);
+            lower_try_expr(cond, ret_kind, types, locals, pass);
+            lower_try_block(then_blk, ret_kind, types, locals, pass);
+            lower_try_block(else_blk, ret_kind, types, locals, pass);
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            lower_try_expr(scrutinee, ret_kind, types, locals, counter);
+            lower_try_expr(scrutinee, ret_kind, types, locals, pass);
             for arm in arms {
                 let bound = types.bound_ty(&arm.pattern, scrutinee, &lookup(locals));
                 let hidden = bind(locals, bound.map(|(name, ty)| (name.to_string(), ty)));
                 if let Some(g) = &mut arm.guard {
-                    lower_try_expr(g, ret_kind, types, locals, counter);
+                    lower_try_expr(g, ret_kind, types, locals, pass);
                 }
-                lower_try_expr(&mut arm.body, ret_kind, types, locals, counter);
+                lower_try_expr(&mut arm.body, ret_kind, types, locals, pass);
                 unbind(locals, hidden);
             }
         }
         Expr::Handle {
             body, effect, arms, ..
         } => {
-            lower_try_expr(body, ret_kind, types, locals, counter);
+            lower_try_expr(body, ret_kind, types, locals, pass);
             for arm in arms {
                 let op = types.effect_op(effect, &arm.op_name);
                 let params = op.into_iter().flat_map(|op| &op.params);
                 let typed = |(name, p): (&String, &Param)| (name.clone(), Some(p.ty.clone()));
                 let hidden = bind(locals, arm.params.iter().zip(params).map(typed));
-                lower_try_expr(&mut arm.body, None, types, locals, counter);
+                lower_try_expr(&mut arm.body, None, types, locals, pass);
                 unbind(locals, hidden);
             }
         }
@@ -630,11 +683,11 @@ fn lower_try_expr(
             // The checker gives the parameters of any other closure this type.
             let typed = params.iter().map(|p| (p.clone(), Some(TypeExpr::U64)));
             let hidden = bind(locals, typed);
-            lower_try_expr(body, None, types, locals, counter);
+            lower_try_expr(body, None, types, locals, pass);
             unbind(locals, hidden);
         }
         Expr::TierRpc { body, .. } => {
-            lower_try_block(body, None, types, locals, counter);
+            lower_try_block(body, None, types, locals, pass);
         }
         Expr::IntLit(..)
         | Expr::FloatLit(..)
@@ -649,8 +702,29 @@ fn lower_try_expr(
 // PART 0A: ERGONOMIC LOWERING (`[a,b,c]`, `for x in vec`, `v[i]`) + BOUNDS ELISION
 // ============================================================================
 
+#[derive(Clone)]
+struct Bounds<'a> {
+    indices: BTreeMap<String, String>,
+    limits: BTreeSet<&'a str>,
+    presize: bool,
+}
+
+impl<'a> Bounds<'a> {
+    fn new(params: &'a [Param], presize: bool) -> Self {
+        Self {
+            indices: BTreeMap::new(),
+            limits: (if presize { params } else { &[] })
+                .iter()
+                .filter(|p| p.mode == ParamMode::Read && p.ty == TypeExpr::U64)
+                .map(|p| p.name.as_str())
+                .collect(),
+            presize,
+        }
+    }
+}
+
 pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats) {
-    lower_tries_and_ranges(m);
+    let presize = lower_tries_and_ranges(m);
     let table_names: BTreeSet<String> = m
         .items
         .iter()
@@ -669,7 +743,7 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
                         vec_kinds.insert(p.name.clone(), n.clone());
                     }
                 }
-                let mut safe_bounds = BTreeMap::new();
+                let mut safe_bounds = Bounds::new(&f.params, presize);
                 lower_ergo_block(
                     &mut f.body,
                     &table_names,
@@ -681,7 +755,7 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
             }
             Item::Test(t) => {
                 let mut vec_kinds = BTreeMap::new();
-                let mut safe_bounds = BTreeMap::new();
+                let mut safe_bounds = Bounds::new(&[], presize);
                 lower_ergo_block(
                     &mut t.body,
                     &table_names,
@@ -699,7 +773,7 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
                             vec_kinds.insert(p.name.clone(), n.clone());
                         }
                     }
-                    let mut safe_bounds = BTreeMap::new();
+                    let mut safe_bounds = Bounds::new(&mf.params, presize);
                     lower_ergo_block(
                         &mut mf.body,
                         &table_names,
@@ -783,7 +857,7 @@ fn lower_ergo_in_place(
     e: &mut Expr,
     table_names: &BTreeSet<String>,
     vec_kinds: &mut BTreeMap<String, String>,
-    safe_bounds: &BTreeMap<String, String>,
+    safe_bounds: &Bounds<'_>,
     counter: &mut usize,
     stats: &mut MonoStats,
 ) {
@@ -809,7 +883,7 @@ fn lower_ergo_args(
     args: &mut [CallArg],
     table_names: &BTreeSet<String>,
     vec_kinds: &mut BTreeMap<String, String>,
-    safe_bounds: &BTreeMap<String, String>,
+    safe_bounds: &Bounds<'_>,
     counter: &mut usize,
     stats: &mut MonoStats,
 ) {
@@ -829,7 +903,7 @@ fn lower_ergo_expr(
     e: &mut Expr,
     table_names: &BTreeSet<String>,
     vec_kinds: &mut BTreeMap<String, String>,
-    safe_bounds: &BTreeMap<String, String>,
+    safe_bounds: &Bounds<'_>,
     hoist: &mut Vec<Stmt>,
     counter: &mut usize,
     stats: &mut MonoStats,
@@ -900,7 +974,7 @@ fn lower_ergo_expr(
                 )
             });
             let is_safe = is_vec
-                && matches!(key.as_ref(), Expr::Var(kv, _) if safe_bounds.get(kv) == Some(&tname));
+                && matches!(key.as_ref(), Expr::Var(kv, _) if safe_bounds.indices.get(kv) == Some(&tname));
             let method = if is_safe {
                 stats.bounds_checks_elided += 1;
                 "get_unchecked"
@@ -1045,7 +1119,7 @@ fn lower_ergo_expr(
 
 /// Reserve once for an immediately following, fixed-size fill. Keep push
 /// checked unless the SSA pass independently proves it safe to elide.
-fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
+fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) {
     fn scalar(expr: &Expr) -> bool {
         match expr {
             Expr::IntLit(..) | Expr::FloatLit(..) | Expr::Var(..) => true,
@@ -1058,13 +1132,21 @@ fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
     let Some((last, before)) = stmts.split_last_mut() else {
         return;
     };
-    let (prefix, pushes, start, end) = match last {
+    let (prefix, pushes, start, end, step, index) = match last {
         Stmt::ForRange {
+            var,
             start: Expr::IntLit(first, _),
             end,
             body,
             ..
-        } if body.tail.is_none() => (before, body.stmts.as_slice(), *first, &*end),
+        } if body.tail.is_none() => (
+            before,
+            body.stmts.as_slice(),
+            *first,
+            &*end,
+            1,
+            var.as_str(),
+        ),
         Stmt::While {
             cond:
                 Expr::Binary {
@@ -1074,14 +1156,18 @@ fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
                     ..
                 },
             body,
+            invariants,
+            decreases,
             ..
-        } if body.tail.is_none() => {
+        } if body.tail.is_none() && invariants.is_empty() && decreases.is_none() => {
             let Expr::Var(i, _) = &**lhs else {
                 return;
             };
             let Some((
                 Stmt::Let {
                     name,
+                    ty: None | Some(TypeExpr::U64),
+                    mutable: true,
                     value: Expr::IntLit(first, _),
                     ..
                 },
@@ -1102,11 +1188,11 @@ fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
             else {
                 return;
             };
-            if name != i || dest != i || matches!(&**rhs, Expr::Var(n, _) if n == i) {
+            if name != i || dest != i {
                 return;
             }
-            match (op, value) {
-                (AssignOp::AddAssign, Expr::IntLit(1, _)) => {}
+            let step = match (op, value) {
+                (AssignOp::AddAssign, Expr::IntLit(k, _)) => *k,
                 (
                     AssignOp::Assign,
                     Expr::Binary {
@@ -1115,15 +1201,21 @@ fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
                         rhs,
                         ..
                     },
-                ) if matches!(&**lhs, Expr::Var(src, _) if src == i)
-                    && matches!(&**rhs, Expr::IntLit(1, _)) => {}
+                ) if matches!(&**lhs, Expr::Var(src, _) if src == i) => {
+                    let Expr::IntLit(k, _) = &**rhs else { return };
+                    *k
+                }
                 _ => return,
-            }
-            (prefix, pushes, *first, &**rhs)
+            };
+            (prefix, pushes, *first, &**rhs, step, i.as_str())
         }
         _ => return,
     };
-    if pushes.is_empty() || start < 0 {
+    if pushes.is_empty()
+        || !(0..=u64::MAX as i128).contains(&start)
+        || !(1..=u64::MAX as i128).contains(&step)
+        || matches!(end, Expr::Var(n, _) if n == index)
+    {
         return;
     }
 
@@ -1161,24 +1253,26 @@ fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
         return;
     };
     let limit = match end {
-        Expr::IntLit(n, _) => *n,
-        Expr::Var(bound, _) => match prefix[..first].last() {
-            Some(Stmt::Let {
-                name,
-                mutable: false,
-                value: Expr::IntLit(n, _),
-                ..
-            }) if name == bound && !per_iter.contains_key(bound.as_str()) => *n,
-            _ => return,
-        },
+        Expr::IntLit(n, _) => Some(*n),
+        Expr::Var(bound, _) if !per_iter.contains_key(bound.as_str()) => {
+            match prefix[..first].last() {
+                Some(Stmt::Let {
+                    name,
+                    mutable: false,
+                    ty: None | Some(TypeExpr::U64),
+                    value: Expr::IntLit(n, _),
+                    ..
+                }) if name == bound => Some(*n),
+                _ if bounds.limits.contains(bound.as_str()) => None,
+                _ => return,
+            }
+        }
         _ => return,
     };
-    if limit <= start || limit > u64::MAX as i128 {
-        return;
-    }
-    // Up to 8 MiB in total across every vector in a loop, including when
-    // evaluation of the first push argument traps.
-    let mut remaining = 8 << 20;
+
+    // Count the bytes across all destinations before changing any constructor.
+    // A final increment out of range would trap instead of leaving the loop.
+    let mut bytes_per_trip = 0i128;
     let mut planned = Vec::new();
     for stmt in &mut prefix[first..] {
         let Stmt::Let {
@@ -1208,19 +1302,88 @@ fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
             "new_f64" => ("with_capacity_f64", 8),
             _ => return,
         };
-        let count = (limit - start) * times;
-        if count > remaining / bytes {
-            return;
-        }
-        if count > 16 {
-            remaining -= count * bytes;
-            planned.push((method, ctor, args, count, *span));
-        }
+        bytes_per_trip += bytes * times;
+        planned.push((method, ctor, args, times, *span));
     }
-    stats.vector_fills_presized += usize::from(!planned.is_empty());
-    for (method, ctor, args, count, span) in planned {
+    let max_trips = ((8 << 20) / bytes_per_trip).min((u64::MAX as i128 - start) / step);
+    let upper = start + max_trips * step;
+    if max_trips == 0 || limit.is_some_and(|n| n <= start || n > upper) {
+        return;
+    }
+
+    let mut changed = false;
+    for (method, ctor, args, times, span) in planned {
+        let min_trips = 16 / times + 1;
+        if max_trips < min_trips {
+            continue;
+        }
+        let capacity = if let Some(n) = limit {
+            let trips = (n - start - 1) / step + 1;
+            if trips < min_trips {
+                continue;
+            }
+            Expr::IntLit(trips * times, span)
+        } else {
+            // The exclusive bound must exceed the previous iteration's index.
+            let lower = start + (min_trips - 1) * step;
+            guarded_capacity(end, lower, upper, start, step, times, span)
+        };
         *method = ctor.into();
-        args.push(CallArg::read(Expr::IntLit(count, span)));
+        args.push(CallArg::read(capacity));
+        changed = true;
+    }
+    stats.vector_fills_presized += usize::from(changed);
+}
+
+// All operations must be total, even if if-conversion evaluates both arms.
+// The guard proves that operations in the selected arm do not wrap. Outside
+// the admissible range, with_capacity(0) preserves ordinary geometric growth.
+fn guarded_capacity(
+    end: &Expr,
+    lower: i128,
+    upper: i128,
+    start: i128,
+    step: i128,
+    times: i128,
+    span: Span,
+) -> Expr {
+    let int = |n| Expr::IntLit(n, span);
+    let binary = |op, lhs, rhs| Expr::Binary {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        span,
+    };
+    let arm = |expr| Block {
+        stmts: Vec::new(),
+        tail: Some(Box::new(expr)),
+        span,
+    };
+    let guard = binary(
+        BinOp::And,
+        binary(BinOp::Gt, end.clone(), int(lower)),
+        binary(BinOp::Le, end.clone(), int(upper)),
+    );
+    let trips = if step == 1 {
+        if start == 0 {
+            end.clone()
+        } else {
+            binary(BinOp::WrapSub, end.clone(), int(start))
+        }
+    } else {
+        let delta = binary(BinOp::WrapSub, end.clone(), int(start + 1));
+        binary(BinOp::WrapAdd, binary(BinOp::Div, delta, int(step)), int(1))
+    };
+    let count = if times == 1 {
+        trips
+    } else {
+        binary(BinOp::WrapMul, trips, int(times))
+    };
+    Expr::IfExpr {
+        cond: Box::new(guard),
+        then_blk: arm(count),
+        else_blk: arm(int(0)),
+        span,
     }
 }
 
@@ -1228,7 +1391,7 @@ fn lower_ergo_block(
     blk: &mut Block,
     table_names: &BTreeSet<String>,
     vec_kinds: &mut BTreeMap<String, String>,
-    safe_bounds: &mut BTreeMap<String, String>,
+    safe_bounds: &mut Bounds<'_>,
     counter: &mut usize,
     stats: &mut MonoStats,
 ) {
@@ -1244,6 +1407,7 @@ fn lower_ergo_block(
                 span,
                 ..
             } => {
+                safe_bounds.limits.remove(name.as_str());
                 if let Expr::VecLit { elems, .. } = value {
                     let s = *span;
                     for el in elems.iter_mut() {
@@ -1354,7 +1518,7 @@ fn lower_ergo_block(
                         )
                     });
                     let is_safe = is_vec
-                        && matches!(&idx_expr, Expr::Var(kv, _) if safe_bounds.get(kv) == Some(&bname));
+                        && matches!(&idx_expr, Expr::Var(kv, _) if safe_bounds.indices.get(kv) == Some(&bname));
                     let new_val = match op {
                         AssignOp::Assign => value.clone(),
                         AssignOp::AddAssign | AssignOp::SubAssign => Expr::Binary {
@@ -1442,6 +1606,7 @@ fn lower_ergo_block(
                     vn
                 };
                 let mut child_sb = safe_bounds.clone();
+                child_sb.limits.remove(var.as_str());
                 lower_ergo_block(body, table_names, vec_kinds, &mut child_sb, counter, stats);
                 let use_unchecked = !block_resizes_vec(body, &recv_name);
                 if use_unchecked {
@@ -1521,23 +1686,30 @@ fn lower_ergo_block(
                     stats,
                 );
                 let mut child_sb = safe_bounds.clone();
+                child_sb.limits.remove(var.as_str());
                 if matches!(start, Expr::IntLit(0, _)) {
                     if let Expr::MethodCall {
                         receiver, method, ..
                     } = end
                     {
                         if method == "len" && !block_resizes_vec(body, receiver) {
-                            child_sb.insert(var.clone(), receiver.clone());
+                            child_sb.indices.insert(var.clone(), receiver.clone());
                         }
                     }
                 }
                 lower_ergo_block(body, table_names, vec_kinds, &mut child_sb, counter, stats);
                 out.extend(hoist);
                 out.push(stmt);
-                presize_fill(&mut out, stats);
+                if safe_bounds.presize {
+                    presize_fill(&mut out, safe_bounds, stats);
+                }
             }
             Stmt::ParFor {
-                start, end, body, ..
+                var,
+                start,
+                end,
+                body,
+                ..
             } => {
                 lower_ergo_expr(
                     start,
@@ -1558,6 +1730,7 @@ fn lower_ergo_block(
                     stats,
                 );
                 let mut child_sb = safe_bounds.clone();
+                child_sb.limits.remove(var.as_str());
                 lower_ergo_block(body, table_names, vec_kinds, &mut child_sb, counter, stats);
                 out.extend(hoist);
                 out.push(stmt);
@@ -1591,7 +1764,9 @@ fn lower_ergo_block(
                 let mut sb = safe_bounds.clone();
                 lower_ergo_block(body, table_names, vec_kinds, &mut sb, counter, stats);
                 out.push(stmt);
-                presize_fill(&mut out, stats);
+                if safe_bounds.presize {
+                    presize_fill(&mut out, safe_bounds, stats);
+                }
             }
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 let mut sb = safe_bounds.clone();
