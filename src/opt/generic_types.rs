@@ -825,6 +825,12 @@ fn subst_expr_types(e: &mut Expr, subst: TypeMap<'_>) {
                 subst_expr_types(&mut a.expr, subst);
             }
         }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            subst_expr_types(receiver, subst);
+            for a in args {
+                subst_expr_types(&mut a.expr, subst);
+            }
+        }
         Expr::Match {
             scrutinee, arms, ..
         } => {

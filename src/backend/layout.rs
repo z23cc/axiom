@@ -234,16 +234,22 @@ pub(crate) struct FullSsaSlotStats {
     pub dead_slots_elided: usize,
 }
 
-/// Callee-saved intra-block write-through register cache shared by ARM64 (`X19..X24`)
-/// and x86_64 (`RBX, R12..R15`) Full-SSA code generators.
+/// Callee-saved register allocator & intra-block write-through cache shared by ARM64
+/// (`X19..X24`) and x86_64 (`RBX, R12..R15`) Full-SSA code generators.
 ///
-/// Because every store writes through to the frame slot AND invalidates any cached entry
-/// sharing the same colored `neg_off`, coherence across slot coloring, calls, and block
-/// boundaries is preserved while eliminating intra-block reload traffic.
+/// Combines two tiers over the function's callee-saved register pool:
+///   1. **Cross-block function-wide pins**: Up to `max_pins` hot single-def 1-word values
+///      defined in the prologue or entry block (loop bounds, `Vec`/struct handles, invariant
+///      params) receive dedicated callee-saved registers that survive block boundaries and calls.
+///   2. **Intra-block LRU write-through cache**: Remaining callee-saved registers cache
+///      short-lived slot accesses within each basic block with colored-slot `neg_off` invalidation.
 #[derive(Debug, Clone)]
 pub(crate) struct FullSsaRegCache {
+    all_regs: Vec<u32>,
     regs: Vec<u32>,
     slots: Vec<Option<(crate::opt::ssa::ValueId, usize, usize, u64)>>,
+    pinned: std::collections::HashMap<crate::opt::ssa::ValueId, u32>,
+    pinned_live: BTreeSet<crate::opt::ssa::ValueId>,
     tick: u64,
     pub hits: usize,
 }
@@ -251,10 +257,139 @@ pub(crate) struct FullSsaRegCache {
 impl FullSsaRegCache {
     pub(crate) fn new(regs: &[u32]) -> Self {
         Self {
+            all_regs: regs.to_vec(),
             regs: regs.to_vec(),
             slots: vec![None; regs.len()],
+            pinned: std::collections::HashMap::new(),
+            pinned_live: BTreeSet::new(),
             tick: 0,
             hits: 0,
+        }
+    }
+
+    /// Analyze `ssa` and reserve up to `max_pins` dedicated callee-saved registers for the
+    /// hottest cross-block / loop-used 1-word immutable values defined in prologue or `ssa.entry`.
+    pub(crate) fn configure_function_pins(
+        &mut self,
+        ssa: &crate::opt::ssa::SsaFn,
+        val_words: &std::collections::HashMap<crate::opt::ssa::ValueId, usize>,
+        max_pins: usize,
+    ) -> usize {
+        use crate::opt::ssa::{SsaOp, Terminator, ValueId};
+        use std::collections::HashMap;
+
+        self.pinned.clear();
+        self.pinned_live.clear();
+        self.regs = self.all_regs.clone();
+        self.slots = vec![None; self.regs.len()];
+
+        let budget = max_pins.min(self.all_regs.len().saturating_sub(2));
+        if budget == 0 || ssa.blocks.len() <= 1 {
+            return 0;
+        }
+
+        // Collect 1-word single-def candidates defined in prologue (params) or entry block.
+        let mut eligible: BTreeSet<ValueId> = BTreeSet::new();
+        for (_, _, pid) in &ssa.params {
+            if val_words.get(pid).copied() == Some(1) {
+                eligible.insert(*pid);
+            }
+        }
+        if let Some(entry_bb) = ssa.blocks.get(ssa.entry) {
+            for inst in &entry_bb.insts {
+                if val_words.get(&inst.id).copied() == Some(1)
+                    && !matches!(
+                        inst.op,
+                        SsaOp::ConstStr(_)
+                            | SsaOp::Alloca(_)
+                            | SsaOp::Param(..)
+                            | SsaOp::ParamPtr(..)
+                    )
+                {
+                    eligible.insert(inst.id);
+                }
+            }
+        }
+        if eligible.is_empty() {
+            return 0;
+        }
+
+        // Identify loop blocks via backedges (`succ <= bb.id`) so loop-invariant reads weigh 16x.
+        let mut loop_blocks: BTreeSet<usize> = BTreeSet::new();
+        for bb in &ssa.blocks {
+            let succs: Vec<usize> = match bb.term {
+                Terminator::Jump(t) => vec![t],
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => vec![then_bb, else_bb],
+                _ => Vec::new(),
+            };
+            for s in succs {
+                if s <= bb.id {
+                    for id in s..=bb.id {
+                        loop_blocks.insert(id);
+                    }
+                }
+            }
+        }
+
+        let mut scores: HashMap<ValueId, usize> = HashMap::new();
+        for bb in &ssa.blocks {
+            let weight = if loop_blocks.contains(&bb.id) {
+                16
+            } else if bb.id != ssa.entry {
+                4
+            } else {
+                1
+            };
+            for phi in &bb.phis {
+                for &(_, v) in &phi.incoming {
+                    if eligible.contains(&v) {
+                        *scores.entry(v).or_insert(0) += weight;
+                    }
+                }
+            }
+            for inst in &bb.insts {
+                for v in inst.op.operands() {
+                    if eligible.contains(&v) {
+                        *scores.entry(v).or_insert(0) += weight;
+                    }
+                }
+            }
+            match bb.term {
+                Terminator::Branch { cond, .. } if eligible.contains(&cond) => {
+                    *scores.entry(cond).or_insert(0) += weight;
+                }
+                Terminator::Return(Some(v)) if eligible.contains(&v) => {
+                    *scores.entry(v).or_insert(0) += weight;
+                }
+                _ => {}
+            }
+        }
+
+        let mut ranked: Vec<(ValueId, usize)> =
+            scores.into_iter().filter(|(_, sc)| *sc >= 8).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut pinned_cnt = 0usize;
+        let total_regs = self.all_regs.len();
+        for (vid, _) in ranked.into_iter().take(budget) {
+            let reg = self.all_regs[total_regs - 1 - pinned_cnt];
+            self.pinned.insert(vid, reg);
+            pinned_cnt += 1;
+        }
+        self.regs = self.all_regs[..total_regs - pinned_cnt].to_vec();
+        self.slots = vec![None; self.regs.len()];
+        pinned_cnt
+    }
+
+    /// Mark a pinned value as initialized at its def site (used by direct prologue/retreg stores).
+    pub(crate) fn pin_on_def(&mut self, vid: crate::opt::ssa::ValueId) -> Option<u32> {
+        if let Some(&preg) = self.pinned.get(&vid) {
+            self.pinned_live.insert(vid);
+            Some(preg)
+        } else {
+            None
         }
     }
 
@@ -273,6 +408,12 @@ impl FullSsaRegCache {
     }
 
     pub(crate) fn lookup(&mut self, vid: crate::opt::ssa::ValueId, word: usize) -> Option<u32> {
+        if word == 0 && self.pinned_live.contains(&vid) {
+            if let Some(&preg) = self.pinned.get(&vid) {
+                self.hits += 1;
+                return Some(preg);
+            }
+        }
         for (i, s) in self.slots.iter_mut().enumerate() {
             if let Some((v, w, _, lru)) = s {
                 if *v == vid && *w == word {
@@ -292,6 +433,13 @@ impl FullSsaRegCache {
         word: usize,
         neg_off: usize,
     ) -> Option<u32> {
+        self.invalidate_off(neg_off);
+        if word == 0 {
+            if let Some(&preg) = self.pinned.get(&vid) {
+                self.pinned_live.insert(vid);
+                return Some(preg);
+            }
+        }
         if self.regs.is_empty() {
             return None;
         }
@@ -648,7 +796,7 @@ fn main() -> u64 { compute(10, 20) }
         assert!(rc.lookup(3, 0).is_some());
         assert_eq!(rc.hits, 2);
 
-        // Verify live ARM64 & x86_64 Full-SSA register cache eliminates loads on struct code.
+        // Verify live ARM64 & x86_64 Full-SSA register cache & cross-block loop pinning.
         let a64 = crate::codegen_arm64::compile_to_arm64_jit_words(&m).unwrap();
         let x64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).unwrap();
         assert!(
@@ -657,5 +805,43 @@ fn main() -> u64 { compute(10, 20) }
             a64.regalloc_reused_regs,
             x64.regalloc_reused_regs
         );
+
+        let loop_src = r#"module pin_test
+struct Acc { v: u64, bias: u64 }
+fn run_loop(a: Acc, n: u64, stride: u64) -> u64 {
+    let mut s: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        s = s + a.v + a.bias + stride + (n - i);
+        if i % 2 == 0 {
+            s = s + stride + n;
+        }
+        i = i + 1;
+    }
+    s
+}
+fn main() -> u64 {
+    let a = Acc { v: 3, bias: 7 };
+    run_loop(a, 10, 5)
+}
+"#;
+        let lm = parse_module(loop_src).unwrap();
+        let l_a64 = crate::codegen_arm64::compile_to_arm64_jit_words(&lm).unwrap();
+        let l_x64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&lm).unwrap();
+        assert!(
+            l_a64.regalloc_reused_regs >= 5 && l_x64.regalloc_reused_regs >= 5,
+            "expected cross-block pinned register hits in Full-SSA loop: arm64={} x86_64={}",
+            l_a64.regalloc_reused_regs,
+            l_x64.regalloc_reused_regs
+        );
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        {
+            let res = crate::codegen_x86_64::jit_run_native(&lm).unwrap();
+            // 10*(3+7+5) + (10+9+...+1) + 5*(5+10) = 150 + 55 + 75 = 280
+            assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(280));
+        }
     }
 }

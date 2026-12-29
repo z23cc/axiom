@@ -1608,6 +1608,17 @@ impl Parser {
                         continue;
                     }
                 }
+                if self.check(&TokenKind::LParen) {
+                    let rspan = expr.span();
+                    let args = self.parse_call_args()?;
+                    expr = Expr::MethodCallExpr {
+                        receiver: Box::new(expr),
+                        method: field,
+                        args,
+                        span: rspan,
+                    };
+                    continue;
+                }
                 expr = Expr::FieldAccess {
                     expr: Box::new(expr),
                     field,

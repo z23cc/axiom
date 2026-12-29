@@ -491,6 +491,21 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     self.invalidate_mutated_in_expr(&a.expr);
                 }
             }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                self.invalidate_mutated_in_expr(receiver);
+                for a in args {
+                    if a.mode == ParamMode::Mut {
+                        let mut cur = &a.expr;
+                        while let Expr::FieldAccess { expr, .. } = cur {
+                            cur = expr;
+                        }
+                        if let Expr::Var(v, _) = cur {
+                            self.strictly_lt_max.remove(v);
+                        }
+                    }
+                    self.invalidate_mutated_in_expr(&a.expr);
+                }
+            }
             Expr::Unary { expr, .. }
             | Expr::FieldAccess { expr, .. }
             | Expr::Declassify { expr, .. }
@@ -1820,6 +1835,20 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 args,
                 span,
             } => self.lower_method_call(receiver, method, args, *span, env),
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                span,
+            } => {
+                let h = self.lower_expr(receiver, env)?;
+                let h_ty = self.val_ty(h);
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.lower_expr(&a.expr, env)?);
+                }
+                self.lower_instance_method(h, &h_ty, "__field", method, &eval_args, *span)
+            }
             Expr::Declassify { expr: inner, .. }
             | Expr::Sanitize { expr: inner, .. }
             | Expr::Comptime { expr: inner, .. }
@@ -2690,9 +2719,20 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             return Err(format!("ssa lower: unsupported method {receiver}.{method}"));
         };
         let h = self.emit_load(slot.ptr, &slot.ty, span);
+        self.lower_instance_method(h, &slot.ty, receiver, method, &eval_args, span)
+    }
 
+    fn lower_instance_method(
+        &mut self,
+        h: ValueId,
+        recv_ty: &TypeExpr,
+        receiver: &str,
+        method: &str,
+        eval_args: &[ValueId],
+        span: Span,
+    ) -> Result<ValueId, String> {
         if method == "__drop" {
-            let sym = match &slot.ty {
+            let sym = match recv_ty {
                 TypeExpr::Named(n) if n.starts_with("Channel<") => Some("axiom_chan_drop"),
                 TypeExpr::Named(n) if n.starts_with("Map<str,") => Some("axiom_smap_drop"),
                 TypeExpr::Named(n) if n.starts_with("Map<") => Some("axiom_map_drop"),
@@ -2713,7 +2753,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             return Ok(self.emit_unit(span));
         }
 
-        if let TypeExpr::Named(ref n) = slot.ty {
+        if let TypeExpr::Named(ref n) = recv_ty {
             match n.as_str() {
                 "Vec" => {
                     return match method {

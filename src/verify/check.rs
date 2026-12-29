@@ -598,6 +598,9 @@ impl Checker {
                         .get(receiver)
                         .is_some_and(|v| self.is_container_ty(&v.ty))
             }
+            Expr::MethodCallExpr { method, .. } => {
+                matches!(method.as_str(), "get" | "get_unchecked")
+            }
             _ => false,
         }
     }
@@ -644,7 +647,9 @@ impl Checker {
         match Self::peel_transparent_expr(e) {
             Expr::Var(vn, _) => env.get(vn).is_some_and(|v| !v.owned),
             Expr::FieldAccess { .. } => true,
-            Expr::MethodCall { .. } => self.is_container_read_expr(e, env),
+            Expr::MethodCall { .. } | Expr::MethodCallExpr { .. } => {
+                self.is_container_read_expr(e, env)
+            }
             Expr::IfExpr {
                 then_blk, else_blk, ..
             } => {
@@ -1006,6 +1011,7 @@ impl Checker {
                     self.arena_vars.get(receiver).copied().unwrap_or(0)
                 }
             }
+            Expr::MethodCallExpr { receiver, .. } => self.expr_arena_depth(receiver),
             Expr::Declassify { expr, .. }
             | Expr::Sanitize { expr, .. }
             | Expr::Try { expr, .. } => self.expr_arena_depth(expr),

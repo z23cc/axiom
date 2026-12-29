@@ -161,6 +161,13 @@ pub(super) fn expr_provenance_inner(
                 Provenance::Owned
             }
         }
+        Expr::MethodCallExpr { method, .. } => {
+            if matches!(method.as_str(), "get" | "get_unchecked") {
+                Provenance::Borrowed
+            } else {
+                Provenance::Owned
+            }
+        }
         Expr::StructLit { .. } | Expr::Call { .. } => Provenance::Owned,
         Expr::FieldAccess { expr, .. } => {
             if matches!(peel_transparent(expr), Expr::Var(b, _) if soa_ret_vars.contains(b)) {

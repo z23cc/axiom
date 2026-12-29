@@ -272,6 +272,12 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
                 collect_expr_refs(&a.expr, out);
             }
         }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            collect_expr_refs(receiver, out);
+            for a in args {
+                collect_expr_refs(&a.expr, out);
+            }
+        }
         Expr::Call { args, .. } => {
             for a in args {
                 collect_expr_refs(&a.expr, out);

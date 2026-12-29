@@ -198,6 +198,12 @@ fn check_module_visibility(
                     walk_expr(&a.expr, check_ref, out);
                 }
             }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                walk_expr(receiver, check_ref, out);
+                for a in args {
+                    walk_expr(&a.expr, check_ref, out);
+                }
+            }
             Expr::Var(n, span) if n.contains("::") => check_ref(n, *span, out),
             Expr::Binary { lhs, rhs, .. } => {
                 walk_expr(lhs, check_ref, out);
@@ -714,6 +720,12 @@ fn rewrite_expr(
             if !shadowed.contains(receiver) {
                 *receiver = resolve_name(receiver, local_map, qual_map, shadowed);
             }
+            for a in args {
+                rewrite_expr(&mut a.expr, local_map, qual_map, shadowed);
+            }
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            rewrite_expr(receiver, local_map, qual_map, shadowed);
             for a in args {
                 rewrite_expr(&mut a.expr, local_map, qual_map, shadowed);
             }

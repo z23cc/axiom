@@ -859,6 +859,13 @@ impl<'a> SsaLowering<'a> {
         }
         let f = normalize::prepare(f, self)?;
         let ssa = build_ssa_fn(&f, &self.sigs)?;
+        if ssa.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|inst| {
+                matches!(&inst.op, SsaOp::Call { callee, .. } if !self.fns.contains_key(callee.as_str()))
+            })
+        }) {
+            return None;
+        }
         ssa.verify_ssa().ok()?;
         Some(ssa)
     }
@@ -938,6 +945,12 @@ fn alpha_rename_expr(e: &mut Expr, scopes: &[HashMap<String, String>]) {
             if let Some(m) = lookup_alpha(scopes, receiver) {
                 *receiver = m;
             }
+            for a in args {
+                alpha_rename_expr(&mut a.expr, scopes);
+            }
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            alpha_rename_expr(receiver, scopes);
             for a in args {
                 alpha_rename_expr(&mut a.expr, scopes);
             }

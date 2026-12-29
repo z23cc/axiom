@@ -174,6 +174,7 @@ extern "C" {
     pub fn axiom_rand_next_u64() -> u64;
     pub fn axiom_hal_set_virtual(seed: u64);
     pub fn axiom_hal_advance_us(delta_us: u64);
+    pub fn axiom_hal_fs_inject_write_fault(fail_writes: u64);
     pub fn axiom_hal_reset_real();
     pub fn axiom_hal_is_virtual() -> u64;
     pub fn axiom_fs_read_text(path: *const i8) -> *const i8;
@@ -385,6 +386,10 @@ impl VirtualHalGuard {
     pub fn advance_us(&self, delta_us: u64) {
         unsafe { axiom_hal_advance_us(delta_us) };
     }
+
+    pub fn inject_fs_write_fault(&self, fail_writes: bool) {
+        unsafe { axiom_hal_fs_inject_write_fault(u64::from(fail_writes)) };
+    }
 }
 
 impl Drop for VirtualHalGuard {
@@ -420,6 +425,30 @@ mod hal_tests {
         let c = sample(0x5678);
         assert_eq!(a, b);
         assert_ne!(a.5, c.5);
+        assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
+
+        // Verify virtual in-memory Fs isolation + fault injection (zero host disk I/O!)
+        {
+            let guard = VirtualHalGuard::enter(0xCAFE);
+            let p = std::ffi::CString::new("/virtual_nonexistent_dir/state.txt").unwrap();
+            let v1 = std::ffi::CString::new("hello-dst").unwrap();
+            let v2 = std::ffi::CString::new("should-fail").unwrap();
+            assert_eq!(unsafe { axiom_fs_write_text(p.as_ptr(), v1.as_ptr()) }, 1);
+            let read1 = unsafe { std::ffi::CStr::from_ptr(axiom_fs_read_text(p.as_ptr())) }
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(read1, "hello-dst");
+
+            guard.inject_fs_write_fault(true);
+            assert_eq!(unsafe { axiom_fs_write_text(p.as_ptr(), v2.as_ptr()) }, 0);
+            let read2 = unsafe { std::ffi::CStr::from_ptr(axiom_fs_read_text(p.as_ptr())) }
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(read2, "hello-dst");
+            guard.inject_fs_write_fault(false);
+        }
         assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
     }
 }

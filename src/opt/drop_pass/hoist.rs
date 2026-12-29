@@ -150,6 +150,12 @@ pub(super) fn visit_expr_blocks(
                 visit_expr_blocks(&mut a.expr, true, visit);
             }
         }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            visit_expr_blocks(receiver, true, visit);
+            for a in args {
+                visit_expr_blocks(&mut a.expr, true, visit);
+            }
+        }
         Expr::FormatStr { parts, .. } => {
             for part in parts {
                 if let FormatPart::Expr(e) = part {
@@ -222,6 +228,36 @@ pub(super) fn expr_will_hoist_temp(
                     && infer_owned_ctor(&arg.expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
                         .is_some_and(|(_, k, _)| ip.owns(k))
             })
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            let recv_hoist =
+                !matches!(
+                    peel_transparent(receiver),
+                    Expr::FieldAccess { .. } | Expr::Var(_, _)
+                ) && (expr_will_hoist_temp(receiver, var_types, borrowed_vars, soa_ret_vars, ip)
+                    || infer_owned_ctor(
+                        receiver,
+                        None,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        ip,
+                    )
+                    .is_some_and(|(_, k, _)| ip.owns(k)));
+            recv_hoist
+                || args.iter().any(|arg| {
+                    expr_will_hoist_temp(&arg.expr, var_types, borrowed_vars, soa_ret_vars, ip)
+                        || (arg.mode != ParamMode::Take
+                            && infer_owned_ctor(
+                                &arg.expr,
+                                None,
+                                var_types,
+                                borrowed_vars,
+                                soa_ret_vars,
+                                ip,
+                            )
+                            .is_some_and(|(_, k, _)| ip.owns(k)))
+                })
         }
         Expr::MethodCall {
             receiver,
@@ -637,6 +673,128 @@ pub(super) fn hoist_owned_temps_in_expr(
                         moves_tracked,
                     );
                 }
+            }
+        }
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            span,
+        } => {
+            hoist_owned_temps_in_expr(
+                receiver,
+                in_arena,
+                ip,
+                var_kinds,
+                var_types,
+                borrowed_vars,
+                soa_ret_vars,
+                out,
+                stmt_temps,
+                local_owned,
+                outer_live,
+                flags,
+                counter,
+                inserted,
+                moves_tracked,
+            );
+            let mut hoisted_recv_var: Option<String> = None;
+            if !matches!(
+                peel_transparent(receiver),
+                Expr::FieldAccess { .. } | Expr::Var(_, _)
+            ) {
+                if let Some((ty, kind, prov)) =
+                    infer_owned_ctor(receiver, None, var_types, borrowed_vars, soa_ret_vars, ip)
+                {
+                    if ip.owns(kind) {
+                        let rspan = receiver.span();
+                        hoist_single_owned_temp(
+                            receiver,
+                            rspan,
+                            ty,
+                            kind,
+                            prov,
+                            in_arena,
+                            ip,
+                            var_kinds,
+                            var_types,
+                            borrowed_vars,
+                            soa_ret_vars,
+                            out,
+                            stmt_temps,
+                            local_owned,
+                            outer_live,
+                            flags,
+                            counter,
+                            inserted,
+                            moves_tracked,
+                        );
+                        if let Expr::Var(vname, _) = receiver.as_ref() {
+                            hoisted_recv_var = Some(vname.clone());
+                        }
+                    }
+                }
+            }
+            for arg in args.iter_mut() {
+                hoist_owned_temps_in_expr(
+                    &mut arg.expr,
+                    in_arena,
+                    ip,
+                    var_kinds,
+                    var_types,
+                    borrowed_vars,
+                    soa_ret_vars,
+                    out,
+                    stmt_temps,
+                    local_owned,
+                    outer_live,
+                    flags,
+                    counter,
+                    inserted,
+                    moves_tracked,
+                );
+                if arg.mode != ParamMode::Take {
+                    if let Some((ty, kind, prov)) = infer_owned_ctor(
+                        &arg.expr,
+                        None,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        ip,
+                    ) {
+                        if ip.owns(kind) {
+                            hoist_single_owned_temp(
+                                &mut arg.expr,
+                                arg.span,
+                                ty,
+                                kind,
+                                prov,
+                                in_arena,
+                                ip,
+                                var_kinds,
+                                var_types,
+                                borrowed_vars,
+                                soa_ret_vars,
+                                out,
+                                stmt_temps,
+                                local_owned,
+                                outer_live,
+                                flags,
+                                counter,
+                                inserted,
+                                moves_tracked,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(rv) = hoisted_recv_var {
+                *e = Expr::MethodCall {
+                    receiver: rv,
+                    method: method.clone(),
+                    args: args.clone(),
+                    span: *span,
+                };
             }
         }
         Expr::MethodCall {

@@ -172,6 +172,12 @@ pub(super) fn collect_cond_moved_in_expr(
                 collect_cond_moved_in_expr(&a.expr, ip, var_types, out);
             }
         }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            collect_cond_moved_in_expr(receiver, ip, var_types, out);
+            for a in args {
+                collect_cond_moved_in_expr(&a.expr, ip, var_types, out);
+            }
+        }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
             for (_, v) in fields {
                 collect_cond_moved_in_expr(v, ip, var_types, out);
@@ -330,6 +336,33 @@ pub(super) fn collect_escaped_in_expr(
                 let is_take = a.mode == ParamMode::Take
                     || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false));
                 if is_take && in_conditional_subblock {
+                    if let Expr::Var(v, _) = peel_transparent(&a.expr) {
+                        if !cond_moved.contains(v) {
+                            escaped.insert(v.clone());
+                        }
+                    }
+                }
+                collect_escaped_in_expr(
+                    &a.expr,
+                    ip,
+                    var_types,
+                    in_conditional_subblock,
+                    cond_moved,
+                    escaped,
+                );
+            }
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            collect_escaped_in_expr(
+                receiver,
+                ip,
+                var_types,
+                in_conditional_subblock,
+                cond_moved,
+                escaped,
+            );
+            for a in args {
+                if a.mode == ParamMode::Take && in_conditional_subblock {
                     if let Expr::Var(v, _) = peel_transparent(&a.expr) {
                         if !cond_moved.contains(v) {
                             escaped.insert(v.clone());
@@ -566,6 +599,17 @@ pub(super) fn collect_moved_in_expr(
                 collect_moved_in_expr(&a.expr, ip, var_types, moved);
             }
         }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            collect_moved_in_expr(receiver, ip, var_types, moved);
+            for a in args {
+                if a.mode == ParamMode::Take {
+                    if let Expr::Var(v, _) = peel_transparent(&a.expr) {
+                        moved.insert(v.clone());
+                    }
+                }
+                collect_moved_in_expr(&a.expr, ip, var_types, moved);
+            }
+        }
         Expr::Binary { lhs, rhs, .. } => {
             collect_moved_in_expr(lhs, ip, var_types, moved);
             collect_moved_in_expr(rhs, ip, var_types, moved);
@@ -699,6 +743,12 @@ pub(super) fn collect_all_vars_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
         }
         Expr::MethodCall { receiver, args, .. } => {
             out.insert(receiver.clone());
+            for a in args {
+                collect_all_vars_in_expr(&a.expr, out);
+            }
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            collect_all_vars_in_expr(receiver, out);
             for a in args {
                 collect_all_vars_in_expr(&a.expr, out);
             }

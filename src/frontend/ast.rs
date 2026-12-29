@@ -652,6 +652,12 @@ pub enum Expr {
         args: Vec<CallArg>,
         span: Span,
     },
+    MethodCallExpr {
+        receiver: Box<Expr>,
+        method: String,
+        args: Vec<CallArg>,
+        span: Span,
+    },
     Declassify {
         expr: Box<Expr>,
         span: Span,
@@ -737,6 +743,7 @@ impl Expr {
             | Expr::VariantLit { span: s, .. }
             | Expr::Call { span: s, .. }
             | Expr::MethodCall { span: s, .. }
+            | Expr::MethodCallExpr { span: s, .. }
             | Expr::Declassify { span: s, .. }
             | Expr::Sanitize { span: s, .. }
             | Expr::TierRpc { span: s, .. }

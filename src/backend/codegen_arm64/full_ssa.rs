@@ -292,7 +292,9 @@ impl Arm64Emitter {
         self.emit(enc_stp_fp_neg(19, 20, 16));
         self.emit(enc_stp_fp_neg(21, 22, 32));
         self.emit(enc_stp_fp_neg(23, 24, 48));
-        self.reg_cache.clear();
+        let max_pins = if simd_loops.is_empty() { 3 } else { 0 };
+        self.reg_cache
+            .configure_function_pins(ssa, &layout.val_words, max_pins);
         let hits_before = self.reg_cache.hits;
 
         // Store flattened parameter registers X0..X7 into parameter value slots

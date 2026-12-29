@@ -1,8 +1,10 @@
 #pragma once
 
 #include <math.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 static const size_t AXIOM_PAGE = 16384; // Apple Silicon 16KB hardware page alignment
 
@@ -10,6 +12,58 @@ static inline size_t align_page(size_t bytes) {
     if (bytes == 0) return AXIOM_PAGE;
     return (bytes + AXIOM_PAGE - 1) & ~(AXIOM_PAGE - 1);
 }
+
+#ifdef AXIOM_METAL
+// Metal's no-copy buffers require both the address and length to be page aligned.
+#define AX_BUFFER_ALIGNMENT AXIOM_PAGE
+static inline size_t ax_buffer_size(size_t bytes) { return align_page(bytes); }
+static inline _Float16 ax_f32_to_f16(float value) { return (_Float16)value; }
+static inline float ax_f16_to_f32(_Float16 value) { return (float)value; }
+#else
+#define AX_BUFFER_ALIGNMENT 64
+static inline size_t ax_buffer_size(size_t bytes) { return bytes ? bytes : AX_BUFFER_ALIGNMENT; }
+static inline uint16_t ax_f32_to_f16(float f) {
+    uint32_t x = 0;
+    memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
+static inline float ax_f16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t out = 0;
+    if (exp == 0) {
+        out = sign;
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    memcpy(&f, &out, 4);
+    return f;
+}
+#endif
+
+typedef struct {
+    int64_t live;
+    uint64_t freed;
+    int64_t active_spawns;
+    pthread_mutex_t spawn_mu;
+    pthread_cond_t spawn_cv;
+} AxMemScope;
+
+void* ax_arena_alloc_aligned(size_t bytes, size_t align);
+char* ax_alloc_str_buf(size_t n);
+char* ax_strdup(const char* s);
+AxMemScope* ax_cur_mem_scope(void);
+void ax_mem_track_alloc(void);
+void ax_mem_track_free(void);
 
 typedef void (*axiom_par_chunk_fn)(uint64_t lo, uint64_t hi, void* ctx);
 typedef void (*axiom_par_task_fn)(void* ctx);
@@ -23,6 +77,8 @@ typedef struct {
     uint64_t (*now_ns)(void* ctx);
     uint64_t (*clock_now)(void* ctx);
     uint64_t (*rand_u64)(void* ctx);
+    const char* (*fs_read_text)(void* ctx, const char* path);
+    uint64_t (*fs_write_text)(void* ctx, const char* path, const char* content);
     void* ctx;
 } AxHal;
 
@@ -32,8 +88,11 @@ uint64_t axiom_time_now_ns(void);
 uint64_t axiom_time_now_ms(void);
 uint64_t axiom_clock_now(void);
 uint64_t axiom_rand_next_u64(void);
+const char* axiom_fs_read_text(const char* path);
+uint64_t axiom_fs_write_text(const char* path, const char* content);
 void axiom_hal_set_virtual(uint64_t seed);
 void axiom_hal_advance_us(uint64_t delta_us);
+void axiom_hal_fs_inject_write_fault(uint64_t fail_writes);
 void axiom_hal_reset_real(void);
 uint64_t axiom_hal_is_virtual(void);
 

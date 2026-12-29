@@ -440,6 +440,12 @@ fn collect_expr_deps(e: &Expr, all: &BTreeSet<String>, out: &mut BTreeSet<String
                 collect_expr_deps(&a.expr, all, out);
             }
         }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            collect_expr_deps(receiver, all, out);
+            for a in args {
+                collect_expr_deps(&a.expr, all, out);
+            }
+        }
         Expr::TierRpc { body, .. } => collect_block_deps(body, all, out),
         Expr::Match {
             scrutinee, arms, ..

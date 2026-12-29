@@ -459,6 +459,18 @@ pub fn format_expr(e: &Expr) -> String {
                 .collect();
             format!("{}.{}({})", receiver, method, a.join(", "))
         }
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| format!("{}{}", x.mode.prefix(), format_expr(&x.expr)))
+                .collect();
+            format!("{}.{}({})", format_expr(receiver), method, a.join(", "))
+        }
         Expr::Declassify { expr, .. } => format!("audit declassify({})", format_expr(expr)),
         Expr::Sanitize { expr, .. } => format!("sanitize({})", format_expr(expr)),
         Expr::TierRpc { tier, body, .. } => format!("{} {}", tier.as_str(), format_block(body, 0)),

@@ -255,6 +255,12 @@ impl GenericMonomorphizer {
                     self.rewrite_expr(&mut a.expr, env);
                 }
             }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                self.rewrite_expr(receiver, env);
+                for a in args {
+                    self.rewrite_expr(&mut a.expr, env);
+                }
+            }
             Expr::Unary { expr: inner, .. }
             | Expr::FieldAccess { expr: inner, .. }
             | Expr::TableIndex { key: inner, .. }

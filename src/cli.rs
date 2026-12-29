@@ -31,7 +31,7 @@ use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
 use crate::runtime::Interpreter;
 use crate::server;
 use crate::sha256::sha256_hex;
-use crate::sim::simulate_module;
+use crate::sim::simulate_module_with_mode;
 use crate::smt::VerifyStatus;
 use crate::studio;
 use crate::tier_split::{split_fullstack, write_split_bundle};
@@ -1242,11 +1242,12 @@ pub fn run() {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(300);
             let fixed_seed = flag_val(&args, "--seed").map(|s| parse_seed(&s));
+            let jit_flag = args.iter().any(|a| a == "--jit");
             let ws = load_workspace(path).unwrap_or_else(|e| {
                 eprintln!("error: {}", e);
                 process::exit(1);
             });
-            let reps = simulate_module(&ws.merged, seeds, fixed_seed);
+            let reps = simulate_module_with_mode(&ws.merged, seeds, fixed_seed, jit_flag);
             if json_flag {
                 println!("{}", acp::render_sim_json(&reps));
             } else {
@@ -1451,7 +1452,8 @@ pub fn run() {
             }
         }
         "test" => {
-            if let Err(e) = run_axiom_tests(path) {
+            let jit_flag = args.iter().any(|a| a == "--jit");
+            if let Err(e) = run_axiom_tests(path, jit_flag) {
                 eprintln!("{}", e);
                 process::exit(1);
             }
@@ -1570,7 +1572,140 @@ fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_axiom_tests(path: &Path) -> Result<(), String> {
+fn rewrite_asserts_to_return_err(blk: &crate::ast::Block) -> crate::ast::Block {
+    use crate::ast::{BinOp, Block, Expr, Span, Stmt, UnaryOp};
+    let mut stmts = Vec::with_capacity(blk.stmts.len());
+    for st in &blk.stmts {
+        match st {
+            Stmt::ExprStmt {
+                expr: Expr::Call { callee, args, span },
+                ..
+            } if callee == "assert" && args.len() == 1 => {
+                stmts.push(Stmt::If {
+                    cond: Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(args[0].expr.clone()),
+                        span: *span,
+                    },
+                    then_blk: Block {
+                        stmts: vec![Stmt::Return {
+                            value: Some(Expr::IntLit(1, *span)),
+                            span: *span,
+                        }],
+                        tail: None,
+                        span: *span,
+                    },
+                    else_blk: None,
+                    span: *span,
+                });
+            }
+            Stmt::ExprStmt {
+                expr: Expr::Call { callee, args, span },
+                ..
+            } if callee == "assert_eq" && args.len() == 2 => {
+                stmts.push(Stmt::If {
+                    cond: Expr::Binary {
+                        op: BinOp::Ne,
+                        lhs: Box::new(args[0].expr.clone()),
+                        rhs: Box::new(args[1].expr.clone()),
+                        span: *span,
+                    },
+                    then_blk: Block {
+                        stmts: vec![Stmt::Return {
+                            value: Some(Expr::IntLit(1, *span)),
+                            span: *span,
+                        }],
+                        tail: None,
+                        span: *span,
+                    },
+                    else_blk: None,
+                    span: *span,
+                });
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                span,
+            } => stmts.push(Stmt::If {
+                cond: cond.clone(),
+                then_blk: rewrite_asserts_to_return_err(then_blk),
+                else_blk: else_blk.as_ref().map(rewrite_asserts_to_return_err),
+                span: *span,
+            }),
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+                span,
+            } => stmts.push(Stmt::While {
+                cond: cond.clone(),
+                invariants: invariants.clone(),
+                decreases: decreases.clone(),
+                body: rewrite_asserts_to_return_err(body),
+                span: *span,
+            }),
+            other => stmts.push(other.clone()),
+        }
+    }
+    Block {
+        stmts,
+        tail: Some(Box::new(Expr::IntLit(0, Span::default()))),
+        span: blk.span,
+    }
+}
+
+fn try_run_test_jit(m: &crate::ast::Module, t: &crate::ast::TestDef) -> Option<bool> {
+    if m.items.iter().any(|it| matches!(it, Item::Table(_))) {
+        return None;
+    }
+    let mut test_mod = m.clone();
+    test_mod
+        .items
+        .retain(|it| !matches!(it, Item::Fn(f) if f.name == "main"));
+    let body = rewrite_asserts_to_return_err(&t.body);
+    test_mod.items.push(Item::Fn(crate::ast::FnDef {
+        tier: crate::ast::Tier::Shared,
+        reactive: false,
+        memo: false,
+        name: "main".into(),
+        type_params: Vec::new(),
+        type_bounds: Vec::new(),
+        params: Vec::new(),
+        ret_ty: crate::ast::TypeExpr::U64,
+        uses: vec![
+            "Console".into(),
+            "Clock".into(),
+            "Rand".into(),
+            "Fs".into(),
+            "Net".into(),
+            "Io".into(),
+            "Ffi".into(),
+        ],
+        fails: Vec::new(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        ensures_bind: None,
+        decreases: None,
+        is_priv: false,
+        origin_module: None,
+        body,
+        span: t.span,
+    }));
+    let _hal = crate::backend::jit_rt::VirtualHalGuard::enter(0xA10_7E57);
+    match jit_run_native(&test_mod) {
+        Ok(res) => match res.value {
+            crate::codegen_arm64::JitValue::U64(0) | crate::codegen_arm64::JitValue::I64(0) => {
+                Some(true)
+            }
+            _ => Some(false),
+        },
+        Err(_) => None,
+    }
+}
+
+fn run_axiom_tests(path: &Path, jit_flag: bool) -> Result<(), String> {
     use std::time::Instant;
     let t0 = Instant::now();
     let ws = load_workspace(path)?;
@@ -1599,14 +1734,27 @@ fn run_axiom_tests(path: &Path) -> Result<(), String> {
         .count();
 
     println!(
-        "=== Axiom Test Runner: `{}` (Tier 0 PASSED | {} Z3 Proven) ===",
-        ws.merged.name, proven_cnt
+        "=== Axiom Test Runner: `{}` (Tier 0 PASSED | {} Z3 Proven{}) ===",
+        ws.merged.name,
+        proven_cnt,
+        if jit_flag { " | JIT" } else { "" }
     );
     let mut passed = 0usize;
     let mut failed = 0usize;
     for item in &ws.merged.items {
         if let Item::Test(t) = item {
             let tt = Instant::now();
+            if jit_flag {
+                if let Some(true) = try_run_test_jit(&ws.merged, t) {
+                    passed += 1;
+                    println!(
+                        "  ✓ test \"{}\" [JIT] ... ok ({:.2} ms)",
+                        t.name,
+                        tt.elapsed().as_secs_f64() * 1000.0
+                    );
+                    continue;
+                }
+            }
             let mut interp = Interpreter::new(&ws.merged, 0xA10_7E57);
             match interp.run_test(t) {
                 Ok(()) => {

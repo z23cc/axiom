@@ -36,6 +36,162 @@ pub struct SsaSimdLoop {
     pub kind: SsaSimdKind,
 }
 
+/// Conservative O(AST) pre-filter: returns `true` iff `f` contains a straight-line
+/// single-block `for`/`while` loop that could match `detect_ssa_simd_loops`.
+/// Allows ARM64/x86_64 backends to skip `lower_full` completely on non-SIMD SSA-Direct functions.
+pub(crate) fn fn_may_have_simd_loop(f: &FnDef) -> bool {
+    block_may_have_simd_loop(&f.body)
+}
+
+fn block_may_have_simd_loop(blk: &Block) -> bool {
+    for st in &blk.stmts {
+        match st {
+            Stmt::ForRange { body, .. } | Stmt::While { body, .. } => {
+                if is_straight_line_accum_body(body) || block_may_have_simd_loop(body) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                if block_may_have_simd_loop(then_blk)
+                    || else_blk.as_ref().is_some_and(block_may_have_simd_loop)
+                {
+                    return true;
+                }
+            }
+            Stmt::ForIn { body, .. }
+            | Stmt::ParFor { body, .. }
+            | Stmt::Parallel { body, .. }
+            | Stmt::Spawn { body, .. }
+            | Stmt::Arena { body, .. }
+                if block_may_have_simd_loop(body) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_straight_line_accum_body(body: &Block) -> bool {
+    let mut assigns = 0usize;
+    for st in &body.stmts {
+        match st {
+            Stmt::Assign { .. } => assigns += 1,
+            Stmt::Let { .. } | Stmt::ExprStmt { .. } => {}
+            Stmt::If { .. }
+            | Stmt::While { .. }
+            | Stmt::ForRange { .. }
+            | Stmt::ForIn { .. }
+            | Stmt::ParFor { .. }
+            | Stmt::Parallel { .. }
+            | Stmt::Spawn { .. }
+            | Stmt::Arena { .. }
+            | Stmt::Return { .. }
+            | Stmt::Fail { .. } => return false,
+        }
+    }
+    assigns >= 1
+}
+
+/// Fast O(AST) check for direct self-recursion (`callee == f.name`).
+pub(crate) fn fn_has_direct_self_call(f: &FnDef) -> bool {
+    block_calls_fn(&f.body, &f.name)
+}
+
+fn block_calls_fn(blk: &Block, name: &str) -> bool {
+    blk.stmts.iter().any(|s| stmt_calls_fn(s, name))
+        || blk.tail.as_deref().is_some_and(|e| expr_calls_fn(e, name))
+}
+
+fn stmt_calls_fn(st: &Stmt, name: &str) -> bool {
+    match st {
+        Stmt::Let { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::ExprStmt { expr: value, .. } => expr_calls_fn(value, name),
+        Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
+            value.as_ref().is_some_and(|e| expr_calls_fn(e, name))
+        }
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            expr_calls_fn(cond, name)
+                || block_calls_fn(then_blk, name)
+                || else_blk.as_ref().is_some_and(|b| block_calls_fn(b, name))
+        }
+        Stmt::While { cond, body, .. } => expr_calls_fn(cond, name) || block_calls_fn(body, name),
+        Stmt::ForRange {
+            start, end, body, ..
+        }
+        | Stmt::ParFor {
+            start, end, body, ..
+        } => expr_calls_fn(start, name) || expr_calls_fn(end, name) || block_calls_fn(body, name),
+        Stmt::ForIn { iter, body, .. } => expr_calls_fn(iter, name) || block_calls_fn(body, name),
+        Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+            block_calls_fn(body, name)
+        }
+    }
+}
+
+fn expr_calls_fn(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            callee == name || args.iter().any(|a| expr_calls_fn(&a.expr, name))
+        }
+        Expr::MethodCall { args, .. } => args.iter().any(|a| expr_calls_fn(&a.expr, name)),
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            expr_calls_fn(receiver, name) || args.iter().any(|a| expr_calls_fn(&a.expr, name))
+        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::TableIndex { key: expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Comptime { expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::Old(expr, _) => expr_calls_fn(expr, name),
+        Expr::Binary { lhs, rhs, .. } => expr_calls_fn(lhs, name) || expr_calls_fn(rhs, name),
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            fields.iter().any(|(_, v)| expr_calls_fn(v, name))
+        }
+        Expr::VecLit { elems, .. } => elems.iter().any(|el| expr_calls_fn(el, name)),
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            expr_calls_fn(cond, name)
+                || block_calls_fn(then_blk, name)
+                || block_calls_fn(else_blk, name)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_calls_fn(scrutinee, name)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(|g| expr_calls_fn(g, name))
+                        || expr_calls_fn(&a.body, name)
+                })
+        }
+        Expr::Handle { body, arms, .. } => {
+            expr_calls_fn(body, name) || arms.iter().any(|a| expr_calls_fn(&a.body, name))
+        }
+        Expr::Closure { body, .. } => expr_calls_fn(body, name),
+        Expr::TierRpc { body, .. } => block_calls_fn(body, name),
+        Expr::FormatStr { parts, .. } => parts.iter().any(|p| match p {
+            FormatPart::Expr(ex) => expr_calls_fn(ex, name),
+            FormatPart::Lit(_) => false,
+        }),
+        _ => false,
+    }
+}
+
 /// Detect all NEON/SSE2 vectorizable reduction loops directly on a lowered `SsaFn`.
 pub fn detect_ssa_simd_loops(ssa: &SsaFn, jit_mode: bool) -> HashMap<BlockId, SsaSimdLoop> {
     let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();

@@ -779,15 +779,70 @@ impl Arm64Emitter {
             return Ok(());
         }
 
+        // Fast-path BEFORE `lower_full`: when `f` has no memo, no self-recursion, and no SIMD
+        // reduction candidate, try SSA-Direct immediately and skip `lower_full` completely!
+        let mut tried_direct = false;
+        if memo_idx.is_none()
+            && !crate::opt::ssa::simd::fn_has_direct_self_call(f)
+            && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
+        {
+            tried_direct = true;
+            if let Some(ssa_fn) = lowering.for_codegen(f) {
+                self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
+                if let Some(ssa_code) = emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode) {
+                    let used_jit_rt = ssa_code.uses_jit_rt;
+                    let use_fn_cache = !self.jit_mode || !ssa_uses_jit_trampoline(&ssa_fn);
+                    let direct_in_one_mode =
+                        is_direct_eligible(&ssa_fn, true) != is_direct_eligible(&ssa_fn, false);
+                    let cache_mode = if ssa_is_mode_dependent(&ssa_fn) || direct_in_one_mode {
+                        Mode::of(self.jit_mode)
+                    } else {
+                        Mode::Shared
+                    };
+                    self.words.extend_from_slice(&ssa_code.words);
+                    for (rel, callee) in &ssa_code.call_patches {
+                        self.call_patches.push((f_off + *rel, callee.clone()));
+                    }
+                    self.ssa_direct_fns += 1;
+                    self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+                    self.ssa_spills_used += ssa_code.spills_used;
+                    self.ssa_f64_ops += ssa_code.f64_ops;
+                    self.regalloc_reused_regs += ssa_code.reused_regs;
+                    self.stack_spills_avoided += ssa_code.spills_avoided;
+                    if use_fn_cache && !used_jit_rt {
+                        let entry = CachedFnCode {
+                            words: ssa_code.words,
+                            call_patches: ssa_code.call_patches,
+                            adrp_patches: Vec::new(),
+                            str_patches: Vec::new(),
+                            needs_print_u64: false,
+                            needs_print_i64: false,
+                            needs_print_f64: false,
+                            simd_loops: 0,
+                            regalloc_reused: ssa_code.reused_regs as u32,
+                            spills_avoided: ssa_code.spills_avoided as u32,
+                            ssa_direct: true,
+                            ssa_loops_unrolled: ssa_code.loops_unrolled as u32,
+                            ssa_spills_used: ssa_code.spills_used as u32,
+                            ssa_f64_ops: ssa_code.f64_ops as u32,
+                        };
+                        self.new_cache_entries.push((*key, cache_mode, entry));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
         // Lower 100% of Axiom constructs into unified Middle-End SSA IR
         let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut self.par_counter)?;
 
         let use_fn_cache =
             (!self.jit_mode || !ssa_uses_jit_trampoline(&full_ssa)) && extra_workers.is_empty();
 
-        // Fast-path: 3-Operand Register-Allocated SSA ARM64 Codegen (4x Unroll + CSEL + CRC32B)
+        // Fast-path for SIMD-candidate functions that turned out not to vectorize
         let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode).is_empty();
-        let direct_ssa = if memo_idx.is_none()
+        let direct_ssa = if !tried_direct
+            && memo_idx.is_none()
             && !ssa_is_self_recursive(&full_ssa)
             && !has_simd
             && extra_workers.is_empty()

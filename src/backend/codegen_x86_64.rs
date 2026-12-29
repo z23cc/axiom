@@ -677,11 +677,46 @@ impl X86Emitter {
         let off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), off);
 
+        // Fast-path BEFORE `lower_full`: skip full lowering completely on non-SIMD SSA-Direct fns!
+        let mut tried_direct = false;
+        if !f.memo
+            && !crate::opt::ssa::simd::fn_has_direct_self_call(f)
+            && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
+        {
+            tried_direct = true;
+            if let Some(ssa_fn) = lowering.for_codegen(f) {
+                self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
+                if let Some(ssa_code) =
+                    crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
+                        &ssa_fn,
+                        self.jit_mode,
+                    )
+                {
+                    self.code.extend_from_slice(&ssa_code.bytes);
+                    for (rel, callee) in &ssa_code.call_patches {
+                        self.call_patches.push((off + *rel, callee.clone()));
+                    }
+                    self.ssa_direct_fns += 1;
+                    self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+                    self.ssa_spills_used += ssa_code.spills_used;
+                    self.ssa_f64_ops += ssa_code.f64_ops;
+                    self.regalloc_reused_regs += ssa_code.reused_regs;
+                    self.stack_spills_avoided += ssa_code.spills_avoided;
+                    return Ok(());
+                }
+            }
+        }
+
         let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut self.par_counter)?;
         let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode).is_empty();
 
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
-        if !f.memo && !ssa_is_self_recursive(&full_ssa) && !has_simd && extra_workers.is_empty() {
+        if !tried_direct
+            && !f.memo
+            && !ssa_is_self_recursive(&full_ssa)
+            && !has_simd
+            && extra_workers.is_empty()
+        {
             if let Some(ssa_fn) = lowering.for_codegen(f) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
                 if let Some(ssa_code) =
@@ -752,10 +787,13 @@ impl X86Emitter {
             self.emit_u32(layout.frame_bytes as u32);
         }
         self.emit_save_x86_callee_regs();
-        self.reg_cache.clear();
+        let max_pins = if simd_loops.is_empty() { 2 } else { 0 };
+        self.reg_cache
+            .configure_function_pins(ssa, &layout.val_words, max_pins);
         let hits_before = self.reg_cache.hits;
 
         // Store flattened parameter registers (RDI, RSI, RDX, RCX, R8, R9) into parameter slots
+        const X86_ARG_REGS: [u32; 6] = [7, 6, 2, 1, 8, 9];
         let param_store_start = self.code.len();
         self.reg_cache.clear();
         let mut arg_idx = 0usize;
@@ -776,6 +814,11 @@ impl X86Emitter {
                 let base = layout.val_offs[pid];
                 for k in 0..w {
                     self.emit_store_rbp_neg_argreg(base - k * 8, arg_idx);
+                    if w == 1 && k == 0 {
+                        if let Some(preg) = self.reg_cache.pin_on_def(*pid) {
+                            self.emit_mov_rr(preg, X86_ARG_REGS[arg_idx]);
+                        }
+                    }
                     arg_idx += 1;
                 }
             }
@@ -1465,6 +1508,11 @@ impl X86Emitter {
                     if let Some(&base) = layout.val_offs.get(&inst.id) {
                         for k in 0..ret_w {
                             self.emit_store_rbp_neg_retreg(base - k * 8, k);
+                            if ret_w == 1 && k == 0 {
+                                if let Some(preg) = self.reg_cache.pin_on_def(inst.id) {
+                                    self.emit_mov_rr(preg, 0);
+                                }
+                            }
                         }
                     }
                 }

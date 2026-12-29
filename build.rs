@@ -35,6 +35,10 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rustc-env=AXIOM_BUILD_ID={}", build_id());
     println!("cargo:rerun-if-changed=runtime/axiom_core.c");
+    println!("cargo:rerun-if-changed=runtime/ax_json.c");
+    println!("cargo:rerun-if-changed=runtime/ax_tensor.c");
+    println!("cargo:rerun-if-changed=runtime/ax_net.c");
+    println!("cargo:rerun-if-changed=runtime/ax_hal.c");
     println!("cargo:rerun-if-changed=runtime/axiom_core.h");
     println!("cargo:rerun-if-changed=runtime/axiom_events.h");
     println!("cargo:rerun-if-changed=runtime/axiom_silicon.m");
@@ -42,8 +46,6 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let core = out_dir.join("axiom_core.o");
-    let adapter = out_dir.join("axiom_rt.o");
     let lib_path = out_dir.join("libaxiom_rt.a");
     let mac = target_os == "macos";
     let compiler = if mac || Command::new("clang").arg("--version").output().is_ok() {
@@ -56,11 +58,19 @@ fn main() {
     } else {
         "runtime/axiom_portable.c"
     };
-    for (source, object) in [("runtime/axiom_core.c", &core), (platform, &adapter)] {
+    let sources = [
+        ("runtime/axiom_core.c", out_dir.join("axiom_core.o")),
+        ("runtime/ax_json.c", out_dir.join("ax_json.o")),
+        ("runtime/ax_tensor.c", out_dir.join("ax_tensor.o")),
+        ("runtime/ax_net.c", out_dir.join("ax_net.o")),
+        ("runtime/ax_hal.c", out_dir.join("ax_hal.o")),
+        (platform, out_dir.join("axiom_rt.o")),
+    ];
+    for (source, object) in &sources {
         let mut cmd = Command::new(compiler);
         if mac {
             cmd.args(["-DAXIOM_METAL", "-mmacosx-version-min=11.0"]);
-            if source == platform {
+            if *source == platform {
                 cmd.arg("-fobjc-arc");
             }
         }
@@ -73,21 +83,20 @@ fn main() {
     }
 
     let ar_status = if target_os == "macos" {
-        Command::new("libtool")
-            .args(["-static", "-o"])
-            .arg(&lib_path)
-            .arg(&core)
-            .arg(&adapter)
-            .status()
+        let mut cmd = Command::new("libtool");
+        cmd.args(["-static", "-o"]).arg(&lib_path);
+        for (_, obj) in &sources {
+            cmd.arg(obj);
+        }
+        cmd.status()
             .expect("failed to invoke libtool for libaxiom_rt.a")
     } else {
-        Command::new("ar")
-            .arg("rcs")
-            .arg(&lib_path)
-            .arg(&core)
-            .arg(&adapter)
-            .status()
-            .expect("failed to invoke ar for libaxiom_rt.a")
+        let mut cmd = Command::new("ar");
+        cmd.arg("rcs").arg(&lib_path);
+        for (_, obj) in &sources {
+            cmd.arg(obj);
+        }
+        cmd.status().expect("failed to invoke ar for libaxiom_rt.a")
     };
     assert!(
         ar_status.success(),

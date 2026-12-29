@@ -512,6 +512,15 @@ impl<'e> Typer<'_, 'e> {
                 args,
                 ..
             } => self.method_call(receiver, method, args)?,
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let rty = self.expr(receiver)?;
+                self.method_call_on_ty(rty, method, args)?
+            }
             Expr::TierRpc { body, .. } => self.block(body)?,
             Expr::Match {
                 scrutinee, arms, ..
@@ -598,6 +607,27 @@ impl<'e> Typer<'_, 'e> {
         args.iter().map(|a| self.expr(&a.expr)).collect()
     }
 
+    fn method_call_on_ty(
+        &mut self,
+        ty: TypeExpr,
+        method: &str,
+        args: &'e [CallArg],
+    ) -> Option<TypeExpr> {
+        let types = self.types;
+        match types.resolve(&ty) {
+            TypeExpr::Named(owner) => container_method_ty(owner, method)
+                .or_else(|| types.method(owner, method, &mut || self.arg_tys(args)))
+                .or_else(|| types.bound_method(owner, method)),
+            TypeExpr::Typestate(owner, arg) => types
+                .method(owner, method, &mut || self.arg_tys(args))
+                .or_else(|| {
+                    let owner = format!("{owner}<{arg}>");
+                    types.method(&owner, method, &mut || self.arg_tys(args))
+                }),
+            _ => None,
+        }
+    }
+
     fn method_call(
         &mut self,
         receiver: &str,
@@ -609,19 +639,7 @@ impl<'e> Typer<'_, 'e> {
             return Some(ty);
         }
         if let Some(ty) = self.var(receiver) {
-            let ty = ty?;
-            return match types.resolve(&ty) {
-                TypeExpr::Named(owner) => container_method_ty(owner, method)
-                    .or_else(|| types.method(owner, method, &mut || self.arg_tys(args)))
-                    .or_else(|| types.bound_method(owner, method)),
-                TypeExpr::Typestate(owner, arg) => types
-                    .method(owner, method, &mut || self.arg_tys(args))
-                    .or_else(|| {
-                        let owner = format!("{owner}<{arg}>");
-                        types.method(&owner, method, &mut || self.arg_tys(args))
-                    }),
-                _ => None,
-            };
+            return self.method_call_on_ty(ty?, method, args);
         }
         if let Some(ty) = types.method(receiver, method, &mut || self.arg_tys(args)) {
             return Some(ty);

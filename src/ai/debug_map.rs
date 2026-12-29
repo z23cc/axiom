@@ -53,6 +53,12 @@ fn expr_max_line(e: &Expr, acc: &mut usize) {
                 expr_max_line(&a.expr, acc);
             }
         }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            expr_max_line(receiver, acc);
+            for a in args {
+                expr_max_line(&a.expr, acc);
+            }
+        }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
             for (_, fe) in fields {
                 expr_max_line(fe, acc);

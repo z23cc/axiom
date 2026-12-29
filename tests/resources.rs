@@ -472,6 +472,197 @@ fn main() -> u64 {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn hex_bin_octal_literals_and_chained_field_method_calls_zero_leak() {
+    let src = r#"module field_chain
+struct Inner { count: u64 }
+impl Inner {
+    fn inc(mut self, delta: u64) -> u64 {
+        self.count = self.count + delta;
+        self.count
+    }
+}
+struct Outer { inner: Inner, items: Vec }
+impl Outer {
+    fn new() -> Outer {
+        Outer { inner: Inner { count: 0x10 }, items: Vec.new() }
+    }
+    fn push_and_bump(mut self, x: u64) -> u64 {
+        self.items.push(x & 0xFF);
+        self.inner.inc(self.items.len())
+    }
+}
+fn work() -> u64 {
+    let mask: u64 = 0x00_FF;
+    let bits: u64 = 0b1010_0101;
+    let oct: u64 = 0o77;
+    let mut o = Outer.new();
+    let r1 = o.push_and_bump(bits);
+    let r2 = o.push_and_bump(oct);
+    let tmp_len = Bytes.from_str("axiom").len();
+    // 255 + 165 + 63 + 17 + 19 + 5 = 524
+    mask + bits + oct + r1 + r2 + tmp_len
+}
+fn main() -> u64 uses { Console } {
+    let live0 = Mem.live_allocs();
+    let res = work();
+    let live1 = Mem.live_allocs();
+    Console.print("chain", res, "live", live1 - live0);
+    res
+}
+"#;
+    let interp = cli("interp-chain", src, &["run", "main.ax"], 0);
+    assert!(
+        interp.contains("chain 524 live 0") && interp.trim_end().ends_with("=> 524"),
+        "{interp}"
+    );
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let jit = cli("jit-chain", src, &["run", "main.ax", "--jit"], 0);
+        assert!(
+            jit.contains("chain 524 live 0") && jit.trim_end().ends_with("=> 524"),
+            "{jit}"
+        );
+    }
+    if Path::new("/opt/homebrew/opt/llvm/bin/clang").is_file()
+        || Command::new("clang").arg("--version").output().is_ok()
+    {
+        let llvm = cli(
+            "llvm-chain",
+            src,
+            &[
+                "build", "main.ax", "--target", "native", "-o", "./prog", "--run",
+            ],
+            0,
+        );
+        assert!(
+            llvm.contains("chain 524 live 0") && llvm.trim_end().ends_with("[Axiom Native] 524"),
+            "{llvm}"
+        );
+    }
+
+    // Immutability check on field method call inside read-only `self`
+    let bad = cli(
+        "immut-field-method",
+        r#"module bad
+struct BoxVec { data: Vec }
+impl BoxVec {
+    fn bad_push(self, x: u64) -> unit {
+        self.data.push(x);
+    }
+}
+"#,
+        &["check", "main.ax"],
+        2,
+    );
+    assert!(
+        bad.contains("[IMMUTABLE_MUTATION]"),
+        "expected IMMUTABLE_MUTATION on self.data.push in non-mut self method: {bad}"
+    );
+}
+
+#[test]
+fn virtual_fs_hal_and_jit_sim_and_jit_test_runner() {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        // 1. Virtual Fs HAL under --jit --seed writes/reads in-memory path with ZERO host disk I/O
+        let vfs_path = "/axiom_virtual_dst_only_never_on_disk/state.txt";
+        assert!(!Path::new(vfs_path).exists());
+        let fs_src = format!(
+            r#"module vfs_dst
+fn main() -> u64 uses {{ Fs }} {{
+    let ok: bool = Fs.write_text("{vfs_path}", "deterministic");
+    let got: str = sanitize(Fs.read_text("{vfs_path}"));
+    if ok && Str.eq(got, "deterministic") {{ 42 }} else {{ 0 }}
+}}
+"#
+        );
+        let out = cli(
+            "vfs-jit",
+            &fs_src,
+            &["run", "main.ax", "--jit", "--seed", "0x2026"],
+            0,
+        );
+        assert!(out.trim_end().ends_with("=> 42"), "{out}");
+        assert!(
+            !Path::new(vfs_path).exists(),
+            "virtual Fs HAL must never touch host filesystem"
+        );
+
+        // 2. `axiom sim --jit` passes valid contracts and catches + shrinks failing contracts
+        let sim_ok_src = r#"module sim_jit_ok
+fn double_safe(x: u64) -> u64
+    requires { x <= 10000 }
+    ensures |res| { res == x * 2 }
+{
+    x + x
+}
+"#;
+        let sim_ok = cli(
+            "sim-jit-ok",
+            sim_ok_src,
+            &["sim", "main.ax", "--jit", "--seeds", "400"],
+            0,
+        );
+        assert!(sim_ok.contains("Sim-Verified"), "{sim_ok}");
+
+        let sim_bad_src = r#"module sim_jit_bad
+fn buggy_cap(x: u64) -> u64
+    requires { x <= 1000 }
+    ensures |res| { res <= 50 }
+{
+    if x == 77 { 99 } else { 10 }
+}
+"#;
+        let sim_bad = cli(
+            "sim-jit-bad",
+            sim_bad_src,
+            &["sim", "main.ax", "--jit", "--seeds", "5000"],
+            2,
+        );
+        assert!(
+            sim_bad.contains("Sim-Failed") && sim_bad.contains("buggy_cap"),
+            "{sim_bad}"
+        );
+
+        // 3. `axiom test --jit` executes tests natively and reports failing assertions without aborting
+        let test_src = r#"module test_jit_mod
+fn square(x: u64) -> u64 { x * x }
+test squares_pass {
+    assert_eq(square(7), 49);
+    assert(square(0x10) == 256);
+}
+"#;
+        let tout = cli("test-jit-ok", test_src, &["test", "main.ax", "--jit"], 0);
+        assert!(
+            tout.contains("[JIT] ... ok") && tout.contains("1 passed; 0 failed"),
+            "{tout}"
+        );
+
+        let test_fail_src = r#"module test_jit_fail
+test bad_assert {
+    assert_eq(1 + 1, 3);
+}
+"#;
+        let tfail = cli(
+            "test-jit-fail",
+            test_fail_src,
+            &["test", "main.ax", "--jit"],
+            1,
+        );
+        assert!(
+            tfail.contains("FAILED") && tfail.contains("0 passed; 1 failed"),
+            "{tfail}"
+        );
+    }
+}
+
 fn check_drop(body: &str) -> String {
     let source = format!(
         "module drop_ffi

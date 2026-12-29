@@ -1049,6 +1049,29 @@ impl<'a> Interpreter<'a> {
                 args,
                 ..
             } => self.eval_method_call(receiver, method, args, env, old_env, old_tables),
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let recv_val = self.eval_expr(receiver, env, old_env, old_tables)?;
+                let tmp_name = format!("__ax_recv_expr_{}__", env.len());
+                let saved = env.insert(tmp_name.clone(), recv_val);
+                let res = self.eval_method_call(&tmp_name, method, args, env, old_env, old_tables);
+                let updated = env.remove(&tmp_name);
+                if let Some(prev) = saved {
+                    env.insert(tmp_name, prev);
+                }
+                if res.is_ok() {
+                    if let (Some((root, fields)), Some(new_val)) =
+                        (extract_mut_target(receiver), updated)
+                    {
+                        write_back_mut_target(env, &root, &fields, new_val);
+                    }
+                }
+                res
+            }
             Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
                 self.eval_expr(inner, env, old_env, old_tables)
             }

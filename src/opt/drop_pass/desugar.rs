@@ -155,6 +155,12 @@ pub(super) fn alpha_rename_expr(
                 alpha_rename_expr(&mut a.expr, used, rename, ip, counter);
             }
         }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            alpha_rename_expr(receiver, used, rename, ip, counter);
+            for a in args {
+                alpha_rename_expr(&mut a.expr, used, rename, ip, counter);
+            }
+        }
         Expr::Call { callee, args, .. } => {
             if !ip.fn_names.contains(callee) {
                 if let Some(r) = rename.get(callee) {
@@ -378,6 +384,21 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
             }
             args.iter()
                 .any(|a| expr_may_produce_owned_temp(&a.expr, ip))
+        }
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            let owned_ret = ip.impl_method_ret_types.iter().any(|((_, m), rt)| {
+                m == method && ip.kind_from_type(rt).is_some_and(|k| ip.owns(k))
+            });
+            owned_ret
+                || expr_may_produce_owned_temp(receiver, ip)
+                || args
+                    .iter()
+                    .any(|a| expr_may_produce_owned_temp(&a.expr, ip))
         }
         Expr::MethodCall {
             receiver,

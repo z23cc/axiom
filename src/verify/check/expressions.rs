@@ -2272,6 +2272,189 @@ impl Checker {
                     }
                 }
             }
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                span,
+            } => {
+                let rty = self.check_expr(receiver, f, active_tier, env, None, in_contract);
+                let resolved_rty = self.resolve_alias(&rty).clone();
+                let root_var = expr_root_var(receiver);
+                let root_mut = root_var
+                    .as_deref()
+                    .and_then(|rv| env.get(rv))
+                    .map(|vi| vi.mutable)
+                    .unwrap_or(true);
+                let recv_label = root_var.as_deref().unwrap_or("<expr>");
+
+                if let TypeExpr::Named(ref n) = resolved_rty {
+                    if n == "Vec" {
+                        for a in args {
+                            self.check_expr(
+                                &a.expr,
+                                f,
+                                active_tier,
+                                env,
+                                Some(&TypeExpr::U64),
+                                in_contract,
+                            );
+                        }
+                        if matches!(method.as_str(), "push" | "set" | "set_unchecked" | "pop")
+                            && !root_mut
+                        {
+                            self.error(
+                                "IMMUTABLE_MUTATION",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "cannot call mutating method '.{}' on Vec inside immutable '{}'",
+                                    method, recv_label
+                                ),
+                                vec![format!("declare `mut {}`", recv_label)],
+                            );
+                        }
+                        return self.container_method_ty("Vec", method, &f.name, *span);
+                    }
+                    if n == "Vec<f64>"
+                        || n == "Vec<str>"
+                        || (n.starts_with("Vec<") && n.ends_with('>'))
+                    {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        if matches!(method.as_str(), "push" | "set" | "set_unchecked" | "pop")
+                            && !root_mut
+                        {
+                            self.error(
+                                "IMMUTABLE_MUTATION",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "cannot call mutating method '.{}' on {} inside immutable '{}'",
+                                    method, n, recv_label
+                                ),
+                                vec![format!("declare `mut {}`", recv_label)],
+                            );
+                        }
+                        return self.container_method_ty(n, method, &f.name, *span);
+                    }
+                    if n == "Map" || parse_map_kv_tys(n).is_some() {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        if matches!(method.as_str(), "set" | "remove") && !root_mut {
+                            self.error(
+                                "IMMUTABLE_MUTATION",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "cannot call mutating method '.{}' on {} inside immutable '{}'",
+                                    method, n, recv_label
+                                ),
+                                vec![format!("declare `mut {}`", recv_label)],
+                            );
+                        }
+                        return self.container_method_ty(n, method, &f.name, *span);
+                    }
+                    if parse_channel_elem_ty(n).is_some() || n == "Tensor" {
+                        if n == "Tensor" && method == "save_gguf" {
+                            self.require_effect("Fs", f, *span);
+                        }
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        return self.container_method_ty(n, method, &f.name, *span);
+                    }
+                }
+                let receiver_named = match &resolved_rty {
+                    TypeExpr::Named(n) | TypeExpr::Typestate(n, _) => Some(n.clone()),
+                    _ => None,
+                };
+                if let Some(ref tname) = receiver_named {
+                    if let Some(mf) = self
+                        .impl_methods
+                        .get(&(tname.clone(), method.clone()))
+                        .cloned()
+                    {
+                        let has_self = mf.params.first().is_some_and(|p| p.name == "self");
+                        if !has_self {
+                            self.error(
+                                "STATIC_METHOD_ON_INSTANCE",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "method '{}.{}' does not take `self` and must be called on type '{}'",
+                                    tname, method, tname
+                                ),
+                                vec![format!("call `{}.{}(...)` instead", tname, method)],
+                            );
+                        } else if let Some(self_param) = mf.params.first() {
+                            if self_param.mode == ParamMode::Mut && !root_mut {
+                                self.error(
+                                    "IMMUTABLE_MUTATION",
+                                    &f.name,
+                                    *span,
+                                    format!(
+                                        "cannot call `mut self` method '{}.{}' on immutable '{}'",
+                                        tname, method, recv_label
+                                    ),
+                                    vec![format!("declare `mut {}`", recv_label)],
+                                );
+                            }
+                            if self_param.mode == ParamMode::Take
+                                && matches!(
+                                    Self::peel_transparent_expr(receiver),
+                                    Expr::FieldAccess { .. }
+                                )
+                            {
+                                self.error(
+                                    "DROP_ALIAS",
+                                    &f.name,
+                                    *span,
+                                    format!(
+                                        "cannot move owned field out of enclosing struct via `take self` method '{}.{}'",
+                                        tname, method
+                                    ),
+                                    vec![],
+                                );
+                            }
+                        }
+                        let expected_params = if has_self {
+                            &mf.params[1..]
+                        } else {
+                            &mf.params[..]
+                        };
+                        let cname = format!("{}.{}", tname, method);
+                        return self.check_callable_invocation(
+                            &cname,
+                            &mf,
+                            expected_params,
+                            args,
+                            *span,
+                            f,
+                            active_tier,
+                            env,
+                            in_contract,
+                        );
+                    }
+                }
+                for a in args {
+                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                }
+                self.error(
+                    "UNKNOWN_METHOD",
+                    &f.name,
+                    *span,
+                    format!(
+                        "type '{}' has no method '{}'",
+                        resolved_rty.display(),
+                        method
+                    ),
+                    vec![],
+                );
+                TypeExpr::Unit
+            }
             Expr::Declassify { expr: inner, .. } => {
                 let ity = self.check_expr(inner, f, active_tier, env, None, in_contract);
                 match ity {

@@ -350,6 +350,26 @@ impl Checker {
                     );
                 }
             }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                self.check_spawn_expr_races(
+                    receiver,
+                    outer_vars,
+                    inner_vars,
+                    taken_outer,
+                    env,
+                    fn_name,
+                );
+                for a in args {
+                    self.check_spawn_expr_races(
+                        &a.expr,
+                        outer_vars,
+                        inner_vars,
+                        taken_outer,
+                        env,
+                        fn_name,
+                    );
+                }
+            }
             Expr::MethodCall {
                 receiver,
                 method,
@@ -892,6 +912,12 @@ impl Checker {
             Expr::TableIndex { table, key, .. } => {
                 reads.insert(format!("table:{}", table));
                 self.collect_expr_rw(key, writes, reads);
+            }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                self.collect_expr_rw(receiver, writes, reads);
+                for a in args {
+                    self.collect_expr_rw(&a.expr, writes, reads);
+                }
             }
             Expr::MethodCall {
                 receiver,

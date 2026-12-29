@@ -282,6 +282,19 @@ impl EffectScan<'_> {
                 // A name bound inside the code can have another type than the one outside.
                 self.method_call(receiver, None, method, args, out);
             }
+            Expr::MethodCallExpr {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                self.expr(receiver, out);
+                for arg in args {
+                    self.expr(&arg.expr, out);
+                }
+                let root = root_var(receiver).unwrap_or("");
+                self.method_call(root, None, method, args, out);
+            }
             Expr::TierRpc { body, .. } => self.block(body, out),
             Expr::Match {
                 scrutinee, arms, ..
@@ -489,6 +502,18 @@ fn collect_expr_calls(e: &Expr, out: &mut BTreeSet<String>) {
             }
         }
         Expr::MethodCall { method, args, .. } => {
+            out.insert(format!("method:{method}"));
+            for arg in args {
+                collect_expr_calls(&arg.expr, out);
+            }
+        }
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            collect_expr_calls(receiver, out);
             out.insert(format!("method:{method}"));
             for arg in args {
                 collect_expr_calls(&arg.expr, out);

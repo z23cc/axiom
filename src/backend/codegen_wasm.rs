@@ -8,16 +8,19 @@
 //!   func 2: `console_i64(val: i64) -> ()`
 
 use crate::ast::*;
+use crate::opt::ssa::{SsaFn, SsaLowering, SsaOp, SsaType, Terminator, ValueId};
 use std::collections::BTreeMap;
 
 const VAL_I32: u8 = 0x7F;
 const VAL_I64: u8 = 0x7E;
+const VAL_F64: u8 = 0x7C;
 
 #[derive(Debug, Clone)]
 pub struct WasmBuildResult {
     pub bytes: Vec<u8>,
     pub exported_fns: Vec<String>,
     pub rpc_imports_used: usize,
+    pub ssa_compiled_fns: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -78,12 +81,26 @@ pub fn emit_wasm_module(
         fn_type_indices.push(tidx);
     }
 
-    // Compile each function body
+    // Compile each function body (SSA-first via `SsaLowering::promoted_optimized`, falling back
+    // to structured AST emission only for `@client` RPC / unsupported host-effect forms)
+    let lowering = SsaLowering::new(m);
     let mut code_bodies: Vec<Vec<u8>> = Vec::new();
     let mut total_rpc_calls = 0usize;
+    let mut ssa_compiled_fns = 0usize;
     let mut exported_fns = Vec::new();
 
     for f in &fns {
+        let has_rpc = block_has_tier_rpc(&f.body);
+        if !has_rpc {
+            if let Some(ssa_fn) = lowering.promoted_optimized(f) {
+                if let Some(body) = emit_wasm_body_from_ssa(f, &ssa_fn, &fn_indices, &fn_defs_map) {
+                    code_bodies.push(body);
+                    ssa_compiled_fns += 1;
+                    exported_fns.push(f.name.clone());
+                    continue;
+                }
+            }
+        }
         let mut fc = FnWasmCompiler {
             fn_name: f.name.clone(),
             fn_indices: &fn_indices,
@@ -191,7 +208,697 @@ pub fn emit_wasm_module(
         bytes: wasm,
         exported_fns,
         rpc_imports_used: total_rpc_calls,
+        ssa_compiled_fns,
     })
+}
+
+fn block_has_tier_rpc(blk: &Block) -> bool {
+    blk.stmts.iter().any(|st| match st {
+        Stmt::Let { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::ExprStmt { expr: value, .. } => expr_has_tier_rpc(value),
+        Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
+            value.as_ref().is_some_and(expr_has_tier_rpc)
+        }
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            expr_has_tier_rpc(cond)
+                || block_has_tier_rpc(then_blk)
+                || else_blk.as_ref().is_some_and(block_has_tier_rpc)
+        }
+        Stmt::While { cond, body, .. } => expr_has_tier_rpc(cond) || block_has_tier_rpc(body),
+        Stmt::ForRange {
+            start, end, body, ..
+        }
+        | Stmt::ParFor {
+            start, end, body, ..
+        } => expr_has_tier_rpc(start) || expr_has_tier_rpc(end) || block_has_tier_rpc(body),
+        Stmt::ForIn { iter, body, .. } => expr_has_tier_rpc(iter) || block_has_tier_rpc(body),
+        Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+            block_has_tier_rpc(body)
+        }
+    }) || blk.tail.as_deref().is_some_and(expr_has_tier_rpc)
+}
+
+fn expr_has_tier_rpc(e: &Expr) -> bool {
+    match e {
+        Expr::TierRpc { .. } => true,
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::TableIndex { key: expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Comptime { expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::Old(expr, _) => expr_has_tier_rpc(expr),
+        Expr::Binary { lhs, rhs, .. } => expr_has_tier_rpc(lhs) || expr_has_tier_rpc(rhs),
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+            args.iter().any(|a| expr_has_tier_rpc(&a.expr))
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            expr_has_tier_rpc(receiver) || args.iter().any(|a| expr_has_tier_rpc(&a.expr))
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            expr_has_tier_rpc(cond) || block_has_tier_rpc(then_blk) || block_has_tier_rpc(else_blk)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_has_tier_rpc(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_has_tier_rpc) || expr_has_tier_rpc(&a.body)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn ssa_wasm_val_ty(ty: &SsaType) -> Option<u8> {
+    match ty {
+        SsaType::U64 | SsaType::I64 | SsaType::Unit => Some(VAL_I64),
+        SsaType::F64 => Some(VAL_F64),
+        SsaType::Bool => Some(VAL_I32),
+        _ => None,
+    }
+}
+
+/// Compile an optimized Middle-End `SsaFn` (SCCP + GVN + LICM + DCE) directly to a valid
+/// WebAssembly 1.0 function body (stack-direct for single-block functions; structured CFG
+/// dispatch loop with stack-based parallel phi copies for arbitrary multi-block CFGs).
+fn emit_wasm_body_from_ssa(
+    f: &FnDef,
+    ssa: &SsaFn,
+    fn_indices: &BTreeMap<String, u32>,
+    fn_defs: &BTreeMap<String, &FnDef>,
+) -> Option<Vec<u8>> {
+    if ssa.params.len() != f.params.len() {
+        return None;
+    }
+
+    // Validate all ops & collect ValueId -> SsaType
+    let mut val_tys: BTreeMap<ValueId, SsaType> = BTreeMap::new();
+    let mut param_map: BTreeMap<ValueId, u32> = BTreeMap::new();
+    for (idx, (_, pty, pid)) in ssa.params.iter().enumerate() {
+        ssa_wasm_val_ty(pty)?;
+        val_tys.insert(*pid, pty.clone());
+        param_map.insert(*pid, idx as u32);
+    }
+    for bb in &ssa.blocks {
+        for phi in &bb.phis {
+            ssa_wasm_val_ty(&phi.ty)?;
+            val_tys.insert(phi.id, phi.ty.clone());
+        }
+        for inst in &bb.insts {
+            ssa_wasm_val_ty(&inst.ty)?;
+            val_tys.insert(inst.id, inst.ty.clone());
+            match &inst.op {
+                SsaOp::Param(..)
+                | SsaOp::ConstInt(_)
+                | SsaOp::ConstFloat(_)
+                | SsaOp::ConstBool(_)
+                | SsaOp::ConstUnit
+                | SsaOp::Copy(_)
+                | SsaOp::Coerce { .. }
+                | SsaOp::Select { .. }
+                | SsaOp::GlobalClockNow
+                | SsaOp::UnaryOp { .. } => {}
+                SsaOp::BinOp { op, .. } => {
+                    if matches!(op, BinOp::And | BinOp::Or) {
+                        return None;
+                    }
+                }
+                SsaOp::Call { callee, args, .. } => {
+                    if !fn_indices.contains_key(callee) {
+                        return None;
+                    }
+                    if args.iter().any(|(m, _)| *m == ParamMode::Mut) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    let ret_wty = wasm_val_ty(&f.ret_ty);
+
+    // Fast path for single-block SSA functions: emit directly onto the WASM value stack
+    // when the block has no phis and cleanly evaluates the return expression!
+    if ssa.blocks.len() == 1 && ssa.blocks[0].phis.is_empty() {
+        if let Terminator::Return(ret_opt) = ssa.blocks[0].term {
+            let bb = &ssa.blocks[0];
+            let mut use_counts: BTreeMap<ValueId, usize> = BTreeMap::new();
+            for inst in &bb.insts {
+                for opnd in inst.op.operands() {
+                    *use_counts.entry(opnd).or_insert(0) += 1;
+                }
+            }
+            if let Some(rv) = ret_opt {
+                *use_counts.entry(rv).or_insert(0) += 1;
+            }
+            let pure_inlineable = bb.insts.iter().all(|inst| {
+                !matches!(inst.op, SsaOp::Call { .. } | SsaOp::GlobalClockNow)
+                    && use_counts.get(&inst.id).copied().unwrap_or(0) <= 1
+            });
+            if pure_inlineable {
+                let def_map: BTreeMap<ValueId, &crate::opt::ssa::SsaInst> =
+                    bb.insts.iter().map(|i| (i.id, i)).collect();
+                let mut expr_bytes = Vec::new();
+                if let Some(rv) = ret_opt {
+                    emit_wasm_ssa_tree_val(rv, &def_map, &param_map, &val_tys, &mut expr_bytes)?;
+                } else {
+                    emit_wasm_zero(ret_wty, &mut expr_bytes);
+                }
+                expr_bytes.push(0x0B); // end
+                let mut body = Vec::new();
+                write_u32_leb(&mut body, 0); // 0 extra locals
+                body.extend_from_slice(&expr_bytes);
+                return Some(body);
+            }
+        }
+    }
+
+    // General multi-block (or multi-use) SSA CFG emitter:
+    // Every non-param ValueId gets a typed WASM local; multi-block CFGs execute in a
+    // single structured dispatch loop with stack-based parallel phi copies.
+    let mut val_locals: BTreeMap<ValueId, u32> = param_map.clone();
+    let mut extra_local_types: Vec<u8> = Vec::new();
+    let mut next_local = f.params.len() as u32;
+
+    let pc_local = if ssa.blocks.len() > 1 {
+        let idx = next_local;
+        next_local += 1;
+        extra_local_types.push(VAL_I32);
+        Some(idx)
+    } else {
+        None
+    };
+
+    for bb in &ssa.blocks {
+        for phi in &bb.phis {
+            if let std::collections::btree_map::Entry::Vacant(e) = val_locals.entry(phi.id) {
+                let wty = ssa_wasm_val_ty(&phi.ty)?;
+                e.insert(next_local);
+                next_local += 1;
+                extra_local_types.push(wty);
+            }
+        }
+        for inst in &bb.insts {
+            if let SsaOp::Param(pi, _) = inst.op {
+                val_locals.insert(inst.id, pi as u32);
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(e) = val_locals.entry(inst.id) {
+                let wty = ssa_wasm_val_ty(&inst.ty)?;
+                e.insert(next_local);
+                next_local += 1;
+                extra_local_types.push(wty);
+            }
+        }
+    }
+
+    let mut code = Vec::new();
+    if let Some(pc) = pc_local {
+        code.push(0x41); // i32.const entry
+        write_i64_sleb(&mut code, ssa.entry as i64);
+        code.push(0x21); // local.set $pc
+        write_u32_leb(&mut code, pc);
+        code.push(0x03); // loop (void)
+        code.push(0x40);
+    }
+
+    for bb in &ssa.blocks {
+        if let Some(pc) = pc_local {
+            code.push(0x20); // local.get $pc
+            write_u32_leb(&mut code, pc);
+            code.push(0x41); // i32.const bb.id
+            write_i64_sleb(&mut code, bb.id as i64);
+            code.push(0x46); // i32.eq
+            code.push(0x04); // if (void)
+            code.push(0x40);
+        }
+
+        for inst in &bb.insts {
+            if matches!(inst.op, SsaOp::Param(..)) {
+                continue;
+            }
+            emit_wasm_ssa_inst(inst, &val_locals, &val_tys, fn_indices, fn_defs, &mut code)?;
+            let dst = val_locals[&inst.id];
+            code.push(0x21); // local.set dst
+            write_u32_leb(&mut code, dst);
+        }
+
+        match bb.term {
+            Terminator::Jump(tgt) => {
+                emit_wasm_phi_copies(bb.id, tgt, ssa, &val_locals, &mut code);
+                if let Some(pc) = pc_local {
+                    code.push(0x41);
+                    write_i64_sleb(&mut code, tgt as i64);
+                    code.push(0x21);
+                    write_u32_leb(&mut code, pc);
+                    code.push(0x0C); // br 1 (back to loop header)
+                    write_u32_leb(&mut code, 1);
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let pc = pc_local?;
+                let cloc = *val_locals.get(&cond)?;
+                code.push(0x20); // local.get cond
+                write_u32_leb(&mut code, cloc);
+                if val_tys.get(&cond) != Some(&SsaType::Bool) {
+                    code.push(0x42);
+                    write_i64_sleb(&mut code, 0);
+                    code.push(0x52); // i64.ne
+                }
+                code.push(0x04); // if (void)
+                code.push(0x40);
+                emit_wasm_phi_copies(bb.id, then_bb, ssa, &val_locals, &mut code);
+                code.push(0x41);
+                write_i64_sleb(&mut code, then_bb as i64);
+                code.push(0x21);
+                write_u32_leb(&mut code, pc);
+                code.push(0x0C); // br 2 (back to loop header)
+                write_u32_leb(&mut code, 2);
+                code.push(0x05); // else
+                emit_wasm_phi_copies(bb.id, else_bb, ssa, &val_locals, &mut code);
+                code.push(0x41);
+                write_i64_sleb(&mut code, else_bb as i64);
+                code.push(0x21);
+                write_u32_leb(&mut code, pc);
+                code.push(0x0C); // br 2 (back to loop header)
+                write_u32_leb(&mut code, 2);
+                code.push(0x0B); // end if
+            }
+            Terminator::Return(val) => {
+                if let Some(rv) = val {
+                    let rloc = *val_locals.get(&rv)?;
+                    code.push(0x20);
+                    write_u32_leb(&mut code, rloc);
+                    let src_wty = ssa_wasm_val_ty(val_tys.get(&rv)?)?;
+                    emit_wasm_coerce(src_wty, ret_wty, &mut code)?;
+                } else {
+                    emit_wasm_zero(ret_wty, &mut code);
+                }
+                if pc_local.is_some() {
+                    code.push(0x0F); // return
+                }
+            }
+            Terminator::Unreachable => {
+                code.push(0x00); // unreachable
+            }
+        }
+
+        if pc_local.is_some() {
+            code.push(0x0B); // end if (pc == bb.id)
+        }
+    }
+
+    if pc_local.is_some() {
+        code.push(0x0B); // end loop
+        code.push(0x00); // unreachable
+    }
+    code.push(0x0B); // end function
+
+    let mut body = Vec::new();
+    write_u32_leb(&mut body, extra_local_types.len() as u32);
+    for lty in &extra_local_types {
+        write_u32_leb(&mut body, 1);
+        body.push(*lty);
+    }
+    body.extend_from_slice(&code);
+    Some(body)
+}
+
+fn emit_wasm_zero(wty: u8, out: &mut Vec<u8>) {
+    match wty {
+        VAL_I32 => {
+            out.push(0x41);
+            write_i64_sleb(out, 0);
+        }
+        VAL_F64 => {
+            out.push(0x44);
+            out.extend_from_slice(&0.0f64.to_le_bytes());
+        }
+        _ => {
+            out.push(0x42);
+            write_i64_sleb(out, 0);
+        }
+    }
+}
+
+fn emit_wasm_coerce(from: u8, to: u8, out: &mut Vec<u8>) -> Option<()> {
+    if from == to {
+        return Some(());
+    }
+    match (from, to) {
+        (VAL_I32, VAL_I64) => out.push(0xAD), // i64.extend_i32_u
+        (VAL_I64, VAL_I32) => {
+            out.push(0x42);
+            write_i64_sleb(out, 0);
+            out.push(0x52); // i64.ne
+        }
+        (VAL_I64, VAL_F64) => out.push(0xB9), // f64.convert_i64_s
+        (VAL_F64, VAL_I64) => out.push(0xB0), // i64.trunc_f64_s
+        _ => return None,
+    }
+    Some(())
+}
+
+fn emit_wasm_phi_copies(
+    from_bb: usize,
+    to_bb: usize,
+    ssa: &SsaFn,
+    val_locals: &BTreeMap<ValueId, u32>,
+    out: &mut Vec<u8>,
+) {
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for phi in &ssa.blocks[to_bb].phis {
+        if let Some(&(_, src_v)) = phi.incoming.iter().find(|&&(p, _)| p == from_bb) {
+            if let (Some(&dst_l), Some(&src_l)) = (val_locals.get(&phi.id), val_locals.get(&src_v))
+            {
+                if dst_l != src_l {
+                    pairs.push((dst_l, src_l));
+                }
+            }
+        }
+    }
+    // Push all incoming values first, then pop in reverse for true parallel-copy semantics!
+    for &(_, src_l) in &pairs {
+        out.push(0x20); // local.get
+        write_u32_leb(out, src_l);
+    }
+    for &(dst_l, _) in pairs.iter().rev() {
+        out.push(0x21); // local.set
+        write_u32_leb(out, dst_l);
+    }
+}
+
+fn emit_wasm_binop(op: BinOp, lhs_ty: &SsaType, out: &mut Vec<u8>) -> Option<()> {
+    let is_f64 = *lhs_ty == SsaType::F64;
+    let is_bool = *lhs_ty == SsaType::Bool;
+    let signed = *lhs_ty == SsaType::I64;
+    if is_f64 {
+        let opc = match op {
+            BinOp::Add | BinOp::WrapAdd => 0xA0, // f64.add
+            BinOp::Sub | BinOp::WrapSub => 0xA1, // f64.sub
+            BinOp::Mul | BinOp::WrapMul => 0xA2, // f64.mul
+            BinOp::Div => 0xA3,                  // f64.div
+            BinOp::Eq => 0x61,                   // f64.eq
+            BinOp::Ne => 0x62,                   // f64.ne
+            BinOp::Lt => 0x63,                   // f64.lt
+            BinOp::Gt => 0x64,                   // f64.gt
+            BinOp::Le => 0x65,                   // f64.le
+            BinOp::Ge => 0x66,                   // f64.ge
+            _ => return None,
+        };
+        out.push(opc);
+        return Some(());
+    }
+    let opc = match op {
+        BinOp::Add | BinOp::WrapAdd => 0x7C,
+        BinOp::Sub | BinOp::WrapSub => 0x7D,
+        BinOp::Mul | BinOp::WrapMul => 0x7E,
+        BinOp::Div => {
+            if signed {
+                0x7F
+            } else {
+                0x80
+            }
+        }
+        BinOp::Mod => {
+            if signed {
+                0x81
+            } else {
+                0x82
+            }
+        }
+        BinOp::BitAnd => {
+            if is_bool {
+                0x71
+            } else {
+                0x83
+            }
+        }
+        BinOp::BitOr => {
+            if is_bool {
+                0x72
+            } else {
+                0x84
+            }
+        }
+        BinOp::BitXor => {
+            if is_bool {
+                0x73
+            } else {
+                0x85
+            }
+        }
+        BinOp::Shl => 0x86,
+        BinOp::Shr => {
+            if signed {
+                0x87
+            } else {
+                0x88
+            }
+        }
+        BinOp::Eq => {
+            if is_bool {
+                0x46
+            } else {
+                0x51
+            }
+        }
+        BinOp::Ne => {
+            if is_bool {
+                0x47
+            } else {
+                0x52
+            }
+        }
+        BinOp::Lt => {
+            if signed {
+                0x53
+            } else {
+                0x54
+            }
+        }
+        BinOp::Gt => {
+            if signed {
+                0x55
+            } else {
+                0x56
+            }
+        }
+        BinOp::Le => {
+            if signed {
+                0x57
+            } else {
+                0x58
+            }
+        }
+        BinOp::Ge => {
+            if signed {
+                0x59
+            } else {
+                0x5A
+            }
+        }
+        BinOp::And | BinOp::Or => return None,
+    };
+    out.push(opc);
+    Some(())
+}
+
+fn emit_wasm_ssa_tree_val(
+    vid: ValueId,
+    defs: &BTreeMap<ValueId, &crate::opt::ssa::SsaInst>,
+    param_map: &BTreeMap<ValueId, u32>,
+    val_tys: &BTreeMap<ValueId, SsaType>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    if let Some(&pi) = param_map.get(&vid) {
+        out.push(0x20); // local.get
+        write_u32_leb(out, pi);
+        return Some(());
+    }
+    let inst = defs.get(&vid)?;
+    match &inst.op {
+        SsaOp::Param(pi, _) => {
+            out.push(0x20);
+            write_u32_leb(out, *pi as u32);
+        }
+        SsaOp::ConstInt(n) => {
+            out.push(0x42);
+            write_i64_sleb(out, *n as i64);
+        }
+        SsaOp::ConstFloat(f) => {
+            out.push(0x44);
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        SsaOp::ConstBool(b) => {
+            out.push(0x41);
+            write_i64_sleb(out, i64::from(*b));
+        }
+        SsaOp::ConstUnit => {
+            out.push(0x42);
+            write_i64_sleb(out, 0);
+        }
+        SsaOp::Copy(v) => {
+            emit_wasm_ssa_tree_val(*v, defs, param_map, val_tys, out)?;
+        }
+        SsaOp::Coerce { val, to_ty } => {
+            emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, out)?;
+            let from_w = ssa_wasm_val_ty(val_tys.get(val)?)?;
+            let to_w = wasm_val_ty(to_ty);
+            emit_wasm_coerce(from_w, to_w, out)?;
+        }
+        SsaOp::UnaryOp { op, val } => {
+            let vty = val_tys.get(val)?;
+            match op {
+                UnaryOp::Not => {
+                    emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, out)?;
+                    out.push(0x45); // i32.eqz
+                }
+                UnaryOp::Neg if *vty == SsaType::F64 => {
+                    emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, out)?;
+                    out.push(0x9A); // f64.neg
+                }
+                UnaryOp::Neg => {
+                    out.push(0x42);
+                    write_i64_sleb(out, 0);
+                    emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, out)?;
+                    out.push(0x7D); // i64.sub
+                }
+            }
+        }
+        SsaOp::BinOp { op, lhs, rhs } => {
+            emit_wasm_ssa_tree_val(*lhs, defs, param_map, val_tys, out)?;
+            emit_wasm_ssa_tree_val(*rhs, defs, param_map, val_tys, out)?;
+            let lty = val_tys.get(lhs)?;
+            emit_wasm_binop(*op, lty, out)?;
+        }
+        SsaOp::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            emit_wasm_ssa_tree_val(*then_val, defs, param_map, val_tys, out)?;
+            emit_wasm_ssa_tree_val(*else_val, defs, param_map, val_tys, out)?;
+            emit_wasm_ssa_tree_val(*cond, defs, param_map, val_tys, out)?;
+            out.push(0x1B); // select
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn emit_wasm_ssa_inst(
+    inst: &crate::opt::ssa::SsaInst,
+    val_locals: &BTreeMap<ValueId, u32>,
+    val_tys: &BTreeMap<ValueId, SsaType>,
+    fn_indices: &BTreeMap<String, u32>,
+    fn_defs: &BTreeMap<String, &FnDef>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    let get = |v: &ValueId, o: &mut Vec<u8>| -> Option<()> {
+        let loc = *val_locals.get(v)?;
+        o.push(0x20);
+        write_u32_leb(o, loc);
+        Some(())
+    };
+    match &inst.op {
+        SsaOp::ConstInt(n) => {
+            out.push(0x42);
+            write_i64_sleb(out, *n as i64);
+        }
+        SsaOp::ConstFloat(f) => {
+            out.push(0x44);
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        SsaOp::ConstBool(b) => {
+            out.push(0x41);
+            write_i64_sleb(out, i64::from(*b));
+        }
+        SsaOp::ConstUnit => {
+            out.push(0x42);
+            write_i64_sleb(out, 0);
+        }
+        SsaOp::Copy(v) => get(v, out)?,
+        SsaOp::Coerce { val, to_ty } => {
+            get(val, out)?;
+            let from_w = ssa_wasm_val_ty(val_tys.get(val)?)?;
+            let to_w = wasm_val_ty(to_ty);
+            emit_wasm_coerce(from_w, to_w, out)?;
+        }
+        SsaOp::UnaryOp { op, val } => {
+            let vty = val_tys.get(val)?;
+            match op {
+                UnaryOp::Not => {
+                    get(val, out)?;
+                    out.push(0x45); // i32.eqz
+                }
+                UnaryOp::Neg if *vty == SsaType::F64 => {
+                    get(val, out)?;
+                    out.push(0x9A); // f64.neg
+                }
+                UnaryOp::Neg => {
+                    out.push(0x42);
+                    write_i64_sleb(out, 0);
+                    get(val, out)?;
+                    out.push(0x7D); // i64.sub
+                }
+            }
+        }
+        SsaOp::BinOp { op, lhs, rhs } => {
+            get(lhs, out)?;
+            get(rhs, out)?;
+            let lty = val_tys.get(lhs)?;
+            emit_wasm_binop(*op, lty, out)?;
+        }
+        SsaOp::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            get(then_val, out)?;
+            get(else_val, out)?;
+            get(cond, out)?;
+            out.push(0x1B); // select
+        }
+        SsaOp::GlobalClockNow => {
+            out.push(0x10);
+            write_u32_leb(out, 1); // env.clock_now
+        }
+        SsaOp::Call { callee, args, .. } => {
+            let target_idx = *fn_indices.get(callee)?;
+            let callee_def = fn_defs.get(callee)?;
+            for (i, (_, av)) in args.iter().enumerate() {
+                get(av, out)?;
+                if let Some(p) = callee_def.params.get(i) {
+                    let from_w = ssa_wasm_val_ty(val_tys.get(av)?)?;
+                    let to_w = wasm_val_ty(&p.ty);
+                    emit_wasm_coerce(from_w, to_w, out)?;
+                }
+            }
+            out.push(0x10);
+            write_u32_leb(out, target_idx);
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 fn is_wasm_compilable_fn(f: &FnDef) -> bool {
@@ -204,7 +911,12 @@ fn is_wasm_compilable_fn(f: &FnDef) -> bool {
 
 fn is_wasm_scalar_ty(ty: &TypeExpr) -> bool {
     match ty {
-        TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Unit | TypeExpr::Key(_) => true,
+        TypeExpr::U64
+        | TypeExpr::I64
+        | TypeExpr::F64
+        | TypeExpr::Bool
+        | TypeExpr::Unit
+        | TypeExpr::Key(_) => true,
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_wasm_scalar_ty(inner),
         _ => false,
     }
@@ -213,6 +925,7 @@ fn is_wasm_scalar_ty(ty: &TypeExpr) -> bool {
 fn wasm_val_ty(ty: &TypeExpr) -> u8 {
     match ty {
         TypeExpr::Bool => VAL_I32,
+        TypeExpr::F64 => VAL_F64,
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => wasm_val_ty(inner),
         _ => VAL_I64,
     }

@@ -262,8 +262,75 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             continue;
         }
 
-        // Integer or Float literal (supports underscores like 1_000_000 and 3.14)
+        // Integer or Float literal (supports 0x hex, 0b binary, 0o octal, underscores like 1_000_000, and 3.14)
         if ch.is_ascii_digit() {
+            if ch == '0'
+                && i + 1 < len
+                && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+            {
+                let prefix = bytes[i + 1] as char;
+                let radix = match prefix {
+                    'x' | 'X' => 16,
+                    'b' | 'B' => 2,
+                    _ => 8,
+                };
+                i += 2;
+                col += 2;
+                let mut digits = String::new();
+                while i < len {
+                    let b = bytes[i];
+                    if b == b'_' {
+                        i += 1;
+                        col += 1;
+                        continue;
+                    }
+                    let valid = match radix {
+                        16 => b.is_ascii_hexdigit(),
+                        2 => b == b'0' || b == b'1',
+                        _ => (b'0'..=b'7').contains(&b),
+                    };
+                    if valid {
+                        digits.push(b as char);
+                        i += 1;
+                        col += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if digits.is_empty() {
+                    return Err(LexError {
+                        message: format!("expected digits after '0{}' literal prefix", prefix),
+                        span: Span {
+                            line: start_line,
+                            col: start_col,
+                            start,
+                            end: i,
+                        },
+                    });
+                }
+                let val = i128::from_str_radix(&digits, radix).map_err(|_| LexError {
+                    message: format!(
+                        "invalid base-{} integer literal '0{}{}'",
+                        radix, prefix, digits
+                    ),
+                    span: Span {
+                        line: start_line,
+                        col: start_col,
+                        start,
+                        end: i,
+                    },
+                })?;
+                tokens.push(Token {
+                    kind: TokenKind::Int(val),
+                    span: Span {
+                        line: start_line,
+                        col: start_col,
+                        start,
+                        end: i,
+                    },
+                });
+                continue;
+            }
             let mut num_str = String::new();
             while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                 if bytes[i] != b'_' {
