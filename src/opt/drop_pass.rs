@@ -89,6 +89,8 @@ pub(super) struct InterprocInfo {
     pub(super) drop_fn_names: Vec<String>,
     /// Struct name -> field names that take ownership of an owned value in `StructLit`.
     pub(super) struct_owned_fields: BTreeMap<String, BTreeSet<String>>,
+    /// `(enum_name, variant_name)` -> field names that take ownership in `VariantLit`.
+    pub(super) enum_owned_fields: BTreeMap<(String, String), BTreeSet<String>>,
     pub(super) type_aliases: BTreeMap<String, TypeExpr>,
     pub(super) declared_types: DeclaredTypes,
     pub(super) interpreter: bool,
@@ -118,6 +120,7 @@ impl InterprocInfo {
     pub(super) fn kind_from_type(&self, ty: &TypeExpr) -> Option<OwnedKind> {
         match self.resolve_ty(ty) {
             TypeExpr::Named(n) => kind_from_type_name(n).or_else(|| self.custom_kind(n)),
+            TypeExpr::Typestate(n, _) => self.custom_kind(n),
             _ => None,
         }
     }
@@ -216,6 +219,7 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
 
 pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
+    let mut enums: BTreeMap<String, TypestateDef> = BTreeMap::new();
     let mut type_aliases: BTreeMap<String, TypeExpr> = BTreeMap::new();
     let mut explicit_drop_uses: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut existing_fns: BTreeSet<String> = BTreeSet::new();
@@ -225,6 +229,9 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
         match item {
             Item::Struct(sd) if sd.type_params.is_empty() && !sd.name.starts_with("__SoaVec_") => {
                 structs.insert(sd.name.clone(), sd.clone());
+            }
+            Item::Typestate(ts) if ts.type_params.is_empty() => {
+                enums.insert(ts.name.clone(), ts.clone());
             }
             Item::Table(t) => {
                 table_names.insert(t.name.clone());
@@ -249,26 +256,40 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
 
     let owns_kind = |k: OwnedKind| !interpreter || matches!(k, OwnedKind::Custom(_));
 
-    // Fixed-point discovery of all structs needing drop (explicit `impl Drop` OR nested owned fields).
+    // Fixed-point discovery of all structs AND enums needing drop (explicit `impl Drop` OR
+    // transitively owning any heap-handle / `Drop` field).
     let mut needs_drop_set: BTreeSet<String> = explicit_drop_uses.keys().cloned().collect();
-    for _ in 0..=structs.len() {
+    let max_iters = structs.len() + enums.len() + 1;
+    for _ in 0..max_iters {
         let mut changed = false;
+        let field_needs_drop =
+            |ty: &TypeExpr, set: &BTreeSet<String>| match resolve_alias_map(ty, &type_aliases) {
+                TypeExpr::Named(fnm) => {
+                    set.contains(fnm) || kind_from_type_name(fnm).is_some_and(owns_kind)
+                }
+                TypeExpr::Typestate(enm, _) => set.contains(enm),
+                _ => false,
+            };
         for (sname, sdef) in &structs {
-            if needs_drop_set.contains(sname) {
-                continue;
-            }
-            let has_owned_field =
-                sdef.fields
+            if !needs_drop_set.contains(sname)
+                && sdef
+                    .fields
                     .iter()
-                    .any(|fd| match resolve_alias_map(&fd.ty, &type_aliases) {
-                        TypeExpr::Named(fnm) => {
-                            needs_drop_set.contains(fnm)
-                                || kind_from_type_name(fnm).is_some_and(owns_kind)
-                        }
-                        _ => false,
-                    });
-            if has_owned_field {
+                    .any(|fd| field_needs_drop(&fd.ty, &needs_drop_set))
+            {
                 needs_drop_set.insert(sname.clone());
+                changed = true;
+            }
+        }
+        for (ename, edef) in &enums {
+            if !needs_drop_set.contains(ename)
+                && edef.variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .any(|fd| field_needs_drop(&fd.ty, &needs_drop_set))
+                })
+            {
+                needs_drop_set.insert(ename.clone());
                 changed = true;
             }
         }
@@ -280,22 +301,29 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
     let custom: Vec<String> = needs_drop_set.iter().cloned().collect();
     let custom_idx = |name: &str| custom.iter().position(|n| n == name);
 
-    // Map each struct in `custom` to its owned fields and drop function name.
+    // Map each struct / enum in `custom` to its owned fields and drop function name.
     let mut drop_fn_names: Vec<String> = Vec::with_capacity(custom.len());
     let mut struct_owned_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut enum_owned_fields: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut struct_drop_field_list: BTreeMap<String, Vec<(String, TypeExpr, OwnedKind)>> =
         BTreeMap::new();
+    #[allow(clippy::type_complexity)]
+    let mut enum_drop_variant_list: BTreeMap<
+        String,
+        Vec<(String, Vec<(String, TypeExpr, OwnedKind)>)>,
+    > = BTreeMap::new();
 
-    for sname in &custom {
-        let mut owned_flds = Vec::new();
-        let mut owned_names = BTreeSet::new();
-        if let Some(sdef) = structs.get(sname) {
+    for tname in &custom {
+        if let Some(sdef) = structs.get(tname) {
+            let mut owned_flds = Vec::new();
+            let mut owned_names = BTreeSet::new();
             for fd in &sdef.fields {
                 let resolved = resolve_alias_map(&fd.ty, &type_aliases);
                 let kind = match resolved {
                     TypeExpr::Named(fnm) => {
                         kind_from_type_name(fnm).or_else(|| custom_idx(fnm).map(OwnedKind::Custom))
                     }
+                    TypeExpr::Typestate(enm, _) => custom_idx(enm).map(OwnedKind::Custom),
                     _ => None,
                 };
                 if let Some(k) = kind {
@@ -305,20 +333,49 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
                     }
                 }
             }
-        }
-        let fn_name = if owned_flds.is_empty() {
-            format!("{sname}__drop")
+            let fn_name = if owned_flds.is_empty() {
+                format!("{tname}__drop")
+            } else {
+                format!("__ax_drop_glue_{tname}")
+            };
+            drop_fn_names.push(fn_name);
+            if !owned_names.is_empty() {
+                struct_owned_fields.insert(tname.clone(), owned_names);
+                struct_drop_field_list.insert(tname.clone(), owned_flds);
+            }
+        } else if let Some(edef) = enums.get(tname) {
+            let mut v_list = Vec::new();
+            for v in &edef.variants {
+                let mut owned_flds = Vec::new();
+                let mut owned_names = BTreeSet::new();
+                for fd in &v.fields {
+                    let resolved = resolve_alias_map(&fd.ty, &type_aliases);
+                    let kind = match resolved {
+                        TypeExpr::Named(fnm) => kind_from_type_name(fnm)
+                            .or_else(|| custom_idx(fnm).map(OwnedKind::Custom)),
+                        TypeExpr::Typestate(enm, _) => custom_idx(enm).map(OwnedKind::Custom),
+                        _ => None,
+                    };
+                    if let Some(k) = kind {
+                        if owns_kind(k) {
+                            owned_names.insert(fd.name.clone());
+                            owned_flds.push((fd.name.clone(), resolved.clone(), k));
+                        }
+                    }
+                }
+                if !owned_names.is_empty() {
+                    enum_owned_fields.insert((tname.clone(), v.name.clone()), owned_names);
+                }
+                v_list.push((v.name.clone(), owned_flds));
+            }
+            drop_fn_names.push(format!("__ax_drop_glue_{tname}"));
+            enum_drop_variant_list.insert(tname.clone(), v_list);
         } else {
-            format!("__ax_drop_glue_{sname}")
-        };
-        drop_fn_names.push(fn_name);
-        if !owned_names.is_empty() {
-            struct_owned_fields.insert(sname.clone(), owned_names);
-            struct_drop_field_list.insert(sname.clone(), owned_flds);
+            drop_fn_names.push(format!("{tname}__drop"));
         }
     }
 
-    // Collect transitive effects for synthesized drop glue functions.
+    // Collect transitive effects for synthesized drop glue functions (structs & enums).
     let mut glue_uses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for sname in &custom {
         let mut effs = BTreeSet::new();
@@ -339,6 +396,24 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
                 }
             }
             let entry = glue_uses.entry(sname.clone()).or_default();
+            for e in additions {
+                if entry.insert(e) {
+                    changed = true;
+                }
+            }
+        }
+        for (ename, vlist) in &enum_drop_variant_list {
+            let mut additions = Vec::new();
+            for (_, flds) in vlist {
+                for (_, _, fk) in flds {
+                    if let OwnedKind::Custom(idx) = fk {
+                        if let Some(sub) = glue_uses.get(&custom[*idx]) {
+                            additions.extend(sub.iter().cloned());
+                        }
+                    }
+                }
+            }
+            let entry = glue_uses.entry(ename.clone()).or_default();
             for e in additions {
                 if entry.insert(e) {
                     changed = true;
@@ -450,6 +525,137 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
         }));
     }
 
+    // Synthesize `__ax_drop_glue_<E>(self: E)` for enums with owned variant fields.
+    for (idx, ename) in custom.iter().enumerate() {
+        let Some(vlist) = enum_drop_variant_list.get(ename) else {
+            continue;
+        };
+        let glue_name = &drop_fn_names[idx];
+        if existing_fns.contains(glue_name) {
+            continue;
+        }
+        let sp = enums.get(ename).map(|e| e.span).unwrap_or_default();
+        let mut arms = Vec::with_capacity(vlist.len());
+        for (vi, (vname, owned_flds)) in vlist.iter().enumerate() {
+            if owned_flds.is_empty() {
+                arms.push(MatchArm {
+                    pattern: Pattern::Variant {
+                        typestate: ename.clone(),
+                        variant: vname.clone(),
+                        bind: None,
+                    },
+                    guard: None,
+                    body: Expr::UnitLit(sp),
+                    span: sp,
+                });
+            } else {
+                let bind_name = format!("__ax_ev_{vi}");
+                let mut arm_stmts = Vec::new();
+                for (fi, (fname, fty, fkind)) in owned_flds.iter().enumerate() {
+                    let tmp = format!("__ax_ef_{vi}_{fi}_{fname}");
+                    arm_stmts.push(Stmt::Let {
+                        mutable: false,
+                        name: tmp.clone(),
+                        ty: Some(fty.clone()),
+                        value: Expr::FieldAccess {
+                            expr: Box::new(Expr::Var(bind_name.clone(), sp)),
+                            field: fname.clone(),
+                            span: sp,
+                        },
+                        span: sp,
+                    });
+                    let drop_stmt = match fkind {
+                        OwnedKind::Custom(cidx) => Stmt::ExprStmt {
+                            expr: Expr::Call {
+                                callee: drop_fn_names[*cidx].clone(),
+                                args: vec![CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: Expr::Var(tmp, sp),
+                                    span: sp,
+                                }],
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                        _ => Stmt::ExprStmt {
+                            expr: Expr::MethodCall {
+                                receiver: tmp,
+                                method: "__drop".into(),
+                                args: Vec::new(),
+                                span: sp,
+                            },
+                            span: sp,
+                        },
+                    };
+                    arm_stmts.push(drop_stmt);
+                }
+                arms.push(MatchArm {
+                    pattern: Pattern::Variant {
+                        typestate: ename.clone(),
+                        variant: vname.clone(),
+                        bind: Some(bind_name),
+                    },
+                    guard: None,
+                    body: Expr::IfExpr {
+                        cond: Box::new(Expr::BoolLit(true, sp)),
+                        then_blk: Block {
+                            stmts: arm_stmts,
+                            tail: Some(Box::new(Expr::UnitLit(sp))),
+                            span: sp,
+                        },
+                        else_blk: Block {
+                            stmts: Vec::new(),
+                            tail: Some(Box::new(Expr::UnitLit(sp))),
+                            span: sp,
+                        },
+                        span: sp,
+                    },
+                    span: sp,
+                });
+            }
+        }
+        let uses: Vec<String> = glue_uses
+            .get(ename)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        synthesized_glues.push(Item::Fn(FnDef {
+            tier: Tier::Shared,
+            reactive: false,
+            memo: false,
+            is_priv: false,
+            origin_module: None,
+            name: glue_name.clone(),
+            type_params: Vec::new(),
+            type_bounds: Vec::new(),
+            params: vec![Param {
+                mode: ParamMode::Read,
+                name: "self".into(),
+                ty: TypeExpr::Named(ename.clone()),
+                span: sp,
+            }],
+            ret_ty: TypeExpr::Unit,
+            uses,
+            fails: Vec::new(),
+            requires: Vec::new(),
+            ensures_bind: None,
+            ensures: Vec::new(),
+            decreases: None,
+            body: Block {
+                stmts: vec![Stmt::ExprStmt {
+                    expr: Expr::Match {
+                        scrutinee: Box::new(Expr::Var("self".into(), sp)),
+                        arms,
+                        span: sp,
+                    },
+                    span: sp,
+                }],
+                tail: None,
+                span: sp,
+            },
+            span: sp,
+        }));
+    }
+
     let mut fn_ret_types = BTreeMap::new();
     let mut impl_method_ret_types = BTreeMap::new();
     let mut fn_take_params = BTreeMap::new();
@@ -502,6 +708,7 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
         custom,
         drop_fn_names,
         struct_owned_fields,
+        enum_owned_fields,
         type_aliases,
         declared_types,
         interpreter,

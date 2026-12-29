@@ -34,11 +34,37 @@ pub(super) fn optimize_full_ssa(
     for sl in simd_loops.values() {
         simd_protected.insert(sl.iv_slot);
         simd_protected.insert(sl.acc_slot);
-        if let crate::opt::ssa::simd::SsaSimdKind::VecStream {
-            vec_slot: Some(vs), ..
-        } = &sl.kind
-        {
-            simd_protected.insert(*vs);
+        match &sl.kind {
+            crate::opt::ssa::simd::SsaSimdKind::VecStream {
+                vec_slot: Some(vs), ..
+            } => {
+                simd_protected.insert(*vs);
+            }
+            crate::opt::ssa::simd::SsaSimdKind::VecMap2 {
+                dst_slot,
+                a_slot,
+                b_slot,
+                ..
+            } => {
+                for s in [dst_slot, a_slot, b_slot].into_iter().flatten() {
+                    simd_protected.insert(*s);
+                }
+            }
+            crate::opt::ssa::simd::SsaSimdKind::VecAxpy {
+                dst_slot,
+                y_slot,
+                x_slot,
+                scalar_slot,
+                ..
+            } => {
+                for s in [dst_slot, y_slot, x_slot, scalar_slot]
+                    .into_iter()
+                    .flatten()
+                {
+                    simd_protected.insert(*s);
+                }
+            }
+            _ => {}
         }
     }
     promote_multi_store_scalar_allocas(ssa, &simd_protected);

@@ -43,16 +43,57 @@ impl<'a> Interpreter<'a> {
                     ..
                 } => {
                     let mut v = self.eval_expr(value, env, None, None)?;
-                    if let (Some(TypeExpr::Named(n)), Value::VecHandle(vid)) = (ty, &v) {
-                        if n.starts_with("Vec<")
-                            && n.ends_with('>')
-                            && n != "Vec<f64>"
-                            && n != "Vec<str>"
-                            && self.world.vecs.get(*vid).is_some_and(|w| w.is_empty())
-                        {
-                            let sid = self.world.vec_structs.len();
-                            self.world.vec_structs.push(Vec::new());
-                            v = Value::VecStructHandle(sid);
+                    if let Some(TypeExpr::Named(n)) = ty {
+                        match (n.as_str(), &v) {
+                            ("Vec<u8>", Value::VecHandle(vid)) => {
+                                let packed: Vec<u8> = self
+                                    .world
+                                    .vecs
+                                    .get(*vid)
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|x| x as u8)
+                                    .collect();
+                                let uid = self.world.vec_u8s.len();
+                                self.world.vec_u8s.push(packed);
+                                v = Value::VecU8Handle(uid);
+                            }
+                            ("Vec<f32>", Value::VecF64Handle(vid)) => {
+                                let packed: Vec<f32> = self
+                                    .world
+                                    .vec_f64s
+                                    .get(*vid)
+                                    .cloned()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|x| x as f32)
+                                    .collect();
+                                let fid = self.world.vec_f32s.len();
+                                self.world.vec_f32s.push(packed);
+                                v = Value::VecF32Handle(fid);
+                            }
+                            ("Vec<f32>", Value::VecHandle(vid))
+                                if self.world.vecs.get(*vid).is_some_and(|w| w.is_empty()) =>
+                            {
+                                let fid = self.world.vec_f32s.len();
+                                self.world.vec_f32s.push(Vec::new());
+                                v = Value::VecF32Handle(fid);
+                            }
+                            (vn, Value::VecHandle(vid))
+                                if vn.starts_with("Vec<")
+                                    && vn.ends_with('>')
+                                    && vn != "Vec<f64>"
+                                    && vn != "Vec<str>"
+                                    && vn != "Vec<u8>"
+                                    && vn != "Vec<f32>"
+                                    && self.world.vecs.get(*vid).is_some_and(|w| w.is_empty()) =>
+                            {
+                                let sid = self.world.vec_structs.len();
+                                self.world.vec_structs.push(Vec::new());
+                                v = Value::VecStructHandle(sid);
+                            }
+                            _ => {}
                         }
                     }
                     if let Some(ty) = ty {
@@ -245,6 +286,24 @@ impl<'a> Interpreter<'a> {
                 .into_iter()
                 .map(Value::Str)
                 .collect(),
+            Value::VecU8Handle(vid) => self
+                .world
+                .vec_u8s
+                .get(vid)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| Value::U64(b as u64))
+                .collect(),
+            Value::VecF32Handle(vid) => self
+                .world
+                .vec_f32s
+                .get(vid)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|x| Value::F64(x as f64))
+                .collect(),
             Value::VecStructHandle(vid) => {
                 self.world.vec_structs.get(vid).cloned().unwrap_or_default()
             }
@@ -417,6 +476,42 @@ impl<'a> Interpreter<'a> {
                         if let Value::Str(s) = rhs {
                             v[idx] = s;
                         }
+                    }
+                    Value::VecU8Handle(vid) => {
+                        let idx = iv.as_i128().unwrap_or(0) as usize;
+                        let v = self.world.vec_u8s.get_mut(vid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Vec<u8> handle".into())
+                        })?;
+                        if idx >= v.len() {
+                            return Err(RuntimeFault::RuntimeError(format!(
+                                "Vec<u8> index {} out of bounds (len={})",
+                                idx,
+                                v.len()
+                            )));
+                        }
+                        let old = Value::U64(v[idx] as u64);
+                        let nv = apply_assign_op(&old, op, &rhs, base)?;
+                        v[idx] = nv.as_i128().unwrap_or(0) as u8;
+                    }
+                    Value::VecF32Handle(vid) => {
+                        let idx = iv.as_i128().unwrap_or(0) as usize;
+                        let v = self.world.vec_f32s.get_mut(vid).ok_or_else(|| {
+                            RuntimeFault::RuntimeError("invalid Vec<f32> handle".into())
+                        })?;
+                        if idx >= v.len() {
+                            return Err(RuntimeFault::RuntimeError(format!(
+                                "Vec<f32> index {} out of bounds (len={})",
+                                idx,
+                                v.len()
+                            )));
+                        }
+                        let cur = v[idx] as f64;
+                        let nv = match op {
+                            AssignOp::Assign => rhs.as_f64().unwrap_or(0.0),
+                            AssignOp::AddAssign => cur + rhs.as_f64().unwrap_or(0.0),
+                            AssignOp::SubAssign => cur - rhs.as_f64().unwrap_or(0.0),
+                        };
+                        v[idx] = nv as f32;
                     }
                     Value::VecStructHandle(vid) => {
                         let idx = iv.as_i128().unwrap_or(0) as usize;

@@ -4,6 +4,72 @@ use super::*;
 
 /// Collect variables that are moved inside a non-terminating sub-branch (`if`, `if-expr`, `match`,
 /// or loop body) so the enclosing scope can allocate a dynamic drop flag (`__ax_live_*`) for them.
+/// Returns `true` iff a `match` arm moves an owned payload field out of its `Pattern::Variant`
+/// binding (either returning `b.<owned_field>` directly as the arm value, or packing `b.<owned_field>`
+/// into a `VariantLit` inside a diverging early-return such as lowered `?`).
+pub(super) fn arm_extracts_owned_variant_field(arm: &MatchArm, ip: &InterprocInfo) -> bool {
+    let Pattern::Variant {
+        typestate,
+        variant,
+        bind: Some(bname),
+    } = &arm.pattern
+    else {
+        return false;
+    };
+    let Some(owned_flds) = ip
+        .enum_owned_fields
+        .get(&(typestate.clone(), variant.clone()))
+    else {
+        return false;
+    };
+    let is_owned_proj = |e: &Expr| -> bool {
+        matches!(
+            peel_transparent(e),
+            Expr::FieldAccess { expr, field, .. }
+                if owned_flds.contains(field)
+                    && matches!(peel_transparent(expr), Expr::Var(v, _) if v == bname)
+        )
+    };
+    let body = peel_transparent(&arm.body);
+    if is_owned_proj(body) {
+        return true;
+    }
+    // Check inline-wrapper `IfExpr` (from earlier wrapping) or diverging `?` early-return `IfExpr`.
+    if let Expr::IfExpr {
+        cond,
+        then_blk,
+        else_blk,
+        ..
+    } = body
+    {
+        if is_inline_wrapper_if(cond, else_blk) {
+            if let Some(tail) = then_blk.tail.as_deref() {
+                if is_owned_proj(tail) {
+                    return true;
+                }
+            }
+        }
+        let block_moves_into_ret = |blk: &Block| -> bool {
+            blk.stmts.iter().any(|s| {
+                if let Stmt::Return {
+                    value: Some(rv), ..
+                } = s
+                {
+                    if let Expr::VariantLit { fields, .. } = peel_transparent(rv) {
+                        return fields.iter().any(|(_, fv)| is_owned_proj(fv));
+                    }
+                    return is_owned_proj(rv);
+                }
+                false
+            })
+        };
+        if block_moves_into_ret(then_blk) || block_moves_into_ret(else_blk) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn collect_cond_moved_in_block(
     blk: &Block,
     ip: &InterprocInfo,
@@ -144,6 +210,14 @@ pub(super) fn collect_cond_moved_in_expr(
             scrutinee, arms, ..
         } => {
             collect_cond_moved_in_expr(scrutinee, ip, var_types, out);
+            if let Expr::Var(sv, _) = peel_transparent(scrutinee) {
+                if arms
+                    .iter()
+                    .any(|arm| arm_extracts_owned_variant_field(arm, ip))
+                {
+                    out.insert(sv.clone());
+                }
+            }
             for arm in arms {
                 if let Some(g) = &arm.guard {
                     collect_moved_in_expr(g, ip, var_types, out);
@@ -487,10 +561,20 @@ pub(super) fn collect_escaped_in_expr(
                 );
             }
         }
-        Expr::VariantLit { fields, .. } => {
-            for (_, v) in fields {
+        Expr::VariantLit {
+            typestate,
+            variant,
+            fields,
+            ..
+        } => {
+            let owned_fields = ip
+                .enum_owned_fields
+                .get(&(typestate.clone(), variant.clone()));
+            for (fname, v) in fields {
                 if let Expr::Var(vn, _) = peel_transparent(v) {
-                    escaped.insert(vn.clone());
+                    if owned_fields.is_none_or(|of| !of.contains(fname)) {
+                        escaped.insert(vn.clone());
+                    }
                 }
                 collect_escaped_in_expr(
                     v,
@@ -632,8 +716,21 @@ pub(super) fn collect_moved_in_expr(
                 collect_moved_in_expr(v, ip, var_types, moved);
             }
         }
-        Expr::VariantLit { fields, .. } => {
-            for (_, v) in fields {
+        Expr::VariantLit {
+            typestate,
+            variant,
+            fields,
+            ..
+        } => {
+            let owned_fields = ip
+                .enum_owned_fields
+                .get(&(typestate.clone(), variant.clone()));
+            for (fname, v) in fields {
+                if owned_fields.is_some_and(|of| of.contains(fname)) {
+                    if let Expr::Var(vn, _) = peel_transparent(v) {
+                        moved.insert(vn.clone());
+                    }
+                }
                 collect_moved_in_expr(v, ip, var_types, moved);
             }
         }

@@ -956,6 +956,79 @@ impl LlvmCodegen {
                 Ok(out)
             }
             SsaOp::RuntimeCall { callee, args } => {
+                // Zero-overhead inline packed LLVM IR for proven/unchecked `Vec<u8>` (1B/elem)
+                // and `Vec<f32>` (4B/elem) so LLVM -O3 auto-vectorizes at 16×u8 / 4×f32 per NEON lane!
+                match (callee.as_str(), args.as_slice()) {
+                    ("axiom_vec_u8_len" | "axiom_vec_f32_len", [(_, vh)]) => {
+                        let v = get(vh)?;
+                        return Ok(self.emit_inline_vec_len(&v.reg, ir));
+                    }
+                    ("axiom_vec_u8_get_unchecked", [(_, vh), (_, idx)]) => {
+                        let v = get(vh)?;
+                        let iv = get(idx)?;
+                        let dp = self.tmp();
+                        let ep = self.tmp();
+                        let byte_val = self.tmp();
+                        let out = self.tmp();
+                        ir.push_str(&format!(
+                            "  {dp} = load ptr, ptr {}\n\
+                             \x20 {ep} = getelementptr inbounds i8, ptr {dp}, i64 {}\n\
+                             \x20 {byte_val} = load i8, ptr {ep}\n\
+                             \x20 {out} = zext i8 {byte_val} to i64\n",
+                            v.reg, iv.reg
+                        ));
+                        return Ok(out);
+                    }
+                    ("axiom_vec_u8_set_unchecked", [(_, vh), (_, idx), (_, val)]) => {
+                        let v = get(vh)?;
+                        let iv = get(idx)?;
+                        let vv = get(val)?;
+                        let dp = self.tmp();
+                        let ep = self.tmp();
+                        let byte_val = self.tmp();
+                        ir.push_str(&format!(
+                            "  {dp} = load ptr, ptr {}\n\
+                             \x20 {ep} = getelementptr inbounds i8, ptr {dp}, i64 {}\n\
+                             \x20 {byte_val} = trunc i64 {} to i8\n\
+                             \x20 store i8 {byte_val}, ptr {ep}\n",
+                            v.reg, iv.reg, vv.reg
+                        ));
+                        return Ok("0".into());
+                    }
+                    ("axiom_vec_f32_get_unchecked", [(_, vh), (_, idx)]) => {
+                        let v = get(vh)?;
+                        let iv = get(idx)?;
+                        let dp = self.tmp();
+                        let ep = self.tmp();
+                        let fval = self.tmp();
+                        let out = self.tmp();
+                        ir.push_str(&format!(
+                            "  {dp} = load ptr, ptr {}\n\
+                             \x20 {ep} = getelementptr inbounds float, ptr {dp}, i64 {}\n\
+                             \x20 {fval} = load float, ptr {ep}\n\
+                             \x20 {out} = fpext float {fval} to double\n",
+                            v.reg, iv.reg
+                        ));
+                        return Ok(out);
+                    }
+                    ("axiom_vec_f32_set_unchecked", [(_, vh), (_, idx), (_, val)]) => {
+                        let v = get(vh)?;
+                        let iv = get(idx)?;
+                        let vv = get(val)?;
+                        let dp = self.tmp();
+                        let ep = self.tmp();
+                        let fval = self.tmp();
+                        ir.push_str(&format!(
+                            "  {dp} = load ptr, ptr {}\n\
+                             \x20 {ep} = getelementptr inbounds float, ptr {dp}, i64 {}\n\
+                             \x20 {fval} = fptrunc double {} to float\n\
+                             \x20 store float {fval}, ptr {ep}\n",
+                            v.reg, iv.reg, vv.reg
+                        ));
+                        return Ok("0".into());
+                    }
+                    _ => {}
+                }
                 let mut operands = Vec::with_capacity(args.len());
                 for (_, a) in args {
                     let v = get(a)?;

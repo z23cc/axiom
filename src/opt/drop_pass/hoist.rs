@@ -300,9 +300,14 @@ pub(super) fn expr_will_hoist_temp(
         | Expr::Sanitize { expr: x, .. }
         | Expr::Comptime { expr: x, .. }
         | Expr::Try { expr: x, .. }
-        | Expr::IfExpr { cond: x, .. }
-        | Expr::Match { scrutinee: x, .. } => {
+        | Expr::IfExpr { cond: x, .. } => {
             expr_will_hoist_temp(x, var_types, borrowed_vars, soa_ret_vars, ip)
+        }
+        Expr::Match { scrutinee: x, .. } => {
+            expr_will_hoist_temp(x, var_types, borrowed_vars, soa_ret_vars, ip)
+                || (!matches!(peel_transparent(x), Expr::Var(_, _))
+                    && infer_owned_ctor(x, None, var_types, borrowed_vars, soa_ret_vars, ip)
+                        .is_some_and(|(_, k, _)| ip.owns(k)))
         }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => fields
             .iter()
@@ -1055,8 +1060,7 @@ pub(super) fn hoist_owned_temps_in_expr(
         | Expr::Sanitize { expr: x, .. }
         | Expr::Comptime { expr: x, .. }
         | Expr::Try { expr: x, .. }
-        | Expr::IfExpr { cond: x, .. }
-        | Expr::Match { scrutinee: x, .. } => hoist_owned_temps_in_expr(
+        | Expr::IfExpr { cond: x, .. } => hoist_owned_temps_in_expr(
             x,
             in_arena,
             ip,
@@ -1073,6 +1077,171 @@ pub(super) fn hoist_owned_temps_in_expr(
             inserted,
             moves_tracked,
         ),
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            hoist_owned_temps_in_expr(
+                scrutinee,
+                in_arena,
+                ip,
+                var_kinds,
+                var_types,
+                borrowed_vars,
+                soa_ret_vars,
+                out,
+                stmt_temps,
+                local_owned,
+                outer_live,
+                flags,
+                counter,
+                inserted,
+                moves_tracked,
+            );
+            let any_extracts = arms
+                .iter()
+                .any(|arm| arm_extracts_owned_variant_field(arm, ip));
+            // Hoist an owned enum rvalue scrutinee (e.g. `match make_opt_vec()` or lowered `?`)
+            // into a temporary so non-moving arms still drop it and moving arms disarm its flag!
+            if !matches!(peel_transparent(scrutinee), Expr::Var(_, _)) {
+                if let Some((sty, kind, prov)) =
+                    infer_owned_ctor(scrutinee, None, var_types, borrowed_vars, soa_ret_vars, ip)
+                {
+                    if ip.owns(kind) && (!in_arena || matches!(kind, OwnedKind::Custom(_))) {
+                        let sp = scrutinee.span();
+                        *counter += 1;
+                        let tmp = format!("__ax_mscrut_{}", *counter);
+                        let mut val =
+                            std::mem::replace(scrutinee.as_mut(), Expr::Var(tmp.clone(), sp));
+                        let mut flag_name: Option<String> = None;
+                        if prov == Provenance::Mixed {
+                            *counter += 1;
+                            let fl = format!("__ax_live_{}_{}", tmp, *counter);
+                            out.push(Stmt::Let {
+                                mutable: true,
+                                name: fl.clone(),
+                                ty: Some(TypeExpr::Bool),
+                                value: Expr::BoolLit(false, sp),
+                                span: sp,
+                            });
+                            mark_owned_arms_set_flag_expr(
+                                &mut val,
+                                &fl,
+                                var_types,
+                                borrowed_vars,
+                                soa_ret_vars,
+                                ip,
+                            );
+                            flags.insert(tmp.clone(), fl.clone());
+                            flag_name = Some(fl);
+                        } else if any_extracts {
+                            *counter += 1;
+                            let fl = format!("__ax_live_{}_{}", tmp, *counter);
+                            out.push(Stmt::Let {
+                                mutable: true,
+                                name: fl.clone(),
+                                ty: Some(TypeExpr::Bool),
+                                value: Expr::BoolLit(true, sp),
+                                span: sp,
+                            });
+                            flags.insert(tmp.clone(), fl.clone());
+                            flag_name = Some(fl);
+                        }
+                        {
+                            let mut live = outer_live.to_vec();
+                            live.extend(local_owned.iter().cloned());
+                            live.extend(stmt_temps.iter().cloned());
+                            let mut nested = |body: &mut Block, val_branch: bool| {
+                                process_block(
+                                    body,
+                                    in_arena,
+                                    val_branch,
+                                    ip,
+                                    &mut var_kinds.clone(),
+                                    &mut var_types.clone(),
+                                    &mut borrowed_vars.clone(),
+                                    &mut soa_ret_vars.clone(),
+                                    Vec::new(),
+                                    &live,
+                                    flags,
+                                    counter,
+                                    inserted,
+                                    moves_tracked,
+                                );
+                            };
+                            visit_expr_blocks(&mut val, true, &mut nested);
+                        }
+                        disarm_moved_expr(
+                            &val,
+                            sp,
+                            ip,
+                            var_types,
+                            out,
+                            local_owned,
+                            outer_live,
+                            flags,
+                            moves_tracked,
+                        );
+                        out.push(Stmt::Let {
+                            mutable: false,
+                            name: tmp.clone(),
+                            ty: Some(sty.clone()),
+                            value: val,
+                            span: sp,
+                        });
+                        var_kinds.insert(tmp.clone(), kind);
+                        var_types.insert(tmp.clone(), sty);
+                        stmt_temps.push((tmp, sp));
+                        let _ = flag_name;
+                    }
+                }
+            }
+            // Disarm the scrutinee's drop flag on every arm that moves out an owned payload field.
+            if any_extracts {
+                if let Expr::Var(sv, _) = peel_transparent(scrutinee) {
+                    if let Some(flag_name) = flags.get(sv).cloned() {
+                        for arm in arms.iter_mut() {
+                            if !arm_extracts_owned_variant_field(arm, ip) {
+                                continue;
+                            }
+                            let clear = make_clear_flag_stmt(&flag_name, arm.span);
+                            if let Expr::IfExpr {
+                                cond,
+                                then_blk,
+                                else_blk,
+                                ..
+                            } = &mut arm.body
+                            {
+                                if matches!(cond.as_ref(), Expr::BoolLit(true, _)) {
+                                    then_blk.stmts.insert(0, clear.clone());
+                                    if !else_blk.stmts.is_empty() || else_blk.tail.is_some() {
+                                        else_blk.stmts.insert(0, clear);
+                                    }
+                                    *moves_tracked += 1;
+                                    continue;
+                                }
+                            }
+                            let sp = arm.body.span();
+                            let orig = std::mem::replace(&mut arm.body, Expr::UnitLit(sp));
+                            arm.body = Expr::IfExpr {
+                                cond: Box::new(Expr::BoolLit(true, sp)),
+                                then_blk: Block {
+                                    stmts: vec![clear],
+                                    tail: Some(Box::new(orig)),
+                                    span: sp,
+                                },
+                                else_blk: Block {
+                                    stmts: Vec::new(),
+                                    tail: None,
+                                    span: sp,
+                                },
+                                span: sp,
+                            };
+                            *moves_tracked += 1;
+                        }
+                    }
+                }
+            }
+        }
         Expr::StructLit { name, fields, .. } => {
             let owned_fields = ip.struct_owned_fields.get(name);
             let Some(lh) = fields.iter().enumerate().rev().find_map(|(idx, (_, v))| {
@@ -1125,13 +1294,21 @@ pub(super) fn hoist_owned_temps_in_expr(
                 }
             }
         }
-        Expr::VariantLit { fields, .. } => {
+        Expr::VariantLit {
+            typestate,
+            variant,
+            fields,
+            ..
+        } => {
+            let owned_fields = ip
+                .enum_owned_fields
+                .get(&(typestate.clone(), variant.clone()));
             let Some(lh) = fields.iter().enumerate().rev().find_map(|(idx, (_, v))| {
                 expr_will_hoist_temp(v, var_types, borrowed_vars, soa_ret_vars, ip).then_some(idx)
             }) else {
                 return;
             };
-            for (idx, (_, v)) in fields.iter_mut().enumerate() {
+            for (idx, (fname, v)) in fields.iter_mut().enumerate() {
                 if idx > lh {
                     break;
                 }
@@ -1152,10 +1329,13 @@ pub(super) fn hoist_owned_temps_in_expr(
                     inserted,
                     moves_tracked,
                 );
-                if idx < lh && should_bind_ord_prefix(v, ParamMode::Read, false, var_types, ip) {
+                let is_owned_field = owned_fields.is_some_and(|of| of.contains(fname));
+                if idx < lh
+                    && should_bind_ord_prefix(v, ParamMode::Read, is_owned_field, var_types, ip)
+                {
                     bind_ord_prefix_expr(
                         v,
-                        false,
+                        is_owned_field,
                         in_arena,
                         ip,
                         var_kinds,

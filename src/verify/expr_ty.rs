@@ -834,6 +834,8 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
         ("Gpu", _) => TypeExpr::U64,
         ("Vec", "new_f64") => named("Vec<f64>"),
         ("Vec", "new_str") => named("Vec<str>"),
+        ("Vec", "new_u8") => named("Vec<u8>"),
+        ("Vec", "new_f32") => named("Vec<f32>"),
         ("Vec", _) => named("Vec"),
         ("Map", "new_str") | ("StrMap", _) => named("Map<str,u64>"),
         ("Map", _) => named("Map"),
@@ -868,10 +870,13 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
             ("Vec<str>", _) => return None,
             (_, "set_unchecked") => TypeExpr::Unit,
             (_, "get_unchecked") => elem,
+            ("Vec" | "Vec<f64>" | "Vec<u8>" | "Vec<f32>", "bytes") => TypeExpr::U64,
             ("Vec<f64>", "sum") => TypeExpr::F64,
+            ("Vec<f32>", "pop" | "sum") => TypeExpr::F64,
+            ("Vec<u8>", "pop" | "sum") => TypeExpr::U64,
             ("Vec", "pop" | "sum" | "fold") => TypeExpr::U64,
             ("Vec", "map" | "filter") => named("Vec"),
-            ("Vec" | "Vec<f64>", _) => return None,
+            ("Vec" | "Vec<f64>" | "Vec<u8>" | "Vec<f32>", _) => return None,
             (_, "__drop") => TypeExpr::Unit,
             _ => return None,
         });
@@ -909,6 +914,8 @@ pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
     }
     let elem = container.strip_prefix("Vec<")?.strip_suffix('>')?;
     Some(match elem {
+        "u8" => TypeExpr::U64,
+        "f32" => TypeExpr::F64,
         // The checker refuses these scalar types because of this.
         "i64" | "bool" | "unit" => TypeExpr::Named(elem.into()),
         _ => TypeExpr::parse(elem),

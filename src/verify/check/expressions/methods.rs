@@ -164,6 +164,8 @@ impl Checker {
                 match method.as_str() {
                     "new_f64" => TypeExpr::Named("Vec<f64>".into()),
                     "new_str" => TypeExpr::Named("Vec<str>".into()),
+                    "new_u8" => TypeExpr::Named("Vec<u8>".into()),
+                    "new_f32" => TypeExpr::Named("Vec<f32>".into()),
                     _ => {
                         if let Some(TypeExpr::Named(n)) = expected {
                             if n.starts_with("Vec<") && n.ends_with('>') {
@@ -361,11 +363,53 @@ impl Checker {
                         }
                         return self.container_method_ty("Vec<str>", method, &f.name, *span);
                     }
+                    if vinfo.ty == TypeExpr::Named("Vec<u8>".into()) {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        if matches!(method.as_str(), "push" | "set" | "set_unchecked" | "pop")
+                            && !vinfo.mutable
+                        {
+                            self.error(
+                                "IMMUTABLE_MUTATION",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "cannot call mutating method '{}.{}' on immutable Vec<u8>",
+                                    other, method
+                                ),
+                                vec![format!("declare `let mut {} = Vec<u8>.new();`", other)],
+                            );
+                        }
+                        return self.container_method_ty("Vec<u8>", method, &f.name, *span);
+                    }
+                    if vinfo.ty == TypeExpr::Named("Vec<f32>".into()) {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        if matches!(method.as_str(), "push" | "set" | "set_unchecked" | "pop")
+                            && !vinfo.mutable
+                        {
+                            self.error(
+                                "IMMUTABLE_MUTATION",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "cannot call mutating method '{}.{}' on immutable Vec<f32>",
+                                    other, method
+                                ),
+                                vec![format!("declare `let mut {} = Vec<f32>.new();`", other)],
+                            );
+                        }
+                        return self.container_method_ty("Vec<f32>", method, &f.name, *span);
+                    }
                     if let TypeExpr::Named(ref vn) = vinfo.ty {
                         if vn.starts_with("Vec<")
                             && vn.ends_with('>')
                             && vn != "Vec<f64>"
                             && vn != "Vec<str>"
+                            && vn != "Vec<u8>"
+                            && vn != "Vec<f32>"
                         {
                             for a in args {
                                 self.check_expr(&a.expr, f, active_tier, env, None, in_contract);

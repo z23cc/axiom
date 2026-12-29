@@ -209,6 +209,8 @@ impl Interpreter<'_> {
             Value::VecHandle(_) => named("Vec"),
             Value::VecF64Handle(_) => named("Vec<f64>"),
             Value::VecStrHandle(_) => named("Vec<str>"),
+            Value::VecU8Handle(_) => named("Vec<u8>"),
+            Value::VecF32Handle(_) => named("Vec<f32>"),
             Value::MapHandle(id) => named(&format!("Map<u64,{}>", int(Container::Map(*id)))),
             Value::StrMapHandle(id) => named(&format!("Map<str,{}>", int(Container::StrMap(*id)))),
             Value::ChanHandle(id) => named(&format!("Channel<{}>", int(Container::Chan(*id)))),

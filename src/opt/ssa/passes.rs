@@ -24,6 +24,51 @@ impl SsaFn {
             .collect()
     }
 
+    /// Proof-Guided Optimization (PGO-SMT): when Z3 mathematically verified every safety
+    /// obligation in this function (`VerifyStatus::Proven`), every `VecGet`/`VecSet` bounds check
+    /// and arithmetic overflow check is statically proven unreachable — elide them in SSA so
+    /// LLVM, ARM64 JIT, x86_64 JIT, and SIMD loops all benefit automatically.
+    pub fn apply_smt_proof_facts(&mut self) {
+        for bb in &mut self.blocks {
+            for inst in &mut bb.insts {
+                match &mut inst.op {
+                    SsaOp::VecGet { unchecked, .. } | SsaOp::VecSet { unchecked, .. }
+                        if !*unchecked =>
+                    {
+                        *unchecked = true;
+                        self.stats.bounds_elided += 1;
+                    }
+                    SsaOp::RuntimeCall { callee, .. } => match callee.as_str() {
+                        "axiom_vec_u8_get" => {
+                            *callee = "axiom_vec_u8_get_unchecked".into();
+                            self.stats.bounds_elided += 1;
+                        }
+                        "axiom_vec_u8_set" => {
+                            *callee = "axiom_vec_u8_set_unchecked".into();
+                            self.stats.bounds_elided += 1;
+                        }
+                        "axiom_vec_f32_get" => {
+                            *callee = "axiom_vec_f32_get_unchecked".into();
+                            self.stats.bounds_elided += 1;
+                        }
+                        "axiom_vec_f32_set" => {
+                            *callee = "axiom_vec_f32_set_unchecked".into();
+                            self.stats.bounds_elided += 1;
+                        }
+                        _ => {}
+                    },
+                    SsaOp::BinOp {
+                        op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
+                        ..
+                    } => {
+                        self.proven_ops.insert(inst.id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     // ========================================================================
     // UNIFIED SSA OPTIMIZATION PIPELINE
     // ========================================================================

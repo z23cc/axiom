@@ -220,34 +220,60 @@ impl<'a> SmtBuilder<'a> {
                     LValue::Index { base, index, .. } => {
                         let iv = self.eval_expr(index, &mut cur, initial, true)?;
                         match cur.vars.get(base).cloned() {
-                            Some(SymVal::Vec { arr, len }) => {
+                            Some(SymVal::Vec {
+                                arr,
+                                len,
+                                ty_name,
+                                elem_ty,
+                            }) => {
                                 let ismt = iv.smt_expr()?;
                                 let label = format!("{base}[{}]", fmt::format_expr(index));
                                 self.emit_vec_bounds_obligation(base, &len, index, &ismt, &cur);
-                                let old = {
-                                    let el = format!("(select {arr} {ismt})");
-                                    self.assume_int_domain(&el, &TypeExpr::U64, &mut cur);
-                                    SymVal::Int(el, TypeExpr::U64)
-                                };
-                                let new_val = match op {
-                                    AssignOp::Assign => self.conform(rhs_val, &TypeExpr::U64),
-                                    AssignOp::AddAssign | AssignOp::SubAssign => self
-                                        .apply_compound_assign(
-                                            &label,
-                                            Some(&old),
-                                            *op,
-                                            &rhs_val,
-                                            value,
-                                            &cur,
-                                        )?,
-                                };
-                                if let Some(nsmt) = new_val.smt_expr() {
-                                    let new_arr = self.symbols.short(
-                                        "(Array Int Int)",
-                                        format!("(store {arr} {ismt} {nsmt})"),
-                                    );
-                                    cur.vars
-                                        .insert(base.clone(), SymVal::Vec { arr: new_arr, len });
+                                if elem_ty == TypeExpr::U64 {
+                                    let old = {
+                                        let el = format!("(select {arr} {ismt})");
+                                        if ty_name == "Vec<u8>" {
+                                            let domain = format!("(and (>= {el} 0) (<= {el} 255))");
+                                            if !cur.assumptions.contains(&domain) {
+                                                cur.assumptions.push(domain);
+                                            }
+                                        } else {
+                                            self.assume_int_domain(&el, &TypeExpr::U64, &mut cur);
+                                        }
+                                        SymVal::Int(el, TypeExpr::U64)
+                                    };
+                                    let new_val = match op {
+                                        AssignOp::Assign => self.conform(rhs_val, &TypeExpr::U64),
+                                        AssignOp::AddAssign | AssignOp::SubAssign => self
+                                            .apply_compound_assign(
+                                                &label,
+                                                Some(&old),
+                                                *op,
+                                                &rhs_val,
+                                                value,
+                                                &cur,
+                                            )?,
+                                    };
+                                    if let Some(nsmt) = new_val.smt_expr() {
+                                        let stored = if ty_name == "Vec<u8>" {
+                                            format!("(mod {nsmt} 256)")
+                                        } else {
+                                            nsmt
+                                        };
+                                        let new_arr = self.symbols.short(
+                                            "(Array Int Int)",
+                                            format!("(store {arr} {ismt} {stored})"),
+                                        );
+                                        cur.vars.insert(
+                                            base.clone(),
+                                            SymVal::Vec {
+                                                arr: new_arr,
+                                                len,
+                                                ty_name,
+                                                elem_ty,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                             Some(SymVal::Map {

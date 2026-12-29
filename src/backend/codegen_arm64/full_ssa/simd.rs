@@ -171,12 +171,7 @@ impl Arm64Emitter {
                 let j_done = self.emit(0);
 
                 // X12 = AxVec* handle
-                if let Some(vs) = vec_slot {
-                    let voff = layout.alloca_offs[vs];
-                    self.emit_load_fp_neg(12, voff);
-                } else {
-                    self.emit_load_val_word(layout, *vec_val, 0, 12);
-                }
+                self.emit_load_vec_handle(layout, *vec_val, *vec_slot, 12);
 
                 // Pre-loop bounds check: BOTH `start < len` (unsigned — catches negative signed
                 // start!) AND `end <= len` (unsigned) before touching `data + start*8`!
@@ -310,7 +305,289 @@ impl Arm64Emitter {
                 self.words[j_done] = enc_b_cond(j_done, done, false_cond);
                 self.words[j_rem_exit] = enc_b_cond(j_rem_exit, done, false_cond);
             }
+            SsaSimdKind::VecMap2 {
+                dst_vec,
+                dst_slot,
+                a_vec,
+                a_slot,
+                b_vec,
+                b_slot,
+                op,
+                is_f64,
+                checked_dst,
+                checked_a,
+                checked_b,
+            } => {
+                // X10 = start, X11 = end
+                self.emit_load_fp_neg(10, iv_off);
+                self.emit_load_val_word(layout, sl.end_val, 0, 11);
+                self.emit(enc_cmp_reg(10, 11));
+                let j_done = self.emit(0);
+
+                // Load AxVec* handles: X12 = a, X13 = b, X14 = dst
+                self.emit_load_vec_handle(layout, *a_vec, *a_slot, 12);
+                self.emit_load_vec_handle(layout, *b_vec, *b_slot, 13);
+                self.emit_load_vec_handle(layout, *dst_vec, *dst_slot, 14);
+
+                if *checked_a {
+                    self.emit_arm64_vec_range_check(12);
+                }
+                if *checked_b {
+                    self.emit_arm64_vec_range_check(13);
+                }
+                if *checked_dst {
+                    self.emit_arm64_vec_range_check(14);
+                }
+
+                // Store final IV value (`end`) once bounds checks have passed.
+                self.emit_store_fp_neg(11, iv_off);
+
+                // Advance data pointers: X12 = a.data + start*8, X13 = b.data + start*8, X14 = dst.data + start*8
+                self.emit(0xf940_018c); // LDR X12, [X12]
+                self.emit(0x8b0a_0d8c); // ADD X12, X12, X10, LSL #3
+                self.emit(0xf940_01ad); // LDR X13, [X13]
+                self.emit(0x8b0a_0dad); // ADD X13, X13, X10, LSL #3
+                self.emit(0xf940_01ce); // LDR X14, [X14]
+                self.emit(0x8b0a_0dce); // ADD X14, X14, X10, LSL #3
+
+                // X10 = (end - start) >> 2, X11 = (end - start) & 3
+                self.emit(enc_sub_reg(11, 11, 10));
+                self.emit(0xd342_fd6a); // LSR X10, X11, #2
+                self.emit(0x9240_056b); // AND X11, X11, #3
+
+                let j_skip_vec = self.emit(0);
+                let vec_top = self.words.len();
+                self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32
+                self.emit(0xacc1_15a4); // LDP Q4, Q5, [X13], #32
+                match (*is_f64, *op) {
+                    (true, VecSimdOp::Add) => {
+                        self.emit(0x4e64_d442); // FADD V2.2D, V2.2D, V4.2D
+                        self.emit(0x4e65_d463); // FADD V3.2D, V3.2D, V5.2D
+                    }
+                    (true, VecSimdOp::Sub) => {
+                        self.emit(0x4ee4_d442); // FSUB V2.2D, V2.2D, V4.2D
+                        self.emit(0x4ee5_d463); // FSUB V3.2D, V3.2D, V5.2D
+                    }
+                    (true, VecSimdOp::Mul) => {
+                        self.emit(0x6e64_dc42); // FMUL V2.2D, V2.2D, V4.2D
+                        self.emit(0x6e65_dc63); // FMUL V3.2D, V3.2D, V5.2D
+                    }
+                    (false, VecSimdOp::Add) => {
+                        self.emit(0x4ee4_8442); // ADD V2.2D, V2.2D, V4.2D
+                        self.emit(0x4ee5_8463); // ADD V3.2D, V3.2D, V5.2D
+                    }
+                    (false, VecSimdOp::Sub) => {
+                        self.emit(0x6ee4_8442); // SUB V2.2D, V2.2D, V4.2D
+                        self.emit(0x6ee5_8463); // SUB V3.2D, V3.2D, V5.2D
+                    }
+                    (false, VecSimdOp::BitXor) => {
+                        self.emit(0x6e24_1c42); // EOR V2.16B, V2.16B, V4.16B
+                        self.emit(0x6e25_1c63); // EOR V3.16B, V3.16B, V5.16B
+                    }
+                    (false, VecSimdOp::BitAnd) => {
+                        self.emit(0x4e24_1c42); // AND V2.16B, V2.16B, V4.16B
+                        self.emit(0x4e25_1c63); // AND V3.16B, V3.16B, V5.16B
+                    }
+                    (false, VecSimdOp::BitOr) => {
+                        self.emit(0x4ea4_1c42); // ORR V2.16B, V2.16B, V4.16B
+                        self.emit(0x4ea5_1c63); // ORR V3.16B, V3.16B, V5.16B
+                    }
+                    _ => unreachable!(),
+                }
+                self.emit(0xac81_0dc2); // STP Q2, Q3, [X14], #32
+                self.emit(0xf100_054a); // SUBS X10, X10, #1
+                let back = self.words.len();
+                self.emit(enc_b_cond(back, vec_top, COND_NE));
+
+                let skip_vec = self.words.len();
+                self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
+
+                // Scalar remainder tail (0..3 elements)
+                let j_skip_rem = self.emit(0);
+                let rem_top = self.words.len();
+                self.emit(0xf840_8580); // LDR X0, [X12], #8
+                self.emit(0xf840_85a1); // LDR X1, [X13], #8
+                if *is_f64 {
+                    self.emit(enc_fmov_d_from_x(2, 0));
+                    self.emit(enc_fmov_d_from_x(3, 1));
+                    match *op {
+                        VecSimdOp::Add => self.emit(0x1e63_2842), // FADD D2, D2, D3
+                        VecSimdOp::Sub => self.emit(0x1e63_3842), // FSUB D2, D2, D3
+                        VecSimdOp::Mul => self.emit(0x1e63_0842), // FMUL D2, D2, D3
+                        _ => unreachable!(),
+                    };
+                    self.emit(enc_fmov_x_from_d(0, 2));
+                } else {
+                    match *op {
+                        VecSimdOp::Add => self.emit(enc_add_reg(0, 0, 1)),
+                        VecSimdOp::Sub => self.emit(enc_sub_reg(0, 0, 1)),
+                        VecSimdOp::BitXor => self.emit(enc_eor_reg(0, 0, 1)),
+                        VecSimdOp::BitAnd => self.emit(0x8a01_0000), // AND X0, X0, X1
+                        VecSimdOp::BitOr => self.emit(0xaa01_0000),  // ORR X0, X0, X1
+                        _ => unreachable!(),
+                    };
+                }
+                self.emit(0xf800_85c0); // STR X0, [X14], #8
+                self.emit(0xf100_056b); // SUBS X11, X11, #1
+                let rback = self.words.len();
+                self.emit(enc_b_cond(rback, rem_top, COND_NE));
+
+                let done = self.words.len();
+                self.words[j_done] = enc_b_cond(j_done, done, false_cond);
+                self.words[j_skip_rem] = enc_cbz(11, j_skip_rem, done);
+            }
+            SsaSimdKind::VecAxpy {
+                dst_vec,
+                dst_slot,
+                y_vec,
+                y_slot,
+                x_vec,
+                x_slot,
+                scalar_val,
+                scalar_slot,
+                is_sub,
+                checked_dst,
+                checked_y,
+                checked_x,
+            } => {
+                // X10 = start, X11 = end
+                self.emit_load_fp_neg(10, iv_off);
+                self.emit_load_val_word(layout, sl.end_val, 0, 11);
+                self.emit(enc_cmp_reg(10, 11));
+                let j_done = self.emit(0);
+
+                // Load AxVec* handles: X12 = y, X13 = x, X14 = dst
+                self.emit_load_vec_handle(layout, *y_vec, *y_slot, 12);
+                self.emit_load_vec_handle(layout, *x_vec, *x_slot, 13);
+                self.emit_load_vec_handle(layout, *dst_vec, *dst_slot, 14);
+
+                if *checked_y {
+                    self.emit_arm64_vec_range_check(12);
+                }
+                if *checked_x {
+                    self.emit_arm64_vec_range_check(13);
+                }
+                if *checked_dst {
+                    self.emit_arm64_vec_range_check(14);
+                }
+
+                // Store final IV value (`end`) and broadcast `scalar` into V0.2D (also sets D0 for tail!).
+                self.emit_store_fp_neg(11, iv_off);
+                if let Some(ss) = scalar_slot {
+                    self.emit_load_fp_neg(0, layout.alloca_offs[ss]);
+                } else {
+                    self.emit_load_val_word(layout, *scalar_val, 0, 0);
+                }
+                self.emit(0x4e08_0c00); // DUP V0.2D, X0
+
+                // Advance data pointers by start*8
+                self.emit(0xf940_018c); // LDR X12, [X12]
+                self.emit(0x8b0a_0d8c); // ADD X12, X12, X10, LSL #3
+                self.emit(0xf940_01ad); // LDR X13, [X13]
+                self.emit(0x8b0a_0dad); // ADD X13, X13, X10, LSL #3
+                self.emit(0xf940_01ce); // LDR X14, [X14]
+                self.emit(0x8b0a_0dce); // ADD X14, X14, X10, LSL #3
+
+                // X10 = count >> 2, X11 = count & 3
+                self.emit(enc_sub_reg(11, 11, 10));
+                self.emit(0xd342_fd6a); // LSR X10, X11, #2
+                self.emit(0x9240_056b); // AND X11, X11, #3
+
+                let j_skip_vec = self.emit(0);
+                let vec_top = self.words.len();
+                self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32 (y)
+                self.emit(0xacc1_15a4); // LDP Q4, Q5, [X13], #32 (x)
+                self.emit(0x6e60_dc84); // FMUL V4.2D, V4.2D, V0.2D
+                self.emit(0x6e60_dca5); // FMUL V5.2D, V5.2D, V0.2D
+                if *is_sub {
+                    self.emit(0x4ee4_d442); // FSUB V2.2D, V2.2D, V4.2D
+                    self.emit(0x4ee5_d463); // FSUB V3.2D, V3.2D, V5.2D
+                } else {
+                    self.emit(0x4e64_d442); // FADD V2.2D, V2.2D, V4.2D
+                    self.emit(0x4e65_d463); // FADD V3.2D, V3.2D, V5.2D
+                }
+                self.emit(0xac81_0dc2); // STP Q2, Q3, [X14], #32 (dst)
+                self.emit(0xf100_054a); // SUBS X10, X10, #1
+                let back = self.words.len();
+                self.emit(enc_b_cond(back, vec_top, COND_NE));
+
+                let skip_vec = self.words.len();
+                self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
+
+                // Scalar remainder tail (0..3 elements; D0 still holds `scalar`!)
+                let j_skip_rem = self.emit(0);
+                let rem_top = self.words.len();
+                self.emit(0xf840_8580); // LDR X0, [X12], #8 (y)
+                self.emit(0xf840_85a1); // LDR X1, [X13], #8 (x)
+                self.emit(enc_fmov_d_from_x(2, 0));
+                self.emit(enc_fmov_d_from_x(3, 1));
+                self.emit(0x1e60_0863); // FMUL D3, D3, D0
+                if *is_sub {
+                    self.emit(0x1e63_3842); // FSUB D2, D2, D3
+                } else {
+                    self.emit(0x1e63_2842); // FADD D2, D2, D3
+                }
+                self.emit(enc_fmov_x_from_d(0, 2));
+                self.emit(0xf800_85c0); // STR X0, [X14], #8
+                self.emit(0xf100_056b); // SUBS X11, X11, #1
+                let rback = self.words.len();
+                self.emit(enc_b_cond(rback, rem_top, COND_NE));
+
+                let done = self.words.len();
+                self.words[j_done] = enc_b_cond(j_done, done, false_cond);
+                self.words[j_skip_rem] = enc_cbz(11, j_skip_rem, done);
+            }
         }
+        self.reg_cache.clear();
         Ok(())
+    }
+
+    fn emit_load_vec_handle(
+        &mut self,
+        layout: &FullSsaLayout,
+        vec_val: ValueId,
+        vec_slot: Option<ValueId>,
+        dst_reg: u32,
+    ) {
+        if let Some(vs) = vec_slot {
+            if let Some(&off) = layout.alloca_offs.get(&vs) {
+                self.emit_load_fp_neg(dst_reg, off);
+            } else {
+                // Indirect `mut` parameter pointer (`SsaOp::Param`): load ptr then dereference!
+                self.emit_load_val_word(layout, vs, 0, dst_reg);
+                self.emit(0xf940_0000 | (dst_reg << 5) | dst_reg); // LDR X{dst}, [X{dst}]
+            }
+        } else {
+            self.emit_load_val_word(layout, vec_val, 0, dst_reg);
+        }
+    }
+
+    /// Pre-loop hoisted bounds check for `AxVec*` in `handle_reg` against `start` (X10) and `end` (X11).
+    /// Preserves X10..X14 on the in-bounds path.
+    fn emit_arm64_vec_range_check(&mut self, handle_reg: u32) {
+        let Some((oob_addr, _)) =
+            crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")
+        else {
+            return;
+        };
+        self.cur_fn_used_abs_addr = true;
+        self.emit(0xf940_0400 | (handle_reg << 5) | 15); // LDR X15, [X{handle_reg}, #8] (AxVec.len)
+        self.emit(enc_cmp_reg(10, 15)); // unsigned start < len
+        let j_start_ok = self.emit(0);
+        self.emit(enc_mov_reg(0, handle_reg));
+        self.emit(enc_mov_reg(1, 10));
+        self.emit_imm64_reg(16, oob_addr);
+        self.emit(0xd63f_0200);
+        let check_end = self.words.len();
+        self.words[j_start_ok] = enc_b_cond(j_start_ok, check_end, COND_LO);
+
+        self.emit(enc_cmp_reg(11, 15)); // unsigned end <= len
+        let j_inb = self.emit(0);
+        self.emit(enc_mov_reg(0, handle_reg));
+        self.emit(enc_sub_imm(1, 11, 1));
+        self.emit_imm64_reg(16, oob_addr);
+        self.emit(0xd63f_0200);
+        let inb = self.words.len();
+        self.words[j_inb] = enc_b_cond(j_inb, inb, COND_LS);
     }
 }

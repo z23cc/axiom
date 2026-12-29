@@ -21,6 +21,30 @@ extern "C" {
     pub fn axiom_vec_len(v: *mut c_void) -> u64;
     pub fn axiom_vec_pop(v: *mut c_void) -> u64;
     pub fn axiom_vec_sum(v: *mut c_void) -> u64;
+    pub fn axiom_vec_bytes(v: *mut c_void) -> u64;
+    // Truly packed Vec<u8> (1 byte/elem) and Vec<f32> (4 bytes/elem)
+    pub fn axiom_vec_u8_new() -> *mut c_void;
+    pub fn axiom_vec_u8_drop(v: *mut c_void);
+    pub fn axiom_vec_u8_push(v: *mut c_void, val: u64);
+    pub fn axiom_vec_u8_get(v: *mut c_void, idx: u64) -> u64;
+    pub fn axiom_vec_u8_set(v: *mut c_void, idx: u64, val: u64);
+    pub fn axiom_vec_u8_get_unchecked(v: *mut c_void, idx: u64) -> u64;
+    pub fn axiom_vec_u8_set_unchecked(v: *mut c_void, idx: u64, val: u64);
+    pub fn axiom_vec_u8_len(v: *mut c_void) -> u64;
+    pub fn axiom_vec_u8_pop(v: *mut c_void) -> u64;
+    pub fn axiom_vec_u8_sum(v: *mut c_void) -> u64;
+    pub fn axiom_vec_u8_bytes(v: *mut c_void) -> u64;
+    pub fn axiom_vec_f32_new() -> *mut c_void;
+    pub fn axiom_vec_f32_drop(v: *mut c_void);
+    pub fn axiom_vec_f32_push(v: *mut c_void, val: f64);
+    pub fn axiom_vec_f32_get(v: *mut c_void, idx: u64) -> f64;
+    pub fn axiom_vec_f32_set(v: *mut c_void, idx: u64, val: f64);
+    pub fn axiom_vec_f32_get_unchecked(v: *mut c_void, idx: u64) -> f64;
+    pub fn axiom_vec_f32_set_unchecked(v: *mut c_void, idx: u64, val: f64);
+    pub fn axiom_vec_f32_len(v: *mut c_void) -> u64;
+    pub fn axiom_vec_f32_pop(v: *mut c_void) -> f64;
+    pub fn axiom_vec_f32_sum(v: *mut c_void) -> f64;
+    pub fn axiom_vec_f32_bytes(v: *mut c_void) -> u64;
 
     // Open-Addressed Map
     pub fn axiom_map_new() -> *mut c_void;
@@ -206,6 +230,41 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_len" => (axiom_vec_len as *const () as usize as u64, false),
         "axiom_vec_pop" => (axiom_vec_pop as *const () as usize as u64, false),
         "axiom_vec_sum" => (axiom_vec_sum as *const () as usize as u64, false),
+        "axiom_vec_bytes" => (axiom_vec_bytes as *const () as usize as u64, false),
+        "axiom_vec_u8_new" => (axiom_vec_u8_new as *const () as usize as u64, false),
+        "axiom_vec_u8_drop" => (axiom_vec_u8_drop as *const () as usize as u64, false),
+        "axiom_vec_u8_push" => (axiom_vec_u8_push as *const () as usize as u64, false),
+        "axiom_vec_u8_get" => (axiom_vec_u8_get as *const () as usize as u64, false),
+        "axiom_vec_u8_set" => (axiom_vec_u8_set as *const () as usize as u64, false),
+        "axiom_vec_u8_get_unchecked" => (
+            axiom_vec_u8_get_unchecked as *const () as usize as u64,
+            false,
+        ),
+        "axiom_vec_u8_set_unchecked" => (
+            axiom_vec_u8_set_unchecked as *const () as usize as u64,
+            false,
+        ),
+        "axiom_vec_u8_len" => (axiom_vec_u8_len as *const () as usize as u64, false),
+        "axiom_vec_u8_pop" => (axiom_vec_u8_pop as *const () as usize as u64, false),
+        "axiom_vec_u8_sum" => (axiom_vec_u8_sum as *const () as usize as u64, false),
+        "axiom_vec_u8_bytes" => (axiom_vec_u8_bytes as *const () as usize as u64, false),
+        "axiom_vec_f32_new" => (axiom_vec_f32_new as *const () as usize as u64, false),
+        "axiom_vec_f32_drop" => (axiom_vec_f32_drop as *const () as usize as u64, false),
+        "axiom_vec_f32_push" => (axiom_vec_f32_push as *const () as usize as u64, false),
+        "axiom_vec_f32_get" => (axiom_vec_f32_get as *const () as usize as u64, true),
+        "axiom_vec_f32_set" => (axiom_vec_f32_set as *const () as usize as u64, false),
+        "axiom_vec_f32_get_unchecked" => (
+            axiom_vec_f32_get_unchecked as *const () as usize as u64,
+            true,
+        ),
+        "axiom_vec_f32_set_unchecked" => (
+            axiom_vec_f32_set_unchecked as *const () as usize as u64,
+            false,
+        ),
+        "axiom_vec_f32_len" => (axiom_vec_f32_len as *const () as usize as u64, false),
+        "axiom_vec_f32_pop" => (axiom_vec_f32_pop as *const () as usize as u64, true),
+        "axiom_vec_f32_sum" => (axiom_vec_f32_sum as *const () as usize as u64, true),
+        "axiom_vec_f32_bytes" => (axiom_vec_f32_bytes as *const () as usize as u64, false),
         "axiom_map_new" => (axiom_map_new as *const () as usize as u64, false),
         "axiom_map_set" => (axiom_map_set as *const () as usize as u64, false),
         "axiom_map_get" => (axiom_map_get as *const () as usize as u64, false),

@@ -201,7 +201,15 @@ fn fn_has_smt_obligations(
     if refinements.is_empty() {
         return false;
     }
-    let is_ref = |ty: &TypeExpr| matches!(ty, TypeExpr::Named(n) if refinements.contains_key(n));
+    let is_ref = |ty: &TypeExpr| {
+        matches!(
+            ty,
+            TypeExpr::Named(n)
+                if refinements
+                    .get(n)
+                    .is_some_and(|td| !matches!(td.predicate, Expr::BoolLit(true, _)))
+        )
+    };
     if is_ref(&f.ret_ty) || f.params.iter().any(|p| is_ref(&p.ty)) {
         return true;
     }
@@ -210,8 +218,15 @@ fn fn_has_smt_obligations(
         refinements: &BTreeMap<String, RefinementTypeDef>,
         fns: &BTreeMap<String, FnDef>,
     ) -> bool {
-        let is_ref =
-            |ty: &TypeExpr| matches!(ty, TypeExpr::Named(n) if refinements.contains_key(n));
+        let is_ref = |ty: &TypeExpr| {
+            matches!(
+                ty,
+                TypeExpr::Named(n)
+                    if refinements
+                        .get(n)
+                        .is_some_and(|td| !matches!(td.predicate, Expr::BoolLit(true, _)))
+            )
+        };
         fn expr_calls_refined(
             e: &Expr,
             refinements: &BTreeMap<String, RefinementTypeDef>,
@@ -220,9 +235,15 @@ fn fn_has_smt_obligations(
             match e {
                 Expr::Call { callee, args, .. } => {
                     if let Some(cf) = fns.get(callee) {
-                        if cf.params.iter().any(
-                            |p| matches!(&p.ty, TypeExpr::Named(n) if refinements.contains_key(n)),
-                        ) {
+                        if cf.params.iter().any(|p| {
+                            matches!(
+                                &p.ty,
+                                TypeExpr::Named(n)
+                                    if refinements.get(n).is_some_and(|td| {
+                                        !matches!(td.predicate, Expr::BoolLit(true, _))
+                                    })
+                            )
+                        }) {
                             return true;
                         }
                     }

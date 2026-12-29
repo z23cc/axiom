@@ -34,7 +34,7 @@ mod passes;
 mod reconstruct;
 pub mod simd;
 
-pub use simd::{detect_ssa_simd_loops, SsaSimdKind, SsaSimdLoop};
+pub use simd::{detect_ssa_simd_loops, SsaSimdKind, SsaSimdLoop, VecSimdOp};
 
 use cfg_build::*;
 use desugar::*;
@@ -883,7 +883,18 @@ impl<'a> SsaLowering<'a> {
     /// `promoted` plus the unified SSA middle-end optimization pipeline (SCCP, GVN, LICM,
     /// SSA bounds elision, DCE) without target-specific if-conversion or CRC32 lowering.
     pub(crate) fn promoted_optimized(&self, f: &FnDef) -> Option<SsaFn> {
+        self.promoted_optimized_with_proof(f, false)
+    }
+
+    pub(crate) fn promoted_optimized_with_proof(
+        &self,
+        f: &FnDef,
+        proven_fn: bool,
+    ) -> Option<SsaFn> {
         let mut ssa_fn = self.promoted(f)?;
+        if proven_fn {
+            ssa_fn.apply_smt_proof_facts();
+        }
         if !f.memo {
             ssa_fn.eliminate_self_tail_calls();
         }
@@ -893,7 +904,14 @@ impl<'a> SsaLowering<'a> {
 
     /// `promoted` plus the optimization pipeline both native emitters expect.
     pub(crate) fn for_codegen(&self, f: &FnDef) -> Option<SsaFn> {
+        self.for_codegen_with_proof(f, false)
+    }
+
+    pub(crate) fn for_codegen_with_proof(&self, f: &FnDef, proven_fn: bool) -> Option<SsaFn> {
         let mut ssa_fn = self.promoted(f)?;
+        if proven_fn {
+            ssa_fn.apply_smt_proof_facts();
+        }
         if !f.memo {
             ssa_fn.eliminate_self_tail_calls();
         }

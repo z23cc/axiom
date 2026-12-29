@@ -1,0 +1,7 @@
+module std_compact;
+
+type u8 = u64 where self <= 255;
+type u16 = u64 where self <= 65535;
+type u32 = u64 where self <= 4294967295;
+type i32 = i64 where self >= -2147483648 && self <= 2147483647;
+type f32 = f64;

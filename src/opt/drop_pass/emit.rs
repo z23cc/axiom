@@ -124,6 +124,7 @@ pub(super) fn process_block(
                 {
                     let mut live = outer_live.to_vec();
                     live.extend(local_owned.iter().cloned());
+                    live.extend(stmt_temps.iter().cloned());
                     let mut nested = |body: &mut Block, val_branch: bool| {
                         process_block(
                             body,
@@ -293,6 +294,7 @@ pub(super) fn process_block(
                 {
                     let mut live = outer_live.to_vec();
                     live.extend(local_owned.iter().cloned());
+                    live.extend(stmt_temps.iter().cloned());
                     let mut nested = |body: &mut Block, val_branch: bool| {
                         process_block(
                             body,
@@ -487,6 +489,7 @@ pub(super) fn process_block(
                     {
                         let mut live = outer_live.to_vec();
                         live.extend(local_owned.iter().cloned());
+                        live.extend(stmt_temps.iter().cloned());
                         let mut nested = |body: &mut Block, val_branch: bool| {
                             process_block(
                                 body,

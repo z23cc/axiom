@@ -114,6 +114,9 @@ pub(super) fn lower_fn_to_full_ssa(
     };
     ssa.rebuild_cfg_edges();
     ssa.compute_dominators();
+    if proven_fn {
+        ssa.apply_smt_proof_facts();
+    }
     optimize_full_ssa(&mut ssa, &module.structs, !f.memo);
     for w in &mut extra {
         w.rebuild_cfg_edges();

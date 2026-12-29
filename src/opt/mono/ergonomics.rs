@@ -490,6 +490,12 @@ fn infer_veclit_ctor(elems: &[Expr], ty_hint: Option<&TypeExpr>) -> (&'static st
         if n == "Vec<str>" {
             return ("new_str", "Vec<str>");
         }
+        if n == "Vec<u8>" {
+            return ("new_u8", "Vec<u8>");
+        }
+        if n == "Vec<f32>" {
+            return ("new_f32", "Vec<f32>");
+        }
     }
     if let Some(first) = elems.first() {
         match first {
@@ -606,9 +612,12 @@ fn lower_ergo_expr(
                 counter,
                 stats,
             );
-            let is_vec = vec_kinds
-                .get(&tname)
-                .is_some_and(|k| matches!(k.as_str(), "Vec" | "Vec<f64>" | "Vec<str>"));
+            let is_vec = vec_kinds.get(&tname).is_some_and(|k| {
+                matches!(
+                    k.as_str(),
+                    "Vec" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>"
+                )
+            });
             let is_safe = is_vec
                 && matches!(key.as_ref(), Expr::Var(kv, _) if safe_bounds.get(kv) == Some(&tname));
             let method = if is_safe {
@@ -849,6 +858,8 @@ fn lower_ergo_block(
                         let k = match method.as_str() {
                             "new_f64" => "Vec<f64>",
                             "new_str" => "Vec<str>",
+                            "new_u8" => "Vec<u8>",
+                            "new_f32" => "Vec<f32>",
                             _ => "Vec",
                         };
                         vec_kinds.insert(name.clone(), k.into());
@@ -885,9 +896,12 @@ fn lower_ergo_block(
                     );
                     let bname = base.clone();
                     let idx_expr = (**index).clone();
-                    let is_vec = vec_kinds
-                        .get(&bname)
-                        .is_some_and(|k| matches!(k.as_str(), "Vec" | "Vec<f64>" | "Vec<str>"));
+                    let is_vec = vec_kinds.get(&bname).is_some_and(|k| {
+                        matches!(
+                            k.as_str(),
+                            "Vec" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>"
+                        )
+                    });
                     let is_safe = is_vec
                         && matches!(&idx_expr, Expr::Var(kv, _) if safe_bounds.get(kv) == Some(&bname));
                     let new_val = match op {
@@ -977,7 +991,7 @@ fn lower_ergo_block(
                     vn
                 };
                 let elem_ty = match vec_kinds.get(&recv_name).map(|x| x.as_str()) {
-                    Some("Vec<f64>") => TypeExpr::F64,
+                    Some("Vec<f64>" | "Vec<f32>") => TypeExpr::F64,
                     Some("Vec<str>") => TypeExpr::Str,
                     _ => TypeExpr::U64,
                 };

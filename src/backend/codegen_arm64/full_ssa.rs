@@ -12,7 +12,7 @@
 use super::*;
 use crate::opt::ssa::{
     detect_ssa_simd_loops, BasicBlock, BlockId, SsaFn, SsaInst, SsaOp, SsaSimdKind, SsaSimdLoop,
-    SsaType, Terminator, ValueId,
+    SsaType, Terminator, ValueId, VecSimdOp,
 };
 
 mod inst;
@@ -42,9 +42,10 @@ impl Arm64Emitter {
         self.emit(enc_stp_fp_neg(23, 24, 48));
         self.emit(enc_stp_fp_neg(25, 26, 64));
         self.emit(enc_stp_fp_neg(27, 28, 80));
-        let max_pins = if simd_loops.is_empty() { 8 } else { 0 };
+        // SIMD emitters only use caller-saved scratch registers (X0..X16, V0..V5), so callee-saved
+        // global interference-graph pinning (X19..X26) stays active across the entire function!
         self.reg_cache
-            .configure_function_pins(ssa, &layout.val_words, max_pins);
+            .configure_function_pins(ssa, &layout.val_words, 8);
         let hits_before = self.reg_cache.hits;
 
         // Save AAPCS64 indirect result pointer (X8) BEFORE `param_store_start` so TCO preserves it.

@@ -867,6 +867,9 @@ impl Aliases {
             TypeExpr::Tainted(i) => TypeExpr::Tainted(Box::new(self.expand(i))),
             TypeExpr::Union(v) => TypeExpr::Union(v.iter().map(|t| self.expand(t)).collect()),
             TypeExpr::Named(n) => {
+                if matches!(n.as_str(), "Vec<u8>" | "Vec<f32>") {
+                    return ty.clone();
+                }
                 if let Some(target) = self.target(n) {
                     return target.clone();
                 }
@@ -881,6 +884,9 @@ impl Aliases {
             }
             // The parser reads every `Base<Name>` as a state of an enum.
             TypeExpr::Typestate(base, arg) if self.brackets.hold_types(base) => {
+                if base == "Vec" && matches!(arg.as_str(), "u8" | "f32") {
+                    return TypeExpr::Named(format!("Vec<{arg}>"));
+                }
                 match self.target(arg) {
                     Some(target) => generic_instance(base, &target.display()),
                     None => ty.clone(),

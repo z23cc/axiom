@@ -113,14 +113,21 @@ fn vector_field_reads_preserve_signedness_and_observe_writes() {
 
 #[test]
 fn float_vector_reads_allow_negative_values_and_bounded_branches() {
+    // Unguarded `v.get(0)` on `Vec<f64>` is now caught statically as out-of-bounds!
     assert_claim(
         "fn f(v: Vec<f64>) -> bool CLAIM { let a = v.get(0); a >= a - a }",
+        "r",
+        ProofFailed,
+    );
+    // Once in-bounds is guaranteed, `f64` values remain opaque (may be negative/NaN -> FallbackSim).
+    assert_claim(
+        "fn f(v: Vec<f64>) -> bool requires { v.len() > 0 } CLAIM { let a = v.get(0); a >= a - a }",
         "r",
         FallbackSim,
     );
     check_pairs_with(
         &[(
-            "fn f(v: Vec<f64>) -> u64 CLAIM { if v.get(0) < v.get(1) { 1 } else { 2 } }",
+            "fn f(v: Vec<f64>) -> u64 requires { v.len() >= 2 } CLAIM { if v.get(0) < v.get(1) { 1 } else { 2 } }",
             "r == 1",
             "r <= 2",
         )],
@@ -673,6 +680,12 @@ fn generated_names_do_not_alias_parameters() {
         (
             "fn f(v: Vec<f64>, len_1: u64) -> u64 CLAIM {
                  let n = v.len(); if n == len_1 { 1 } else { 2 }
+             }",
+            ProofFailed,
+        ),
+        (
+            "fn f(m: Map<str, u64>, len_1: u64) -> u64 CLAIM {
+                 let n = m.len(); if n == len_1 { 1 } else { 2 }
              }",
             FallbackSim,
         ),

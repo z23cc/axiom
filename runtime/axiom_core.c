@@ -283,6 +283,213 @@ uint64_t axiom_vec_sum(void* vp) {
     return axiom_parallel_sum_u64(v->data, v->len);
 }
 
+uint64_t axiom_vec_bytes(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    return v ? v->len * sizeof(uint64_t) : 0;
+}
+
+// Truly packed 1-byte/element Vec<u8> (8x smaller memory footprint than Vec!)
+typedef struct {
+    uint8_t* data;
+    uint64_t len;
+    uint64_t cap;
+    uint8_t is_arena;
+} AxVecU8;
+
+void* axiom_vec_u8_new(void) {
+    AxVecU8* v = (AxVecU8*)ax_arena_alloc_aligned(sizeof(AxVecU8), 8);
+    if (v) {
+        v->is_arena = 1;
+        return v;
+    }
+    AxVecU8* hv = (AxVecU8*)calloc(1, sizeof(AxVecU8));
+    if (hv) ax_mem_track_alloc();
+    return hv;
+}
+
+void axiom_vec_u8_drop(void* vp) {
+    AxVecU8* v = (AxVecU8*)vp;
+    if (!v || v->is_arena) return;
+    free(v->data);
+    free(v);
+    ax_mem_track_free();
+}
+
+void axiom_vec_u8_push(void* vp, uint64_t val) {
+    AxVecU8* v = (AxVecU8*)vp;
+    if (!v) return;
+    if (v->len == v->cap) {
+        uint64_t nc = v->cap == 0 ? 16 : v->cap * 2;
+        if (v->is_arena && tl_arena != NULL) {
+            uint8_t* nd = (uint8_t*)ax_arena_alloc_aligned((size_t)nc, 8);
+            if (nd) {
+                if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len);
+                v->data = nd;
+                v->cap = nc;
+            }
+        } else {
+            v->data = (uint8_t*)realloc(v->data, (size_t)nc);
+            v->cap = nc;
+        }
+    }
+    v->data[v->len++] = (uint8_t)val;
+}
+
+uint64_t axiom_vec_u8_get(void* vp, uint64_t idx) {
+    AxVecU8* v = (AxVecU8*)vp;
+    if (!v || idx >= v->len) {
+        fprintf(stderr, "[Axiom Panic] Vec<u8> index %llu out of bounds (len=%llu)\n",
+                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
+        exit(102);
+    }
+    return (uint64_t)v->data[idx];
+}
+
+void axiom_vec_u8_set(void* vp, uint64_t idx, uint64_t val) {
+    AxVecU8* v = (AxVecU8*)vp;
+    if (!v || idx >= v->len) {
+        fprintf(stderr, "[Axiom Panic] Vec<u8> set index %llu out of bounds (len=%llu)\n",
+                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
+        exit(102);
+    }
+    v->data[idx] = (uint8_t)val;
+}
+
+uint64_t axiom_vec_u8_get_unchecked(void* vp, uint64_t idx) {
+    return (uint64_t)((AxVecU8*)vp)->data[idx];
+}
+
+void axiom_vec_u8_set_unchecked(void* vp, uint64_t idx, uint64_t val) {
+    ((AxVecU8*)vp)->data[idx] = (uint8_t)val;
+}
+
+uint64_t axiom_vec_u8_len(void* vp) {
+    AxVecU8* v = (AxVecU8*)vp;
+    return v ? v->len : 0;
+}
+
+uint64_t axiom_vec_u8_pop(void* vp) {
+    AxVecU8* v = (AxVecU8*)vp;
+    if (!v || v->len == 0) return 0;
+    return (uint64_t)v->data[--v->len];
+}
+
+uint64_t axiom_vec_u8_sum(void* vp) {
+    AxVecU8* v = (AxVecU8*)vp;
+    if (!v || v->len == 0) return 0;
+    uint64_t acc = 0;
+    for (uint64_t i = 0; i < v->len; i++) {
+        acc += (uint64_t)v->data[i];
+    }
+    return acc;
+}
+
+uint64_t axiom_vec_u8_bytes(void* vp) {
+    AxVecU8* v = (AxVecU8*)vp;
+    return v ? v->len : 0;
+}
+
+// Truly packed 4-byte/element IEEE-754 single-precision Vec<f32> (2x smaller than Vec<f64>!)
+typedef struct {
+    float* data;
+    uint64_t len;
+    uint64_t cap;
+    uint8_t is_arena;
+} AxVecF32;
+
+void* axiom_vec_f32_new(void) {
+    AxVecF32* v = (AxVecF32*)ax_arena_alloc_aligned(sizeof(AxVecF32), 8);
+    if (v) {
+        v->is_arena = 1;
+        return v;
+    }
+    AxVecF32* hv = (AxVecF32*)calloc(1, sizeof(AxVecF32));
+    if (hv) ax_mem_track_alloc();
+    return hv;
+}
+
+void axiom_vec_f32_drop(void* vp) {
+    AxVecF32* v = (AxVecF32*)vp;
+    if (!v || v->is_arena) return;
+    free(v->data);
+    free(v);
+    ax_mem_track_free();
+}
+
+void axiom_vec_f32_push(void* vp, double val) {
+    AxVecF32* v = (AxVecF32*)vp;
+    if (!v) return;
+    if (v->len == v->cap) {
+        uint64_t nc = v->cap == 0 ? 16 : v->cap * 2;
+        if (v->is_arena && tl_arena != NULL) {
+            float* nd = (float*)ax_arena_alloc_aligned((size_t)nc * sizeof(float), 8);
+            if (nd) {
+                if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(float));
+                v->data = nd;
+                v->cap = nc;
+            }
+        } else {
+            v->data = (float*)realloc(v->data, (size_t)nc * sizeof(float));
+            v->cap = nc;
+        }
+    }
+    v->data[v->len++] = (float)val;
+}
+
+double axiom_vec_f32_get(void* vp, uint64_t idx) {
+    AxVecF32* v = (AxVecF32*)vp;
+    if (!v || idx >= v->len) {
+        fprintf(stderr, "[Axiom Panic] Vec<f32> index %llu out of bounds (len=%llu)\n",
+                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
+        exit(102);
+    }
+    return (double)v->data[idx];
+}
+
+void axiom_vec_f32_set(void* vp, uint64_t idx, double val) {
+    AxVecF32* v = (AxVecF32*)vp;
+    if (!v || idx >= v->len) {
+        fprintf(stderr, "[Axiom Panic] Vec<f32> set index %llu out of bounds (len=%llu)\n",
+                (unsigned long long)idx, (unsigned long long)(v ? v->len : 0));
+        exit(102);
+    }
+    v->data[idx] = (float)val;
+}
+
+double axiom_vec_f32_get_unchecked(void* vp, uint64_t idx) {
+    return (double)((AxVecF32*)vp)->data[idx];
+}
+
+void axiom_vec_f32_set_unchecked(void* vp, uint64_t idx, double val) {
+    ((AxVecF32*)vp)->data[idx] = (float)val;
+}
+
+uint64_t axiom_vec_f32_len(void* vp) {
+    AxVecF32* v = (AxVecF32*)vp;
+    return v ? v->len : 0;
+}
+
+double axiom_vec_f32_pop(void* vp) {
+    AxVecF32* v = (AxVecF32*)vp;
+    if (!v || v->len == 0) return 0.0;
+    return (double)v->data[--v->len];
+}
+
+double axiom_vec_f32_sum(void* vp) {
+    AxVecF32* v = (AxVecF32*)vp;
+    if (!v || v->len == 0) return 0.0;
+    double acc = 0.0;
+    for (uint64_t i = 0; i < v->len; i++) {
+        acc += (double)v->data[i];
+    }
+    return acc;
+}
+
+uint64_t axiom_vec_f32_bytes(void* vp) {
+    AxVecF32* v = (AxVecF32*)vp;
+    return v ? v->len * sizeof(float) : 0;
+}
+
 // Cache-Line-Packed 16-Byte Flat Hash Map (1 cache fetch per probe, Fibonacci hashing!)
 typedef struct {
     uint64_t key;

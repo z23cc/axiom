@@ -873,6 +873,16 @@ impl<'a> Interpreter<'a> {
                 self.world.vec_strs.push(Vec::new());
                 Ok(Value::VecStrHandle(id))
             }
+            ("Vec", "new_u8") => {
+                let id = self.world.vec_u8s.len();
+                self.world.vec_u8s.push(Vec::new());
+                Ok(Value::VecU8Handle(id))
+            }
+            ("Vec", "new_f32") => {
+                let id = self.world.vec_f32s.len();
+                self.world.vec_f32s.push(Vec::new());
+                Ok(Value::VecF32Handle(id))
+            }
             (recv, "new") if recv.starts_with("Vec<") && recv.ends_with('>') => match recv {
                 "Vec<u64>" => {
                     let id = self.world.vecs.len();
@@ -888,6 +898,16 @@ impl<'a> Interpreter<'a> {
                     let id = self.world.vec_strs.len();
                     self.world.vec_strs.push(Vec::new());
                     Ok(Value::VecStrHandle(id))
+                }
+                "Vec<u8>" => {
+                    let id = self.world.vec_u8s.len();
+                    self.world.vec_u8s.push(Vec::new());
+                    Ok(Value::VecU8Handle(id))
+                }
+                "Vec<f32>" => {
+                    let id = self.world.vec_f32s.len();
+                    self.world.vec_f32s.push(Vec::new());
+                    Ok(Value::VecF32Handle(id))
                 }
                 _ => {
                     let id = self.world.vec_structs.len();
@@ -1015,6 +1035,7 @@ impl<'a> Interpreter<'a> {
                         "len" => Ok(Value::U64(vec.len() as u64)),
                         "pop" => Ok(Value::U64(vec.pop().unwrap_or(0))),
                         "sum" => Ok(Value::U64(vec.iter().copied().sum())),
+                        "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Vec method '{}'",
                             method
@@ -1063,12 +1084,12 @@ impl<'a> Interpreter<'a> {
                             vec.push(v);
                             Ok(Value::Unit)
                         }
-                        "get" => {
+                        "get" | "get_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
                             Ok(Value::F64(*vec.get(idx).unwrap_or(&0.0)))
                         }
-                        "set" => {
+                        "set" | "set_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
                             let v = eval_args.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0);
@@ -1079,8 +1100,101 @@ impl<'a> Interpreter<'a> {
                         }
                         "len" => Ok(Value::U64(vec.len() as u64)),
                         "sum" => Ok(Value::F64(vec.iter().copied().sum())),
+                        "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Vec<f64> method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::VecU8Handle(vid)) = env.get(receiver).cloned() {
+                    let vec = self.world.vec_u8s.get_mut(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<u8> handle".into())
+                    })?;
+                    return match method {
+                        "push" => {
+                            let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u8;
+                            vec.push(v);
+                            Ok(Value::Unit)
+                        }
+                        "get" | "get_unchecked" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            let val = *vec.get(idx).ok_or_else(|| {
+                                RuntimeFault::RuntimeError(format!(
+                                    "Vec<u8> index {} out of bounds (len={})",
+                                    idx,
+                                    vec.len()
+                                ))
+                            })?;
+                            Ok(Value::U64(val as u64))
+                        }
+                        "set" | "set_unchecked" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            let val = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u8;
+                            let vlen = vec.len();
+                            let slot = vec.get_mut(idx).ok_or_else(|| {
+                                RuntimeFault::RuntimeError(format!(
+                                    "Vec<u8> set index {} out of bounds (len={})",
+                                    idx, vlen
+                                ))
+                            })?;
+                            *slot = val;
+                            Ok(Value::Unit)
+                        }
+                        "len" => Ok(Value::U64(vec.len() as u64)),
+                        "pop" => Ok(Value::U64(vec.pop().unwrap_or(0) as u64)),
+                        "sum" => Ok(Value::U64(vec.iter().map(|&b| b as u64).sum())),
+                        "bytes" => Ok(Value::U64(vec.len() as u64)),
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Vec<u8> method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::VecF32Handle(vid)) = env.get(receiver).cloned() {
+                    let vec = self.world.vec_f32s.get_mut(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<f32> handle".into())
+                    })?;
+                    return match method {
+                        "push" => {
+                            let v = eval_args.first().and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            vec.push(v as f32);
+                            Ok(Value::Unit)
+                        }
+                        "get" | "get_unchecked" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            let val = *vec.get(idx).ok_or_else(|| {
+                                RuntimeFault::RuntimeError(format!(
+                                    "Vec<f32> index {} out of bounds (len={})",
+                                    idx,
+                                    vec.len()
+                                ))
+                            })?;
+                            Ok(Value::F64(val as f64))
+                        }
+                        "set" | "set_unchecked" => {
+                            let idx =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
+                            let val = eval_args.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let vlen = vec.len();
+                            let slot = vec.get_mut(idx).ok_or_else(|| {
+                                RuntimeFault::RuntimeError(format!(
+                                    "Vec<f32> set index {} out of bounds (len={})",
+                                    idx, vlen
+                                ))
+                            })?;
+                            *slot = val as f32;
+                            Ok(Value::Unit)
+                        }
+                        "len" => Ok(Value::U64(vec.len() as u64)),
+                        "pop" => Ok(Value::F64(vec.pop().unwrap_or(0.0) as f64)),
+                        "sum" => Ok(Value::F64(vec.iter().map(|&x| x as f64).sum())),
+                        "bytes" => Ok(Value::U64((vec.len() * 4) as u64)),
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown Vec<f32> method '{}'",
                             method
                         ))),
                     };

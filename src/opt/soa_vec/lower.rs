@@ -591,6 +591,16 @@ pub(super) fn lower_soa_expr(
                     *method = "new_str".into();
                     return;
                 }
+                "Vec<u8>" => {
+                    *receiver = "Vec".into();
+                    *method = "new_u8".into();
+                    return;
+                }
+                "Vec<f32>" => {
+                    *receiver = "Vec".into();
+                    *method = "new_f32".into();
+                    return;
+                }
                 _ => {}
             }
         }

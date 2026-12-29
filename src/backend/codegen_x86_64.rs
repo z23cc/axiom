@@ -16,7 +16,7 @@ use crate::frontend::fn_key::{codegen_keys, Digest};
 use crate::mono::specialize_module;
 use crate::opt::ssa::{
     detect_ssa_simd_loops, BasicBlock, BlockId, SsaFn, SsaInst, SsaLowering, SsaOp, SsaSimdKind,
-    SsaSimdLoop, SsaType, Terminator, ValueId,
+    SsaSimdLoop, SsaType, Terminator, ValueId, VecSimdOp,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -140,6 +140,7 @@ struct X86Emitter {
     par_counter: usize,
     reg_cache: crate::backend::layout::FullSsaRegCache,
     ssa_opt_stats: OptStats,
+    proven_fns: BTreeSet<String>,
 }
 
 impl X86Emitter {
@@ -182,6 +183,7 @@ impl X86Emitter {
             par_counter: 0,
             reg_cache: crate::backend::layout::FullSsaRegCache::new(&[3, 12, 13, 14, 15]),
             ssa_opt_stats: OptStats::default(),
+            proven_fns: BTreeSet::new(),
         })
     }
 
@@ -421,6 +423,7 @@ impl X86Emitter {
             par_counter: 0,
             reg_cache: crate::backend::layout::FullSsaRegCache::new(&[3, 12, 13, 14, 15]),
             ssa_opt_stats: OptStats::default(),
+            proven_fns: BTreeSet::new(),
         }
     }
 
@@ -508,7 +511,10 @@ impl X86Emitter {
         let mut slots: Vec<Slot<'_>> = Vec::with_capacity(eligible.len());
         let mut misses: Vec<(&FnDef, &Digest, usize)> = Vec::new();
         for (f, key) in eligible {
-            if f.memo || crate::backend::layout::fn_uses_outlined_workers(f) {
+            if f.memo
+                || self.proven_fns.contains(&f.name)
+                || crate::backend::layout::fn_uses_outlined_workers(f)
+            {
                 slots.push(Slot::Serial(f, key));
                 continue;
             }
@@ -660,7 +666,8 @@ impl X86Emitter {
         let off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), off);
 
-        if !f.memo {
+        let is_proven = self.proven_fns.contains(&f.name);
+        if !f.memo && !is_proven {
             if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
                 self.append_cached(off, hit);
                 return Ok(());
@@ -678,6 +685,7 @@ impl X86Emitter {
         param_slots: usize,
     ) -> Result<(), String> {
         let off = self.code.len();
+        let is_proven = self.proven_fns.contains(&f.name);
 
         // Fast-path BEFORE `lower_full`: skip full lowering completely on non-SIMD SSA-Direct fns!
         let mut tried_direct = false;
@@ -686,7 +694,7 @@ impl X86Emitter {
             && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
         {
             tried_direct = true;
-            if let Some(ssa_fn) = lowering.for_codegen(f) {
+            if let Some(ssa_fn) = lowering.for_codegen_with_proof(f, is_proven) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
                 if let Some(ssa_code) =
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
@@ -694,7 +702,7 @@ impl X86Emitter {
                         self.jit_mode,
                     )
                 {
-                    let uses_rt = ssa_code.uses_jit_rt;
+                    let uses_rt = ssa_code.uses_jit_rt || is_proven;
                     self.code.extend_from_slice(&ssa_code.bytes);
                     for (rel, callee) in &ssa_code.call_patches {
                         self.call_patches.push((off + *rel, callee.clone()));
@@ -730,7 +738,7 @@ impl X86Emitter {
             }
         }
 
-        let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut self.par_counter)?;
+        let (full_ssa, extra_workers) = lowering.lower_full(f, is_proven, &mut self.par_counter)?;
         let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode).is_empty();
 
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
@@ -740,7 +748,7 @@ impl X86Emitter {
             && !has_simd
             && extra_workers.is_empty()
         {
-            if let Some(ssa_fn) = lowering.for_codegen(f) {
+            if let Some(ssa_fn) = lowering.for_codegen_with_proof(f, is_proven) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
                 if let Some(ssa_code) =
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
@@ -748,7 +756,7 @@ impl X86Emitter {
                         self.jit_mode,
                     )
                 {
-                    let uses_rt = ssa_code.uses_jit_rt;
+                    let uses_rt = ssa_code.uses_jit_rt || is_proven;
                     self.code.extend_from_slice(&ssa_code.bytes);
                     for (rel, callee) in &ssa_code.call_patches {
                         self.call_patches.push((off + *rel, callee.clone()));
@@ -1175,6 +1183,15 @@ pub(crate) fn compile_single_fn_x86_64_jit(
 
 /// Compile an Axiom module into raw System V AMD64 machine bytes ready for zero-disk `mmap` JIT.
 pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, String> {
+    compile_to_x86_64_jit_bytes_with_proofs(module, &BTreeSet::new())
+}
+
+/// Proof-Guided x86_64 JIT compiler: functions in `proven_fns` have Z3-proven bounds & overflow
+/// checks elided across SSA-Direct, Full-SSA, and SSE2 SIMD loops.
+pub fn compile_to_x86_64_jit_bytes_with_proofs(
+    module: &Module,
+    proven_fns: &BTreeSet<String>,
+) -> Result<X86JitCompiled, String> {
     let t0 = Instant::now();
     let mut m = module.clone();
     let _mono = specialize_module(&mut m);
@@ -1183,6 +1200,7 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
 
     let mut emitter = X86Emitter::new(&m)?;
     emitter.jit_mode = true;
+    emitter.proven_fns = proven_fns.clone();
     let main_fn = m
         .items
         .iter()

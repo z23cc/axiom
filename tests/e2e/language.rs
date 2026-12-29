@@ -1381,3 +1381,742 @@ fn f(x: Option<u64>) -> Result<u64, u64> {
         );
     }
 }
+
+#[test]
+fn wave7_b1_pgo_smt_noalias_assume_and_proven_bounds_elision() {
+    let src = r#"module wave7_b1_pgo
+fn sum_u64_proven(v: Vec, n: u64) -> u64
+    requires { n <= v.len() && n <= 10000 }
+{
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n
+        invariant { i <= n }
+        invariant { acc <= i * 1000 }
+        decreases { n - i }
+    {
+        let x: u64 = v.get(i);
+        if x <= 1000 {
+            acc = acc + x;
+        }
+        i = i + 1;
+    }
+    acc
+}
+
+fn copy_f64_proven(mut dst: Vec<f64>, src: Vec<f64>, n: u64) -> u64
+    requires { n <= dst.len() && n <= src.len() }
+{
+    let mut i: u64 = 0;
+    while i < n
+        invariant { i <= n }
+        invariant { n <= dst.len() }
+        decreases { n - i }
+    {
+        let x: f64 = src.get(i);
+        dst.set(i, x + 1.0);
+        i = i + 1;
+    }
+    n
+}
+
+fn consume_owned(take v: Vec) -> u64
+    requires { v.len() > 0 }
+{
+    v.get(0)
+}
+
+fn main() -> u64 {
+    let mut a: Vec = Vec.new();
+    let mut i: u64 = 0;
+    while i < 16 {
+        a.push(i * 3);
+        i = i + 1;
+    }
+    let s: u64 = sum_u64_proven(a, 16);
+
+    let mut f_src: Vec<f64> = Vec<f64>.new();
+    let mut f_dst: Vec<f64> = Vec<f64>.new();
+    let mut j: u64 = 0;
+    while j < 8 {
+        f_src.push(2.5);
+        f_dst.push(0.0);
+        j = j + 1;
+    }
+    let copied: u64 = copy_f64_proven(mut f_dst, f_src, 8);
+    let fsum_ok: u64 = if f_dst.sum() > 27.9 && f_dst.sum() < 28.1 { 1000 } else { 0 };
+
+    let mut owned: Vec = Vec.new();
+    owned.push(77);
+    let first: u64 = consume_owned(take owned);
+
+    s + copied + fsum_ok + first
+}
+"#;
+    let m = parse_module(src).expect("parse wave7_b1");
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "b1 check errors: {:?}", chk.diagnostics);
+
+    // 1. Z3 SMT proves all three contract functions (including Vec<f64> bounds!)
+    let smt = axiom::smt::verify_module(&m);
+    let mut proven = BTreeSet::new();
+    for fname in ["sum_u64_proven", "copy_f64_proven", "consume_owned"] {
+        let fv = smt
+            .iter()
+            .find(|r| r.fn_name == fname)
+            .unwrap_or_else(|| panic!("missing SMT result for {fname}"));
+        assert_eq!(
+            fv.status,
+            axiom::smt::VerifyStatus::Proven,
+            "expected Proven for {fname}, got {:?}",
+            fv
+        );
+        proven.insert(fname.to_string());
+    }
+
+    // 2. LLVM IR emits MVS `noalias` on `mut`/`take`, `@llvm.assume` from proven `requires`,
+    //    and elides Vec bounds checks in all proven functions!
+    let (ir, _elided, _guarded, _tables, opt_stats, _metal) =
+        axiom::codegen_llvm::emit_llvm_ir_full(&m, &proven).expect("emit llvm ir b1");
+    assert!(
+        ir.contains("ptr noalias nonnull align 8 %arg_dst"),
+        "expected MVS `noalias nonnull align 8` on `mut dst`, IR:\n{}",
+        ir
+    );
+    assert!(
+        ir.contains("ptr noalias %arg_v"),
+        "expected MVS `noalias` on `take v`, IR:\n{}",
+        ir
+    );
+    assert!(
+        ir.contains("call void @llvm.assume(i1"),
+        "expected `@llvm.assume(i1` from proven requires, IR:\n{}",
+        ir
+    );
+    assert!(
+        opt_stats.ssa_bounds_elided >= 3,
+        "expected >= 3 Z3-proven bounds checks elided, got {}",
+        opt_stats.ssa_bounds_elided
+    );
+
+    // Inspect each proven function body to verify zero OOB panics!
+    for fname in ["sum_u64_proven", "copy_f64_proven", "consume_owned"] {
+        let sig = format!("@axiom_fn_{fname}(");
+        let start = ir.find(&sig).expect("proven fn in IR");
+        let rest = &ir[start..];
+        let end = rest.find("\n}\n").unwrap_or(rest.len());
+        let fn_ir = &rest[..end];
+        assert!(
+            !fn_ir.contains("@__axiom_panic_oob"),
+            "proven fn {fname} still had OOB panic:\n{fn_ir}"
+        );
+        assert!(
+            !fn_ir.contains("@axiom_vec_get(") && !fn_ir.contains("@axiom_vec_set("),
+            "proven fn {fname} still had checked vec call:\n{fn_ir}"
+        );
+    }
+
+    // Expected: sum(0..16 of i*3) = 3 * 120 = 360; copied = 8; fsum_ok = 1000; first = 77 => 1445
+    let expected: u64 = 360 + 8 + 1000 + 77;
+
+    // 3. Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp
+            .call_fn("main", &mut [])
+            .expect("interp b1")
+            .as_i128()
+            .unwrap() as u64,
+        expected
+    );
+
+    // 4. ARM64 JIT with proofs
+    let jit = axiom::codegen_arm64::jit_run_arm64_with_proofs(&m, &proven).expect("jit b1");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    // 5. x86_64 JIT codegen with proofs
+    let _x64 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&m, &proven)
+        .expect("x86_64 jit b1");
+
+    // 6. LLVM Native execution
+    let out_bin = std::env::temp_dir().join("axiom_wave7_b1_llvm");
+    let built = compile_to_native(&m, &proven, &out_bin, false).expect("llvm b1");
+    let out = Command::new(&built.bin_path).output().expect("exec b1");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {expected}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&exp_line),
+        "expected {exp_line}, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn wave7_b2_soa_neon_sse2_vec_map2_axpy_and_full_ssa_regalloc() {
+    let src = r#"module wave7_b2_simd
+struct Particle {
+    x: f64,
+    vx: f64,
+}
+
+fn vec_add_u64(mut out: Vec, a: Vec, b: Vec, n: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < n {
+        out.set(i, a.get(i) + b.get(i));
+        i = i + 1;
+    }
+    out.sum()
+}
+
+fn vec_xor_u64(mut out: Vec, a: Vec, b: Vec, n: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < n {
+        out.set(i, a.get(i) ^ b.get(i));
+        i = i + 1;
+    }
+    out.sum()
+}
+
+fn axpy_f64(mut y: Vec<f64>, x: Vec<f64>, dt: f64, n: u64) -> f64 {
+    let mut i: u64 = 0;
+    while i < n {
+        y.set(i, y.get(i) + x.get(i) * dt);
+        i = i + 1;
+    }
+    y.sum()
+}
+
+fn main() -> u64 {
+    // Non-multiple-of-4 length exercises BOTH 4x64-bit NEON/SSE2 vector body AND 3-elem scalar tail!
+    let n: u64 = 1003;
+    let mut a: Vec = Vec.new();
+    let mut b: Vec = Vec.new();
+    let mut out_add: Vec = Vec.new();
+    let mut out_xor: Vec = Vec.new();
+    let mut i: u64 = 0;
+    while i < n {
+        a.push(i + 1);
+        b.push(i * 2 + 3);
+        out_add.push(0);
+        out_xor.push(0);
+        i = i + 1;
+    }
+    let s_add: u64 = vec_add_u64(mut out_add, a, b, n);
+    let s_xor: u64 = vec_xor_u64(mut out_xor, a, b, n);
+
+    // Direct Vec<f64> AXPY + SoA Vec<Particle> position integration
+    let mut y: Vec<f64> = Vec<f64>.new();
+    let mut x: Vec<f64> = Vec<f64>.new();
+    let mut pts: Vec<Particle> = Vec<Particle>.new();
+    let mut j: u64 = 0;
+    while j < n {
+        y.push(1.0);
+        x.push(2.0);
+        pts.push(Particle { x: 1.0, vx: 2.0 });
+        j = j + 1;
+    }
+    let ax_sum: f64 = axpy_f64(mut y, x, 0.5, n);
+    // Each element becomes 1.0 + 2.0 * 0.5 = 2.0 => exact sum = 2006.0
+    let ax_ok: u64 = if ax_sum > 2005.999 && ax_sum < 2006.001 { 100000 } else { 0 };
+    let mut psum: f64 = 0.0;
+    for p in pts {
+        psum = psum + p.x + p.vx * 0.5;
+    }
+    let soa_ok: u64 = if psum > 2005.999 && psum < 2006.001 { 200000 } else { 0 };
+
+    s_add + s_xor + ax_ok + soa_ok
+}
+"#;
+    let m = parse_module(src).expect("parse wave7_b2");
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "b2 check errors: {:?}", chk.diagnostics);
+
+    // 1. Interpreter reference
+    let mut interp = Interpreter::new(&m, 1);
+    interp.world.max_steps = 500_000;
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp b2")
+        .as_i128()
+        .unwrap() as u64;
+    assert!(
+        expected >= 300_000,
+        "expected both ax_ok and soa_ok flags set, got {expected}"
+    );
+
+    // 2. ARM64 Native JIT (must auto-vectorize VecMap2 + VecAxpy with NEON!)
+    let jit = jit_run_native(&m).expect("jit b2");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+    assert!(
+        jit.simd_loops_vectorized >= 3,
+        "expected >= 3 NEON vectorized loops (VecMap2 add/xor + VecAxpy), got {}",
+        jit.simd_loops_vectorized
+    );
+
+    // 3. x86_64 Native JIT codegen (must auto-vectorize VecMap2 + VecAxpy with SSE2!)
+    let x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit b2");
+    assert!(
+        x64.simd_loops_vectorized >= 3,
+        "expected >= 3 SSE2 vectorized loops on x86_64, got {}",
+        x64.simd_loops_vectorized
+    );
+
+    // 4. LLVM Native executable matches bit-for-bit
+    let out_bin = std::env::temp_dir().join("axiom_wave7_b2_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm b2");
+    let out = Command::new(&built.bin_path).output().expect("exec b2");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {expected}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&exp_line),
+        "expected {exp_line}, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn wave7_b3_option_result_owned_drop_glue_and_destructuring_move() {
+    let src = r#"module wave7_b3_enum_drop
+struct ErrPayload { code: u64, log: Vec }
+
+fn make_opt_vec(ok: bool) -> Option<Vec> {
+    if !ok {
+        return Option<Vec>.None {};
+    }
+    let mut v: Vec = Vec.new();
+    v.push(10);
+    v.push(20);
+    Option<Vec>.Some { value: v }
+}
+
+fn make_res_vec(ok: bool) -> Result<Vec, ErrPayload> {
+    if !ok {
+        let mut l: Vec = Vec.new();
+        l.push(99);
+        return Result<Vec, ErrPayload>.Err { error: ErrPayload { code: 7, log: l } };
+    }
+    let mut v: Vec = Vec.new();
+    v.push(30);
+    v.push(40);
+    Result<Vec, ErrPayload>.Ok { value: v }
+}
+
+fn make_opt_bytes(ok: bool) -> Option<Bytes> {
+    if !ok {
+        return Option<Bytes>.None {};
+    }
+    Option<Bytes>.Some { value: Bytes.from_str("hello") }
+}
+
+fn try_chain_owned(ok: bool) -> Result<u64, ErrPayload> {
+    let v: Vec = make_res_vec(ok)?;
+    Result<u64, ErrPayload>.Ok { value: v.sum() }
+}
+
+fn drop_unused_enums() -> u64 {
+    let _unused_opt: Option<Vec> = make_opt_vec(true);
+    let _unused_bytes: Option<Bytes> = make_opt_bytes(true);
+    let _unused_none: Option<Vec> = make_opt_vec(false);
+    1
+}
+
+fn extract_from_owned_match() -> u64 {
+    let opt_local: Option<Vec> = make_opt_vec(true);
+    let v1: Vec = match opt_local {
+        Option<Vec>.Some(s) => s.value,
+        Option<Vec>.None => Vec.new(),
+    };
+    let b1: Bytes = match make_opt_bytes(true) {
+        Option<Bytes>.Some(s) => s.value,
+        Option<Bytes>.None => Bytes.new(),
+    };
+    v1.sum() + b1.len()
+}
+
+fn run_all() -> u64 {
+    let d1: u64 = drop_unused_enums();
+    let m1: u64 = extract_from_owned_match();
+    let r_ok: Result<u64, ErrPayload> = try_chain_owned(true);
+    let v_ok: u64 = match r_ok {
+        Result<u64, ErrPayload>.Ok(o) => o.value,
+        Result<u64, ErrPayload>.Err(e) => e.error.code,
+    };
+    let r_err: Result<u64, ErrPayload> = try_chain_owned(false);
+    let v_err: u64 = match r_err {
+        Result<u64, ErrPayload>.Ok(o) => o.value,
+        Result<u64, ErrPayload>.Err(e) => e.error.code,
+    };
+    d1 + m1 + v_ok + v_err
+}
+
+fn main() -> u64 {
+    let base_live: u64 = Mem.live_allocs();
+    let ans: u64 = run_all();
+    let leaked: u64 = Mem.live_allocs() - base_live;
+    let leak_ok: u64 = if leaked == 0 { 1000 } else { 0 };
+    ans + leak_ok
+}
+"#;
+    let m = parse_module(src).expect("parse wave7_b3");
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "b3 check errors: {:?}", chk.diagnostics);
+
+    // Expected: d1(1) + m1(30 + 5) + v_ok(70) + v_err(7) + leak_ok(1000) = 1113
+    let expected: u64 = 1 + 35 + 70 + 7 + 1000;
+
+    // 1. Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp
+            .call_fn("main", &mut [])
+            .expect("interp b3")
+            .as_i128()
+            .unwrap() as u64,
+        expected
+    );
+
+    // 2. ARM64 Native JIT (0 leaks verified by `Mem.live_allocs()`!)
+    let jit = jit_run_native(&m).expect("jit b3");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    // 3. x86_64 Native JIT codegen
+    let _x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit b3");
+
+    // 4. LLVM Native executable (0 leaks!)
+    let out_bin = std::env::temp_dir().join("axiom_wave7_b3_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm b3");
+    assert!(
+        built.llvm_ir.contains("__ax_drop_glue_Option__Vec"),
+        "expected synthesized recursive enum drop glue in LLVM IR"
+    );
+    let out = Command::new(&built.bin_path).output().expect("exec b3");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {expected}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&exp_line),
+        "expected {exp_line}, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 5. Verify exact ErrGuard Drop count on `?` Err propagation across Interpreter + LLVM Native
+    let guard_src = r#"module wave7_b3_guard_count
+struct ErrGuard { code: u64 }
+impl Drop for ErrGuard {
+    fn drop(self) -> unit uses { Out } { Out.str("E"); }
+}
+fn fail_owned() -> Result<Vec, ErrGuard> {
+    Result<Vec, ErrGuard>.Err { error: ErrGuard { code: 9 } }
+}
+fn prop() -> Result<u64, ErrGuard> {
+    let v: Vec = fail_owned()?;
+    Result<u64, ErrGuard>.Ok { value: v.len() }
+}
+fn run_once() -> u64 uses { Out } {
+    let r: Result<u64, ErrGuard> = prop();
+    match r {
+        Result<u64, ErrGuard>.Ok(o) => o.value,
+        Result<u64, ErrGuard>.Err(e) => e.error.code,
+    }
+}
+fn main() -> u64 uses { Out } {
+    Out.reset();
+    let c1: u64 = run_once();
+    let c2: u64 = run_once();
+    c1 + c2 + Out.len() * 100
+}
+"#;
+    let gm = parse_module(guard_src).expect("parse b3 guard");
+    assert!(!axiom::check::check_module(&gm).has_errors());
+    // 2 calls => 2 ErrGuards dropped => 9 + 9 + 200 = 218 (0 double-drops, 0 leaks!)
+    let mut gi = Interpreter::new(&gm, 1);
+    assert_eq!(
+        gi.call_fn("main", &mut [])
+            .expect("interp b3 guard")
+            .as_i128()
+            .unwrap() as u64,
+        218
+    );
+    let gbin = std::env::temp_dir().join("axiom_wave7_b3_guard_llvm");
+    let gbuilt = compile_to_native(&gm, &BTreeSet::new(), &gbin, false).expect("llvm b3 guard");
+    let gout = Command::new(&gbuilt.bin_path)
+        .output()
+        .expect("exec b3 guard");
+    assert!(gout.status.success());
+    assert!(String::from_utf8_lossy(&gout.stdout).contains("[Axiom Native] 218"));
+    let _ = std::fs::remove_file(&gbuilt.bin_path);
+
+    // 6. Negative Tier 0 ownership checks:
+    //    - moving owned field out of BORROWED `Option<Vec>` via `match` -> MVS_MOVE_FROM_BORROW
+    //    - `?` on BORROWED `Option<Vec>` -> MVS_MOVE_FROM_BORROW
+    //    - use-after-move of owned `Option<Vec>` after destructuring match -> AFFINE_USE_AFTER_MOVE
+    let borrow_match = r#"module b3_bad_borrow_match
+fn f(opt: Option<Vec>) -> Vec {
+    match opt {
+        Option<Vec>.Some(s) => s.value,
+        Option<Vec>.None => Vec.new(),
+    }
+}
+"#;
+    let bm = parse_module(borrow_match).unwrap();
+    let bchk = axiom::check::check_module(&bm);
+    assert!(
+        bchk.diagnostics
+            .iter()
+            .any(|d| d.code == "MVS_MOVE_FROM_BORROW"),
+        "expected MVS_MOVE_FROM_BORROW on borrowed match move, got: {:?}",
+        bchk.diagnostics
+    );
+
+    let borrow_try = r#"module b3_bad_borrow_try
+fn f(opt: Option<Vec>) -> Option<u64> {
+    let v: Vec = opt?;
+    Option<u64>.Some { value: v.len() }
+}
+"#;
+    let bt = parse_module(borrow_try).unwrap();
+    let btchk = axiom::check::check_module(&bt);
+    assert!(
+        btchk
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MVS_MOVE_FROM_BORROW"),
+        "expected MVS_MOVE_FROM_BORROW on borrowed `?` move, got: {:?}",
+        btchk.diagnostics
+    );
+
+    let uam = r#"module b3_bad_uam
+fn f() -> u64 {
+    let opt: Option<Vec> = Option<Vec>.Some { value: Vec.new() };
+    let v: Vec = match opt {
+        Option<Vec>.Some(s) => s.value,
+        Option<Vec>.None => Vec.new(),
+    };
+    let _again: Option<Vec> = opt;
+    v.len()
+}
+"#;
+    let um = parse_module(uam).unwrap();
+    let uchk = axiom::check::check_module(&um);
+    assert!(
+        uchk.diagnostics
+            .iter()
+            .any(|d| d.code == "AFFINE_USE_AFTER_MOVE"),
+        "expected AFFINE_USE_AFTER_MOVE after destructuring move, got: {:?}",
+        uchk.diagnostics
+    );
+}
+
+#[test]
+fn wave7_b4_compact_numeric_types_and_packed_vec_u8_f32() {
+    let src = r#"module wave7_b4_compact
+struct Pixel {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+fn add_u8_safe(a: u8, b: u8) -> u8
+    requires { a + b <= 255 }
+{
+    a + b
+}
+
+fn clamp_i32_safe(x: i32) -> i32
+    requires { x >= -1000 && x <= 1000 }
+{
+    x + 50
+}
+
+fn sum_u8_proven(buf: Vec<u8>, n: u64) -> u64
+    requires { n <= buf.len() && n <= 1000 }
+{
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n
+        invariant { i <= n }
+        invariant { acc <= i * 255 }
+        decreases { n - i }
+    {
+        acc = acc + buf.get(i);
+        i = i + 1;
+    }
+    acc
+}
+
+fn scale_f32_proven(mut buf: Vec<f32>, n: u64) -> u64
+    requires { n <= buf.len() }
+{
+    let mut i: u64 = 0;
+    while i < n
+        invariant { i <= n }
+        invariant { n <= buf.len() }
+        decreases { n - i }
+    {
+        let x: f32 = buf.get(i);
+        buf.set(i, x * 2.0);
+        i = i + 1;
+    }
+    n
+}
+
+fn work() -> u64 {
+    let bsum: u8 = add_u8_safe(100, 120);
+    let _c32: i32 = clamp_i32_safe(-25);
+
+    // Truly packed Vec<u8> (1 byte/elem) vs Vec<f32> (4 bytes/elem) vs Vec (8 bytes/elem)
+    let mut v8: Vec<u8> = Vec<u8>.new();
+    let mut vf: Vec<f32> = Vec<f32>.new();
+    let mut v64: Vec = Vec.new();
+    let mut i: u64 = 0;
+    while i < 100 {
+        v8.push(i);
+        vf.push(0.5);
+        v64.push(i);
+        i = i + 1;
+    }
+    // Check true u8 wrap/truncation on push(300) => 44
+    v8.push(300);
+    let popped_u8: u64 = v8.pop();
+
+    // Check true IEEE-754 f32 precision rounding (1.0/3.0 as f32 != 1.0/3.0 as f64!)
+    let mut vf_prec: Vec<f32> = Vec<f32>.new();
+    vf_prec.push(1.0 / 3.0);
+    let f32_val: f64 = vf_prec.get(0);
+    let diff: f64 = f32_val - (1.0 / 3.0);
+    let abs_diff: f64 = if diff < 0.0 { 0.0 - diff } else { diff };
+    // f32 rounding error for 1/3 is ~9.93e-9 (strictly > 1e-10 and < 1e-7)
+    let f32_real: u64 = if abs_diff > 0.0000000001 && abs_diff < 0.0000001 { 1 } else { 0 };
+
+    // Memory footprint checks: 100 bytes vs 400 bytes vs 800 bytes (8x / 2x reduction!)
+    let bytes_ok: u64 = if v8.bytes() == 100 && vf.bytes() == 400 && v64.bytes() == 800 {
+        1
+    } else {
+        0
+    };
+
+    let s8: u64 = sum_u8_proven(v8, 100);
+    let _scaled: u64 = scale_f32_proven(mut vf, 100);
+    // 100 * (0.5 * 2.0) = 100.0
+    let f32_sum_ok: u64 = if vf.sum() > 99.99 && vf.sum() < 100.01 { 1 } else { 0 };
+
+    // SoA Vec<Pixel> with packed u8 columns!
+    let mut img: Vec<Pixel> = Vec<Pixel>.new();
+    img.push(Pixel { r: 10, g: 20, b: 30 });
+    img.push(Pixel { r: 40, g: 50, b: 60 });
+    let mut pix_sum: u64 = 0;
+    for p in img {
+        pix_sum = pix_sum + p.r + p.g + p.b;
+    }
+
+    bsum + popped_u8 + s8 + pix_sum + f32_real * 10000 + bytes_ok * 20000 + f32_sum_ok * 40000
+}
+
+fn main() -> u64 {
+    let base: u64 = Mem.live_allocs();
+    let ans: u64 = work();
+    let leaked: u64 = Mem.live_allocs() - base;
+    let leak_ok: u64 = if leaked == 0 { 100000 } else { 0 };
+    ans + leak_ok
+}
+"#;
+    let m = parse_module(src).expect("parse wave7_b4");
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "b4 check errors: {:?}", chk.diagnostics);
+
+    // 1. Z3 SMT proves compact numeric refinement functions AND Vec<u8>/Vec<f32> bounds!
+    let smt = axiom::smt::verify_module(&m);
+    let mut proven = BTreeSet::new();
+    for fname in [
+        "add_u8_safe",
+        "clamp_i32_safe",
+        "sum_u8_proven",
+        "scale_f32_proven",
+    ] {
+        let fv = smt
+            .iter()
+            .find(|r| r.fn_name == fname)
+            .unwrap_or_else(|| panic!("missing SMT result for {fname}"));
+        assert_eq!(
+            fv.status,
+            axiom::smt::VerifyStatus::Proven,
+            "expected Z3 Proven for {fname}, got {:?}",
+            fv
+        );
+        proven.insert(fname.to_string());
+    }
+
+    // 2. Z3 SMT rejects out-of-range u8 / i32 arithmetic!
+    let bad_compact = r#"module wave7_b4_bad
+fn bad_u8(a: u8) -> u8 { a + 1 }
+fn bad_i32(x: i32) -> i32 { x + 1 }
+"#;
+    let bm = parse_module(bad_compact).expect("parse bad_compact");
+    assert!(!axiom::check::check_module(&bm).has_errors());
+    let bsmt = axiom::smt::verify_module(&bm);
+    for fname in ["bad_u8", "bad_i32"] {
+        let fv = bsmt.iter().find(|r| r.fn_name == fname).unwrap();
+        assert_eq!(
+            fv.status,
+            axiom::smt::VerifyStatus::ProofFailed,
+            "expected Z3 ProofFailed for {fname}, got {:?}",
+            fv
+        );
+    }
+
+    // 3. LLVM IR inlines packed `i8` and `float` loads/stores for proven Vec<u8> & Vec<f32>!
+    let (ir, _elided, _guarded, _tables, opt_stats, _metal) =
+        axiom::codegen_llvm::emit_llvm_ir_full(&m, &proven).expect("llvm ir b4");
+    assert!(
+        ir.contains("getelementptr inbounds i8,") && ir.contains("load i8,"),
+        "expected inline packed i8 GEP/load for proven Vec<u8>"
+    );
+    assert!(
+        ir.contains("getelementptr inbounds float,")
+            && ir.contains("load float,")
+            && ir.contains("fptrunc double "),
+        "expected inline packed float GEP/load/fptrunc for proven Vec<f32>"
+    );
+    assert!(
+        opt_stats.ssa_bounds_elided >= 3,
+        "expected >= 3 Z3-proven bounds elisions on Vec<u8>/Vec<f32>, got {}",
+        opt_stats.ssa_bounds_elided
+    );
+
+    // Expected: bsum(220) + popped_u8(44) + s8(4950) + pix_sum(210) + 10000 + 20000 + 40000 + 100000
+    let expected: u64 = 220 + 44 + 4950 + 210 + 70_000 + 100_000;
+
+    // 4. Interpreter
+    let mut interp = Interpreter::new(&m, 1);
+    assert_eq!(
+        interp
+            .call_fn("main", &mut [])
+            .expect("interp b4")
+            .as_i128()
+            .unwrap() as u64,
+        expected
+    );
+
+    // 5. ARM64 Native JIT (with proofs, 0 leaks!)
+    let jit = axiom::codegen_arm64::jit_run_arm64_with_proofs(&m, &proven).expect("jit b4");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    // 6. x86_64 Native JIT codegen (with proofs!)
+    let _x64 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&m, &proven)
+        .expect("x86_64 jit b4");
+
+    // 7. LLVM Native executable (0 leaks!)
+    let out_bin = std::env::temp_dir().join("axiom_wave7_b4_llvm");
+    let built = compile_to_native(&m, &proven, &out_bin, false).expect("llvm b4");
+    let out = Command::new(&built.bin_path).output().expect("exec b4");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {expected}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&exp_line),
+        "expected {exp_line}, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}

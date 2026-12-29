@@ -465,6 +465,7 @@ struct Arm64Emitter {
     jit_rt_patches: Vec<(usize, String)>,
     reg_cache: crate::backend::layout::FullSsaRegCache,
     ssa_opt_stats: OptStats,
+    proven_fns: BTreeSet<String>,
 }
 
 impl Arm64Emitter {
@@ -510,6 +511,7 @@ impl Arm64Emitter {
                 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
             ]),
             ssa_opt_stats: OptStats::default(),
+            proven_fns: BTreeSet::new(),
         })
     }
 
@@ -751,6 +753,7 @@ impl Arm64Emitter {
                 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
             ]),
             ssa_opt_stats: OptStats::default(),
+            proven_fns: BTreeSet::new(),
         }
     }
 
@@ -848,7 +851,10 @@ impl Arm64Emitter {
         let mut slots: Vec<Slot<'_>> = Vec::with_capacity(eligible.len());
         let mut misses: Vec<(&FnDef, &Digest)> = Vec::new();
         for (f, key) in eligible {
-            if f.memo || crate::backend::layout::fn_uses_outlined_workers(f) {
+            if f.memo
+                || self.proven_fns.contains(&f.name)
+                || crate::backend::layout::fn_uses_outlined_workers(f)
+            {
                 slots.push(Slot::Serial(f, key));
                 continue;
             }
@@ -1018,10 +1024,14 @@ impl Arm64Emitter {
             None
         };
 
-        // Look up before lowering: a hit skips all per-function work.
-        if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
-            self.append_cached(f_off, memo_idx, hit);
-            return Ok(());
+        let is_proven = self.proven_fns.contains(&f.name);
+        // Look up before lowering: a hit skips all per-function work (skip disk cache for
+        // proof-guided elided builds so unverified callers cannot inherit unchecked code).
+        if !is_proven {
+            if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
+                self.append_cached(f_off, memo_idx, hit);
+                return Ok(());
+            }
         }
 
         self.emit_function_uncached(f, lowering, key, memo_idx)
@@ -1035,6 +1045,7 @@ impl Arm64Emitter {
         memo_idx: Option<usize>,
     ) -> Result<(), String> {
         let f_off = self.words.len();
+        let is_proven = self.proven_fns.contains(&f.name);
 
         // Fast-path BEFORE `lower_full`: when `f` has no memo, no self-recursion, and no SIMD
         // reduction candidate, try SSA-Direct immediately and skip `lower_full` completely!
@@ -1044,11 +1055,12 @@ impl Arm64Emitter {
             && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
         {
             tried_direct = true;
-            if let Some(ssa_fn) = lowering.for_codegen(f) {
+            if let Some(ssa_fn) = lowering.for_codegen_with_proof(f, is_proven) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
                 if let Some(ssa_code) = emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode) {
                     let used_jit_rt = ssa_code.uses_jit_rt;
-                    let use_fn_cache = !self.jit_mode || !ssa_uses_jit_trampoline(&ssa_fn);
+                    let use_fn_cache =
+                        !is_proven && (!self.jit_mode || !ssa_uses_jit_trampoline(&ssa_fn));
                     let direct_in_one_mode =
                         is_direct_eligible(&ssa_fn, true) != is_direct_eligible(&ssa_fn, false);
                     let cache_mode = if ssa_is_mode_dependent(&ssa_fn) || direct_in_one_mode {
@@ -1093,10 +1105,11 @@ impl Arm64Emitter {
         }
 
         // Lower 100% of Axiom constructs into unified Middle-End SSA IR
-        let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut self.par_counter)?;
+        let (full_ssa, extra_workers) = lowering.lower_full(f, is_proven, &mut self.par_counter)?;
 
-        let use_fn_cache =
-            (!self.jit_mode || !ssa_uses_jit_trampoline(&full_ssa)) && extra_workers.is_empty();
+        let use_fn_cache = !is_proven
+            && (!self.jit_mode || !ssa_uses_jit_trampoline(&full_ssa))
+            && extra_workers.is_empty();
 
         // Fast-path for SIMD-candidate functions that turned out not to vectorize
         let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode).is_empty();
@@ -1106,7 +1119,7 @@ impl Arm64Emitter {
             && !has_simd
             && extra_workers.is_empty()
         {
-            lowering.for_codegen(f)
+            lowering.for_codegen_with_proof(f, is_proven)
         } else {
             None
         };
@@ -1590,6 +1603,15 @@ pub struct Arm64JitCompiled {
 /// Compile an Axiom module into raw in-memory AArch64 machine code with C-ABI entry stub
 /// (`STP X29, X30; BL main; LDP X29, X30; RET`), ready for zero-disk `MAP_JIT` execution.
 pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, String> {
+    compile_to_arm64_jit_words_with_proofs(module, &BTreeSet::new())
+}
+
+/// Proof-Guided ARM64 JIT compiler: functions in `proven_fns` have Z3-proven bounds & overflow
+/// checks elided across SSA-Direct, Full-SSA, and NEON SIMD loops.
+pub fn compile_to_arm64_jit_words_with_proofs(
+    module: &Module,
+    proven_fns: &BTreeSet<String>,
+) -> Result<Arm64JitCompiled, String> {
     let t0 = Instant::now();
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
@@ -1599,6 +1621,7 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
 
     let mut emitter = Arm64Emitter::new(&m)?;
     emitter.jit_mode = true;
+    emitter.proven_fns = proven_fns.clone();
     let main_fn = m
         .items
         .iter()
@@ -1643,6 +1666,15 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
 /// ZERO disk I/O, ZERO Mach-O packaging, ZERO SHA-256 signing, ZERO `fork`/`execve`!
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
+    jit_run_arm64_with_proofs(module, &BTreeSet::new())
+}
+
+/// Proof-Guided in-process Apple Silicon `MAP_JIT` execution with Z3-proven bounds & overflow elision.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn jit_run_arm64_with_proofs(
+    module: &Module,
+    proven_fns: &BTreeSet<String>,
+) -> Result<Arm64JitResult, String> {
     use std::ffi::c_void;
 
     const PROT_READ: i32 = 1;
@@ -1667,7 +1699,7 @@ pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
     }
 
     let t_total = Instant::now();
-    let mut compiled = compile_to_arm64_jit_words(module)?;
+    let mut compiled = compile_to_arm64_jit_words_with_proofs(module, proven_fns)?;
     let code_bytes = compiled.words.len() * 4;
     let page_sz = 16384usize;
     let code_map_sz = code_bytes.max(16).div_ceil(page_sz) * page_sz;
@@ -1781,7 +1813,15 @@ pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
 /// Non-Apple-Silicon fallback: validates JIT AArch64 compilation cleanly and explains platform requirement.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
-    let _compiled = compile_to_arm64_jit_words(module)?;
+    jit_run_arm64_with_proofs(module, &BTreeSet::new())
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub fn jit_run_arm64_with_proofs(
+    module: &Module,
+    proven_fns: &BTreeSet<String>,
+) -> Result<Arm64JitResult, String> {
+    let _compiled = compile_to_arm64_jit_words_with_proofs(module, proven_fns)?;
     Err(
         "in-process ARM64 MAP_JIT execution requires Apple Silicon macOS (aarch64-apple-darwin)"
             .into(),

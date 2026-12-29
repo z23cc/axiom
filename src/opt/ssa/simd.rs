@@ -7,18 +7,59 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VecSimdOp {
+    Add,
+    Sub,
+    Mul,
+    BitXor,
+    BitAnd,
+    BitOr,
+}
+
 #[derive(Debug, Clone)]
 pub enum SsaSimdKind {
-    /// Direct contiguous `AxVec` memory streaming (`LDP Q2, Q3` / `MOVDQU XMM2/XMM3`).
+    /// Direct contiguous `AxVec` memory streaming reduction (`LDP Q2, Q3` / `MOVDQU XMM2/XMM3`).
     VecStream {
         vec_val: ValueId,
         vec_slot: Option<ValueId>,
         checked: bool,
     },
-    /// 4x-unrolled pure scalar lane compute (`lane_insts` are indices into `body_bb.insts`).
+    /// 4x-unrolled pure scalar lane reduction (`lane_insts` are indices into `body_bb.insts`).
     PureCompute {
         lane_insts: Vec<usize>,
         rhs_val: ValueId,
+    },
+    /// Element-wise vector writeback: `for i in start..end { dst[i] = a[i] op b[i]; }`
+    /// (128-bit NEON/SSE2, 4x 64-bit elements/iter; strict IEEE-754 exact for `f64`).
+    VecMap2 {
+        dst_vec: ValueId,
+        dst_slot: Option<ValueId>,
+        a_vec: ValueId,
+        a_slot: Option<ValueId>,
+        b_vec: ValueId,
+        b_slot: Option<ValueId>,
+        op: VecSimdOp,
+        is_f64: bool,
+        checked_dst: bool,
+        checked_a: bool,
+        checked_b: bool,
+    },
+    /// SoA / AXPY fused element-wise stream: `for i in start..end { dst[i] = y[i] +/- x[i] * s; }`
+    /// Directly vectorizes `Vec<Struct>` SoA column updates like `pts[i].x = pts[i].x + pts[i].vx * dt`!
+    VecAxpy {
+        dst_vec: ValueId,
+        dst_slot: Option<ValueId>,
+        y_vec: ValueId,
+        y_slot: Option<ValueId>,
+        x_vec: ValueId,
+        x_slot: Option<ValueId>,
+        scalar_val: ValueId,
+        scalar_slot: Option<ValueId>,
+        is_sub: bool,
+        checked_dst: bool,
+        checked_y: bool,
+        checked_x: bool,
     },
 }
 
@@ -76,10 +117,14 @@ fn block_may_have_simd_loop(blk: &Block) -> bool {
 }
 
 fn is_straight_line_accum_body(body: &Block) -> bool {
-    let mut assigns = 0usize;
+    let mut writes = 0usize;
     for st in &body.stmts {
         match st {
-            Stmt::Assign { .. } => assigns += 1,
+            Stmt::Assign { .. } => writes += 1,
+            Stmt::ExprStmt {
+                expr: Expr::MethodCall { method, .. },
+                ..
+            } if matches!(method.as_str(), "set" | "set_unchecked") => writes += 1,
             Stmt::Let { .. } | Stmt::ExprStmt { .. } => {}
             Stmt::If { .. }
             | Stmt::While { .. }
@@ -93,7 +138,7 @@ fn is_straight_line_accum_body(body: &Block) -> bool {
             | Stmt::Fail { .. } => return false,
         }
     }
-    assigns >= 1
+    writes >= 1
 }
 
 /// Fast O(AST) check for direct self-recursion (`callee == f.name`).
@@ -297,11 +342,36 @@ fn match_simd_loop(
         return None;
     }
 
-    // Body prefix before IV increment must end with `Store(acc_slot, acc_new)` and have no other stores.
+    // Body prefix before IV increment:
+    //   Case C (JIT): Element-wise vector writeback (`VecMap2` / `VecAxpy` / SoA column loops)
+    //   Case A/B: Scalar or `VecStream` reduction ending with `Store(acc_slot, acc_new)`
     let prefix = &bblk.insts[..inc_start];
     if prefix.len() < 3 {
         return None;
     }
+
+    // Map ValueId -> index within `prefix`
+    let mut def_idx: HashMap<ValueId, usize> = HashMap::with_capacity(prefix.len());
+    for (idx, inst) in prefix.iter().enumerate() {
+        def_idx.insert(inst.id, idx);
+    }
+
+    if jit_mode {
+        if let Some(kind) = try_match_vec_writeback(prefix, &def_idx, iv_slot, alloca_ids) {
+            return Some(SsaSimdLoop {
+                cond_bb,
+                body_bb,
+                end_bb,
+                iv_slot,
+                end_val,
+                acc_slot: iv_slot,
+                rop: 0,
+                signed,
+                kind,
+            });
+        }
+    }
+
     let store_idx = prefix.len() - 1;
     let SsaOp::Store {
         ptr: acc_slot,
@@ -318,12 +388,6 @@ fn match_simd_loop(
         .any(|i| matches!(i.op, SsaOp::Store { .. }))
     {
         return None;
-    }
-
-    // Map ValueId -> index within `prefix`
-    let mut def_idx: HashMap<ValueId, usize> = HashMap::with_capacity(prefix.len());
-    for (idx, inst) in prefix.iter().enumerate() {
-        def_idx.insert(inst.id, idx);
     }
 
     let mut acc_new_idx = *def_idx.get(&acc_new)?;
@@ -550,11 +614,14 @@ fn try_match_vec_stream(
         }
     }
 
-    // `vec_val` must either be defined outside `body_bb` or be a load from an invariant slot.
+    // `vec_val` must either be defined outside `body_bb` or be a load from an invariant slot
+    // (either a local `Alloca` or an indirect `mut` parameter pointer).
     let vec_slot = if let Some(&vidx) = def_idx.get(&vec_val) {
         match &prefix[vidx].op {
             SsaOp::Load { ptr, .. }
-                if *ptr != iv_slot && *ptr != acc_slot && alloca_ids.contains(ptr) =>
+                if *ptr != iv_slot
+                    && *ptr != acc_slot
+                    && (alloca_ids.contains(ptr) || !def_idx.contains_key(ptr)) =>
             {
                 used.insert(vidx);
                 Some(*ptr)
@@ -575,4 +642,266 @@ fn try_match_vec_stream(
         vec_slot,
         checked: !unchecked,
     })
+}
+
+/// Match element-wise vector writeback loops (`VecMap2` and SoA `VecAxpy`):
+///   - `for i in start..end { dst[i] = a[i] op b[i]; }`
+///   - `for i in start..end { dst[i] = y[i] +/- x[i] * scalar; }`
+fn try_match_vec_writeback(
+    prefix: &[SsaInst],
+    def_idx: &HashMap<ValueId, usize>,
+    iv_slot: ValueId,
+    alloca_ids: &BTreeSet<ValueId>,
+) -> Option<SsaSimdKind> {
+    let set_idx = prefix.len() - 1;
+    let SsaOp::VecSet {
+        vec_val: dst_vec,
+        idx: dst_idx,
+        val: raw_set_val,
+        unchecked: dst_unchecked,
+        ..
+    } = prefix[set_idx].op
+    else {
+        return None;
+    };
+    // No other stores or VecSets in prefix.
+    if prefix[..set_idx]
+        .iter()
+        .any(|i| matches!(i.op, SsaOp::Store { .. } | SsaOp::VecSet { .. }))
+    {
+        return None;
+    }
+
+    let mut used: BTreeSet<usize> = BTreeSet::new();
+    used.insert(set_idx);
+
+    let match_iv = |mut v: ValueId, used: &mut BTreeSet<usize>| -> Option<()> {
+        loop {
+            let &idx = def_idx.get(&v)?;
+            match &prefix[idx].op {
+                SsaOp::Coerce { val, .. } | SsaOp::Copy(val) => {
+                    used.insert(idx);
+                    v = *val;
+                }
+                SsaOp::Load { ptr, .. } if *ptr == iv_slot => {
+                    used.insert(idx);
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    };
+
+    let match_invariant_handle =
+        |v: ValueId, used: &mut BTreeSet<usize>| -> Option<(ValueId, Option<ValueId>)> {
+            if let Some(&vidx) = def_idx.get(&v) {
+                match &prefix[vidx].op {
+                    SsaOp::Load { ptr, .. }
+                        if *ptr != iv_slot
+                            && (alloca_ids.contains(ptr) || !def_idx.contains_key(ptr)) =>
+                    {
+                        used.insert(vidx);
+                        Some((v, Some(*ptr)))
+                    }
+                    _ => None,
+                }
+            } else {
+                Some((v, None))
+            }
+        };
+
+    match_iv(dst_idx, &mut used)?;
+    let (dst_vec, dst_slot) = match_invariant_handle(dst_vec, &mut used)?;
+
+    // Peel BoxI64 / Coerce / Copy on `raw_set_val` to see whether this is `f64` or integer.
+    let mut expr_val = raw_set_val;
+    let mut is_f64 = false;
+    loop {
+        let &idx = def_idx.get(&expr_val)?;
+        match &prefix[idx].op {
+            SsaOp::Coerce { val, .. } | SsaOp::Copy(val) => {
+                used.insert(idx);
+                expr_val = *val;
+            }
+            SsaOp::BoxI64(val) => {
+                used.insert(idx);
+                if def_idx
+                    .get(val)
+                    .is_some_and(|&vi| prefix[vi].ty == SsaType::F64)
+                {
+                    is_f64 = true;
+                }
+                expr_val = *val;
+            }
+            _ => break,
+        }
+    }
+    let &top_idx = def_idx.get(&expr_val)?;
+    if prefix[top_idx].ty == SsaType::F64 {
+        is_f64 = true;
+    }
+    let SsaOp::BinOp {
+        op: top_op,
+        lhs: top_lhs,
+        rhs: top_rhs,
+    } = prefix[top_idx].op
+    else {
+        return None;
+    };
+    used.insert(top_idx);
+
+    let match_vec_get = |mut v: ValueId,
+                         expect_f64: bool,
+                         used: &mut BTreeSet<usize>|
+     -> Option<(ValueId, Option<ValueId>, bool)> {
+        let mut unboxed = false;
+        loop {
+            let &idx = def_idx.get(&v)?;
+            match &prefix[idx].op {
+                SsaOp::Coerce { val, .. } | SsaOp::Copy(val) => {
+                    used.insert(idx);
+                    v = *val;
+                }
+                SsaOp::UnboxI64 {
+                    val,
+                    to_ty: TypeExpr::F64,
+                } if expect_f64 => {
+                    used.insert(idx);
+                    unboxed = true;
+                    v = *val;
+                }
+                _ => break,
+            }
+        }
+        if expect_f64 && !unboxed {
+            return None;
+        }
+        let &vg_idx = def_idx.get(&v)?;
+        let SsaOp::VecGet {
+            vec_val,
+            idx: elem_idx,
+            unchecked,
+            ..
+        } = prefix[vg_idx].op
+        else {
+            return None;
+        };
+        used.insert(vg_idx);
+        match_iv(elem_idx, used)?;
+        let (vh, vs) = match_invariant_handle(vec_val, used)?;
+        Some((vh, vs, !unchecked))
+    };
+
+    // Pattern 1: `VecMap2` (`dst[i] = a[i] op b[i]`)
+    let map_op = if is_f64 {
+        match top_op {
+            BinOp::Add => Some(VecSimdOp::Add),
+            BinOp::Sub => Some(VecSimdOp::Sub),
+            BinOp::Mul => Some(VecSimdOp::Mul),
+            _ => None,
+        }
+    } else {
+        match top_op {
+            BinOp::Add | BinOp::WrapAdd => Some(VecSimdOp::Add),
+            BinOp::Sub | BinOp::WrapSub => Some(VecSimdOp::Sub),
+            BinOp::BitXor => Some(VecSimdOp::BitXor),
+            BinOp::BitAnd => Some(VecSimdOp::BitAnd),
+            BinOp::BitOr => Some(VecSimdOp::BitOr),
+            _ => None,
+        }
+    };
+    if let Some(op) = map_op {
+        let mut u1 = used.clone();
+        if let (Some((a_vec, a_slot, checked_a)), Some((b_vec, b_slot, checked_b))) = (
+            match_vec_get(top_lhs, is_f64, &mut u1),
+            match_vec_get(top_rhs, is_f64, &mut u1),
+        ) {
+            if u1.len() == prefix.len() {
+                return Some(SsaSimdKind::VecMap2 {
+                    dst_vec,
+                    dst_slot,
+                    a_vec,
+                    a_slot,
+                    b_vec,
+                    b_slot,
+                    op,
+                    is_f64,
+                    checked_dst: !dst_unchecked,
+                    checked_a,
+                    checked_b,
+                });
+            }
+        }
+    }
+
+    // Pattern 2: `VecAxpy` (`dst[i] = y[i] +/- x[i] * scalar`, or `x[i] * scalar + y[i]`)
+    if is_f64 && matches!(top_op, BinOp::Add | BinOp::Sub) {
+        let is_sub = top_op == BinOp::Sub;
+        let candidates: &[(ValueId, ValueId)] = if is_sub {
+            &[(top_lhs, top_rhs)]
+        } else {
+            &[(top_lhs, top_rhs), (top_rhs, top_lhs)]
+        };
+        for &(y_cand, mul_cand) in candidates {
+            let mut u2 = used.clone();
+            let Some((y_vec, y_slot, checked_y)) = match_vec_get(y_cand, true, &mut u2) else {
+                continue;
+            };
+            let Some(&midx) = def_idx.get(&mul_cand) else {
+                continue;
+            };
+            let SsaOp::BinOp {
+                op: BinOp::Mul,
+                lhs: ml,
+                rhs: mr,
+            } = prefix[midx].op
+            else {
+                continue;
+            };
+            u2.insert(midx);
+            for (x_cand, s_cand) in [(ml, mr), (mr, ml)] {
+                let mut u3 = u2.clone();
+                let Some((x_vec, x_slot, checked_x)) = match_vec_get(x_cand, true, &mut u3) else {
+                    continue;
+                };
+                // Scalar must be loop-invariant (defined outside body_bb or loaded from invariant alloca).
+                let scalar_pair = if let Some(&sidx) = def_idx.get(&s_cand) {
+                    match &prefix[sidx].op {
+                        SsaOp::Load { ptr, ty }
+                            if *ptr != iv_slot
+                                && alloca_ids.contains(ptr)
+                                && matches!(ty, TypeExpr::F64) =>
+                        {
+                            u3.insert(sidx);
+                            Some((s_cand, Some(*ptr)))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    Some((s_cand, None))
+                };
+                let Some((scalar_val, scalar_slot)) = scalar_pair else {
+                    continue;
+                };
+                if u3.len() == prefix.len() {
+                    return Some(SsaSimdKind::VecAxpy {
+                        dst_vec,
+                        dst_slot,
+                        y_vec,
+                        y_slot,
+                        x_vec,
+                        x_slot,
+                        scalar_val,
+                        scalar_slot,
+                        is_sub,
+                        checked_dst: !dst_unchecked,
+                        checked_y,
+                        checked_x,
+                    });
+                }
+            }
+        }
+    }
+
+    None
 }

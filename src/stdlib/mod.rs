@@ -24,6 +24,7 @@ pub(crate) fn module_source(name: &str) -> Option<&'static str> {
         "std_kv" => Some(include_str!("std_kv.ax")),
         "std_tokenizer" => Some(include_str!("std_tokenizer.ax")),
         "std_result" => Some(include_str!("std_result.ax")),
+        "std_compact" => Some(include_str!("std_compact.ax")),
         _ => None,
     }
 }
@@ -65,6 +66,7 @@ fn parsed_stdlib_items(mod_name: &str) -> Option<&'static [Item]> {
             "std_kv",
             "std_tokenizer",
             "std_result",
+            "std_compact",
         ] {
             if let Some(src) = module_source(name) {
                 let mut std_mod = crate::parser::parse_module(src).unwrap_or_else(|e| {
@@ -89,6 +91,7 @@ pub fn link_referenced_stdlib(m: &mut Module) {
     let mut defined_structs = BTreeSet::new();
     let mut defined_typestates = BTreeSet::new();
     let mut defined_externs = BTreeSet::new();
+    let mut defined_aliases = BTreeSet::new();
     for item in &m.items {
         match item {
             Item::Struct(s) => {
@@ -100,7 +103,27 @@ pub fn link_referenced_stdlib(m: &mut Module) {
             Item::ExternFn(ef) => {
                 defined_externs.insert(ef.name.clone());
             }
+            Item::TypeAlias(ta) => {
+                defined_aliases.insert(ta.name.clone());
+            }
             _ => {}
+        }
+    }
+
+    // Selectively link built-in compact numeric refinement types (`u8`, `u16`, `u32`, `i32`, `f32`)
+    // without clobbering any user-defined alias of the same name.
+    if ["u8", "u16", "u32", "i32", "f32"]
+        .iter()
+        .any(|k| refs.contains(*k) && !defined_aliases.contains(*k))
+    {
+        if let Some(items) = parsed_stdlib_items("std_compact") {
+            for item in items {
+                if let Item::TypeAlias(ta) = item {
+                    if refs.contains(&ta.name) && defined_aliases.insert(ta.name.clone()) {
+                        m.items.push(item.clone());
+                    }
+                }
+            }
         }
     }
 

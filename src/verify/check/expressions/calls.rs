@@ -106,14 +106,73 @@ impl Checker {
                         }
                     }
                     self.mark_var_moved(&mut arm_env, vn, vspan.line);
-                } else if matches!(peeled_body, Expr::FieldAccess { .. }) {
-                    self.error(
-                        "DROP_ALIAS",
-                        &f.name,
-                        arm.body.span(),
-                        "cannot move an owned field out of its enclosing struct".into(),
-                        vec![],
-                    );
+                } else if let Expr::FieldAccess { expr: fbase, .. } = peeled_body {
+                    // Allow destructuring partial move out of an owned enum variant binding
+                    // (e.g. `match opt_vec { Option<Vec>.Some(s) => s.value, ... }`), transferring
+                    // ownership cleanly while marking a local scrutinee variable as moved!
+                    let variant_bind_name = match &arm.pattern {
+                        Pattern::Variant { bind: Some(b), .. } => Some(b.as_str()),
+                        _ => None,
+                    };
+                    let moving_from_variant_bind = variant_bind_name.is_some()
+                        && matches!(
+                            Self::peel_transparent_expr(fbase),
+                            Expr::Var(bv, _) if Some(bv.as_str()) == variant_bind_name
+                        );
+                    if moving_from_variant_bind {
+                        match Self::peel_transparent_expr(scrutinee) {
+                            Expr::Var(sv, sspan) => {
+                                if let Some(sinfo) = base_env.get(sv).cloned() {
+                                    if !sinfo.owned {
+                                        self.error(
+                                            "MVS_MOVE_FROM_BORROW",
+                                            &f.name,
+                                            *sspan,
+                                            format!(
+                                                "cannot move owned payload out of borrowed enum '{}' ({}); transfer ownership with `take`",
+                                                sv,
+                                                sinfo.ty.display()
+                                            ),
+                                            vec![format!(
+                                                "change parameter '{}' to `take {}: {}`",
+                                                sv,
+                                                sv,
+                                                sinfo.ty.display()
+                                            )],
+                                        );
+                                    }
+                                }
+                                self.mark_var_moved(&mut arm_env, sv, arm.body.span().line);
+                            }
+                            Expr::FieldAccess { .. } => {
+                                self.error(
+                                    "DROP_ALIAS",
+                                    &f.name,
+                                    arm.body.span(),
+                                    "cannot move an owned enum payload out of an enclosing struct field".into(),
+                                    vec![],
+                                );
+                            }
+                            _ if self.expr_may_borrow_handle(scrutinee, &base_env) => {
+                                self.error(
+                                    "MVS_MOVE_FROM_BORROW",
+                                    &f.name,
+                                    arm.body.span(),
+                                    "cannot move an owned payload out of a borrowed container element".into(),
+                                    vec![],
+                                );
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        self.error(
+                            "DROP_ALIAS",
+                            &f.name,
+                            arm.body.span(),
+                            "cannot move an owned field out of its enclosing struct".into(),
+                            vec![],
+                        );
+                    }
                 }
             }
             for (bid, line) in &self.moved_bindings {

@@ -1621,6 +1621,21 @@ impl Checker {
         needs
     }
 
+    fn enum_needs_drop(&self, name: &str, visiting: &mut BTreeSet<String>) -> bool {
+        if !visiting.insert(format!("E:{name}")) {
+            return false;
+        }
+        let needs = self.typestates.get(name).is_some_and(|ts| {
+            ts.variants.iter().any(|v| {
+                v.fields
+                    .iter()
+                    .any(|f| self.type_needs_drop_visiting(&f.ty, visiting))
+            })
+        });
+        visiting.remove(&format!("E:{name}"));
+        needs
+    }
+
     fn type_needs_drop_visiting(&self, ty: &TypeExpr, visiting: &mut BTreeSet<String>) -> bool {
         match self.resolve_alias(ty) {
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
@@ -1628,6 +1643,12 @@ impl Checker {
             }
             TypeExpr::Named(n) if self.structs.contains_key(n) => {
                 self.struct_needs_drop(n, visiting)
+            }
+            TypeExpr::Named(n) if self.typestates.contains_key(n) => {
+                self.enum_needs_drop(n, visiting)
+            }
+            TypeExpr::Typestate(n, _) if self.typestates.contains_key(n) => {
+                self.enum_needs_drop(n, visiting)
             }
             TypeExpr::Named(n) => {
                 self.impl_traits.contains(&(n.clone(), "Drop".into()))
@@ -1640,14 +1661,22 @@ impl Checker {
         }
     }
 
-    /// True if `ty` is a struct with an explicit `Drop` impl or transitively owns
-    /// any `Drop` / heap-handle field (requiring struct-level ownership discipline).
+    /// True if `ty` is a struct or enum with an explicit `Drop` impl or transitively owns
+    /// any `Drop` / heap-handle field (requiring value-level ownership discipline).
     pub(super) fn type_needs_drop(&self, ty: &TypeExpr) -> bool {
         match self.resolve_alias(ty) {
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.type_needs_drop(inner),
             TypeExpr::Named(n) if self.structs.contains_key(n) => {
                 let mut visiting = BTreeSet::new();
                 self.struct_needs_drop(n, &mut visiting)
+            }
+            TypeExpr::Named(n) if self.typestates.contains_key(n) => {
+                let mut visiting = BTreeSet::new();
+                self.enum_needs_drop(n, &mut visiting)
+            }
+            TypeExpr::Typestate(n, _) if self.typestates.contains_key(n) => {
+                let mut visiting = BTreeSet::new();
+                self.enum_needs_drop(n, &mut visiting)
             }
             other => self.custom_drop(other).is_some(),
         }
@@ -1675,6 +1704,26 @@ impl Checker {
                 if let Some(st) = self.structs.get(name) {
                     for field in &st.fields {
                         self.collect_drop_effects(&field.ty, out, visiting);
+                    }
+                }
+                if let Some(ts) = self.typestates.get(name) {
+                    for v in &ts.variants {
+                        for field in &v.fields {
+                            self.collect_drop_effects(&field.ty, out, visiting);
+                        }
+                    }
+                }
+                visiting.remove(name);
+            }
+            TypeExpr::Typestate(name, _) => {
+                if !visiting.insert(name.clone()) {
+                    return;
+                }
+                if let Some(ts) = self.typestates.get(name) {
+                    for v in &ts.variants {
+                        for field in &v.fields {
+                            self.collect_drop_effects(&field.ty, out, visiting);
+                        }
                     }
                 }
                 visiting.remove(name);
@@ -1714,6 +1763,7 @@ impl Checker {
                     || matches!(n.as_str(), "Vec" | "Map" | "StrMap" | "Channel" | "Tensor")
                     || self.type_needs_drop(resolved)
             }
+            resolved @ TypeExpr::Typestate(_, _) => self.type_needs_drop(resolved),
             _ => false,
         }
     }

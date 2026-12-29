@@ -176,11 +176,7 @@ impl X86Emitter {
                     {
                         self.cur_fn_used_abs_addr = true;
                         self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX (save end)
-                        if let Some(vs) = vec_slot {
-                            self.emit_load_rbp_neg_rax(layout.alloca_offs[vs]);
-                        } else {
-                            self.emit_load_val_word_rax(layout, *vec_val, 0);
-                        }
+                        self.emit_x86_load_vec_handle_rax(layout, *vec_val, *vec_slot);
                         self.emit(&[0x48, 0x3b, 0x48, 0x08]); // CMP RCX, [RAX + 8] (unsigned start < len)
                         self.emit(&[0x0f, 0x82]); // JB .check_end
                         let j_start_ok = self.code.len();
@@ -217,11 +213,7 @@ impl X86Emitter {
                 self.emit(&[0x49, 0x83, 0xe1, 0x03]); // AND R9, 3
 
                 // R11 = ((AxVec*)v)->data + start * 8
-                if let Some(vs) = vec_slot {
-                    self.emit_load_rbp_neg_rax(layout.alloca_offs[vs]);
-                } else {
-                    self.emit_load_val_word_rax(layout, *vec_val, 0);
-                }
+                self.emit_x86_load_vec_handle_rax(layout, *vec_val, *vec_slot);
                 self.emit(&[0x4c, 0x8b, 0x18]); // MOV R11, [RAX]
                 self.emit(&[0x4d, 0x8d, 0x1c, 0xcb]); // LEA R11, [R11 + RCX*8]
 
@@ -354,7 +346,339 @@ impl X86Emitter {
                 self.patch_rel32(j_done, done);
                 self.patch_rel32(j_rem_exit, done);
             }
+            SsaSimdKind::VecMap2 {
+                dst_vec,
+                dst_slot,
+                a_vec,
+                a_slot,
+                b_vec,
+                b_slot,
+                op,
+                is_f64,
+                checked_dst,
+                checked_a,
+                checked_b,
+            } => {
+                // RCX = start, RAX = end
+                self.emit_load_rbp_neg_rcx(iv_off);
+                self.emit_load_val_word_rax(layout, sl.end_val, 0);
+                self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
+                self.emit(&[0x0f, jcc_ge]);
+                let j_done = self.code.len();
+                self.emit_i32(0);
+
+                // Pre-loop hoisted bounds checks (preserves RCX = start, R8 = end)
+                self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX (save end)
+                if *checked_a {
+                    self.emit_x86_vec_range_check(layout, *a_vec, *a_slot);
+                }
+                if *checked_b {
+                    self.emit_x86_vec_range_check(layout, *b_vec, *b_slot);
+                }
+                if *checked_dst {
+                    self.emit_x86_vec_range_check(layout, *dst_vec, *dst_slot);
+                }
+                // Store final IV (`end`) once bounds checks pass
+                self.emit(&[0x4c, 0x89, 0xc0]); // MOV RAX, R8
+                self.emit_store_rbp_neg_rax(iv_off);
+
+                // R10 = (end - start) >> 2, R9 = (end - start) & 3
+                self.emit(&[0x48, 0x29, 0xc8]); // SUB RAX, RCX
+                self.emit(&[0x49, 0x89, 0xc2]); // MOV R10, RAX
+                self.emit(&[0x49, 0xc1, 0xea, 0x02]); // SHR R10, 2
+                self.emit(&[0x49, 0x89, 0xc1]); // MOV R9, RAX
+                self.emit(&[0x49, 0x83, 0xe1, 0x03]); // AND R9, 3
+
+                // RDI = a.data + start*8, RSI = b.data + start*8, R8 = dst.data + start*8
+                self.emit_x86_load_vec_handle_rax(layout, *a_vec, *a_slot);
+                self.emit(&[0x48, 0x8b, 0x38]); // MOV RDI, [RAX]
+                self.emit(&[0x48, 0x8d, 0x3c, 0xcf]); // LEA RDI, [RDI + RCX*8]
+                self.emit_x86_load_vec_handle_rax(layout, *b_vec, *b_slot);
+                self.emit(&[0x48, 0x8b, 0x30]); // MOV RSI, [RAX]
+                self.emit(&[0x48, 0x8d, 0x34, 0xce]); // LEA RSI, [RSI + RCX*8]
+                self.emit_x86_load_vec_handle_rax(layout, *dst_vec, *dst_slot);
+                self.emit(&[0x4c, 0x8b, 0x00]); // MOV R8, [RAX]
+                self.emit(&[0x4d, 0x8d, 0x04, 0xc8]); // LEA R8, [R8 + RCX*8]
+
+                self.emit(&[0x4d, 0x85, 0xd2]); // TEST R10, R10
+                self.emit(&[0x0f, 0x84]); // JZ skip_vec
+                let j_skip_vec = self.code.len();
+                self.emit_i32(0);
+
+                let vec_top = self.code.len();
+                self.emit(&[0xf3, 0x0f, 0x6f, 0x17]); // MOVDQU XMM2, [RDI]
+                self.emit(&[0xf3, 0x0f, 0x6f, 0x5f, 0x10]); // MOVDQU XMM3, [RDI+16]
+                self.emit(&[0xf3, 0x0f, 0x6f, 0x26]); // MOVDQU XMM4, [RSI]
+                self.emit(&[0xf3, 0x0f, 0x6f, 0x6e, 0x10]); // MOVDQU XMM5, [RSI+16]
+                match (*is_f64, *op) {
+                    (true, VecSimdOp::Add) => {
+                        self.emit(&[0x66, 0x0f, 0x58, 0xd4, 0x66, 0x0f, 0x58, 0xdd]);
+                    }
+                    (true, VecSimdOp::Sub) => {
+                        self.emit(&[0x66, 0x0f, 0x5c, 0xd4, 0x66, 0x0f, 0x5c, 0xdd]);
+                    }
+                    (true, VecSimdOp::Mul) => {
+                        self.emit(&[0x66, 0x0f, 0x59, 0xd4, 0x66, 0x0f, 0x59, 0xdd]);
+                    }
+                    (false, VecSimdOp::Add) => {
+                        self.emit(&[0x66, 0x0f, 0xd4, 0xd4, 0x66, 0x0f, 0xd4, 0xdd]);
+                    }
+                    (false, VecSimdOp::Sub) => {
+                        self.emit(&[0x66, 0x0f, 0xfb, 0xd4, 0x66, 0x0f, 0xfb, 0xdd]);
+                    }
+                    (false, VecSimdOp::BitXor) => {
+                        self.emit(&[0x66, 0x0f, 0xef, 0xd4, 0x66, 0x0f, 0xef, 0xdd]);
+                    }
+                    (false, VecSimdOp::BitAnd) => {
+                        self.emit(&[0x66, 0x0f, 0xdb, 0xd4, 0x66, 0x0f, 0xdb, 0xdd]);
+                    }
+                    (false, VecSimdOp::BitOr) => {
+                        self.emit(&[0x66, 0x0f, 0xeb, 0xd4, 0x66, 0x0f, 0xeb, 0xdd]);
+                    }
+                    _ => unreachable!(),
+                }
+                self.emit(&[0xf3, 0x41, 0x0f, 0x7f, 0x10]); // MOVDQU [R8], XMM2
+                self.emit(&[0xf3, 0x41, 0x0f, 0x7f, 0x58, 0x10]); // MOVDQU [R8+16], XMM3
+                self.emit(&[0x48, 0x83, 0xc7, 0x20]); // ADD RDI, 32
+                self.emit(&[0x48, 0x83, 0xc6, 0x20]); // ADD RSI, 32
+                self.emit(&[0x49, 0x83, 0xc0, 0x20]); // ADD R8, 32
+                self.emit(&[0x49, 0xff, 0xca]); // DEC R10
+                self.emit(&[0x0f, 0x85]); // JNZ vec_top
+                let j_back = self.code.len();
+                self.emit_i32(0);
+                self.patch_rel32(j_back, vec_top);
+
+                let skip_vec = self.code.len();
+                self.patch_rel32(j_skip_vec, skip_vec);
+
+                // Scalar remainder tail (0..3 elements)
+                self.emit(&[0x4d, 0x85, 0xc9]); // TEST R9, R9
+                self.emit(&[0x0f, 0x84]); // JZ done
+                let j_skip_rem = self.code.len();
+                self.emit_i32(0);
+
+                let rem_top = self.code.len();
+                if *is_f64 {
+                    self.emit(&[0xf2, 0x0f, 0x10, 0x17]); // MOVSD XMM2, [RDI]
+                    self.emit(&[0xf2, 0x0f, 0x10, 0x1e]); // MOVSD XMM3, [RSI]
+                    match *op {
+                        VecSimdOp::Add => self.emit(&[0xf2, 0x0f, 0x58, 0xd3]),
+                        VecSimdOp::Sub => self.emit(&[0xf2, 0x0f, 0x5c, 0xd3]),
+                        VecSimdOp::Mul => self.emit(&[0xf2, 0x0f, 0x59, 0xd3]),
+                        _ => unreachable!(),
+                    }
+                    self.emit(&[0xf2, 0x41, 0x0f, 0x11, 0x10]); // MOVSD [R8], XMM2
+                } else {
+                    self.emit(&[0x48, 0x8b, 0x07]); // MOV RAX, [RDI]
+                    self.emit(&[0x48, 0x8b, 0x16]); // MOV RDX, [RSI]
+                    match *op {
+                        VecSimdOp::Add => self.emit(&[0x48, 0x01, 0xd0]),
+                        VecSimdOp::Sub => self.emit(&[0x48, 0x29, 0xd0]),
+                        VecSimdOp::BitXor => self.emit(&[0x48, 0x31, 0xd0]),
+                        VecSimdOp::BitAnd => self.emit(&[0x48, 0x21, 0xd0]),
+                        VecSimdOp::BitOr => self.emit(&[0x48, 0x09, 0xd0]),
+                        _ => unreachable!(),
+                    }
+                    self.emit(&[0x49, 0x89, 0x00]); // MOV [R8], RAX
+                }
+                self.emit(&[0x48, 0x83, 0xc7, 0x08]); // ADD RDI, 8
+                self.emit(&[0x48, 0x83, 0xc6, 0x08]); // ADD RSI, 8
+                self.emit(&[0x49, 0x83, 0xc0, 0x08]); // ADD R8, 8
+                self.emit(&[0x49, 0xff, 0xc9]); // DEC R9
+                self.emit(&[0x0f, 0x85]); // JNZ rem_top
+                let j_rback = self.code.len();
+                self.emit_i32(0);
+                self.patch_rel32(j_rback, rem_top);
+
+                let done = self.code.len();
+                self.patch_rel32(j_done, done);
+                self.patch_rel32(j_skip_rem, done);
+            }
+            SsaSimdKind::VecAxpy {
+                dst_vec,
+                dst_slot,
+                y_vec,
+                y_slot,
+                x_vec,
+                x_slot,
+                scalar_val,
+                scalar_slot,
+                is_sub,
+                checked_dst,
+                checked_y,
+                checked_x,
+            } => {
+                // RCX = start, RAX = end
+                self.emit_load_rbp_neg_rcx(iv_off);
+                self.emit_load_val_word_rax(layout, sl.end_val, 0);
+                self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
+                self.emit(&[0x0f, jcc_ge]);
+                let j_done = self.code.len();
+                self.emit_i32(0);
+
+                // Pre-loop hoisted bounds checks
+                self.emit(&[0x49, 0x89, 0xc0]); // MOV R8, RAX (save end)
+                if *checked_y {
+                    self.emit_x86_vec_range_check(layout, *y_vec, *y_slot);
+                }
+                if *checked_x {
+                    self.emit_x86_vec_range_check(layout, *x_vec, *x_slot);
+                }
+                if *checked_dst {
+                    self.emit_x86_vec_range_check(layout, *dst_vec, *dst_slot);
+                }
+                self.emit(&[0x4c, 0x89, 0xc0]); // MOV RAX, R8
+                self.emit_store_rbp_neg_rax(iv_off);
+
+                // R10 = (end - start) >> 2, R9 = (end - start) & 3
+                self.emit(&[0x48, 0x29, 0xc8]); // SUB RAX, RCX
+                self.emit(&[0x49, 0x89, 0xc2]); // MOV R10, RAX
+                self.emit(&[0x49, 0xc1, 0xea, 0x02]); // SHR R10, 2
+                self.emit(&[0x49, 0x89, 0xc1]); // MOV R9, RAX
+                self.emit(&[0x49, 0x83, 0xe1, 0x03]); // AND R9, 3
+
+                // Broadcast `scalar` into XMM0 = [s, s] (pure baseline SSE2)
+                if let Some(ss) = scalar_slot {
+                    self.emit_load_rbp_neg_rax(layout.alloca_offs[ss]);
+                } else {
+                    self.emit_load_val_word_rax(layout, *scalar_val, 0);
+                }
+                self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                self.emit(&[0x66, 0x0f, 0x6c, 0xc0]); // PUNPCKLQDQ XMM0, XMM0
+
+                // RDI = y.data + start*8, RSI = x.data + start*8, R8 = dst.data + start*8
+                self.emit_x86_load_vec_handle_rax(layout, *y_vec, *y_slot);
+                self.emit(&[0x48, 0x8b, 0x38]); // MOV RDI, [RAX]
+                self.emit(&[0x48, 0x8d, 0x3c, 0xcf]); // LEA RDI, [RDI + RCX*8]
+                self.emit_x86_load_vec_handle_rax(layout, *x_vec, *x_slot);
+                self.emit(&[0x48, 0x8b, 0x30]); // MOV RSI, [RAX]
+                self.emit(&[0x48, 0x8d, 0x34, 0xce]); // LEA RSI, [RSI + RCX*8]
+                self.emit_x86_load_vec_handle_rax(layout, *dst_vec, *dst_slot);
+                self.emit(&[0x4c, 0x8b, 0x00]); // MOV R8, [RAX]
+                self.emit(&[0x4d, 0x8d, 0x04, 0xc8]); // LEA R8, [R8 + RCX*8]
+
+                self.emit(&[0x4d, 0x85, 0xd2]); // TEST R10, R10
+                self.emit(&[0x0f, 0x84]); // JZ skip_vec
+                let j_skip_vec = self.code.len();
+                self.emit_i32(0);
+
+                let vec_top = self.code.len();
+                self.emit(&[0xf3, 0x0f, 0x6f, 0x17]); // MOVDQU XMM2, [RDI] (y)
+                self.emit(&[0xf3, 0x0f, 0x6f, 0x5f, 0x10]); // MOVDQU XMM3, [RDI+16]
+                self.emit(&[0xf3, 0x0f, 0x6f, 0x26]); // MOVDQU XMM4, [RSI] (x)
+                self.emit(&[0xf3, 0x0f, 0x6f, 0x6e, 0x10]); // MOVDQU XMM5, [RSI+16]
+                self.emit(&[0x66, 0x0f, 0x59, 0xe0]); // MULPD XMM4, XMM0
+                self.emit(&[0x66, 0x0f, 0x59, 0xe8]); // MULPD XMM5, XMM0
+                if *is_sub {
+                    self.emit(&[0x66, 0x0f, 0x5c, 0xd4, 0x66, 0x0f, 0x5c, 0xdd]);
+                } else {
+                    self.emit(&[0x66, 0x0f, 0x58, 0xd4, 0x66, 0x0f, 0x58, 0xdd]);
+                }
+                self.emit(&[0xf3, 0x41, 0x0f, 0x7f, 0x10]); // MOVDQU [R8], XMM2
+                self.emit(&[0xf3, 0x41, 0x0f, 0x7f, 0x58, 0x10]); // MOVDQU [R8+16], XMM3
+                self.emit(&[0x48, 0x83, 0xc7, 0x20]); // ADD RDI, 32
+                self.emit(&[0x48, 0x83, 0xc6, 0x20]); // ADD RSI, 32
+                self.emit(&[0x49, 0x83, 0xc0, 0x20]); // ADD R8, 32
+                self.emit(&[0x49, 0xff, 0xca]); // DEC R10
+                self.emit(&[0x0f, 0x85]); // JNZ vec_top
+                let j_back = self.code.len();
+                self.emit_i32(0);
+                self.patch_rel32(j_back, vec_top);
+
+                let skip_vec = self.code.len();
+                self.patch_rel32(j_skip_vec, skip_vec);
+
+                // Scalar remainder tail (0..3 elements; XMM0 low lane still holds `scalar`!)
+                self.emit(&[0x4d, 0x85, 0xc9]); // TEST R9, R9
+                self.emit(&[0x0f, 0x84]); // JZ done
+                let j_skip_rem = self.code.len();
+                self.emit_i32(0);
+
+                let rem_top = self.code.len();
+                self.emit(&[0xf2, 0x0f, 0x10, 0x17]); // MOVSD XMM2, [RDI] (y)
+                self.emit(&[0xf2, 0x0f, 0x10, 0x1e]); // MOVSD XMM3, [RSI] (x)
+                self.emit(&[0xf2, 0x0f, 0x59, 0xd8]); // MULSD XMM3, XMM0
+                if *is_sub {
+                    self.emit(&[0xf2, 0x0f, 0x5c, 0xd3]); // SUBSD XMM2, XMM3
+                } else {
+                    self.emit(&[0xf2, 0x0f, 0x58, 0xd3]); // ADDSD XMM2, XMM3
+                }
+                self.emit(&[0xf2, 0x41, 0x0f, 0x11, 0x10]); // MOVSD [R8], XMM2
+                self.emit(&[0x48, 0x83, 0xc7, 0x08]); // ADD RDI, 8
+                self.emit(&[0x48, 0x83, 0xc6, 0x08]); // ADD RSI, 8
+                self.emit(&[0x49, 0x83, 0xc0, 0x08]); // ADD R8, 8
+                self.emit(&[0x49, 0xff, 0xc9]); // DEC R9
+                self.emit(&[0x0f, 0x85]); // JNZ rem_top
+                let j_rback = self.code.len();
+                self.emit_i32(0);
+                self.patch_rel32(j_rback, rem_top);
+
+                let done = self.code.len();
+                self.patch_rel32(j_done, done);
+                self.patch_rel32(j_skip_rem, done);
+            }
         }
+        self.reg_cache.clear();
         Ok(())
+    }
+
+    fn emit_x86_load_vec_handle_rax(
+        &mut self,
+        layout: &X86FullSsaLayout,
+        vec_val: ValueId,
+        vec_slot: Option<ValueId>,
+    ) {
+        if let Some(vs) = vec_slot {
+            if let Some(&off) = layout.alloca_offs.get(&vs) {
+                self.emit_load_rbp_neg_rax(off);
+            } else {
+                // Indirect `mut` parameter pointer: load ptr into RAX then dereference!
+                self.emit_load_val_word_rax(layout, vs, 0);
+                self.emit(&[0x48, 0x8b, 0x00]); // MOV RAX, [RAX]
+            }
+        } else {
+            self.emit_load_val_word_rax(layout, vec_val, 0);
+        }
+    }
+
+    /// Pre-loop hoisted bounds check for `AxVec*` against `start` (RCX) and `end` (R8).
+    /// Preserves RCX and R8 on the in-bounds path.
+    fn emit_x86_vec_range_check(
+        &mut self,
+        layout: &X86FullSsaLayout,
+        vec_val: ValueId,
+        vec_slot: Option<ValueId>,
+    ) {
+        let Some((oob_addr, _)) =
+            crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")
+        else {
+            return;
+        };
+        self.cur_fn_used_abs_addr = true;
+        self.emit_x86_load_vec_handle_rax(layout, vec_val, vec_slot);
+        self.emit(&[0x48, 0x3b, 0x48, 0x08]); // CMP RCX, [RAX + 8] (unsigned start < len)
+        self.emit(&[0x0f, 0x82]); // JB check_end
+        let j_start_ok = self.code.len();
+        self.emit_i32(0);
+        self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+        self.emit(&[0x48, 0x89, 0xce]); // MOV RSI, RCX
+        self.emit(&[0x48, 0xb8]);
+        self.emit_u64(oob_addr);
+        self.emit(&[0xff, 0xd0]); // CALL RAX
+        let check_end = self.code.len();
+        self.patch_rel32(j_start_ok, check_end);
+
+        self.emit(&[0x4c, 0x3b, 0x40, 0x08]); // CMP R8, [RAX + 8] (unsigned end <= len)
+        self.emit(&[0x0f, 0x86]); // JBE in_bounds
+        let j_inb = self.code.len();
+        self.emit_i32(0);
+        self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+        self.emit(&[0x4c, 0x89, 0xc6]); // MOV RSI, R8
+        self.emit(&[0x48, 0xff, 0xce]); // DEC RSI
+        self.emit(&[0x48, 0xb8]);
+        self.emit_u64(oob_addr);
+        self.emit(&[0xff, 0xd0]); // CALL RAX
+        let inb = self.code.len();
+        self.patch_rel32(j_inb, inb);
     }
 }

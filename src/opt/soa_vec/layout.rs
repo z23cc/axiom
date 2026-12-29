@@ -60,6 +60,15 @@ pub(super) fn flatten_struct_fields(
                     leaf_ty: fd.ty.clone(),
                 });
             }
+            TypeExpr::Named(compact)
+                if matches!(compact.as_str(), "u8" | "u16" | "u32" | "i32" | "f32") =>
+            {
+                out_cols.push(SoaColumn {
+                    col_suffix: prefix_path.join("__"),
+                    path: prefix_path.clone(),
+                    leaf_ty: fd.ty.clone(),
+                });
+            }
             TypeExpr::Named(nested) if all_structs.contains_key(nested) => {
                 let nsub = &all_structs[nested];
                 if !flatten_struct_fields(nsub, all_structs, prefix_path, out_cols, depth + 1) {
@@ -85,6 +94,8 @@ pub(super) fn col_vec_ctor_and_ty(field_ty: &TypeExpr) -> (&'static str, &'stati
     match field_ty {
         TypeExpr::F64 => ("new_f64", "Vec<f64>"),
         TypeExpr::Str => ("new_str", "Vec<str>"),
+        TypeExpr::Named(n) if n == "u8" => ("new_u8", "Vec<u8>"),
+        TypeExpr::Named(n) if n == "f32" => ("new_f32", "Vec<f32>"),
         _ => ("new", "Vec"),
     }
 }

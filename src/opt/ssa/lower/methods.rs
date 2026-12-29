@@ -443,6 +443,18 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 TypeExpr::Named("Vec<str>".into()),
                 span,
             )),
+            ("Vec", "new_u8") => Some(self.emit_rt(
+                "axiom_vec_u8_new",
+                &[],
+                TypeExpr::Named("Vec<u8>".into()),
+                span,
+            )),
+            ("Vec", "new_f32") => Some(self.emit_rt(
+                "axiom_vec_f32_new",
+                &[],
+                TypeExpr::Named("Vec<f32>".into()),
+                span,
+            )),
             ("Map", "new") => {
                 Some(self.emit_rt("axiom_map_new", &[], TypeExpr::Named("Map".into()), span))
             }
@@ -539,6 +551,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 TypeExpr::Named(n) if n.starts_with("Channel<") => Some("axiom_chan_drop"),
                 TypeExpr::Named(n) if n.starts_with("Map<str,") => Some("axiom_smap_drop"),
                 TypeExpr::Named(n) if n.starts_with("Map<") => Some("axiom_map_drop"),
+                TypeExpr::Named(n) if n == "Vec<u8>" => Some("axiom_vec_u8_drop"),
+                TypeExpr::Named(n) if n == "Vec<f32>" => Some("axiom_vec_f32_drop"),
                 TypeExpr::Named(n) if n.starts_with("Vec<") => Some("axiom_vec_drop"),
                 TypeExpr::Named(n) => match n.as_str() {
                     "Vec" => Some("axiom_vec_drop"),
@@ -620,6 +634,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         )),
                         "pop" => Ok(self.emit_rt("axiom_vec_pop", &[h], TypeExpr::U64, span)),
                         "sum" => Ok(self.emit_rt("axiom_vec_sum", &[h], TypeExpr::U64, span)),
+                        "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
                         _ => Err(format!("ssa lower: unknown Vec method '{method}'")),
                     };
                 }
@@ -686,7 +701,76 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             span,
                         )),
                         "sum" => Ok(self.emit_rt("axiom_vec_sum_f64", &[h], TypeExpr::F64, span)),
+                        "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
                         _ => Err(format!("ssa lower: unknown Vec<f64> method '{method}'")),
+                    };
+                }
+                "Vec<u8>" => {
+                    return match method {
+                        "push" => {
+                            let val = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            Ok(self.emit_rt("axiom_vec_u8_push", &[h, val], TypeExpr::Unit, span))
+                        }
+                        "get" | "get_unchecked" => {
+                            let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let sym = if method == "get_unchecked" {
+                                "axiom_vec_u8_get_unchecked"
+                            } else {
+                                "axiom_vec_u8_get"
+                            };
+                            Ok(self.emit_rt(sym, &[h, idx], TypeExpr::U64, span))
+                        }
+                        "set" | "set_unchecked" => {
+                            let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let val = self.coerce(eval_args[1], &TypeExpr::U64, span);
+                            let sym = if method == "set_unchecked" {
+                                "axiom_vec_u8_set_unchecked"
+                            } else {
+                                "axiom_vec_u8_set"
+                            };
+                            Ok(self.emit_rt(sym, &[h, idx, val], TypeExpr::Unit, span))
+                        }
+                        "len" => Ok(self.emit_rt("axiom_vec_u8_len", &[h], TypeExpr::U64, span)),
+                        "pop" => Ok(self.emit_rt("axiom_vec_u8_pop", &[h], TypeExpr::U64, span)),
+                        "sum" => Ok(self.emit_rt("axiom_vec_u8_sum", &[h], TypeExpr::U64, span)),
+                        "bytes" => {
+                            Ok(self.emit_rt("axiom_vec_u8_bytes", &[h], TypeExpr::U64, span))
+                        }
+                        _ => Err(format!("ssa lower: unknown Vec<u8> method '{method}'")),
+                    };
+                }
+                "Vec<f32>" => {
+                    return match method {
+                        "push" => {
+                            let val = self.coerce(eval_args[0], &TypeExpr::F64, span);
+                            Ok(self.emit_rt("axiom_vec_f32_push", &[h, val], TypeExpr::Unit, span))
+                        }
+                        "get" | "get_unchecked" => {
+                            let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let sym = if method == "get_unchecked" {
+                                "axiom_vec_f32_get_unchecked"
+                            } else {
+                                "axiom_vec_f32_get"
+                            };
+                            Ok(self.emit_rt(sym, &[h, idx], TypeExpr::F64, span))
+                        }
+                        "set" | "set_unchecked" => {
+                            let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let val = self.coerce(eval_args[1], &TypeExpr::F64, span);
+                            let sym = if method == "set_unchecked" {
+                                "axiom_vec_f32_set_unchecked"
+                            } else {
+                                "axiom_vec_f32_set"
+                            };
+                            Ok(self.emit_rt(sym, &[h, idx, val], TypeExpr::Unit, span))
+                        }
+                        "len" => Ok(self.emit_rt("axiom_vec_f32_len", &[h], TypeExpr::U64, span)),
+                        "pop" => Ok(self.emit_rt("axiom_vec_f32_pop", &[h], TypeExpr::F64, span)),
+                        "sum" => Ok(self.emit_rt("axiom_vec_f32_sum", &[h], TypeExpr::F64, span)),
+                        "bytes" => {
+                            Ok(self.emit_rt("axiom_vec_f32_bytes", &[h], TypeExpr::U64, span))
+                        }
+                        _ => Err(format!("ssa lower: unknown Vec<f32> method '{method}'")),
                     };
                 }
                 "Vec<str>" => {

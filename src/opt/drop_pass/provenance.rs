@@ -168,7 +168,7 @@ pub(super) fn expr_provenance_inner(
                 Provenance::Owned
             }
         }
-        Expr::StructLit { .. } | Expr::Call { .. } => Provenance::Owned,
+        Expr::StructLit { .. } | Expr::VariantLit { .. } | Expr::Call { .. } => Provenance::Owned,
         Expr::FieldAccess { expr, .. } => {
             if matches!(peel_transparent(expr), Expr::Var(b, _) if soa_ret_vars.contains(b)) {
                 Provenance::Owned
@@ -203,6 +203,14 @@ pub(super) fn expr_provenance_inner(
             scrutinee, arms, ..
         } => {
             let sty = infer_expr_type(scrutinee, None, var_types, soa_ret_vars, ip);
+            let scrut_prov = expr_provenance_inner(
+                scrutinee,
+                var_types,
+                borrowed_vars,
+                mixed_vars,
+                soa_ret_vars,
+                ip,
+            );
             let mut acc = None;
             for arm in arms {
                 if expr_always_terminates(&arm.body) {
@@ -210,6 +218,7 @@ pub(super) fn expr_provenance_inner(
                 }
                 let mut arm_tys = var_types.clone();
                 let mut arm_borrowed = borrowed_vars.clone();
+                let mut arm_soa = soa_ret_vars.clone();
                 match &arm.pattern {
                     Pattern::Bind(b) => {
                         if let Some(ref st) = sty {
@@ -228,6 +237,12 @@ pub(super) fn expr_provenance_inner(
                             b.clone(),
                             TypeExpr::Typestate(typestate.clone(), variant.clone()),
                         );
+                        // Extracting an owned payload field out of an owned enum transfers ownership!
+                        if scrut_prov == Provenance::Owned
+                            && arm_extracts_owned_variant_field(arm, ip)
+                        {
+                            arm_soa.insert(b.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -236,7 +251,7 @@ pub(super) fn expr_provenance_inner(
                     &arm_tys,
                     &arm_borrowed,
                     mixed_vars,
-                    soa_ret_vars,
+                    &arm_soa,
                     ip,
                 );
                 acc = combine_provenance(acc, p);

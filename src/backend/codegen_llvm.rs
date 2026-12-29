@@ -206,6 +206,7 @@ pub fn emit_llvm_ir_with_debug(
         soa_tables.join(", "),
         cg.metal_kernels.join(", ")
     ));
+    header.push_str("declare void @llvm.assume(i1)\n");
     header.push_str("declare ptr @realloc(ptr, i64)\n");
     header.push_str("declare ptr @malloc(i64)\n");
     header.push_str("declare void @free(ptr)\n");
@@ -313,6 +314,29 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_vec_len(ptr)\n");
     header.push_str("declare i64 @axiom_vec_pop(ptr)\n");
     header.push_str("declare i64 @axiom_vec_sum(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_bytes(ptr)\n");
+    header.push_str("declare ptr @axiom_vec_u8_new()\n");
+    header.push_str("declare void @axiom_vec_u8_drop(ptr)\n");
+    header.push_str("declare void @axiom_vec_u8_push(ptr, i64)\n");
+    header.push_str("declare i64 @axiom_vec_u8_get(ptr, i64)\n");
+    header.push_str("declare void @axiom_vec_u8_set(ptr, i64, i64)\n");
+    header.push_str("declare i64 @axiom_vec_u8_get_unchecked(ptr, i64)\n");
+    header.push_str("declare void @axiom_vec_u8_set_unchecked(ptr, i64, i64)\n");
+    header.push_str("declare i64 @axiom_vec_u8_len(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_u8_pop(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_u8_sum(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_u8_bytes(ptr)\n");
+    header.push_str("declare ptr @axiom_vec_f32_new()\n");
+    header.push_str("declare void @axiom_vec_f32_drop(ptr)\n");
+    header.push_str("declare void @axiom_vec_f32_push(ptr, double)\n");
+    header.push_str("declare double @axiom_vec_f32_get(ptr, i64)\n");
+    header.push_str("declare void @axiom_vec_f32_set(ptr, i64, double)\n");
+    header.push_str("declare double @axiom_vec_f32_get_unchecked(ptr, i64)\n");
+    header.push_str("declare void @axiom_vec_f32_set_unchecked(ptr, i64, double)\n");
+    header.push_str("declare i64 @axiom_vec_f32_len(ptr)\n");
+    header.push_str("declare double @axiom_vec_f32_pop(ptr)\n");
+    header.push_str("declare double @axiom_vec_f32_sum(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_f32_bytes(ptr)\n");
     header.push_str("declare ptr @axiom_map_new()\n");
     header.push_str("declare void @axiom_map_set(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_map_get(ptr, i64)\n");
@@ -662,6 +686,8 @@ impl LlvmCodegen {
                         "Vec"
                             | "Vec<f64>"
                             | "Vec<str>"
+                            | "Vec<u8>"
+                            | "Vec<f32>"
                             | "Map"
                             | "Map<str,u64>"
                             | "StrMap"
@@ -826,10 +852,16 @@ impl LlvmCodegen {
         let mut param_sigs = Vec::new();
         for p in &f.params {
             if p.mode == ParamMode::Mut {
-                // MVS statically guarantees zero mutable aliasing -> attach LLVM `noalias`!
-                param_sigs.push(format!("ptr noalias %arg_{}", p.name));
+                // MVS statically guarantees exclusive mutable borrow -> LLVM `noalias nonnull align 8`!
+                param_sigs.push(format!("ptr noalias nonnull align 8 %arg_{}", p.name));
             } else {
-                param_sigs.push(format!("{} %arg_{}", self.llvm_ty(&p.ty), p.name));
+                let lty = self.llvm_ty(&p.ty);
+                if p.mode == ParamMode::Take && lty == "ptr" {
+                    // MVS `take` transfers exclusive ownership of a heap handle -> `noalias`!
+                    param_sigs.push(format!("ptr noalias %arg_{}", p.name));
+                } else {
+                    param_sigs.push(format!("{} %arg_{}", lty, p.name));
+                }
             }
         }
 
@@ -921,10 +953,18 @@ impl LlvmCodegen {
             None
         };
 
+        // Emit Z3-proven entry `@llvm.assume(i1 ...)` facts from `requires { ... }` so LLVM's
+        // LoopVectorize, IndVarSimplify, and GVN exploit mathematically proven bounds & ranges!
+        let assume_prefix = if self.current_fn_proven && !f.requires.is_empty() {
+            self.emit_proven_requires_assumes(f)
+        } else {
+            String::new()
+        };
+
         // Emit 100% of functions directly from Middle-End SSA IR (ZERO AST fallback!):
         // 1. Promoted scalar/vector fast path (`; SSA direct`).
         // 2. Complete full-SSA lowering (`; SSA full`) covering all aggregates, tables, mut params, etc.
-        if let Some(ssa) = lowering.promoted_optimized(f) {
+        if let Some(ssa) = lowering.promoted_optimized_with_proof(f, self.current_fn_proven) {
             let saved = (
                 self.tmp_counter,
                 self.lbl_counter,
@@ -933,10 +973,11 @@ impl LlvmCodegen {
             );
             if let Some(body) = self.emit_ssa_body(f, &ssa) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa);
+                let combined = format!("{assume_prefix}{body}");
                 if let Some(loc_id) = dbg_loc {
-                    ir.push_str(&attach_dbg_locations(&body, loc_id));
+                    ir.push_str(&attach_dbg_locations(&combined, loc_id));
                 } else {
-                    ir.push_str(&body);
+                    ir.push_str(&combined);
                 }
                 ir.push_str("}\n");
                 return Ok(ir);
@@ -950,11 +991,12 @@ impl LlvmCodegen {
         }
         let (full_ssa, workers) =
             lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
+        self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
         for w in &workers {
             let wir = self.emit_worker_ssa_fn(w)?;
             self.extra_fn_ir.push_str(&wir);
         }
-        let body = self.emit_full_ssa_body(f, &full_ssa)?;
+        let body = format!("{assume_prefix}{}", self.emit_full_ssa_body(f, &full_ssa)?);
         if let Some(loc_id) = dbg_loc {
             ir.push_str(&attach_dbg_locations(&body, loc_id));
         } else {
@@ -962,6 +1004,120 @@ impl LlvmCodegen {
         }
         ir.push_str("}\n");
         Ok(ir)
+    }
+
+    /// Lower pure scalar/container-length preconditions from `requires { ... }` into LLVM
+    /// `call void @llvm.assume(i1 ...)` at function entry when the function is Z3-proven.
+    fn emit_proven_requires_assumes(&mut self, f: &FnDef) -> String {
+        let mut ir = String::new();
+        let params: BTreeMap<&str, &Param> =
+            f.params.iter().map(|p| (p.name.as_str(), p)).collect();
+        for req in &f.requires {
+            if let Some((reg, TypeExpr::Bool)) = self.emit_assume_expr(req, &params, &mut ir) {
+                ir.push_str(&format!("  call void @llvm.assume(i1 {reg})\n"));
+            }
+        }
+        ir
+    }
+
+    fn emit_assume_expr(
+        &mut self,
+        e: &Expr,
+        params: &BTreeMap<&str, &Param>,
+        ir: &mut String,
+    ) -> Option<(String, TypeExpr)> {
+        match e {
+            Expr::IntLit(n, _) => Some((
+                n.to_string(),
+                if *n < 0 { TypeExpr::I64 } else { TypeExpr::U64 },
+            )),
+            Expr::BoolLit(b, _) => Some((b.to_string(), TypeExpr::Bool)),
+            Expr::Var(name, _) => {
+                let p = *params.get(name.as_str())?;
+                let ty = match &p.ty {
+                    TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner.as_ref().clone(),
+                    other => other.clone(),
+                };
+                if !matches!(ty, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool) {
+                    return None;
+                }
+                if p.mode == ParamMode::Mut {
+                    let v = self.tmp();
+                    ir.push_str(&format!(
+                        "  {v} = load {}, ptr %arg_{}\n",
+                        self.llvm_ty(&ty),
+                        p.name
+                    ));
+                    Some((v, ty))
+                } else {
+                    Some((format!("%arg_{}", p.name), ty))
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "len" && args.is_empty() => {
+                let p = *params.get(receiver.as_str())?;
+                let is_vec = matches!(
+                    &p.ty,
+                    TypeExpr::Named(n)
+                        if matches!(
+                            n.as_str(),
+                            "Vec" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>"
+                        )
+                );
+                if !is_vec {
+                    return None;
+                }
+                let h = if p.mode == ParamMode::Mut {
+                    let h = self.tmp();
+                    ir.push_str(&format!("  {h} = load ptr, ptr %arg_{}\n", p.name));
+                    h
+                } else {
+                    format!("%arg_{}", p.name)
+                };
+                let len = self.emit_inline_vec_len(&h, ir);
+                Some((len, TypeExpr::U64))
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let (lr, lt) = self.emit_assume_expr(lhs, params, ir)?;
+                let (rr, rt) = self.emit_assume_expr(rhs, params, ir)?;
+                match op {
+                    BinOp::And | BinOp::Or if lt == TypeExpr::Bool && rt == TypeExpr::Bool => {
+                        let out = self.tmp();
+                        let instr = if *op == BinOp::And { "and" } else { "or" };
+                        ir.push_str(&format!("  {out} = {instr} i1 {lr}, {rr}\n"));
+                        Some((out, TypeExpr::Bool))
+                    }
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                        if matches!(lt, TypeExpr::U64 | TypeExpr::I64)
+                            && matches!(rt, TypeExpr::U64 | TypeExpr::I64) =>
+                    {
+                        let signed = lt == TypeExpr::I64 || rt == TypeExpr::I64;
+                        let pred = match (op, signed) {
+                            (BinOp::Eq, _) => "eq",
+                            (BinOp::Ne, _) => "ne",
+                            (BinOp::Lt, true) => "slt",
+                            (BinOp::Lt, false) => "ult",
+                            (BinOp::Le, true) => "sle",
+                            (BinOp::Le, false) => "ule",
+                            (BinOp::Gt, true) => "sgt",
+                            (BinOp::Gt, false) => "ugt",
+                            (BinOp::Ge, true) => "sge",
+                            (BinOp::Ge, false) => "uge",
+                            _ => return None,
+                        };
+                        let out = self.tmp();
+                        ir.push_str(&format!("  {out} = icmp {pred} i64 {lr}, {rr}\n"));
+                        Some((out, TypeExpr::Bool))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn box_ty_to_i64(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {

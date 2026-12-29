@@ -269,6 +269,34 @@ impl<'a> Interpreter<'a> {
                     })?;
                     Ok(Value::Str(val))
                 }
+                Value::VecU8Handle(vid) => {
+                    let idx = kv.as_i128().unwrap_or(0) as usize;
+                    let v = self.world.vec_u8s.get(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<u8> handle".into())
+                    })?;
+                    let val = *v.get(idx).ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!(
+                            "Vec<u8> index {} out of bounds (len={})",
+                            idx,
+                            v.len()
+                        ))
+                    })?;
+                    Ok(Value::U64(val as u64))
+                }
+                Value::VecF32Handle(vid) => {
+                    let idx = kv.as_i128().unwrap_or(0) as usize;
+                    let v = self.world.vec_f32s.get(vid).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid Vec<f32> handle".into())
+                    })?;
+                    let val = *v.get(idx).ok_or_else(|| {
+                        RuntimeFault::RuntimeError(format!(
+                            "Vec<f32> index {} out of bounds (len={})",
+                            idx,
+                            v.len()
+                        ))
+                    })?;
+                    Ok(Value::F64(val as f64))
+                }
                 Value::VecStructHandle(vid) => {
                     let idx = kv.as_i128().unwrap_or(0) as usize;
                     let v = self.world.vec_structs.get(vid).ok_or_else(|| {

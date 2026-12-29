@@ -279,6 +279,8 @@ pub(super) fn infer_inlay_expr_ty(m: &Module, e: &crate::ast::Expr) -> Option<St
             ("Vec", "new") => Some("Vec".into()),
             ("Vec", "new_f64") => Some("Vec<f64>".into()),
             ("Vec", "new_str") => Some("Vec<str>".into()),
+            ("Vec", "new_u8") => Some("Vec<u8>".into()),
+            ("Vec", "new_f32") => Some("Vec<f32>".into()),
             ("Map", "new") => Some("Map".into()),
             ("Map", "new_str") | ("StrMap", "new") => Some("StrMap".into()),
             ("Bytes", "new" | "from_str") => Some("Bytes".into()),

@@ -511,6 +511,67 @@ impl Checker {
                                         vec![],
                                     );
                                 }
+                                if self.is_owned_heap_handle_ty(&fd.ty)
+                                    || self.type_needs_drop(&fd.ty)
+                                {
+                                    let peeled = Self::peel_transparent_expr(fexpr);
+                                    match peeled {
+                                        Expr::Var(vn, vspan) => {
+                                            if let Some(info) = env.get(vn).cloned() {
+                                                if !info.owned {
+                                                    self.error(
+                                                        "MVS_MOVE_FROM_BORROW",
+                                                        &f.name,
+                                                        *vspan,
+                                                        format!(
+                                                            "cannot move borrowed handle '{}' ({}) into variant '{}.{}.{}'",
+                                                            vn,
+                                                            info.ty.display(),
+                                                            typestate,
+                                                            variant,
+                                                            fname
+                                                        ),
+                                                        vec![format!(
+                                                            "change parameter '{}' to `take {}: {}`",
+                                                            vn,
+                                                            vn,
+                                                            info.ty.display()
+                                                        )],
+                                                    );
+                                                }
+                                            }
+                                            self.mark_var_moved(env, vn, vspan.line);
+                                        }
+                                        Expr::FieldAccess { .. } => {
+                                            self.error(
+                                                "DROP_ALIAS",
+                                                &f.name,
+                                                fexpr.span(),
+                                                format!(
+                                                    "cannot move owned field out of struct into '{}.{}.{}'",
+                                                    typestate, variant, fname
+                                                ),
+                                                vec![],
+                                            );
+                                        }
+                                        _ if self.expr_may_borrow_handle(fexpr, env) => {
+                                            self.error(
+                                                "MVS_MOVE_FROM_BORROW",
+                                                &f.name,
+                                                fexpr.span(),
+                                                format!(
+                                                    "cannot move borrowed container element ({}) into variant '{}.{}.{}'",
+                                                    fd.ty.display(),
+                                                    typestate,
+                                                    variant,
+                                                    fname
+                                                ),
+                                                vec![],
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
                         }
                         // Also mark any typestate param of the same typestate as transitioned/consumed if fields were read from it?
@@ -1140,16 +1201,56 @@ impl Checker {
                             );
                         }
                         if self.is_owned_heap_handle_ty(&ok_ty) {
-                            self.error(
-                                "DROP_ALIAS",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot move owned handle ({}) out of `Option` via `?`; match and borrow the inner value instead",
-                                    ok_ty.display()
-                                ),
-                                vec![],
-                            );
+                            match Self::peel_transparent_expr(inner) {
+                                Expr::Var(vn, vspan) => {
+                                    if let Some(info) = env.get(vn).cloned() {
+                                        if !info.owned {
+                                            self.error(
+                                                "MVS_MOVE_FROM_BORROW",
+                                                &f.name,
+                                                *vspan,
+                                                format!(
+                                                    "cannot move owned payload ({}) out of borrowed '{}' via `?`; transfer ownership with `take`",
+                                                    ok_ty.display(),
+                                                    vn
+                                                ),
+                                                vec![format!(
+                                                    "change parameter '{}' to `take {}: {}`",
+                                                    vn,
+                                                    vn,
+                                                    info.ty.display()
+                                                )],
+                                            );
+                                        }
+                                    }
+                                    self.mark_var_moved(env, vn, vspan.line);
+                                }
+                                Expr::FieldAccess { .. } => {
+                                    self.error(
+                                        "DROP_ALIAS",
+                                        &f.name,
+                                        *span,
+                                        format!(
+                                            "cannot move owned handle ({}) out of struct field via `?`",
+                                            ok_ty.display()
+                                        ),
+                                        vec![],
+                                    );
+                                }
+                                _ if self.expr_may_borrow_handle(inner, env) => {
+                                    self.error(
+                                        "MVS_MOVE_FROM_BORROW",
+                                        &f.name,
+                                        *span,
+                                        format!(
+                                            "cannot move owned payload ({}) out of borrowed container element via `?`",
+                                            ok_ty.display()
+                                        ),
+                                        vec![],
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
                         ok_ty
                     }
@@ -1194,13 +1295,50 @@ impl Checker {
                         if self.is_owned_heap_handle_ty(&ok_ty)
                             || self.is_owned_heap_handle_ty(&err_ty)
                         {
-                            self.error(
-                                "DROP_ALIAS",
-                                &f.name,
-                                *span,
-                                "cannot move owned handle out of `Result` via `?`; match and borrow the inner value instead".into(),
-                                vec![],
-                            );
+                            match Self::peel_transparent_expr(inner) {
+                                Expr::Var(vn, vspan) => {
+                                    if let Some(info) = env.get(vn).cloned() {
+                                        if !info.owned {
+                                            self.error(
+                                                "MVS_MOVE_FROM_BORROW",
+                                                &f.name,
+                                                *vspan,
+                                                format!(
+                                                    "cannot move owned payload out of borrowed '{}' via `?`; transfer ownership with `take`",
+                                                    vn
+                                                ),
+                                                vec![format!(
+                                                    "change parameter '{}' to `take {}: {}`",
+                                                    vn,
+                                                    vn,
+                                                    info.ty.display()
+                                                )],
+                                            );
+                                        }
+                                    }
+                                    self.mark_var_moved(env, vn, vspan.line);
+                                }
+                                Expr::FieldAccess { .. } => {
+                                    self.error(
+                                        "DROP_ALIAS",
+                                        &f.name,
+                                        *span,
+                                        "cannot move owned handle out of struct field via `?`"
+                                            .into(),
+                                        vec![],
+                                    );
+                                }
+                                _ if self.expr_may_borrow_handle(inner, env) => {
+                                    self.error(
+                                        "MVS_MOVE_FROM_BORROW",
+                                        &f.name,
+                                        *span,
+                                        "cannot move owned payload out of borrowed container element via `?`".into(),
+                                        vec![],
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
                         ok_ty
                     }
@@ -1243,7 +1381,12 @@ impl Checker {
                     }
                 }
                 match elem_ty {
-                    Some(TypeExpr::F64) => TypeExpr::Named("Vec<f64>".into()),
+                    Some(TypeExpr::F64) => {
+                        if matches!(expected, Some(TypeExpr::Named(n)) if n == "Vec<f32>") {
+                            return TypeExpr::Named("Vec<f32>".into());
+                        }
+                        TypeExpr::Named("Vec<f64>".into())
+                    }
                     Some(TypeExpr::Str) => TypeExpr::Named("Vec<str>".into()),
                     Some(TypeExpr::Named(ref s)) if self.structs.contains_key(s) => {
                         TypeExpr::Named(format!("Vec<{}>", s))

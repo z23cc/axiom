@@ -29,9 +29,10 @@ impl X86Emitter {
             self.emit_u32(layout.frame_bytes as u32);
         }
         self.emit_save_x86_callee_regs();
-        let max_pins = if simd_loops.is_empty() { 4 } else { 0 };
+        // SSE2 SIMD emitters only use caller-saved scratch registers (RAX..R11, XMM0..XMM6), so
+        // callee-saved global interference-graph pinning (RBX, R12..R14) stays active everywhere!
         self.reg_cache
-            .configure_function_pins(ssa, &layout.val_words, max_pins);
+            .configure_function_pins(ssa, &layout.val_words, 4);
         let hits_before = self.reg_cache.hits;
 
         // Save hidden `sret` pointer (R10) BEFORE `param_store_start` so TCO preserves it.
