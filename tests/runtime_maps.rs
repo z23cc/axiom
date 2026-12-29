@@ -1,0 +1,123 @@
+//! Exercise the linked native maps directly, including reusing dirty arena pages.
+use axiom::jit_rt::*;
+use std::ffi::CString;
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod support;
+
+fn keys() -> Vec<CString> {
+    (0..512)
+        .map(|k| CString::new(k.to_string()).unwrap())
+        .collect()
+}
+
+// The counter is process-wide. Only one test in this binary uses the arena.
+fn bytes_at_threshold(cap: u64, update: bool) -> u64 {
+    let names = keys();
+    // SAFETY: both handles and all string arguments remain valid until exit.
+    unsafe {
+        let before = axiom_arena_freed_bytes();
+        axiom_arena_enter();
+        let numbers = axiom_map_with_capacity(cap);
+        let strings = axiom_smap_with_capacity(cap);
+        for (i, name) in names.iter().take(14).enumerate() {
+            axiom_map_set(numbers, i as u64, 1);
+            axiom_smap_set(strings, name.as_ptr().cast(), 1);
+        }
+        if update {
+            axiom_map_reserve(numbers, 14);
+            axiom_smap_reserve(strings, 14);
+            axiom_map_set(numbers, 7, 8);
+            axiom_smap_set(strings, names[7].as_ptr().cast(), 8);
+            assert_eq!(axiom_map_get(numbers, 7), 8);
+            assert_eq!(axiom_smap_get(strings, names[7].as_ptr().cast()), 8);
+            assert_eq!(axiom_map_remove(numbers, 6), 1);
+            axiom_map_set(numbers, 6, 9);
+            assert_eq!(axiom_map_get(numbers, 6), 9);
+        }
+        axiom_arena_exit();
+        axiom_arena_freed_bytes() - before
+    }
+}
+
+#[test]
+fn load_limit_does_not_grow_on_reserve_update_or_reuse() {
+    let first = bytes_at_threshold(0, false);
+    assert_eq!(bytes_at_threshold(14, true), first);
+    assert!(bytes_at_threshold(15, false) > first);
+    compare_with_reference(true);
+}
+
+#[test]
+fn heap_maps_match_reference() {
+    compare_with_reference(false);
+}
+
+fn compare_with_reference(arena: bool) {
+    let names = keys();
+    let mut expected = vec![None; names.len()];
+    let mut seed = 123456789u64;
+    // SAFETY: the two maps are created and destroyed in the same scope.
+    // No pointers into map storage escape. Names are live, NUL-terminated strings.
+    unsafe {
+        if arena {
+            axiom_arena_enter();
+        }
+        let numbers = axiom_map_new();
+        let strings = axiom_smap_new();
+        for step in 0..32768 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let i = (seed >> 32) as usize % names.len();
+            let key = names[i].as_ptr().cast();
+            if step % 8192 == 8191 {
+                axiom_map_clear(numbers);
+                axiom_smap_clear(strings);
+                expected.fill(None);
+            } else if seed.is_multiple_of(3) {
+                let present = expected[i].take().is_some();
+                assert_eq!(axiom_map_remove(numbers, i as u64) != 0, present);
+                assert_eq!(axiom_smap_remove(strings, key) != 0, present);
+            } else {
+                let value = seed % 257;
+                axiom_map_set(numbers, i as u64, value);
+                axiom_smap_set(strings, key, value);
+                expected[i] = Some(value);
+            }
+            if step % 256 == 255 {
+                let len = expected.iter().flatten().count() as u64;
+                assert_eq!(axiom_map_len(numbers), len);
+                assert_eq!(axiom_smap_len(strings), len);
+                for (i, value) in expected.iter().enumerate() {
+                    let key = names[i].as_ptr().cast();
+                    assert_eq!(axiom_map_has(numbers, i as u64) != 0, value.is_some());
+                    assert_eq!(axiom_smap_has(strings, key) != 0, value.is_some());
+                    assert_eq!(axiom_map_get(numbers, i as u64), value.unwrap_or(0));
+                    assert_eq!(axiom_smap_get(strings, key), value.unwrap_or(0));
+                }
+            }
+        }
+        axiom_map_drop(numbers);
+        axiom_smap_drop(strings);
+        if arena {
+            axiom_arena_exit();
+        }
+    }
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn excessive_capacity_is_rejected_before_allocation() {
+    for ty in ["Map", "StrMap"] {
+        let src = format!(
+            "module huge\nfn main() -> u64 {{ let m = {ty}.with_capacity(u64.MAX); m.len() }}"
+        );
+        let (_, err) = support::cli(&src, &["run", "--jit"], 102);
+        assert!(err.contains("Map allocation failed"), "{err}");
+    }
+}

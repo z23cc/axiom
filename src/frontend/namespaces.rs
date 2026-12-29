@@ -67,23 +67,24 @@ pub fn merge_namespaced_modules_with_aliases(
     //    - If `def_count[sym] > 1`:
     //        - non-entry module `M`: rename `sym` -> `M__sym`.
     //        - entry module `E`: keep `sym` unmangled (so `main` and local helpers stay clean).
-    let mut global_qual_map: BTreeMap<(String, String), String> = BTreeMap::new();
-    let mut per_mod_local_map: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut renames = BTreeMap::new();
     for (mname, syms) in &mod_defs {
         let mut local_map = BTreeMap::new();
-        for sym in syms {
-            let collided = def_count.get(sym).copied().unwrap_or(0) > 1;
-            let canonical = if collided && mname != entry {
-                format!("{}__{}", mname, sym)
-            } else {
-                sym.clone()
-            };
-            global_qual_map.insert((mname.clone(), sym.clone()), canonical.clone());
-            if canonical != *sym {
-                local_map.insert(sym.clone(), canonical);
+        if mname != entry {
+            for sym in syms {
+                if def_count[sym] > 1 {
+                    local_map.insert(sym.clone(), format!("{mname}__{sym}"));
+                }
             }
         }
-        per_mod_local_map.insert(mname.clone(), local_map);
+        renames.insert(mname.as_str(), local_map);
+    }
+    let mut aliases_by_caller = BTreeMap::new();
+    for ((caller, alias), target) in import_aliases {
+        aliases_by_caller
+            .entry(caller.as_str())
+            .or_insert_with(BTreeMap::new)
+            .insert(alias.as_str(), target.as_str());
     }
 
     // 3. Rewrite every module cleanly and merge in deterministic order (imports first, entry last).
@@ -113,36 +114,24 @@ pub fn merge_namespaced_modules_with_aliases(
     let mut visibility_violations = Vec::new();
     for mname in ordered_mods {
         let (_, _, orig_mod) = &files[mname];
-        let local_defs = mod_defs.get(mname).cloned().unwrap_or_default();
-        // Expand per-caller alias map (`m::sym` or `pkg::sub::sym` -> target module's canonical sym)
-        let mut caller_qual_map = global_qual_map.clone();
-        let mut caller_alias_targets: BTreeMap<String, String> = BTreeMap::new();
-        for ((caller, alias_key), target_mod) in import_aliases {
-            if caller == mname {
-                caller_alias_targets.insert(alias_key.clone(), target_mod.clone());
-                if let Some(target_syms) = mod_defs.get(target_mod) {
-                    for sym in target_syms {
-                        if let Some(canon) = global_qual_map.get(&(target_mod.clone(), sym.clone()))
-                        {
-                            caller_qual_map.insert((alias_key.clone(), sym.clone()), canon.clone());
-                        }
-                    }
-                }
-            }
-        }
+        let aliases = aliases_by_caller.remove(mname.as_str()).unwrap_or_default();
+        let qualified = QualifiedNames {
+            definitions: &mod_defs,
+            renames: &renames,
+            aliases: &aliases,
+        };
         check_module_visibility(
             mname,
             &orig_mod.items,
-            &local_defs,
+            &mod_defs[mname],
             &mod_private,
             &sym_owner,
-            &caller_alias_targets,
+            &aliases,
             &mut visibility_violations,
         );
-        let mut cloned = orig_mod.clone();
-        let local_map = per_mod_local_map.get(mname).cloned().unwrap_or_default();
-        rewrite_module_items(&mut cloned.items, &local_map, &caller_qual_map);
-        for it in &mut cloned.items {
+        let mut cloned = orig_mod.items.clone();
+        rewrite_module_items(&mut cloned, &renames[mname.as_str()], &qualified);
+        for it in &mut cloned {
             if let Item::Test(t) = it {
                 if mname != entry && test_count[&t.name] > 1 {
                     t.name = format!("{mname}::{}", t.name);
@@ -150,7 +139,7 @@ pub fn merge_namespaced_modules_with_aliases(
             }
         }
         // Two items of one module with the same name both stay, for the checker to report.
-        items.append(&mut cloned.items);
+        items.append(&mut cloned);
     }
 
     Module {
@@ -169,16 +158,13 @@ fn check_module_visibility(
     local_defs: &BTreeSet<String>,
     mod_private: &BTreeMap<String, BTreeSet<String>>,
     sym_owner: &BTreeMap<String, String>,
-    alias_targets: &BTreeMap<String, String>,
+    alias_targets: &BTreeMap<&str, &str>,
     out: &mut Vec<VisibilityViolation>,
 ) {
     let check_ref = |raw: &str, span: Span, out: &mut Vec<VisibilityViolation>| {
         let base = raw.split('<').next().unwrap_or(raw);
         if let Some((raw_tmod, sym)) = base.rsplit_once("::") {
-            let tmod = alias_targets
-                .get(raw_tmod)
-                .map(String::as_str)
-                .unwrap_or(raw_tmod);
+            let tmod = alias_targets.get(raw_tmod).copied().unwrap_or(raw_tmod);
             if tmod != caller_mod && mod_private.get(tmod).is_some_and(|ps| ps.contains(sym)) {
                 out.push(VisibilityViolation {
                     caller_module: caller_mod.to_string(),
@@ -386,10 +372,37 @@ fn top_symbol_name(it: &Item) -> Option<String> {
     }
 }
 
+/// Resolve aliases against shared symbol tables. Only aliases vary per caller.
+struct QualifiedNames<'a> {
+    definitions: &'a BTreeMap<String, BTreeSet<String>>,
+    renames: &'a BTreeMap<&'a str, BTreeMap<String, String>>,
+    aliases: &'a BTreeMap<&'a str, &'a str>,
+}
+
+impl QualifiedNames<'_> {
+    fn resolve(&self, module: &str, symbol: &str) -> Option<String> {
+        let lookup = |name: &str| {
+            if !self.definitions.get(name)?.contains(symbol) {
+                return None;
+            }
+            Some(
+                self.renames[name]
+                    .get(symbol)
+                    .cloned()
+                    .unwrap_or_else(|| symbol.to_owned()),
+            )
+        };
+        self.aliases
+            .get(module)
+            .and_then(|target| lookup(target))
+            .or_else(|| lookup(module))
+    }
+}
+
 fn resolve_name(
     raw: &str,
     local_map: &BTreeMap<String, String>,
-    qual_map: &BTreeMap<(String, String), String>,
+    qual_map: &QualifiedNames<'_>,
     shadowed: &BTreeSet<String>,
 ) -> String {
     // Handle generic wrappers like `billing::Pair<u64,f64>` or `Vec<billing::Record>`
@@ -415,14 +428,11 @@ fn resolve_name(
 fn resolve_plain_name(
     raw: &str,
     local_map: &BTreeMap<String, String>,
-    qual_map: &BTreeMap<(String, String), String>,
+    qual_map: &QualifiedNames<'_>,
     shadowed: &BTreeSet<String>,
 ) -> String {
     if let Some((m, s)) = raw.rsplit_once("::") {
-        if let Some(mapped) = qual_map.get(&(m.to_string(), s.to_string())) {
-            return mapped.clone();
-        }
-        return raw.to_string();
+        return qual_map.resolve(m, s).unwrap_or_else(|| raw.to_owned());
     }
     if shadowed.contains(raw) {
         return raw.to_string();
@@ -436,7 +446,7 @@ fn resolve_plain_name(
 fn rewrite_type(
     ty: &mut TypeExpr,
     local_map: &BTreeMap<String, String>,
-    qual_map: &BTreeMap<(String, String), String>,
+    qual_map: &QualifiedNames<'_>,
 ) {
     let empty = BTreeSet::new();
     match ty {
@@ -465,7 +475,7 @@ fn rewrite_type(
 fn rewrite_module_items(
     items: &mut [Item],
     local_map: &BTreeMap<String, String>,
-    qual_map: &BTreeMap<(String, String), String>,
+    qual_map: &QualifiedNames<'_>,
 ) {
     let empty = BTreeSet::new();
     for it in items {
@@ -543,7 +553,7 @@ fn rewrite_module_items(
 fn rewrite_fn(
     f: &mut FnDef,
     local_map: &BTreeMap<String, String>,
-    qual_map: &BTreeMap<(String, String), String>,
+    qual_map: &QualifiedNames<'_>,
     rename_fn_name: bool,
 ) {
     let empty = BTreeSet::new();
@@ -578,7 +588,7 @@ fn rewrite_fn(
 fn rewrite_block(
     blk: &mut Block,
     local_map: &BTreeMap<String, String>,
-    qual_map: &BTreeMap<(String, String), String>,
+    qual_map: &QualifiedNames<'_>,
     shadowed: &mut BTreeSet<String>,
 ) {
     let mut cur_sh = shadowed.clone();
@@ -593,7 +603,7 @@ fn rewrite_block(
 fn rewrite_stmt(
     stmt: &mut Stmt,
     local_map: &BTreeMap<String, String>,
-    qual_map: &BTreeMap<(String, String), String>,
+    qual_map: &QualifiedNames<'_>,
     shadowed: &mut BTreeSet<String>,
 ) {
     match stmt {
@@ -698,7 +708,7 @@ fn rewrite_stmt(
 fn rewrite_expr(
     e: &mut Expr,
     local_map: &BTreeMap<String, String>,
-    qual_map: &BTreeMap<(String, String), String>,
+    qual_map: &QualifiedNames<'_>,
     shadowed: &BTreeSet<String>,
 ) {
     let empty = BTreeSet::new();
@@ -769,7 +779,7 @@ fn rewrite_expr(
                 fn rewrite_pat(
                     pat: &mut Pattern,
                     local_map: &BTreeMap<String, String>,
-                    qual_map: &BTreeMap<(String, String), String>,
+                    qual_map: &QualifiedNames<'_>,
                     empty: &BTreeSet<String>,
                     arm_sh: &mut BTreeSet<String>,
                 ) {

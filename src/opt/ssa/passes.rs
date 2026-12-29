@@ -188,38 +188,48 @@ impl SsaFn {
             }
         };
 
-        let mut lat: HashMap<ValueId, Lat> = HashMap::new();
+        let linear = self.blocks.len() == 1
+            && self.blocks[0].phis.is_empty()
+            && matches!(
+                self.blocks[0].term,
+                Terminator::Return(_) | Terminator::Unreachable
+            );
+        let mut lat: HashMap<ValueId, Lat> =
+            HashMap::with_capacity(self.blocks[self.entry].insts.len());
         let mut exec_edges: BTreeSet<(BlockId, BlockId)> = BTreeSet::new();
-        let mut exec_blocks: BTreeSet<BlockId> = BTreeSet::new();
+        let mut exec_blocks = vec![false; self.blocks.len()];
         let mut cfg_wl: VecDeque<BlockId> = VecDeque::new();
         let mut in_cfg_wl: Vec<bool> = vec![false; self.blocks.len()];
-        let mut ssa_wl: VecDeque<ValueId> = VecDeque::new();
+        let mut ssa_wl = Vec::new();
 
         // Build deduplicated def-use map (`ValueId -> unique BlockIds`)
         let mut uses: HashMap<ValueId, Vec<BlockId>> = HashMap::new();
-        for bb in &self.blocks {
-            let mut add_use = |v: ValueId, bid: BlockId| {
-                let entry = uses.entry(v).or_default();
-                if entry.last().copied() != Some(bid) {
-                    entry.push(bid);
+        // SSA definitions precede their uses in a straight-line function.
+        // No backedge can revise them, so one forward evaluation suffices.
+        if !linear {
+            for bb in &self.blocks {
+                let mut add_use = |v: ValueId, bid: BlockId| {
+                    let entry = uses.entry(v).or_default();
+                    if entry.last().copied() != Some(bid) {
+                        entry.push(bid);
+                    }
+                };
+                for phi in &bb.phis {
+                    for &(_, v) in &phi.incoming {
+                        add_use(v, bb.id);
+                    }
                 }
-            };
-            for phi in &bb.phis {
-                for &(_, v) in &phi.incoming {
-                    add_use(v, bb.id);
+                for inst in &bb.insts {
+                    for opv in inst.op.operands() {
+                        add_use(opv, bb.id);
+                    }
                 }
-            }
-            for inst in &bb.insts {
-                for opv in inst.op.operands() {
-                    add_use(opv, bb.id);
+                if let Terminator::Branch { cond, .. } = bb.term {
+                    add_use(cond, bb.id);
                 }
-            }
-            if let Terminator::Branch { cond, .. } = bb.term {
-                add_use(cond, bb.id);
             }
         }
-
-        exec_blocks.insert(self.entry);
+        exec_blocks[self.entry] = true;
         cfg_wl.push_back(self.entry);
         in_cfg_wl[self.entry] = true;
 
@@ -306,24 +316,30 @@ impl SsaFn {
         };
 
         let mut iter_guard = 0usize;
-        while (!cfg_wl.is_empty() || !ssa_wl.is_empty()) && iter_guard < 10_000 {
-            iter_guard += 1;
-            let b_id = if let Some(b) = cfg_wl.pop_front() {
-                in_cfg_wl[b] = false;
-                b
-            } else if let Some(v) = ssa_wl.pop_front() {
-                if let Some(ubbs) = uses.get(&v) {
-                    for &ub in ubbs {
-                        if exec_blocks.contains(&ub) && !in_cfg_wl[ub] {
-                            in_cfg_wl[ub] = true;
-                            cfg_wl.push_back(ub);
+        loop {
+            // Batch changed values so a long block is not rescanned once per
+            // instruction. Each live user block enters the next batch once.
+            if cfg_wl.is_empty() {
+                for v in ssa_wl.drain(..) {
+                    if let Some(ubbs) = uses.get(&v) {
+                        for &ub in ubbs {
+                            if exec_blocks[ub] && !in_cfg_wl[ub] {
+                                in_cfg_wl[ub] = true;
+                                cfg_wl.push_back(ub);
+                            }
                         }
                     }
                 }
-                continue;
-            } else {
+            }
+            let Some(b_id) = cfg_wl.pop_front() else {
                 break;
             };
+            if iter_guard >= 10_000 {
+                // Never fold from a partial fixed point.
+                return;
+            }
+            iter_guard += 1;
+            in_cfg_wl[b_id] = false;
 
             // Evaluate Phis (ONLY from executable incoming edges!)
             for phi in &self.blocks[b_id].phis {
@@ -337,7 +353,7 @@ impl SsaFn {
                 let prev = lat.get(&phi.id).cloned().unwrap_or(Lat::Top);
                 if acc != prev {
                     lat.insert(phi.id, acc);
-                    ssa_wl.push_back(phi.id);
+                    ssa_wl.push(phi.id);
                 }
             }
 
@@ -347,44 +363,33 @@ impl SsaFn {
                 let prev = lat.get(&inst.id).cloned().unwrap_or(Lat::Top);
                 if nv != prev {
                     lat.insert(inst.id, nv);
-                    ssa_wl.push_back(inst.id);
+                    if !linear {
+                        ssa_wl.push(inst.id);
+                    }
                 }
             }
 
-            // Evaluate terminator
-            match self.blocks[b_id].term {
-                Terminator::Jump(t) => {
-                    if exec_edges.insert((b_id, t)) {
-                        exec_blocks.insert(t);
-                        cfg_wl.push_back(t);
-                    }
+            // Record each incoming edge for phi evaluation, but schedule
+            // the successor only once if several predecessors reached it.
+            let mut visit = |target: BlockId| {
+                if exec_edges.insert((b_id, target)) && !in_cfg_wl[target] {
+                    exec_blocks[target] = true;
+                    in_cfg_wl[target] = true;
+                    cfg_wl.push_back(target);
                 }
+            };
+            match self.blocks[b_id].term {
+                Terminator::Jump(t) => visit(t),
                 Terminator::Branch {
                     cond,
                     then_bb,
                     else_bb,
-                } => match lat.get(&cond).cloned().unwrap_or(Lat::Top) {
-                    Lat::Bool(true) => {
-                        if exec_edges.insert((b_id, then_bb)) {
-                            exec_blocks.insert(then_bb);
-                            cfg_wl.push_back(then_bb);
-                        }
-                    }
-                    Lat::Bool(false) => {
-                        if exec_edges.insert((b_id, else_bb)) {
-                            exec_blocks.insert(else_bb);
-                            cfg_wl.push_back(else_bb);
-                        }
-                    }
-                    Lat::Overdefined => {
-                        if exec_edges.insert((b_id, then_bb)) {
-                            exec_blocks.insert(then_bb);
-                            cfg_wl.push_back(then_bb);
-                        }
-                        if exec_edges.insert((b_id, else_bb)) {
-                            exec_blocks.insert(else_bb);
-                            cfg_wl.push_back(else_bb);
-                        }
+                } => match lat.get(&cond) {
+                    Some(Lat::Bool(true)) => visit(then_bb),
+                    Some(Lat::Bool(false)) => visit(else_bb),
+                    Some(Lat::Overdefined) => {
+                        visit(then_bb);
+                        visit(else_bb);
                     }
                     _ => {}
                 },
@@ -395,7 +400,7 @@ impl SsaFn {
         // Materialize folded constants & prune constant branches!
         let mut cfg_changed = false;
         for bb in &mut self.blocks {
-            if !exec_blocks.contains(&bb.id) {
+            if !exec_blocks[bb.id] {
                 continue;
             }
             for inst in &mut bb.insts {
@@ -1407,11 +1412,19 @@ impl SsaFn {
 
     fn run_ssa_bounds_elision(&mut self) {
         let loops = self.detect_natural_loops();
+        if loops.is_empty() {
+            return;
+        }
         // Map ValueId -> SsaOp for quick lookup
         let mut def_ops: HashMap<ValueId, SsaOp> = HashMap::new();
         for bb in &self.blocks {
             for inst in &bb.insts {
-                def_ops.insert(inst.id, inst.op.clone());
+                if matches!(
+                    inst.op,
+                    SsaOp::BinOp { .. } | SsaOp::ConstInt(_) | SsaOp::VecLen { .. }
+                ) {
+                    def_ops.insert(inst.id, inst.op.clone());
+                }
             }
         }
 
@@ -1579,7 +1592,15 @@ impl SsaFn {
         let mut vec_cap_defs: HashMap<ValueId, (BlockId, usize, ValueId)> = HashMap::new();
         for bb in &self.blocks {
             for (idx, inst) in bb.insts.iter().enumerate() {
-                def_ops.insert(inst.id, inst.op.clone());
+                if matches!(
+                    inst.op,
+                    SsaOp::Copy(_)
+                        | SsaOp::Coerce { .. }
+                        | SsaOp::BinOp { .. }
+                        | SsaOp::ConstInt(_)
+                ) {
+                    def_ops.insert(inst.id, inst.op.clone());
+                }
                 match &inst.op {
                     SsaOp::MethodCall {
                         receiver_val: None,
@@ -2395,6 +2416,15 @@ impl SsaFn {
     /// on provably 32-bit values and replace them with a single `SsaOp::Crc32Byte`!
     pub fn recognize_crc32_idioms(&mut self) {
         const IEEE_POLY: i128 = 0xEDB8_8320;
+        // Avoid constructing an instruction index for unrelated functions.
+        if !self
+            .blocks
+            .iter()
+            .flat_map(|bb| &bb.insts)
+            .any(|i| matches!(i.op, SsaOp::ConstInt(IEEE_POLY)))
+        {
+            return;
+        }
         let rpo = self.compute_rpo();
 
         let mut inst_map: HashMap<ValueId, SsaOp> = HashMap::new();

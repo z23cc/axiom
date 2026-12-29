@@ -402,6 +402,43 @@ fn proof_cache_bounds_history_and_retains_the_current_module() {
 }
 
 #[test]
+fn mixed_cache_misses_keep_source_order_and_refinement_checks() {
+    use VerifyStatus::{ProofFailed, Proven, Unchecked};
+    let m = module(
+        "module cachemix
+        type Plain = u64;
+        type Port = u64 where self > 0;
+        fn plain(x: Plain) -> Plain { x }
+        fn port(p: Port) -> Port { p }
+        fn base() -> u64 { 7 }
+        fn reject() -> u64 { port(0) }
+        fn last() -> u64 { 8 }",
+    );
+    let expected = [
+        ("plain", Unchecked),
+        ("port", Proven),
+        ("base", Unchecked),
+        ("reject", ProofFailed),
+        ("last", Unchecked),
+    ];
+    let check = |results: &[axiom::smt::FnVerification]| {
+        let actual: Vec<_> = results
+            .iter()
+            .map(|v| (v.fn_name.as_str(), v.status.clone()))
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(results[3].counterexample.is_some());
+    };
+    check(&axiom::smt::verify_module(&m));
+    let mut db = IncrementalDb::new();
+    for counts in [(0, 2), (4, 1)] {
+        let report = db.check_incremental(&m);
+        assert_eq!((report.cache_hits, report.z3_invocations), counts);
+        check(&report.verifications);
+    }
+}
+
+#[test]
 fn fallback_simulation_is_never_cached() {
     let m = module("module m\nfn f(x: i64) -> i64 ensures |r| { r == x } { x | 1 }");
     let mut db = IncrementalDb::new();

@@ -907,7 +907,7 @@ fn is_readonly_method(method: &str) -> bool {
     )
 }
 
-fn expr_is_readonly_pure(e: &Expr, pure_fns: &BTreeMap<String, TypeExpr>) -> bool {
+fn expr_is_readonly_pure<'a>(e: &'a Expr, is_pure: &mut impl FnMut(&'a str) -> bool) -> bool {
     match e {
         Expr::IntLit(_, _)
         | Expr::FloatLit(_, _)
@@ -915,22 +915,22 @@ fn expr_is_readonly_pure(e: &Expr, pure_fns: &BTreeMap<String, TypeExpr>) -> boo
         | Expr::StrLit(_, _)
         | Expr::Var(_, _) => true,
         Expr::Binary { lhs, rhs, .. } => {
-            expr_is_readonly_pure(lhs, pure_fns) && expr_is_readonly_pure(rhs, pure_fns)
+            expr_is_readonly_pure(lhs, is_pure) && expr_is_readonly_pure(rhs, is_pure)
         }
         Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
-            expr_is_readonly_pure(expr, pure_fns)
+            expr_is_readonly_pure(expr, is_pure)
         }
         Expr::Call { callee, args, .. } => {
-            pure_fns.contains_key(callee)
+            is_pure(callee)
                 && args
                     .iter()
-                    .all(|a| a.mode == ParamMode::Read && expr_is_readonly_pure(&a.expr, pure_fns))
+                    .all(|a| a.mode == ParamMode::Read && expr_is_readonly_pure(&a.expr, is_pure))
         }
         Expr::MethodCall { method, args, .. } => {
             is_readonly_method(method)
                 && args
                     .iter()
-                    .all(|a| a.mode == ParamMode::Read && expr_is_readonly_pure(&a.expr, pure_fns))
+                    .all(|a| a.mode == ParamMode::Read && expr_is_readonly_pure(&a.expr, is_pure))
         }
         Expr::IfExpr {
             cond,
@@ -938,47 +938,47 @@ fn expr_is_readonly_pure(e: &Expr, pure_fns: &BTreeMap<String, TypeExpr>) -> boo
             else_blk,
             ..
         } => {
-            expr_is_readonly_pure(cond, pure_fns)
-                && block_is_readonly_pure(then_blk, pure_fns)
-                && block_is_readonly_pure(else_blk, pure_fns)
+            expr_is_readonly_pure(cond, is_pure)
+                && block_is_readonly_pure(then_blk, is_pure)
+                && block_is_readonly_pure(else_blk, is_pure)
         }
         _ => false,
     }
 }
 
-fn block_is_readonly_pure(blk: &Block, pure_fns: &BTreeMap<String, TypeExpr>) -> bool {
+fn block_is_readonly_pure<'a>(blk: &'a Block, is_pure: &mut impl FnMut(&'a str) -> bool) -> bool {
     for s in &blk.stmts {
         let ok = match s {
-            Stmt::Let { value, .. } => expr_is_readonly_pure(value, pure_fns),
+            Stmt::Let { value, .. } => expr_is_readonly_pure(value, is_pure),
             Stmt::Assign { target, value, .. } => {
                 matches!(target, LValue::Var(_, _) | LValue::Field { .. })
-                    && expr_is_readonly_pure(value, pure_fns)
+                    && expr_is_readonly_pure(value, is_pure)
             }
-            Stmt::ExprStmt { expr, .. } => expr_is_readonly_pure(expr, pure_fns),
+            Stmt::ExprStmt { expr, .. } => expr_is_readonly_pure(expr, is_pure),
             Stmt::Return { value, .. } => value
                 .as_ref()
-                .is_none_or(|v| expr_is_readonly_pure(v, pure_fns)),
+                .is_none_or(|v| expr_is_readonly_pure(v, is_pure)),
             Stmt::If {
                 cond,
                 then_blk,
                 else_blk,
                 ..
             } => {
-                expr_is_readonly_pure(cond, pure_fns)
-                    && block_is_readonly_pure(then_blk, pure_fns)
+                expr_is_readonly_pure(cond, is_pure)
+                    && block_is_readonly_pure(then_blk, is_pure)
                     && else_blk
                         .as_ref()
-                        .is_none_or(|eb| block_is_readonly_pure(eb, pure_fns))
+                        .is_none_or(|eb| block_is_readonly_pure(eb, is_pure))
             }
             Stmt::While { cond, body, .. } => {
-                expr_is_readonly_pure(cond, pure_fns) && block_is_readonly_pure(body, pure_fns)
+                expr_is_readonly_pure(cond, is_pure) && block_is_readonly_pure(body, is_pure)
             }
             Stmt::ForRange {
                 start, end, body, ..
             } => {
-                expr_is_readonly_pure(start, pure_fns)
-                    && expr_is_readonly_pure(end, pure_fns)
-                    && block_is_readonly_pure(body, pure_fns)
+                expr_is_readonly_pure(start, is_pure)
+                    && expr_is_readonly_pure(end, is_pure)
+                    && block_is_readonly_pure(body, is_pure)
             }
             _ => false,
         };
@@ -988,7 +988,7 @@ fn block_is_readonly_pure(blk: &Block, pure_fns: &BTreeMap<String, TypeExpr>) ->
     }
     blk.tail
         .as_ref()
-        .is_none_or(|t| expr_is_readonly_pure(t, pure_fns))
+        .is_none_or(|t| expr_is_readonly_pure(t, is_pure))
 }
 
 fn collect_pure_scalar_fns(m: &Module) -> BTreeMap<String, TypeExpr> {
@@ -1014,20 +1014,24 @@ fn collect_pure_scalar_fns(m: &Module) -> BTreeMap<String, TypeExpr> {
             }
         }
     }
-    // Greatest fixed-point: remove any candidate whose body is not provably read-only pure.
-    loop {
-        let mut removed = false;
-        let snapshot = pure.clone();
-        for item in &m.items {
-            if let Item::Fn(f) = item {
-                if pure.contains_key(&f.name) && !block_is_readonly_pure(&f.body, &snapshot) {
-                    pure.remove(&f.name);
-                    removed = true;
-                }
-            }
+    // Propagate exclusions backwards. A cycle stays pure unless it
+    // contains or calls an impure function. Visit each body only once.
+    let mut callers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut impure = Vec::new();
+    for item in &m.items {
+        let Item::Fn(f) = item else { continue };
+        if pure.contains_key(&f.name)
+            && !block_is_readonly_pure(&f.body, &mut |callee| {
+                callers.entry(callee).or_default().push(&f.name);
+                pure.contains_key(callee)
+            })
+        {
+            impure.push(f.name.as_str());
         }
-        if !removed {
-            break;
+    }
+    while let Some(name) = impure.pop() {
+        if pure.remove(name).is_some() {
+            impure.extend(callers.get(name).into_iter().flatten().copied());
         }
     }
     pure
@@ -1437,4 +1441,30 @@ fn hoist_pure_loop_invariant_calls(m: &mut Module) -> usize {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod purity_tests {
+    use super::*;
+
+    #[test]
+    fn exclusions_propagate_through_cycles_and_nested_arguments() {
+        let module = crate::parser::parse_module(
+            r#"module purity
+fn identity(x: u64) -> u64 { x }
+fn left(x: u64) -> u64 { right(x) }
+fn right(x: u64) -> u64 { left(x) }
+fn outer(x: u64) -> u64 { identity(a(x)) }
+fn a(x: u64) -> u64 { b(x) }
+fn b(x: u64) -> u64 { a(x) + leaf(x) }
+fn leaf(x: u64) -> u64 { match x { 0 => 1, _ => 2, } }
+"#,
+        )
+        .unwrap();
+        let pure = collect_pure_scalar_fns(&module);
+        assert_eq!(
+            pure.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["identity", "left", "right"]
+        );
+    }
 }

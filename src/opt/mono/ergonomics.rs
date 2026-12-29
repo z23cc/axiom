@@ -998,6 +998,131 @@ fn lower_ergo_expr(
     }
 }
 
+/// Reserve once for an immediately following, fixed-size fill. Keep push
+/// checked unless the SSA pass independently proves it safe to elide.
+fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
+    fn scalar(expr: &Expr) -> bool {
+        match expr {
+            Expr::IntLit(..) | Expr::FloatLit(..) | Expr::Var(..) => true,
+            Expr::Binary { lhs, rhs, .. } => scalar(lhs) && scalar(rhs),
+            Expr::Unary { expr, .. } => scalar(expr),
+            _ => false,
+        }
+    }
+
+    let Some((last, before)) = stmts.split_last_mut() else {
+        return;
+    };
+    let (init, push, count) = match last {
+        Stmt::ForRange {
+            start: Expr::IntLit(0, _),
+            end: Expr::IntLit(n, _),
+            body,
+            ..
+        } if body.tail.is_none() && body.stmts.len() == 1 => {
+            (before.last_mut(), &body.stmts[0], *n)
+        }
+        Stmt::While {
+            cond:
+                Expr::Binary {
+                    op: BinOp::Lt,
+                    lhs,
+                    rhs,
+                    ..
+                },
+            body,
+            ..
+        } if body.tail.is_none() && body.stmts.len() == 2 => {
+            let (Expr::Var(i, _), Expr::IntLit(n, _)) = (&**lhs, &**rhs) else {
+                return;
+            };
+            let Some((
+                Stmt::Let {
+                    name,
+                    value: Expr::IntLit(0, _),
+                    ..
+                },
+                prefix,
+            )) = before.split_last_mut()
+            else {
+                return;
+            };
+            let Stmt::Assign {
+                target: LValue::Var(dest, _),
+                op,
+                value,
+                ..
+            } = &body.stmts[1]
+            else {
+                return;
+            };
+            if name != i || dest != i {
+                return;
+            }
+            match (op, value) {
+                (AssignOp::AddAssign, Expr::IntLit(1, _)) => {}
+                (
+                    AssignOp::Assign,
+                    Expr::Binary {
+                        op: BinOp::Add,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                ) if matches!(&**lhs, Expr::Var(src, _) if src == i)
+                    && matches!(&**rhs, Expr::IntLit(1, _)) => {}
+                _ => return,
+            }
+            (prefix.last_mut(), &body.stmts[0], *n)
+        }
+        _ => return,
+    };
+    // Skip fills that already fit the initial capacity. Bound speculative
+    // allocation to 8 MiB even if evaluation of a push argument traps.
+    if !(17..=1_048_576).contains(&count) {
+        return;
+    }
+    let Some(Stmt::Let {
+        name,
+        value:
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                span,
+            },
+        ..
+    }) = init
+    else {
+        return;
+    };
+    if receiver != "Vec" || method != "new" || !args.is_empty() {
+        return;
+    }
+    let Stmt::ExprStmt {
+        expr:
+            Expr::MethodCall {
+                receiver: dst,
+                method: op,
+                args: values,
+                ..
+            },
+        ..
+    } = push
+    else {
+        return;
+    };
+    if dst == name && op == "push" && values.len() == 1 && scalar(&values[0].expr) {
+        stats.vector_fills_presized += 1;
+        *method = "with_capacity".into();
+        args.push(CallArg {
+            mode: ParamMode::Read,
+            expr: Expr::IntLit(count, *span),
+            span: *span,
+        });
+    }
+}
+
 fn lower_ergo_block(
     blk: &mut Block,
     table_names: &BTreeSet<String>,
@@ -1308,6 +1433,7 @@ fn lower_ergo_block(
                 lower_ergo_block(body, table_names, vec_kinds, &mut child_sb, counter, stats);
                 out.extend(hoist);
                 out.push(stmt);
+                presize_fill(&mut out, stats);
             }
             Stmt::ParFor {
                 start, end, body, ..
@@ -1364,6 +1490,7 @@ fn lower_ergo_block(
                 let mut sb = safe_bounds.clone();
                 lower_ergo_block(body, table_names, vec_kinds, &mut sb, counter, stats);
                 out.push(stmt);
+                presize_fill(&mut out, stats);
             }
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 let mut sb = safe_bounds.clone();

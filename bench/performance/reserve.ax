@@ -1,0 +1,19 @@
+module incremental_reserve
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    arena {
+        let mut v = Vec.new();
+        let mut i: u64 = 0;
+        while i < 160000 {
+            v.reserve(i + 1024);
+            let mut j: u64 = 0;
+            while j < 1024 {
+                v.push(i + j);
+                j += 1;
+            }
+            i += 1024;
+        }
+        total = v.get(0) + v.get(160000) + v.get(1023) + v.len();
+    }
+    total
+}

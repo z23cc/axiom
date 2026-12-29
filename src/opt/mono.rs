@@ -21,6 +21,7 @@ pub struct MonoStats {
     pub comptime_exprs_folded: usize,
     pub trait_methods_monomorphized: usize,
     pub bounds_checks_elided: usize,
+    pub vector_fills_presized: usize,
     pub auto_drops_inserted: usize,
     pub ownership_moves_tracked: usize,
     pub auto_arenas_promoted: usize,

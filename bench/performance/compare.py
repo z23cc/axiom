@@ -1,0 +1,220 @@
+"""Compare two release binaries on macOS arm64 or Linux x86_64. Write samples to stdout."""
+
+import argparse
+import csv
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from platform import machine
+from statistics import median
+from time import perf_counter_ns
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+
+
+def fixtures(folder):
+    # Stress a long basic block and a long chain of callers independently.
+    functions = [
+        f"fn step{i}(x: u64) -> u64 {{ let y = (x *% {i + 1}) +% {i}; (y ^ (y >> 11)) *% 33 }}"
+        for i in range(500)
+    ]
+    calls = [f"x = step{i}(x);" for i in range(500)]
+    many = [
+        "module many",
+        *functions,
+        "fn main() -> u64 { let mut x: u64 = 1;",
+        *calls,
+        "x }",
+    ]
+    (folder / "many.ax").write_text("\n".join(many))
+    chain = ["module chain", "fn f0(x: u64) -> u64 { match x { 0 => 1, _ => 2, } }"]
+    chain.extend(f"fn f{i}(x: u64) -> u64 {{ f{i - 1}(x) }}" for i in range(1, 1001))
+    chain.append("fn main() -> u64 { f1000(0) }")
+    (folder / "chain.ax").write_text("\n".join(chain))
+
+    for name, cap, count in (
+        ("sparse", 4000000, 128),
+        ("threshold", 917503, 917504),
+        ("dense", 750000, 750000),
+    ):
+        (folder / f"{name}.ax").write_text(f"""module maps
+fn main() -> u64 {{
+    let mut answer: u64 = 0;
+    arena {{
+        let mut m = Map.with_capacity({cap});
+        for i in 0..{count} {{ m.set(i, i); }}
+        m.set(7, 55);
+        answer = m.get(7) + m.len();
+    }}
+    answer
+}}
+""")
+
+    # Repeated imports should not cause repeated parsing of shared.ax.
+    (folder / "shared.ax").write_text("module shared\n" + "\n".join(functions[:100]))
+    imports = []
+    for i in range(150):
+        imports.append(f"import part{i};")
+        (folder / f"part{i}.ax").write_text(
+            f"module part{i}\nimport shared as s;\nfn value() -> u64 {{ s::step0({i}) }}"
+        )
+    (folder / "project.ax").write_text(
+        "module project\n"
+        + "\n".join(imports)
+        + "\nfn main() -> u64 { part1::value() }"
+    )
+
+
+def run(command, cache):
+    env = dict(os.environ, TMPDIR=str(cache), AXIOM_PROOF_CACHE_DIR=str(cache))
+    start = perf_counter_ns()
+    with subprocess.Popen(command, stdout=subprocess.PIPE, env=env) as child:
+        output = child.stdout.read().decode()
+        _, status, usage = os.wait4(child.pid, 0)
+        elapsed = (perf_counter_ns() - start) / 1e6
+        child.returncode = os.waitstatus_to_exitcode(status)
+        if child.returncode:
+            raise RuntimeError((command, child.returncode, output))
+    return (
+        output,
+        elapsed,
+        usage.ru_maxrss / (2**20 if sys.platform == "darwin" else 1024),
+    )
+
+
+def measure(version, folder, case, mode, expected, trial):
+    src = folder / f"{case}.ax"
+    jit_ms = exec_ms = ""
+    if mode == "aot":
+        out, wall, rss = run([folder / case], folder)
+    elif mode == "build":
+        _, wall, rss = run(
+            [version, "build", src, "--no-cache", "-o", folder / "cc"], folder
+        )
+        return wall, rss, "", ""
+    elif mode == "check":
+        out, wall, rss = run([version, "check", src, "--incremental", "--json"], folder)
+        info = json.loads(out)
+        if (
+            not info["ok"]
+            or info["files"] != 152
+            or info["z3_invocations"] != 0
+            or info["z3_cache_hits"] != (0 if trial < 0 else 251)
+        ):
+            raise RuntimeError(info)
+        return wall, rss, "", ""
+    else:
+        cmd = [version, "run", src, "--jit"]
+        if mode == "cold":
+            with tempfile.TemporaryDirectory(dir=folder) as fresh:
+                out, wall, rss = run(cmd, fresh)
+            if "fn-cache hits=0" not in out:
+                raise RuntimeError(out)
+        else:
+            out, wall, rss = run(cmd, folder)
+        jit_ms = float(re.search(r"compile=([.0-9]+)", out)[1])
+        exec_ms = float(re.search(r"exec=([.0-9]+)", out)[1]) / 1000
+    if int(out.split()[-1]) != expected:
+        raise RuntimeError((case, expected, out))
+    return wall, rss, jit_ms, exec_ms
+
+
+def compare(root, versions, runs):
+    dirs = [root / "baseline", root / "candidate"]
+    sources = {
+        "ledger": ROOT / "examples/soa_perf_bench.ax",
+        "v32": ROOT / "examples/v32_systems_velocity.ax",
+        "self": ROOT / "bootstrap/axiomc_self.ax",
+        "arena": HERE / "arena.ax",
+        "reserve": HERE / "reserve.ax",
+    }
+    for folder in dirs:
+        folder.mkdir()
+        fixtures(folder)
+        for name, path in sources.items():
+            (folder / f"{name}.ax").write_bytes(path.read_bytes())
+
+    writer = csv.writer(sys.stdout)
+    writer.writerow(
+        [
+            "case",
+            "mode",
+            "version",
+            "trial",
+            "wall_ms",
+            "rss_mib",
+            "jit_compile_ms",
+            "jit_exec_ms",
+        ]
+    )
+    cases = [
+        ("many", 15084688124778634724, ("cold", "warm")),
+        ("chain", 1, ("cold", "warm")),
+        ("v32", 2611, ("cold", "warm")),
+        ("project", None, ("check",)),
+        ("ledger", 500014500000, ("aot",)),
+        ("self", None, ("build",)),
+    ]
+    for name, expected in [
+        ("arena", 8001600),
+        ("reserve", 321791),
+        ("sparse", 183),
+        ("threshold", 917559),
+        ("dense", 750055),
+    ]:
+        cases.append((name, expected, ("aot", "warm")))
+    for name, expected, modes in cases:
+        for mode in modes:
+            if mode == "aot":
+                for version, folder in zip(versions, dirs):
+                    run(
+                        [
+                            version,
+                            "build",
+                            folder / f"{name}.ax",
+                            "--no-cache",
+                            "-o",
+                            folder / name,
+                        ],
+                        folder,
+                    )
+            samples = [[], []]
+            # One untimed warm-up each. Alternate order to limit drift.
+            for trial in range(-1, runs):
+                for i in [0, 1] if trial % 2 else [1, 0]:
+                    row = measure(versions[i], dirs[i], name, mode, expected, trial)
+                    if trial >= 0:
+                        samples[i].append(row)
+                        writer.writerow([name, mode, dirs[i].name, trial, *row])
+            for folder, group in zip(dirs, samples):
+                print(
+                    name,
+                    mode,
+                    folder.name,
+                    *(round(median(col), 4) for col in zip(*group) if col[0] != ""),
+                    file=sys.stderr,
+                )
+    for folder in dirs:
+        run([folder / "cc", dirs[0] / "self.ax", folder / "next.ll"], folder)
+    ir = [(f / "next.ll").read_bytes() for f in dirs]
+    if not ir[0] or ir[0] != ir[1]:
+        raise RuntimeError("bootstrap output differs")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binaries", type=Path, nargs=2)
+    parser.add_argument("--runs", type=int, default=11)
+    args = parser.parse_args()
+    if (sys.platform, machine()) not in {
+        ("darwin", "arm64"),
+        ("linux", "x86_64"),
+    } or args.runs < 1:
+        parser.error("requires a supported JIT host and at least one run")
+    with tempfile.TemporaryDirectory() as temp:
+        compare(Path(temp), [p.resolve() for p in args.binaries], args.runs)

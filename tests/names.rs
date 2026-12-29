@@ -182,3 +182,34 @@ fn two_files_cannot_be_the_same_module() {
     assert!(err.contains("module 'util' has two files"), "{err}");
     assert!(err.contains("a.ax") && err.contains("b.ax"), "{err}");
 }
+
+#[test]
+fn aliases_remain_local_to_importers_of_shared_modules() {
+    let main = "module main
+        import a;
+        import b;
+        fn main() -> u64 { a::value() * 10 + b::value() }";
+    let modules = [
+        (
+            "a.ax",
+            "module a
+            import x as local;
+            import common;
+            pub fn value() -> u64 { local::n() + common::base() }",
+        ),
+        (
+            "b.ax",
+            "module b
+            import y as local;
+            import common;
+            pub fn value() -> u64 { local::n() + common::base() }",
+        ),
+        ("x.ax", "module x\npub fn n() -> u64 { 1 }"),
+        ("y.ax", "module y\npub fn n() -> u64 { 2 }"),
+        ("common.ax", "module common\npub fn base() -> u64 { 3 }"),
+    ];
+    for args in ENGINES {
+        let (out, _) = workspace(main, &modules, args, 0);
+        assert!(out.trim_end().ends_with(" 45"), "{args:?}: {out}");
+    }
+}

@@ -85,8 +85,7 @@ struct VarInfo {
 }
 
 pub fn check_module(m: &Module) -> CheckResult {
-    let mut linked = m.clone();
-    crate::stdlib::link_referenced_stdlib(&mut linked);
+    let linked = crate::stdlib::with_referenced_stdlib(m);
     let mut res = check_module_linked(&linked);
     // Not in `linked`: a program can have its own `Option`. First, because more errors follow from
     // the wrong one of the two.
@@ -246,6 +245,13 @@ fn check_module_linked(m: &Module) -> CheckResult {
     let mut res = check_items(m);
     // Whether a value is owned, or can be the key of a map, depends on its type. So a generic
     // function can break a rule that only its copies show.
+    if !m
+        .items
+        .iter()
+        .any(|it| matches!(it, Item::Fn(f) if !f.type_params.is_empty()))
+    {
+        return res;
+    }
     let mut copies = m.clone();
     if monomorphize_generic_fns(&mut copies, OnUnknownType::AssumeU64).instances > 0 {
         let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
