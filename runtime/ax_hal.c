@@ -84,6 +84,12 @@ typedef struct {
 } AxVirtFile;
 
 typedef struct {
+    uint64_t port;
+    char* path;
+    char* body;
+} AxVirtNetRoute;
+
+typedef struct {
     uint64_t rng;
     uint64_t clock;
     uint64_t time_ns;
@@ -91,6 +97,11 @@ typedef struct {
     AxVirtFile* files;
     size_t file_count;
     size_t file_cap;
+    uint64_t net_drop_requests;
+    uint64_t next_virt_port;
+    AxVirtNetRoute* routes;
+    size_t route_count;
+    size_t route_cap;
 } AxVirtualHalState;
 
 static AxVirtualHalState g_ax_virt_state = {
@@ -98,6 +109,11 @@ static AxVirtualHalState g_ax_virt_state = {
     1700000000ULL,
     1700000000000000000ULL,
     0ULL,
+    NULL,
+    0,
+    0,
+    0ULL,
+    18080ULL,
     NULL,
     0,
     0,
@@ -113,6 +129,109 @@ static void ax_virt_fs_clear_locked(AxVirtualHalState* st) {
     st->file_count = 0;
     st->file_cap = 0;
     st->fs_fail_writes = 0;
+}
+
+static void ax_virt_net_clear_locked(AxVirtualHalState* st) {
+    for (size_t i = 0; i < st->route_count; i++) {
+        free(st->routes[i].path);
+        free(st->routes[i].body);
+    }
+    free(st->routes);
+    st->routes = NULL;
+    st->route_count = 0;
+    st->route_cap = 0;
+    st->net_drop_requests = 0;
+    st->next_virt_port = 18080ULL;
+}
+
+static void ax_virt_net_put_locked(AxVirtualHalState* st, uint64_t port, const char* path, const char* body) {
+    const char* p = path ? path : "*";
+    const char* b = body ? body : "";
+    size_t blen = strlen(b);
+    for (size_t i = 0; i < st->route_count; i++) {
+        if (st->routes[i].port == port && strcmp(st->routes[i].path, p) == 0) {
+            char* nb = (char*)malloc(blen + 1);
+            if (!nb) return;
+            memcpy(nb, b, blen + 1);
+            free(st->routes[i].body);
+            st->routes[i].body = nb;
+            return;
+        }
+    }
+    if (st->route_count == st->route_cap) {
+        size_t ncap = st->route_cap ? st->route_cap * 2 : 8;
+        AxVirtNetRoute* nr = (AxVirtNetRoute*)realloc(st->routes, ncap * sizeof(AxVirtNetRoute));
+        if (!nr) return;
+        st->routes = nr;
+        st->route_cap = ncap;
+    }
+    size_t plen = strlen(p);
+    char* pcopy = (char*)malloc(plen + 1);
+    char* bcopy = (char*)malloc(blen + 1);
+    if (!pcopy || !bcopy) {
+        free(pcopy);
+        free(bcopy);
+        return;
+    }
+    memcpy(pcopy, p, plen + 1);
+    memcpy(bcopy, b, blen + 1);
+    st->routes[st->route_count].port = port;
+    st->routes[st->route_count].path = pcopy;
+    st->routes[st->route_count].body = bcopy;
+    st->route_count++;
+}
+
+static uint64_t ax_virt_net_http_serve_bg(void* ctx, uint64_t port, const char* body) {
+    AxVirtualHalState* st = (AxVirtualHalState*)ctx;
+    pthread_mutex_lock(&g_ax_hal_mu);
+    uint64_t bound = (port == 0) ? st->next_virt_port++ : port;
+    ax_virt_net_put_locked(st, bound, "*", body ? body : "");
+    pthread_mutex_unlock(&g_ax_hal_mu);
+    return bound;
+}
+
+static const char* ax_virt_net_lookup(AxVirtualHalState* st, uint64_t port, const char* path) {
+    if (!path || port == 0) return "";
+    pthread_mutex_lock(&g_ax_hal_mu);
+    if (st->net_drop_requests) {
+        pthread_mutex_unlock(&g_ax_hal_mu);
+        return "";
+    }
+    const char* found = NULL;
+    for (size_t i = 0; i < st->route_count; i++) {
+        if (st->routes[i].port == port && strcmp(st->routes[i].path, path) == 0) {
+            found = st->routes[i].body;
+            break;
+        }
+    }
+    if (!found) {
+        for (size_t i = 0; i < st->route_count; i++) {
+            if (st->routes[i].port == port && strcmp(st->routes[i].path, "*") == 0) {
+                found = st->routes[i].body;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        pthread_mutex_unlock(&g_ax_hal_mu);
+        return "";
+    }
+    size_t n = strlen(found);
+    char* copy = ax_alloc_str_buf(n + 1);
+    if (copy) memcpy(copy, found, n + 1);
+    pthread_mutex_unlock(&g_ax_hal_mu);
+    return copy ? copy : "";
+}
+
+static const char* ax_virt_net_http_get(void* ctx, const char* host, uint64_t port, const char* path) {
+    (void)host;
+    return ax_virt_net_lookup((AxVirtualHalState*)ctx, port, path);
+}
+
+static const char* ax_virt_net_http_post(void* ctx, const char* host, uint64_t port, const char* path, const char* body) {
+    (void)host;
+    (void)body;
+    return ax_virt_net_lookup((AxVirtualHalState*)ctx, port, path);
 }
 
 static const char* ax_virt_fs_read_text(void* ctx, const char* path) {
@@ -227,6 +346,9 @@ static const AxHal g_ax_real_hal = {
     ax_real_rand_u64,
     ax_real_fs_read_text,
     ax_real_fs_write_text,
+    ax_real_net_http_serve_bg,
+    ax_real_net_http_get,
+    ax_real_net_http_post,
     NULL,
 };
 
@@ -237,6 +359,9 @@ static const AxHal g_ax_virt_hal = {
     ax_virt_rand_u64,
     ax_virt_fs_read_text,
     ax_virt_fs_write_text,
+    ax_virt_net_http_serve_bg,
+    ax_virt_net_http_get,
+    ax_virt_net_http_post,
     &g_ax_virt_state,
 };
 
@@ -245,6 +370,7 @@ static const AxHal* g_ax_hal = &g_ax_real_hal;
 void axiom_hal_set_virtual(uint64_t seed) {
     pthread_mutex_lock(&g_ax_hal_mu);
     ax_virt_fs_clear_locked(&g_ax_virt_state);
+    ax_virt_net_clear_locked(&g_ax_virt_state);
     g_ax_virt_state.rng = (seed == 0) ? 0x9E3779B97F4A7C15ULL : seed;
     uint64_t base_sec = 1700000000ULL + (seed % 100000ULL);
     g_ax_virt_state.clock = base_sec;
@@ -265,9 +391,22 @@ void axiom_hal_fs_inject_write_fault(uint64_t fail_writes) {
     pthread_mutex_unlock(&g_ax_hal_mu);
 }
 
+void axiom_hal_net_register_route(uint64_t port, const char* path, const char* body) {
+    pthread_mutex_lock(&g_ax_hal_mu);
+    ax_virt_net_put_locked(&g_ax_virt_state, port, path, body);
+    pthread_mutex_unlock(&g_ax_hal_mu);
+}
+
+void axiom_hal_net_inject_fault(uint64_t drop_requests) {
+    pthread_mutex_lock(&g_ax_hal_mu);
+    g_ax_virt_state.net_drop_requests = drop_requests ? 1ULL : 0ULL;
+    pthread_mutex_unlock(&g_ax_hal_mu);
+}
+
 void axiom_hal_reset_real(void) {
     pthread_mutex_lock(&g_ax_hal_mu);
     ax_virt_fs_clear_locked(&g_ax_virt_state);
+    ax_virt_net_clear_locked(&g_ax_virt_state);
     __atomic_store_n(&g_ax_hal, &g_ax_real_hal, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_ax_hal_mu);
 }
@@ -317,4 +456,19 @@ const char* axiom_fs_read_text(const char* path) {
 uint64_t axiom_fs_write_text(const char* path, const char* content) {
     const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
     return hal->fs_write_text(hal->ctx, path, content);
+}
+
+uint64_t axiom_net_http_serve_bg(uint64_t port, const char* body) {
+    const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
+    return hal->net_http_serve_bg(hal->ctx, port, body);
+}
+
+const char* axiom_net_http_get(const char* host, uint64_t port, const char* path) {
+    const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
+    return hal->net_http_get(hal->ctx, host, port, path);
+}
+
+const char* axiom_net_http_post(const char* host, uint64_t port, const char* path, const char* body) {
+    const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
+    return hal->net_http_post(hal->ctx, host, port, path, body);
 }

@@ -557,3 +557,90 @@ fn impurity_propagates_to_the_entire_call_chain() {
         axiom::codegen_arm64::JitValue::U64(7)
     );
 }
+
+#[test]
+fn full_ssa_struct_impl_incremental_jit_and_x86_fn_cache_hit() {
+    let before = module(
+        r#"module full_inc
+struct Meter { base: u64, step: u64 }
+impl Meter {
+    fn run(self, n: u64) -> u64 {
+        let mut s: u64 = self.base;
+        let mut i: u64 = 0;
+        while i < n {
+            s = s + self.step + i;
+            i = i + 1;
+        }
+        s
+    }
+}
+fn helper_a(x: u64) -> u64 {
+    let m = Meter { base: x, step: 2 };
+    m.run(5)
+}
+fn helper_b(x: u64) -> u64 {
+    let m = Meter { base: x, step: 3 };
+    m.run(4)
+}
+fn main() -> u64 {
+    helper_a(10) + helper_b(20)
+}
+"#,
+    );
+    let after = module(
+        r#"module full_inc
+struct Meter { base: u64, step: u64 }
+impl Meter {
+    fn run(self, n: u64) -> u64 {
+        let mut s: u64 = self.base;
+        let mut i: u64 = 0;
+        while i < n {
+            s = s + self.step + i;
+            i = i + 1;
+        }
+        s
+    }
+}
+fn helper_a(x: u64) -> u64 {
+    let m = Meter { base: x, step: 2 };
+    m.run(5)
+}
+fn helper_b(x: u64) -> u64 {
+    let m = Meter { base: x, step: 7 };
+    m.run(4)
+}
+fn main() -> u64 {
+    helper_a(10) + helper_b(20)
+}
+"#,
+    );
+    // 4 specialized functions: Meter__run, helper_a, helper_b, main.
+    // Editing only `helper_b` keeps 3 functions cached and recompiles only 1, bit-for-bit equal to cold!
+    compare_edit("full-ssa struct impl", &before, &after, (3, 1));
+
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let mut engine = IncrementalJitEngine::new();
+        let r1 = engine.run_incremental(&before).unwrap();
+        // helper_a(10) = 10 + 5*2 + 10 = 30; helper_b(20) = 20 + 4*3 + 6 = 38 => 68
+        assert_eq!(r1.value, axiom::codegen_arm64::JitValue::U64(68));
+        assert_eq!(r1.recompiled_fns, 4);
+        let r2 = engine.run_incremental(&after).unwrap();
+        // helper_a(10) = 30; helper_b(20) = 20 + 4*7 + 6 = 54 => 84
+        assert_eq!(r2.value, axiom::codegen_arm64::JitValue::U64(84));
+        assert_eq!(r2.cache_hits, 3);
+        assert_eq!(r2.recompiled_fns, 1);
+    }
+
+    // Verify persistent x86_64 fn_cache hits on repeated compilation.
+    let _c1 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&after).unwrap();
+    let c2 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&after).unwrap();
+    assert!(
+        c2.fn_cache_hits >= 4,
+        "expected >= 4 x86_64 fn_cache hits on warm compile, got {}",
+        c2.fn_cache_hits
+    );
+}

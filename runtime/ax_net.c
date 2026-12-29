@@ -59,7 +59,8 @@ static void* ax_http_srv_loop(void* raw) {
     return NULL;
 }
 
-uint64_t axiom_net_http_serve_bg(uint64_t port, const char* body) {
+uint64_t ax_real_net_http_serve_bg(void* ctx, uint64_t port, const char* body) {
+    (void)ctx;
     int fd = ax_http_fd(socket(AF_INET, SOCK_STREAM, 0));
     if (fd < 0) return 0;
     int yes = 1;
@@ -92,7 +93,8 @@ uint64_t axiom_net_http_serve_bg(uint64_t port, const char* body) {
     return bound_port;
 }
 
-const char* axiom_net_http_get(const char* host, uint64_t port, const char* path) {
+const char* ax_real_net_http_get(void* ctx, const char* host, uint64_t port, const char* path) {
+    (void)ctx;
     if (!host || !path || port == 0) return "";
     int fd = ax_http_fd(socket(AF_INET, SOCK_STREAM, 0));
     if (fd < 0) return "";
@@ -426,7 +428,8 @@ uint64_t axiom_http_router_serve(void* rp, uint64_t port) {
     return bound_port;
 }
 
-const char* axiom_net_http_post(const char* host, uint64_t port, const char* path, const char* body) {
+const char* ax_real_net_http_post(void* ctx, const char* host, uint64_t port, const char* path, const char* body) {
+    (void)ctx;
     if (!host || !path || port == 0) return "";
     int fd = ax_http_fd(socket(AF_INET, SOCK_STREAM, 0));
     if (fd < 0) return "";

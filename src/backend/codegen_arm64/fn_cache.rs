@@ -38,6 +38,8 @@ pub(super) enum Mode {
     Shared,
     Jit,
     Fast,
+    /// In-process JIT-only cache (may embed live process runtime trampoline addresses; never persisted to disk).
+    JitMem,
 }
 
 impl Mode {
@@ -63,24 +65,31 @@ pub(super) fn lookup(digest: &Digest, jit: bool) -> Option<CachedFnCode> {
     let log = log().read().ok()?;
     log.get(digest, Mode::of(jit))
         .or_else(|| log.get(digest, Mode::Shared))
+        .or_else(|| jit.then(|| log.get(digest, Mode::JitMem)).flatten())
 }
 
 pub(super) fn store(entries: &[(Digest, Mode, CachedFnCode)]) {
     if entries.is_empty() {
         return;
     }
-    let mut records = Vec::new();
+    let mut mem_records = Vec::new();
+    let mut disk_records = Vec::new();
     for (digest, mode, code) in entries {
-        encode_record(&mut records, digest, *mode, code);
+        encode_record(&mut mem_records, digest, *mode, code);
+        if *mode != Mode::JitMem {
+            encode_record(&mut disk_records, digest, *mode, code);
+        }
     }
     if let Ok(mut log) = log().write() {
-        if log.bytes.len() + records.len() > MAX_BYTES {
+        if log.bytes.len() + mem_records.len() > MAX_BYTES {
             *log = Log::default();
         }
-        log.append(&records);
+        log.append(&mem_records);
     }
-    // The cache only saves time, so a failed write is not an error.
-    let _ = append_to_disk(&records);
+    if !disk_records.is_empty() {
+        // The cache only saves time, so a failed write is not an error.
+        let _ = append_to_disk(&disk_records);
+    }
 }
 
 fn append_to_disk(records: &[u8]) -> std::io::Result<()> {

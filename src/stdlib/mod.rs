@@ -49,6 +49,34 @@ pub(crate) fn stamp_stdlib_origin(m: &mut Module, mod_name: &str, trusted_extern
     }
 }
 
+fn parsed_stdlib_items(mod_name: &str) -> Option<&'static [Item]> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<HashMap<&'static str, Vec<Item>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| {
+        let mut m = HashMap::new();
+        for name in [
+            "std_ffi",
+            "std_bytes",
+            "std_json",
+            "std_http",
+            "std_gguf",
+            "std_kv",
+            "std_tokenizer",
+        ] {
+            if let Some(src) = module_source(name) {
+                let mut std_mod = crate::parser::parse_module(src).unwrap_or_else(|e| {
+                    panic!("invalid embedded stdlib module {name}: {}", e.message)
+                });
+                stamp_stdlib_origin(&mut std_mod, name, true);
+                m.insert(name, std_mod.items);
+            }
+        }
+        m
+    });
+    map.get(mod_name).map(Vec::as_slice)
+}
+
 /// Scan `m` for references to standard-library resource types (`Json`/`JsonDoc`, `HttpRouter`,
 /// `Gguf`, `KvCache`, `Tokenizer`) and inject only the referenced stdlib `.ax` modules.
 /// Idempotent and skips any type already defined in `m`.
@@ -87,21 +115,197 @@ pub fn link_referenced_stdlib(m: &mut Module) {
         if !needed || defined_structs.contains(sentinel) {
             continue;
         }
-        let Some(src) = module_source(mod_name) else {
+        let Some(items) = parsed_stdlib_items(mod_name) else {
             continue;
         };
-        let mut std_mod = crate::parser::parse_module(src)
-            .unwrap_or_else(|e| panic!("invalid embedded stdlib module {mod_name}: {}", e.message));
-        stamp_stdlib_origin(&mut std_mod, mod_name, true);
-        for item in std_mod.items {
-            match &item {
+        for item in items {
+            match item {
                 Item::Struct(s) if !defined_structs.insert(s.name.clone()) => continue,
                 Item::ExternFn(ef) if !defined_externs.insert(ef.name.clone()) => continue,
                 _ => {}
             }
-            m.items.push(item);
+            m.items.push(item.clone());
         }
     }
+}
+
+/// Prune uncalled `<stdlib>/*` helper functions not reachable from `main` (post-monomorphization).
+/// Keeps 100% of user functions untouched while avoiding optimizing/emitting unused stdlib methods.
+pub(crate) fn prune_unused_stdlib_fns(m: &mut Module) {
+    use std::collections::{HashMap, VecDeque};
+    let mut fn_map: HashMap<&str, &FnDef> = HashMap::new();
+    for item in &m.items {
+        if let Item::Fn(f) = item {
+            fn_map.insert(f.name.as_str(), f);
+        }
+    }
+    if !fn_map.contains_key("main") {
+        return;
+    }
+
+    fn collect_calls_block<'a>(blk: &'a Block, out: &mut Vec<&'a str>) {
+        for st in &blk.stmts {
+            match st {
+                Stmt::Let { value, .. }
+                | Stmt::Assign { value, .. }
+                | Stmt::ExprStmt { expr: value, .. } => collect_calls_expr(value, out),
+                Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
+                    if let Some(e) = value {
+                        collect_calls_expr(e, out);
+                    }
+                }
+                Stmt::If {
+                    cond,
+                    then_blk,
+                    else_blk,
+                    ..
+                } => {
+                    collect_calls_expr(cond, out);
+                    collect_calls_block(then_blk, out);
+                    if let Some(eb) = else_blk {
+                        collect_calls_block(eb, out);
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    collect_calls_expr(cond, out);
+                    collect_calls_block(body, out);
+                }
+                Stmt::ForRange {
+                    start, end, body, ..
+                }
+                | Stmt::ParFor {
+                    start, end, body, ..
+                } => {
+                    collect_calls_expr(start, out);
+                    collect_calls_expr(end, out);
+                    collect_calls_block(body, out);
+                }
+                Stmt::ForIn { iter, body, .. } => {
+                    collect_calls_expr(iter, out);
+                    collect_calls_block(body, out);
+                }
+                Stmt::Parallel { body, .. }
+                | Stmt::Spawn { body, .. }
+                | Stmt::Arena { body, .. } => {
+                    collect_calls_block(body, out);
+                }
+            }
+        }
+        if let Some(t) = &blk.tail {
+            collect_calls_expr(t, out);
+        }
+    }
+
+    fn collect_calls_expr<'a>(e: &'a Expr, out: &mut Vec<&'a str>) {
+        match e {
+            Expr::Call { callee, args, .. } => {
+                out.push(callee.as_str());
+                for a in args {
+                    collect_calls_expr(&a.expr, out);
+                }
+            }
+            Expr::Var(n, _) => out.push(n.as_str()),
+            Expr::MethodCall { args, .. } => {
+                for a in args {
+                    collect_calls_expr(&a.expr, out);
+                }
+            }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                collect_calls_expr(receiver, out);
+                for a in args {
+                    collect_calls_expr(&a.expr, out);
+                }
+            }
+            Expr::Unary { expr, .. }
+            | Expr::FieldAccess { expr, .. }
+            | Expr::TableIndex { key: expr, .. }
+            | Expr::Sanitize { expr, .. }
+            | Expr::Declassify { expr, .. }
+            | Expr::Comptime { expr, .. }
+            | Expr::Try { expr, .. }
+            | Expr::Old(expr, _) => collect_calls_expr(expr, out),
+            Expr::Binary { lhs, rhs, .. } => {
+                collect_calls_expr(lhs, out);
+                collect_calls_expr(rhs, out);
+            }
+            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+                for (_, v) in fields {
+                    collect_calls_expr(v, out);
+                }
+            }
+            Expr::VecLit { elems, .. } => {
+                for v in elems {
+                    collect_calls_expr(v, out);
+                }
+            }
+            Expr::FormatStr { parts, .. } => {
+                for p in parts {
+                    if let FormatPart::Expr(ex) = p {
+                        collect_calls_expr(ex, out);
+                    }
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                collect_calls_expr(cond, out);
+                collect_calls_block(then_blk, out);
+                collect_calls_block(else_blk, out);
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                collect_calls_expr(scrutinee, out);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        collect_calls_expr(g, out);
+                    }
+                    collect_calls_expr(&a.body, out);
+                }
+            }
+            Expr::Closure { body, .. } => collect_calls_expr(body, out),
+            _ => {}
+        }
+    }
+
+    let mut reachable: BTreeSet<String> = BTreeSet::new();
+    let mut wl: VecDeque<String> = VecDeque::new();
+    // Seed with all non-stdlib functions so user code is never dropped.
+    for item in &m.items {
+        if let Item::Fn(f) = item {
+            let is_std = f
+                .origin_module
+                .as_deref()
+                .is_some_and(|o| o.starts_with("<stdlib>/"));
+            if !is_std && reachable.insert(f.name.clone()) {
+                wl.push_back(f.name.clone());
+            }
+        }
+    }
+    while let Some(name) = wl.pop_front() {
+        if let Some(f) = fn_map.get(name.as_str()) {
+            let mut refs = Vec::new();
+            collect_calls_block(&f.body, &mut refs);
+            for r in refs {
+                if fn_map.contains_key(r) && reachable.insert(r.to_string()) {
+                    wl.push_back(r.to_string());
+                }
+            }
+        }
+    }
+    m.items.retain(|it| match it {
+        Item::Fn(f)
+            if f.origin_module
+                .as_deref()
+                .is_some_and(|o| o.starts_with("<stdlib>/")) =>
+        {
+            reachable.contains(&f.name)
+        }
+        _ => true,
+    });
 }
 
 fn collect_module_refs(m: &Module, out: &mut BTreeSet<String>) {

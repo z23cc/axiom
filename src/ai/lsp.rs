@@ -93,7 +93,7 @@ fn dispatch(state: &mut LspState, message: &Value) -> Vec<String> {
         "initialize" => {
             let rid = id.unwrap_or_else(|| "null".into());
             vec![format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"renameProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"codeActionProvider\":true}},\"serverInfo\":{{\"name\":\"axiom-lsp\",\"version\":\"1.7.0\"}}}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"capabilities\":{{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"documentFormattingProvider\":true,\"inlayHintProvider\":true,\"completionProvider\":{{\"triggerCharacters\":[\".\"]}},\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},\"renameProvider\":true,\"codeLensProvider\":{{\"resolveProvider\":false}},\"codeActionProvider\":true}},\"serverInfo\":{{\"name\":\"axiom-lsp\",\"version\":\"1.7.0\"}}}}}}",
                 rid
             )]
         }
@@ -184,6 +184,51 @@ fn dispatch(state: &mut LspState, message: &Value) -> Vec<String> {
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{}]}}",
                 rid,
                 symbols.join(",")
+            )]
+        }
+        "textDocument/formatting" => {
+            let rid = id.unwrap_or_else(|| "null".into());
+            let text = state.docs.get(uri).cloned().unwrap_or_default();
+            let edits = build_formatting_edits(&text);
+            vec![format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{}]}}",
+                rid,
+                edits.join(",")
+            )]
+        }
+        "textDocument/inlayHint" => {
+            let rid = id.unwrap_or_else(|| "null".into());
+            let text = state.docs.get(uri).cloned().unwrap_or_default();
+            let start_line0 = params
+                .get("range")
+                .and_then(|r| r.get("start"))
+                .and_then(|p| p.get("line"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let end_line0 = params
+                .get("range")
+                .and_then(|r| r.get("end"))
+                .and_then(|p| p.get("line"))
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX) as usize;
+            let hints = build_inlay_hints(&text, start_line0, end_line0);
+            vec![format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{}]}}",
+                rid,
+                hints.join(",")
+            )]
+        }
+        "workspace/symbol" => {
+            let rid = id.unwrap_or_else(|| "null".into());
+            let query = params
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let syms = build_workspace_symbols(state, query);
+            vec![format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":[{}]}}",
+                rid,
+                syms.join(",")
             )]
         }
         "textDocument/definition" => {
@@ -501,6 +546,201 @@ fn build_code_actions(uri: &str, src: &str) -> Vec<String> {
         }
     }
     actions
+}
+
+fn build_formatting_edits(src: &str) -> Vec<String> {
+    let Ok(m) = parse_module(src) else {
+        return Vec::new();
+    };
+    let formatted = fmt::format_module(&m);
+    if formatted == src {
+        return Vec::new();
+    }
+    let line_count = src.lines().count() + 1;
+    vec![format!(
+        "{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}",
+        line_count,
+        esc(&formatted)
+    )]
+}
+
+fn infer_inlay_expr_ty(m: &Module, e: &crate::ast::Expr) -> Option<String> {
+    use crate::ast::Expr;
+    match e {
+        Expr::IntLit(_, _) => Some("u64".into()),
+        Expr::FloatLit(_, _) => Some("f64".into()),
+        Expr::BoolLit(_, _) => Some("bool".into()),
+        Expr::StrLit(_, _) => Some("str".into()),
+        Expr::StructLit { name, .. } => Some(name.clone()),
+        Expr::VariantLit { typestate, .. } => Some(typestate.clone()),
+        Expr::Call { callee, .. } => m.items.iter().find_map(|it| match it {
+            Item::Fn(f) if f.name == *callee => Some(f.ret_ty.display()),
+            Item::ExternFn(ef) if ef.name == *callee => Some(ef.ret_ty.display()),
+            _ => None,
+        }),
+        Expr::MethodCall {
+            receiver, method, ..
+        } => match (receiver.as_str(), method.as_str()) {
+            ("Vec", "new") => Some("Vec".into()),
+            ("Vec", "new_f64") => Some("Vec<f64>".into()),
+            ("Vec", "new_str") => Some("Vec<str>".into()),
+            ("Map", "new") => Some("Map".into()),
+            ("Map", "new_str") | ("StrMap", "new") => Some("StrMap".into()),
+            ("Bytes", "new" | "from_str") => Some("Bytes".into()),
+            ("Tokenizer", "new") => Some("Tokenizer".into()),
+            ("Json", "parse") => Some("JsonDoc".into()),
+            ("Clock", "now" | "elapsed_us")
+            | ("Time", "now_ms" | "now_ns")
+            | ("Rand", "next_u64") => Some("u64".into()),
+            ("Fs", "read_text") => Some("Tainted<str>".into()),
+            ("Fs", "write_text") => Some("bool".into()),
+            _ => m.items.iter().find_map(|it| match it {
+                Item::Impl(im) if im.target_ty == *receiver => im
+                    .methods
+                    .iter()
+                    .find(|mf| mf.name == *method)
+                    .map(|mf| mf.ret_ty.display()),
+                _ => None,
+            }),
+        },
+        _ => None,
+    }
+}
+
+fn collect_inlay_hints_block(
+    m: &Module,
+    src_lines: &[&str],
+    blk: &Block,
+    start_line1: usize,
+    end_line1: usize,
+    out: &mut Vec<String>,
+) {
+    for st in &blk.stmts {
+        match st {
+            Stmt::Let {
+                name,
+                ty: None,
+                value,
+                span,
+                ..
+            } => {
+                if span.line >= start_line1 && span.line <= end_line1 {
+                    if let Some(inferred) = infer_inlay_expr_ty(m, value) {
+                        if let Some(line_txt) = src_lines.get(span.line.saturating_sub(1)) {
+                            if let Some(pos) = line_txt.find(name.as_str()) {
+                                let char_after = pos + name.len();
+                                out.push(format!(
+                                    "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":{},\"kind\":1,\"paddingLeft\":false,\"paddingRight\":true}}",
+                                    span.line.saturating_sub(1),
+                                    char_after,
+                                    esc(&format!(": {inferred}"))
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                collect_inlay_hints_block(m, src_lines, then_blk, start_line1, end_line1, out);
+                if let Some(eb) = else_blk {
+                    collect_inlay_hints_block(m, src_lines, eb, start_line1, end_line1, out);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::ParFor { body, .. }
+            | Stmt::Parallel { body, .. }
+            | Stmt::Spawn { body, .. }
+            | Stmt::Arena { body, .. } => {
+                collect_inlay_hints_block(m, src_lines, body, start_line1, end_line1, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_inlay_hints(src: &str, start_line0: usize, end_line0: usize) -> Vec<String> {
+    let Ok(m) = parse_module(src) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = src.lines().collect();
+    let lo = start_line0.saturating_add(1);
+    let hi = end_line0.saturating_add(1);
+    let mut hints = Vec::new();
+    for item in &m.items {
+        match item {
+            Item::Fn(f) => collect_inlay_hints_block(&m, &lines, &f.body, lo, hi, &mut hints),
+            Item::Impl(im) => {
+                for mf in &im.methods {
+                    collect_inlay_hints_block(&m, &lines, &mf.body, lo, hi, &mut hints);
+                }
+            }
+            _ => {}
+        }
+    }
+    hints
+}
+
+fn build_workspace_symbols(state: &LspState, query: &str) -> Vec<String> {
+    let q = query.to_ascii_lowercase();
+    let mut docs: BTreeMap<String, String> = state.docs.clone();
+    let open_uris: Vec<(String, String)> = state
+        .docs
+        .iter()
+        .map(|(u, s)| (u.clone(), s.clone()))
+        .collect();
+    for (uri, src) in open_uris {
+        if let Ok(m) = parse_module(&src) {
+            for (other_uri, other_src) in collect_workspace_docs(state, &uri, &m) {
+                docs.entry(other_uri).or_insert(other_src);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (uri, src) in docs {
+        let Ok(m) = parse_module(&src) else {
+            continue;
+        };
+        let mut push_sym = |name: &str, kind: u8, span: Span, container: Option<&str>| {
+            if !q.is_empty() && !name.to_ascii_lowercase().contains(&q) {
+                return;
+            }
+            let loc = format!(
+                "{{\"uri\":{},\"range\":{}}}",
+                esc(&uri),
+                format_lsp_range(span.line, span.col, name.len())
+            );
+            let cname = container.unwrap_or(&m.name);
+            out.push(format!(
+                "{{\"name\":{},\"kind\":{},\"location\":{},\"containerName\":{}}}",
+                esc(name),
+                kind,
+                loc,
+                esc(cname)
+            ));
+        };
+        for item in &m.items {
+            match item {
+                Item::Fn(f) => push_sym(&f.name, 12, f.span, None),
+                Item::ExternFn(ef) => push_sym(&ef.name, 12, ef.span, None),
+                Item::Struct(s) => push_sym(&s.name, 23, s.span, None),
+                Item::Table(t) => push_sym(&t.name, 23, t.span, None),
+                Item::Typestate(ts) => push_sym(&ts.name, 10, ts.span, None),
+                Item::Effect(e) => push_sym(&e.name, 11, e.span, None),
+                Item::Impl(im) => {
+                    for mf in &im.methods {
+                        push_sym(&mf.name, 6, mf.span, Some(&im.target_ty));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 fn collect_fn_lines(src: &str) -> BTreeMap<String, usize> {
@@ -1909,6 +2149,55 @@ fn main() -> u64 {
             ws_def[0].contains(&helper_uri) && ws_def[0].contains("\"line\":1"),
             "expected cross-file jump to helper.ax: {}",
             ws_def[0]
+        );
+
+        // 10. textDocument/inlayHint infers `: Point` on `let p = Point { x: 3, y: 4 };`
+        let hints = handle_lsp_message(
+            &mut st,
+            &format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/inlayHint\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":30,\"character\":0}}}}}}}}",
+                esc(uri)
+            ),
+        );
+        assert!(
+            hints[0].contains("\": Point\""),
+            "expected inferred `: Point` inlay hint: {}",
+            hints[0]
+        );
+
+        // 11. textDocument/formatting returns canonical formatted TextEdit on messy source
+        let messy_uri = "file:///messy.ax";
+        let messy_src = "module m\nfn f(a:u64)->u64{a+1}\n";
+        let _ = handle_lsp_message(
+            &mut st,
+            &format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"text\":{}}}}}}}",
+                esc(messy_uri),
+                esc(messy_src)
+            ),
+        );
+        let fmt_edits = handle_lsp_message(
+            &mut st,
+            &format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/formatting\",\"params\":{{\"textDocument\":{{\"uri\":{}}}}}}}",
+                esc(messy_uri)
+            ),
+        );
+        assert!(
+            fmt_edits[0].contains("fn f(a: u64) -> u64"),
+            "expected canonical formatting edit: {}",
+            fmt_edits[0]
+        );
+
+        // 12. workspace/symbol finds symbols across open documents by substring query
+        let ws_syms = handle_lsp_message(
+            &mut st,
+            r#"{"jsonrpc":"2.0","id":13,"method":"workspace/symbol","params":{"query":"add_sc"}}"#,
+        );
+        assert!(
+            ws_syms[0].contains("\"name\":\"add_scaled\"") && ws_syms[0].contains(uri),
+            "expected workspace symbol match for `add_scaled`: {}",
+            ws_syms[0]
         );
     }
 }

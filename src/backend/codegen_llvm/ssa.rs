@@ -330,6 +330,7 @@ impl LlvmCodegen {
         let rpo = ssa.compute_rpo();
         let mut values: BTreeMap<ValueId, LlvmVal> = BTreeMap::new();
         let mut bodies: BTreeMap<BlockId, String> = BTreeMap::new();
+        let mut emitted_exits: BTreeSet<BlockId> = BTreeSet::new();
 
         // Pre-hoist all Allocas (including ParFor/Parallel capture arrays) into entry block
         // so loops never grow stack!
@@ -415,6 +416,8 @@ impl LlvmCodegen {
             }
             match bb.term {
                 Terminator::Jump(b) => {
+                    writeln!(body, "  br label %exit{id}\nexit{id}:").map_err(|e| e.to_string())?;
+                    emitted_exits.insert(id);
                     writeln!(body, "  br label %bb{b}").map_err(|e| e.to_string())?;
                 }
                 Terminator::Branch {
@@ -425,6 +428,8 @@ impl LlvmCodegen {
                     let cv = values
                         .get(&cond)
                         .ok_or_else(|| format!("llvm ssa: missing branch cond %v{cond}"))?;
+                    writeln!(body, "  br label %exit{id}\nexit{id}:").map_err(|e| e.to_string())?;
+                    emitted_exits.insert(id);
                     writeln!(
                         body,
                         "  br i1 {}, label %bb{then_bb}, label %bb{else_bb}",
@@ -462,6 +467,23 @@ impl LlvmCodegen {
 
         for id in rpo {
             writeln!(ir, "bb{id}:").map_err(|e| e.to_string())?;
+            for phi in &ssa.blocks[id].phis {
+                let pty = self.llvm_ty(&phi.ty.to_type_expr());
+                let mut pairs = Vec::new();
+                for &(pred, v) in &phi.incoming {
+                    if !emitted_exits.contains(&pred) {
+                        continue;
+                    }
+                    let val = values
+                        .get(&v)
+                        .ok_or_else(|| format!("llvm ssa: missing phi incoming %v{v}"))?;
+                    pairs.push(format!("[ {}, %exit{pred} ]", val.reg));
+                }
+                if !pairs.is_empty() {
+                    writeln!(ir, "  %phi{} = phi {pty} {}", phi.id, pairs.join(", "))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             ir.push_str(bodies.get(&id).map(String::as_str).unwrap_or(""));
         }
         Ok(ir)

@@ -427,12 +427,26 @@ impl Arm64Emitter {
         layout: &FullSsaLayout,
     ) {
         let target = &ssa.blocks[to_bb];
+        let mut moves = Vec::new();
         for phi in &target.phis {
             if let Some(&(_, in_val)) = phi.incoming.iter().find(|(b, _)| *b == from_bb) {
                 let w = layout.val_words.get(&phi.id).copied().unwrap_or(1);
                 for k in 0..w {
-                    self.emit_load_val_word(layout, in_val, k, 0);
-                    self.emit_store_val_word(layout, phi.id, k, 0);
+                    moves.push((in_val, phi.id, k));
+                }
+            }
+        }
+        for step in crate::backend::layout::plan_parallel_phi_moves(moves) {
+            match step {
+                crate::backend::layout::PhiCopyStep::Move { src, dst, word } => {
+                    self.emit_load_val_word(layout, src, word, 0);
+                    self.emit_store_val_word(layout, dst, word, 0);
+                }
+                crate::backend::layout::PhiCopyStep::SaveScratch { src, word } => {
+                    self.emit_load_val_word(layout, src, word, 14);
+                }
+                crate::backend::layout::PhiCopyStep::StoreScratch { dst, word } => {
+                    self.emit_store_val_word(layout, dst, word, 14);
                 }
             }
         }

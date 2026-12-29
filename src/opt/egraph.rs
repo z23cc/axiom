@@ -606,7 +606,26 @@ pub fn optimize_expr_egraph(expr: &Expr) -> Option<(Expr, usize, usize)> {
 
 fn optimize_int_expr(expr: &Expr, unsigned: bool) -> Option<(Expr, usize, usize)> {
     // Only run on compound arithmetic expressions within combinatorial saturation budget
-    if !matches!(expr, Expr::Binary { .. }) || expr_node_count(expr) > 24 {
+    let Expr::Binary { op, lhs, rhs, .. } = expr else {
+        return None;
+    };
+    // Fast-path: trivial leaf `var op nonzero_const` or distinct `var op var` for Add/Sub/Bit*
+    // has no cheaper algebraic form in the e-graph (saves full EGraph allocation on `i + 1`, etc.).
+    let is_trivial_irreducible = match (op, lhs.as_ref(), rhs.as_ref()) {
+        (BinOp::Add | BinOp::Sub, Expr::Var(_, _), Expr::IntLit(c, _))
+        | (BinOp::Add, Expr::IntLit(c, _), Expr::Var(_, _))
+            if *c != 0 =>
+        {
+            true
+        }
+        (
+            BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor,
+            Expr::Var(a, _),
+            Expr::Var(b, _),
+        ) if a != b => true,
+        _ => false,
+    };
+    if is_trivial_irreducible || expr_node_count(expr) > 24 {
         return None;
     }
     let before = expr_cost(expr);
@@ -759,7 +778,21 @@ fn expr_to_smt(e: &Expr) -> Option<String> {
 }
 
 fn run_z3_unsat(script: &str) -> bool {
-    z3_pool::query_z3_unsat(script)
+    use std::sync::{OnceLock, RwLock};
+    static CACHE: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(&res) = guard.get(script) {
+            return res;
+        }
+    }
+    let res = z3_pool::query_z3_unsat(script);
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() < 4096 {
+            guard.insert(script.to_string(), res);
+        }
+    }
+    res
 }
 
 /// Optimize an entire Axiom module:

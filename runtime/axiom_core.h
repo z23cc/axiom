@@ -79,6 +79,9 @@ typedef struct {
     uint64_t (*rand_u64)(void* ctx);
     const char* (*fs_read_text)(void* ctx, const char* path);
     uint64_t (*fs_write_text)(void* ctx, const char* path, const char* content);
+    uint64_t (*net_http_serve_bg)(void* ctx, uint64_t port, const char* body);
+    const char* (*net_http_get)(void* ctx, const char* host, uint64_t port, const char* path);
+    const char* (*net_http_post)(void* ctx, const char* host, uint64_t port, const char* path, const char* body);
     void* ctx;
 } AxHal;
 
@@ -90,9 +93,17 @@ uint64_t axiom_clock_now(void);
 uint64_t axiom_rand_next_u64(void);
 const char* axiom_fs_read_text(const char* path);
 uint64_t axiom_fs_write_text(const char* path, const char* content);
+uint64_t ax_real_net_http_serve_bg(void* ctx, uint64_t port, const char* body);
+const char* ax_real_net_http_get(void* ctx, const char* host, uint64_t port, const char* path);
+const char* ax_real_net_http_post(void* ctx, const char* host, uint64_t port, const char* path, const char* body);
+uint64_t axiom_net_http_serve_bg(uint64_t port, const char* body);
+const char* axiom_net_http_get(const char* host, uint64_t port, const char* path);
+const char* axiom_net_http_post(const char* host, uint64_t port, const char* path, const char* body);
 void axiom_hal_set_virtual(uint64_t seed);
 void axiom_hal_advance_us(uint64_t delta_us);
 void axiom_hal_fs_inject_write_fault(uint64_t fail_writes);
+void axiom_hal_net_register_route(uint64_t port, const char* path, const char* body);
+void axiom_hal_net_inject_fault(uint64_t drop_requests);
 void axiom_hal_reset_real(void);
 uint64_t axiom_hal_is_virtual(void);
 

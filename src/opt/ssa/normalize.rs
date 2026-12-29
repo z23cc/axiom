@@ -63,7 +63,12 @@ pub(super) fn prepare(f: &FnDef, module: &SsaLowering) -> Option<FnDef> {
         }
     }
     ctx.block(&mut f.body, env)?;
-    desugar_if_exprs_block(&mut f.body, &f.ret_ty, &mut 0);
+    let mut param_tys: BTreeMap<String, TypeExpr> = f
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), p.ty.clone()))
+        .collect();
+    desugar_if_exprs_block(&mut f.body, &f.ret_ty, &mut param_tys, &mut 0);
     alpha_rename_fn_body(&mut f);
     eligible_with_params(&f, |ty| {
         is_scalar_or_vec_ty(ty) || matches!(ty,TypeExpr::Named(n) if is_map(n))

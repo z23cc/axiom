@@ -14,11 +14,12 @@
 //!     with zero process or Z3 cold-start overhead.
 
 use crate::ast::*;
-use crate::backend::codegen_arm64::JitValue;
-use crate::backend::codegen_ssa_arm64::emit_ssa_fn_arm64;
-use crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64;
+use crate::backend::codegen_arm64::{compile_single_fn_arm64_jit, JitValue};
+use crate::backend::codegen_x86_64::compile_single_fn_x86_64_jit;
 use crate::frontend::fn_key::{codegen_keys, Digest};
-use crate::opt::ssa::{SsaFn, SsaLowering};
+use crate::opt::mono::specialize_module;
+use crate::opt::ssa::SsaLowering;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -43,6 +44,8 @@ struct CachedFn<T> {
     code: Vec<T>,
     call_patches: Vec<(usize, String)>,
     loops_unrolled: usize,
+    /// Keeps heap `CString` addresses embedded in JIT Full-SSA code alive while cached.
+    _pinned_strings: Vec<std::ffi::CString>,
 }
 
 #[derive(Default)]
@@ -54,22 +57,42 @@ pub struct IncrementalJitEngine {
     pub cumulative_recompiles: usize,
 }
 
-struct Refreshed<'m> {
-    fns: Vec<&'m FnDef>,
+struct Refreshed {
+    fn_names: Vec<String>,
     main_tag: u8,
     cache_hits: usize,
     recompiled: usize,
     parallel_threads: usize,
 }
 
+fn module_needs_specialization(module: &Module) -> bool {
+    module.items.iter().any(|it| match it {
+        Item::Impl(_) => true,
+        Item::Fn(f) => !f.type_params.is_empty(),
+        Item::Struct(s) => !s.type_params.is_empty(),
+        _ => false,
+    })
+}
+
 /// Bring `cache` up to date for every function of `module`, compiling only those whose key
-/// changed. `None` means a function needs the full JIT compiler.
-fn refresh<'m, T: Send>(
+/// changed — supporting BOTH SSA-Direct and Full-SSA functions (structs, Vec, Map, Bytes, str)
+/// with multi-core parallel compilation when `>= 8` functions are dirty.
+/// `None` means a function requires the full module JIT compiler (e.g., `@memo` or `spawn`).
+fn refresh<T: Send>(
     cache: &mut HashMap<String, CachedFn<T>>,
-    module: &'m Module,
-    emit: impl Fn(&SsaFn, Digest) -> Option<CachedFn<T>> + Sync,
-) -> Result<Option<Refreshed<'m>>, String> {
-    let fns: Vec<&FnDef> = module
+    module: &Module,
+    emit: impl Fn(&Module, &SsaLowering, &FnDef, Digest) -> Result<Option<CachedFn<T>>, String> + Sync,
+) -> Result<Option<Refreshed>, String> {
+    let specialized: Cow<'_, Module> = if module_needs_specialization(module) {
+        let mut owned = module.clone();
+        let _ = specialize_module(&mut owned);
+        Cow::Owned(owned)
+    } else {
+        Cow::Borrowed(module)
+    };
+    let active = specialized.as_ref();
+
+    let fns: Vec<&FnDef> = active
         .items
         .iter()
         .filter_map(|it| match it {
@@ -86,9 +109,9 @@ fn refresh<'m, T: Send>(
         .ok_or("incremental JIT requires `fn main()`")?;
     let main_tag = main_kind_tag_of(&main_fn.ret_ty);
 
-    let lowering = SsaLowering::new(module);
+    let lowering = SsaLowering::new(active);
     // `cache` is by name. As in the linked code, the last function with a name wins.
-    let keys: HashMap<&str, Digest> = codegen_keys(module, |name| lowering.is_pure(name))
+    let keys: HashMap<&str, Digest> = codegen_keys(active, |name| lowering.is_pure(name))
         .into_iter()
         .map(|k| (k.name, k.key))
         .collect();
@@ -98,10 +121,10 @@ fn refresh<'m, T: Send>(
         .copied()
         .filter(|f| cache.get(&f.name).is_none_or(|hit| hit.key != key_of(f)))
         .collect();
-    let compile = |f: &&FnDef| emit(&lowering.for_codegen(f)?, key_of(f));
+    let compile = |f: &&FnDef| emit(active, &lowering, f, key_of(f));
 
     let mut parallel_threads = 1;
-    let compiled: Vec<Option<CachedFn<T>>> = if dirty.len() < 8 {
+    let compiled: Vec<Result<Option<CachedFn<T>>, String>> = if dirty.len() < 8 {
         dirty.iter().map(compile).collect()
     } else {
         parallel_threads = std::thread::available_parallelism()
@@ -113,10 +136,7 @@ fn refresh<'m, T: Send>(
                 .chunks(dirty.len().div_ceil(parallel_threads))
                 .map(|chunk| s.spawn(|| chunk.iter().map(compile).collect::<Vec<_>>()))
                 .collect();
-            // The scope itself panics if a worker panicked and was not joined, so join them all
-            // before failing.
             let chunks: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
-            // Dropping a chunk here would leave old code in the cache for its functions.
             let chunks: Result<Vec<_>, _> = chunks.into_iter().collect();
             chunks.map_err(|_| "incremental JIT worker panicked")
         })?
@@ -126,18 +146,19 @@ fn refresh<'m, T: Send>(
     };
 
     let mut complete = true;
-    for (f, code) in dirty.iter().zip(compiled) {
-        match code {
-            Some(code) => {
+    for (f, res) in dirty.iter().zip(compiled) {
+        match res {
+            Ok(Some(code)) => {
                 cache.insert(f.name.clone(), code);
             }
-            None => complete = false,
+            Ok(None) | Err(_) => complete = false,
         }
     }
     let recompiled = dirty.len();
+    let fn_names: Vec<String> = fns.iter().map(|f| f.name.clone()).collect();
     Ok(complete.then(|| Refreshed {
-        cache_hits: fns.len() - recompiled,
-        fns,
+        cache_hits: fn_names.len() - recompiled,
+        fn_names,
         main_tag,
         recompiled,
         parallel_threads,
@@ -161,38 +182,41 @@ impl IncrementalJitEngine {
     }
 
     /// Incrementally compile a module to linked ARM64 JIT machine words using function-level
-    /// CSG hashing + multi-core parallel compilation for dirty functions.
-    /// Returns `Ok(None)` if any function requires the full AST fallback compiler.
+    /// CSG hashing + multi-core parallel compilation for dirty SSA-Direct & Full-SSA functions.
+    /// Returns `Ok(None)` only if a function needs `@memo`, outlined workers, or standalone helpers.
     pub fn compile_arm64_incremental(
         &mut self,
         module: &Module,
     ) -> Result<Option<IncCompiledOutput<u32>>, String> {
         let Some(Refreshed {
-            fns,
+            fn_names,
             main_tag,
             cache_hits,
             recompiled,
             parallel_threads,
-        }) = refresh(&mut self.arm64_cache, module, |ssa, key| {
-            let c = emit_ssa_fn_arm64(ssa)?;
-            Some(CachedFn {
+        }) = refresh(&mut self.arm64_cache, module, |m, lowering, f, key| {
+            let Some(c) = compile_single_fn_arm64_jit(m, lowering, f)? else {
+                return Ok(None);
+            };
+            Ok(Some(CachedFn {
                 key,
                 code: c.words,
                 call_patches: c.call_patches,
                 loops_unrolled: c.loops_unrolled,
-            })
+                _pinned_strings: c.pinned_strings,
+            }))
         })?
         else {
             return Ok(None);
         };
 
         // Assemble final machine-code buffer via O(N) memcpy + O(K) BL relocation patching!
-        let total_words: usize = 4 + fns
+        let total_words: usize = 4 + fn_names
             .iter()
-            .map(|f| self.arm64_cache[&f.name].code.len())
+            .map(|name| self.arm64_cache[name].code.len())
             .sum::<usize>();
         let mut words = Vec::with_capacity(total_words);
-        let mut fn_offsets: HashMap<&str, usize> = HashMap::with_capacity(fns.len());
+        let mut fn_offsets: HashMap<&str, usize> = HashMap::with_capacity(fn_names.len());
         let mut all_patches: Vec<(usize, &str)> = Vec::new();
         let mut loops_unrolled = 0usize;
 
@@ -203,10 +227,10 @@ impl IncrementalJitEngine {
         words.push(0xa8c1_7bfd);
         words.push(0xd65f_03c0);
 
-        for f in &fns {
-            let entry = &self.arm64_cache[&f.name];
+        for name in &fn_names {
+            let entry = &self.arm64_cache[name];
             let base = words.len();
-            fn_offsets.insert(f.name.as_str(), base);
+            fn_offsets.insert(name.as_str(), base);
             words.extend_from_slice(&entry.code);
             for (rel, callee) in &entry.call_patches {
                 all_patches.push((base + *rel, callee.as_str()));
@@ -234,7 +258,7 @@ impl IncrementalJitEngine {
         Ok(Some((
             words,
             main_tag,
-            fns.len(),
+            fn_names.len(),
             cache_hits,
             recompiled,
             parallel_threads,
@@ -243,37 +267,40 @@ impl IncrementalJitEngine {
     }
 
     /// Incrementally compile a module to linked x86_64 SysV AMD64 JIT machine bytes using
-    /// function-level CSG hashing + multi-core parallel compilation for dirty functions.
+    /// function-level CSG hashing + multi-core parallel compilation for dirty SSA-Direct & Full-SSA functions.
     pub fn compile_x86_64_incremental(
         &mut self,
         module: &Module,
     ) -> Result<Option<IncCompiledOutput<u8>>, String> {
         let Some(Refreshed {
-            fns,
+            fn_names,
             main_tag,
             cache_hits,
             recompiled,
             parallel_threads,
-        }) = refresh(&mut self.x86_cache, module, |ssa, key| {
-            let c = emit_ssa_fn_x86_64(ssa)?;
-            Some(CachedFn {
+        }) = refresh(&mut self.x86_cache, module, |m, lowering, f, key| {
+            let Some(c) = compile_single_fn_x86_64_jit(m, lowering, f)? else {
+                return Ok(None);
+            };
+            Ok(Some(CachedFn {
                 key,
                 code: c.bytes,
                 call_patches: c.call_patches,
                 loops_unrolled: c.loops_unrolled,
-            })
+                _pinned_strings: c.pinned_strings,
+            }))
         })?
         else {
             return Ok(None);
         };
 
         let total_bytes: usize = 16
-            + fns
+            + fn_names
                 .iter()
-                .map(|f| self.x86_cache[&f.name].code.len())
+                .map(|name| self.x86_cache[name].code.len())
                 .sum::<usize>();
         let mut bytes = Vec::with_capacity(total_bytes);
-        let mut fn_offsets: HashMap<&str, usize> = HashMap::with_capacity(fns.len());
+        let mut fn_offsets: HashMap<&str, usize> = HashMap::with_capacity(fn_names.len());
         let mut all_patches: Vec<(usize, &str)> = Vec::new();
         let mut loops_unrolled = 0usize;
 
@@ -283,10 +310,10 @@ impl IncrementalJitEngine {
         bytes.extend_from_slice(&[0, 0, 0, 0]);
         bytes.extend_from_slice(&[0x48, 0x83, 0xc4, 0x08, 0xc3]);
 
-        for f in &fns {
-            let entry = &self.x86_cache[&f.name];
+        for name in &fn_names {
+            let entry = &self.x86_cache[name];
             let base = bytes.len();
-            fn_offsets.insert(f.name.as_str(), base);
+            fn_offsets.insert(name.as_str(), base);
             bytes.extend_from_slice(&entry.code);
             for (rel, callee) in &entry.call_patches {
                 all_patches.push((base + *rel, callee.as_str()));
@@ -313,7 +340,7 @@ impl IncrementalJitEngine {
         Ok(Some((
             bytes,
             main_tag,
-            fns.len(),
+            fn_names.len(),
             cache_hits,
             recompiled,
             parallel_threads,

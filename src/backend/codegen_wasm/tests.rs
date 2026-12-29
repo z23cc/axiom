@@ -113,3 +113,107 @@ WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
         );
     }
 }
+
+#[test]
+fn wasm_ssa_if_expr_and_linear_memory_structs_and_strings_run_in_v8() {
+    let src = r#"module wasm_linear_mem
+struct Box5 { a: u64, b: u64, c: u64, d: u64, e: u64 }
+
+fn abs_if_expr(x: i64) -> i64 {
+    let v = if x < 0 { -x } else { x };
+    v + (if x > 10 { 1 } else { 0 })
+}
+
+fn str_checksum() -> u64 {
+    let s: str = "axiom";
+    let n: u64 = Str.len(s);
+    let mut sum: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        sum = sum + Str.byte_at(s, i);
+        i = i + 1;
+    }
+    sum * 10 + n
+}
+
+fn struct_linear_mem(x: u64) -> u64 {
+    let mut b = Box5 { a: x, b: x + 1, c: x + 2, d: x + 3, e: x + 4 };
+    let mut copy_b = b;
+    copy_b.a = 999;
+    b.e = b.e + 10;
+    b.a + b.b + b.c + b.d + b.e + copy_b.a
+}
+"#;
+    let m = parse_module(src).unwrap();
+    let check = crate::check::check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+
+    // Verify `abs_if_expr` compiles through promoted SSA-Direct (not just Full-SSA)!
+    let lowering = SsaLowering::new(&m);
+    let abs_fn = m
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Item::Fn(f) if f.name == "abs_if_expr" => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        lowering.promoted_optimized(abs_fn).is_some(),
+        "nested `IfExpr` should lower cleanly into promoted SSA"
+    );
+
+    let res = emit_wasm_module(&m, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        res.exported_fns,
+        ["abs_if_expr", "str_checksum", "struct_linear_mem"]
+    );
+    assert_eq!(
+        res.ssa_compiled_fns, 3,
+        "all 3 functions (IfExpr, str linear mem, 5-field mut struct) should compile via WASM SSA"
+    );
+
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let dir = std::env::temp_dir().join(format!("axiom-wasm-mem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm_path = dir.join("mem.wasm");
+        std::fs::write(&wasm_path, &res.bytes).unwrap();
+        let js = format!(
+            r#"const fs = require('fs');
+const bytes = fs.readFileSync({:?});
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
+  const e = instance.exports;
+  console.log(
+    e.abs_if_expr(-12n).toString(),
+    e.abs_if_expr(20n).toString(),
+    e.str_checksum().toString(),
+    e.struct_linear_mem(10n).toString()
+  );
+}});"#,
+            wasm_path.to_str().unwrap()
+        );
+        let out = std::process::Command::new("node")
+            .args(["-e", &js])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "V8 WebAssembly linear memory exec failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // abs_if_expr(-12) = 12; abs_if_expr(20) = 21
+        // "axiom" bytes: 97+120+105+111+109 = 542; 542*10 + 5 = 5425
+        // Box5(10): 10+11+12+13+(14+10) + 999 = 70 + 999 = 1069 (verifies MVS non-aliasing copy!)
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "12 21 5425 1069",
+            "unexpected live WASM linear memory results"
+        );
+    }
+}

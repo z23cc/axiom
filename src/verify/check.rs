@@ -1185,6 +1185,13 @@ impl Checker {
         if let TypeExpr::Union(alts) = expected {
             return alts.iter().any(|a| self.type_assignable(got, a));
         }
+        // Information-flow lattice widening: clean `T` may flow into `Tainted<T>` (never the reverse,
+        // and never dropping `Secret`), allowing pure-Axiom parsers to mark outputs as `Tainted<T>`.
+        if let TypeExpr::Tainted(inner) = expected {
+            if !matches!(got, TypeExpr::Secret(_, _) | TypeExpr::Tainted(_)) {
+                return self.type_assignable(got, inner);
+            }
+        }
         // Non-linear `enum` variants assign cleanly to the enum type `Named(E)`!
         if let (TypeExpr::Typestate(ename, _), TypeExpr::Named(target)) = (got, expected) {
             if ename == target {

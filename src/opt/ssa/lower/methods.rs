@@ -1,0 +1,979 @@
+//! Full-SSA builtin/stdlib method & instance method lowering.
+
+use super::*;
+
+impl<'m, 'c> FullLowerCtx<'m, 'c> {
+    pub(super) fn emit_rt(
+        &mut self,
+        callee: &str,
+        args: &[ValueId],
+        ret_ty: TypeExpr,
+        span: Span,
+    ) -> ValueId {
+        self.emit_ty(
+            ret_ty,
+            SsaOp::RuntimeCall {
+                callee: callee.to_string(),
+                args: args.iter().map(|&v| (ParamMode::Read, v)).collect(),
+            },
+            span,
+        )
+    }
+
+    pub(super) fn emit_rt_bool_i64(
+        &mut self,
+        callee: &str,
+        args: &[ValueId],
+        span: Span,
+    ) -> ValueId {
+        let raw = self.emit_rt(callee, args, TypeExpr::U64, span);
+        self.emit_ty(TypeExpr::Bool, SsaOp::IntToBool(raw), span)
+    }
+
+    pub(super) fn emit_rt_bool_i8(
+        &mut self,
+        callee: &str,
+        args: &[ValueId],
+        span: Span,
+    ) -> ValueId {
+        self.emit_rt(callee, args, TypeExpr::Bool, span)
+    }
+
+    pub(super) fn lower_method_call(
+        &mut self,
+        receiver: &str,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+        env: &mut BTreeMap<String, VarSlot>,
+    ) -> Result<ValueId, String> {
+        // 1. Table operations
+        if let Some(&tdef) = self.module.tables.get(receiver) {
+            return match method {
+                "clear" => Ok(self.emit_ty(
+                    TypeExpr::Unit,
+                    SsaOp::TableOp(SsaTableOp::Clear {
+                        table: receiver.into(),
+                    }),
+                    span,
+                )),
+                "len" => Ok(self.emit_ty(
+                    TypeExpr::U64,
+                    SsaOp::TableOp(SsaTableOp::Len {
+                        table: receiver.into(),
+                    }),
+                    span,
+                )),
+                "insert" => {
+                    let mut cargs = Vec::with_capacity(args.len());
+                    for (arg, col) in args.iter().zip(tdef.fields.iter()) {
+                        let v = self.lower_expr(&arg.expr, env)?;
+                        cargs.push(self.coerce(v, &col.ty, span));
+                    }
+                    Ok(self.emit_ty(
+                        TypeExpr::Key(receiver.into()),
+                        SsaOp::TableOp(SsaTableOp::Insert {
+                            table: receiver.into(),
+                            args: cargs,
+                        }),
+                        span,
+                    ))
+                }
+                "reserve" => {
+                    let cap = self.lower_expr(&args[0].expr, env)?;
+                    Ok(self.emit_ty(
+                        TypeExpr::Unit,
+                        SsaOp::TableOp(SsaTableOp::Reserve {
+                            table: receiver.into(),
+                            cap,
+                        }),
+                        span,
+                    ))
+                }
+                "fill_seq" => {
+                    let n = self.lower_expr(&args[0].expr, env)?;
+                    let start = self.lower_expr(&args[1].expr, env)?;
+                    Ok(self.emit_ty(
+                        TypeExpr::Unit,
+                        SsaOp::TableOp(SsaTableOp::FillSeq {
+                            table: receiver.into(),
+                            n,
+                            start,
+                        }),
+                        span,
+                    ))
+                }
+                "sum" => {
+                    let Some(Expr::Var(col, _)) = args.first().map(|a| &a.expr) else {
+                        return Err("ssa lower: table.sum expects column ident".into());
+                    };
+                    Ok(self.emit_ty(
+                        TypeExpr::U64,
+                        SsaOp::TableOp(SsaTableOp::Sum {
+                            table: receiver.into(),
+                            col: col.clone(),
+                        }),
+                        span,
+                    ))
+                }
+                "add_all" => {
+                    let Some(Expr::Var(col, _)) = args.first().map(|a| &a.expr) else {
+                        return Err("ssa lower: table.add_all expects column ident".into());
+                    };
+                    let delta = self.lower_expr(&args[1].expr, env)?;
+                    Ok(self.emit_ty(
+                        TypeExpr::Unit,
+                        SsaOp::TableOp(SsaTableOp::AddAll {
+                            table: receiver.into(),
+                            col: col.clone(),
+                            delta,
+                        }),
+                        span,
+                    ))
+                }
+                "map_gpu" => {
+                    let Some(Expr::Var(col, _)) = args.first().map(|a| &a.expr) else {
+                        return Err("ssa lower: table.map_gpu expects column ident".into());
+                    };
+                    let mul = self.lower_expr(&args[1].expr, env)?;
+                    let add = self.lower_expr(&args[2].expr, env)?;
+                    Ok(self.emit_ty(
+                        TypeExpr::Unit,
+                        SsaOp::TableOp(SsaTableOp::MapGpu {
+                            table: receiver.into(),
+                            col: col.clone(),
+                            mul,
+                            add,
+                        }),
+                        span,
+                    ))
+                }
+                "map_reduce_sum_gpu" => {
+                    let Some(Expr::Var(col, _)) = args.first().map(|a| &a.expr) else {
+                        return Err(
+                            "ssa lower: table.map_reduce_sum_gpu expects column ident".into()
+                        );
+                    };
+                    let mul = self.lower_expr(&args[1].expr, env)?;
+                    let add = self.lower_expr(&args[2].expr, env)?;
+                    Ok(self.emit_ty(
+                        TypeExpr::U64,
+                        SsaOp::TableOp(SsaTableOp::MapReduceSumGpu {
+                            table: receiver.into(),
+                            col: col.clone(),
+                            mul,
+                            add,
+                        }),
+                        span,
+                    ))
+                }
+                "gpu_apply" => {
+                    let Some(Expr::Var(col, _)) = args.first().map(|a| &a.expr) else {
+                        return Err("ssa lower: gpu_apply expects column ident".into());
+                    };
+                    let Some(Expr::Var(gpu_fn, _)) = args.get(1).map(|a| &a.expr) else {
+                        return Err("ssa lower: gpu_apply expects @gpu fn name".into());
+                    };
+                    let extra = match args.get(2) {
+                        Some(a) => Some(self.lower_expr(&a.expr, env)?),
+                        None => None,
+                    };
+                    Ok(self.emit_ty(
+                        TypeExpr::Unit,
+                        SsaOp::TableOp(SsaTableOp::GpuApply {
+                            table: receiver.into(),
+                            col: col.clone(),
+                            gpu_fn: gpu_fn.clone(),
+                            extra,
+                        }),
+                        span,
+                    ))
+                }
+                "gpu_apply2" => {
+                    let Some(Expr::Var(col_a, _)) = args.first().map(|a| &a.expr) else {
+                        return Err("ssa lower: gpu_apply2 expects first column ident".into());
+                    };
+                    let Some(Expr::Var(col_b, _)) = args.get(1).map(|a| &a.expr) else {
+                        return Err("ssa lower: gpu_apply2 expects second column ident".into());
+                    };
+                    let Some(Expr::Var(gpu_fn, _)) = args.get(2).map(|a| &a.expr) else {
+                        return Err("ssa lower: gpu_apply2 expects @gpu fn name".into());
+                    };
+                    let extra = match args.get(3) {
+                        Some(a) => Some(self.lower_expr(&a.expr, env)?),
+                        None => None,
+                    };
+                    Ok(self.emit_ty(
+                        TypeExpr::Unit,
+                        SsaOp::TableOp(SsaTableOp::GpuApply2 {
+                            table: receiver.into(),
+                            col_a: col_a.clone(),
+                            col_b: col_b.clone(),
+                            gpu_fn: gpu_fn.clone(),
+                            extra,
+                        }),
+                        span,
+                    ))
+                }
+                _ => Err(format!(
+                    "ssa lower: unknown table method {receiver}.{method}"
+                )),
+            };
+        }
+
+        // 2. Special static methods (`Task.spawn`, `Console.print`, `Ctx.*`, `Clock.*`, etc.)
+        match (receiver, method) {
+            ("Task", "spawn") => {
+                let Some(Expr::Var(wname, _)) = args.first().map(|a| &a.expr) else {
+                    return Err("ssa lower: Task.spawn expects worker fn name".into());
+                };
+                let faddr = self.emit_ty(
+                    TypeExpr::Named("HttpHandler".into()),
+                    SsaOp::FnAddr(wname.clone()),
+                    span,
+                );
+                let ctx = self.lower_expr(&args[1].expr, env)?;
+                return Ok(self.emit_rt("axiom_spawn_task", &[faddr, ctx], TypeExpr::Unit, span));
+            }
+            ("Task", "join_all") => {
+                return Ok(self.emit_rt("axiom_spawn_wait_all", &[], TypeExpr::Unit, span));
+            }
+            ("Console", "print") => {
+                let mut pvals = Vec::with_capacity(args.len());
+                for a in args {
+                    pvals.push(self.lower_expr(&a.expr, env)?);
+                }
+                self.emit_ty(TypeExpr::Unit, SsaOp::Print { args: pvals }, span);
+                return Ok(self.emit_unit(span));
+            }
+            ("Clock", "now") => {
+                return Ok(self.emit_ty(TypeExpr::U64, SsaOp::GlobalClockNow, span));
+            }
+            ("Rand", "next_u64") => {
+                return Ok(self.emit_ty(TypeExpr::U64, SsaOp::GlobalRandNext, span));
+            }
+            ("AuditLog", "record") => {
+                for a in args {
+                    let _ = self.lower_expr(&a.expr, env)?;
+                }
+                return Ok(self.emit_ty(TypeExpr::U64, SsaOp::GlobalAuditRecord, span));
+            }
+            ("Ctx", "set") => {
+                let p = self.lower_expr(&args[0].expr, env)?;
+                let idx = self.lower_expr(&args[1].expr, env)?;
+                let val = self.lower_expr(&args[2].expr, env)?;
+                let boxed = self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(val), span);
+                return Ok(self.emit_rt("axiom_ctx_set", &[p, idx, boxed], TypeExpr::Unit, span));
+            }
+            ("Ctx", m)
+                if matches!(
+                    m,
+                    "get_u64" | "get_i64" | "get_f64" | "get_bool" | "get_ptr"
+                ) =>
+            {
+                let p = self.lower_expr(&args[0].expr, env)?;
+                let idx = self.lower_expr(&args[1].expr, env)?;
+                let raw = self.emit_rt("axiom_ctx_get", &[p, idx], TypeExpr::U64, span);
+                let target_ty = match m {
+                    "get_f64" => TypeExpr::F64,
+                    "get_i64" => TypeExpr::I64,
+                    "get_bool" => TypeExpr::Bool,
+                    "get_ptr" => TypeExpr::Named("Ctx".into()),
+                    _ => TypeExpr::U64,
+                };
+                return Ok(self.emit_ty(
+                    target_ty.clone(),
+                    SsaOp::UnboxI64 {
+                        val: raw,
+                        to_ty: target_ty,
+                    },
+                    span,
+                ));
+            }
+            _ => {}
+        }
+
+        // 3. Evaluate arguments for remaining static and instance calls
+        let mut eval_args = Vec::with_capacity(args.len());
+        for a in args {
+            eval_args.push(self.lower_expr(&a.expr, env)?);
+        }
+
+        // Static runtime methods
+        let static_res = match (receiver, method) {
+            ("Clock", "elapsed_us") => {
+                Some(self.emit_rt("axiom_timer_us", &[], TypeExpr::U64, span))
+            }
+            ("Str", "len") => Some(self.emit_rt("axiom_str_len", &eval_args, TypeExpr::U64, span)),
+            ("Str", "eq") => Some(self.emit_rt_bool_i64("axiom_str_eq", &eval_args, span)),
+            ("Str", "contains") => {
+                Some(self.emit_rt_bool_i64("axiom_str_contains", &eval_args, span))
+            }
+            ("Str", "concat") => {
+                Some(self.emit_rt("axiom_str_concat", &eval_args, TypeExpr::Str, span))
+            }
+            ("Str", "to_u64") => {
+                Some(self.emit_rt("axiom_str_to_u64", &eval_args, TypeExpr::U64, span))
+            }
+            ("Str", "slice") => {
+                Some(self.emit_rt("axiom_str_slice", &eval_args, TypeExpr::Str, span))
+            }
+            ("Str", "trim") => {
+                Some(self.emit_rt("axiom_str_trim", &eval_args, TypeExpr::Str, span))
+            }
+            ("Str", "starts_with") => {
+                Some(self.emit_rt_bool_i64("axiom_str_starts_with", &eval_args, span))
+            }
+            ("Str", "ends_with") => {
+                Some(self.emit_rt_bool_i64("axiom_str_ends_with", &eval_args, span))
+            }
+            ("Str", "replace") => {
+                Some(self.emit_rt("axiom_str_replace", &eval_args, TypeExpr::Str, span))
+            }
+            ("Str", "byte_at") => {
+                Some(self.emit_rt("axiom_str_byte_at", &eval_args, TypeExpr::U64, span))
+            }
+            ("Str", "eq_slice") => {
+                Some(self.emit_rt_bool_i8("axiom_str_eq_slice", &eval_args, span))
+            }
+            ("Str", "slice_eq") => {
+                Some(self.emit_rt_bool_i8("axiom_str_slice_eq", &eval_args, span))
+            }
+            ("Time", "now_ms") => Some(self.emit_rt("axiom_time_now_ms", &[], TypeExpr::U64, span)),
+            ("Time", "now_ns") => Some(self.emit_rt("axiom_time_now_ns", &[], TypeExpr::U64, span)),
+            ("Fs", "read_text") => {
+                Some(self.emit_rt("axiom_fs_read_text", &eval_args, TypeExpr::Str, span))
+            }
+            ("Fs", "write_text") => {
+                Some(self.emit_rt_bool_i64("axiom_fs_write_text", &eval_args, span))
+            }
+            ("Io", "argc") => Some(self.emit_rt("axiom_io_argc", &[], TypeExpr::U64, span)),
+            ("Io", "arg") => Some(self.emit_rt("axiom_io_arg", &eval_args, TypeExpr::Str, span)),
+            ("Io", "read_file") => {
+                Some(self.emit_rt("axiom_io_read_file", &eval_args, TypeExpr::Str, span))
+            }
+            ("Io", "read_sibling") => {
+                Some(self.emit_rt("axiom_io_read_sibling", &eval_args, TypeExpr::Str, span))
+            }
+            ("Io", "check_z3_buf") => {
+                Some(self.emit_rt("axiom_io_check_z3_buf", &[], TypeExpr::U64, span))
+            }
+            ("Out", "reset") => Some(self.emit_rt("axiom_out_reset", &[], TypeExpr::Unit, span)),
+            ("Out", "str") => Some(self.emit_rt("axiom_out_str", &eval_args, TypeExpr::Unit, span)),
+            ("Out", "u64") => Some(self.emit_rt("axiom_out_u64", &eval_args, TypeExpr::Unit, span)),
+            ("Out", "byte") => {
+                Some(self.emit_rt("axiom_out_byte", &eval_args, TypeExpr::Unit, span))
+            }
+            ("Out", "snapshot") => {
+                Some(self.emit_rt("axiom_out_snapshot", &[], TypeExpr::Str, span))
+            }
+            ("Out", "sign_macho") => {
+                Some(self.emit_rt("axiom_out_sign_macho", &eval_args, TypeExpr::Unit, span))
+            }
+            ("Out", "append_cert") => {
+                Some(self.emit_rt("axiom_out_append_cert", &eval_args, TypeExpr::Unit, span))
+            }
+            ("Out", "slice") => {
+                Some(self.emit_rt("axiom_out_slice", &eval_args, TypeExpr::Unit, span))
+            }
+            ("Out", "len") => Some(self.emit_rt("axiom_out_len", &[], TypeExpr::U64, span)),
+            ("Out", "write_file") => {
+                Some(self.emit_rt_bool_i8("axiom_out_write_file", &eval_args, span))
+            }
+            ("Out", "write_exec_file") => {
+                Some(self.emit_rt_bool_i8("axiom_out_write_exec_file", &eval_args, span))
+            }
+            ("Gpu", "matmul_f32") => {
+                Some(self.emit_rt("axiom_gpu_matmul_f32", &eval_args, TypeExpr::F64, span))
+            }
+            ("Gpu", "matmul_f16") => {
+                Some(self.emit_rt("axiom_gpu_matmul_f16", &eval_args, TypeExpr::F64, span))
+            }
+            ("Gpu", "matmul_f16_relu") => {
+                Some(self.emit_rt("axiom_gpu_matmul_f16_relu", &eval_args, TypeExpr::F64, span))
+            }
+            ("Gpu", "matmul_f16_gelu") => {
+                Some(self.emit_rt("axiom_gpu_matmul_f16_gelu", &eval_args, TypeExpr::F64, span))
+            }
+            ("Gpu", "rmsnorm") => {
+                Some(self.emit_rt("axiom_gpu_rmsnorm", &eval_args, TypeExpr::F64, span))
+            }
+            ("Gpu", "mlp_f16") => {
+                Some(self.emit_rt("axiom_gpu_mlp_f16", &eval_args, TypeExpr::F64, span))
+            }
+            ("Gpu", "softmax") => {
+                Some(self.emit_rt("axiom_gpu_softmax", &eval_args, TypeExpr::F64, span))
+            }
+            ("Gpu", "flash_attention_f16") => Some(self.emit_rt(
+                "axiom_gpu_flash_attention_f16",
+                &eval_args,
+                TypeExpr::F64,
+                span,
+            )),
+            ("Gpu", "transformer_block_f16") => Some(self.emit_rt(
+                "axiom_gpu_transformer_block_f16",
+                &eval_args,
+                TypeExpr::F64,
+                span,
+            )),
+            ("Gpu", "gemv_q4_f16") => {
+                Some(self.emit_rt("axiom_gpu_gemv_q4_f16", &eval_args, TypeExpr::F64, span))
+            }
+            ("Net", "http_serve") => {
+                Some(self.emit_rt("axiom_net_http_serve_bg", &eval_args, TypeExpr::U64, span))
+            }
+            ("Net", "http_get") => {
+                Some(self.emit_rt("axiom_net_http_get", &eval_args, TypeExpr::Str, span))
+            }
+            ("Net", "http_post") => {
+                Some(self.emit_rt("axiom_net_http_post", &eval_args, TypeExpr::Str, span))
+            }
+            ("Vec", "new") => {
+                Some(self.emit_rt("axiom_vec_new", &[], TypeExpr::Named("Vec".into()), span))
+            }
+            ("Vec", "new_f64") => Some(self.emit_rt(
+                "axiom_vec_new",
+                &[],
+                TypeExpr::Named("Vec<f64>".into()),
+                span,
+            )),
+            ("Vec", "new_str") => Some(self.emit_rt(
+                "axiom_vec_new",
+                &[],
+                TypeExpr::Named("Vec<str>".into()),
+                span,
+            )),
+            ("Map", "new") => {
+                Some(self.emit_rt("axiom_map_new", &[], TypeExpr::Named("Map".into()), span))
+            }
+            ("Map", "new_str") | ("StrMap", "new") => Some(self.emit_rt(
+                "axiom_smap_new",
+                &[],
+                TypeExpr::Named("Map<str,u64>".into()),
+                span,
+            )),
+            ("Channel", "new") => Some(self.emit_rt(
+                "axiom_chan_new",
+                &[],
+                TypeExpr::Named("Channel".into()),
+                span,
+            )),
+            (r, "new") if r.starts_with("Channel<") && r.ends_with('>') => {
+                Some(self.emit_rt("axiom_chan_new", &[], TypeExpr::Named(r.to_string()), span))
+            }
+            (r, "new") if r.starts_with("Map<") && r.ends_with('>') => {
+                let sym = if r.starts_with("Map<str,") {
+                    "axiom_smap_new"
+                } else {
+                    "axiom_map_new"
+                };
+                Some(self.emit_rt(sym, &[], TypeExpr::Named(r.to_string()), span))
+            }
+            ("Ctx", "alloc") => Some(self.emit_rt(
+                "axiom_ctx_alloc",
+                &eval_args,
+                TypeExpr::Named("Ctx".into()),
+                span,
+            )),
+            ("Ctx", "free") => {
+                Some(self.emit_rt("axiom_ctx_free", &eval_args, TypeExpr::Unit, span))
+            }
+            ("Tensor", "zeros") => Some(self.emit_rt(
+                "axiom_tensor_zeros",
+                &eval_args,
+                TypeExpr::Named("Tensor".into()),
+                span,
+            )),
+            ("Tensor", "fill") => Some(self.emit_rt(
+                "axiom_tensor_fill",
+                &eval_args,
+                TypeExpr::Named("Tensor".into()),
+                span,
+            )),
+            ("Tensor", "arange") => Some(self.emit_rt(
+                "axiom_tensor_arange",
+                &eval_args,
+                TypeExpr::Named("Tensor".into()),
+                span,
+            )),
+            ("Tensor", "load_gguf") => Some(self.emit_rt(
+                "axiom_tensor_load_gguf",
+                &eval_args,
+                TypeExpr::Named("Tensor".into()),
+                span,
+            )),
+            ("Arena", "freed_bytes") => {
+                Some(self.emit_rt("axiom_arena_freed_bytes", &[], TypeExpr::U64, span))
+            }
+            ("Mem", "live_allocs") => {
+                Some(self.emit_rt("axiom_mem_live_allocs", &[], TypeExpr::U64, span))
+            }
+            ("Mem", "freed_allocs") => {
+                Some(self.emit_rt("axiom_mem_freed_allocs", &[], TypeExpr::U64, span))
+            }
+            _ => None,
+        };
+        if let Some(v) = static_res {
+            return Ok(v);
+        }
+
+        // 4. Instance handle methods (`Vec`, `Vec<f64>`, `Vec<str>`, `Map`, `Map<K,V>`, `Channel`, `Tensor`)
+        let Some(slot) = env.get(receiver).cloned() else {
+            return Err(format!("ssa lower: unsupported method {receiver}.{method}"));
+        };
+        let h = self.emit_load(slot.ptr, &slot.ty, span);
+        self.lower_instance_method(h, &slot.ty, receiver, method, &eval_args, span)
+    }
+
+    pub(super) fn lower_instance_method(
+        &mut self,
+        h: ValueId,
+        recv_ty: &TypeExpr,
+        receiver: &str,
+        method: &str,
+        eval_args: &[ValueId],
+        span: Span,
+    ) -> Result<ValueId, String> {
+        if method == "__drop" {
+            let sym = match recv_ty {
+                TypeExpr::Named(n) if n.starts_with("Channel<") => Some("axiom_chan_drop"),
+                TypeExpr::Named(n) if n.starts_with("Map<str,") => Some("axiom_smap_drop"),
+                TypeExpr::Named(n) if n.starts_with("Map<") => Some("axiom_map_drop"),
+                TypeExpr::Named(n) if n.starts_with("Vec<") => Some("axiom_vec_drop"),
+                TypeExpr::Named(n) => match n.as_str() {
+                    "Vec" => Some("axiom_vec_drop"),
+                    "Map" => Some("axiom_map_drop"),
+                    "Map<str,u64>" | "Map<str, u64>" | "StrMap" => Some("axiom_smap_drop"),
+                    "Channel" => Some("axiom_chan_drop"),
+                    "Tensor" => Some("axiom_tensor_drop"),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(dsym) = sym {
+                return Ok(self.emit_rt(dsym, &[h], TypeExpr::Unit, span));
+            }
+            return Ok(self.emit_unit(span));
+        }
+
+        if let TypeExpr::Named(ref n) = recv_ty {
+            match n.as_str() {
+                "Vec" => {
+                    return match method {
+                        "push" => {
+                            let val = if self.val_ty(eval_args[0]) == TypeExpr::U64 {
+                                eval_args[0]
+                            } else {
+                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span)
+                            };
+                            Ok(self.emit_ty(
+                                TypeExpr::Unit,
+                                SsaOp::MethodCall {
+                                    receiver_val: Some(h),
+                                    receiver_name: receiver.into(),
+                                    method: "push".into(),
+                                    args: vec![(ParamMode::Read, val)],
+                                    pure: false,
+                                },
+                                span,
+                            ))
+                        }
+                        "get" | "get_unchecked" => {
+                            let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            Ok(self.emit_ty(
+                                TypeExpr::U64,
+                                SsaOp::VecGet {
+                                    vec_name: receiver.into(),
+                                    vec_val: h,
+                                    idx,
+                                    unchecked: method == "get_unchecked",
+                                },
+                                span,
+                            ))
+                        }
+                        "set" | "set_unchecked" => {
+                            let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let val = if self.val_ty(eval_args[1]) == TypeExpr::U64 {
+                                eval_args[1]
+                            } else {
+                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[1]), span)
+                            };
+                            Ok(self.emit_ty(
+                                TypeExpr::Unit,
+                                SsaOp::VecSet {
+                                    vec_name: receiver.into(),
+                                    vec_val: h,
+                                    idx,
+                                    val,
+                                    unchecked: method == "set_unchecked",
+                                },
+                                span,
+                            ))
+                        }
+                        "len" => Ok(self.emit_ty(
+                            TypeExpr::U64,
+                            SsaOp::VecLen {
+                                vec_name: receiver.into(),
+                                vec_val: h,
+                            },
+                            span,
+                        )),
+                        "pop" => Ok(self.emit_rt("axiom_vec_pop", &[h], TypeExpr::U64, span)),
+                        "sum" => Ok(self.emit_rt("axiom_vec_sum", &[h], TypeExpr::U64, span)),
+                        _ => Err(format!("ssa lower: unknown Vec method '{method}'")),
+                    };
+                }
+                "Vec<f64>" => {
+                    return match method {
+                        "push" => {
+                            let bits =
+                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span);
+                            Ok(self.emit_ty(
+                                TypeExpr::Unit,
+                                SsaOp::MethodCall {
+                                    receiver_val: Some(h),
+                                    receiver_name: receiver.into(),
+                                    method: "push".into(),
+                                    args: vec![(ParamMode::Read, bits)],
+                                    pure: false,
+                                },
+                                span,
+                            ))
+                        }
+                        "get" | "get_unchecked" => {
+                            let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let raw = self.emit_ty(
+                                TypeExpr::U64,
+                                SsaOp::VecGet {
+                                    vec_name: receiver.into(),
+                                    vec_val: h,
+                                    idx,
+                                    unchecked: method == "get_unchecked",
+                                },
+                                span,
+                            );
+                            Ok(self.emit_ty(
+                                TypeExpr::F64,
+                                SsaOp::UnboxI64 {
+                                    val: raw,
+                                    to_ty: TypeExpr::F64,
+                                },
+                                span,
+                            ))
+                        }
+                        "set" | "set_unchecked" => {
+                            let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let bits =
+                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[1]), span);
+                            Ok(self.emit_ty(
+                                TypeExpr::Unit,
+                                SsaOp::VecSet {
+                                    vec_name: receiver.into(),
+                                    vec_val: h,
+                                    idx,
+                                    val: bits,
+                                    unchecked: method == "set_unchecked",
+                                },
+                                span,
+                            ))
+                        }
+                        "len" => Ok(self.emit_ty(
+                            TypeExpr::U64,
+                            SsaOp::VecLen {
+                                vec_name: receiver.into(),
+                                vec_val: h,
+                            },
+                            span,
+                        )),
+                        "sum" => Ok(self.emit_rt("axiom_vec_sum_f64", &[h], TypeExpr::F64, span)),
+                        _ => Err(format!("ssa lower: unknown Vec<f64> method '{method}'")),
+                    };
+                }
+                "Vec<str>" => {
+                    return match method {
+                        "push" => {
+                            let bits =
+                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span);
+                            Ok(self.emit_ty(
+                                TypeExpr::Unit,
+                                SsaOp::MethodCall {
+                                    receiver_val: Some(h),
+                                    receiver_name: receiver.into(),
+                                    method: "push".into(),
+                                    args: vec![(ParamMode::Read, bits)],
+                                    pure: false,
+                                },
+                                span,
+                            ))
+                        }
+                        "get" | "get_unchecked" => {
+                            let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let raw = self.emit_ty(
+                                TypeExpr::U64,
+                                SsaOp::VecGet {
+                                    vec_name: receiver.into(),
+                                    vec_val: h,
+                                    idx,
+                                    unchecked: method == "get_unchecked",
+                                },
+                                span,
+                            );
+                            Ok(self.emit_ty(
+                                TypeExpr::Str,
+                                SsaOp::UnboxI64 {
+                                    val: raw,
+                                    to_ty: TypeExpr::Str,
+                                },
+                                span,
+                            ))
+                        }
+                        "set" | "set_unchecked" => {
+                            let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let bits =
+                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[1]), span);
+                            Ok(self.emit_ty(
+                                TypeExpr::Unit,
+                                SsaOp::VecSet {
+                                    vec_name: receiver.into(),
+                                    vec_val: h,
+                                    idx,
+                                    val: bits,
+                                    unchecked: method == "set_unchecked",
+                                },
+                                span,
+                            ))
+                        }
+                        "len" => Ok(self.emit_ty(
+                            TypeExpr::U64,
+                            SsaOp::VecLen {
+                                vec_name: receiver.into(),
+                                vec_val: h,
+                            },
+                            span,
+                        )),
+                        _ => Err(format!("ssa lower: unknown Vec<str> method '{method}'")),
+                    };
+                }
+                "Map" => {
+                    return match method {
+                        "set" => Ok(self.emit_rt(
+                            "axiom_map_set",
+                            &[h, eval_args[0], eval_args[1]],
+                            TypeExpr::Unit,
+                            span,
+                        )),
+                        "get" => Ok(self.emit_rt(
+                            "axiom_map_get",
+                            &[h, eval_args[0]],
+                            TypeExpr::U64,
+                            span,
+                        )),
+                        "has" => {
+                            Ok(self.emit_rt_bool_i8("axiom_map_has", &[h, eval_args[0]], span))
+                        }
+                        "len" => Ok(self.emit_rt("axiom_map_len", &[h], TypeExpr::U64, span)),
+                        "remove" => {
+                            Ok(self.emit_rt_bool_i8("axiom_map_remove", &[h, eval_args[0]], span))
+                        }
+                        _ => Err(format!("ssa lower: unknown Map method '{method}'")),
+                    };
+                }
+                "Tensor" => {
+                    return match method {
+                        "rows" => Ok(self.emit_rt("axiom_tensor_rows", &[h], TypeExpr::U64, span)),
+                        "cols" => Ok(self.emit_rt("axiom_tensor_cols", &[h], TypeExpr::U64, span)),
+                        "get" => Ok(self.emit_rt(
+                            "axiom_tensor_get",
+                            &[h, eval_args[0], eval_args[1]],
+                            TypeExpr::F64,
+                            span,
+                        )),
+                        "set" => Ok(self.emit_rt(
+                            "axiom_tensor_set",
+                            &[h, eval_args[0], eval_args[1], eval_args[2]],
+                            TypeExpr::Unit,
+                            span,
+                        )),
+                        "sum" => Ok(self.emit_rt("axiom_tensor_sum", &[h], TypeExpr::F64, span)),
+                        "add" => Ok(self.emit_rt(
+                            "axiom_tensor_add",
+                            &[h, eval_args[0]],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "matmul" => Ok(self.emit_rt(
+                            "axiom_tensor_matmul",
+                            &[h, eval_args[0]],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "gelu" => Ok(self.emit_rt(
+                            "axiom_tensor_gelu",
+                            &[h],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "softmax" => Ok(self.emit_rt(
+                            "axiom_tensor_softmax",
+                            &[h],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "rmsnorm" => Ok(self.emit_rt(
+                            "axiom_tensor_rmsnorm",
+                            &[h],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "mse_loss" => Ok(self.emit_rt(
+                            "axiom_tensor_mse_loss",
+                            &[h, eval_args[0]],
+                            TypeExpr::F64,
+                            span,
+                        )),
+                        "backward_mse" => Ok(self.emit_rt(
+                            "axiom_tensor_backward_mse",
+                            &[h, eval_args[0]],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "linear_backward_w" => Ok(self.emit_rt(
+                            "axiom_tensor_linear_backward_w",
+                            &[h, eval_args[0]],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "sgd_step" => Ok(self.emit_rt(
+                            "axiom_tensor_sgd_step",
+                            &[h, eval_args[0], eval_args[1]],
+                            TypeExpr::Unit,
+                            span,
+                        )),
+                        "save_gguf" => Ok(self.emit_rt_bool_i64(
+                            "axiom_tensor_save_gguf",
+                            &[h, eval_args[0]],
+                            span,
+                        )),
+                        "quantize_q4" => Ok(self.emit_rt(
+                            "axiom_tensor_quantize_q4",
+                            &[h],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "matmul_q4" => Ok(self.emit_rt(
+                            "axiom_tensor_matmul_q4",
+                            &[h, eval_args[0]],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "transpose" => Ok(self.emit_rt(
+                            "axiom_tensor_transpose",
+                            &[h],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "silu" => Ok(self.emit_rt(
+                            "axiom_tensor_silu",
+                            &[h],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "rope" => Ok(self.emit_rt(
+                            "axiom_tensor_rope",
+                            &[h, eval_args[0]],
+                            TypeExpr::Named("Tensor".into()),
+                            span,
+                        )),
+                        "argmax" => {
+                            Ok(self.emit_rt("axiom_tensor_argmax", &[h], TypeExpr::U64, span))
+                        }
+                        _ => Err(format!("ssa lower: unknown Tensor method '{method}'")),
+                    };
+                }
+                _ => {}
+            }
+            if let Some((kty, vty)) = crate::verify::check::parse_map_kv_tys(n) {
+                let is_str_key = kty == TypeExpr::Str;
+                return match method {
+                    "set" => {
+                        let vboxed = self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[1]), span);
+                        let sym = if is_str_key {
+                            "axiom_smap_set"
+                        } else {
+                            "axiom_map_set"
+                        };
+                        Ok(self.emit_rt(sym, &[h, eval_args[0], vboxed], TypeExpr::Unit, span))
+                    }
+                    "get" => {
+                        let sym = if is_str_key {
+                            "axiom_smap_get"
+                        } else {
+                            "axiom_map_get"
+                        };
+                        let raw = self.emit_rt(sym, &[h, eval_args[0]], TypeExpr::U64, span);
+                        Ok(self.emit_ty(
+                            vty.clone(),
+                            SsaOp::UnboxI64 {
+                                val: raw,
+                                to_ty: vty,
+                            },
+                            span,
+                        ))
+                    }
+                    "has" => {
+                        if is_str_key {
+                            Ok(self.emit_rt_bool_i64("axiom_smap_has", &[h, eval_args[0]], span))
+                        } else {
+                            Ok(self.emit_rt_bool_i8("axiom_map_has", &[h, eval_args[0]], span))
+                        }
+                    }
+                    "remove" => {
+                        if is_str_key {
+                            Ok(
+                                self.emit_rt_bool_i64(
+                                    "axiom_smap_remove",
+                                    &[h, eval_args[0]],
+                                    span,
+                                ),
+                            )
+                        } else {
+                            Ok(self.emit_rt_bool_i8("axiom_map_remove", &[h, eval_args[0]], span))
+                        }
+                    }
+                    "len" => {
+                        let sym = if is_str_key {
+                            "axiom_smap_len"
+                        } else {
+                            "axiom_map_len"
+                        };
+                        Ok(self.emit_rt(sym, &[h], TypeExpr::U64, span))
+                    }
+                    _ => Err(format!("ssa lower: unknown Map method '{method}'")),
+                };
+            }
+            if let Some(elem_ty) = crate::verify::check::parse_channel_elem_ty(n) {
+                return match method {
+                    "__retain" => Ok(self.emit_rt("axiom_chan_retain", &[h], TypeExpr::Unit, span)),
+                    "send" => {
+                        let boxed = self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span);
+                        Ok(self.emit_rt("axiom_chan_send", &[h, boxed], TypeExpr::Unit, span))
+                    }
+                    "recv" => {
+                        let raw = self.emit_rt("axiom_chan_recv", &[h], TypeExpr::U64, span);
+                        Ok(self.emit_ty(
+                            elem_ty.clone(),
+                            SsaOp::UnboxI64 {
+                                val: raw,
+                                to_ty: elem_ty,
+                            },
+                            span,
+                        ))
+                    }
+                    "len" => Ok(self.emit_rt("axiom_chan_len", &[h], TypeExpr::U64, span)),
+                    _ => Err(format!("ssa lower: unknown Channel method '{method}'")),
+                };
+            }
+        }
+        Err(format!("ssa lower: unsupported method {receiver}.{method}"))
+    }
+}

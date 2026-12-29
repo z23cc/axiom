@@ -58,6 +58,59 @@ impl SsaFn {
         }
     }
 
+    /// Safe middle-end SSA optimization pipeline for `Full-SSA` functions (structs, Vec, Map,
+    /// strings, extern calls, concurrency). Preserves all side-effecting ops, traps, and
+    /// signed/unsigned/aggregate types while running SCCP, GVN, LICM, and CopyProp+DCE.
+    pub fn run_full_ssa_pipeline(&mut self) {
+        if self.dom_frontiers.len() != self.blocks.len() {
+            self.rebuild_cfg_edges();
+            self.compute_dominators();
+            self.compute_dominance_frontiers();
+        }
+        for _round in 0..2 {
+            let before = (
+                self.stats.constants_folded,
+                self.stats.branches_pruned,
+                self.stats.gvn_eliminated,
+                self.stats.licm_hoisted,
+                self.stats.dce_removed,
+            );
+            self.run_sccp();
+            self.run_gvn();
+            if self.blocks.len() > 1 {
+                self.run_licm();
+            }
+            self.run_copy_prop_and_dce();
+            let after = (
+                self.stats.constants_folded,
+                self.stats.branches_pruned,
+                self.stats.gvn_eliminated,
+                self.stats.licm_hoisted,
+                self.stats.dce_removed,
+            );
+            if after == before {
+                break;
+            }
+            self.modified = true;
+        }
+    }
+
+    fn value_types_map(&self) -> HashMap<ValueId, SsaType> {
+        let mut out = HashMap::new();
+        for (_, ty, id) in &self.params {
+            out.insert(*id, ty.clone());
+        }
+        for bb in &self.blocks {
+            for phi in &bb.phis {
+                out.insert(phi.id, phi.ty.clone());
+            }
+            for inst in &bb.insts {
+                out.insert(inst.id, inst.ty.clone());
+            }
+        }
+        out
+    }
+
     // ========================================================================
     // PASS 1: SPARSE CONDITIONAL CONSTANT PROPAGATION (SCCP — WEGMAN & ZADECK)
     // ========================================================================
@@ -86,28 +139,36 @@ impl SsaFn {
         let mut exec_edges: BTreeSet<(BlockId, BlockId)> = BTreeSet::new();
         let mut exec_blocks: BTreeSet<BlockId> = BTreeSet::new();
         let mut cfg_wl: VecDeque<BlockId> = VecDeque::new();
+        let mut in_cfg_wl: Vec<bool> = vec![false; self.blocks.len()];
         let mut ssa_wl: VecDeque<ValueId> = VecDeque::new();
 
-        // Build def-use map
+        // Build deduplicated def-use map (`ValueId -> unique BlockIds`)
         let mut uses: HashMap<ValueId, Vec<BlockId>> = HashMap::new();
         for bb in &self.blocks {
+            let mut add_use = |v: ValueId, bid: BlockId| {
+                let entry = uses.entry(v).or_default();
+                if entry.last().copied() != Some(bid) {
+                    entry.push(bid);
+                }
+            };
             for phi in &bb.phis {
                 for &(_, v) in &phi.incoming {
-                    uses.entry(v).or_default().push(bb.id);
+                    add_use(v, bb.id);
                 }
             }
             for inst in &bb.insts {
                 for opv in inst.op.operands() {
-                    uses.entry(opv).or_default().push(bb.id);
+                    add_use(opv, bb.id);
                 }
             }
             if let Terminator::Branch { cond, .. } = bb.term {
-                uses.entry(cond).or_default().push(bb.id);
+                add_use(cond, bb.id);
             }
         }
 
         exec_blocks.insert(self.entry);
         cfg_wl.push_back(self.entry);
+        in_cfg_wl[self.entry] = true;
 
         let eval_inst = |inst: &SsaInst, lat: &HashMap<ValueId, Lat>| -> Lat {
             let get = |v: ValueId| lat.get(&v).cloned().unwrap_or(Lat::Top);
@@ -195,11 +256,13 @@ impl SsaFn {
         while (!cfg_wl.is_empty() || !ssa_wl.is_empty()) && iter_guard < 10_000 {
             iter_guard += 1;
             let b_id = if let Some(b) = cfg_wl.pop_front() {
+                in_cfg_wl[b] = false;
                 b
             } else if let Some(v) = ssa_wl.pop_front() {
                 if let Some(ubbs) = uses.get(&v) {
                     for &ub in ubbs {
-                        if exec_blocks.contains(&ub) {
+                        if exec_blocks.contains(&ub) && !in_cfg_wl[ub] {
+                            in_cfg_wl[ub] = true;
                             cfg_wl.push_back(ub);
                         }
                     }
@@ -290,18 +353,19 @@ impl SsaFn {
                         | SsaOp::ConstBool(_)
                         | SsaOp::ConstStr(_)
                         | SsaOp::Param(_, _)
+                        | SsaOp::ParamPtr(_, _)
                 ) && inst.op.is_pure()
                 {
                     match lat.get(&inst.id) {
-                        Some(Lat::Int(c)) => {
+                        Some(Lat::Int(c)) if matches!(inst.ty, SsaType::U64 | SsaType::I64) => {
                             inst.op = SsaOp::ConstInt(*c);
                             self.stats.constants_folded += 1;
                         }
-                        Some(Lat::Float(f)) => {
+                        Some(Lat::Float(f)) if inst.ty == SsaType::F64 => {
                             inst.op = SsaOp::ConstFloat(*f);
                             self.stats.constants_folded += 1;
                         }
-                        Some(Lat::Bool(b)) => {
+                        Some(Lat::Bool(b)) if inst.ty == SsaType::Bool => {
                             inst.op = SsaOp::ConstBool(*b);
                             self.stats.constants_folded += 1;
                         }
@@ -325,6 +389,16 @@ impl SsaFn {
 
         if cfg_changed {
             self.rebuild_cfg_edges();
+            if self.is_full_ssa {
+                let reachable: BTreeSet<BlockId> = self.compute_rpo().into_iter().collect();
+                for bb in &mut self.blocks {
+                    if !reachable.contains(&bb.id) {
+                        bb.phis.clear();
+                        bb.insts.clear();
+                        bb.term = Terminator::Unreachable;
+                    }
+                }
+            }
             // Prune dead incoming phi entries from newly unreachable predecessors
             for bb in &mut self.blocks {
                 let live_preds: BTreeSet<BlockId> = bb.preds.iter().copied().collect();
@@ -349,6 +423,7 @@ impl SsaFn {
             Bool(bool),
             Bin(BinOp, ValueId, ValueId, SsaType),
             Un(UnaryOp, ValueId, SsaType),
+            FieldGet(ValueId, usize, SsaType),
             VecLen(ValueId),
         }
 
@@ -363,20 +438,31 @@ impl SsaFn {
         }
 
         let i64_vals = self.i64_values();
+        let val_tys = self.value_types_map();
+        let is_full_ssa = self.is_full_ssa;
         let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
         let mut gvn_hits = 0usize;
 
+        #[allow(clippy::too_many_arguments)]
         fn dfs_gvn(
             ssa: &mut SsaFn,
             bb: BlockId,
             table: &mut HashMap<GvnKey, ValueId>,
             const_ints: &HashMap<ValueId, i128>,
             i64_vals: &HashSet<ValueId>,
+            val_tys: &HashMap<ValueId, SsaType>,
+            is_full_ssa: bool,
             remap: &mut HashMap<ValueId, ValueId>,
             gvn_hits: &mut usize,
         ) {
             let mut inserted_keys: Vec<GvnKey> = Vec::new();
-            let same_int_ty = |a, b| i64_vals.contains(&a) == i64_vals.contains(&b);
+            let same_ty = |a, b| {
+                if is_full_ssa {
+                    val_tys.get(&a) == val_tys.get(&b)
+                } else {
+                    i64_vals.contains(&a) == i64_vals.contains(&b)
+                }
+            };
 
             // Simplify single-incoming or identical-operand phis
             let mut phi_keep = Vec::with_capacity(ssa.blocks[bb].phis.len());
@@ -387,7 +473,7 @@ impl SsaFn {
                 }
                 if phi.incoming.len() == 1 {
                     let only = phi.incoming[0].1;
-                    if only != phi.id && same_int_ty(phi.id, only) {
+                    if only != phi.id && same_ty(phi.id, only) {
                         remap.insert(phi.id, only);
                         continue;
                     }
@@ -395,7 +481,7 @@ impl SsaFn {
                     let first = phi.incoming[0].1;
                     if phi.incoming.iter().all(|(_, v)| *v == first)
                         && first != phi.id
-                        && same_int_ty(phi.id, first)
+                        && same_ty(phi.id, first)
                     {
                         remap.insert(phi.id, first);
                         continue;
@@ -408,35 +494,37 @@ impl SsaFn {
             for inst in &mut ssa.blocks[bb].insts {
                 inst.op.remap_operands(remap);
 
-                // Algebraic identity simplification before value numbering
+                // Algebraic identity simplification before value numbering (integers only)
                 if let SsaOp::BinOp { op, lhs, rhs } = inst.op {
-                    let lc = const_ints.get(&lhs).copied();
-                    let rc = const_ints.get(&rhs).copied();
-                    let simplified = match (op, lc, rc) {
-                        (BinOp::Add | BinOp::WrapAdd, _, Some(0))
-                        | (BinOp::Sub | BinOp::WrapSub, _, Some(0)) => Some(SsaOp::Copy(lhs)),
-                        (BinOp::Add | BinOp::WrapAdd, Some(0), _) => Some(SsaOp::Copy(rhs)),
-                        (BinOp::Mul | BinOp::WrapMul, _, Some(1)) => Some(SsaOp::Copy(lhs)),
-                        (BinOp::Mul | BinOp::WrapMul, Some(1), _) => Some(SsaOp::Copy(rhs)),
-                        (BinOp::Mul | BinOp::WrapMul, _, Some(0))
-                        | (BinOp::Mul | BinOp::WrapMul, Some(0), _) => Some(SsaOp::ConstInt(0)),
-                        (BinOp::BitXor, _, _) if lhs == rhs => Some(SsaOp::ConstInt(0)),
-                        (BinOp::Sub | BinOp::WrapSub, _, _) if lhs == rhs => {
-                            Some(SsaOp::ConstInt(0))
+                    if matches!(inst.ty, SsaType::U64 | SsaType::I64) {
+                        let lc = const_ints.get(&lhs).copied();
+                        let rc = const_ints.get(&rhs).copied();
+                        let simplified = match (op, lc, rc) {
+                            (BinOp::Add | BinOp::WrapAdd, _, Some(0))
+                            | (BinOp::Sub | BinOp::WrapSub, _, Some(0)) => Some(SsaOp::Copy(lhs)),
+                            (BinOp::Add | BinOp::WrapAdd, Some(0), _) => Some(SsaOp::Copy(rhs)),
+                            (BinOp::Mul | BinOp::WrapMul, _, Some(1)) => Some(SsaOp::Copy(lhs)),
+                            (BinOp::Mul | BinOp::WrapMul, Some(1), _) => Some(SsaOp::Copy(rhs)),
+                            (BinOp::Mul | BinOp::WrapMul, _, Some(0))
+                            | (BinOp::Mul | BinOp::WrapMul, Some(0), _) => Some(SsaOp::ConstInt(0)),
+                            (BinOp::BitXor, _, _) if lhs == rhs => Some(SsaOp::ConstInt(0)),
+                            (BinOp::Sub | BinOp::WrapSub, _, _) if lhs == rhs => {
+                                Some(SsaOp::ConstInt(0))
+                            }
+                            (BinOp::BitAnd, _, _) | (BinOp::BitOr, _, _) if lhs == rhs => {
+                                Some(SsaOp::Copy(lhs))
+                            }
+                            _ => None,
+                        };
+                        if let Some(new_op) = simplified {
+                            inst.op = new_op;
+                            *gvn_hits += 1;
                         }
-                        (BinOp::BitAnd, _, _) | (BinOp::BitOr, _, _) if lhs == rhs => {
-                            Some(SsaOp::Copy(lhs))
-                        }
-                        _ => None,
-                    };
-                    if let Some(new_op) = simplified {
-                        inst.op = new_op;
-                        *gvn_hits += 1;
                     }
                 }
 
                 if let SsaOp::Copy(src) = inst.op {
-                    if same_int_ty(inst.id, src) {
+                    if same_ty(inst.id, src) {
                         remap.insert(inst.id, resolve_remap(src, remap));
                     }
                     continue;
@@ -467,7 +555,10 @@ impl SsaFn {
                         Some(GvnKey::Bin(*op, a, b, inst.ty.clone()))
                     }
                     SsaOp::UnaryOp { op, val } => Some(GvnKey::Un(*op, *val, inst.ty.clone())),
-                    SsaOp::VecLen { vec_val, .. } => Some(GvnKey::VecLen(*vec_val)),
+                    SsaOp::FieldGet {
+                        base, field_idx, ..
+                    } => Some(GvnKey::FieldGet(*base, *field_idx, inst.ty.clone())),
+                    SsaOp::VecLen { vec_val, .. } if !is_full_ssa => Some(GvnKey::VecLen(*vec_val)),
                     _ => None,
                 };
 
@@ -475,10 +566,12 @@ impl SsaFn {
                     let is_nontrivial =
                         !matches!(k, GvnKey::Int(_, _) | GvnKey::Float(_) | GvnKey::Bool(_));
                     if let Some(&prev_id) = table.get(&k) {
-                        remap.insert(inst.id, prev_id);
-                        inst.op = SsaOp::Copy(prev_id);
-                        if is_nontrivial {
-                            *gvn_hits += 1;
+                        if same_ty(inst.id, prev_id) {
+                            remap.insert(inst.id, prev_id);
+                            inst.op = SsaOp::Copy(prev_id);
+                            if is_nontrivial {
+                                *gvn_hits += 1;
+                            }
                         }
                     } else {
                         table.insert(k.clone(), inst.id);
@@ -495,7 +588,17 @@ impl SsaFn {
 
             let children = ssa.dom_children[bb].clone();
             for c in children {
-                dfs_gvn(ssa, c, table, const_ints, i64_vals, remap, gvn_hits);
+                dfs_gvn(
+                    ssa,
+                    c,
+                    table,
+                    const_ints,
+                    i64_vals,
+                    val_tys,
+                    is_full_ssa,
+                    remap,
+                    gvn_hits,
+                );
             }
 
             for k in inserted_keys {
@@ -510,6 +613,8 @@ impl SsaFn {
             &mut table,
             &const_ints,
             &i64_vals,
+            &val_tys,
+            is_full_ssa,
             &mut remap,
             &mut gvn_hits,
         );
@@ -568,6 +673,14 @@ impl SsaFn {
     fn run_licm(&mut self) {
         let loops = self.detect_natural_loops();
         for (preheader, header, loop_blocks) in loops {
+            if matches!(self.blocks[preheader].term, Terminator::Unreachable)
+                || self.blocks[preheader]
+                    .insts
+                    .last()
+                    .is_some_and(|i| matches!(i.op, SsaOp::Trap))
+            {
+                continue;
+            }
             // Collect resized vecs inside loop so VecLen is only hoisted when safe
             let mut resized_vecs: BTreeSet<String> = BTreeSet::new();
             for &lb in &loop_blocks {
@@ -606,7 +719,10 @@ impl SsaFn {
                     let old = std::mem::take(&mut self.blocks[lb].insts);
                     for inst in old {
                         let safe_op = match &inst.op {
-                            SsaOp::VecLen { vec_name, .. } => !resized_vecs.contains(vec_name),
+                            SsaOp::VecLen { vec_name, .. } => {
+                                !self.is_full_ssa && !resized_vecs.contains(vec_name)
+                            }
+                            SsaOp::ConstStr(_) if self.is_full_ssa => false,
                             other => other.is_hoistable_pure(),
                         };
                         let nontrivial = !matches!(
@@ -769,11 +885,17 @@ impl SsaFn {
     fn run_copy_prop_and_dce(&mut self) {
         // 1. Copy propagation
         let i64_vals = self.i64_values();
+        let val_tys = self.value_types_map();
         let mut copies: HashMap<ValueId, ValueId> = HashMap::new();
         for bb in &self.blocks {
             for inst in &bb.insts {
                 if let SsaOp::Copy(src) = inst.op {
-                    if i64_vals.contains(&inst.id) == i64_vals.contains(&src) {
+                    let ok = if self.is_full_ssa {
+                        val_tys.get(&inst.id) == val_tys.get(&src)
+                    } else {
+                        i64_vals.contains(&inst.id) == i64_vals.contains(&src)
+                    };
+                    if ok {
                         copies.insert(inst.id, src);
                     }
                 }
@@ -815,9 +937,19 @@ impl SsaFn {
             }
             for inst in &bb.insts {
                 def_operands.insert(inst.id, inst.op.operands());
-                if (!inst.op.is_pure() || matches!(inst.op, SsaOp::Param(_, _)))
-                    && live.insert(inst.id)
-                {
+                let keep_root = !inst.op.is_pure()
+                    || matches!(inst.op, SsaOp::Param(_, _) | SsaOp::ParamPtr(_, _))
+                    || (self.is_full_ssa
+                        && matches!(
+                            inst.op,
+                            SsaOp::Call { .. }
+                                | SsaOp::MethodCall { .. }
+                                | SsaOp::VecGet {
+                                    unchecked: false,
+                                    ..
+                                }
+                        ));
+                if keep_root && live.insert(inst.id) {
                     worklist.push_back(inst.id);
                 }
             }

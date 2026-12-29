@@ -288,11 +288,22 @@ impl FullSsaRegCache {
             return 0;
         }
 
-        // Collect 1-word single-def candidates defined in prologue (params) or entry block.
+        // Collect 1-word candidates: prologue params, entry-block insts, and loop/merge Phis.
+        // Phis are initialized on every incoming edge via `emit_phi_moves`, so pinning hot loop
+        // counters and accumulators keeps them live in callee-saved registers across back-edges!
         let mut eligible: BTreeSet<ValueId> = BTreeSet::new();
+        let mut phi_ids: BTreeSet<ValueId> = BTreeSet::new();
         for (_, _, pid) in &ssa.params {
             if val_words.get(pid).copied() == Some(1) {
                 eligible.insert(*pid);
+            }
+        }
+        for bb in &ssa.blocks {
+            for phi in &bb.phis {
+                if val_words.get(&phi.id).copied() == Some(1) {
+                    eligible.insert(phi.id);
+                    phi_ids.insert(phi.id);
+                }
             }
         }
         if let Some(entry_bb) = ssa.blocks.get(ssa.entry) {
@@ -376,6 +387,10 @@ impl FullSsaRegCache {
         for (vid, _) in ranked.into_iter().take(budget) {
             let reg = self.all_regs[total_regs - 1 - pinned_cnt];
             self.pinned.insert(vid, reg);
+            // Phis are guaranteed initialized on every incoming edge before their defining block.
+            if phi_ids.contains(&vid) {
+                self.pinned_live.insert(vid);
+            }
             pinned_cnt += 1;
         }
         self.regs = self.all_regs[..total_regs - pinned_cnt].to_vec();
@@ -470,6 +485,95 @@ impl FullSsaRegCache {
     }
 }
 
+/// One step in a parallel Phi-edge copy sequence (handles swap cycles using 1 scratch register).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PhiCopyStep {
+    Move {
+        src: crate::opt::ssa::ValueId,
+        dst: crate::opt::ssa::ValueId,
+        word: usize,
+    },
+    SaveScratch {
+        src: crate::opt::ssa::ValueId,
+        word: usize,
+    },
+    StoreScratch {
+        dst: crate::opt::ssa::ValueId,
+        word: usize,
+    },
+}
+
+/// Schedule simultaneous `(src, dst, word)` Phi-edge moves into a sound sequential order.
+/// Uses topological ordering for acyclic chains and decomposes remaining pure cycles with
+/// one temporary scratch register (`X14` on ARM64, `R10` on x86_64).
+pub(crate) fn plan_parallel_phi_moves(
+    moves: Vec<(crate::opt::ssa::ValueId, crate::opt::ssa::ValueId, usize)>,
+) -> Vec<PhiCopyStep> {
+    use crate::opt::ssa::ValueId;
+    use std::collections::BTreeMap;
+
+    let mut pending: Vec<(ValueId, ValueId, usize)> =
+        moves.into_iter().filter(|(s, d, _)| s != d).collect();
+    let mut steps = Vec::with_capacity(pending.len() + 2);
+
+    // Phase 1: emit moves whose `(dst, word)` is not read as `(src, word)` by any other pending move.
+    loop {
+        let mut emitted = false;
+        let mut i = 0;
+        while i < pending.len() {
+            let (src, dst, w) = pending[i];
+            let dst_is_live_src = pending
+                .iter()
+                .enumerate()
+                .any(|(j, &(os, _, ow))| j != i && os == dst && ow == w);
+            if !dst_is_live_src {
+                steps.push(PhiCopyStep::Move { src, dst, word: w });
+                pending.swap_remove(i);
+                emitted = true;
+            } else {
+                i += 1;
+            }
+        }
+        if !emitted {
+            break;
+        }
+    }
+
+    // Phase 2: remaining moves are disjoint simple cycles (bijection on `(val, word)`).
+    if !pending.is_empty() {
+        let mut by_src: BTreeMap<(ValueId, usize), ValueId> =
+            pending.iter().map(|&(s, d, w)| ((s, w), d)).collect();
+        while let Some((&(start_v, w), _)) = by_src.iter().next() {
+            let mut cycle = vec![start_v];
+            let mut cur = start_v;
+            while let Some(next) = by_src.remove(&(cur, w)) {
+                if next == start_v {
+                    break;
+                }
+                cycle.push(next);
+                cur = next;
+            }
+            if cycle.len() >= 2 {
+                let last = *cycle.last().unwrap();
+                steps.push(PhiCopyStep::SaveScratch { src: last, word: w });
+                for idx in (0..cycle.len() - 1).rev() {
+                    steps.push(PhiCopyStep::Move {
+                        src: cycle[idx],
+                        dst: cycle[idx + 1],
+                        word: w,
+                    });
+                }
+                steps.push(PhiCopyStep::StoreScratch {
+                    dst: cycle[0],
+                    word: w,
+                });
+            }
+        }
+    }
+
+    steps
+}
+
 /// Assign stack offsets for all remaining 1-word non-dedicated `SsaInst` values using exact
 /// backward CFG liveness:
 ///   1. Dead 1-word values get no stack slot (`dead_slots_elided`).
@@ -486,7 +590,6 @@ pub(crate) fn assign_full_ssa_1word_slots(
     frame_bytes: &mut usize,
 ) -> FullSsaSlotStats {
     use crate::opt::ssa::{BlockId, Terminator, ValueId};
-    use std::collections::HashMap;
 
     let nblocks = ssa.blocks.len();
     if nblocks == 0 {
@@ -496,65 +599,96 @@ pub(crate) fn assign_full_ssa_1word_slots(
         };
     }
 
-    // Collect candidate 1-word non-dedicated instruction values and their definition sites.
-    let mut candidates: BTreeSet<ValueId> = BTreeSet::new();
-    let mut def_site: HashMap<ValueId, (BlockId, usize)> = HashMap::new();
+    // Collect candidate 1-word non-dedicated instruction values with dense indices `0..ncands`.
+    let mut cand_ids: Vec<ValueId> = Vec::new();
+    let mut def_site: Vec<(BlockId, usize)> = Vec::new();
+    let max_vid = ssa.next_val.max(
+        ssa.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter().map(|i| i.id + 1))
+            .max()
+            .unwrap_or(0),
+    );
+    let mut vid_to_cand: Vec<u32> = vec![u32::MAX; max_vid];
     for bb in &ssa.blocks {
         for (idx, inst) in bb.insts.iter().enumerate() {
             if !val_offs.contains_key(&inst.id) && val_words.get(&inst.id).copied() == Some(1) {
-                candidates.insert(inst.id);
-                def_site.insert(inst.id, (bb.id, idx));
+                let cidx = cand_ids.len() as u32;
+                cand_ids.push(inst.id);
+                def_site.push((bb.id, idx));
+                if inst.id < vid_to_cand.len() {
+                    vid_to_cand[inst.id] = cidx;
+                }
             }
         }
     }
-    if candidates.is_empty() {
+    let ncands = cand_ids.len();
+    if ncands == 0 {
         return FullSsaSlotStats {
             slots_reused: 0,
             dead_slots_elided: 0,
         };
     }
 
-    // Precompute outgoing phi-edge uses per predecessor block.
-    let mut phi_edge_uses: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); nblocks];
+    let lookup_cand = |v: ValueId| -> Option<usize> {
+        let c = *vid_to_cand.get(v)?;
+        (c != u32::MAX).then_some(c as usize)
+    };
+
+    // Dense flat bitsets (`nblocks * bw` words) — zero per-iteration heap allocations!
+    let bw = ncands.div_ceil(64);
+    let mut phi_edge_uses = vec![0u64; nblocks * bw];
+    let mut ue_use = vec![0u64; nblocks * bw];
+    let mut defs = vec![0u64; nblocks * bw];
+    let mut last_use_in_def_bb = vec![usize::MAX; ncands];
+
+    #[inline]
+    fn set_bit(buf: &mut [u64], base: usize, idx: usize) {
+        buf[base + (idx >> 6)] |= 1u64 << (idx & 63);
+    }
+    #[inline]
+    fn has_bit(buf: &[u64], base: usize, idx: usize) -> bool {
+        (buf[base + (idx >> 6)] & (1u64 << (idx & 63))) != 0
+    }
+
     for bb in &ssa.blocks {
         for phi in &bb.phis {
             for &(pred, val) in &phi.incoming {
-                if pred < nblocks && candidates.contains(&val) {
-                    phi_edge_uses[pred].insert(val);
+                if pred < nblocks {
+                    if let Some(ci) = lookup_cand(val) {
+                        set_bit(&mut phi_edge_uses, pred * bw, ci);
+                    }
                 }
             }
         }
     }
 
-    // Compute per-block upward-exposed uses (`ue_use`), definitions (`defs`), and last local use.
-    let mut ue_use: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); nblocks];
-    let mut defs: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); nblocks];
-    let mut last_use_in_def_bb: HashMap<ValueId, usize> = HashMap::new();
-
+    let mut defined_here = vec![0u64; bw];
     for bb in &ssa.blocks {
-        let mut defined_here: BTreeSet<ValueId> = BTreeSet::new();
+        let base = bb.id * bw;
+        defined_here.fill(0);
         for (idx, inst) in bb.insts.iter().enumerate() {
             for opnd in inst.op.operands() {
-                if candidates.contains(&opnd) {
-                    if defined_here.contains(&opnd) {
-                        last_use_in_def_bb.insert(opnd, idx);
+                if let Some(ci) = lookup_cand(opnd) {
+                    if has_bit(&defined_here, 0, ci) {
+                        last_use_in_def_bb[ci] = idx;
                     } else {
-                        ue_use[bb.id].insert(opnd);
+                        set_bit(&mut ue_use, base, ci);
                     }
                 }
             }
-            if candidates.contains(&inst.id) {
-                defined_here.insert(inst.id);
-                defs[bb.id].insert(inst.id);
+            if let Some(ci) = lookup_cand(inst.id) {
+                set_bit(&mut defined_here, 0, ci);
+                set_bit(&mut defs, base, ci);
             }
         }
         let term_pt = bb.insts.len();
         let mut record_term = |v: ValueId| {
-            if candidates.contains(&v) {
-                if defined_here.contains(&v) {
-                    last_use_in_def_bb.insert(v, term_pt);
+            if let Some(ci) = lookup_cand(v) {
+                if has_bit(&defined_here, 0, ci) {
+                    last_use_in_def_bb[ci] = term_pt;
                 } else {
-                    ue_use[bb.id].insert(v);
+                    set_bit(&mut ue_use, base, ci);
                 }
             }
         };
@@ -565,28 +699,26 @@ pub(crate) fn assign_full_ssa_1word_slots(
         }
     }
 
-    // Standard iterative backward dataflow liveness over the CFG.
-    let mut live_in: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); nblocks];
-    let mut live_out: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); nblocks];
+    // Standard iterative backward dataflow liveness over flat bitsets.
+    let mut live_in = vec![0u64; nblocks * bw];
+    let mut live_out = vec![0u64; nblocks * bw];
     loop {
         let mut changed = false;
         for b in (0..nblocks).rev() {
-            let mut out_set = phi_edge_uses[b].clone();
-            for &succ in &ssa.blocks[b].succs {
-                if succ < nblocks {
-                    out_set.extend(live_in[succ].iter().copied());
+            let base = b * bw;
+            for w in 0..bw {
+                let mut out_w = phi_edge_uses[base + w];
+                for &succ in &ssa.blocks[b].succs {
+                    if succ < nblocks {
+                        out_w |= live_in[succ * bw + w];
+                    }
                 }
-            }
-            let mut in_set = ue_use[b].clone();
-            for &v in &out_set {
-                if !defs[b].contains(&v) {
-                    in_set.insert(v);
+                let in_w = ue_use[base + w] | (out_w & !defs[base + w]);
+                if out_w != live_out[base + w] || in_w != live_in[base + w] {
+                    live_out[base + w] = out_w;
+                    live_in[base + w] = in_w;
+                    changed = true;
                 }
-            }
-            if out_set != live_out[b] || in_set != live_in[b] {
-                live_out[b] = out_set;
-                live_in[b] = in_set;
-                changed = true;
             }
         }
         if !changed {
@@ -597,15 +729,16 @@ pub(crate) fn assign_full_ssa_1word_slots(
     // Partition candidates into dead, block-local, and cross-block values.
     let mut dead_slots_elided = 0usize;
     let mut local_by_bb: Vec<Vec<(ValueId, usize, usize)>> = vec![Vec::new(); nblocks];
-    let mut cross_block: BTreeSet<ValueId> = BTreeSet::new();
+    let mut cross_cands: Vec<usize> = Vec::new();
+    let mut cross_mask = vec![0u64; bw];
 
-    for &v in &candidates {
-        let (bb, def_idx) = def_site[&v];
-        let escapes_bb = live_out[bb].contains(&v);
-        if escapes_bb {
-            cross_block.insert(v);
-        } else if let Some(&last_use) = last_use_in_def_bb.get(&v) {
-            local_by_bb[bb].push((v, def_idx, last_use));
+    for ci in 0..ncands {
+        let (bb, def_idx) = def_site[ci];
+        if has_bit(&live_out, bb * bw, ci) {
+            cross_cands.push(ci);
+            set_bit(&mut cross_mask, 0, ci);
+        } else if last_use_in_def_bb[ci] != usize::MAX {
+            local_by_bb[bb].push((cand_ids[ci], def_idx, last_use_in_def_bb[ci]));
         } else {
             dead_slots_elided += 1;
         }
@@ -620,8 +753,6 @@ pub(crate) fn assign_full_ssa_1word_slots(
             continue;
         }
         intervals.sort_by_key(|&(_, start, _)| start);
-        // Active intervals: `(last_use_idx, slot_idx)`. Free strictly AFTER `last_use_idx` so
-        // an instruction never aliases its destination slot with any of its source slots!
         let mut active: Vec<(usize, usize)> = Vec::new();
         let mut free_slots: Vec<usize> = (0..local_pool.len()).rev().collect();
 
@@ -649,51 +780,81 @@ pub(crate) fn assign_full_ssa_1word_slots(
         }
     }
 
-    // 2. Pack cross-block 1-word values via conservative per-block interference graph coloring.
-    if !cross_block.is_empty() {
-        let mut adj: BTreeMap<ValueId, BTreeSet<ValueId>> =
-            cross_block.iter().map(|&v| (v, BTreeSet::new())).collect();
+    // 2. Pack cross-block 1-word values via bitset interference-graph coloring (deterministic `ValueId` order).
+    if !cross_cands.is_empty() {
+        cross_cands.sort_unstable_by_key(|&ci| cand_ids[ci]);
+        let mut cand_to_cross = vec![u32::MAX; ncands];
+        for (xi, &ci) in cross_cands.iter().enumerate() {
+            cand_to_cross[ci] = xi as u32;
+        }
+        let ncross = cross_cands.len();
+        let xw = ncross.div_ceil(64);
+        let mut adj = vec![0u64; ncross * xw];
+        let mut present_x = vec![0u64; xw];
+        let mut present_list: Vec<usize> = Vec::with_capacity(ncross);
+
         for bb in 0..nblocks {
-            let mut present: Vec<ValueId> = live_in[bb]
-                .iter()
-                .chain(live_out[bb].iter())
-                .chain(defs[bb].iter())
-                .copied()
-                .filter(|v| cross_block.contains(v))
-                .collect();
-            present.sort_unstable();
-            present.dedup();
-            for i in 0..present.len() {
-                for j in (i + 1)..present.len() {
-                    let a = present[i];
-                    let b = present[j];
-                    adj.get_mut(&a).unwrap().insert(b);
-                    adj.get_mut(&b).unwrap().insert(a);
+            let base = bb * bw;
+            present_x.fill(0);
+            present_list.clear();
+            for w in 0..bw {
+                let mut m =
+                    (live_in[base + w] | live_out[base + w] | defs[base + w]) & cross_mask[w];
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let ci = (w << 6) + tz;
+                    let xi = cand_to_cross[ci] as usize;
+                    set_bit(&mut present_x, 0, xi);
+                    present_list.push(xi);
+                    m &= m - 1;
+                }
+            }
+            for &xi in &present_list {
+                let abase = xi * xw;
+                for w in 0..xw {
+                    adj[abase + w] |= present_x[w];
                 }
             }
         }
 
         let mut cross_pool: Vec<usize> = Vec::new();
-        let mut assigned_color: HashMap<ValueId, usize> = HashMap::new();
-        for (&vid, neighbors) in &adj {
-            let mut used_colors: BTreeSet<usize> = BTreeSet::new();
-            for nb in neighbors {
-                if let Some(&c) = assigned_color.get(nb) {
-                    used_colors.insert(c);
+        let mut color_used_count: Vec<usize> = Vec::new();
+        let mut assigned_color = vec![usize::MAX; ncross];
+        let mut used_colors: Vec<bool> = Vec::new();
+
+        for xi in 0..ncross {
+            used_colors.clear();
+            used_colors.resize(cross_pool.len(), false);
+            let abase = xi * xw;
+            for w in 0..xw {
+                let mut m = adj[abase + w];
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let nb = (w << 6) + tz;
+                    if nb != xi {
+                        let c = assigned_color[nb];
+                        if c < used_colors.len() {
+                            used_colors[c] = true;
+                        }
+                    }
+                    m &= m - 1;
                 }
             }
-            let color = (0..cross_pool.len())
-                .find(|c| !used_colors.contains(c))
+            let color = used_colors
+                .iter()
+                .position(|&used| !used)
                 .unwrap_or_else(|| {
                     *frame_bytes += 8;
                     cross_pool.push(*frame_bytes);
+                    color_used_count.push(0);
                     cross_pool.len() - 1
                 });
-            if color < cross_pool.len() && assigned_color.values().any(|&c| c == color) {
+            if color_used_count[color] > 0 {
                 slots_reused += 1;
             }
-            assigned_color.insert(vid, color);
-            val_offs.insert(vid, cross_pool[color]);
+            color_used_count[color] += 1;
+            assigned_color[xi] = color;
+            val_offs.insert(cand_ids[cross_cands[xi]], cross_pool[color]);
         }
     }
 
@@ -842,6 +1003,127 @@ fn main() -> u64 {
             let res = crate::codegen_x86_64::jit_run_native(&lm).unwrap();
             // 10*(3+7+5) + (10+9+...+1) + 5*(5+10) = 150 + 55 + 75 = 280
             assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(280));
+        }
+    }
+
+    #[test]
+    fn full_ssa_mem2reg_pipeline_parallel_phi_swap_and_loop_pinning() {
+        use crate::ast::Item;
+        use crate::parser::parse_module;
+        use crate::ssa::SsaLowering;
+
+        // 1. Unit-test parallel phi scheduler on both acyclic chain & 2-cycle/3-cycle swaps.
+        let chain = plan_parallel_phi_moves(vec![(2, 1, 0), (3, 2, 0)]);
+        // Must copy `2 -> 1` BEFORE overwriting `2` with `3`!
+        assert_eq!(
+            chain,
+            vec![
+                PhiCopyStep::Move {
+                    src: 2,
+                    dst: 1,
+                    word: 0
+                },
+                PhiCopyStep::Move {
+                    src: 3,
+                    dst: 2,
+                    word: 0
+                },
+            ]
+        );
+        let swap = plan_parallel_phi_moves(vec![(1, 2, 0), (2, 1, 0)]);
+        assert_eq!(swap.len(), 3);
+        assert!(matches!(swap[0], PhiCopyStep::SaveScratch { .. }));
+        assert!(matches!(swap[1], PhiCopyStep::Move { .. }));
+        assert!(matches!(swap[2], PhiCopyStep::StoreScratch { .. }));
+
+        // 2. Full-SSA struct function with multi-store loop vars, swap cycle, & invariant expr:
+        //    verifies mem2reg -> Phi, LICM/GVN, LLVM Full-SSA Phi IR, and live JIT execution!
+        let src = r#"module full_ssa_opt_test
+struct Cfg { base: u64, scale: u64 }
+fn fib_swap(cfg: Cfg, n: u64) -> u64 {
+    let mut a: u64 = 0;
+    let mut b: u64 = 1;
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n {
+        let inv = (cfg.base + 3) * (cfg.scale + 1);
+        let dup = (cfg.base + 3) * (cfg.scale + 1);
+        let tmp = a;
+        a = b;
+        b = tmp + b;
+        acc = acc + a + inv - dup;
+        i = i + 1;
+    }
+    acc + b
+}
+fn main() -> u64 {
+    let c = Cfg { base: 4, scale: 2 };
+    fib_swap(c, 10)
+}
+"#;
+        let m = parse_module(src).unwrap();
+        let lowering = SsaLowering::new(&m);
+        let f = m
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == "fib_swap" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let (ssa, _) = lowering.lower_full(f, false, &mut 0).unwrap();
+        let phi_count: usize = ssa.blocks.iter().map(|b| b.phis.len()).sum();
+        assert!(
+            phi_count >= 3,
+            "expected multi-store scalar loop allocas promoted to Phis, got {phi_count}"
+        );
+        let remaining_scalar_allocas = ssa
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                matches!(
+                    i.op,
+                    crate::ssa::SsaOp::Alloca(
+                        crate::ast::TypeExpr::U64
+                            | crate::ast::TypeExpr::I64
+                            | crate::ast::TypeExpr::F64
+                            | crate::ast::TypeExpr::Bool
+                    )
+                )
+            })
+            .count();
+        assert_eq!(
+            remaining_scalar_allocas, 0,
+            "all non-escaping scalar loop allocas should be promoted"
+        );
+        assert!(
+            ssa.stats.gvn_eliminated > 0 || ssa.stats.licm_hoisted > 0,
+            "expected Full-SSA GVN/LICM optimizations on loop invariants, stats={:?}",
+            ssa.stats
+        );
+
+        // Verify LLVM Full-SSA IR emits valid `%phi` instructions.
+        let (ir, _, _, _) = crate::codegen_llvm::emit_llvm_ir(&m, &BTreeSet::new()).unwrap();
+        assert!(
+            ir.contains(" = phi i64 "),
+            "expected LLVM Full-SSA IR to contain promoted phi nodes:\n{ir}"
+        );
+
+        // Verify Interpreter, ARM64 JIT, and x86_64 compilation all agree!
+        // fib(1..=10) = 1+1+2+3+5+8+13+21+34+55 = 143; b after 10 steps = fib(11) = 89; 143+89 = 232.
+        let mut interp = crate::runtime::Interpreter::new(&m, 0);
+        let iv = interp.call_fn("main", &mut []).unwrap();
+        assert_eq!(iv, crate::runtime::interpreter::Value::U64(232));
+
+        let _x64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).unwrap();
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        {
+            let res = crate::codegen_x86_64::jit_run_native(&m).unwrap();
+            assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(232));
         }
     }
 }

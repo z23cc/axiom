@@ -901,6 +901,7 @@ impl Arm64Emitter {
         let fn_addr_start = self.fn_addr_patches.len();
         let adrp_start = self.adrp_patches.len();
         let str_start = self.str_patches.len();
+        let pinned_str_start = self.pinned_strings.len();
         let simd_start = self.simd_loops_vectorized;
         let f64_start = self.ssa_f64_ops;
         let prev_u64 = self.needs_print_u64;
@@ -945,9 +946,14 @@ impl Arm64Emitter {
             ssa_spills_used: 0,
             ssa_f64_ops: (self.ssa_f64_ops - f64_start) as u32,
         };
-        if use_fn_cache && !self.cur_fn_used_abs_addr && self.fn_addr_patches.len() == fn_addr_start
+        let no_pinned_strs = self.pinned_strings.len() == pinned_str_start;
+        if extra_workers.is_empty() && self.fn_addr_patches.len() == fn_addr_start && no_pinned_strs
         {
-            self.new_cache_entries.push((*key, cache_mode, cached));
+            if use_fn_cache && !self.cur_fn_used_abs_addr {
+                self.new_cache_entries.push((*key, cache_mode, cached));
+            } else if self.jit_mode && memo_idx.is_none() {
+                self.new_cache_entries.push((*key, Mode::JitMem, cached));
+            }
         }
 
         // Emit any outlined ParFor / Parallel / Spawn worker SsaFns
@@ -1052,6 +1058,7 @@ pub fn compile_to_arm64_fast(
 
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
+    crate::stdlib::prune_unused_stdlib_fns(&mut m);
     let mut opt_stats = optimize_module_for_codegen(&mut m);
     let inlined_calls = opt_stats.ssa_fns_inlined;
 
@@ -1137,6 +1144,62 @@ fn compute_arm64_macho_pc_ranges(
     out
 }
 
+pub(crate) struct SingleArm64JitFn {
+    pub words: Vec<u32>,
+    pub call_patches: Vec<(usize, String)>,
+    pub loops_unrolled: usize,
+    pub pinned_strings: Vec<std::ffi::CString>,
+}
+
+/// Compile one function in isolation for in-process `IncrementalJitEngine` caching & parallel
+/// builds. Tries SSA-Direct first (preserving bit-for-bit identical output for scalar functions)
+/// and seamlessly handles Full-SSA functions (structs, Vec, Map, Bytes, str, extern calls) that
+/// require no `@memo` tables, outlined parallel workers, or standalone print helpers.
+pub(crate) fn compile_single_fn_arm64_jit(
+    module: &Module,
+    lowering: &SsaLowering,
+    f: &FnDef,
+) -> Result<Option<SingleArm64JitFn>, String> {
+    if !f.memo {
+        if let Some(ssa_fn) = lowering.for_codegen(f) {
+            if let Some(c) = crate::codegen_ssa_arm64::emit_ssa_fn_arm64(&ssa_fn) {
+                return Ok(Some(SingleArm64JitFn {
+                    words: c.words,
+                    call_patches: c.call_patches,
+                    loops_unrolled: c.loops_unrolled,
+                    pinned_strings: Vec::new(),
+                }));
+            }
+        }
+    }
+    if f.memo {
+        return Ok(None);
+    }
+    let mut par_counter = 0usize;
+    let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut par_counter)?;
+    if !extra_workers.is_empty() {
+        return Ok(None);
+    }
+    let mut emitter = Arm64Emitter::new(module)?;
+    emitter.jit_mode = true;
+    emitter.emit_full_ssa_fn(&full_ssa, None)?;
+    if !emitter.adrp_patches.is_empty()
+        || !emitter.str_patches.is_empty()
+        || !emitter.fn_addr_patches.is_empty()
+        || emitter.needs_print_u64
+        || emitter.needs_print_i64
+        || emitter.needs_print_f64
+    {
+        return Ok(None);
+    }
+    Ok(Some(SingleArm64JitFn {
+        words: emitter.words,
+        call_patches: emitter.call_patches,
+        loops_unrolled: emitter.ssa_loops_unrolled,
+        pinned_strings: emitter.pinned_strings,
+    }))
+}
+
 /// Platform-independent compiled ARM64 JIT artifact (AArch64 machine words + relocation metadata).
 #[derive(Debug, Clone)]
 pub struct Arm64JitCompiled {
@@ -1164,6 +1227,7 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
     let t0 = Instant::now();
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
+    crate::stdlib::prune_unused_stdlib_fns(&mut m);
     let mut opt_stats = optimize_module_for_codegen(&mut m);
     let inlined_calls = opt_stats.ssa_fns_inlined;
 

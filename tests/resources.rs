@@ -683,3 +683,86 @@ fn drop_rejects_take_self_and_integer_pointers() {
         "{pointer}"
     );
 }
+
+#[test]
+fn pure_axiom_json_scanner_and_virtual_net_hal_zero_sockets() {
+    let json_src = r#"module pure_json_net
+
+fn main() -> u64 uses { Net } {
+    let payload: str = "{\"note\":\"fake \\\"port\\\": 999\", \"user\": \"ada\", \"port\": 8443}";
+    let has_port: bool = Json.has_key(payload, "port");
+    let has_missing: bool = Json.has_key(payload, "nope");
+    let port_num: u64 = sanitize(Json.get_u64(payload, "port"));
+    let user: str = sanitize(Json.get_str(payload, "user"));
+    let vport: u64 = Net.http_serve(0, payload);
+    let body: str = sanitize(Net.http_get("127.0.0.1", vport, "/api/info"));
+    let remote_port: u64 = sanitize(Json.get_u64(body, "port"));
+    if has_port && !has_missing && Str.eq(user, "ada") && port_num == 8443 && remote_port == 8443 {
+        vport + port_num
+    } else {
+        0
+    }
+}
+"#;
+    let m = axiom::parser::parse_module(json_src).unwrap();
+    let check = axiom::check::check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+
+    // Run native JIT under VirtualHalGuard: zero real TCP sockets opened, deterministic virtual port 18080!
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let guard = axiom::jit_rt::VirtualHalGuard::enter(0xBEEF);
+        let res = axiom::codegen_x86_64::jit_run_native(&m).unwrap();
+        // vport (18080) + port_num (8443) = 26523
+        assert_eq!(res.value, axiom::codegen_arm64::JitValue::U64(26523));
+
+        // Inject deterministic network drop fault: Net.http_get returns "" -> branch returns 0!
+        guard.inject_net_fault(true);
+        let res_fault = axiom::codegen_x86_64::jit_run_native(&m).unwrap();
+        assert_eq!(res_fault.value, axiom::codegen_arm64::JitValue::U64(0));
+        guard.inject_net_fault(false);
+    }
+
+    // Verify pure-Axiom Json scanner (without Net) matches across Interpreter, JIT, and LLVM!
+    let pure_json_only = r#"module pure_json_only
+
+fn main() -> u64 {
+    let raw: str = "{\"quoted\":\"\\\"id\\\": 1\", \"name\": \"grace\", \"id\": 4242}";
+    let ok_has: bool = Json.has_key(raw, "id") && !Json.has_key(raw, "ghost");
+    let id: u64 = sanitize(Json.get_u64(raw, "id"));
+    let name: str = sanitize(Json.get_str(raw, "name"));
+    if ok_has && Str.eq(name, "grace") { id } else { 0 }
+}
+"#;
+    let pm = axiom::parser::parse_module(pure_json_only).unwrap();
+    let mut interp = axiom::runtime::Interpreter::new(&pm, 0);
+    assert_eq!(
+        interp.call_fn("main", &mut []).unwrap(),
+        axiom::runtime::interpreter::Value::U64(4242)
+    );
+    if Path::new("/opt/homebrew/opt/llvm/bin/clang").is_file()
+        || Command::new("clang").arg("--version").output().is_ok()
+    {
+        let llvm_out = cli(
+            "pure-json-llvm",
+            pure_json_only,
+            &[
+                "build",
+                "main.ax",
+                "--target",
+                "native",
+                "-o",
+                "./program",
+                "--run",
+            ],
+            0,
+        );
+        assert!(
+            llvm_out.trim_end().ends_with("[Axiom Native] 4242"),
+            "{llvm_out}"
+        );
+    }
+}

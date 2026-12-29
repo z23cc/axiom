@@ -175,6 +175,8 @@ extern "C" {
     pub fn axiom_hal_set_virtual(seed: u64);
     pub fn axiom_hal_advance_us(delta_us: u64);
     pub fn axiom_hal_fs_inject_write_fault(fail_writes: u64);
+    pub fn axiom_hal_net_register_route(port: u64, path: *const i8, body: *const i8);
+    pub fn axiom_hal_net_inject_fault(drop_requests: u64);
     pub fn axiom_hal_reset_real();
     pub fn axiom_hal_is_virtual() -> u64;
     pub fn axiom_fs_read_text(path: *const i8) -> *const i8;
@@ -390,6 +392,16 @@ impl VirtualHalGuard {
     pub fn inject_fs_write_fault(&self, fail_writes: bool) {
         unsafe { axiom_hal_fs_inject_write_fault(u64::from(fail_writes)) };
     }
+
+    pub fn register_http_route(&self, port: u64, path: &str, body: &str) {
+        if let (Ok(cp), Ok(cb)) = (std::ffi::CString::new(path), std::ffi::CString::new(body)) {
+            unsafe { axiom_hal_net_register_route(port, cp.as_ptr(), cb.as_ptr()) };
+        }
+    }
+
+    pub fn inject_net_fault(&self, drop_requests: bool) {
+        unsafe { axiom_hal_net_inject_fault(u64::from(drop_requests)) };
+    }
 }
 
 impl Drop for VirtualHalGuard {
@@ -448,6 +460,39 @@ mod hal_tests {
                 .to_string();
             assert_eq!(read2, "hello-dst");
             guard.inject_fs_write_fault(false);
+
+            // Verify deterministic zero-socket virtual Net HAL + fault injection
+            let host = std::ffi::CString::new("127.0.0.1").unwrap();
+            let path = std::ffi::CString::new("/health").unwrap();
+            let fallback = std::ffi::CString::new("ok-bg").unwrap();
+            let vport = unsafe { axiom_net_http_serve_bg(0, fallback.as_ptr()) };
+            assert_eq!(vport, 18080);
+            let r_bg = unsafe {
+                std::ffi::CStr::from_ptr(axiom_net_http_get(host.as_ptr(), vport, path.as_ptr()))
+            }
+            .to_str()
+            .unwrap()
+            .to_string();
+            assert_eq!(r_bg, "ok-bg");
+
+            guard.register_http_route(vport, "/health", "{\"status\":200}");
+            let r_exact = unsafe {
+                std::ffi::CStr::from_ptr(axiom_net_http_get(host.as_ptr(), vport, path.as_ptr()))
+            }
+            .to_str()
+            .unwrap()
+            .to_string();
+            assert_eq!(r_exact, "{\"status\":200}");
+
+            guard.inject_net_fault(true);
+            let r_drop = unsafe {
+                std::ffi::CStr::from_ptr(axiom_net_http_get(host.as_ptr(), vport, path.as_ptr()))
+            }
+            .to_str()
+            .unwrap()
+            .to_string();
+            assert_eq!(r_drop, "");
+            guard.inject_net_fault(false);
         }
         assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
     }
