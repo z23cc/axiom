@@ -283,12 +283,12 @@ fn fold_comptime_expr(expr: &mut Expr, snapshot: &Module, mod_sig: &str, stats: 
 // ============================================================================
 
 pub(super) fn lower_refinement_types(m: &mut Module, stats: &mut MonoStats) {
-    let alias_map = alias_targets(m);
-    if alias_map.is_empty() {
+    let aliases = Aliases::of(m);
+    if aliases.len() == 0 {
         return;
     }
-    stats.refinement_types_lowered = alias_map.len();
-    let lowered = |ty: &TypeExpr| subst_alias(ty, &alias_map);
+    stats.refinement_types_lowered = aliases.len();
+    let lowered = |ty: &TypeExpr| aliases.expand(ty);
     let lower = |ty: &mut TypeExpr| *ty = lowered(ty);
     let lower_params = |params: &mut Vec<Param>| params.iter_mut().for_each(|p| lower(&mut p.ty));
     let lower_fields = |fs: &mut Vec<FieldDef>| fs.iter_mut().for_each(|f| lower(&mut f.ty));

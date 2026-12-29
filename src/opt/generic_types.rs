@@ -54,7 +54,7 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
     }
 
     let mut ctx = GenericMonoCtx {
-        aliases: alias_targets(m),
+        aliases: Aliases::of(m),
         gen_structs,
         gen_enums,
         gen_impls,
@@ -102,7 +102,7 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
 
 struct GenericMonoCtx {
     /// `Box<Id>` is the type `Box<u64>` if `Id` is an alias of `u64`.
-    aliases: BTreeMap<String, TypeExpr>,
+    aliases: Aliases,
     gen_structs: BTreeMap<String, StructDef>,
     gen_enums: BTreeMap<String, TypestateDef>,
     gen_impls: Vec<ImplDef>,
@@ -153,10 +153,12 @@ impl GenericMonoCtx {
 
     fn ensure_instance(&mut self, base: &str, args: &[TypeExpr]) -> Option<String> {
         // First rewrite nested generic arguments inside `args`
-        let resolved = args.iter().map(|a| subst_alias(a, &self.aliases));
-        let mut norm_args: Vec<TypeExpr> = resolved.collect();
-        for a in &mut norm_args {
-            self.rewrite_type(a);
+        let mut norm_args = args.to_vec();
+        for (i, arg) in norm_args.iter_mut().enumerate() {
+            if self.aliases.brackets.holds_type(base, i) {
+                *arg = self.aliases.expand(arg);
+                self.rewrite_type(arg);
+            }
         }
 
         if let Some(sdef) = self.gen_structs.get(base).cloned() {
@@ -248,7 +250,7 @@ impl GenericMonoCtx {
     fn rewrite_generic_name_str(&mut self, raw: &str) -> String {
         if let Some((base, args)) = parse_generic_inst_str(raw) {
             if base == "Vec" && args.len() == 1 {
-                let mut inner = subst_alias(&args[0], &self.aliases);
+                let mut inner = self.aliases.expand(&args[0]);
                 self.rewrite_type(&mut inner);
                 return if inner == TypeExpr::U64 {
                     "Vec".into()
@@ -257,8 +259,8 @@ impl GenericMonoCtx {
                 };
             }
             if base == "Map" && args.len() == 2 {
-                let mut k = subst_alias(&args[0], &self.aliases);
-                let mut v = subst_alias(&args[1], &self.aliases);
+                let mut k = self.aliases.expand(&args[0]);
+                let mut v = self.aliases.expand(&args[1]);
                 self.rewrite_type(&mut k);
                 self.rewrite_type(&mut v);
                 return if k == TypeExpr::U64 && v == TypeExpr::U64 {
@@ -567,7 +569,7 @@ fn mangle_adt_name(base: &str, args: &[TypeExpr]) -> String {
     format!("{}__{}", base, parts.join("__"))
 }
 
-fn split_top_level_commas(s: &str) -> Vec<&str> {
+fn split_top_level(s: &str, separator: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
@@ -575,7 +577,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
         match ch {
             '<' => depth += 1,
             '>' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
+            _ if ch == separator && depth == 0 => {
                 parts.push(&s[start..i]);
                 start = i + 1;
             }
@@ -608,7 +610,7 @@ pub fn parse_generic_inst_str(raw: &str) -> Option<(String, Vec<TypeExpr>)> {
     }
     let base = raw[..lt].trim().to_string();
     let inner = &raw[lt + 1..raw.len() - 1];
-    let args = split_top_level_commas(inner)
+    let args = split_top_level(inner, ',')
         .into_iter()
         .filter(|p| !p.trim().is_empty())
         .map(parse_type_from_str)
@@ -660,32 +662,176 @@ pub fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> Typ
     }
 }
 
-/// The type behind every alias of `m`. An alias may name another one.
-pub(crate) fn alias_targets(m: &Module) -> BTreeMap<String, TypeExpr> {
-    let mut declared = BTreeMap::new();
+/// The aliases that are defined by themselves, such as `A` and `B` in `type A = B; type B = Vec<A>`.
+/// In each result an alias names the next one, and the last names the first. An alias starts at
+/// most one result, and every cycle of `m` goes through an alias that starts one.
+pub(crate) fn alias_cycles(m: &Module) -> Vec<Vec<&RefinementTypeDef>> {
+    let mut search = AliasSearch {
+        brackets: Brackets::of(m),
+        ..AliasSearch::default()
+    };
     for item in &m.items {
         if let Item::TypeAlias(td) = item {
-            declared.insert(td.name.clone(), td.base_ty.clone());
+            search.aliases.insert(&td.name, td);
         }
     }
-    let mut targets = declared.clone();
-    // Each round follows one more name, and the bound ends an ill-formed cycle.
-    for _ in 1..declared.len() {
-        for ty in targets.values_mut() {
-            *ty = subst_alias(ty, &declared);
+    for item in &m.items {
+        if let Item::TypeAlias(td) = item {
+            search.visit(&td.name);
         }
     }
-    targets
+    search.cycles
 }
 
-pub(crate) fn subst_alias(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> TypeExpr {
-    match ty {
-        TypeExpr::Secret(o, i) => TypeExpr::Secret(o.clone(), Box::new(subst_alias(i, aliases))),
-        TypeExpr::Tainted(i) => TypeExpr::Tainted(Box::new(subst_alias(i, aliases))),
-        TypeExpr::Union(v) => TypeExpr::Union(v.iter().map(|t| subst_alias(t, aliases)).collect()),
-        // What is in brackets here can be a variant.
-        TypeExpr::Typestate(..) => ty.clone(),
-        _ => subst_type_expr(ty, aliases),
+/// Tells the types in `Base<..>` from the other names there. A variant, a table or an owner may
+/// have the name of an alias, as in `type Open = Conn<Open>`, and does not stand for it.
+#[derive(Default)]
+struct Brackets {
+    /// The enums and typestates without type parameters.
+    plain_enums: BTreeSet<String>,
+}
+
+impl Brackets {
+    fn of(m: &Module) -> Self {
+        let plain_enum = |item: &Item| match item {
+            Item::Typestate(ts) if ts.type_params.is_empty() => Some(ts.name.clone()),
+            _ => None,
+        };
+        Brackets {
+            plain_enums: m.items.iter().filter_map(plain_enum).collect(),
+        }
+    }
+
+    fn holds_type(&self, base: &str, index: usize) -> bool {
+        match base {
+            "Key" => false,
+            "Secret" => index > 0,
+            _ => !self.plain_enums.contains(base),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AliasSearch<'m> {
+    aliases: BTreeMap<&'m str, &'m RefinementTypeDef>,
+    brackets: Brackets,
+    visited: BTreeSet<&'m str>,
+    path: Vec<&'m RefinementTypeDef>,
+    cycles: Vec<Vec<&'m RefinementTypeDef>>,
+}
+
+impl AliasSearch<'_> {
+    fn visit(&mut self, name: &str) {
+        let Some(&td) = self.aliases.get(name) else {
+            return;
+        };
+        if let Some(start) = self.path.iter().position(|on_path| on_path.name == name) {
+            if self.cycles.iter().all(|cycle| cycle[0].name != name) {
+                self.cycles.push(self.path[start..].to_vec());
+            }
+        } else if self.visited.insert(&td.name) {
+            self.path.push(td);
+            self.follow(&td.base_ty);
+            self.path.pop();
+        }
+    }
+
+    fn follow(&mut self, ty: &TypeExpr) {
+        match ty {
+            TypeExpr::Named(n) if self.aliases.contains_key(n.as_str()) => self.visit(n),
+            TypeExpr::Named(n) => {
+                // A type in brackets is kept as text, so it can be a union here.
+                let alts = split_top_level(n, '|');
+                if alts.len() > 1 {
+                    alts.iter()
+                        .for_each(|t| self.follow(&parse_type_from_str(t)));
+                } else if let Some((base, args)) = parse_generic_inst_str(n) {
+                    self.follow_args(&base, &args);
+                }
+            }
+            TypeExpr::Typestate(base, arg) => self.follow_args(base, &[parse_type_from_str(arg)]),
+            TypeExpr::Union(alts) => alts.iter().for_each(|t| self.follow(t)),
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.follow(inner),
+            _ => {}
+        }
+    }
+
+    fn follow_args(&mut self, base: &str, args: &[TypeExpr]) {
+        for (i, arg) in args.iter().enumerate() {
+            if self.brackets.holds_type(base, i) {
+                self.follow(arg);
+            }
+        }
+    }
+}
+
+/// The type behind every alias of a module. An alias may name another one. One that is defined
+/// by itself has no such type, so it is left out.
+#[derive(Default)]
+pub(crate) struct Aliases {
+    targets: BTreeMap<String, TypeExpr>,
+    brackets: Brackets,
+}
+
+impl Aliases {
+    pub(crate) fn of(m: &Module) -> Self {
+        let mut declared = Aliases {
+            targets: BTreeMap::new(),
+            brackets: Brackets::of(m),
+        };
+        for item in &m.items {
+            if let Item::TypeAlias(td) = item {
+                declared.targets.insert(td.name.clone(), td.base_ty.clone());
+            }
+        }
+        for td in alias_cycles(m).into_iter().flatten() {
+            declared.targets.remove(&td.name);
+        }
+        let mut targets = declared.targets.clone();
+        // Each round follows one more name.
+        for _ in 1..targets.len() {
+            for ty in targets.values_mut() {
+                *ty = declared.expand(ty);
+            }
+        }
+        Aliases {
+            targets,
+            ..declared
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.targets.len()
+    }
+
+    pub(crate) fn target(&self, name: &str) -> Option<&TypeExpr> {
+        self.targets.get(name)
+    }
+
+    /// `ty` with the type behind every alias that it names.
+    pub(crate) fn expand(&self, ty: &TypeExpr) -> TypeExpr {
+        match ty {
+            TypeExpr::Secret(o, i) => TypeExpr::Secret(o.clone(), Box::new(self.expand(i))),
+            TypeExpr::Tainted(i) => TypeExpr::Tainted(Box::new(self.expand(i))),
+            TypeExpr::Union(v) => TypeExpr::Union(v.iter().map(|t| self.expand(t)).collect()),
+            TypeExpr::Named(n) => {
+                if let Some(target) = self.target(n) {
+                    return target.clone();
+                }
+                let Some((base, args)) = parse_generic_inst_str(n) else {
+                    return ty.clone();
+                };
+                let args = args.iter().enumerate().map(|(i, arg)| {
+                    if self.brackets.holds_type(&base, i) {
+                        self.expand(arg).display()
+                    } else {
+                        arg.display()
+                    }
+                });
+                generic_instance(&base, &args.collect::<Vec<_>>().join(","))
+            }
+            _ => ty.clone(),
+        }
     }
 }
 

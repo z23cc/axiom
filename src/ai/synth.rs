@@ -16,7 +16,7 @@ use crate::json;
 use crate::mono::specialize_module;
 use crate::parser::parse_module;
 use crate::runtime::Interpreter;
-use crate::smt::{verify_module, VerifyStatus};
+use crate::smt::VerifyStatus;
 use crate::z3_pool;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -809,11 +809,11 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
         }
     }
     let final_rep = acp::analyze_source(&current_src)?;
-    let final_z3 = verify_module(&module);
     let fully_proven = !final_rep.tier0.has_errors()
         && final_rep.tier0.holes.is_empty()
         && tests_passed == tests_total
-        && !final_z3
+        && !final_rep
+            .tier1
             .iter()
             .any(|v| v.status == VerifyStatus::ProofFailed);
 

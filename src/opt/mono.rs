@@ -6,7 +6,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
-use crate::opt::generic_types::{alias_targets, subst_alias, subst_block_types};
+use crate::opt::generic_types::{subst_block_types, Aliases};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default)]

@@ -7,8 +7,7 @@
 use super::check::{parse_channel_elem_ty, parse_map_kv_tys};
 use crate::ast::*;
 use crate::opt::generic_types::{
-    alias_targets, parse_generic_inst_str, parse_type_from_str, subst_alias, subst_type_expr,
-    unify_type_params,
+    parse_generic_inst_str, parse_type_from_str, subst_type_expr, unify_type_params, Aliases,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,7 +57,7 @@ impl Signature {
 /// The declarations of a module that give a type to an expression.
 #[derive(Default)]
 pub(crate) struct DeclaredTypes {
-    aliases: BTreeMap<String, TypeExpr>,
+    aliases: Aliases,
     /// Structs, and tables (a table row reads as a struct named after the table), with their
     /// type parameters.
     fields: BTreeMap<String, (Vec<String>, Vec<FieldDef>)>,
@@ -84,7 +83,7 @@ struct Method {
 impl DeclaredTypes {
     pub(crate) fn of(m: &Module) -> Self {
         let mut types = DeclaredTypes {
-            aliases: alias_targets(m),
+            aliases: Aliases::of(m),
             ..DeclaredTypes::default()
         };
         for item in &m.items {
@@ -176,18 +175,17 @@ impl DeclaredTypes {
 
     /// The representation type behind aliases and security wrappers.
     pub(crate) fn resolve<'t>(&'t self, mut ty: &'t TypeExpr) -> &'t TypeExpr {
-        // Bounded, so an ill-formed alias cycle cannot hang the caller.
-        for _ in 0..=self.aliases.len() {
+        // This ends, because `Aliases` leaves out the ones on a cycle.
+        loop {
             ty = match ty {
                 TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner,
-                TypeExpr::Named(n) => match self.aliases.get(n) {
+                TypeExpr::Named(n) => match self.aliases.target(n) {
                     Some(target) => target,
                     None => return ty,
                 },
                 _ => return ty,
             };
         }
-        ty
     }
 
     pub(crate) fn is_i64(&self, ty: &TypeExpr) -> bool {
@@ -329,7 +327,7 @@ impl DeclaredTypes {
                 TypeExpr::Typestate(inst, _) if inst.contains('<') => TypeExpr::Named(inst.clone()),
                 // An alias would make `f(x: Id)` and `f(x: u64)` two functions, and would put
                 // its predicate on every result of type `T`.
-                arg => subst_alias(arg, &self.aliases),
+                arg => self.aliases.expand(arg),
             });
             if let Some(arg) = arg {
                 unify_type_params(param, &arg, type_params, &mut subst);

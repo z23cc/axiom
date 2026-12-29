@@ -1,0 +1,172 @@
+use axiom::check::{check_module, CheckResult};
+use axiom::incremental::IncrementalDb;
+use axiom::mono::specialize_module;
+use axiom::parser::parse_module;
+use axiom::synth::{diff_verify_modules, synth_from_spec};
+use axiom::workspace::load_workspace;
+use std::{fs, sync::mpsc, thread, time::Duration};
+
+const SELF_ALIAS: &str = "type A = A;\nfn f(x: A) -> A { x }";
+const BOX_ALIAS: &str = "struct Box<T> { v: T }\ntype A = Box<A>;\nfn f(x: A) -> u64 { 1 }";
+
+fn program(items: &str) -> String {
+    format!("module m\n{items}\nfn main() -> u64 {{ 1 }}\n")
+}
+
+fn assert_cycles(check: &CheckResult, expected: &[(usize, &str)]) {
+    assert_eq!(check.diagnostics.len(), expected.len(), "{check:?}");
+    for (d, &(line, path)) in check.diagnostics.iter().zip(expected) {
+        assert_eq!(d.code, "RECURSIVE_TYPE_ALIAS", "{d:?}");
+        assert_eq!(d.severity, "ERROR", "{d:?}");
+        assert_eq!(d.symbol, path.split_once(" -> ").unwrap().0, "{d:?}");
+        assert_eq!(d.line, line, "{d:?}");
+        assert!(d.message.ends_with(path), "expected {path}: {d:?}");
+    }
+}
+
+#[test]
+fn recursive_aliases_report_only_the_cycles() {
+    let direct = &[(2, "A -> A")][..];
+    let mutual = &[(2, "A -> B -> A")][..];
+    for (items, expected) in [
+        (SELF_ALIAS, direct),
+        (
+            "type A = B;\ntype B = C;\ntype C = A;\nfn f(x: A) -> A { x }",
+            &[(2, "A -> B -> C -> A")],
+        ),
+        (
+            "type A = B;\ntype B = B;\nfn f(x: A) -> A { x }",
+            &[(3, "B -> B")],
+        ),
+        ("type A = B;\ntype B = A;", mutual),
+        (
+            "type A = B where self > 1;\ntype B = A where self < 9;\nfn f(x: A) -> A { x }",
+            mutual,
+        ),
+        ("type A = A | u64;\nfn f(x: u64) -> A { x }", direct),
+        ("type A = Secret<o, A>;\nfn f(x: A) -> A { x }", direct),
+        ("type A = Tainted<A>;\nfn f(x: A) -> A { x }", direct),
+        ("type A = Vec<A>;", direct),
+        ("type A = Map<A, A>;", direct),
+        ("type A = Vec<A | u64>;", direct),
+        (BOX_ALIAS, &[(3, "A -> A")]),
+        (
+            "struct Box<T> { v: T }\ntype A = Vec<A>;\nfn f(x: A) -> u64 { 1 }",
+            &[(3, "A -> A")],
+        ),
+        (
+            "type A = B;\ntype B = A;\ntype C = D;\ntype D = C;",
+            &[(2, "A -> B -> A"), (4, "C -> D -> C")],
+        ),
+    ] {
+        let m = parse_module(&program(items)).unwrap();
+        assert_cycles(&check_module(&m), expected);
+    }
+}
+
+fn check_and_specialize(items: &str) {
+    let mut m = parse_module(&program(items)).unwrap();
+    let check = check_module(&m);
+    assert!(!check.has_errors(), "{items}\n{check:?}");
+    specialize_module(&mut m);
+}
+
+#[test]
+fn acyclic_aliases_and_non_type_arguments_are_accepted() {
+    within_minute(|| {
+        for items in [
+            "type A = B; type B = C; type C = u64; fn f(x: A) -> A { x }",
+            "type A = Map<B, C>; type B = D; type C = D; type D = u64;",
+            "enum Conn { Open { n: u64 }, Closed { n: u64 } } type Open = Conn<Open>;",
+            "enum Conn { Open { n: u64 }, Closed { n: u64 } } type Open = Vec<Conn<Open>>;",
+            "struct S { v: Vec<A> } type A = S;",
+            "type o = Secret<o, u64>;",
+            "type o = Vec<Secret<o, u64>>;",
+            "table T { k: Key<T>, n: u64 } type T2 = Vec<Key<T2>>;",
+            "struct Box<A> { v: A } type A = u64; type B = Box<A>; fn f(c: B) -> u64 { c.v }",
+        ] {
+            check_and_specialize(items);
+        }
+    });
+}
+
+#[test]
+fn generic_instantiation_skips_variant_table_and_owner_names() {
+    within_minute(|| {
+        for items in [
+            "enum Conn { Open { n: u64 }, Closed { n: u64 } } type Open = Vec<Conn<Open>>;",
+            "enum Conn { Open { n: u64 }, Closed { n: u64 } } type Open = Conn<Open>;
+             fn f(v: Vec<Conn<Open>>) -> u64 { 1 }",
+            "enum Conn { Open { n: u64 }, Closed { n: u64 } } type Open = Conn<Open>;
+             fn f(v: Box<Conn<Open>>) -> u64 { 1 }",
+            "table T { k: Key<T>, n: u64 } type T2 = Vec<Key<T2>>;",
+            "type o = Vec<Secret<o, u64>>;",
+        ] {
+            check_and_specialize(&format!("struct Box<T> {{ v: T }}\n{items}"));
+        }
+    });
+}
+
+#[test]
+fn recursive_struct_through_alias_keeps_its_diagnostic() {
+    let m = parse_module(&program("struct S { a: A } type A = S;")).unwrap();
+    let check = check_module(&m);
+    assert_eq!(check.diagnostics.len(), 1, "{check:?}");
+    assert_eq!(check.diagnostics[0].code, "RECURSIVE_STRUCT");
+}
+
+fn within_minute(run: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        run();
+        let _ = tx.send(());
+    });
+    if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(60)) {
+        panic!("recursive alias processing did not finish within 60 seconds");
+    }
+    worker.join().unwrap();
+}
+
+#[test]
+fn incremental_check_skips_proofs_for_recursive_aliases() {
+    within_minute(|| {
+        let m = parse_module(&program(BOX_ALIAS)).unwrap();
+        let report = IncrementalDb::new().check_incremental(&m);
+        assert_cycles(&report.tier0, &[(3, "A -> A")]);
+        assert!(report.verifications.is_empty(), "{report:?}");
+    });
+}
+
+#[test]
+fn diff_verification_terminates_on_a_recursive_generic_alias() {
+    within_minute(|| {
+        let source = program(BOX_ALIAS);
+        diff_verify_modules(&source, &source).unwrap();
+    });
+}
+
+#[test]
+fn synthesis_does_not_prove_a_recursive_alias() {
+    within_minute(|| {
+        let report = synth_from_spec(&program(SELF_ALIAS)).unwrap();
+        assert!(!report.fully_proven, "{report:?}");
+    });
+}
+
+#[test]
+fn workspace_reports_an_alias_cycle_across_imports() {
+    within_minute(|| {
+        let root = std::env::temp_dir().join(format!("axiom-aliases-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let a = root.join("a.ax");
+        fs::write(&a, "module a\n\nimport b;\n\npub type A = b::B;\nfn f(x: A) -> A { x }\nfn main() -> u64 { 1 }").unwrap();
+        fs::write(
+            root.join("b.ax"),
+            "module b\n\nimport a;\n\npub type B = a::A;",
+        )
+        .unwrap();
+        let ws = load_workspace(&a).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_cycles(&check_module(&ws.merged), &[(5, "B -> A -> B")]);
+    });
+}

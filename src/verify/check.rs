@@ -5,6 +5,7 @@ mod statements;
 use crate::ast::*;
 use crate::fmt;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
+use crate::opt::generic_types::alias_cycles;
 use crate::verify::expr_ty::builtin_method_ty;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,7 +72,35 @@ struct VarInfo {
 pub fn check_module(m: &Module) -> CheckResult {
     let mut linked = m.clone();
     crate::stdlib::link_referenced_stdlib(&mut linked);
+    // Every other check, and the prover after them, follows aliases to their types.
+    let cycles = alias_cycles(&linked);
+    if !cycles.is_empty() {
+        return CheckResult {
+            diagnostics: cycles.iter().map(|c| recursive_type_alias(c)).collect(),
+            holes: Vec::new(),
+        };
+    }
     check_module_linked(&linked)
+}
+
+fn recursive_type_alias(cycle: &[&RefinementTypeDef]) -> Diagnostic {
+    let first = cycle[0];
+    let names: Vec<&str> = cycle.iter().map(|td| td.name.as_str()).collect();
+    Diagnostic {
+        code: "RECURSIVE_TYPE_ALIAS".into(),
+        severity: "ERROR".into(),
+        symbol: first.name.clone(),
+        line: first.span.line,
+        col: first.span.col,
+        message: format!(
+            "type alias '{}' is defined by itself: {} -> {}",
+            first.name,
+            names.join(" -> "),
+            first.name
+        ),
+        suggestions: vec!["name a type that is not one of these aliases".into()],
+        auto_patches: Vec::new(),
+    }
 }
 
 fn check_module_linked(m: &Module) -> CheckResult {
