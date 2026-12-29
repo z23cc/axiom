@@ -22,35 +22,14 @@ uint64_t ax_platform_timer_us(void) {
     return (t * tb.numer) / (tb.denom * 1000ULL);
 }
 
-// Zero-data-race structured `par_for` runtime backed by Apple Silicon Grand Central Dispatch!
+// Zero-data-race structured `par_for` runtime backed by persistent Work-Stealing Pool!
 void axiom_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx) {
-    if (fn == NULL || start >= end) return;
-    uint64_t total = end - start;
-    if (total < 4096) {
-        fn(start, end, ctx);
-        return;
-    }
-    const size_t chunks = 16;
-    uint64_t chunk_sz = (total + chunks - 1) / chunks;
-    dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
-        uint64_t lo = start + (uint64_t)c * chunk_sz;
-        if (lo >= end) return;
-        uint64_t hi = lo + chunk_sz;
-        if (hi > end) hi = end;
-        fn(lo, hi, ctx);
-    });
+    axiom_ws_parallel_for(start, end, fn, ctx);
 }
 
-// Zero-data-race structured `parallel { ... }` task fork-join backed by Apple Silicon GCD!
+// Zero-data-race structured `parallel { ... }` task fork-join backed by persistent Work-Stealing Pool!
 void axiom_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs) {
-    if (count == 0 || fns == NULL) return;
-    if (count == 1) {
-        if (fns[0]) fns[0](ctxs ? ctxs[0] : NULL);
-        return;
-    }
-    dispatch_apply((size_t)count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-        if (fns[i]) fns[i](ctxs ? ctxs[i] : NULL);
-    });
+    axiom_ws_parallel_tasks(count, fns, ctxs);
 }
 
 void axiom_parallel_fill_seq(uint64_t* col, uint64_t len, uint64_t start) {

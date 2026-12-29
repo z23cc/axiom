@@ -17,85 +17,12 @@ uint64_t ax_platform_timer_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
-typedef struct {
-    axiom_par_chunk_fn fn;
-    uint64_t lo;
-    uint64_t hi;
-    void* ctx;
-} AxParForJob;
-
-static void* ax_parfor_trampoline(void* arg) {
-    AxParForJob* j = (AxParForJob*)arg;
-    j->fn(j->lo, j->hi, j->ctx);
-    return NULL;
-}
-
 void axiom_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx) {
-    if (fn == NULL || start >= end) return;
-    uint64_t total = end - start;
-    if (total < 4096) {
-        fn(start, end, ctx);
-        return;
-    }
-    const size_t nthreads = 4;
-    pthread_t tids[4];
-    AxParForJob jobs[4];
-    uint64_t chunk_sz = (total + nthreads - 1) / nthreads;
-    size_t spawned = 0;
-    for (size_t t = 0; t < nthreads; t++) {
-        uint64_t lo = start + (uint64_t)t * chunk_sz;
-        if (lo >= end) break;
-        uint64_t hi = lo + chunk_sz;
-        if (hi > end) hi = end;
-        jobs[spawned].fn = fn;
-        jobs[spawned].lo = lo;
-        jobs[spawned].hi = hi;
-        jobs[spawned].ctx = ctx;
-        if (pthread_create(&tids[spawned], NULL, ax_parfor_trampoline, &jobs[spawned]) != 0) {
-            fn(lo, hi, ctx);
-        } else {
-            spawned++;
-        }
-    }
-    for (size_t t = 0; t < spawned; t++) {
-        pthread_join(tids[t], NULL);
-    }
-}
-
-typedef struct {
-    axiom_par_task_fn fn;
-    void* ctx;
-} AxParTaskJob;
-
-static void* ax_partask_trampoline(void* arg) {
-    AxParTaskJob* j = (AxParTaskJob*)arg;
-    if (j->fn) j->fn(j->ctx);
-    return NULL;
+    axiom_ws_parallel_for(start, end, fn, ctx);
 }
 
 void axiom_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs) {
-    if (count == 0 || fns == NULL) return;
-    if (count == 1) {
-        if (fns[0]) fns[0](ctxs ? ctxs[0] : NULL);
-        return;
-    }
-    size_t n = (size_t)(count > 16 ? 16 : count);
-    pthread_t tids[16];
-    AxParTaskJob jobs[16];
-    size_t spawned = 0;
-    for (size_t i = 0; i < n; i++) {
-        jobs[i].fn = fns[i];
-        jobs[i].ctx = ctxs ? ctxs[i] : NULL;
-        if (pthread_create(&tids[spawned], NULL, ax_partask_trampoline, &jobs[i]) != 0) {
-            if (jobs[i].fn) jobs[i].fn(jobs[i].ctx);
-        } else {
-            spawned++;
-        }
-    }
-    for (size_t i = 0; i < spawned; i++) pthread_join(tids[i], NULL);
-    for (size_t i = n; i < (size_t)count; i++) {
-        if (fns[i]) fns[i](ctxs ? ctxs[i] : NULL);
-    }
+    axiom_ws_parallel_tasks(count, fns, ctxs);
 }
 
 void axiom_parallel_fill_seq(uint64_t* col, uint64_t len, uint64_t start) {

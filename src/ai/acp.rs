@@ -85,6 +85,24 @@ pub fn analyze_module_incremental(
     )
 }
 
+/// Persistent disk-backed CSG Z3 analysis (reuses `.axiom/proof_cache.tsv` across CLI runs).
+pub fn analyze_module_with_disk_cache(
+    m: &Module,
+    cache_dir: &std::path::Path,
+) -> (FullCheckReport, crate::incremental::ProofCacheStats) {
+    let csg = SemanticGraph::build(m);
+    let (tier0, tier1, stats) = crate::incremental::verify_module_with_disk_cache(m, cache_dir);
+    (
+        FullCheckReport {
+            module_name: m.name.clone(),
+            csg,
+            tier0,
+            tier1,
+        },
+        stats,
+    )
+}
+
 pub fn render_check_json(report: &FullCheckReport) -> String {
     let diags: Vec<String> = report.tier0.diagnostics.iter().map(diag_to_json).collect();
     let holes: Vec<String> = report.tier0.holes.iter().map(hole_to_json).collect();

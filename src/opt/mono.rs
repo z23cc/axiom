@@ -16,6 +16,7 @@ pub struct MonoStats {
     pub generic_types_monomorphized: usize,
     pub soa_vecs_lowered: usize,
     pub closures_inlined: usize,
+    pub iterator_chains_fused: usize,
     pub refinement_types_lowered: usize,
     pub comptime_exprs_folded: usize,
     pub trait_methods_monomorphized: usize,

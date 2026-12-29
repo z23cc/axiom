@@ -192,7 +192,9 @@ pub(super) fn infer_expr_type(
             }
         }
         Expr::Call { callee, .. }
-            if callee.starts_with("__ax_vec_map_") || callee.starts_with("__ax_vec_filter_") =>
+            if callee.starts_with("__ax_vec_map_")
+                || callee.starts_with("__ax_vec_filter_")
+                || callee.starts_with("__ax_vec_fused_collect_") =>
         {
             return Some(TypeExpr::Named("Vec".into()));
         }

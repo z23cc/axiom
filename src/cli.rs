@@ -59,7 +59,7 @@ USAGE:
   axiom synth       <spec.ax> [--write] [--json]
   axiom fmt         <file.ax>
   axiom bench     (run AI closed-loop, early-cutoff, 1M LLVM SoA & 10M Apple Metal GPU benchmarks)
-  axiom compare   (run objective Axiom vs Rust+SQL+TS vs TypeScript full-stack comparison)"
+  axiom compare   [--arena [--quick] [--json]] (run objective Axiom vs C/Rust/Go/Python/TS comparison)"
     );
 }
 
@@ -220,6 +220,27 @@ pub fn run() {
     }
 
     if cmd == "compare" {
+        if args.iter().any(|a| a == "--arena") {
+            let cfg = if args.iter().any(|a| a == "--quick") {
+                crate::bench::ArenaConfig::quick()
+            } else {
+                crate::bench::ArenaConfig::full()
+            };
+            match crate::bench::run_cross_language_arena(cfg) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::bench::render_arena_json(&rep));
+                    } else {
+                        print!("{}", crate::bench::render_arena_human(&rep));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("arena benchmark error: {}", e);
+                    process::exit(1);
+                }
+            }
+            return;
+        }
         let root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         match compare_bench::run_language_comparison(&root) {
             Ok(report) => print!("{}", report),

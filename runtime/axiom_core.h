@@ -68,6 +68,12 @@ void ax_mem_track_free(void);
 typedef void (*axiom_par_chunk_fn)(uint64_t lo, uint64_t hi, void* ctx);
 typedef void (*axiom_par_task_fn)(void* ctx);
 
+void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx);
+void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs);
+uint64_t axiom_ws_pool_workers(void);
+uint64_t axiom_ws_pool_executed(void);
+uint64_t axiom_ws_pool_steals(void);
+
 typedef uint64_t (*axiom_gpu_cpu_fallback_fn)(uint64_t, uint64_t);
 typedef uint64_t (*axiom_gpu_cpu_fallback2_fn)(uint64_t, uint64_t, uint64_t);
 

@@ -1643,69 +1643,401 @@ void axiom_ctx_free(void* ctx) {
     free(ctx);
 }
 
+// ============================================================================
+// Persistent Work-Stealing Thread Pool (per-worker LIFO/FIFO deques + helping wait)
+// Eliminates per-spawn `pthread_create` overhead, dynamically load-balances
+// irregular `par_for` chunks, and prevents deadlocks under nested `spawn`.
+// ============================================================================
+#include <sched.h>
+#include <stdatomic.h>
+
+#define AX_WS_MAX_WORKERS 16
+#define AX_WS_INIT_CAP 256
+
 typedef struct {
-    axiom_par_task_fn fn;
+    axiom_par_task_fn task_fn;
+    axiom_par_chunk_fn chunk_fn;
+    uint64_t lo;
+    uint64_t hi;
     void* ctx;
     AxMemScope* scope;
-} AxSpawnArg;
+    _Atomic int64_t* group_remaining;
+} AxWsTask;
 
-static void* ax_spawn_entry(void* raw) {
-    AxSpawnArg* a = (AxSpawnArg*)raw;
-    axiom_par_task_fn fn = a->fn;
-    void* ctx = a->ctx;
-    AxMemScope* scope = a->scope;
-    free(a);
-    g_ax_mem_scope = scope;
-    if (fn) fn(ctx);
-    if (scope) {
-        pthread_mutex_lock(&scope->spawn_mu);
-        scope->active_spawns--;
-        if (scope->active_spawns <= 0) {
-            pthread_cond_broadcast(&scope->spawn_cv);
+typedef struct {
+    pthread_mutex_t mu;
+    AxWsTask* buf;
+    size_t cap;
+    size_t head;
+    size_t tail;
+    size_t count;
+} AxWsDeque;
+
+typedef struct {
+    int num_workers;
+    pthread_t threads[AX_WS_MAX_WORKERS];
+    AxWsDeque deques[AX_WS_MAX_WORKERS];
+    AxWsDeque global_q;
+    pthread_mutex_t wake_mu;
+    pthread_cond_t wake_cv;
+    _Atomic uint64_t pending;
+    _Atomic uint64_t executed;
+    _Atomic uint64_t steals;
+    _Atomic uint64_t rr_cursor;
+} AxWsPool;
+
+static AxWsPool g_ws_pool;
+static pthread_once_t g_ws_once = PTHREAD_ONCE_INIT;
+static __thread int tl_ws_wid = -1;
+
+static void ax_ws_deque_init(AxWsDeque* d) {
+    pthread_mutex_init(&d->mu, NULL);
+    d->cap = AX_WS_INIT_CAP;
+    d->buf = (AxWsTask*)malloc(d->cap * sizeof(AxWsTask));
+    d->head = 0;
+    d->tail = 0;
+    d->count = 0;
+}
+
+static void ax_ws_deque_grow(AxWsDeque* d) {
+    size_t ncap = d->cap * 2;
+    AxWsTask* nbuf = (AxWsTask*)malloc(ncap * sizeof(AxWsTask));
+    if (!nbuf) return;
+    for (size_t i = 0; i < d->count; i++) {
+        nbuf[i] = d->buf[(d->head + i) & (d->cap - 1)];
+    }
+    free(d->buf);
+    d->buf = nbuf;
+    d->cap = ncap;
+    d->head = 0;
+    d->tail = d->count;
+}
+
+static void ax_ws_deque_push_bottom(AxWsDeque* d, AxWsTask t) {
+    pthread_mutex_lock(&d->mu);
+    if (d->count == d->cap) {
+        ax_ws_deque_grow(d);
+    }
+    d->buf[d->tail] = t;
+    d->tail = (d->tail + 1) & (d->cap - 1);
+    d->count++;
+    pthread_mutex_unlock(&d->mu);
+}
+
+static int ax_ws_deque_pop_bottom(AxWsDeque* d, AxWsTask* out) {
+    pthread_mutex_lock(&d->mu);
+    if (d->count == 0) {
+        pthread_mutex_unlock(&d->mu);
+        return 0;
+    }
+    d->tail = (d->tail - 1) & (d->cap - 1);
+    *out = d->buf[d->tail];
+    d->count--;
+    pthread_mutex_unlock(&d->mu);
+    return 1;
+}
+
+static int ax_ws_deque_steal_top(AxWsDeque* d, AxWsTask* out) {
+    if (pthread_mutex_trylock(&d->mu) != 0) return 0;
+    if (d->count == 0) {
+        pthread_mutex_unlock(&d->mu);
+        return 0;
+    }
+    *out = d->buf[d->head];
+    d->head = (d->head + 1) & (d->cap - 1);
+    d->count--;
+    pthread_mutex_unlock(&d->mu);
+    return 1;
+}
+
+static int ax_ws_deque_pop_top_blocking(AxWsDeque* d, AxWsTask* out) {
+    pthread_mutex_lock(&d->mu);
+    if (d->count == 0) {
+        pthread_mutex_unlock(&d->mu);
+        return 0;
+    }
+    *out = d->buf[d->head];
+    d->head = (d->head + 1) & (d->cap - 1);
+    d->count--;
+    pthread_mutex_unlock(&d->mu);
+    return 1;
+}
+
+static void ax_ws_exec_task(const AxWsTask* t) {
+    AxMemScope* prev_scope = g_ax_mem_scope;
+    if (t->scope != NULL) {
+        g_ax_mem_scope = t->scope;
+    }
+    if (t->chunk_fn != NULL) {
+        t->chunk_fn(t->lo, t->hi, t->ctx);
+    } else if (t->task_fn != NULL) {
+        t->task_fn(t->ctx);
+    }
+    g_ax_mem_scope = prev_scope;
+    atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
+    if (t->group_remaining != NULL) {
+        atomic_fetch_sub_explicit(t->group_remaining, 1, memory_order_release);
+    }
+    if (t->scope != NULL) {
+        pthread_mutex_lock(&t->scope->spawn_mu);
+        t->scope->active_spawns--;
+        if (t->scope->active_spawns <= 0) {
+            pthread_cond_broadcast(&t->scope->spawn_cv);
         }
-        pthread_mutex_unlock(&scope->spawn_mu);
+        pthread_mutex_unlock(&t->scope->spawn_mu);
+    }
+}
+
+static int ax_ws_try_pop_or_steal(int self_wid, AxWsTask* out) {
+    // 1. Hot L1-local LIFO pop if running on a pool worker
+    if (self_wid >= 0 && self_wid < g_ws_pool.num_workers) {
+        if (ax_ws_deque_pop_bottom(&g_ws_pool.deques[self_wid], out)) {
+            atomic_fetch_sub_explicit(&g_ws_pool.pending, 1, memory_order_relaxed);
+            return 1;
+        }
+    }
+    // 2. Global injection queue (FIFO)
+    if (ax_ws_deque_pop_top_blocking(&g_ws_pool.global_q, out)) {
+        atomic_fetch_sub_explicit(&g_ws_pool.pending, 1, memory_order_relaxed);
+        return 1;
+    }
+    // 3. Steal from peer worker deques (FIFO from head for largest chunks)
+    int w = g_ws_pool.num_workers;
+    int start = self_wid >= 0 ? (self_wid + 1) % w : (int)(atomic_fetch_add_explicit(&g_ws_pool.rr_cursor, 1, memory_order_relaxed) % (uint64_t)w);
+    for (int k = 0; k < w; k++) {
+        int victim = (start + k) % w;
+        if (victim == self_wid) continue;
+        if (ax_ws_deque_steal_top(&g_ws_pool.deques[victim], out)) {
+            atomic_fetch_sub_explicit(&g_ws_pool.pending, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_ws_pool.steals, 1, memory_order_relaxed);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void* ax_ws_worker_main(void* raw) {
+    int wid = (int)(intptr_t)raw;
+    tl_ws_wid = wid;
+    AxWsTask task;
+    for (;;) {
+        if (ax_ws_try_pop_or_steal(wid, &task)) {
+            ax_ws_exec_task(&task);
+            continue;
+        }
+        // Brief spin before sleeping to avoid kernel futex overhead on bursty workloads
+        int got = 0;
+        for (int spin = 0; spin < 64; spin++) {
+            if (atomic_load_explicit(&g_ws_pool.pending, memory_order_acquire) > 0) {
+                if (ax_ws_try_pop_or_steal(wid, &task)) {
+                    got = 1;
+                    break;
+                }
+            }
+            sched_yield();
+        }
+        if (got) {
+            ax_ws_exec_task(&task);
+            continue;
+        }
+        pthread_mutex_lock(&g_ws_pool.wake_mu);
+        while (atomic_load_explicit(&g_ws_pool.pending, memory_order_acquire) == 0) {
+            pthread_cond_wait(&g_ws_pool.wake_cv, &g_ws_pool.wake_mu);
+        }
+        pthread_mutex_unlock(&g_ws_pool.wake_mu);
     }
     return NULL;
 }
 
+static void ax_ws_pool_init_impl(void) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int w = (ncpu >= 2) ? (int)ncpu : 2;
+    if (w > AX_WS_MAX_WORKERS) w = AX_WS_MAX_WORKERS;
+    g_ws_pool.num_workers = w;
+    ax_ws_deque_init(&g_ws_pool.global_q);
+    pthread_mutex_init(&g_ws_pool.wake_mu, NULL);
+    pthread_cond_init(&g_ws_pool.wake_cv, NULL);
+    atomic_store(&g_ws_pool.pending, 0);
+    atomic_store(&g_ws_pool.executed, 0);
+    atomic_store(&g_ws_pool.steals, 0);
+    atomic_store(&g_ws_pool.rr_cursor, 0);
+    for (int i = 0; i < w; i++) {
+        ax_ws_deque_init(&g_ws_pool.deques[i]);
+    }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    for (int i = 0; i < w; i++) {
+        pthread_create(&g_ws_pool.threads[i], &attr, ax_ws_worker_main, (void*)(intptr_t)i);
+    }
+    pthread_attr_destroy(&attr);
+}
+
+static inline void ax_ws_ensure_init(void) {
+    pthread_once(&g_ws_once, ax_ws_pool_init_impl);
+}
+
+static void ax_ws_submit_task(AxWsTask t, int target_wid) {
+    if (target_wid >= 0 && target_wid < g_ws_pool.num_workers) {
+        ax_ws_deque_push_bottom(&g_ws_pool.deques[target_wid], t);
+    } else if (tl_ws_wid >= 0 && tl_ws_wid < g_ws_pool.num_workers) {
+        ax_ws_deque_push_bottom(&g_ws_pool.deques[tl_ws_wid], t);
+    } else {
+        ax_ws_deque_push_bottom(&g_ws_pool.global_q, t);
+    }
+    atomic_fetch_add_explicit(&g_ws_pool.pending, 1, memory_order_release);
+}
+
+static inline void ax_ws_wake_one(void) {
+    pthread_mutex_lock(&g_ws_pool.wake_mu);
+    pthread_cond_signal(&g_ws_pool.wake_cv);
+    pthread_mutex_unlock(&g_ws_pool.wake_mu);
+}
+
+static inline void ax_ws_wake_all(void) {
+    pthread_mutex_lock(&g_ws_pool.wake_mu);
+    pthread_cond_broadcast(&g_ws_pool.wake_cv);
+    pthread_mutex_unlock(&g_ws_pool.wake_mu);
+}
+
+void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx) {
+    if (fn == NULL || start >= end) return;
+    uint64_t total = end - start;
+    if (total < 1024) {
+        fn(start, end, ctx);
+        return;
+    }
+    ax_ws_ensure_init();
+    int w = g_ws_pool.num_workers;
+    // Fine-grained 4x over-subscription lets idle workers dynamically steal imbalanced chunks!
+    uint64_t target_chunks = (uint64_t)w * 4ULL;
+    uint64_t max_chunks = total / 64ULL;
+    if (max_chunks < 2) max_chunks = 2;
+    uint64_t nchunks = target_chunks < max_chunks ? target_chunks : max_chunks;
+    uint64_t chunk_sz = (total + nchunks - 1) / nchunks;
+
+    _Atomic int64_t remaining;
+    uint64_t actual = 0;
+    for (uint64_t c = 0; c < nchunks; c++) {
+        uint64_t lo = start + c * chunk_sz;
+        if (lo >= end) break;
+        actual++;
+    }
+    if (actual <= 1) {
+        fn(start, end, ctx);
+        return;
+    }
+    atomic_store_explicit(&remaining, (int64_t)actual, memory_order_relaxed);
+    AxMemScope* scope = g_ax_mem_scope;
+
+    // Distribute chunks across worker deques (leaving chunk 0 to execute inline if desired,
+    // or pushing all and helping immediately so every core starts in microseconds!).
+    for (uint64_t c = 1; c < actual; c++) {
+        uint64_t lo = start + c * chunk_sz;
+        uint64_t hi = lo + chunk_sz;
+        if (hi > end) hi = end;
+        AxWsTask t = { NULL, fn, lo, hi, ctx, scope, &remaining };
+        ax_ws_submit_task(t, (int)(c % (uint64_t)w));
+    }
+    ax_ws_wake_all();
+
+    // Caller immediately executes chunk 0 (0 wakeup latency!) then helps steal remaining chunks.
+    uint64_t hi0 = start + chunk_sz;
+    if (hi0 > end) hi0 = end;
+    fn(start, hi0, ctx);
+    atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&remaining, 1, memory_order_release);
+
+    AxWsTask work;
+    while (atomic_load_explicit(&remaining, memory_order_acquire) > 0) {
+        if (ax_ws_try_pop_or_steal(tl_ws_wid, &work)) {
+            ax_ws_exec_task(&work);
+        } else {
+            sched_yield();
+        }
+    }
+}
+
+void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs) {
+    if (count == 0 || fns == NULL) return;
+    if (count == 1) {
+        if (fns[0]) fns[0](ctxs ? ctxs[0] : NULL);
+        return;
+    }
+    ax_ws_ensure_init();
+    int w = g_ws_pool.num_workers;
+    _Atomic int64_t remaining;
+    atomic_store_explicit(&remaining, (int64_t)count, memory_order_relaxed);
+    AxMemScope* scope = g_ax_mem_scope;
+
+    for (uint64_t i = 1; i < count; i++) {
+        AxWsTask t = { fns[i], NULL, 0, 0, ctxs ? ctxs[i] : NULL, scope, &remaining };
+        ax_ws_submit_task(t, (int)(i % (uint64_t)w));
+    }
+    ax_ws_wake_all();
+
+    if (fns[0]) fns[0](ctxs ? ctxs[0] : NULL);
+    atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&remaining, 1, memory_order_release);
+
+    AxWsTask work;
+    while (atomic_load_explicit(&remaining, memory_order_acquire) > 0) {
+        if (ax_ws_try_pop_or_steal(tl_ws_wid, &work)) {
+            ax_ws_exec_task(&work);
+        } else {
+            sched_yield();
+        }
+    }
+}
+
 void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
     if (!fn) return;
+    ax_ws_ensure_init();
     AxMemScope* scope = ax_cur_mem_scope();
-    AxSpawnArg* a = (AxSpawnArg*)malloc(sizeof(AxSpawnArg));
-    if (!a) { fn(ctx); return; }
-    a->fn = fn;
-    a->ctx = ctx;
-    a->scope = scope;
     if (scope) {
         pthread_mutex_lock(&scope->spawn_mu);
         scope->active_spawns++;
         pthread_mutex_unlock(&scope->spawn_mu);
     }
-    pthread_t th;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, &attr, ax_spawn_entry, a) != 0) {
-        free(a);
-        if (scope) {
-            pthread_mutex_lock(&scope->spawn_mu);
-            scope->active_spawns--;
-            if (scope->active_spawns <= 0) pthread_cond_broadcast(&scope->spawn_cv);
-            pthread_mutex_unlock(&scope->spawn_mu);
-        }
-        fn(ctx);
-    }
-    pthread_attr_destroy(&attr);
+    AxWsTask t = { fn, NULL, 0, 0, ctx, scope, NULL };
+    int target = tl_ws_wid >= 0 ? tl_ws_wid : (int)(atomic_fetch_add_explicit(&g_ws_pool.rr_cursor, 1, memory_order_relaxed) % (uint64_t)g_ws_pool.num_workers);
+    ax_ws_submit_task(t, target);
+    ax_ws_wake_one();
 }
 
 void axiom_spawn_wait_all(void) {
     AxMemScope* scope = ax_cur_mem_scope();
     if (!scope) return;
-    pthread_mutex_lock(&scope->spawn_mu);
-    while (scope->active_spawns > 0) {
-        pthread_cond_wait(&scope->spawn_cv, &scope->spawn_mu);
+    AxWsTask work;
+    for (;;) {
+        pthread_mutex_lock(&scope->spawn_mu);
+        int64_t active = scope->active_spawns;
+        pthread_mutex_unlock(&scope->spawn_mu);
+        if (active <= 0) break;
+        // Help execute queued work-stealing tasks (prevents nested-spawn deadlock!)
+        if (ax_ws_try_pop_or_steal(tl_ws_wid, &work)) {
+            ax_ws_exec_task(&work);
+            continue;
+        }
+        pthread_mutex_lock(&scope->spawn_mu);
+        if (scope->active_spawns > 0 && atomic_load_explicit(&g_ws_pool.pending, memory_order_acquire) == 0) {
+            pthread_cond_wait(&scope->spawn_cv, &scope->spawn_mu);
+        }
+        pthread_mutex_unlock(&scope->spawn_mu);
     }
-    pthread_mutex_unlock(&scope->spawn_mu);
+}
+
+uint64_t axiom_ws_pool_workers(void) {
+    ax_ws_ensure_init();
+    return (uint64_t)g_ws_pool.num_workers;
+}
+
+uint64_t axiom_ws_pool_executed(void) {
+    return atomic_load_explicit(&g_ws_pool.executed, memory_order_relaxed);
+}
+
+uint64_t axiom_ws_pool_steals(void) {
+    return atomic_load_explicit(&g_ws_pool.steals, memory_order_relaxed);
 }
 
 

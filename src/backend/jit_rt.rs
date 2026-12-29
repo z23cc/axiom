@@ -87,6 +87,9 @@ extern "C" {
     pub fn axiom_ctx_free(ctx: *mut c_void);
     pub fn axiom_spawn_task(fn_ptr: *mut c_void, ctx: *mut c_void);
     pub fn axiom_spawn_wait_all();
+    pub fn axiom_ws_pool_workers() -> u64;
+    pub fn axiom_ws_pool_executed() -> u64;
+    pub fn axiom_ws_pool_steals() -> u64;
     pub fn axiom_net_http_serve_bg(port: u64, body: *const i8) -> u64;
     pub fn axiom_net_http_get(host: *const i8, port: u64, path: *const i8) -> *const i8;
     pub fn axiom_net_http_post(
@@ -309,6 +312,9 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_ctx_free" => (axiom_ctx_free as *const () as usize as u64, false),
         "axiom_spawn_task" => (axiom_spawn_task as *const () as usize as u64, false),
         "axiom_spawn_wait_all" => (axiom_spawn_wait_all as *const () as usize as u64, false),
+        "axiom_ws_pool_workers" => (axiom_ws_pool_workers as *const () as usize as u64, false),
+        "axiom_ws_pool_executed" => (axiom_ws_pool_executed as *const () as usize as u64, false),
+        "axiom_ws_pool_steals" => (axiom_ws_pool_steals as *const () as usize as u64, false),
         "axiom_net_http_serve_bg" => (axiom_net_http_serve_bg as *const () as usize as u64, false),
         "axiom_net_http_get" => (axiom_net_http_get as *const () as usize as u64, false),
         "axiom_net_http_post" => (axiom_net_http_post as *const () as usize as u64, false),

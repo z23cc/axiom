@@ -6,6 +6,327 @@ struct ClosureDefunc {
     counter: usize,
     generated: Vec<FnDef>,
     inlined: usize,
+    fused_chains: usize,
+}
+
+enum IterStage {
+    Map { param: String, body: Expr },
+    Filter { param: String, pred: Expr },
+}
+
+enum IterSink {
+    Fold {
+        init: Box<Expr>,
+        acc_var: String,
+        elem_var: String,
+        body: Box<Expr>,
+    },
+    Sum,
+    CollectVec,
+}
+
+fn subst_var_expr(e: &Expr, from: &str, to: &str) -> Expr {
+    if from == to {
+        return e.clone();
+    }
+    match e {
+        Expr::Var(n, sp) if n == from => Expr::Var(to.to_string(), *sp),
+        Expr::Unary { op, expr, span } => Expr::Unary {
+            op: *op,
+            expr: Box::new(subst_var_expr(expr, from, to)),
+            span: *span,
+        },
+        Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(subst_var_expr(lhs, from, to)),
+            rhs: Box::new(subst_var_expr(rhs, from, to)),
+            span: *span,
+        },
+        Expr::FieldAccess { expr, field, span } => Expr::FieldAccess {
+            expr: Box::new(subst_var_expr(expr, from, to)),
+            field: field.clone(),
+            span: *span,
+        },
+        Expr::Call { callee, args, span } => Expr::Call {
+            callee: callee.clone(),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    mode: a.mode,
+                    expr: subst_var_expr(&a.expr, from, to),
+                    span: a.span,
+                })
+                .collect(),
+            span: *span,
+        },
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            span,
+        } => Expr::MethodCall {
+            receiver: if receiver == from {
+                to.to_string()
+            } else {
+                receiver.clone()
+            },
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    mode: a.mode,
+                    expr: subst_var_expr(&a.expr, from, to),
+                    span: a.span,
+                })
+                .collect(),
+            span: *span,
+        },
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            span,
+        } => Expr::MethodCallExpr {
+            receiver: Box::new(subst_var_expr(receiver, from, to)),
+            method: method.clone(),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    mode: a.mode,
+                    expr: subst_var_expr(&a.expr, from, to),
+                    span: a.span,
+                })
+                .collect(),
+            span: *span,
+        },
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            span,
+        } => Expr::IfExpr {
+            cond: Box::new(subst_var_expr(cond, from, to)),
+            then_blk: Block {
+                stmts: then_blk.stmts.clone(),
+                tail: then_blk
+                    .tail
+                    .as_ref()
+                    .map(|t| Box::new(subst_var_expr(t, from, to))),
+                span: then_blk.span,
+            },
+            else_blk: Block {
+                stmts: else_blk.stmts.clone(),
+                tail: else_blk
+                    .tail
+                    .as_ref()
+                    .map(|t| Box::new(subst_var_expr(t, from, to))),
+                span: else_blk.span,
+            },
+            span: *span,
+        },
+        Expr::Declassify { expr, span } => Expr::Declassify {
+            expr: Box::new(subst_var_expr(expr, from, to)),
+            span: *span,
+        },
+        Expr::Sanitize { expr, span } => Expr::Sanitize {
+            expr: Box::new(subst_var_expr(expr, from, to)),
+            span: *span,
+        },
+        Expr::Closure { params, .. } if params.iter().any(|p| p == from) => e.clone(),
+        Expr::Closure { params, body, span } => Expr::Closure {
+            params: params.clone(),
+            body: Box::new(subst_var_expr(body, from, to)),
+            span: *span,
+        },
+        _ => e.clone(),
+    }
+}
+
+/// Extract a fusable `Vec` iterator chain (`v.filter(...).map(...).fold(...)`,
+/// `v.filter(...).map(...).sum()`, `v.map(...).filter(...).map(...)`, etc.) into
+/// `(source_vec_expr, ordered_stages, terminal_sink, span)`.
+fn extract_iter_chain(expr: &Expr) -> Option<(Expr, Vec<IterStage>, IterSink, Span)> {
+    let Expr::MethodCallExpr {
+        receiver,
+        method,
+        args,
+        span,
+    } = expr
+    else {
+        return None;
+    };
+    let mut stages_rev: Vec<IterStage> = Vec::new();
+    let sink = match (method.as_str(), args.as_slice()) {
+        (
+            "fold",
+            [init_arg, CallArg {
+                expr: Expr::Closure { params, body, .. },
+                ..
+            }],
+        ) if params.len() == 2 => IterSink::Fold {
+            init: Box::new(init_arg.expr.clone()),
+            acc_var: params[0].clone(),
+            elem_var: params[1].clone(),
+            body: body.clone(),
+        },
+        ("sum", []) => IterSink::Sum,
+        (
+            "map",
+            [CallArg {
+                expr: Expr::Closure { params, body, .. },
+                ..
+            }],
+        ) if params.len() == 1 => {
+            stages_rev.push(IterStage::Map {
+                param: params[0].clone(),
+                body: (**body).clone(),
+            });
+            IterSink::CollectVec
+        }
+        (
+            "filter",
+            [CallArg {
+                expr: Expr::Closure { params, body, .. },
+                ..
+            }],
+        ) if params.len() == 1 => {
+            stages_rev.push(IterStage::Filter {
+                param: params[0].clone(),
+                pred: (**body).clone(),
+            });
+            IterSink::CollectVec
+        }
+        _ => return None,
+    };
+
+    let mut cur: &Expr = receiver;
+    let source_expr = loop {
+        match cur {
+            Expr::MethodCallExpr {
+                receiver: inner,
+                method: m,
+                args: a,
+                ..
+            } => match (m.as_str(), a.as_slice()) {
+                (
+                    "map",
+                    [CallArg {
+                        expr: Expr::Closure { params, body, .. },
+                        ..
+                    }],
+                ) if params.len() == 1 => {
+                    stages_rev.push(IterStage::Map {
+                        param: params[0].clone(),
+                        body: (**body).clone(),
+                    });
+                    cur = inner;
+                }
+                (
+                    "filter",
+                    [CallArg {
+                        expr: Expr::Closure { params, body, .. },
+                        ..
+                    }],
+                ) if params.len() == 1 => {
+                    stages_rev.push(IterStage::Filter {
+                        param: params[0].clone(),
+                        pred: (**body).clone(),
+                    });
+                    cur = inner;
+                }
+                _ => return None,
+            },
+            Expr::MethodCall {
+                receiver: root_name,
+                method: m,
+                args: a,
+                span: root_sp,
+            } => match (m.as_str(), a.as_slice()) {
+                (
+                    "map",
+                    [CallArg {
+                        expr: Expr::Closure { params, body, .. },
+                        ..
+                    }],
+                ) if params.len() == 1 => {
+                    stages_rev.push(IterStage::Map {
+                        param: params[0].clone(),
+                        body: (**body).clone(),
+                    });
+                    break Expr::Var(root_name.clone(), *root_sp);
+                }
+                (
+                    "filter",
+                    [CallArg {
+                        expr: Expr::Closure { params, body, .. },
+                        ..
+                    }],
+                ) if params.len() == 1 => {
+                    stages_rev.push(IterStage::Filter {
+                        param: params[0].clone(),
+                        pred: (**body).clone(),
+                    });
+                    break Expr::Var(root_name.clone(), *root_sp);
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    };
+
+    if stages_rev.is_empty() || (stages_rev.len() < 2 && matches!(sink, IterSink::CollectVec)) {
+        return None;
+    }
+    stages_rev.reverse();
+    Some((source_expr, stages_rev, sink, *span))
+}
+
+fn build_fused_stage_stmts(
+    stages: &[IterStage],
+    cur_var: &str,
+    stage_idx: usize,
+    sink_stmt: Stmt,
+    span: Span,
+) -> Vec<Stmt> {
+    let Some((first, rest)) = stages.split_first() else {
+        return vec![sink_stmt];
+    };
+    match first {
+        IterStage::Map { param, body } => {
+            let next_var = format!("__fuse_v_{}", stage_idx + 1);
+            let mapped = subst_var_expr(body, param, cur_var);
+            let mut stmts = vec![Stmt::Let {
+                mutable: false,
+                name: next_var.clone(),
+                ty: Some(TypeExpr::U64),
+                value: mapped,
+                span,
+            }];
+            stmts.extend(build_fused_stage_stmts(
+                rest,
+                &next_var,
+                stage_idx + 1,
+                sink_stmt,
+                span,
+            ));
+            stmts
+        }
+        IterStage::Filter { param, pred } => {
+            let cond = subst_var_expr(pred, param, cur_var);
+            let inner_stmts =
+                build_fused_stage_stmts(rest, cur_var, stage_idx + 1, sink_stmt, span);
+            vec![Stmt::If {
+                cond,
+                then_blk: Block {
+                    stmts: inner_stmts,
+                    tail: None,
+                    span,
+                },
+                else_blk: None,
+                span,
+            }]
+        }
+    }
 }
 
 type LocalClosureMap = BTreeMap<String, (String, Vec<String>, usize)>;
@@ -104,6 +425,7 @@ pub(super) fn defunctionalize_vec_closures(m: &mut Module, stats: &mut MonoStats
         counter: 0,
         generated: Vec::new(),
         inlined: 0,
+        fused_chains: 0,
     };
     for item in &mut m.items {
         match item {
@@ -127,6 +449,7 @@ pub(super) fn defunctionalize_vec_closures(m: &mut Module, stats: &mut MonoStats
         }
     }
     stats.closures_inlined = df.inlined;
+    stats.iterator_chains_fused = df.fused_chains;
     for gf in df.generated {
         m.items.push(Item::Fn(gf));
     }
@@ -328,7 +651,8 @@ impl ClosureDefunc {
         }
     }
 
-    /// Rewrites `v.map/filter/fold(|x| ...)` AND local capturing closure calls `f(arg0, ...)`.
+    /// Rewrites chained `Vec` iterator pipelines (fusing into 1 zero-intermediate-allocation loop),
+    /// single-stage `v.map/filter/fold(|x| ...)`, AND local capturing closure calls `f(arg0, ...)`.
     /// Returns `true` if the resulting expression returns a `Vec`.
     fn rewrite_expr(
         &mut self,
@@ -337,6 +661,294 @@ impl ClosureDefunc {
         var_tys: &BTreeMap<String, TypeExpr>,
         local_closures: &LocalClosureMap,
     ) -> bool {
+        // Zero-Cost Chained Iterator Fusion (`v.filter(...).map(...).fold/sum/collect`)
+        if let Some((mut src_expr, mut stages, mut sink, s)) = extract_iter_chain(expr) {
+            let _ = self.rewrite_expr(&mut src_expr, locals, var_tys, local_closures);
+            let mut free_captures: BTreeSet<String> = BTreeSet::new();
+            for st in &mut stages {
+                match st {
+                    IterStage::Map { param, body } => {
+                        let mut inner_l = locals.clone();
+                        inner_l.insert(param.clone());
+                        let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
+                        let bound: BTreeSet<String> = [param.clone()].into_iter().collect();
+                        collect_free_vars_expr(body, &bound, &mut free_captures);
+                    }
+                    IterStage::Filter { param, pred } => {
+                        let mut inner_l = locals.clone();
+                        inner_l.insert(param.clone());
+                        let _ = self.rewrite_expr(pred, &inner_l, var_tys, local_closures);
+                        let bound: BTreeSet<String> = [param.clone()].into_iter().collect();
+                        collect_free_vars_expr(pred, &bound, &mut free_captures);
+                    }
+                }
+            }
+            if let IterSink::Fold {
+                init,
+                acc_var,
+                elem_var,
+                body,
+            } = &mut sink
+            {
+                let _ = self.rewrite_expr(init, locals, var_tys, local_closures);
+                let mut inner_l = locals.clone();
+                inner_l.insert(acc_var.clone());
+                inner_l.insert(elem_var.clone());
+                let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
+                let bound: BTreeSet<String> =
+                    [acc_var.clone(), elem_var.clone()].into_iter().collect();
+                collect_free_vars_expr(body, &bound, &mut free_captures);
+            }
+            let captures: Vec<String> = free_captures
+                .into_iter()
+                .filter(|v| locals.contains(v) && !local_closures.contains_key(v))
+                .collect();
+
+            // Determine the variable name holding the final element reaching the sink.
+            let mut final_var = "__fuse_v_0".to_string();
+            for (idx, st) in stages.iter().enumerate() {
+                if matches!(st, IterStage::Map { .. }) {
+                    final_var = format!("__fuse_v_{}", idx + 1);
+                }
+            }
+
+            self.counter += 1;
+            self.inlined += stages.len() + usize::from(matches!(sink, IterSink::Fold { .. }));
+            self.fused_chains += 1;
+
+            let (fn_name, ret_ty, mut fn_params, mut pre_stmts, sink_stmt, tail_var, returns_vec) =
+                match &sink {
+                    IterSink::Fold {
+                        acc_var,
+                        elem_var,
+                        body,
+                        ..
+                    } => {
+                        let fname = format!("__ax_vec_fused_fold_{}", self.counter);
+                        let params = vec![
+                            Param {
+                                mode: ParamMode::Read,
+                                name: "__src".into(),
+                                ty: TypeExpr::Named("Vec".into()),
+                                span: s,
+                            },
+                            Param {
+                                mode: ParamMode::Read,
+                                name: "__init".into(),
+                                ty: TypeExpr::U64,
+                                span: s,
+                            },
+                        ];
+                        let pre = vec![Stmt::Let {
+                            mutable: true,
+                            name: "__fuse_acc".into(),
+                            ty: Some(TypeExpr::U64),
+                            value: Expr::Var("__init".into(), s),
+                            span: s,
+                        }];
+                        let b1 = subst_var_expr(body, elem_var, &final_var);
+                        let b2 = subst_var_expr(&b1, acc_var, "__fuse_acc");
+                        let sstmt = Stmt::Assign {
+                            target: LValue::Var("__fuse_acc".into(), s),
+                            op: AssignOp::Assign,
+                            value: b2,
+                            span: s,
+                        };
+                        (
+                            fname,
+                            TypeExpr::U64,
+                            params,
+                            pre,
+                            sstmt,
+                            "__fuse_acc",
+                            false,
+                        )
+                    }
+                    IterSink::Sum => {
+                        let fname = format!("__ax_vec_fused_sum_{}", self.counter);
+                        let params = vec![Param {
+                            mode: ParamMode::Read,
+                            name: "__src".into(),
+                            ty: TypeExpr::Named("Vec".into()),
+                            span: s,
+                        }];
+                        let pre = vec![Stmt::Let {
+                            mutable: true,
+                            name: "__fuse_acc".into(),
+                            ty: Some(TypeExpr::U64),
+                            value: Expr::IntLit(0, s),
+                            span: s,
+                        }];
+                        let sstmt = Stmt::Assign {
+                            target: LValue::Var("__fuse_acc".into(), s),
+                            op: AssignOp::AddAssign,
+                            value: Expr::Var(final_var.clone(), s),
+                            span: s,
+                        };
+                        (
+                            fname,
+                            TypeExpr::U64,
+                            params,
+                            pre,
+                            sstmt,
+                            "__fuse_acc",
+                            false,
+                        )
+                    }
+                    IterSink::CollectVec => {
+                        let fname = format!("__ax_vec_fused_collect_{}", self.counter);
+                        let params = vec![Param {
+                            mode: ParamMode::Read,
+                            name: "__src".into(),
+                            ty: TypeExpr::Named("Vec".into()),
+                            span: s,
+                        }];
+                        let pre = vec![Stmt::Let {
+                            mutable: true,
+                            name: "__out".into(),
+                            ty: Some(TypeExpr::Named("Vec".into())),
+                            value: Expr::MethodCall {
+                                receiver: "Vec".into(),
+                                method: "new".into(),
+                                args: Vec::new(),
+                                span: s,
+                            },
+                            span: s,
+                        }];
+                        let sstmt = Stmt::ExprStmt {
+                            expr: Expr::MethodCall {
+                                receiver: "__out".into(),
+                                method: "push".into(),
+                                args: vec![CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: Expr::Var(final_var.clone(), s),
+                                    span: s,
+                                }],
+                                span: s,
+                            },
+                            span: s,
+                        };
+                        (
+                            fname,
+                            TypeExpr::Named("Vec".into()),
+                            params,
+                            pre,
+                            sstmt,
+                            "__out",
+                            true,
+                        )
+                    }
+                };
+
+            for c in &captures {
+                fn_params.push(Param {
+                    mode: ParamMode::Read,
+                    name: c.clone(),
+                    ty: var_tys.get(c).cloned().unwrap_or(TypeExpr::U64),
+                    span: s,
+                });
+            }
+
+            let mut loop_body_stmts = vec![Stmt::Let {
+                mutable: false,
+                name: "__fuse_v_0".into(),
+                ty: Some(TypeExpr::U64),
+                value: Expr::MethodCall {
+                    receiver: "__src".into(),
+                    method: "get_unchecked".into(),
+                    args: vec![CallArg {
+                        mode: ParamMode::Read,
+                        expr: Expr::Var("__i".into(), s),
+                        span: s,
+                    }],
+                    span: s,
+                },
+                span: s,
+            }];
+            loop_body_stmts.extend(build_fused_stage_stmts(
+                &stages,
+                "__fuse_v_0",
+                0,
+                sink_stmt,
+                s,
+            ));
+
+            pre_stmts.push(Stmt::Let {
+                mutable: false,
+                name: "__n".into(),
+                ty: Some(TypeExpr::U64),
+                value: Expr::MethodCall {
+                    receiver: "__src".into(),
+                    method: "len".into(),
+                    args: Vec::new(),
+                    span: s,
+                },
+                span: s,
+            });
+            pre_stmts.push(Stmt::ForRange {
+                var: "__i".into(),
+                start: Expr::IntLit(0, s),
+                end: Expr::Var("__n".into(), s),
+                body: Block {
+                    stmts: loop_body_stmts,
+                    tail: None,
+                    span: s,
+                },
+                span: s,
+            });
+
+            self.generated.push(FnDef {
+                tier: Tier::Shared,
+                reactive: false,
+                memo: false,
+                is_priv: false,
+                origin_module: None,
+                name: fn_name.clone(),
+                type_params: Vec::new(),
+                type_bounds: Vec::new(),
+                params: fn_params,
+                ret_ty,
+                uses: Vec::new(),
+                fails: Vec::new(),
+                requires: Vec::new(),
+                ensures_bind: None,
+                ensures: Vec::new(),
+                decreases: None,
+                body: Block {
+                    stmts: pre_stmts,
+                    tail: Some(Box::new(Expr::Var(tail_var.into(), s))),
+                    span: s,
+                },
+                span: s,
+            });
+
+            let mut call_args = vec![CallArg {
+                mode: ParamMode::Read,
+                expr: src_expr,
+                span: s,
+            }];
+            if let IterSink::Fold { init, .. } = sink {
+                call_args.push(CallArg {
+                    mode: ParamMode::Read,
+                    expr: *init,
+                    span: s,
+                });
+            }
+            for c in captures {
+                call_args.push(CallArg {
+                    mode: ParamMode::Read,
+                    expr: Expr::Var(c, s),
+                    span: s,
+                });
+            }
+            *expr = Expr::Call {
+                callee: fn_name,
+                args: call_args,
+                span: s,
+            };
+            return returns_vec;
+        }
+
         match expr {
             Expr::MethodCall {
                 receiver,
@@ -816,6 +1428,13 @@ impl ClosureDefunc {
                 false
             }
             Expr::MethodCall { args, .. } => {
+                for a in args {
+                    let _ = self.rewrite_expr(&mut a.expr, locals, var_tys, local_closures);
+                }
+                false
+            }
+            Expr::MethodCallExpr { receiver, args, .. } => {
+                let _ = self.rewrite_expr(receiver, locals, var_tys, local_closures);
                 for a in args {
                     let _ = self.rewrite_expr(&mut a.expr, locals, var_tys, local_closures);
                 }

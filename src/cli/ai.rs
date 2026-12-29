@@ -131,7 +131,9 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                     .unwrap_or("c_ffi")
                     .replace('-', "_")
             });
-            let rep = crate::ai::bindgen::bindgen_c_header(&hdr, &mod_name);
+            let pkg = flag_val(args, "--pkg-config");
+            let rep =
+                crate::ai::bindgen::bindgen_c_header_with_opts(&hdr, &mod_name, pkg.as_deref());
             if let Some(out_path) = flag_val(args, "-o") {
                 if let Err(e) = fs::write(&out_path, &rep.axiom_source) {
                     eprintln!("failed writing '{}': {}", out_path, e);
@@ -142,8 +144,13 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 println!("{}", crate::ai::bindgen::render_bindgen_json(&rep));
             } else {
                 println!(
-                    "=== Axiom Zero-Trust C Bindgen: {} function(s) bound (tier0_verified={}) ===\n{}",
-                    rep.functions_bound, rep.tier0_verified, rep.axiom_source
+                    "=== Axiom Zero-Trust C Bindgen: {} fn(s), {} const(s), {} struct(s), {} RAII wrapper(s) (tier0_verified={}) ===\n{}",
+                    rep.functions_bound,
+                    rep.constants_bound,
+                    rep.structs_bound,
+                    rep.raii_wrappers_generated,
+                    rep.tier0_verified,
+                    rep.axiom_source
                 );
             }
         }

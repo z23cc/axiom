@@ -1,14 +1,62 @@
 use crate::ast::*;
 use crate::check::{check_module, CheckResult};
 use crate::frontend::fn_key::{proof_keys, Digest};
-use crate::smt::{spawn_prover, with_concrete_types, Definitions, FnVerification, VerifyStatus};
+use crate::smt::{
+    fn_has_smt_obligations, spawn_prover, with_concrete_types, Definitions, FnVerification,
+    VerifyStatus,
+};
 use crate::util::sha256::to_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 const PROOF_CACHE_FILE: &str = "proof_cache.tsv";
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Default)]
+pub struct ProofCacheStats {
+    pub z3_invocations: usize,
+    pub cache_hits: usize,
+    pub early_cutoffs: usize,
+    pub elapsed_us: u128,
+    pub disk_entries: usize,
+}
+
+/// Resolve the persistent CSG Z3 proof cache directory for `root_dir`, respecting
+/// `AXIOM_PROOF_CACHE_DIR` if explicitly configured by the user or CI environment.
+pub fn resolve_proof_cache_dir(root_dir: &Path) -> PathBuf {
+    if let Ok(override_dir) = std::env::var("AXIOM_PROOF_CACHE_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    root_dir.to_path_buf()
+}
+
+/// One-shot persistent disk-backed CSG Z3 verification:
+/// loads `<cache_dir>/.axiom/proof_cache.tsv`, reuses verified certificates for unchanged
+/// functions (with Spec/Body Early Cutoff), runs Z3 only on cache misses in parallel,
+/// and atomically saves updated certificates back to disk.
+pub fn verify_module_with_disk_cache(
+    m: &Module,
+    cache_dir: &Path,
+) -> (CheckResult, Vec<FnVerification>, ProofCacheStats) {
+    let dir = resolve_proof_cache_dir(cache_dir);
+    let mut db = IncrementalDb::load_from_dir(&dir);
+    let rep = db.check_incremental(m);
+    let _ = db.save_to_dir(&dir);
+    let stats = ProofCacheStats {
+        z3_invocations: rep.z3_invocations,
+        cache_hits: rep.cache_hits,
+        early_cutoffs: rep.early_cutoffs,
+        elapsed_us: rep.elapsed_us,
+        disk_entries: db.cache_len(),
+    };
+    (rep.tier0, rep.verifications, stats)
+}
 
 /// Proofs of other versions and modules to keep, whatever the size of the module.
 const SPARE_PROOFS: usize = 1024;
@@ -121,7 +169,20 @@ impl IncrementalDb {
                 entry.obligations_proven
             ));
         }
-        fs::write(dir.join(PROOF_CACHE_FILE), out).map_err(|e| e.to_string())
+        // Atomic temp-file write + rename prevents torn reads under concurrent `axiom check`/`build`.
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(
+            ".{PROOF_CACHE_FILE}.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
+        fs::write(&tmp_path, out).map_err(|e| e.to_string())?;
+        let dst = dir.join(PROOF_CACHE_FILE);
+        if let Err(e) = fs::rename(&tmp_path, &dst) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 
     pub fn check_incremental(&mut self, m: &Module) -> IncrementalCheckReport {
@@ -161,6 +222,18 @@ impl IncrementalDb {
                     _ => None,
                 })
                 .collect();
+            let refinements_map: BTreeMap<String, RefinementTypeDef> = m
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    Item::TypeAlias(td) => Some((td.name.clone(), td.clone())),
+                    _ => None,
+                })
+                .collect();
+            let fns_map: BTreeMap<String, FnDef> = fn_items
+                .iter()
+                .map(|f| (f.name.clone(), (*f).clone()))
+                .collect();
 
             let mut slots: Vec<Option<FnVerification>> = vec![None; fn_items.len()];
             let mut misses: Vec<(usize, String, String, String)> = Vec::new();
@@ -193,7 +266,7 @@ impl IncrementalDb {
                         }),
                     });
                 } else {
-                    if !f.requires.is_empty() || !f.ensures.is_empty() {
+                    if fn_has_smt_obligations(f, &refinements_map, &fns_map) {
                         z3_invocations += 1;
                     }
                     misses.push((idx, f.name.clone(), fh, sh));

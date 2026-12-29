@@ -116,7 +116,12 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 return true;
             }
 
-            let report = acp::analyze_module(&ws.merged);
+            let no_cache = args.iter().any(|a| a == "--no-cache");
+            let report = if no_cache {
+                acp::analyze_module(&ws.merged)
+            } else {
+                acp::analyze_module_with_disk_cache(&ws.merged, &ws.root_dir).0
+            };
             if json_flag {
                 println!("{}", acp::render_check_json(&report));
             } else {
@@ -138,7 +143,12 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     process::exit(1);
                 }
             };
-            let report = acp::analyze_module(&ws.merged);
+            let no_cache = args.iter().any(|a| a == "--no-cache");
+            let report = if no_cache {
+                acp::analyze_module(&ws.merged)
+            } else {
+                acp::analyze_module_with_disk_cache(&ws.merged, &ws.root_dir).0
+            };
             if !report.allows_codegen() {
                 print!("{}", acp::render_check_human(&report));
                 eprintln!("Build aborted: resolve verification errors or run unsupported contracts in the interpreter.");

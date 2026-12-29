@@ -2120,3 +2120,360 @@ fn bad_i32(x: i32) -> i32 { x + 1 }
     );
     let _ = std::fs::remove_file(&built.bin_path);
 }
+
+#[test]
+fn wave8_c1_work_stealing_pool_and_zero_cost_iterator_fusion() {
+    let src = r#"module wave8_c1_ws_fusion
+fn work_unit(seed: u64) -> u64 {
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < 64 {
+        acc = acc + (seed + i);
+        i = i + 1;
+    }
+    acc
+}
+
+fn test_work_stealing_nested_spawn() -> u64 {
+    let ch: Channel<u64> = Channel<u64>.new();
+    let mut w: u64 = 0;
+    while w < 16 {
+        let id: u64 = w + 1;
+        spawn {
+            // Nested spawn inside pool worker exercises helping-wait (zero deadlock!)
+            spawn {
+                ch.send(work_unit(id));
+            }
+            ch.send(id * 10);
+        }
+        w = w + 1;
+    }
+    Task.join_all();
+    let mut total: u64 = 0;
+    let mut k: u64 = 0;
+    while k < 32 {
+        total = total + ch.recv();
+        k = k + 1;
+    }
+    total
+}
+
+fn test_fused_iterators() -> u64 {
+    let mut v: Vec = Vec.new();
+    let mut i: u64 = 0;
+    while i < 50 {
+        v.push(i + 1);
+        i = i + 1;
+    }
+    let scale: u64 = 3;
+    let bias: u64 = 1;
+    let threshold: u64 = 25;
+
+    // Measure allocations around 3-stage `.filter().map().filter().fold()` + `.filter().map().sum()`:
+    // True stream fusion must allocate ZERO intermediate Vecs (0 live delta, 0 freed delta)!
+    let live_before: u64 = Mem.live_allocs();
+    let freed_before: u64 = Mem.freed_allocs();
+
+    let folded: u64 = v
+        .filter(|x| x % 2 == 0)
+        .map(|x| x * scale + bias)
+        .filter(|y| y > threshold)
+        .fold(0, |acc, z| acc + z);
+
+    let summed: u64 = v
+        .filter(|x| x > 40)
+        .map(|x| x * 2)
+        .sum();
+
+    let live_delta: u64 = Mem.live_allocs() - live_before;
+    let freed_delta: u64 = Mem.freed_allocs() - freed_before;
+    let zero_alloc_ok: u64 = if live_delta == 0 && freed_delta == 0 { 100000 } else { 0 };
+
+    // Multi-stage collecting pipeline: 3 stages fused into 1 single output Vec allocation!
+    let mapped: Vec = v
+        .map(|x| x + 1)
+        .filter(|y| y % 5 == 0)
+        .map(|z| z * 2);
+    let msum: u64 = mapped.sum();
+
+    folded + summed + msum + zero_alloc_ok
+}
+
+fn main() -> u64 {
+    let base: u64 = Mem.live_allocs();
+    let ws: u64 = test_work_stealing_nested_spawn();
+    let fi: u64 = test_fused_iterators();
+    let leaked: u64 = Mem.live_allocs() - base;
+    let leak_ok: u64 = if leaked == 0 { 1000000 } else { 0 };
+    ws + fi + leak_ok
+}
+"#;
+    let m = parse_module(src).expect("parse wave8_c1");
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "c1 check errors: {:?}", chk.diagnostics);
+
+    // 1. Verify mono pass actually fuses all 3 chained iterator pipelines!
+    let mut mono_probe = m.clone();
+    let mstats = axiom::mono::specialize_module(&mut mono_probe);
+    assert!(
+        mstats.iterator_chains_fused >= 3,
+        "expected >= 3 fused iterator chains, got {}",
+        mstats.iterator_chains_fused
+    );
+
+    // 2. Interpreter reference
+    let mut interp = Interpreter::new(&m, 1);
+    interp.world.max_steps = 500_000;
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp c1")
+        .as_i128()
+        .unwrap() as u64;
+    assert!(
+        expected >= 1_100_000,
+        "expected both zero_alloc_ok (100000) and leak_ok (1000000) flags, got {expected}"
+    );
+
+    // 3. ARM64 Native JIT: executes nested spawns on persistent Work-Stealing Pool + 0-alloc fused iterators!
+    let workers = unsafe { axiom::backend::jit_rt::axiom_ws_pool_workers() };
+    let exec_before = unsafe { axiom::backend::jit_rt::axiom_ws_pool_executed() };
+    assert!(workers >= 2, "expected >= 2 work-stealing pool workers");
+
+    let jit = jit_run_native(&m).expect("jit c1");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    let exec_after = unsafe { axiom::backend::jit_rt::axiom_ws_pool_executed() };
+    assert!(
+        exec_after >= exec_before + 32,
+        "expected >= 32 work-stealing tasks executed (before={exec_before}, after={exec_after})"
+    );
+
+    // 4. x86_64 Native JIT codegen succeeds cleanly
+    let _x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit c1");
+
+    // 5. LLVM Native executable matches bit-for-bit with 0 intermediate Vec allocations & 0 leaks!
+    let out_bin = std::env::temp_dir().join("axiom_wave8_c1_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm c1");
+    let out = Command::new(&built.bin_path).output().expect("exec c1");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {expected}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&exp_line),
+        "expected {exp_line}, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+}
+
+#[test]
+fn wave8_c2_disk_csg_z3_proof_cache_and_production_c_bindgen() {
+    // Part A: Persistent Disk-Backed CSG Z3 Proof Cache + Early Cutoff across reloads
+    let build_mod = |helper_body: &str| {
+        let mut s = format!(
+            "module wave8_c2_cache\n\
+             fn helper_add(a: u64, b: u64) -> u64\n\
+                 requires {{ a <= 1000 && b <= 1000 }}\n\
+                 ensures |r| {{ r == a + b }}\n\
+             {{ {helper_body} }}\n\
+             fn caller_top(x: u64) -> u64\n\
+                 requires {{ x <= 500 }}\n\
+                 ensures |r| {{ r == x + 10 }}\n\
+             {{ helper_add(x, 10) }}\n\
+             fn byte_safe(a: u8, b: u8) -> u8\n\
+                 requires {{ a + b <= 255 }}\n\
+             {{ a + b }}\n"
+        );
+        for i in 0..22 {
+            s.push_str(&format!(
+                "fn service_{i}(x: u64) -> u64\n\
+                     requires {{ x <= 10000 }}\n\
+                     ensures |r| {{ r == x + {i} }}\n\
+                 {{ x + {i} }}\n"
+            ));
+        }
+        parse_module(&s).expect("parse c2 cache module")
+    };
+
+    let cache_dir =
+        std::env::temp_dir().join(format!("axiom_wave8_c2_cache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // Run 1: Cold cache — verifies all 25 functions and atomically writes `.axiom/proof_cache.tsv`
+    let m1 = build_mod("a + b");
+    let (t0_1, v1, st1) = axiom::incremental::verify_module_with_disk_cache(&m1, &cache_dir);
+    assert!(!t0_1.has_errors());
+    assert!(
+        v1.iter()
+            .all(|v| v.status == axiom::smt::VerifyStatus::Proven),
+        "all 25 fns must be Proven on cold run: {:?}",
+        v1
+    );
+    assert_eq!(st1.cache_hits, 0);
+    assert_eq!(st1.z3_invocations, 25);
+    assert!(cache_dir.join(".axiom").join("proof_cache.tsv").exists());
+
+    // Run 2: Warm reload from disk — 0 Z3 invocations, 25/25 cache hits!
+    let (t0_2, v2, st2) = axiom::incremental::verify_module_with_disk_cache(&m1, &cache_dir);
+    assert!(!t0_2.has_errors());
+    assert!(v2
+        .iter()
+        .all(|v| v.status == axiom::smt::VerifyStatus::Proven));
+    assert_eq!(
+        st2.z3_invocations, 0,
+        "warm disk cache should run 0 Z3 queries"
+    );
+    assert_eq!(st2.cache_hits, 25, "warm disk cache should hit all 25 fns");
+
+    // Run 3: Edit ONLY `helper_add` body (preserving its spec) -> Early Cutoff!
+    // Only `helper_add` re-runs Z3; `caller_top` and all 23 other fns hit disk cache!
+    let m2 = build_mod("let s: u64 = b + a; s");
+    let (t0_3, v3, st3) = axiom::incremental::verify_module_with_disk_cache(&m2, &cache_dir);
+    assert!(!t0_3.has_errors());
+    assert!(v3
+        .iter()
+        .all(|v| v.status == axiom::smt::VerifyStatus::Proven));
+    assert_eq!(
+        st3.z3_invocations, 1,
+        "early cutoff should re-verify ONLY edited callee, got {}",
+        st3.z3_invocations
+    );
+    assert_eq!(st3.cache_hits, 24);
+    assert!(
+        st3.early_cutoffs >= 1,
+        "expected >= 1 early cutoff event for caller_top"
+    );
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    // Part B: Production C Header Bindgen (`#define`, `enum`, `typedef`, `struct`, callbacks, RAII `impl Drop`, `pkg-config`)
+    let real_c_header = r#"
+#ifndef DEMO_SQLITE_ZLIB_H
+#define DEMO_SQLITE_ZLIB_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define SQLITE_OK 0
+#define SQLITE_ROW 100
+#define SQLITE_ERR_NEG (-1)
+#define ZLIB_MAGIC 0x1F8B
+
+typedef enum {
+    MODE_READ = 1,
+    MODE_WRITE = 2,
+    MODE_RDWR = 3
+} OpenMode;
+
+typedef struct {
+    uint32_t id;
+    float score;
+    uint8_t flags;
+} MetricRow;
+
+typedef struct sqlite3 sqlite3;
+typedef void* gzFile;
+typedef int (*sqlite3_callback)(void*, int, char**, char**);
+
+SQLITE_API sqlite3* sqlite3_open_handle(const char *filename, OpenMode mode);
+SQLITE_API int sqlite3_exec_query(sqlite3 *db, const char *sql, sqlite3_callback cb);
+SQLITE_API int sqlite3_close(sqlite3 *db);
+
+ZEXTERN gzFile gzopen(const char *path, const char *mode);
+ZEXTERN int32_t gzread(gzFile file, void *buf, uint32_t len);
+ZEXTERN int gzclose(gzFile file);
+
+#endif
+"#;
+    let rep =
+        axiom::ai::bindgen::bindgen_c_header_with_opts(real_c_header, "demo_c_libs", Some("zlib"));
+    assert!(
+        rep.tier0_verified,
+        "generated production C bindgen module MUST pass Tier 0 check with 0 errors:\n{}",
+        rep.axiom_source
+    );
+    assert!(
+        rep.constants_bound >= 7,
+        "expected >= 7 #define + enum constants, got {}",
+        rep.constants_bound
+    );
+    assert_eq!(rep.structs_bound, 1, "expected MetricRow struct bound");
+    assert_eq!(
+        rep.functions_bound, 6,
+        "expected 6 extern C fns bound, got {}",
+        rep.functions_bound
+    );
+    assert_eq!(
+        rep.raii_wrappers_generated, 2,
+        "expected 2 auto-synthesized RAII impl Drop wrappers (Sqlite3 + GzFile), got {:?}\n{}",
+        rep.raii_wrappers, rep.axiom_source
+    );
+    assert!(rep.axiom_source.contains("pub struct MetricRow"));
+    assert!(rep.axiom_source.contains("id: u32,"));
+    assert!(rep.axiom_source.contains("score: f32,"));
+    assert!(rep.axiom_source.contains("flags: u8,"));
+    assert!(rep.axiom_source.contains("impl Drop for Sqlite3"));
+    assert!(rep.axiom_source.contains("impl Drop for GzFile"));
+    assert!(rep.axiom_source.contains("-> Tainted<i32> uses { Ffi }"));
+    assert!(!rep.link_flags.is_empty());
+
+    let js = axiom::ai::bindgen::render_bindgen_json(&rep);
+    assert!(
+        axiom::util::json::parse(&js).is_some(),
+        "invalid bindgen JSON: {js}"
+    );
+    assert!(js.contains("\"raii_wrappers_generated\": 2"));
+}
+
+#[test]
+fn wave8_c3_cross_language_benchmark_arena_checksum_verified() {
+    let rep = axiom::bench::run_cross_language_arena(axiom::bench::ArenaConfig::quick())
+        .expect("cross-language arena failed");
+    assert_eq!(rep.workloads.len(), 4);
+    assert!(
+        rep.detected_tools.iter().any(|t| t == "axiom-llvm"),
+        "expected axiom-llvm in detected tools: {:?}",
+        rep.detected_tools
+    );
+    assert!(
+        rep.detected_tools.iter().any(|t| t == "clang -O3"),
+        "expected clang -O3 in detected tools: {:?}",
+        rep.detected_tools
+    );
+
+    // Every workload must have checksum-verified results across Axiom + C (and Rust/Go/Python when present).
+    for w in &rep.workloads {
+        assert!(
+            w.entries.len() >= 2,
+            "workload {} had too few engines: {:?}",
+            w.id,
+            w.entries
+        );
+        for e in &w.entries {
+            assert_eq!(
+                e.checksum, w.expected_checksum,
+                "checksum mismatch in {} for {}",
+                w.id, e.engine
+            );
+        }
+    }
+    let proven_w = rep
+        .workloads
+        .iter()
+        .find(|w| w.id == "proven_vec_sum")
+        .unwrap();
+    assert!(
+        proven_w.z3_proven_fns >= 1,
+        "expected Z3 proven fn in proven_vec_sum workload"
+    );
+
+    let human = axiom::bench::render_arena_human(&rep);
+    assert!(human.contains("soa_particles"));
+    assert!(human.contains("proven_vec_sum"));
+    assert!(human.contains("fused_iter_pipeline"));
+    assert!(human.contains("work_stealing_parallel"));
+    let js = axiom::bench::render_arena_json(&rep);
+    assert!(
+        axiom::util::json::parse(&js).is_some(),
+        "invalid arena JSON: {js}"
+    );
+}

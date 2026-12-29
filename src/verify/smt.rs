@@ -186,7 +186,7 @@ fn block_has_loop_contract(blk: &Block) -> bool {
     false
 }
 
-fn fn_has_smt_obligations(
+pub(crate) fn fn_has_smt_obligations(
     f: &FnDef,
     refinements: &BTreeMap<String, RefinementTypeDef>,
     fns: &BTreeMap<String, FnDef>,
