@@ -53,9 +53,19 @@ pub struct TypedHoleInfo {
 pub struct CheckResult {
     pub diagnostics: Vec<Diagnostic>,
     pub holes: Vec<TypedHoleInfo>,
+    /// The types of the module have no end, so no function was checked and `holes` is empty.
+    pub stopped: bool,
 }
 
 impl CheckResult {
+    fn stopped(diagnostics: Vec<Diagnostic>) -> Self {
+        CheckResult {
+            diagnostics,
+            holes: Vec::new(),
+            stopped: true,
+        }
+    }
+
     pub fn has_errors(&self) -> bool {
         self.diagnostics.iter().any(|d| d.severity == "ERROR")
     }
@@ -142,10 +152,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
     let mut diagnostics: Vec<_> = cycles.iter().map(|c| recursive_type_alias(c)).collect();
     diagnostics.extend(endless_growth(m).iter().map(endless_generic_type));
     if !diagnostics.is_empty() {
-        return CheckResult {
-            diagnostics,
-            holes: Vec::new(),
-        };
+        return CheckResult::stopped(diagnostics);
     }
     if crate::opt::generic_types::has_generic_adts(m) {
         let mut mono_mod = m.clone();
@@ -156,10 +163,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
         } = monomorphize_generic_fns(&mut mono_mod, OnUnknownType::AssumeU64);
         // No error in a module without generic types: the interpreter needs no copies there.
         if !endless.is_empty() {
-            return CheckResult {
-                diagnostics: endless.iter().map(endless_generic_fn).collect(),
-                holes: Vec::new(),
-            };
+            return CheckResult::stopped(endless.iter().map(endless_generic_fn).collect());
         }
         crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
         let mut res = check_module_linked(&mono_mod);
@@ -533,6 +537,7 @@ fn check_items(m: &Module) -> CheckResult {
     CheckResult {
         diagnostics: checker.diagnostics,
         holes: checker.holes,
+        stopped: false,
     }
 }
 

@@ -508,6 +508,16 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 process::exit(1);
             });
             let report = acp::analyze_module(&ws.merged);
+            if report.tier0.stopped {
+                eprintln!("error: typed holes are not known until these errors are fixed:");
+                for d in &report.tier0.diagnostics {
+                    eprintln!(
+                        "  [{}] {}:{}: {} — {}",
+                        d.code, d.line, d.col, d.symbol, d.message
+                    );
+                }
+                process::exit(2);
+            }
             if json_flag {
                 println!("{}", acp::render_holes_json(&report.tier0.holes));
             } else if report.tier0.holes.is_empty() {
