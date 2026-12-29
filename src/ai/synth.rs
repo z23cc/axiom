@@ -718,13 +718,13 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
                 }
             }
 
-            // Fast Tier 0 check (ignore holes in OTHER not-yet-synthesized fns)
+            // Fast Tier 0 check (ignore holes in OTHER not-yet-synthesized fns). An error anywhere
+            // in the module means that nothing was proven.
             let trial_src = fmt::format_module(&trial);
             let Ok(rep) = acp::analyze_source(&trial_src) else {
                 continue;
             };
-            let fn_tier0_ok = !rep.tier0.diagnostics.iter().any(|d| d.symbol == *fname);
-            if !fn_tier0_ok {
+            if rep.tier0.has_errors() {
                 continue;
             }
 

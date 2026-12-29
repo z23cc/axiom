@@ -38,7 +38,6 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
 
     let mut gen_structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut gen_enums: BTreeMap<String, TypestateDef> = BTreeMap::new();
-    let mut gen_impls: Vec<ImplDef> = Vec::new();
     for it in &m.items {
         match it {
             Item::Struct(s) if !s.type_params.is_empty() => {
@@ -46,9 +45,6 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
             }
             Item::Typestate(ts) if !ts.type_params.is_empty() => {
                 gen_enums.insert(ts.name.clone(), ts.clone());
-            }
-            Item::Impl(im) if !im.type_params.is_empty() => {
-                gen_impls.push(im.clone());
             }
             _ => {}
         }
@@ -64,9 +60,8 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
         aliases: Aliases::of(m),
         gen_structs,
         gen_enums,
-        gen_impls,
+        gen_impls: copied_impls(m).into_iter().cloned().collect(),
         instantiated_names: BTreeSet::new(),
-        instantiated_impls: BTreeSet::new(),
         new_items: Vec::new(),
     };
 
@@ -107,6 +102,20 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
     created
 }
 
+/// The generic impls that the copies of their types get: for each type and trait, the first one.
+pub(super) fn copied_impls(m: &Module) -> Vec<&ImplDef> {
+    let mut seen = BTreeSet::new();
+    let copied = m.items.iter().filter_map(|item| match item {
+        Item::Impl(im) if !im.type_params.is_empty() => {
+            let (base, args) = parse_generic_inst_str(&im.target_ty)?;
+            seen.insert((&im.trait_name, base, args.len()))
+                .then_some(im)
+        }
+        _ => None,
+    });
+    copied.collect()
+}
+
 struct GenericMonoCtx {
     /// `Box<Id>` is the type `Box<u64>` if `Id` is an alias of `u64`.
     aliases: Aliases,
@@ -114,7 +123,6 @@ struct GenericMonoCtx {
     gen_enums: BTreeMap<String, TypestateDef>,
     gen_impls: Vec<ImplDef>,
     instantiated_names: BTreeSet<String>,
-    instantiated_impls: BTreeSet<(String, String)>, // (trait_name, mangled_target_ty)
     new_items: Vec<Item>,
 }
 
@@ -130,10 +138,6 @@ impl GenericMonoCtx {
                 continue;
             };
             if im_base != base || im_args.len() != norm_args.len() {
-                continue;
-            }
-            let key = (im.trait_name.clone(), mangled.to_string());
-            if !self.instantiated_impls.insert(key) {
                 continue;
             }
             let mut subst = BTreeMap::new();
@@ -694,26 +698,27 @@ pub(crate) fn alias_cycles(m: &Module) -> Vec<Vec<&RefinementTypeDef>> {
 /// have the name of an alias, as in `type Open = Conn<Open>`, and does not stand for it.
 #[derive(Default)]
 pub(super) struct Brackets {
-    /// The enums and typestates without type parameters.
-    plain_enums: BTreeSet<String>,
+    generic_types: BTreeSet<String>,
 }
 
 impl Brackets {
     pub(super) fn of(m: &Module) -> Self {
-        let plain_enum = |item: &Item| match item {
-            Item::Typestate(ts) if ts.type_params.is_empty() => Some(ts.name.clone()),
+        let generic_type = |item: &Item| match item {
+            Item::Struct(s) if !s.type_params.is_empty() => Some(s.name.clone()),
+            Item::Typestate(ts) if !ts.type_params.is_empty() => Some(ts.name.clone()),
             _ => None,
         };
         Brackets {
-            plain_enums: m.items.iter().filter_map(plain_enum).collect(),
+            generic_types: m.items.iter().filter_map(generic_type).collect(),
         }
     }
 
     pub(super) fn holds_type(&self, base: &str, index: usize) -> bool {
         match base {
-            "Key" => false,
+            "Vec" | "Map" | "Channel" | "Tainted" => true,
             "Secret" => index > 0,
-            _ => !self.plain_enums.contains(base),
+            // An unknown `base` can be an enum from an import that is not loaded.
+            _ => self.generic_types.contains(base),
         }
     }
 }
@@ -754,6 +759,11 @@ impl AliasSearch<'_> {
                         .for_each(|t| self.follow(&parse_type_from_str(t)));
                 } else if let Some((base, args)) = parse_generic_inst_str(n) {
                     self.follow_args(&base, &args);
+                    // `Vec<I>` is `Vec` if `I` is an alias of `u64`, and `Vec` can be an alias.
+                    let args: Vec<_> = args.iter().map(|a| self.target(a).display()).collect();
+                    if generic_instance(&base, &args.join(",")).display() == base {
+                        self.visit(&base);
+                    }
                 }
             }
             TypeExpr::Typestate(base, arg) => self.follow_args(base, &[parse_type_from_str(arg)]),
@@ -769,6 +779,20 @@ impl AliasSearch<'_> {
                 self.follow(arg);
             }
         }
+    }
+
+    /// The type behind `ty` if that is an alias. Bounded, because the alias can be on a cycle.
+    fn target<'t>(&'t self, mut ty: &'t TypeExpr) -> &'t TypeExpr {
+        for _ in 0..self.aliases.len() {
+            match ty {
+                TypeExpr::Named(n) => match self.aliases.get(n.as_str()) {
+                    Some(td) => ty = &td.base_ty,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        ty
     }
 }
 

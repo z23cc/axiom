@@ -115,6 +115,92 @@ fn recursive_struct_through_alias_keeps_its_diagnostic() {
     assert_eq!(check.diagnostics[0].code, "RECURSIVE_STRUCT");
 }
 
+#[test]
+fn imported_and_nested_variant_names_do_not_form_alias_cycles() {
+    within_minute(|| {
+        for source in [
+            "module m
+             import conn
+             type Open = Conn<Open>;
+             fn f(x: Open) -> u64 { 1 }
+             fn answer(x: u64) -> u64 ensures |r| { r == 42 } { ?synth }
+             fn main() -> u64 { answer(0) }",
+            "module m
+             enum Conn { Open { a: u64 }, Closed { b: u64 } }
+             struct Box<T> { v: Vec<T> }
+             type Open = Box<str | Conn<Open>>;
+             fn f(x: Open) -> u64 { 1 }
+             fn main() -> u64 { 1 }",
+        ] {
+            let report = axiom::acp::analyze_source(source).unwrap();
+            assert!(!report.tier0.has_errors(), "{source}\n{:?}", report.tier0);
+        }
+    });
+}
+
+#[test]
+fn check_and_run_reject_aliases_that_expand_to_their_own_name() {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    within_minute(|| {
+        let root = std::env::temp_dir().join(format!("axiom-alias-cli-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let log = root.join("output");
+        for items in [
+            "type I = u64;
+             type Vec = Vec<I>;
+             fn id<T>(n: T) -> T { n }
+             fn f(x: Vec) -> u64 { id(x.len()) }",
+            "type I = u64; type Vec = Vec<I>;
+             fn id<T>(n:T)->T { n }
+             fn f(x: Vec) -> u64 { id(x.len()) }",
+            "type Vec = Vec<I>;
+             type I = u64;
+             struct Box<T> { v: T }
+             fn f(x: Vec) -> u64 { x.len() }",
+            "type I = u64;
+             type Vec = Vec<I>;
+             fn f(x: Vec) -> u64 { x.len() }
+             fn g() -> u64 { let v: Vec = Vec.new(); f(v) }",
+            "type Map = Map<I, I>; type I = u64;",
+            "struct Box<T> { v: T }
+             type Box__u64 = Box<u64>; fn f(x: Box__u64) -> u64 { x.v }",
+        ] {
+            fs::write(root.join("main.ax"), program(items)).unwrap();
+            for command in ["check", "run"] {
+                let output = fs::File::create(&log).unwrap();
+                let mut child = Command::new(env!("CARGO_BIN_EXE_axiom"))
+                    .current_dir(&root)
+                    .args([command, "main.ax"])
+                    .stdin(Stdio::null())
+                    .stdout(output.try_clone().unwrap())
+                    .stderr(output)
+                    .spawn()
+                    .unwrap();
+                let start = Instant::now();
+                let status = loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    if start.elapsed() > Duration::from_secs(30) {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        panic!("{command} timed out: {items}");
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                };
+                let text = fs::read_to_string(&log).unwrap();
+                assert!(
+                    status.code() == Some(2) && text.contains("[RECURSIVE_TYPE_ALIAS]"),
+                    "{command}: {items}\n{status}\n{text}"
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    });
+}
+
 fn within_minute(run: impl FnOnce() + Send + 'static) {
     let (tx, rx) = mpsc::channel();
     let worker = thread::spawn(move || {
@@ -149,6 +235,20 @@ fn diff_verification_terminates_on_a_recursive_generic_alias() {
 fn synthesis_does_not_prove_a_recursive_alias() {
     within_minute(|| {
         let report = synth_from_spec(&program(SELF_ALIAS)).unwrap();
+        assert!(!report.fully_proven, "{report:?}");
+    });
+}
+
+#[test]
+fn synthesis_keeps_the_hole_when_an_unrelated_alias_is_recursive() {
+    within_minute(|| {
+        let source = "module m
+            type A = A;
+            fn answer(x: u64) -> u64 ensures |r| { r == 42 } { ?synth }
+            fn main() -> u64 { answer(0) }";
+        let report = synth_from_spec(source).unwrap();
+        assert!(report.synthesized_source.contains("?synth"), "{report:?}");
+        assert!(report.synthesized_fns.is_empty(), "{report:?}");
         assert!(!report.fully_proven, "{report:?}");
     });
 }

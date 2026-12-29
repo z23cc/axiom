@@ -135,6 +135,60 @@ fn finite_generic_types_are_checked_and_specialized() {
 }
 
 #[test]
+fn growth_checks_follow_only_the_impls_that_are_copied() {
+    use axiom::runtime::{Interpreter, Value};
+
+    within_minute(|| {
+        for source in [
+            "module m
+             struct Duo<A, B> { x: A, y: B }
+             impl<T> Duo<T, T> {
+                 fn f(self) -> u64 { let z: Vec<Duo<Vec<T>, u64>> = Vec.new(); 1 }
+             }
+             fn main() -> u64 { let d = Duo<u64,u64>{x: 1, y: 2}; d.f() }",
+            "module m
+             trait Tr { fn m(self) -> u64; }
+             struct Box<T> { v: T }
+             impl<T> Tr for Box<T> { fn m(self) -> u64 { 1 } }
+             impl<T> Tr for Box<Vec<T>> {
+                 fn m(self) -> u64 { let x: Vec<Box<Vec<Vec<T>>>> = Vec.new(); 2 }
+             }
+             fn main() -> u64 { let b = Box<u64>{v: 3}; b.m() }",
+        ] {
+            let m = parse_module(source).unwrap();
+            let check = check_module(&m);
+            assert!(!check.has_errors(), "{source}\n{check:?}");
+            let result = Interpreter::new(&m, 0).call_fn("main", &mut []).unwrap();
+            assert_eq!(result, Value::U64(1), "{source}");
+        }
+    });
+}
+
+#[test]
+fn long_growth_cycles_have_bounded_diagnostics() {
+    use std::fmt::Write;
+
+    within_minute(|| {
+        // Catch an unbounded message before the 27-step cycle doubles its type 27 times.
+        for count in [10, 27] {
+            let mut items = String::from("struct P<A, B> { a: A, b: B }\n");
+            for i in 0..count {
+                let next = (i + 1) % count;
+                writeln!(items, "struct S{i}<T> {{ v: T, w: Vec<S{next}<P<T, T>>> }}").unwrap();
+            }
+            let m = parse_module(&program(&items)).unwrap();
+            let check = check_module(&m);
+            assert!(check.has_errors(), "{items}");
+            for d in check.diagnostics {
+                assert_eq!(d.code, "ENDLESS_GENERIC_TYPE");
+                let len = d.message.chars().count();
+                assert!(len < 1000, "{}: {len} characters", d.symbol);
+            }
+        }
+    });
+}
+
+#[test]
 fn alias_cycle_and_endless_growth_are_reported_together() {
     within_minute(|| {
         let source = program(&format!("type A = B; type B = A;\n{GROWING_BOX}"));

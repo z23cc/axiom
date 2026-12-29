@@ -7,7 +7,8 @@
 
 use crate::ast::*;
 use crate::opt::generic_types::{
-    map_fn_types, parse_generic_inst_str, parse_type_from_str, subst_type_expr, Brackets,
+    copied_impls, map_fn_types, parse_generic_inst_str, parse_type_from_str, subst_type_expr,
+    Brackets,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -51,6 +52,10 @@ pub(crate) fn endless_growth(m: &Module) -> Vec<EndlessGrowth<'_>> {
     let mut edges: BTreeMap<Node, Vec<Edge>> = BTreeMap::new();
     for mention in &mentions.found {
         for (from, param) in mention.params.iter().enumerate() {
+            // In `impl<T> Duo<T, T>` a copy takes `T` from the last position.
+            if mention.params[from + 1..].contains(param) {
+                continue;
+            }
             for (to, arg) in mention.args.iter().enumerate() {
                 if mentions_param(arg, param) {
                     let from = (mention.from, from);
@@ -112,6 +117,7 @@ fn cycle_through<'g, 'm>(
     None
 }
 
+/// The types on `cycle`. Each one can be twice as long as the one before, so a long path is cut.
 fn display_cycle(cycle: &[Edge]) -> String {
     let named = |p: &String| TypeExpr::Named(p.clone());
     let instance = |name: &str, args: &[TypeExpr]| {
@@ -122,6 +128,9 @@ fn display_cycle(cycle: &[Edge]) -> String {
     let mut args: Vec<_> = start.params.iter().map(named).collect();
     let mut path = instance(start.from, &args);
     for Edge { mention, .. } in cycle {
+        if path.len() > 200 {
+            break;
+        }
         let subst = mention.params.iter().cloned().zip(args).collect();
         args = mention
             .args
@@ -180,9 +189,11 @@ impl<'m> Mentions<'m> {
                         mentions.record_fields(&ts.name, &ts.type_params, &v.fields);
                     }
                 }
-                Item::Impl(im) if !im.type_params.is_empty() => mentions.record_impl(im),
                 _ => {}
             }
+        }
+        for im in copied_impls(m) {
+            mentions.record_impl(im);
         }
         mentions
     }

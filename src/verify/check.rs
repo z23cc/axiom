@@ -73,16 +73,6 @@ struct VarInfo {
 pub fn check_module(m: &Module) -> CheckResult {
     let mut linked = m.clone();
     crate::stdlib::link_referenced_stdlib(&mut linked);
-    // Every other check, and the prover after them, needs types that have an end.
-    let cycles = alias_cycles(&linked);
-    let mut diagnostics: Vec<_> = cycles.iter().map(|c| recursive_type_alias(c)).collect();
-    diagnostics.extend(endless_growth(&linked).iter().map(endless_generic_type));
-    if !diagnostics.is_empty() {
-        return CheckResult {
-            diagnostics,
-            holes: Vec::new(),
-        };
-    }
     check_module_linked(&linked)
 }
 
@@ -125,6 +115,17 @@ fn recursive_type_alias(cycle: &[&RefinementTypeDef]) -> Diagnostic {
 }
 
 fn check_module_linked(m: &Module) -> CheckResult {
+    // Every other check, and the prover after them, needs types that have an end. This runs again
+    // on the copies, because an alias can have the name of one.
+    let cycles = alias_cycles(m);
+    let mut diagnostics: Vec<_> = cycles.iter().map(|c| recursive_type_alias(c)).collect();
+    diagnostics.extend(endless_growth(m).iter().map(endless_generic_type));
+    if !diagnostics.is_empty() {
+        return CheckResult {
+            diagnostics,
+            holes: Vec::new(),
+        };
+    }
     if crate::opt::generic_types::has_generic_adts(m) {
         let mut mono_mod = m.clone();
         let bound_obligations =
