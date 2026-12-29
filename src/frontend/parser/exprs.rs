@@ -446,7 +446,15 @@ impl Parser {
                 let cond = self.parse_expr()?;
                 let then_blk = self.parse_block()?;
                 self.expect(&TokenKind::Else, "'else'")?;
-                let else_blk = self.parse_block()?;
+                let else_blk = if self.check(&TokenKind::If) {
+                    Block {
+                        span: self.peek().span,
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(self.parse_primary()?)),
+                    }
+                } else {
+                    self.parse_block()?
+                };
                 Ok(Expr::IfExpr {
                     cond: Box::new(cond),
                     then_blk,

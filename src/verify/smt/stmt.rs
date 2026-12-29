@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Whether an arm of an `if`, or an arm of the `if` that is its value, has statements.
+fn arm_has_statements(arm: &Block) -> bool {
+    !arm.stmts.is_empty()
+        || matches!(arm.tail.as_deref(), Some(Expr::IfExpr { then_blk, else_blk, .. })
+            if arm_has_statements(then_blk) || arm_has_statements(else_blk))
+}
+
 impl<'a> SmtBuilder<'a> {
     /// Follows every path from `state` to the end of `stmts` and `tail`. `None` means that a
     /// path could not be translated, and `unsupported_reason` says why: a proof over the other
@@ -30,7 +37,7 @@ impl<'a> SmtBuilder<'a> {
                 ..
             }) = tail
             {
-                if !then_blk.stmts.is_empty() || !else_blk.stmts.is_empty() {
+                if arm_has_statements(then_blk) || arm_has_statements(else_blk) {
                     let csmt = self.eval_scalar(cond, &mut cur, initial, true)?;
                     let (then_state, else_state) = cur.split(&csmt);
                     out_paths.extend(self.exec_block(then_blk, then_state, initial)?);

@@ -1187,6 +1187,23 @@ impl Checker {
             );
         }
 
+        if f.body.tail.is_none()
+            && !matches!(self.resolve_alias(&f.ret_ty), TypeExpr::Unit)
+            && !never_reaches_end(&f.body)
+        {
+            self.error(
+                "MISSING_RETURN",
+                &f.name,
+                f.body.span,
+                format!(
+                    "function '{}' returns {}, but it can end without a value",
+                    f.name,
+                    f.ret_ty.display()
+                ),
+                vec!["end every path with a value or with `return ...;`".into()],
+            );
+        }
+
         // Check that all linear typestate `take` params were consumed!
         // Note: if function ends with a return on every path, or moves them, they are consumed.
         for p in &f.params {
@@ -1804,6 +1821,37 @@ fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExp
         }
         other => other.clone(),
     }
+}
+
+/// Whether every path through `b` leaves the function or stays in a loop without an end.
+fn never_reaches_end(b: &Block) -> bool {
+    block_always_terminates(b)
+        || b.stmts.iter().any(|s| match s {
+            Stmt::If {
+                then_blk,
+                else_blk: Some(else_blk),
+                ..
+            } => never_reaches_end(then_blk) && never_reaches_end(else_blk),
+            Stmt::While {
+                cond: Expr::BoolLit(true, _),
+                body,
+                ..
+            } => !breaks_loop(body),
+            Stmt::Arena { body, .. } => never_reaches_end(body),
+            _ => false,
+        })
+}
+
+/// Whether `body` has a `break` for the loop that it is the body of.
+fn breaks_loop(body: &Block) -> bool {
+    body.stmts.iter().any(|s| match s {
+        Stmt::Break(_) => true,
+        Stmt::If {
+            then_blk, else_blk, ..
+        } => breaks_loop(then_blk) || else_blk.as_ref().is_some_and(breaks_loop),
+        Stmt::Arena { body, .. } => breaks_loop(body),
+        _ => false,
+    })
 }
 
 fn expr_root_var(e: &Expr) -> Option<String> {

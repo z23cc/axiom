@@ -60,39 +60,9 @@ impl Parser {
                     stmts.push(Stmt::Arena { body, span: sp });
                 }
                 TokenKind::If => {
-                    // If followed by RBrace at end of block with an else, treat as tail IfExpr;
-                    // otherwise parse as statement.
-                    let saved = self.pos;
                     let stmt = self.parse_if_stmt()?;
                     if self.check(&TokenKind::RBrace) {
-                        if let Stmt::If {
-                            cond,
-                            then_blk,
-                            else_blk: Some(eb),
-                            span: ispan,
-                        } = stmt
-                        {
-                            // If both branches have tails, treat as tail expression
-                            if then_blk.tail.is_some() && eb.tail.is_some() {
-                                tail = Some(Box::new(Expr::IfExpr {
-                                    cond: Box::new(cond),
-                                    then_blk,
-                                    else_blk: eb,
-                                    span: ispan,
-                                }));
-                                break;
-                            } else {
-                                stmts.push(Stmt::If {
-                                    cond,
-                                    then_blk,
-                                    else_blk: Some(eb),
-                                    span: ispan,
-                                });
-                            }
-                        } else {
-                            let _ = saved;
-                            stmts.push(stmt);
-                        }
+                        tail = end_with_if(&mut stmts, stmt);
                     } else {
                         stmts.push(stmt);
                     }
@@ -363,13 +333,9 @@ impl Parser {
         let then_blk = self.parse_block()?;
         let else_blk = if self.eat(&TokenKind::Else) {
             if self.check(&TokenKind::If) {
-                let nested = self.parse_if_stmt()?;
-                let nspan = span;
-                Some(Block {
-                    stmts: vec![nested],
-                    tail: None,
-                    span: nspan,
-                })
+                let mut stmts = Vec::new();
+                let tail = end_with_if(&mut stmts, self.parse_if_stmt()?);
+                Some(Block { stmts, tail, span })
             } else {
                 Some(self.parse_block()?)
             }
@@ -722,5 +688,33 @@ impl Parser {
         let span = self.bump().span; // consume contextual `parallel`
         let body = self.parse_block()?;
         Ok(Stmt::Parallel { body, span })
+    }
+}
+
+/// Ends a block with an `if`. It is the value of the block if a branch gives a value and every
+/// other branch gives one, too, or leaves the function. Otherwise it is one more statement.
+fn end_with_if(stmts: &mut Vec<Stmt>, end: Stmt) -> Option<Box<Expr>> {
+    match end {
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk: Some(else_blk),
+            span,
+        } if (then_blk.tail.is_some() || else_blk.tail.is_some())
+            && [&then_blk, &else_blk]
+                .iter()
+                .all(|b| b.tail.is_some() || block_always_terminates(b)) =>
+        {
+            Some(Box::new(Expr::IfExpr {
+                cond: Box::new(cond),
+                then_blk,
+                else_blk,
+                span,
+            }))
+        }
+        end => {
+            stmts.push(end);
+            None
+        }
     }
 }
