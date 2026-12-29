@@ -1,4 +1,5 @@
 mod concurrency;
+mod conditions;
 mod expressions;
 mod impls;
 mod statements;
@@ -76,6 +77,7 @@ pub fn check_module(m: &Module) -> CheckResult {
     crate::stdlib::link_referenced_stdlib(&mut linked);
     let mut res = check_module_linked(&linked);
     res.diagnostics.extend(impls::duplicate_impls(m));
+    res.diagnostics.extend(conditions::circular_conditions(m));
     res
 }
 

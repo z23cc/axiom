@@ -15,6 +15,8 @@ pub(super) struct SmtBuilder<'a> {
     pub(super) symbols: Symbols,
     pub(super) fresh_counter: usize,
     pub(super) inline_depth: usize,
+    /// The functions of which a condition is being evaluated, outermost first.
+    pub(super) conditions_of: Vec<String>,
     pub(super) obligations: Vec<Obligation>,
     pub(super) unsupported_reason: Option<String>,
     pub(super) cur_fn_name: String,
@@ -582,8 +584,29 @@ impl<'a> SmtBuilder<'a> {
         )
     }
 
+    /// `condition`, which a call of `callee` brings with it: from its `requires`, its `ensures` or
+    /// the type of a parameter or the result.
+    fn eval_condition(
+        &mut self,
+        callee: &str,
+        condition: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<String> {
+        // The calls in a condition have conditions, too.
+        if self.conditions_of.iter().any(|f| f == callee) {
+            self.unsupported_reason = Some(format!("a condition of `{callee}` calls `{callee}`"));
+            return None;
+        }
+        self.conditions_of.push(callee.into());
+        let term = self.eval_scalar(condition, state, initial, false);
+        self.conditions_of.pop();
+        term
+    }
+
     fn assume_ret_refinement(
         &mut self,
+        callee: &str,
         ret_ty: &TypeExpr,
         ret_val: &SymVal,
         post_state: &mut SymState,
@@ -598,7 +621,7 @@ impl<'a> SmtBuilder<'a> {
         };
         let mut rstate = post_state.clone();
         rstate.vars.insert("self".into(), ret_val.clone());
-        let rsmt = self.eval_scalar(&td.predicate, &mut rstate, pre_snap, false)?;
+        let rsmt = self.eval_condition(callee, &td.predicate, &mut rstate, pre_snap)?;
         post_state.assumptions.push(if needs.is_empty() {
             rsmt
         } else {
@@ -636,7 +659,7 @@ impl<'a> SmtBuilder<'a> {
                     let mut rstate = state.clone();
                     rstate.vars.insert("self".into(), v.clone());
                     let rsnap = rstate.clone();
-                    let rsmt = self.eval_scalar(&td.predicate, &mut rstate, &rsnap, false)?;
+                    let rsmt = self.eval_condition(callee, &td.predicate, &mut rstate, &rsnap)?;
                     if !check_safety {
                         needs.push(rsmt);
                         continue;
@@ -724,7 +747,7 @@ impl<'a> SmtBuilder<'a> {
             // 1a. Verify every `requires` precondition of callee at this call site!
             let pre_snap = pre_state.clone();
             for (ridx, req) in callee_fn.requires.iter().enumerate() {
-                let rsmt = self.eval_scalar(req, &mut pre_state, &pre_snap, false)?;
+                let rsmt = self.eval_condition(callee, req, &mut pre_state, &pre_snap)?;
                 if !check_safety {
                     needs.push(rsmt);
                     continue;
@@ -765,7 +788,7 @@ impl<'a> SmtBuilder<'a> {
             }
 
             for ens in &callee_fn.ensures {
-                let esmt = self.eval_scalar(ens, &mut post_state, &pre_snap, false)?;
+                let esmt = self.eval_condition(callee, ens, &mut post_state, &pre_snap)?;
                 post_state.assumptions.push(if needs.is_empty() {
                     esmt
                 } else {
@@ -773,6 +796,7 @@ impl<'a> SmtBuilder<'a> {
                 });
             }
             self.assume_ret_refinement(
+                callee,
                 &callee_fn.ret_ty,
                 &ret_val,
                 &mut post_state,
@@ -914,6 +938,7 @@ impl<'a> SmtBuilder<'a> {
                 &mut post_state.assumptions,
             );
             self.assume_ret_refinement(
+                callee,
                 &callee_fn.ret_ty,
                 &ret_val,
                 &mut post_state,

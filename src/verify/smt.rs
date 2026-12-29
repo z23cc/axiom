@@ -429,6 +429,7 @@ fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
         symbols: Symbols::default(),
         fresh_counter: 0,
         inline_depth: 0,
+        conditions_of: Vec::new(),
         obligations: Vec::new(),
         unsupported_reason: None,
         cur_fn_name: f.name.clone(),
