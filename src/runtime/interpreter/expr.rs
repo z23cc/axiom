@@ -1,4 +1,5 @@
 use super::*;
+use crate::verify::expr_ty::vec_elem_ty;
 
 impl<'a> Interpreter<'a> {
     pub(super) fn eval_expr(
@@ -177,7 +178,7 @@ impl<'a> Interpreter<'a> {
             }
             Expr::Try { expr: inner, .. } => self.eval_try(inner, env, old_env, old_tables),
             Expr::FormatStr { parts, .. } => self.eval_format_str(parts, env, old_env, old_tables),
-            Expr::VecLit { elems, .. } => self.eval_vec_lit(elems, env, old_env, old_tables),
+            Expr::VecLit { elems, .. } => self.eval_vec_lit(elems, None, env, old_env, old_tables),
         }
     }
 
@@ -432,10 +433,12 @@ impl<'a> Interpreter<'a> {
         Ok(Value::Str(out))
     }
 
+    /// `ty` is the type of the place that gets the vector, if that is known.
     #[inline(never)]
-    fn eval_vec_lit(
+    pub(super) fn eval_vec_lit(
         &mut self,
         elems: &[Expr],
+        ty: Option<&TypeExpr>,
         env: &mut BTreeMap<String, Value>,
         old_env: Option<&BTreeMap<String, Value>>,
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
@@ -444,8 +447,12 @@ impl<'a> Interpreter<'a> {
         for el in elems {
             vals.push(self.eval_expr(el, env, old_env, old_tables)?);
         }
+        let of_floats = ty.is_some_and(|ty| {
+            matches!(self.types.resolve(ty),
+                TypeExpr::Named(name) if vec_elem_ty(name) == Some(TypeExpr::F64))
+        });
         let vec = match vals.first() {
-            Some(Value::F64(_)) => {
+            first if of_floats || matches!(first, Some(Value::F64(_))) => {
                 let id = self.world.vec_f64s.len();
                 self.world.vec_f64s.push(
                     vals.into_iter()

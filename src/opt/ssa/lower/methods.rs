@@ -909,8 +909,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 "Vec<f64>" => {
                     return match method {
                         "push" => {
-                            let bits =
-                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span);
+                            let val = self.coerce(eval_args[0], &TypeExpr::F64, span);
+                            let bits = self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(val), span);
                             Ok(self.emit_ty(
                                 TypeExpr::Unit,
                                 SsaOp::MethodCall {
@@ -946,8 +946,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         }
                         "set" | "set_unchecked" => {
                             let idx = self.coerce(eval_args[0], &TypeExpr::U64, span);
-                            let bits =
-                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[1]), span);
+                            let val = self.coerce(eval_args[1], &TypeExpr::F64, span);
+                            let bits = self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(val), span);
                             Ok(self.emit_ty(
                                 TypeExpr::Unit,
                                 SsaOp::VecSet {

@@ -17,20 +17,19 @@ pub(super) fn receiver_is_container(
         .is_some_and(is_container_kind)
 }
 
+/// Whether a receiver of this type keeps the argument, so that the caller must not free it.
 pub(super) fn is_container_store_arg(
-    receiver: &str,
+    receiver: Option<&TypeExpr>,
     method: &str,
     arg_idx: usize,
-    var_types: &BTreeMap<String, TypeExpr>,
     ip: &InterprocInfo,
 ) -> bool {
+    let kind = receiver.map(|ty| ip.kind_from_type(ty));
     // Whoever receives the message owns it. A type of the program can have a `send`, too.
     if method == "send" {
-        return var_types
-            .get(receiver)
-            .is_none_or(|ty| ip.kind_from_type(ty) == Some(OwnedKind::Channel));
+        return kind.is_none_or(|kind| kind == Some(OwnedKind::Channel));
     }
-    if !receiver_is_container(receiver, var_types, ip) {
+    if !kind.flatten().is_some_and(is_container_kind) {
         return false;
     }
     match method {

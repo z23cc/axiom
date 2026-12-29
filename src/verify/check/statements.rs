@@ -1,6 +1,6 @@
 use super::maps::KeyUse;
 use super::*;
-use crate::verify::expr_ty::{container_elem_ty, vec_elem_ty};
+use crate::verify::expr_ty::{container_elem_ty, range_var_ty, vec_elem_ty};
 
 impl Checker {
     pub(super) fn check_stmt(
@@ -587,7 +587,8 @@ impl Checker {
                 }
                 let before_loop_moved = self.moved_bindings.clone();
                 let mut body_env = env.clone();
-                let vi = self.new_var(TypeExpr::U64, false, false, true);
+                let var_ty = range_var_ty(self.resolve_alias(&st), self.resolve_alias(&en));
+                let vi = self.new_var(var_ty, false, false, true);
                 self.bind(&mut body_env, var, vi, f, *span);
                 self.loop_depth += 1;
                 self.check_block(body, f, active_tier, &mut body_env, None);
@@ -677,7 +678,8 @@ impl Checker {
                 self.check_par_for_race_freedom(body, var, &outer_vars, &mut inner_vars, &f.name);
 
                 let mut body_env = env.clone();
-                let vi = self.new_var(TypeExpr::U64, false, false, true);
+                let var_ty = range_var_ty(self.resolve_alias(&st), self.resolve_alias(&en));
+                let vi = self.new_var(var_ty, false, false, true);
                 self.bind(&mut body_env, var, vi, f, *span);
                 self.check_block(body, f, active_tier, &mut body_env, None);
             }

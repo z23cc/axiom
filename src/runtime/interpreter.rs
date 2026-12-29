@@ -322,7 +322,7 @@ impl<'a> Interpreter<'a> {
             crate::opt::generic_types::monomorphize_generic_types(&mut lowered);
         }
         crate::opt::generic_types::erase_labels(&mut lowered);
-        crate::opt::mono::lower_try_exprs(&mut lowered);
+        crate::opt::mono::lower_tries_and_ranges(&mut lowered);
         crate::opt::mono::mark_merged_stages(&mut lowered);
         crate::opt::drop_pass::insert_deterministic_drops(&mut lowered);
         let mut fns = BTreeMap::new();

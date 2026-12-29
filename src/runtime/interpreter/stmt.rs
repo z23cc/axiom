@@ -59,7 +59,13 @@ impl<'a> Interpreter<'a> {
                     span,
                     ..
                 } => {
-                    let mut v = self.eval_expr(value, env, None, None)?;
+                    let mut v = match value {
+                        Expr::VecLit { elems, .. } => {
+                            self.tick()?;
+                            self.eval_vec_lit(elems, ty.as_ref(), env, None, None)?
+                        }
+                        _ => self.eval_expr(value, env, None, None)?,
+                    };
                     if let Some(ty) = ty {
                         v = self.conform(v, ty);
                     }

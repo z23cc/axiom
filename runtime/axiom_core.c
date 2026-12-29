@@ -2523,6 +2523,9 @@ void axiom_ctx_free(void* ctx) {
 #define AX_WS_CL_MASK (AX_WS_CL_CAP - 1)
 #define AX_WS_GLOBAL_CAP 4096
 #define AX_WS_GLOBAL_MASK (AX_WS_GLOBAL_CAP - 1)
+// The usual stack of a main thread. A task runs there or on a worker, whichever is free first, so
+// it has to recurse as deep on both. The default for a new thread is 512 KB on macOS.
+#define AX_WS_STACK_SIZE ((size_t)8 << 20)
 
 typedef struct {
     axiom_par_task_fn task_fn;
@@ -2862,6 +2865,7 @@ static void ax_ws_pool_init_impl(void) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, AX_WS_STACK_SIZE);
     for (int i = 0; i < w; i++) {
         pthread_create(&g_ws_pool.threads[i], &attr, ax_ws_worker_main, (void*)(intptr_t)i);
     }

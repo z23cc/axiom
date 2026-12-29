@@ -68,5 +68,5 @@ pub(crate) use closures::{mark_merged_stages, merged_stage};
 use comptime::{eval_comptime_exprs, lower_refinement_types};
 use effects::specialize_effects;
 use ergonomics::lower_ergonomics_and_bounds;
-pub(crate) use ergonomics::lower_try_exprs;
+pub(crate) use ergonomics::lower_tries_and_ranges;
 use traits::monomorphize_traits_and_impls;

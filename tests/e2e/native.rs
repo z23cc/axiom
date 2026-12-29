@@ -64,9 +64,16 @@ fn sum_range(n: u64) -> u64 {
 fn check_max(x: u64) -> bool {
     x <= u64.MAX - 10
 }
+fn rounds(lo: i64, hi: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in lo..hi {
+        if i < 2 { n += 1; }
+    }
+    n
+}
 fn main() -> u64 {
     if check_max(500) {
-        return sum_range(11);
+        return sum_range(11) + rounds(-3, 9) * rounds(1, 0) + rounds(-3, 9) - 5;
     }
     0
 }

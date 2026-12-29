@@ -9,6 +9,12 @@ enum Holder { Full { v: Vec }, Empty }
 struct Post { id: u64 }
 impl Post { fn send(self, v: Vec) -> u64 { v.len() } }
 fn mk(k: u64) -> Vec { let mut v: Vec = Vec.new(); v.push(k); v }
+struct Pair { v: Vec, n: u64 }
+struct Nest { p: Pair }
+struct Port { c: Channel<Vec> }
+struct Hub { p: Port, m: Map<u64, Vec> }
+fn pair(k: u64) -> Pair { Pair { v: [k, 1], n: k } }
+fn nest(k: u64) -> Nest { Nest { p: pair(k) } }
 fn open(b: Holder) -> u64 { match b { Holder.Full(f) => f.v.len(), Holder.Empty => 0, } }
 fn len(v: Vec) -> u64 { v.len() }
 fn floats(v: Vec<f64>) -> u64 { v.len() }
@@ -72,6 +78,21 @@ fn every_engine_frees_what_an_expression_makes() {
                 "let c: Channel = Channel.new(); c.send(len(@)); c.recv()",
                 2,
             ),
+            // Whoever receives a message owns it.
+            (
+                "let c: Channel<Vec> = Channel.new(); c.send(@); let v: Vec = c.recv(); v.len()",
+                2,
+            ),
+            (
+                "let c: Channel<Vec> = Channel.new(); let mut a = 0;
+                 for i in 0..3 { c.send(@); }
+                 for i in 0..3 { let v: Vec = c.recv(); a = a + v.len(); } a",
+                4,
+            ),
+            (
+                "let p = Port { c: Channel.new() }; p.c.send(@); let v: Vec = p.c.recv(); v.len()",
+                2,
+            ),
         ];
         frees(&bodies.map(|(body, n)| (body.replace('@', made), n)));
     }
@@ -113,8 +134,175 @@ fn every_engine_frees_what_an_expression_makes() {
         ("floats(Vec.new())", 1),
         ("floats([])", 1),
         ("floats([1.5])", 1),
+        (
+            "let c: Channel<Vec> = Channel.new();
+             spawn { c.send([k, 2]); } let v: Vec = c.recv(); v.len()",
+            2,
+        ),
+        // The loop reads the vector after the statement that made its owner.
+        ("let mut a = 0; for x in pair(k).v { a = a + x; } a", 1),
+        (
+            "let mut a = 0; for x in Pair { v: [k, 2], n: k }.v { a = a + x; } a",
+            1,
+        ),
+        ("let mut a = 0; for x in nest(k).p.v { a = a + x; } a", 1),
+        ("for x in pair(k).v { if x > 0 { return x; } } 9", 1),
+        (
+            "let mut a = 0; for i in 0..3 { for x in pair(i).v { a = a + x; } } a",
+            3,
+        ),
     ];
     frees(&bodies.map(|(body, n)| (body.to_string(), n)));
+}
+
+#[test]
+fn a_loop_reads_the_elements_of_a_result() {
+    for (body, value) in [
+        ("let mut a = 0; for x in pair(5).v { a = a * 100 + x; } a", "501"),
+        (
+            "let mut a = 0; for x in nest(5).p.v { for y in pair(x).v { a = a * 10 + y; } } a",
+            "5111",
+        ),
+        (
+            "let c: Channel = Channel.new();
+             spawn { for x in pair(5).v { c.send(x); } }
+             Task.join_all(); c.recv() * 10 + c.recv()",
+            "51",
+        ),
+        // The variable has the type of an element.
+        (
+            "let mut a = 0.0; for x in row().f { a = a * 2.0 + x; } if a == 5.5 { 1 } else { 0 }",
+            "1",
+        ),
+        (
+            "let v = halves(); let mut a = 0.0; for x in v { a = a + x / 2.0; } if a == 2.0 { 1 } else { 0 }",
+            "1",
+        ),
+        ("let mut a = 0; for x in row().s { a = a * 10 + Str.len(x); } a", "23"),
+        ("let mut a = 0; for x in row().b { a = a * 100 + x; } a", "144"),
+    ] {
+        runs(
+            &format!(
+                "struct Row {{ f: Vec<f64>, s: Vec<str>, b: Vec<u8> }}
+                 fn halves() -> Vec<f64> {{ [1.5, 2.5] }}
+                 fn row() -> Row {{
+                     let mut b: Vec<u8> = Vec.new(); b.push(1); b.push(300);
+                     Row {{ f: halves(), s: [\"ab\", \"abc\"], b: b }}
+                 }}
+                 fn main() -> u64 {{ {body} }}"
+            ),
+            value,
+        );
+    }
+}
+
+#[test]
+fn a_message_can_be_a_literal() {
+    for (body, value) in [
+        (
+            "let c: Channel<Vec> = Channel.new(); c.send([4, 2]); c.send([]); c.send([5]);
+             let u: Vec = c.recv(); let v: Vec = c.recv(); let w: Vec = c.recv();
+             u.get(0) * 1000 + u.len() * 100 + v.len() * 10 + w.get(0)",
+            "4205",
+        ),
+        (
+            "let c: Channel<Vec<str>> = Channel.new(); c.send([\"ab\", \"abc\"]);
+             let v: Vec<str> = c.recv(); Str.len(v.get(1)) * 10 + v.len()",
+            "32",
+        ),
+        (
+            "let c: Channel<Vec<f64>> = Channel.new(); c.send([1.5, 2.5]);
+             let v: Vec<f64> = c.recv(); if v.sum() == 4.0 { 1 } else { 0 }",
+            "1",
+        ),
+        // The channel gives the literal its type. 300 does not fit into a `u8`.
+        (
+            "let c: Channel<Vec<f64>> = Channel.new(); c.send([1, 2]); c.send([]); c.send([1, 0.5]);
+             let u: Vec<f64> = c.recv(); let mut v: Vec<f64> = c.recv(); let w: Vec<f64> = c.recv();
+             v.push(4.5); if u.sum() + v.sum() + w.sum() == 9.0 { 1 } else { 0 }",
+            "1",
+        ),
+        (
+            "let c: Channel<Vec<u8>> = Channel.new(); let n = Channel.new().len(); c.send([1, 300]);
+             c.send(if n > 0 { [9] } else { [2, 300] }); c.send(match n { 0 => [3, 300], _ => [9] });
+             let u: Vec<u8> = c.recv(); let v: Vec<u8> = c.recv(); let w: Vec<u8> = c.recv();
+             u.sum() * 10000 + v.sum() * 100 + w.sum()",
+            "454647",
+        ),
+        // The channel and the map are fields.
+        (
+            "let mut hub = Hub { p: Port { c: Channel.new() }, m: Map.new() };
+             hub.p.c.send([4, 2]); hub.p.c.send(mk(6)); hub.m.set(1, [7, 3]); hub.m.set(2, mk(5));
+             let u: Vec = hub.p.c.recv(); let v: Vec = hub.p.c.recv();
+             u.get(1) * 1000 + v.get(0) * 100 + hub.m.get(1).get(0) * 10 + hub.m.get(2).get(0)",
+            "2675",
+        ),
+        (
+            "let b = Bytes { c: Channel.new() }; b.c.send([1, 300]);
+             let v: Vec<u8> = b.c.recv(); v.sum()",
+            "45",
+        ),
+        // The arguments are still made from left to right.
+        (
+            "let c: Channel = Channel.new();
+             let n = second(tell(c, 1), [tell(c, 2), tell(c, 3)]);
+             c.recv() * 1000 + c.recv() * 100 + c.recv() * 10 + n",
+            "1232",
+        ),
+    ] {
+        runs(
+            &format!(
+                "struct Bytes {{ c: Channel<Vec<u8>> }}
+                 fn tell(c: Channel, x: u64) -> u64 {{ c.send(x); x }}
+                 fn second(a: u64, v: Vec) -> u64 {{ v.len() }}
+                 fn main() -> u64 {{ {body} }}"
+            ),
+            value,
+        );
+    }
+}
+
+#[test]
+fn a_method_of_a_field_takes_every_kind_of_argument() {
+    for (body, value) in [
+        (
+            "let i: u64 = 1; if t.len() > 1 { p.v.get(i) } else { 0 }",
+            "2",
+        ),
+        ("let i: u64 = 1; p.v.push([5, 7].get(i)); p.v.get(2)", "7"),
+        (
+            "p.v.push(t[1]); p.v.push([5, 7].len()); p.v.get(2) * 10 + p.v.get(3)",
+            "42",
+        ),
+        ("p.v.set(0, len([1, 2, 3])); p.v.sum()", "5"),
+    ] {
+        runs(
+            &format!(
+                "fn main() -> u64 {{
+                     let t: Vec = [3, 4]; let mut p = Pair {{ v: [1, 2], n: 0 }}; {body}
+                 }}"
+            ),
+            value,
+        );
+    }
+}
+
+#[test]
+fn an_integer_becomes_a_float_in_a_vector_of_floats() {
+    for (body, value) in [
+        ("v.push(1); v.push(2.5); v.sum() == 4.0", "1"),
+        ("v.push(k); v.push(0.5); v.sum() == 4.0", "1"),
+        ("v.set(0, 7); v.sum() == 7.0", "1"),
+        ("v.set(0, k); v.get(0) == 3.0", "1"),
+    ] {
+        runs(
+            &format!(
+                "fn holds(k: u64) -> bool {{ let mut v: Vec<f64> = [0.5]; {body} }}
+                 fn main() -> u64 {{ if holds(3) {{ 1 }} else {{ 0 }} }}"
+            ),
+            value,
+        );
+    }
 }
 
 #[test]

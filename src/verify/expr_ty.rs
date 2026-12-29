@@ -89,6 +89,16 @@ pub(super) fn base_name(ty: &str) -> &str {
     ty.split_once('<').map_or(ty, |(base, _)| base).trim()
 }
 
+/// The type of the variable of `for v in start..end`, for bounds of these resolved types. A `u64`
+/// bound converts to `i64` but not back.
+pub(crate) fn range_var_ty(start: &TypeExpr, end: &TypeExpr) -> TypeExpr {
+    if [start, end].contains(&&TypeExpr::I64) {
+        TypeExpr::I64
+    } else {
+        TypeExpr::U64
+    }
+}
+
 type Subst = BTreeMap<String, TypeExpr>;
 
 struct Signature {
@@ -274,6 +284,20 @@ impl DeclaredTypes {
 
     pub(crate) fn expr_ty(&self, e: &Expr, outer: &dyn Fn(&str) -> VarTy) -> Option<TypeExpr> {
         self.typer(outer).expr(e)
+    }
+
+    /// The type of the variable of `for v in start..end`.
+    pub(crate) fn range_ty(
+        &self,
+        start: &Expr,
+        end: &Expr,
+        outer: &dyn Fn(&str) -> VarTy,
+    ) -> TypeExpr {
+        let bound = |e| {
+            let ty = self.expr_ty(e, outer).unwrap_or(TypeExpr::U64);
+            self.resolve(&ty).clone()
+        };
+        range_var_ty(&bound(start), &bound(end))
     }
 
     pub(crate) fn block_ty(&self, b: &Block, outer: &dyn Fn(&str) -> VarTy) -> Option<TypeExpr> {

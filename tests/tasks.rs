@@ -142,6 +142,23 @@ fn a_deep_recursion_does_not_need_a_deep_stack() {
 }
 
 #[test]
+fn a_task_recurses_as_deep_as_the_main_program() {
+    // With so many tasks, some of them run in a thread of the pool.
+    let source = format!(
+        "{REC}
+         fn main() -> u64 {{
+             let b = Channel<u64>.new();
+             for i in 0..40 {{ spawn {{ b.send(rec(9000 + i)); }} }}
+             Task.join_all();
+             let mut s: u64 = 0; for _i in 0..40 {{ s = s + b.recv(); }}
+             s
+         }}"
+    );
+    // The interpreter stops before that, because the steps of a program are limited.
+    runs(&source, &ENGINES[1..], "360780");
+}
+
+#[test]
 fn a_recursion_without_an_end_is_a_fault() {
     faults(
         "module m
