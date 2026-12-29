@@ -253,32 +253,24 @@ impl GenericMonoCtx {
     }
 
     fn rewrite_generic_name_str(&mut self, raw: &str) -> String {
-        if let Some((base, args)) = parse_generic_inst_str(raw) {
-            if base == "Vec" && args.len() == 1 {
-                let mut inner = self.aliases.expand(&args[0]);
-                self.rewrite_type(&mut inner);
-                return if inner == TypeExpr::U64 {
-                    "Vec".into()
-                } else {
-                    format!("Vec<{}>", inner.display())
-                };
-            }
-            if base == "Map" && args.len() == 2 {
-                let mut k = self.aliases.expand(&args[0]);
-                let mut v = self.aliases.expand(&args[1]);
-                self.rewrite_type(&mut k);
-                self.rewrite_type(&mut v);
-                return if k == TypeExpr::U64 && v == TypeExpr::U64 {
-                    "Map".into()
-                } else {
-                    format!("Map<{},{}>", k.display(), v.display())
-                };
-            }
-            if let Some(mangled) = self.ensure_instance(&base, &args) {
-                return mangled;
-            }
+        let Some((base, args)) = parse_generic_inst_str(raw) else {
+            return raw.to_string();
+        };
+        if let Some(mangled) = self.ensure_instance(&base, &args) {
+            return mangled;
         }
-        raw.to_string()
+        if self.is_generic_adt(&base) || !self.aliases.brackets.hold_types(&base) {
+            return raw.to_string();
+        }
+        let args: Vec<_> = args
+            .iter()
+            .map(|arg| {
+                let mut arg = self.aliases.expand(arg);
+                self.rewrite_type(&mut arg);
+                arg.display()
+            })
+            .collect();
+        generic_instance(&base, &args.join(",")).display()
     }
 
     fn rewrite_type(&mut self, ty: &mut TypeExpr) {
@@ -886,6 +878,13 @@ impl Aliases {
                 }
                 let args: Vec<_> = args.iter().map(|a| self.expand(a).display()).collect();
                 generic_instance(&base, &args.join(","))
+            }
+            // The parser reads every `Base<Name>` as a state of an enum.
+            TypeExpr::Typestate(base, arg) if self.brackets.hold_types(base) => {
+                match self.target(arg) {
+                    Some(target) => generic_instance(base, &target.display()),
+                    None => ty.clone(),
+                }
             }
             _ => ty.clone(),
         }

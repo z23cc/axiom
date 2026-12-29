@@ -330,3 +330,47 @@ fn type_arguments_preserve_union_aliases_and_secret_elements() {
     let (out, _) = cli(secret, &["check"], 2);
     assert!(out.contains("[INFO_FLOW_SECRET_LEAK]"), "{out}");
 }
+
+#[test]
+fn every_container_holds_the_types_behind_its_aliases() {
+    let source = "module m
+        type Id = u64;
+        struct P<T> { v: T, w: u64 }
+        type J = P<Id>;
+        type U = P<Id> | str;
+        fn f(c: Channel<J>) -> u64 { let a = c.recv(); a.v * 10 + a.w }
+        fn g(x: Vec<Channel<U>>) -> u64 { 0 }
+        fn main() -> u64 {
+            let c = Channel<P<u64>>.new(4); c.send(P<u64> { v: 5, w: 6 });
+            let v: Vec<Channel<P<u64> | str>> = Vec.new();
+            f(c) + g(v)
+        }";
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    let engines = [&["run"][..], &["run", "--jit"]];
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    let engines = [&["run"][..]];
+    for args in engines {
+        let (out, _) = cli(source, args, 0);
+        assert!(out.trim_end().ends_with("=> 56"), "{out}");
+    }
+}
+
+#[test]
+fn an_alias_named_like_a_state_does_not_change_an_enum_that_is_not_loaded() {
+    let source = "module m
+        import absent
+        struct P<T> { v: T }
+        type I = Other<Closed> | bool;
+        type Closed = Conn<Closed>;
+        fn f(x: P<I>) -> u64 { 1 }
+        fn g(x: P<Other<Closed> | bool>) -> u64 { f(x) }
+        fn main() -> u64 { 1 }";
+    let check = check_module(&parse_module(source).unwrap());
+    assert!(check.diagnostics.is_empty(), "{check:?}");
+}
