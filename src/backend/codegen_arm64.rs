@@ -1588,7 +1588,10 @@ pub fn compile_to_arm64_fast_linked(
 
     let needs_metal = emitter.obj_ext_calls.iter().any(|(_, s)| {
         let bare = s.trim_start_matches('_');
-        bare.starts_with("axiom_gpu_") || bare.starts_with("axiom_tensor_")
+        bare.starts_with("axiom_gpu_")
+            || bare.starts_with("axiom_tensor_")
+            || bare.starts_with("axiom_gguf_")
+            || bare.starts_with("axiom_kv_")
     });
     let obj = crate::backend::native_obj::emit_arm64_macho_object(
         &emitter.words,

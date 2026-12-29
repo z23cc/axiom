@@ -8,10 +8,11 @@
 //! churn and ZERO user annotations.
 
 use crate::ast::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Automatically promote provably non-escaping local container functions to scoped `arena { ... }`.
-/// Returns the number of functions promoted.
+/// Automatically promote provably non-escaping local container functions AND non-escaping loop
+/// iterations (temporary `Str.concat`/`slice`/`trim`/`replace`/`FormatStr` or local scratch
+/// containers) to scoped `arena { ... }`. Returns the number of scopes promoted.
 pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
     // Preserve exact heap `malloc`/`free` observability when the module explicitly inspects
     // `Mem.live_allocs()` / `Mem.freed_allocs()`.
@@ -19,6 +20,7 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
         return 0;
     }
 
+    let has_tables = m.items.iter().any(|it| matches!(it, Item::Table(_)));
     let mut called_in_loop = BTreeSet::new();
     for item in &m.items {
         if let Item::Fn(f) = item {
@@ -32,6 +34,17 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
             if should_auto_arena(f, &called_in_loop) {
                 wrap_fn_in_auto_arena(f);
                 promoted += 1;
+            } else if f.tier != Tier::Gpu
+                && f.type_params.is_empty()
+                && !f.memo
+                && f.fails.is_empty()
+                && !has_tables
+            {
+                let mut outer_tys: BTreeMap<String, Option<TypeExpr>> = BTreeMap::new();
+                for p in &f.params {
+                    outer_tys.insert(p.name.clone(), Some(p.ty.clone()));
+                }
+                promoted += promote_loop_arenas_in_block(&mut f.body, &mut outer_tys);
             }
         }
     }
@@ -512,4 +525,352 @@ fn wrap_fn_in_auto_arena(f: &mut FnDef) {
         span,
     });
     f.body.tail = Some(Box::new(Expr::Var(ret_var, span)));
+}
+
+// ============================================================================
+// PER-ITERATION LOOP AUTO-ARENA (O(1) Flat Memory for Temp Strings & Scratch)
+// ============================================================================
+
+fn is_scalar_type(ty: &TypeExpr) -> bool {
+    matches!(
+        ty,
+        TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool | TypeExpr::Unit
+    )
+}
+
+fn infer_quick_var_ty(ty_ann: Option<&TypeExpr>, val: &Expr) -> Option<TypeExpr> {
+    if let Some(t) = ty_ann {
+        return Some(t.clone());
+    }
+    match val {
+        Expr::IntLit(_, _) => Some(TypeExpr::U64),
+        Expr::FloatLit(_, _) => Some(TypeExpr::F64),
+        Expr::BoolLit(_, _) => Some(TypeExpr::Bool),
+        Expr::StrLit(_, _) | Expr::FormatStr { .. } => Some(TypeExpr::Str),
+        Expr::Unary {
+            op: UnaryOp::Neg, ..
+        } => Some(TypeExpr::I64),
+        Expr::Unary {
+            op: UnaryOp::Not, ..
+        } => Some(TypeExpr::Bool),
+        Expr::MethodCall {
+            receiver, method, ..
+        } => match (receiver.as_str(), method.as_str()) {
+            ("Str", "len" | "to_u64" | "byte_at" | "count_byte" | "parse_u64_at") => {
+                Some(TypeExpr::U64)
+            }
+            ("Str", "find_byte") => Some(TypeExpr::I64),
+            ("Str", "eq" | "contains" | "starts_with" | "ends_with") => Some(TypeExpr::Bool),
+            ("Str", "concat" | "slice" | "trim" | "replace") => Some(TypeExpr::Str),
+            ("Time", "now_ns" | "now_ms") | ("Clock", "elapsed_us") => Some(TypeExpr::U64),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_str_alloc_call(receiver: &str, method: &str) -> bool {
+    receiver == "Str" && matches!(method, "concat" | "slice" | "trim" | "replace")
+}
+
+#[derive(Default)]
+struct LoopIterScan {
+    disqualified: bool,
+    has_heap_alloc: bool,
+}
+
+fn scan_loop_iter_block(
+    blk: &Block,
+    outer_tys: &BTreeMap<String, Option<TypeExpr>>,
+    locals: &mut BTreeSet<String>,
+    scan: &mut LoopIterScan,
+) {
+    if scan.disqualified {
+        return;
+    }
+    for s in &blk.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                scan_loop_iter_expr(value, outer_tys, locals, false, scan);
+                locals.insert(name.clone());
+            }
+            Stmt::Assign { target, value, .. } => {
+                match target {
+                    LValue::Var(v, _) => {
+                        if !locals.contains(v) {
+                            // Outer variable mutation is only escape-safe when its type is scalar!
+                            if !outer_tys
+                                .get(v)
+                                .and_then(|t| t.as_ref())
+                                .is_some_and(is_scalar_type)
+                            {
+                                scan.disqualified = true;
+                                return;
+                            }
+                        }
+                    }
+                    LValue::Field { base, .. } | LValue::Index { base, .. } => {
+                        if !locals.contains(base) {
+                            scan.disqualified = true;
+                            return;
+                        }
+                        if let LValue::Index { index, .. } = target {
+                            scan_loop_iter_expr(index, outer_tys, locals, false, scan);
+                        }
+                    }
+                    LValue::TableField { .. } => {
+                        scan.disqualified = true;
+                        return;
+                    }
+                }
+                scan_loop_iter_expr(value, outer_tys, locals, false, scan);
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                scan_loop_iter_expr(expr, outer_tys, locals, false, scan);
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                scan_loop_iter_expr(cond, outer_tys, locals, false, scan);
+                let mut tl = locals.clone();
+                scan_loop_iter_block(then_blk, outer_tys, &mut tl, scan);
+                if let Some(eb) = else_blk {
+                    let mut el = locals.clone();
+                    scan_loop_iter_block(eb, outer_tys, &mut el, scan);
+                }
+            }
+            // Control flow that exits early or creates nested/concurrent scopes disqualifies
+            // loop-body auto-arena wrapping so `arena_enter`/`arena_exit` always balance 1:1.
+            Stmt::Return { .. }
+            | Stmt::Fail { .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Arena { .. }
+            | Stmt::Spawn { .. }
+            | Stmt::Parallel { .. }
+            | Stmt::ParFor { .. }
+            | Stmt::While { .. }
+            | Stmt::ForRange { .. }
+            | Stmt::ForIn { .. } => {
+                scan.disqualified = true;
+                return;
+            }
+        }
+        if scan.disqualified {
+            return;
+        }
+    }
+    if let Some(t) = &blk.tail {
+        scan_loop_iter_expr(t, outer_tys, locals, false, scan);
+    }
+}
+
+fn scan_loop_iter_expr(
+    e: &Expr,
+    outer_tys: &BTreeMap<String, Option<TypeExpr>>,
+    locals: &BTreeSet<String>,
+    in_strbuf_push: bool,
+    scan: &mut LoopIterScan,
+) {
+    if scan.disqualified {
+        return;
+    }
+    match e {
+        Expr::FormatStr { parts, .. } => {
+            if !in_strbuf_push {
+                scan.has_heap_alloc = true;
+            }
+            for p in parts {
+                if let FormatPart::Expr(ex) = p {
+                    scan_loop_iter_expr(ex, outer_tys, locals, false, scan);
+                }
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            if matches!(
+                receiver.as_str(),
+                "Mem" | "Arena" | "Channel" | "Task" | "Tensor" | "Net" | "Fs" | "Gpu" | "Http"
+            ) {
+                scan.disqualified = true;
+                return;
+            }
+            let (is_ctor, _) = is_arena_ctor(receiver, method);
+            if is_ctor || is_str_alloc_call(receiver, method) {
+                scan.has_heap_alloc = true;
+            }
+            // If calling a method on an outer variable, only allow read-only queries so no
+            // arena-allocated pointer can be stored inside an outer container!
+            if outer_tys.contains_key(receiver) && !locals.contains(receiver) {
+                let read_only = matches!(
+                    method.as_str(),
+                    "len" | "get" | "get_unchecked" | "has" | "sum" | "is_empty" | "as_str"
+                );
+                if !read_only {
+                    scan.disqualified = true;
+                    return;
+                }
+            }
+            let sb_push = method == "push_str" && args.len() == 1;
+            for a in args {
+                if a.mode != ParamMode::Read {
+                    scan.disqualified = true;
+                    return;
+                }
+                scan_loop_iter_expr(&a.expr, outer_tys, locals, sb_push, scan);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            if callee.ends_with("__drop") || callee.starts_with("__ax_drop_glue_") {
+                scan.disqualified = true;
+                return;
+            }
+            for a in args {
+                if a.mode != ParamMode::Read {
+                    scan.disqualified = true;
+                    return;
+                }
+                scan_loop_iter_expr(&a.expr, outer_tys, locals, false, scan);
+            }
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            scan_loop_iter_expr(receiver, outer_tys, locals, false, scan);
+            for a in args {
+                if a.mode != ParamMode::Read {
+                    scan.disqualified = true;
+                    return;
+                }
+                scan_loop_iter_expr(&a.expr, outer_tys, locals, false, scan);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            scan_loop_iter_expr(lhs, outer_tys, locals, false, scan);
+            scan_loop_iter_expr(rhs, outer_tys, locals, false, scan);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Comptime { expr, .. }
+        | Expr::Try { expr, .. } => scan_loop_iter_expr(expr, outer_tys, locals, false, scan),
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            for (_, v) in fields {
+                scan_loop_iter_expr(v, outer_tys, locals, false, scan);
+            }
+        }
+        Expr::VecLit { elems, .. } => {
+            scan.has_heap_alloc = true;
+            for el in elems {
+                scan_loop_iter_expr(el, outer_tys, locals, false, scan);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            scan_loop_iter_expr(cond, outer_tys, locals, false, scan);
+            let mut tl = locals.clone();
+            scan_loop_iter_block(then_blk, outer_tys, &mut tl, scan);
+            let mut el = locals.clone();
+            scan_loop_iter_block(else_blk, outer_tys, &mut el, scan);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            scan_loop_iter_expr(scrutinee, outer_tys, locals, false, scan);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    scan_loop_iter_expr(g, outer_tys, locals, false, scan);
+                }
+                scan_loop_iter_expr(&arm.body, outer_tys, locals, false, scan);
+            }
+        }
+        Expr::TableIndex { .. } | Expr::TierRpc { .. } | Expr::Handle { .. } => {
+            scan.disqualified = true;
+        }
+        _ => {}
+    }
+}
+
+fn promote_loop_arenas_in_block(
+    blk: &mut Block,
+    outer_tys: &mut BTreeMap<String, Option<TypeExpr>>,
+) -> usize {
+    let mut promoted = 0usize;
+    for stmt in &mut blk.stmts {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                let inferred = infer_quick_var_ty(ty.as_ref(), value);
+                outer_tys.insert(name.clone(), inferred);
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                let mut t_tys = outer_tys.clone();
+                promoted += promote_loop_arenas_in_block(then_blk, &mut t_tys);
+                if let Some(eb) = else_blk {
+                    let mut e_tys = outer_tys.clone();
+                    promoted += promote_loop_arenas_in_block(eb, &mut e_tys);
+                }
+            }
+            Stmt::ForRange {
+                var, body, span, ..
+            } => {
+                let mut inner_tys = outer_tys.clone();
+                inner_tys.insert(var.clone(), Some(TypeExpr::U64));
+                promoted += promote_loop_arenas_in_block(body, &mut inner_tys);
+                let mut locals = BTreeSet::new();
+                locals.insert(var.clone());
+                let mut scan = LoopIterScan::default();
+                scan_loop_iter_block(body, &inner_tys, &mut locals, &mut scan);
+                if !scan.disqualified && scan.has_heap_alloc && body.tail.is_none() {
+                    let orig = std::mem::take(&mut body.stmts);
+                    let sp = *span;
+                    body.stmts.push(Stmt::Arena {
+                        body: Block {
+                            stmts: orig,
+                            tail: None,
+                            span: sp,
+                        },
+                        span: sp,
+                    });
+                    promoted += 1;
+                }
+            }
+            Stmt::While { body, span, .. } => {
+                let mut inner_tys = outer_tys.clone();
+                promoted += promote_loop_arenas_in_block(body, &mut inner_tys);
+                let mut locals = BTreeSet::new();
+                let mut scan = LoopIterScan::default();
+                scan_loop_iter_block(body, &inner_tys, &mut locals, &mut scan);
+                if !scan.disqualified && scan.has_heap_alloc && body.tail.is_none() {
+                    let orig = std::mem::take(&mut body.stmts);
+                    let sp = *span;
+                    body.stmts.push(Stmt::Arena {
+                        body: Block {
+                            stmts: orig,
+                            tail: None,
+                            span: sp,
+                        },
+                        span: sp,
+                    });
+                    promoted += 1;
+                }
+            }
+            Stmt::Arena { .. } => {}
+            _ => {}
+        }
+    }
+    promoted
 }

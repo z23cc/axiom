@@ -1972,7 +1972,16 @@ impl SsaFn {
     /// Flatten pure, trap-free diamond & triangle `if` CFGs into branchless `SsaOp::Select`,
     /// eliminating branch mispredictions in binary search, heapsort, and bitwise CRC loops!
     pub fn if_convert_diamonds(&mut self) {
-        let is_full_ssa = self.is_full_ssa;
+        self.if_convert_diamonds_inner(self.is_full_ssa);
+    }
+
+    /// Strict overflow-safe variant used by LLVM SSA-Direct: never speculates an unproven
+    /// `u64` `Add`/`Sub`/`Mul` that could emit a runtime overflow trap.
+    pub fn if_convert_diamonds_strict(&mut self) {
+        self.if_convert_diamonds_inner(true);
+    }
+
+    fn if_convert_diamonds_inner(&mut self, strict_u64_overflow: bool) {
         let proven_ops = self.proven_ops.clone();
         let is_speculable_inst = |inst: &SsaInst| -> bool {
             match &inst.op {
@@ -1987,9 +1996,9 @@ impl SsaFn {
                     if matches!(op, BinOp::Div | BinOp::Mod) && !proven_ops.contains(&inst.id) {
                         return false;
                     }
-                    // In Full-SSA, non-wrapping u64 Add/Sub/Mul may emit runtime overflow traps
-                    // on LLVM unless proven safe — never speculate an unproven trapping op.
-                    if is_full_ssa
+                    // Non-wrapping u64 Add/Sub/Mul may emit runtime overflow traps on LLVM
+                    // unless proven safe — never speculate an unproven trapping op in strict mode.
+                    if strict_u64_overflow
                         && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
                         && matches!(inst.ty, SsaType::U64)
                         && !proven_ops.contains(&inst.id)
@@ -2103,6 +2112,7 @@ impl SsaFn {
                     self.blocks[merge_bb].term = Terminator::Unreachable;
                     self.rebuild_cfg_edges();
                     self.compute_dominators();
+                    self.stats.branches_pruned += 1;
                     changed = true;
                     break;
                 }
@@ -2175,6 +2185,7 @@ impl SsaFn {
                     self.blocks[merge_bb].term = Terminator::Unreachable;
                     self.rebuild_cfg_edges();
                     self.compute_dominators();
+                    self.stats.branches_pruned += 1;
                     changed = true;
                     break;
                 }

@@ -793,8 +793,14 @@ pub fn link_llvm_ir_with_runtime_opts(
     if cfg!(target_os = "macos") {
         let needs_metal = fs::read_to_string(ll_path)
             .map(|ir| {
-                ir.contains("call ")
-                    && (ir.contains("@axiom_gpu_") || ir.contains("@axiom_tensor_"))
+                ir.lines().any(|line| {
+                    let t = line.trim_start();
+                    !t.starts_with("declare ")
+                        && (t.contains("@axiom_gpu_")
+                            || t.contains("@axiom_tensor_")
+                            || t.contains("@axiom_gguf_")
+                            || t.contains("@axiom_kv_"))
+                })
             })
             .unwrap_or(true);
         if needs_metal {
@@ -1195,37 +1201,28 @@ impl LlvmCodegen {
         // Emit 100% of functions directly from Middle-End SSA IR (ZERO AST fallback!):
         // 1. Promoted scalar/vector fast path (`; SSA direct`).
         // 2. Complete full-SSA lowering (`; SSA full`) covering all aggregates, tables, mut params, etc.
-        let (fn_body, purity_attr) =
-            if let Some(ssa) = lowering.promoted_optimized_with_proof(f, self.current_fn_proven) {
-                let saved = (
+        let (fn_body, purity_attr) = if let Some(mut ssa) =
+            lowering.promoted_optimized_with_proof(f, self.current_fn_proven)
+        {
+            ssa.if_convert_diamonds_strict();
+            ssa.merge_linear_blocks();
+            let saved = (
+                self.tmp_counter,
+                self.lbl_counter,
+                self.elided_checks,
+                self.guarded_checks,
+            );
+            if let Some(body) = self.emit_ssa_body(f, &ssa) {
+                self.ssa_opt_stats.record_ssa_fn_stats(&ssa);
+                let pattr = self.effect_purity_llvm_attrs(f, &ssa, is_memo_u64);
+                (format!("{assume_prefix}{body}"), pattr)
+            } else {
+                (
                     self.tmp_counter,
                     self.lbl_counter,
                     self.elided_checks,
                     self.guarded_checks,
-                );
-                if let Some(body) = self.emit_ssa_body(f, &ssa) {
-                    self.ssa_opt_stats.record_ssa_fn_stats(&ssa);
-                    let pattr = self.effect_purity_llvm_attrs(f, &ssa, is_memo_u64);
-                    (format!("{assume_prefix}{body}"), pattr)
-                } else {
-                    (
-                        self.tmp_counter,
-                        self.lbl_counter,
-                        self.elided_checks,
-                        self.guarded_checks,
-                    ) = saved;
-                    let (full_ssa, workers) =
-                        lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
-                    self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
-                    for w in &workers {
-                        let wir = self.emit_worker_ssa_fn(w)?;
-                        self.extra_fn_ir.push_str(&wir);
-                    }
-                    let pattr = self.effect_purity_llvm_attrs(f, &full_ssa, is_memo_u64);
-                    let body = self.emit_full_ssa_body(f, &full_ssa)?;
-                    (format!("{assume_prefix}{body}"), pattr)
-                }
-            } else {
+                ) = saved;
                 let (full_ssa, workers) =
                     lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
                 self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
@@ -1236,7 +1233,19 @@ impl LlvmCodegen {
                 let pattr = self.effect_purity_llvm_attrs(f, &full_ssa, is_memo_u64);
                 let body = self.emit_full_ssa_body(f, &full_ssa)?;
                 (format!("{assume_prefix}{body}"), pattr)
-            };
+            }
+        } else {
+            let (full_ssa, workers) =
+                lowering.lower_full(f, self.current_fn_proven, &mut self.par_counter)?;
+            self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
+            for w in &workers {
+                let wir = self.emit_worker_ssa_fn(w)?;
+                self.extra_fn_ir.push_str(&wir);
+            }
+            let pattr = self.effect_purity_llvm_attrs(f, &full_ssa, is_memo_u64);
+            let body = self.emit_full_ssa_body(f, &full_ssa)?;
+            (format!("{assume_prefix}{body}"), pattr)
+        };
 
         let dbg_loc = if self.debug_info {
             let sp_id = self.dbg_next_md;

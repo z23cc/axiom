@@ -3854,3 +3854,142 @@ fn count_rec(n: u64) -> u64 {
         "unexpected MCP axiom_infer_specs reply: {call_resp}"
     );
 }
+
+#[test]
+fn wave14_on_demand_metal_loop_auto_arena_soa_bind_dce_llvm_select() {
+    let tmp = std::env::temp_dir().join("axiom_wave14_test");
+    let _ = std::fs::create_dir_all(&tmp);
+
+    // 1. On-demand Metal/Foundation linking: pure-CPU LLVM binary must NOT link Metal/Foundation!
+    let cpu_src = r#"
+module wave14_cpu
+fn main() -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..100 { s +%= i; }
+    s
+}
+"#;
+    let cpu_mod = parse_module(cpu_src).expect("parse cpu_src");
+    let cpu_bin = tmp.join("cpu_only_llvm");
+    let built = compile_to_native(&cpu_mod, &BTreeSet::new(), &cpu_bin, false).expect("build cpu");
+    let out = std::process::Command::new(&built.bin_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("4950"));
+    #[cfg(target_os = "macos")]
+    {
+        let ot = std::process::Command::new("otool")
+            .args(["-L", &built.bin_path.to_string_lossy()])
+            .output()
+            .unwrap();
+        let libs = String::from_utf8_lossy(&ot.stdout);
+        assert!(
+            !libs.contains("Metal.framework") && !libs.contains("Foundation.framework"),
+            "pure-CPU LLVM binary should not link Metal/Foundation:\n{libs}"
+        );
+    }
+
+    // 2. Per-iteration Loop Auto-Arena: temp `Str.concat` loop gets wrapped in `arena { ... }`!
+    let loop_arena_src = r#"
+module wave14_loop_arena
+fn main() -> u64 {
+    let mut tot: u64 = 0;
+    for i in 0..2000 {
+        let s = Str.concat("abc_", "defghij");
+        tot +%= Str.len(s);
+    }
+    tot
+}
+"#;
+    let mut la_mod = parse_module(loop_arena_src).expect("parse loop_arena");
+    let promoted = axiom::opt::auto_arena::promote_non_escaping_arenas(&mut la_mod);
+    assert!(
+        promoted >= 1,
+        "expected per-iteration loop auto-arena promotion, got {promoted}"
+    );
+    let la_mod2 = parse_module(loop_arena_src).expect("parse loop_arena 2");
+    let (la_ir, _, _, _) = emit_llvm_ir(&la_mod2, &BTreeSet::new()).expect("emit loop_arena ir");
+    assert!(
+        la_ir.contains("@axiom_arena_enter") && la_ir.contains("@axiom_arena_exit"),
+        "expected @axiom_arena_enter/exit inside loop IR:\n{la_ir}"
+    );
+    let la_bin = tmp.join("loop_arena_llvm");
+    let la_built =
+        compile_to_native(&la_mod2, &BTreeSet::new(), &la_bin, false).expect("build loop_arena");
+    let la_out = std::process::Command::new(&la_built.bin_path)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&la_out.stdout).contains("22000"));
+
+    // 3. Auto-SoA DCE for local bindings (`let p = ps.get_unchecked(i); p.x + p.vx`):
+    // Only 2 live columns (`x`, `vx`) allocated out of 8 struct fields!
+    let soa_bind_src = r#"
+module wave14_soa_bind
+struct Particle {
+    x: f64, y: f64, z: f64,
+    vx: f64, vy: f64, vz: f64,
+    mass: f64, energy: f64,
+}
+fn main() -> u64 {
+    let mut ps = Vec<Particle>.with_capacity(128);
+    for i in 0..128 {
+        ps.push(Particle {
+            x: 1.5, y: 2.0, z: 3.0,
+            vx: 0.5, vy: 0.25, vz: 0.1,
+            mass: 9.0, energy: 7.0,
+        });
+    }
+    let mut sum: f64 = 0.0;
+    for i in 0..ps.len() {
+        let p = ps.get_unchecked(i);
+        sum = sum + (p.x + p.vx);
+    }
+    if sum > 255.99 && sum < 256.01 { 256 } else { 0 }
+}
+"#;
+    let soa_mod = parse_module(soa_bind_src).expect("parse soa_bind");
+    let (soa_ir, _, _, _) = emit_llvm_ir(&soa_mod, &BTreeSet::new()).expect("emit soa_bind ir");
+    let wc_calls = soa_ir.matches("call ptr @axiom_vec_with_capacity(").count();
+    assert_eq!(
+        wc_calls, 2,
+        "expected Auto-SoA DCE to keep only 2 live columns (x, vx), got {wc_calls}:\n{soa_ir}"
+    );
+    let soa_bin = tmp.join("soa_bind_llvm");
+    let soa_built =
+        compile_to_native(&soa_mod, &BTreeSet::new(), &soa_bin, false).expect("build soa_bind");
+    let soa_out = std::process::Command::new(&soa_built.bin_path)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&soa_out.stdout).contains("256"));
+
+    // 4. Branchless LLVM `select i1` in SSA-Direct `fused_iter_pipeline` (`filter().map().fold()`)
+    let fused_src = r#"
+module wave14_fused_select
+fn bench() -> u64 {
+    let mut v = Vec.with_capacity(1024);
+    for i in 0..1024 {
+        v.push((i * 5 + 1) & 1023);
+    }
+    v.filter(|x| x % 2 == 0)
+     .map(|x| x * 3 + 1)
+     .fold(0, |acc, y| acc +% y)
+}
+fn main() -> u64 { bench() }
+"#;
+    let fm = parse_module(fused_src).expect("parse fused_select");
+    let (f_ir, _, _, _) = emit_llvm_ir(&fm, &BTreeSet::new()).expect("emit fused_select ir");
+    assert!(
+        f_ir.contains(" = select i1 "),
+        "expected branchless LLVM `select i1` in SSA-Direct fused iterator:\n{f_ir}"
+    );
+    let mut fi = Interpreter::new(&fm, 0);
+    let expected = fi.call_fn("main", &mut []).unwrap();
+    let f_bin = tmp.join("fused_select_llvm");
+    let f_built =
+        compile_to_native(&fm, &BTreeSet::new(), &f_bin, false).expect("build fused_select");
+    let f_out = std::process::Command::new(&f_built.bin_path)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&f_out.stdout).contains(&expected.display()));
+}

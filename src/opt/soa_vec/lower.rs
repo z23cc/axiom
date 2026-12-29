@@ -14,9 +14,117 @@ pub(super) fn lower_soa_block(
     counter: &mut usize,
     lowered_count: &mut usize,
 ) {
-    let orig = std::mem::take(&mut blk.stmts);
+    let mut orig = std::mem::take(&mut blk.stmts);
     let mut out = Vec::with_capacity(orig.len());
-    for mut stmt in orig {
+    let mut stmt_idx = 0usize;
+    while stmt_idx < orig.len() {
+        // Case 0: Zero-materialization local SoA element binding (`let p = ps.get[_unchecked](i)` or `let p = ps[i]`)
+        // when `p` is immutable and only projected to leaf fields (`p.x`, `p.pos.x`) in the rest of this block!
+        let local_soa_bind = match &orig[stmt_idx] {
+            Stmt::Let {
+                mutable: false,
+                name,
+                value:
+                    Expr::MethodCall {
+                        receiver,
+                        method,
+                        args,
+                        ..
+                    },
+                span,
+                ..
+            } if matches!(method.as_str(), "get" | "get_unchecked") && args.len() == 1 => {
+                soa_vars.get(receiver.as_str()).cloned().map(|layout| {
+                    (
+                        name.clone(),
+                        receiver.clone(),
+                        args[0].expr.clone(),
+                        method.clone(),
+                        *span,
+                        layout,
+                    )
+                })
+            }
+            Stmt::Let {
+                mutable: false,
+                name,
+                value: Expr::TableIndex { table, key, .. },
+                span,
+                ..
+            } => soa_vars.get(table.as_str()).cloned().map(|layout| {
+                (
+                    name.clone(),
+                    table.clone(),
+                    (**key).clone(),
+                    "get".to_string(),
+                    *span,
+                    layout,
+                )
+            }),
+            _ => None,
+        };
+        if let Some((p_name, vname, mut idx_expr, get_method, s, layout)) = local_soa_bind {
+            let rem_stmts = &orig[stmt_idx + 1..];
+            let tail_ref = blk.tail.as_deref();
+            let leaf_only = rem_stmts
+                .iter()
+                .all(|rs| stmt_var_only_leaf_paths(rs, &p_name, &layout))
+                && tail_ref.is_none_or(|t| expr_var_only_leaf_paths(t, &p_name, &layout));
+            if leaf_only && !slice_mutates_soa_var(rem_stmts, tail_ref, &vname) {
+                let mut hoist = Vec::new();
+                lower_soa_expr(
+                    &mut idx_expr,
+                    all_structs,
+                    layouts,
+                    sigs,
+                    soa_vars,
+                    &mut hoist,
+                    counter,
+                    lowered_count,
+                );
+                out.extend(hoist);
+                *counter += 1;
+                let idx_var = format!("__soa_bind_i_{}", *counter);
+                out.push(Stmt::Let {
+                    mutable: false,
+                    name: idx_var.clone(),
+                    ty: Some(TypeExpr::U64),
+                    value: idx_expr,
+                    span: s,
+                });
+                for rs in &mut orig[stmt_idx + 1..] {
+                    replace_leaf_paths_stmt_with_method(
+                        rs,
+                        &p_name,
+                        &vname,
+                        &idx_var,
+                        &layout,
+                        &get_method,
+                    );
+                }
+                if let Some(t) = &mut blk.tail {
+                    replace_leaf_paths_expr_with_method(
+                        t,
+                        &p_name,
+                        &vname,
+                        &idx_var,
+                        &layout,
+                        &get_method,
+                    );
+                }
+                *lowered_count += 1;
+                stmt_idx += 1;
+                continue;
+            }
+        }
+        let mut stmt = std::mem::replace(
+            &mut orig[stmt_idx],
+            Stmt::ExprStmt {
+                expr: Expr::UnitLit(Span::default()),
+                span: Span::default(),
+            },
+        );
+        stmt_idx += 1;
         let mut hoist = Vec::new();
         match &mut stmt {
             Stmt::Let {

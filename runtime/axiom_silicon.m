@@ -15,21 +15,8 @@
 #include <stdio.h>
 #include <math.h>
 
-void axiom_parallel_fill_seq(uint64_t* col, uint64_t len, uint64_t start) {
-    if (len == 0 || col == NULL) return;
-    if (len < 65536) {
-        for (uint64_t i = 0; i < len; i++) col[i] = start + i;
-        return;
-    }
-    const size_t chunks = 16;
-    uint64_t chunk_sz = (len + chunks - 1) / chunks;
-    dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
-        uint64_t lo = (uint64_t)c * chunk_sz;
-        uint64_t hi = lo + chunk_sz;
-        if (hi > len) hi = len;
-        for (uint64_t i = lo; i < hi; i++) col[i] = start + i;
-    });
-}
+// Note: `axiom_parallel_fill_seq` lives in `axiom_core.c` (pure C GCD `dispatch_apply_f`)
+// so CPU-only binaries never pull in Metal.framework / Foundation.framework.
 
 static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;

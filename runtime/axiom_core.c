@@ -2291,9 +2291,9 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
 #include <sched.h>
 #include <stdatomic.h>
 
-// Lock-free Vyukov MPMC ring buffer fast-path (4096 slots, 128B cache-line isolated cursors)
-// with unbounded mutex-backed overflow deque when >4096 unread items accumulate.
-#define AX_CHAN_RING 4096u
+// Lock-free Vyukov MPMC ring buffer fast-path (512 slots = 8 KB L1D-resident, 128B cache-line
+// isolated cursors) with unbounded mutex-backed overflow deque when >512 unread items accumulate.
+#define AX_CHAN_RING 512u
 #define AX_CHAN_MASK (AX_CHAN_RING - 1u)
 
 typedef struct {
@@ -3191,6 +3191,37 @@ void axiom_spawn_wait_all(void) {
     }
 #endif
 }
+
+#ifdef __APPLE__
+typedef struct {
+    uint64_t* col;
+    uint64_t len;
+    uint64_t start;
+    uint64_t chunk_sz;
+} AxFillSeqCtx;
+
+static void ax_gcd_fill_seq_cb(void* raw, size_t c) {
+    AxFillSeqCtx* f = (AxFillSeqCtx*)raw;
+    uint64_t lo = (uint64_t)c * f->chunk_sz;
+    uint64_t hi = lo + f->chunk_sz;
+    if (hi > f->len) hi = f->len;
+    uint64_t* col = f->col;
+    uint64_t st = f->start;
+    for (uint64_t i = lo; i < hi; i++) col[i] = st + i;
+}
+
+void axiom_parallel_fill_seq(uint64_t* col, uint64_t len, uint64_t start) {
+    if (len == 0 || col == NULL) return;
+    if (len < 65536) {
+        for (uint64_t i = 0; i < len; i++) col[i] = start + i;
+        return;
+    }
+    const size_t chunks = 16;
+    uint64_t chunk_sz = (len + chunks - 1) / chunks;
+    AxFillSeqCtx fctx = { col, len, start, chunk_sz };
+    dispatch_apply_f(chunks, DISPATCH_APPLY_AUTO, &fctx, ax_gcd_fill_seq_cb);
+}
+#endif
 
 uint64_t axiom_ws_pool_workers(void) {
     ax_ws_ensure_init();
