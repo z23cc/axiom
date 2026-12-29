@@ -91,9 +91,9 @@ pub fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> Ge
 }
 
 /// The variables in scope, with `None` for an unknown type.
-type Env = BTreeMap<String, Option<TypeExpr>>;
+pub(crate) type Env = BTreeMap<String, Option<TypeExpr>>;
 
-fn lookup(env: &Env) -> impl Fn(&str) -> VarTy + '_ {
+pub(crate) fn lookup(env: &Env) -> impl Fn(&str) -> VarTy + '_ {
     |name| env.get(name).cloned()
 }
 
@@ -241,8 +241,9 @@ impl GenericMonomorphizer {
             } => {
                 self.rewrite_expr(start, env);
                 self.rewrite_expr(end, env);
+                let var_ty = self.types.range_ty(start, end, &lookup(env));
                 let mut env = env.clone();
-                env.insert(var.clone(), Some(TypeExpr::U64));
+                env.insert(var.clone(), Some(var_ty));
                 self.rewrite_block(body, &mut env);
             }
             Stmt::ForIn {

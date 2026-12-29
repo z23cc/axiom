@@ -229,7 +229,13 @@ pub(super) fn expr_will_hoist_temp(
                         .is_some()
             })
         }
-        Expr::MethodCallExpr { receiver, args, .. } => {
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            let recv_ty = infer_expr_type(receiver, None, var_types, soa_ret_vars, ip);
             let recv_hoist =
                 !matches!(
                     peel_transparent(receiver),
@@ -245,9 +251,10 @@ pub(super) fn expr_will_hoist_temp(
                     )
                     .is_some());
             recv_hoist
-                || args.iter().any(|arg| {
+                || args.iter().enumerate().any(|(idx, arg)| {
                     expr_will_hoist_temp(&arg.expr, var_types, borrowed_vars, soa_ret_vars, ip)
                         || (arg.mode != ParamMode::Take
+                            && !is_container_store_arg(recv_ty.as_ref(), method, idx, ip)
                             && infer_owned_ctor(
                                 &arg.expr,
                                 None,
@@ -275,7 +282,7 @@ pub(super) fn expr_will_hoist_temp(
                 }
                 let is_take = arg.mode == ParamMode::Take
                     || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false))
-                    || is_container_store_arg(receiver, method, idx, var_types, ip);
+                    || is_container_store_arg(var_types.get(receiver), method, idx, ip);
                 !is_take
                     && infer_owned_ctor(&arg.expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
                         .is_some()
@@ -704,6 +711,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                 inserted,
                 moves_tracked,
             );
+            let recv_ty = infer_expr_type(receiver, None, var_types, soa_ret_vars, ip);
             let mut hoisted_recv_var: Option<String> = None;
             if !matches!(
                 peel_transparent(receiver),
@@ -739,7 +747,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                     }
                 }
             }
-            for arg in args.iter_mut() {
+            for (idx, arg) in args.iter_mut().enumerate() {
                 hoist_owned_temps_in_expr(
                     &mut arg.expr,
                     in_arena,
@@ -757,7 +765,8 @@ pub(super) fn hoist_owned_temps_in_expr(
                     inserted,
                     moves_tracked,
                 );
-                if arg.mode != ParamMode::Take {
+                let is_container_store = is_container_store_arg(recv_ty.as_ref(), method, idx, ip);
+                if arg.mode != ParamMode::Take && !is_container_store {
                     if let Some((ty, kind, prov)) = infer_owned_ctor(
                         &arg.expr,
                         None,
@@ -814,7 +823,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                     || takes
                         .as_ref()
                         .is_some_and(|tv| tv.get(idx).copied().unwrap_or(false))
-                    || is_container_store_arg(receiver, method, idx, var_types, ip);
+                    || is_container_store_arg(var_types.get(receiver), method, idx, ip);
                 let will_hoist =
                     expr_will_hoist_temp(&arg.expr, var_types, borrowed_vars, soa_ret_vars, ip)
                         || (!is_take
@@ -854,7 +863,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                     moves_tracked,
                 );
                 let is_container_store =
-                    is_container_store_arg(receiver, method, idx, var_types, ip);
+                    is_container_store_arg(var_types.get(receiver), method, idx, ip);
                 let is_take = arg.mode == ParamMode::Take
                     || takes
                         .as_ref()

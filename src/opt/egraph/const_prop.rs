@@ -555,6 +555,12 @@ fn collect_all_var_refs_expr(e: &Expr, out: &mut BTreeSet<String>) {
                 collect_all_var_refs_expr(&a.expr, out);
             }
         }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            collect_all_var_refs_expr(receiver, out);
+            for a in args {
+                collect_all_var_refs_expr(&a.expr, out);
+            }
+        }
         Expr::Match {
             scrutinee, arms, ..
         } => {

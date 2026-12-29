@@ -1,0 +1,283 @@
+//! Every engine goes through a loop the same number of times, with the same values.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+use engines::ENGINES;
+use support::cli;
+
+fn runs(source: &str, value: &str) {
+    engines::runs(&format!("module m\n{source}"), ENGINES, value);
+}
+
+#[test]
+fn a_range_can_start_or_end_below_zero() {
+    for (body, value) in [
+        ("let mut n = 0; for i in -2..2 { n = n + 1; } n", "4"),
+        ("let mut s: i64 = 0; for i in -3..2 { s = s + i; } s", "-5"),
+        // One of the bounds is enough. The other one has to become `i64` as well.
+        ("let mut n = 0; for i in lo..2 { n = n + 1; } n", "4"),
+        ("let mut n = 0; for i in lo..three { n = n + 1; } n", "5"),
+        (
+            "let v = [7, 8, 9]; let mut n = 0; for i in -1..v.len() { n = n + 1; } n",
+            "4",
+        ),
+        // No rounds, not `u64.MAX` ones.
+        ("let mut s: i64 = 9; for i in 0..lo { s = s + i; } s", "9"),
+        ("let mut n = 9; for i in -1..-4 { n = n + 1; } n", "9"),
+        // The variable is an `i64`.
+        (
+            "let mut n = 0; for i in lo..2 { if i < 0 { n = n + 1; } } n",
+            "2",
+        ),
+        (
+            "let mut s: i64 = 0; for i in -7..0 { s = s * 2 + i / 2; } s",
+            "-342",
+        ),
+        ("for i in -4..three { if i * i == 4 { return i; } } 9", "-2"),
+        // The bounds are read once, before the variable hides `n`.
+        (
+            "let mut n: i64 = 2; let mut c: i64 = 0; for n in lo..n { c = c * 10 + n; } c * 10 + n",
+            "-20988",
+        ),
+        (
+            "let mut e: i64 = 1; let mut c = 0; for i in lo..e { e = 5; c = c + 1; } c",
+            "3",
+        ),
+        (
+            "let mut s: i64 = 0; for i in lo..1 { for j in i..2 { s = s + j; } } s",
+            "-1",
+        ),
+        (
+            "let c: Channel<i64> = Channel.new();
+             par_for i in lo..2 { c.send(i * i); }
+             let mut s: i64 = 0; for i in 0..4 { s = s + c.recv(); } s * 10 + c.len()",
+            "60",
+        ),
+        (
+            "let c: Channel<i64> = Channel.new();
+             spawn { let mut s: i64 = 0; for i in lo..2 { s = s + i; } c.send(s); }
+             c.recv()",
+            "-2",
+        ),
+        (
+            "let mut s: i64 = 0; for i in p.lo..p.hi { s = s + same(i); } s",
+            "-5",
+        ),
+        ("times(1.5, -2) + times(1, lo)", "10"),
+        (
+            "let mut s: i64 = 10; par_for i in -300..500 reduce(+: s) { s = s + i; } s",
+            "79610",
+        ),
+        (
+            "let mut s: i64 = 0;
+             for i in -5..5 { if i == lo { continue; } if i == 3 { break; } s = s + i * 10 + 1; }
+             s",
+            "-93",
+        ),
+        (
+            "let mut s: i64 = 0;
+             for i in -7..9 {
+                 for j in -7..0 { if j == i { continue; } if j > i { break; } s = s + j - i * 100; }
+             }
+             s",
+            "-19964",
+        ),
+        // The size of the vector is known before the loop.
+        (
+            "let mut v = Vec.with_capacity(9);
+             for i in 0..lo { v.push(1); } for i in lo..three { v.push(1); }
+             let n: i64 = v.len(); n",
+            "5",
+        ),
+    ] {
+        runs(
+            &format!(
+                "struct P {{ lo: i64, hi: u64 }}
+                 fn same<T>(x: T) -> T {{ x }}
+                 fn times<T>(x: T, a: i64) -> i64 {{ let mut n: i64 = 0; for i in a..3 {{ n = n + 1; }} n }}
+                 fn f(lo: i64, three: u64, p: P) -> i64 {{ {body} }}
+                 fn main() -> i64 {{ f(-2, 3, P {{ lo: -3, hi: 2 }}) }}"
+            ),
+            value,
+        );
+    }
+}
+
+#[test]
+fn a_negative_index_from_a_range_is_out_of_bounds() {
+    let source = "module m
+        fn main() -> u64 {
+            let v = [7, 8, 9]; let mut s = 0;
+            for i in -1..v.len() { s = s + v[i]; }
+            s
+        }";
+    let dir = std::env::temp_dir().join(format!("axiom-loops-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("main.ax"), source).unwrap();
+    for args in ENGINES {
+        let mut axiom = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
+        let axiom = axiom.current_dir(&dir).args([args[0], "main.ax"]);
+        let out = axiom.args(&args[1..]).output().unwrap();
+        // The native programs have another exit code than the interpreter.
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_signed_range_does_not_give_a_u64() {
+    let range = |start: &str| {
+        format!("module m\nfn main() -> u64 {{ let mut s: u64 = 0; for i in {start}..3 {{ s = i; }} s }}")
+    };
+    engines::refused(&range("-1"), "TYPE_MISMATCH");
+    cli(&range("1"), &["check"], 0);
+}
+
+/// A call can be made once before the loop, unless a round changes what the function reads.
+#[test]
+fn a_call_in_a_loop_sees_what_the_loop_changes() {
+    for (body, value) in [
+        ("p.v.push(i); s = s * 10 + size(p.v);", "234"),
+        ("grow(mut p.v, i); s = s * 10 + size(p.v);", "234"),
+        (
+            "let w = [p.v.pop(), 1]; s = s * 10 + size(p.v) + w.len() - 2; p.v.push(i); p.v.push(i);",
+            "12",
+        ),
+        // A channel changes without `mut`.
+        ("let x = pull(c); s = s * 10 + pending(c);", "210"),
+    ] {
+        runs(
+            &format!(
+                "struct P {{ v: Vec<u64> }}
+                 fn size(v: Vec<u64>) -> u64 {{ v.len() }}
+                 fn grow(mut v: Vec<u64>, x: u64) -> unit {{ v.push(x); }}
+                 fn pull(c: Channel<u64>) -> u64 {{ c.recv() }}
+                 fn pending(c: Channel<u64>) -> u64 {{ c.len() }}
+                 fn main() -> u64 {{
+                     let mut p = P {{ v: [7] }};
+                     let c: Channel<u64> = Channel.new(); for i in 0..3 {{ c.send(i); }}
+                     let mut s: u64 = 0;
+                     for i in 0..3 {{ {body} }}
+                     s
+                 }}"
+            ),
+            value,
+        );
+    }
+}
+
+/// `at(v, k)` is out of bounds.
+#[test]
+fn a_call_that_a_loop_does_not_reach_is_not_made() {
+    for (body, value) in [
+        (
+            "let ok = k < v.len() && at(v, k) > 0; if ok { s = 100; } s = s + i;",
+            "8",
+        ),
+        (
+            "let a = if i == v[0] { return 55; } else { i }; s = s + a + at(v, k);",
+            "55",
+        ),
+    ] {
+        runs(
+            &format!(
+                "fn at(v: Vec<u64>, k: u64) -> u64 {{ v[k] }}
+                 fn f(v: Vec<u64>, k: u64) -> u64 {{
+                     let mut s: u64 = 5; for i in 0..v.len() {{ {body} }} s
+                 }}
+                 fn main() -> u64 {{ f([0, 3, 9], 7) }}"
+            ),
+            value,
+        );
+    }
+}
+
+/// `p` can only have the register of the next `p` when nothing reads it any more.
+#[test]
+fn a_loop_variable_can_be_read_after_its_next_value_is_made() {
+    for (body, value) in [
+        // The inner loop starts at the old value.
+        (
+            "while p < b { let mut q = p; p = p + 1; while q < 5 { s = s + q; q = q + 1; } } s",
+            "26",
+        ),
+        (
+            "while p < b {
+                 let i = p; p = p + 1; let mut q = 0; let mut r = i;
+                 while q < 3 { r = r + q; q = q + 1; }
+                 s = s * 10 + r;
+             } s",
+            "456",
+        ),
+        ("while p < b { let i = p; p = p + 1; if i == 3 { return i; } } 9", "3"),
+        (
+            "while p < b { s = s + o * 10; o = p; p = p + 1; } s * 100 + o",
+            "3003",
+        ),
+        ("while p < b { let i = o; o = p; p = i + 2; s = s + 1; } s * 100 + o", "303"),
+        // The next value lives on after the loop.
+        (
+            "while p < b { p = p + 1; if p == 3 { let z = b * 5; let w = z * b + 7; return p * w + z; } } 9",
+            "281",
+        ),
+    ] {
+        runs(
+            &format!(
+                "fn f(a: u64, b: u64) -> u64 {{ let mut p = a; let mut o = 0; let mut s = 0; {body} }}
+                 fn main() -> u64 {{ f(1, 4) }}"
+            ),
+            value,
+        );
+    }
+    runs(
+        "fn f(a: f64, b: f64) -> f64 {
+             let mut p = a; let mut s = 0.0;
+             while p < b { let mut q = p; p = p + 1.0; while q < 5.0 { s = s + q; q = q + 1.0; } }
+             s
+         }
+         fn main() -> u64 { if f(1.0, 4.0) == 26.0 { 1 } else { 0 } }",
+        "1",
+    );
+}
+
+/// The JIT keeps some of the variables on the stack, and a call leaves it fewer registers.
+#[test]
+fn a_loop_can_change_more_variables_than_there_are_registers() {
+    for count in [9, 12, 18] {
+        for calls in [false, true] {
+            let each = |code: &dyn Fn(usize) -> String| (0..count).map(code).collect::<String>();
+            let make = each(&|i| format!("let mut a{i} = n + {i}; "));
+            let step = each(&|i| match i {
+                0 => String::new(),
+                _ => format!("a{i} = a{i} + a{} * 3; ", i - 1),
+            });
+            let call = if calls { "a0 = deep(2, a0); " } else { "" };
+            let sum = each(&|i| format!(" + a{i}"));
+
+            let mut a: Vec<u64> = (0..count as u64).map(|i| 5 + i).collect();
+            for p in 0..5 {
+                a[0] += (p + 1..=5).sum::<u64>();
+                for i in 1..count {
+                    a[i] += a[i - 1] * 3;
+                }
+                a[0] += if calls { 4 } else { 0 };
+            }
+            runs(
+                &format!(
+                    "fn deep(n: u64, k: u64) -> u64 {{ if n == 0 {{ k }} else {{ deep(n - 1, k + 1) + 1 }} }}
+                     fn many(n: u64) -> u64 {{
+                         {make} let mut p = 0;
+                         while p < n {{
+                             let mut q = p; p = p + 1;
+                             while q < n {{ q = q + 1; a0 = a0 + q; }}
+                             {step} {call}
+                         }}
+                         0{sum}
+                     }}
+                     fn main() -> u64 {{ many(5) }}"
+                ),
+                &a.iter().sum::<u64>().to_string(),
+            );
+        }
+    }
+}

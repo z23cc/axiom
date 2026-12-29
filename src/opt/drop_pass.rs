@@ -58,6 +58,15 @@ pub(super) fn peel_transparent(e: &Expr) -> &Expr {
     e.transparent()
 }
 
+/// The variable that `e` is a field of.
+pub(super) fn projection_root(e: &Expr) -> Option<&String> {
+    match peel_transparent(e) {
+        Expr::FieldAccess { expr, .. } => projection_root(expr),
+        Expr::Var(name, _) => Some(name),
+        _ => None,
+    }
+}
+
 pub(super) fn resolve_alias_map<'a>(
     mut ty: &'a TypeExpr,
     aliases: &'a BTreeMap<String, TypeExpr>,

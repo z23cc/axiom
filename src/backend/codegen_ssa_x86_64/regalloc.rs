@@ -192,37 +192,12 @@ pub(super) fn allocate_x86_regs<'a>(
         }
     }
 
-    let mut phi_coalesce_target: HashMap<ValueId, ValueId> = HashMap::new();
-    for (_pre, header, lbody) in &loops {
-        for phi in &ssa.blocks[*header].phis {
-            for &(pred, src_v) in &phi.incoming {
-                if lbody.contains(&pred) && src_v != phi.id && !is_const(src_v) {
-                    if let Some(&(src_def_pos, _)) = intervals.get(&src_v) {
-                        let used_after = lbody.iter().any(|&lb| {
-                            let bs = block_start.get(&lb).copied().unwrap_or(0);
-                            let be = block_end.get(&lb).copied().unwrap_or(bs);
-                            let in_inst =
-                                ssa.blocks[lb].insts.iter().enumerate().any(|(ii, inst)| {
-                                    let ipos = bs + 1 + ii;
-                                    ipos > src_def_pos && inst.op.operands().contains(&phi.id)
-                                });
-                            let in_term = be > src_def_pos
-                                && match ssa.blocks[lb].term {
-                                    Terminator::Branch { cond, .. } => cond == phi.id,
-                                    Terminator::Return(Some(rv)) => rv == phi.id,
-                                    _ => false,
-                                };
-                            in_inst || in_term
-                        });
-                        let cross_phi_read = ssa.blocks[*header].phis.iter().any(|op| {
-                            op.id != phi.id
-                                && op.incoming.iter().any(|&(p, v)| p == pred && v == phi.id)
-                        });
-                        if !used_after && !cross_phi_read {
-                            phi_coalesce_target.insert(src_v, phi.id);
-                        }
-                    }
-                }
+    let phi_coalesce_target = ssa.in_place_updates(&loops, &fused_cmps);
+    for (next, phi) in &phi_coalesce_target {
+        // `next` can live on after the loop. The register is not free before that.
+        if let Some(&(_, end)) = intervals.get(next) {
+            if let Some(iv) = intervals.get_mut(phi) {
+                iv.1 = iv.1.max(end);
             }
         }
     }

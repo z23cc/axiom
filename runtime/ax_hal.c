@@ -217,7 +217,7 @@ static const char* ax_virt_net_lookup(AxVirtualHalState* st, uint64_t port, cons
         return "";
     }
     size_t n = strlen(found);
-    char* copy = ax_alloc_str_buf(n + 1);
+    char* copy = ax_alloc_str_buf(n);
     if (copy) memcpy(copy, found, n + 1);
     pthread_mutex_unlock(&g_ax_hal_mu);
     return copy ? copy : "";
@@ -250,7 +250,7 @@ static const char* ax_virt_fs_read_text(void* ctx, const char* path) {
         return "";
     }
     size_t n = strlen(found);
-    char* copy = ax_alloc_str_buf(n + 1);
+    char* copy = ax_alloc_str_buf(n);
     if (copy) {
         memcpy(copy, found, n + 1);
     }

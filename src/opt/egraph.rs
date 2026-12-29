@@ -6,6 +6,8 @@
 //! into single zero-copy Metal compute kernels (`map_gpu` fusion + `map_reduce_sum_gpu`).
 
 use crate::ast::*;
+use crate::verify::check::parse_channel_elem_ty;
+use crate::verify::effects::root_var;
 use crate::z3_pool;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1001,7 +1003,12 @@ fn collect_pure_scalar_fns(m: &Module) -> BTreeMap<String, TypeExpr> {
                     f.ret_ty,
                     TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64 | TypeExpr::Bool
                 )
-                && f.params.iter().all(|p| p.mode == ParamMode::Read)
+                && f.params.iter().all(|p| {
+                    // A channel changes without `mut`: every holder may send and receive.
+                    let is_channel =
+                        matches!(&p.ty, TypeExpr::Named(n) if parse_channel_elem_ty(n).is_some());
+                    p.mode == ParamMode::Read && !is_channel
+                })
             {
                 pure.insert(f.name.clone(), f.ret_ty.clone());
             }
@@ -1105,8 +1112,24 @@ fn collect_loop_mutated_vars(blk: &Block, mutated: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_args_mutated_vars(args: &[CallArg], mutated: &mut BTreeSet<String>) {
+    for a in args {
+        if a.mode != ParamMode::Read {
+            mutated.extend(root_var(&a.expr).map(String::from));
+        }
+        collect_expr_mutated_vars(&a.expr, mutated);
+    }
+}
+
 fn collect_expr_mutated_vars(e: &Expr, mutated: &mut BTreeSet<String>) {
     match e {
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::UnitLit(_)
+        | Expr::Var(..)
+        | Expr::Hole { .. } => {}
         Expr::MethodCall {
             receiver,
             method,
@@ -1116,34 +1139,58 @@ fn collect_expr_mutated_vars(e: &Expr, mutated: &mut BTreeSet<String>) {
             if !is_readonly_method(method) {
                 mutated.insert(receiver.clone());
             }
-            for a in args {
-                if a.mode != ParamMode::Read {
-                    if let Expr::Var(v, _) = &a.expr {
-                        mutated.insert(v.clone());
-                    }
-                }
-                collect_expr_mutated_vars(&a.expr, mutated);
-            }
+            collect_args_mutated_vars(args, mutated);
         }
-        Expr::Call { args, .. } => {
-            for a in args {
-                if a.mode != ParamMode::Read {
-                    if let Expr::Var(v, _) = &a.expr {
-                        mutated.insert(v.clone());
-                    }
-                }
-                collect_expr_mutated_vars(&a.expr, mutated);
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            if !is_readonly_method(method) {
+                mutated.extend(root_var(receiver).map(String::from));
             }
+            collect_expr_mutated_vars(receiver, mutated);
+            collect_args_mutated_vars(args, mutated);
         }
+        Expr::Call { args, .. } => collect_args_mutated_vars(args, mutated),
         Expr::Binary { lhs, rhs, .. } => {
             collect_expr_mutated_vars(lhs, mutated);
             collect_expr_mutated_vars(rhs, mutated);
         }
-        Expr::Unary { expr, .. }
+        Expr::Old(expr, _)
+        | Expr::Unary { expr, .. }
         | Expr::FieldAccess { expr, .. }
+        | Expr::TableIndex { key: expr, .. }
         | Expr::Try { expr, .. }
         | Expr::Declassify { expr, .. }
-        | Expr::Sanitize { expr, .. } => collect_expr_mutated_vars(expr, mutated),
+        | Expr::Sanitize { expr, .. }
+        | Expr::Comptime { expr, .. }
+        | Expr::Closure { body: expr, .. } => collect_expr_mutated_vars(expr, mutated),
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            for (_, value) in fields {
+                collect_expr_mutated_vars(value, mutated);
+            }
+        }
+        Expr::VecLit { elems, .. } => {
+            for elem in elems {
+                collect_expr_mutated_vars(elem, mutated);
+            }
+        }
+        Expr::FormatStr { parts, .. } => {
+            for part in parts {
+                if let FormatPart::Expr(expr) = part {
+                    collect_expr_mutated_vars(expr, mutated);
+                }
+            }
+        }
+        Expr::TierRpc { body, .. } => collect_loop_mutated_vars(body, mutated),
+        Expr::Handle { body, arms, .. } => {
+            collect_expr_mutated_vars(body, mutated);
+            for arm in arms {
+                collect_expr_mutated_vars(&arm.body, mutated);
+            }
+        }
         Expr::IfExpr {
             cond,
             then_blk,
@@ -1165,7 +1212,6 @@ fn collect_expr_mutated_vars(e: &Expr, mutated: &mut BTreeSet<String>) {
                 collect_expr_mutated_vars(&arm.body, mutated);
             }
         }
-        _ => {}
     }
 }
 
@@ -1197,14 +1243,23 @@ fn expr_is_pure_loop_invariant(
     }
 }
 
+/// Walks `e` in evaluation order. Returns false at the first part that may be skipped or may
+/// leave the loop: a call after it does not always run, and hoisted it could trap for nothing.
 fn hoist_pure_calls_in_expr(
     e: &mut Expr,
     mutated: &BTreeSet<String>,
     pure_fns: &BTreeMap<String, TypeExpr>,
     hoisted: &mut Vec<Stmt>,
     counter: &mut usize,
-) {
+) -> bool {
+    let mut walk = |e: &mut Expr| hoist_pure_calls_in_expr(e, mutated, pure_fns, hoisted, counter);
     match e {
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::UnitLit(_)
+        | Expr::Var(..) => true,
         Expr::Call { callee, args, span } => {
             if let Some(rty) = pure_fns.get(callee).cloned() {
                 if args.iter().all(|a| {
@@ -1222,26 +1277,31 @@ fn hoist_pure_calls_in_expr(
                         value: call_expr,
                         span: s,
                     });
-                    return;
+                    return true;
                 }
             }
-            for a in args {
-                hoist_pure_calls_in_expr(&mut a.expr, mutated, pure_fns, hoisted, counter);
-            }
+            args.iter_mut().all(|a| walk(&mut a.expr))
         }
-        Expr::Binary { lhs, rhs, .. } => {
-            hoist_pure_calls_in_expr(lhs, mutated, pure_fns, hoisted, counter);
-            hoist_pure_calls_in_expr(rhs, mutated, pure_fns, hoisted, counter);
+        Expr::Binary {
+            op: BinOp::And | BinOp::Or,
+            lhs,
+            ..
+        } => {
+            walk(lhs);
+            false
         }
-        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
-            hoist_pure_calls_in_expr(expr, mutated, pure_fns, hoisted, counter);
+        Expr::Binary { lhs, rhs, .. } => walk(lhs) && walk(rhs),
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::TableIndex { key: expr, .. } => walk(expr),
+        Expr::MethodCall { args, .. } => args.iter_mut().all(|a| walk(&mut a.expr)),
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            walk(receiver) && args.iter_mut().all(|a| walk(&mut a.expr))
         }
-        Expr::MethodCall { args, .. } => {
-            for a in args {
-                hoist_pure_calls_in_expr(&mut a.expr, mutated, pure_fns, hoisted, counter);
-            }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            fields.iter_mut().all(|(_, value)| walk(value))
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1267,21 +1327,25 @@ fn hoist_pure_calls_in_block(
                 mutated.insert(var.clone());
                 collect_loop_mutated_vars(body, &mut mutated);
                 let mut hoisted = Vec::new();
+                let mut walk = |e: &mut Expr| {
+                    hoist_pure_calls_in_expr(e, &mutated, pure_fns, &mut hoisted, counter)
+                };
                 // Only hoist from unconditional prefix statements before any early exit / branch.
                 for bs in &mut body.stmts {
-                    match bs {
+                    let next_always_runs = match bs {
+                        Stmt::Assign {
+                            target:
+                                LValue::Index { index: at, .. } | LValue::TableField { key: at, .. },
+                            value,
+                            ..
+                        } => walk(at) && walk(value),
                         Stmt::Let { value, .. }
                         | Stmt::Assign { value, .. }
-                        | Stmt::ExprStmt { expr: value, .. } => {
-                            hoist_pure_calls_in_expr(
-                                value,
-                                &mutated,
-                                pure_fns,
-                                &mut hoisted,
-                                counter,
-                            );
-                        }
-                        _ => break,
+                        | Stmt::ExprStmt { expr: value, .. } => walk(value),
+                        _ => false,
+                    };
+                    if !next_always_runs {
+                        break;
                     }
                 }
                 if !hoisted.is_empty() {

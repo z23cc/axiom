@@ -221,6 +221,14 @@ pub(super) fn process_block(
                     == Provenance::Borrowed
                 {
                     borrowed_vars.insert(bname.clone());
+                    // `for x in f().v` reads the vector after this statement, so the temporary
+                    // that owns it has to live as long as the variable.
+                    if inferred_ty.is_none_or(|t| ip.kind_from_type(&t).is_some()) {
+                        let owner = projection_root(value);
+                        if let Some(i) = stmt_temps.iter().position(|(t, _)| Some(t) == owner) {
+                            local_owned.push(stmt_temps.remove(i));
+                        }
+                    }
                 }
                 out.push(stmt);
                 if let Some((flag, fsp)) = alloc_flag_for {

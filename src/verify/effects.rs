@@ -39,7 +39,7 @@ impl MethodEffects {
 }
 
 /// The variable that owns the place `e` denotes.
-fn root_var(e: &Expr) -> Option<&str> {
+pub(crate) fn root_var(e: &Expr) -> Option<&str> {
     match e {
         Expr::Var(name, _) => Some(name),
         Expr::FieldAccess { expr, .. } => root_var(expr),
@@ -353,15 +353,18 @@ impl EffectScan<'_> {
     }
 }
 
+/// The node that code reaches when it starts a task.
+const SPAWN: &str = "spawn";
+
 /// Static call graph across top-level functions and `impl` methods, used to detect indirect
 /// (mutual) recursion that single-function `decreases` proofs cannot verify modularly.
 #[derive(Debug, Default)]
-pub(super) struct CallGraph {
+pub(crate) struct CallGraph {
     edges: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl CallGraph {
-    pub(super) fn build(m: &Module) -> Self {
+    pub(crate) fn build(m: &Module) -> Self {
         let mut graph = Self::default();
         for item in &m.items {
             match item {
@@ -391,6 +394,25 @@ impl CallGraph {
         self.can_reach(&format!("method:{method}"), &format!("fn:{target_fn}"))
     }
 
+    /// The calls that send a message or start a task, also through other functions: what is
+    /// allocated for them can be in use after they return.
+    pub(crate) fn calls_that_share_memory(&self) -> BTreeSet<String> {
+        let mut callers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (caller, callees) in &self.edges {
+            for callee in callees {
+                callers.entry(callee).or_default().push(caller);
+            }
+        }
+        let mut found = BTreeSet::new();
+        let mut stack = vec![SPAWN, "method:send"];
+        while let Some(node) = stack.pop() {
+            if found.insert(node.to_string()) {
+                stack.extend(callers.get(node).into_iter().flatten());
+            }
+        }
+        found
+    }
+
     fn can_reach(&self, start: &str, target: &str) -> bool {
         let mut seen = BTreeSet::new();
         let mut stack = vec![start];
@@ -411,7 +433,7 @@ impl CallGraph {
     }
 }
 
-fn collect_block_calls(block: &Block, out: &mut BTreeSet<String>) {
+pub(crate) fn collect_block_calls(block: &Block, out: &mut BTreeSet<String>) {
     for stmt in &block.stmts {
         collect_stmt_calls(stmt, out);
     }
@@ -469,7 +491,9 @@ fn collect_stmt_calls(stmt: &Stmt, out: &mut BTreeSet<String>) {
             collect_expr_calls(iter, out);
             collect_block_calls(body, out);
         }
-        Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+        Stmt::Parallel { body, .. } | Stmt::Arena { body, .. } => collect_block_calls(body, out),
+        Stmt::Spawn { body, .. } => {
+            out.insert(SPAWN.into());
             collect_block_calls(body, out);
         }
         Stmt::Break(_) | Stmt::Continue(_) => {}

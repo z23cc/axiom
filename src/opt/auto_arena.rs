@@ -3,11 +3,13 @@
 //! Uses Axiom's static MVS ownership boundaries to identify helper functions whose local
 //! `Vec` / `Map` / `StrBuf` allocations provably never escape the function scope (scalar return,
 //! no `mut` params, no `take` escapes, no allocations inside loops, no recursion, no `Mem`/`Arena`
-//! instrumentation). Wraps qualifying functions automatically in an implicit `arena { ... }`
+//! instrumentation, and nothing sent, spawned or stored in a table by the function or its
+//! callees). Wraps qualifying functions automatically in an implicit `arena { ... }`
 //! scope so repeated scratch allocations run in O(1) bump-pointer time with ZERO `malloc`/`free`
 //! churn and ZERO user annotations.
 
 use crate::ast::*;
+use crate::verify::effects::{collect_block_calls, root_var, CallGraph};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Automatically promote provably non-escaping local container functions AND non-escaping loop
@@ -28,10 +30,23 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
         }
     }
 
+    let tables: BTreeSet<String> = m
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Table(t) => Some(t.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let sharing = CallGraph::build(m).calls_that_share_memory();
     let mut promoted = 0usize;
     for item in &mut m.items {
         if let Item::Fn(f) = item {
-            if should_auto_arena(f, &called_in_loop) {
+            // `uses` names the tables of the called functions, too.
+            if should_auto_arena(f, &called_in_loop)
+                && !f.uses.iter().any(|u| tables.contains(u))
+                && !shares_memory(&f.body, &sharing)
+            {
                 wrap_fn_in_auto_arena(f);
                 promoted += 1;
             } else if f.tier != Tier::Gpu
@@ -44,11 +59,19 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
                 for p in &f.params {
                     outer_tys.insert(p.name.clone(), Some(p.ty.clone()));
                 }
-                promoted += promote_loop_arenas_in_block(&mut f.body, &mut outer_tys);
+                promoted += promote_loop_arenas_in_block(&mut f.body, &mut outer_tys, &sharing);
             }
         }
     }
     promoted
+}
+
+/// An arena also holds what the called functions allocate, so no part of it may give memory to a
+/// message or a task.
+fn shares_memory(blk: &Block, sharing: &BTreeSet<String>) -> bool {
+    let mut calls = BTreeSet::new();
+    collect_block_calls(blk, &mut calls);
+    !calls.is_disjoint(sharing)
 }
 
 fn module_observes_mem_counters(m: &Module) -> bool {
@@ -573,6 +596,13 @@ fn is_str_alloc_call(receiver: &str, method: &str) -> bool {
     receiver == "Str" && matches!(method, "concat" | "slice" | "trim" | "replace")
 }
 
+fn is_read_only_query(method: &str) -> bool {
+    matches!(
+        method,
+        "len" | "get" | "get_unchecked" | "has" | "sum" | "is_empty" | "as_str"
+    )
+}
+
 #[derive(Default)]
 struct LoopIterScan {
     disqualified: bool,
@@ -708,15 +738,12 @@ fn scan_loop_iter_expr(
             }
             // If calling a method on an outer variable, only allow read-only queries so no
             // arena-allocated pointer can be stored inside an outer container!
-            if outer_tys.contains_key(receiver) && !locals.contains(receiver) {
-                let read_only = matches!(
-                    method.as_str(),
-                    "len" | "get" | "get_unchecked" | "has" | "sum" | "is_empty" | "as_str"
-                );
-                if !read_only {
-                    scan.disqualified = true;
-                    return;
-                }
+            if outer_tys.contains_key(receiver)
+                && !locals.contains(receiver)
+                && !is_read_only_query(method)
+            {
+                scan.disqualified = true;
+                return;
             }
             let sb_push = method == "push_str" && args.len() == 1;
             for a in args {
@@ -740,7 +767,18 @@ fn scan_loop_iter_expr(
                 scan_loop_iter_expr(&a.expr, outer_tys, locals, false, scan);
             }
         }
-        Expr::MethodCallExpr { receiver, args, .. } => {
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            // The same for a part of an outer variable, like `p.names.push(..)`.
+            let is_local = root_var(receiver).is_some_and(|v| locals.contains(v));
+            if !is_local && !is_read_only_query(method) {
+                scan.disqualified = true;
+                return;
+            }
             scan_loop_iter_expr(receiver, outer_tys, locals, false, scan);
             for a in args {
                 if a.mode != ParamMode::Read {
@@ -804,6 +842,7 @@ fn scan_loop_iter_expr(
 fn promote_loop_arenas_in_block(
     blk: &mut Block,
     outer_tys: &mut BTreeMap<String, Option<TypeExpr>>,
+    sharing: &BTreeSet<String>,
 ) -> usize {
     let mut promoted = 0usize;
     for stmt in &mut blk.stmts {
@@ -818,10 +857,10 @@ fn promote_loop_arenas_in_block(
                 then_blk, else_blk, ..
             } => {
                 let mut t_tys = outer_tys.clone();
-                promoted += promote_loop_arenas_in_block(then_blk, &mut t_tys);
+                promoted += promote_loop_arenas_in_block(then_blk, &mut t_tys, sharing);
                 if let Some(eb) = else_blk {
                     let mut e_tys = outer_tys.clone();
-                    promoted += promote_loop_arenas_in_block(eb, &mut e_tys);
+                    promoted += promote_loop_arenas_in_block(eb, &mut e_tys, sharing);
                 }
             }
             Stmt::ForRange {
@@ -829,12 +868,16 @@ fn promote_loop_arenas_in_block(
             } => {
                 let mut inner_tys = outer_tys.clone();
                 inner_tys.insert(var.clone(), Some(TypeExpr::U64));
-                promoted += promote_loop_arenas_in_block(body, &mut inner_tys);
+                promoted += promote_loop_arenas_in_block(body, &mut inner_tys, sharing);
                 let mut locals = BTreeSet::new();
                 locals.insert(var.clone());
                 let mut scan = LoopIterScan::default();
                 scan_loop_iter_block(body, &inner_tys, &mut locals, &mut scan);
-                if !scan.disqualified && scan.has_heap_alloc && body.tail.is_none() {
+                if !scan.disqualified
+                    && scan.has_heap_alloc
+                    && body.tail.is_none()
+                    && !shares_memory(body, sharing)
+                {
                     let orig = std::mem::take(&mut body.stmts);
                     let sp = *span;
                     body.stmts.push(Stmt::Arena {
@@ -850,11 +893,15 @@ fn promote_loop_arenas_in_block(
             }
             Stmt::While { body, span, .. } => {
                 let mut inner_tys = outer_tys.clone();
-                promoted += promote_loop_arenas_in_block(body, &mut inner_tys);
+                promoted += promote_loop_arenas_in_block(body, &mut inner_tys, sharing);
                 let mut locals = BTreeSet::new();
                 let mut scan = LoopIterScan::default();
                 scan_loop_iter_block(body, &inner_tys, &mut locals, &mut scan);
-                if !scan.disqualified && scan.has_heap_alloc && body.tail.is_none() {
+                if !scan.disqualified
+                    && scan.has_heap_alloc
+                    && body.tail.is_none()
+                    && !shares_memory(body, sharing)
+                {
                     let orig = std::mem::take(&mut body.stmts);
                     let sp = *span;
                     body.stmts.push(Stmt::Arena {
