@@ -9,7 +9,14 @@ fn check(body: &str, expected: Result<&str, &str>) {
     for (args, failure) in [
         (&["run"][..], 2),
         (&["run", "--jit"], 1),
+        // --fast is the ARM64 Mach-O shorthand, even on a Linux host.
+        #[cfg(target_os = "macos")]
         (&["build", "--fast", "-o", "./app", "--run"], 101),
+        #[cfg(target_os = "linux")]
+        (
+            &["build", "--target", "x86_64-fast", "-o", "./app", "--run"],
+            101,
+        ),
         (&["build", "-o", "./app", "--run"], 101),
     ] {
         let (out, err) = support::cli(&source, args, if expected.is_ok() { 0 } else { failure });
