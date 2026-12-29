@@ -36,6 +36,65 @@ impl FullCheckReport {
     pub fn allows_codegen(&self) -> bool {
         !self.tier0.has_errors() && !self.tier1.iter().any(|v| v.status.blocks_codegen())
     }
+
+    /// A caller without a proof may never have entered the SMT encoder. Guard its
+    /// callees after binding the arguments, before the body can rely on them.
+    pub(crate) fn for_codegen<'a>(&self, module: &'a Module) -> std::borrow::Cow<'a, Module> {
+        use crate::verify::effects::collect_block_calls;
+        use std::borrow::Cow;
+        if !module
+            .items
+            .iter()
+            .any(|it| matches!(it, Item::Fn(f) if !f.requires.is_empty()))
+        {
+            return Cow::Borrowed(module);
+        }
+        let proven: BTreeSet<_> = self
+            .tier1
+            .iter()
+            .filter(|v| v.status == VerifyStatus::Proven)
+            .map(|v| v.fn_name.as_str())
+            .collect();
+        let mut calls = BTreeSet::from(["fn:main".to_string()]);
+        for item in &module.items {
+            match item {
+                Item::Fn(f) if !proven.contains(f.name.as_str()) => {
+                    collect_block_calls(&f.body, &mut calls)
+                }
+                Item::Impl(i) => {
+                    for method in &i.methods {
+                        collect_block_calls(&method.body, &mut calls);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut lowered = module.clone();
+        for item in &mut lowered.items {
+            let Item::Fn(f) = item else { continue };
+            if f.requires.is_empty() || !calls.contains(&format!("fn:{}", f.name)) {
+                continue;
+            }
+            // Move, don't copy. An llvm.assume before the assertion could erase the guard.
+            let guards = std::mem::take(&mut f.requires).into_iter().map(|expr| {
+                let span = expr.span();
+                Stmt::ExprStmt {
+                    expr: Expr::Call {
+                        callee: "assert".into(),
+                        args: vec![CallArg {
+                            mode: ParamMode::Read,
+                            expr,
+                            span,
+                        }],
+                        span,
+                    },
+                    span,
+                }
+            });
+            f.body.stmts.splice(0..0, guards);
+        }
+        Cow::Owned(lowered)
+    }
 }
 
 pub fn analyze_source(src: &str) -> Result<FullCheckReport, String> {

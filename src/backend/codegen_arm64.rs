@@ -720,10 +720,10 @@ impl Arm64Emitter {
         self.emit(0xd400_1001); // SVC #0x80
     }
 
-    fn emit_jit_entry_stub(&mut self) {
+    fn emit_jit_entry_stub(&mut self, entry: &str) {
         self.emit(0xa9bf_7bfd); // STP X29, X30, [SP, #-16]!
         let call_site = self.emit(0);
-        self.call_patches.push((call_site, "main".to_string()));
+        self.call_patches.push((call_site, entry.to_owned()));
         self.emit(0xa8c1_7bfd); // LDP X29, X30, [SP], #16
         self.emit(0xd65f_03c0); // RET
     }
@@ -1828,6 +1828,14 @@ pub fn compile_to_arm64_jit_words_with_proofs(
     module: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<Arm64JitCompiled, String> {
+    compile_arm64_jit_entry(module, "main", proven_fns)
+}
+
+fn compile_arm64_jit_entry(
+    module: &Module,
+    entry: &str,
+    proven_fns: &BTreeSet<String>,
+) -> Result<Arm64JitCompiled, String> {
     let t0 = Instant::now();
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
@@ -1838,22 +1846,9 @@ pub fn compile_to_arm64_jit_words_with_proofs(
     let mut emitter = Arm64Emitter::new(&m)?;
     emitter.jit_mode = true;
     emitter.proven_fns = proven_fns.clone();
-    let main_fn = m
-        .items
-        .iter()
-        .find_map(|it| match it {
-            Item::Fn(f) if f.name == "main" => Some(f),
-            _ => None,
-        })
-        .ok_or_else(|| "`--jit` backend requires a `fn main()` entry point".to_string())?;
-    let main_kind_tag = match ValKind::from_type(&main_fn.ret_ty) {
-        ValKind::Unsigned => 0,
-        ValKind::Signed => 1,
-        ValKind::Float => 2,
-        ValKind::Bool => 3,
-    };
+    let main_kind_tag = super::jit_entry_kind(&m, entry)?;
 
-    emitter.emit_jit_entry_stub();
+    emitter.emit_jit_entry_stub(entry);
     emitter.emit_functions(&m)?;
     emitter.finalize_code()?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
@@ -1891,6 +1886,15 @@ pub fn jit_run_arm64_with_proofs(
     module: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<Arm64JitResult, String> {
+    jit_run_arm64_entry(module, "main", proven_fns)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn jit_run_arm64_entry(
+    module: &Module,
+    entry: &str,
+    proven_fns: &BTreeSet<String>,
+) -> Result<Arm64JitResult, String> {
     use std::ffi::c_void;
 
     const PROT_READ: i32 = 1;
@@ -1915,7 +1919,7 @@ pub fn jit_run_arm64_with_proofs(
     }
 
     let t_total = Instant::now();
-    let mut compiled = compile_to_arm64_jit_words_with_proofs(module, proven_fns)?;
+    let mut compiled = compile_arm64_jit_entry(module, entry, proven_fns)?;
     let code_bytes = compiled.words.len() * 4;
     let page_sz = 16384usize;
     let code_map_sz = code_bytes.max(16).div_ceil(page_sz) * page_sz;

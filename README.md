@@ -13,9 +13,26 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
 ## Verification policy
 
-`check` and `check --incremental` report unsupported proofs as `FALLBACK_SIM` and exit with code 2. The interpreter can run such programs and enforce runtime contracts. Native builds, JIT execution and shipping require resolved verification obligations. Functions without obligations are listed as `UNCHECKED`. A failed proof stops execution.
+After Tier 0 static checks pass, Tier 1 reports a status for each function. The strictest status in the module determines whether a command can proceed.
+
+| Tier 1 status | Meaning | `check` and `check --incremental` exit code | Interpreter (`run`) | `run --jit` and `build` |
+| --- | --- | --- | --- | --- |
+| `PROVEN` | Z3 proved every generated obligation, with at least one checked. | 0 | Allowed | Allowed |
+| `UNCHECKED` | No local proof obligations were checked. | 0 | Allowed | Allowed |
+| `FALLBACK_SIM` | Verification was inconclusive, for example due to an unsupported expression or a solver timeout. | 2 | Checks contracts on executed paths | Blocked |
+| `PROOF_FAILED` | The solver found a counterexample to an obligation. | 2 | Blocked | Blocked |
+
+Proofs cover the generated obligations under the function's assumptions. For example, a function with only a `requires` clause can be `UNCHECKED` because it assumes the precondition. When Z3 verifies a caller, it checks the callee's precondition at each modeled call. An `UNCHECKED` caller may pass `check` with an invalid argument. For direct calls from such functions, the CLI (`run --jit`, `build`, `ship`) adds a runtime assertion at the callee's entry. A violation stops native execution with exit code 102 or traps in WebAssembly. The interpreter reports a contract violation. A successful check gives no proof of unspecified behavior or of the generated machine code.
+
+To inspect proof coverage, run `axiom check main.ax --json` and read each entry in `tier1_verifications`. A module with status `OK` can contain `UNCHECKED` functions with zero obligations. The incremental JSON summary counts only `PROVEN` functions under `proven` and counts both blocking statuses under `failed`. Shipping also requires resolved verification obligations.
 
 `run --db` requires the interpreter and reports database initialization and write errors before printing a successful result.
+
+## Entry points and backend tests
+
+`axiom run main.ax --jit --fn other` calls `other()` directly. The default is `main()`. Both `--fn other` and `--fn=other` select a single zero-argument entry. The JIT accepts a single scalar result or `unit` and checks entry preconditions before execution. Missing functions, duplicate selectors and unsupported return types produce errors.
+
+Run `cargo test --test backend_matrix` with Clang and Node.js installed. Each shared case has an expected value and separate tests for the interpreter, native JIT (macOS ARM64 or Linux x86_64), LLVM executable and WebAssembly in V8. For a compiler regression, add the smallest reproducing program and its expected result to [the matrix](tests/backend_matrix.rs). Use [entry tests](tests/jit_entry.rs) or [verification tests](tests/verification_policy.rs) for CLI diagnostics and rejection cases.
 
 ## Ownership and native execution
 
@@ -61,7 +78,7 @@ LLVM, ARM64 and x86_64 consume verified `SsaFn` graphs for eligible functions. S
 - **Full SSA-Direct Register-Spilling & IEEE-754 `f64` Codegen (ARM64 + x86_64) & Zero-Miscompilation Differential Fuzzer (`src/backend/codegen_ssa_arm64.rs`, `codegen_ssa_x86_64.rs`, `src/ai/diff_fuzz.rs`, `axiom diff-fuzz`)**:
   - **Poletto–Sarkar Linear-Scan Register Spilling (ZERO AST Fallback on 30+/50+ Live Vars!)**: Allocates 16 GPRs + 16 FPRs on ARM64 (`X9..X14, X19..X28` + `D8..D23`) and 9 GPRs + 8 SSE2 FPRs on x86_64 (`R8..R11, RBX, R12..R15` + `XMM8..XMM15`), evicting longest-lived intervals to Call-safe `[X29, #slot*8]` / `[RBP + disp32]` stack spill slots with cycle-safe Phi moves across mixed GPR/FPR/Spill locations and `IfExpr` desugaring.
   - **Native IEEE-754 `f64` Hardware FP Codegen & 4× Loop Unrolling**: Direct `FADD`/`FSUB`/`FMUL`/`FDIV`/`FNEG`/`FCMP` (ARM64) and `ADDSD`/`SUBSD`/`MULSD`/`DIVSD`/`XORPD`/`UCOMISD` (x86_64) inside 4× unrolled loops — running **10M-iter `f64` recurrence in `12.74 ms` vs `clang -O3` `14.46 ms` (`1.14×` faster runtime, `0.416 ms` vs `111.76 ms` compile = `268×` faster compile!)**.
-  - **Zero-Miscompilation 4-Way Differential Compiler Fuzzer (`axiom diff-fuzz` / MCP `axiom_diff_fuzz`)**: Generates randomized multi-family torture programs (20–26 live-var spilling, 4× unroll boundaries, IEEE-754 `f64`, signed `i64` diamond phis, nested callee-saved calls) and cross-verifies Interpreter vs Post-SSA AST vs Live Native JIT vs Cross-Arch ARM64+x86_64 codegen (**500/500 programs in `1.11 s`, `6,506` spill slots & `5,600` `f64` ops verified, `0` divergences** — and already caught & fixed a real signed-`i64` E-Graph strength-reduction bug!).
+  - **Differential compiler tests** (`axiom diff-fuzz --seeds 500 --json` or MCP `axiom_diff_fuzz`) generate 12 program families, including short-circuit side effects, tuple and string matching, and capturing closures. Every 32 cases cover all families. Each program passes Tier 0 before the test compares result types and bits across the interpreter, optimized AST and host JIT. Both native targets must emit code. Only the host target executes. Each failure includes the generated `source`, `case_index` and a `replay` command for the same compiler version.
 - **Production Language, Async I/O Reactor & Debug Map Foundation (`src/frontend/namespaces.rs`, `workspace.rs`, `src/opt/mono.rs`, `src/ai/debug_map.rs`, `runtime/axiom_silicon.m`, `axiom_portable.c`)**:
   - **`pub`/`priv` Module Encapsulation & Multi-Package `axiom.toml` `[dependencies]`**: Supports explicit `pub` exports & `priv` helpers across external path-dependency packages (`dep = { path = "../dep_pkg" }`), rejecting cross-module private access with Tier 0 `PRIVATE_SYMBOL_ACCESS` + executable `AutoPatch`.
   - **First-Class Zero-Cost Capturing Closures (`let f = |x| x * scale + bias; let g = |a, b| f(a) + b;`)**: Defunctionalizes single-param, multi-param, `f64`-capturing, and nested transitive closures into zero-overhead monomorphized static functions (auto-inlined by SSA across LLVM, ARM64 JIT, and x86_64 JIT).

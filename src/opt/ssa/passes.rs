@@ -2078,7 +2078,9 @@ impl SsaFn {
                 | SsaOp::Select { .. }
                 | SsaOp::Crc32Byte { .. } => true,
                 SsaOp::BinOp { op, .. } => {
-                    if matches!(op, BinOp::Div | BinOp::Mod) && !proven_ops.contains(&inst.id) {
+                    // A nonzero divisor may be proven only inside this branch (e.g.
+                    // n != 0 && 120 / n < 10). A select evaluates both operands.
+                    if matches!(op, BinOp::Div | BinOp::Mod) {
                         return false;
                     }
                     // Non-wrapping u64 Add/Sub/Mul may emit runtime overflow traps on LLVM

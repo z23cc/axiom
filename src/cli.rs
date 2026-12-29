@@ -19,7 +19,7 @@ fn usage() {
         "Axiom v3.2 — Systems-Velocity Singularity: Explicit 64-bit Wrapping Arithmetic (`+%`/`-%`/`*%`) + LLVM Range Overflow Elision, Inline `AxVec` Memory Layout (LLVM & SSA-Direct ARM64/x86_64) + Pruned SSA Alpha-Renaming, Branchless If-Conversion (`Select` -> ARM64 `CSEL`/x86_64 `CMOV`) & Hardware IEEE `CRC32B` Loop-Idiom Recognition (1.88× faster than `clang -O3`!), Cache-Line-Packed 16-Byte Flat `AxMap`, Single-Pass RFC-8259 `Json.parse` (`JsonDoc`) & Bounds-Hoisted Direct NEON/SSE2 `Vec` SIMD Loops
 
 USAGE:
-  axiom diff-fuzz    [--seeds 200] [--seed 0x3100] [--json] (zero-miscompilation 4-way differential compiler fuzzer)
+  axiom diff-fuzz    [--seeds 200] [--seed 0x03100A10] [--json] (12 program families, host JIT execution and both native emitters)
   axiom inspect-debug <binary> [--pc 0x...] [--json]        (inspect embedded AXDBG01 source-line debug map & resolve PC)
   axiom superopt     <file.ax> [--json]            (Z3-verified auto-superoptimizer & live bare-metal JIT tournament)
   axiom repo-map     <dir|file.ax> [--json]        (Spec-First whole-repo semantic index; strips 100% fn bodies, saves 85-99% tokens)
@@ -50,7 +50,6 @@ USAGE:
   axiom lsp       (start native JSON-RPC 2.0 Language Server with inline Z3 CodeLens & Auto-Fix)
   axiom mcp       (start native MCP JSON-RPC 2.0 server over stdio)
   axiom patch     <file.ax> --fn <name> (--hole <id> --expr <e> | --body <blk> | --guard <cond> --ret <e>) [--write] [--json]
-  axiom run       <file.ax|dir> [--fn main] [--seed 0x1234] [--db ./durable.db]
   axiom sim         <file.ax|dir> [--seeds 300] [--seed 0x1234] [--json]
   axiom cluster-sim <file.ax|dir> [--nodes 3] [--seeds 150] [--drop-pct 15] [--dup-pct 20] [--seed 0x...] [--json]
   axiom slice       <file.ax|dir> <symbol> [--budget 500] [--json]

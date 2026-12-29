@@ -2,13 +2,14 @@
 
 use super::{cert_error, flag_val, key_arg, parse_seed};
 use crate::acp;
+use crate::ast::{Expr, FnDef, Item, Module, TypeExpr};
 use crate::cluster_sim::{
     render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
 };
 use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::codegen_llvm::compile_to_native_with_debug;
 use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_with_str_abi};
-use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native};
+use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native_entry};
 use crate::durable_sqlite::SqliteStore;
 use crate::incremental::IncrementalDb;
 use crate::runtime::Interpreter;
@@ -21,6 +22,45 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+
+/// The CLI is a caller too. The entry's own proof assumes its preconditions, so
+/// prove the zero-argument call separately before handing control to native code.
+fn verify_jit_call(module: &Module, entry: &FnDef) -> Result<(), String> {
+    if entry.requires.is_empty() {
+        return Ok(());
+    }
+
+    let mut probe = crate::smt::with_concrete_types(module).into_owned();
+    let mut caller = entry.clone();
+    // '$' cannot occur in a source identifier. This probe is never emitted.
+    const CALLER: &str = "$jit_entry";
+    caller.name = CALLER.into();
+    caller.requires.clear();
+    caller.decreases = None;
+    caller.ensures_bind = Some("result".into());
+    caller.ensures = vec![Expr::BoolLit(true, entry.span)];
+    caller.body.stmts.clear();
+    caller.body.tail = Some(Box::new(Expr::Call {
+        callee: entry.name.clone(),
+        args: Vec::new(),
+        span: entry.span,
+    }));
+    probe.items.push(Item::Fn(caller));
+    let proof = crate::smt::verify_single_fn(&probe, CALLER)
+        .ok_or_else(|| format!("unable to verify call to '{}'", entry.name))?;
+    if proof.status == VerifyStatus::Proven && proof.obligations_proven > entry.requires.len() {
+        return Ok(());
+    }
+    let reason = proof
+        .counterexample
+        .map(|c| c.violated_clause)
+        .or(proof.note)
+        .unwrap_or_else(|| proof.status.as_str().into());
+    Err(format!(
+        "cannot establish requires for JIT entry '{}': {reason}",
+        entry.name
+    ))
+}
 
 pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
     match cmd {
@@ -192,6 +232,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     );
                 }
             };
+            let module = report.for_codegen(&ws.merged);
             if target == "x86_64-fast" {
                 let out_bin = flag_val(args, "-o")
                     .map(PathBuf::from)
@@ -204,12 +245,11 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .filter(|v| v.status == VerifyStatus::Proven)
                     .map(|v| v.fn_name.clone())
                     .collect();
-                let (built_res, used_obj_link) = match compile_to_x86_64_fast(&ws.merged, &out_bin)
-                {
+                let (built_res, used_obj_link) = match compile_to_x86_64_fast(&module, &out_bin) {
                     Ok(res) => (Ok(res), false),
                     Err(_) => (
                         crate::backend::codegen_x86_64::compile_to_x86_64_fast_linked(
-                            &ws.merged,
+                            &module,
                             &proven_fns,
                             &out_bin,
                         ),
@@ -220,7 +260,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     Ok(res) => {
                         if embed_debug {
                             let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
-                                &ws.merged,
+                                &module,
                                 &path.display().to_string(),
                                 "x86_64",
                                 &res.fn_pc_ranges,
@@ -280,11 +320,11 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .filter(|v| v.status == VerifyStatus::Proven)
                     .map(|v| v.fn_name.clone())
                     .collect();
-                let (built_res, used_obj_link) = match compile_to_arm64_fast(&ws.merged, &out_bin) {
+                let (built_res, used_obj_link) = match compile_to_arm64_fast(&module, &out_bin) {
                     Ok(res) => (Ok(res), false),
                     Err(_) => (
                         crate::backend::codegen_arm64::compile_to_arm64_fast_linked(
-                            &ws.merged,
+                            &module,
                             &proven_fns,
                             &out_bin,
                         ),
@@ -295,7 +335,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     Ok(res) => {
                         if embed_debug {
                             let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
-                                &ws.merged,
+                                &module,
                                 &path.display().to_string(),
                                 "arm64",
                                 &res.fn_pc_ranges,
@@ -353,11 +393,11 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(format!("./{}.wasm", ws.merged.name)));
                 let wasm_res = if target == "wasi" {
-                    emit_wasi_module(&ws.merged)
+                    emit_wasi_module(&module)
                 } else if str_abi {
-                    emit_wasm_module_with_str_abi(&ws.merged, &BTreeMap::new())
+                    emit_wasm_module_with_str_abi(&module, &BTreeMap::new())
                 } else {
-                    emit_wasm_module(&ws.merged, &BTreeMap::new())
+                    emit_wasm_module(&module, &BTreeMap::new())
                 };
                 match wasm_res {
                     Ok(res) => {
@@ -395,7 +435,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 .collect();
 
             if args.iter().any(|a| a == "--emit-ssa") {
-                let mut m_ssa = ws.merged.clone();
+                let mut m_ssa = module.into_owned();
                 let _ = crate::mono::specialize_module(&mut m_ssa);
                 let ssa_mod = crate::ssa::lower_and_optimize_module(&m_ssa);
                 print!("{}", ssa_mod.dump());
@@ -410,7 +450,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let run_after = args.iter().any(|a| a == "--run");
 
             match compile_to_native_with_debug(
-                &ws.merged,
+                &module,
                 &proven,
                 &out_bin,
                 emit_ll,
@@ -515,7 +555,18 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
         }
         "run" => {
             let jit_flag = args.iter().any(|a| a == "--jit");
-            let fn_name = flag_val(args, "--fn").unwrap_or_else(|| "main".into());
+            let mut names = args.iter().enumerate().skip(3).filter_map(|(i, arg)| {
+                if arg == "--fn" {
+                    Some(args.get(i + 1).map_or("", String::as_str))
+                } else {
+                    arg.strip_prefix("--fn=")
+                }
+            });
+            let fn_name = names.next().unwrap_or("main").to_owned();
+            if fn_name.is_empty() || fn_name.starts_with('-') || names.next().is_some() {
+                eprintln!("--fn requires a function name and may only be given once");
+                process::exit(1);
+            }
             let explicit_seed = flag_val(args, "--seed").map(|s| parse_seed(&s));
             let seed = explicit_seed.unwrap_or(0xA10_0000_0001);
             let db_opt = flag_val(args, "--db").map(PathBuf::from);
@@ -542,10 +593,23 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 process::exit(1);
             }
             if jit_flag {
+                let entry = crate::backend::jit_entry(&ws.merged, &fn_name).unwrap_or_else(|e| {
+                    eprintln!("JIT error: {e}");
+                    process::exit(1);
+                });
+                if let Err(e) = verify_jit_call(&ws.merged, entry) {
+                    eprintln!("JIT error: {e}");
+                    process::exit(2);
+                }
                 let _virtual_hal =
                     explicit_seed.map(crate::backend::jit_rt::VirtualHalGuard::enter);
-                match jit_run_native(&ws.merged) {
+                match jit_run_native_entry(&report.for_codegen(&ws.merged), &fn_name) {
                     Ok(res) => {
+                        let unit = matches!(entry.ret_ty, TypeExpr::Unit)
+                            || matches!(entry.ret_ty, TypeExpr::Named(_))
+                                && crate::verify::expr_ty::DeclaredTypes::of(&ws.merged)
+                                    .resolve(&entry.ret_ty)
+                                    == &TypeExpr::Unit;
                         let seed_tag = explicit_seed
                             .map(|s| format!(" | virtual-hal=0x{s:016x}"))
                             .unwrap_or_default();
@@ -558,7 +622,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                             res.simd_loops_vectorized,
                             res.fn_cache_hits,
                             seed_tag,
-                            res.value.display()
+                            if unit { "()".into() } else { res.value.display() }
                         );
                     }
                     Err(e) => {
