@@ -4,10 +4,11 @@ mod ssa;
 use crate::ast::*;
 use crate::backend::codegen_metal::compile_gpu_fn_to_msl;
 use crate::opt::egraph::{optimize_module_for_codegen, OptStats};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -57,6 +58,8 @@ pub fn emit_llvm_ir_with_debug(
     let _mono_stats = crate::mono::specialize_module(&mut m);
     let mut opt_stats = optimize_module_for_codegen(&mut m);
 
+    // The specialized module stays immutable through emission. Index its
+    // definitions by reference, including at call sites in full SSA.
     let mut structs = BTreeMap::new();
     let mut tables = BTreeMap::new();
     let mut typestates = BTreeMap::new();
@@ -67,20 +70,20 @@ pub fn emit_llvm_ir_with_debug(
     for item in &m.items {
         match item {
             Item::Struct(s) => {
-                structs.insert(s.name.clone(), s.clone());
+                structs.insert(s.name.as_str(), s);
             }
             Item::Table(t) => {
                 soa_tables.push(t.name.clone());
-                tables.insert(t.name.clone(), t.clone());
+                tables.insert(t.name.as_str(), t);
             }
             Item::Typestate(ts) => {
-                typestates.insert(ts.name.clone(), ts.clone());
+                typestates.insert(ts.name.as_str(), ts);
             }
             Item::Fn(f) => {
-                fns.insert(f.name.clone(), f.clone());
+                fns.insert(f.name.as_str(), f);
             }
             Item::ExternFn(ef) => {
-                extern_fns.insert(ef.name.clone(), ef.clone());
+                extern_fns.insert(ef.name.as_str(), ef);
             }
             Item::Effect(_)
             | Item::Test(_)
@@ -97,9 +100,10 @@ pub fn emit_llvm_ir_with_debug(
         typestates,
         layout,
         fns,
-        extern_fns: extern_fns.clone(),
-        proven_fns: proven_fns.clone(),
+        extern_fns,
+        proven_fns,
         str_lits: Vec::new(),
+        str_indices: HashMap::new(),
         metal_kernels: Vec::new(),
         extra_fn_ir: String::new(),
         par_counter: 0,
@@ -137,29 +141,17 @@ pub fn emit_llvm_ir_with_debug(
     body_ir.push('\n');
 
     // 2. Emit TRUE SoA (Structure-of-Arrays) Columnar Globals + Insert Helpers for every `table`!
-    let table_list: Vec<TableDef> = cg.tables.values().cloned().collect();
-    for t in &table_list {
+    for t in cg.tables.values() {
         body_ir.push_str(&cg.emit_soa_table(t));
     }
 
-    // 3. Emit all Axiom functions
-    let fn_list: Vec<FnDef> = m
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Fn(f) => Some(f.clone()),
-            _ => None,
-        })
-        .collect();
-
+    // 3. Emit functions in source order.
     let lowering = crate::ssa::SsaLowering::new(&m);
-    let mut has_main = false;
-    for f in &fn_list {
-        if f.name == "main" {
-            has_main = true;
+    for item in &m.items {
+        if let Item::Fn(f) = item {
+            cg.emit_fn(f, &lowering, &mut body_ir)?;
+            body_ir.push('\n');
         }
-        body_ir.push_str(&cg.emit_fn(f, &lowering)?);
-        body_ir.push('\n');
     }
     if !cg.extra_fn_ir.is_empty() {
         body_ir.push_str(&cg.extra_fn_ir);
@@ -167,8 +159,7 @@ pub fn emit_llvm_ir_with_debug(
     }
 
     // 4. Emit C entry point `main(argc, argv)` if Axiom module defines `fn main()`
-    if has_main {
-        let main_f = &cg.fns["main"];
+    if let Some(main_f) = cg.fns.get("main") {
         let ret_ty = cg.llvm_ty(&main_f.ret_ty);
         body_ir.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
         body_ir.push_str("  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n");
@@ -440,7 +431,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_out_len()\n");
     header.push_str("declare i8 @axiom_out_write_file(ptr)\n");
     header.push_str("declare i8 @axiom_out_write_exec_file(ptr)\n");
-    for ef in extern_fns.values() {
+    for ef in cg.extern_fns.values() {
         // The runtime prelude already declares these two libc functions.
         if matches!(ef.name.as_str(), "malloc" | "free") {
             continue;
@@ -803,12 +794,37 @@ pub fn link_llvm_ir_with_runtime_level(
     opt_level: &str,
     debug_info: bool,
 ) -> Result<(), String> {
+    ensure_output_dir(out_bin)?;
+    link_llvm_file(ll_path, out_bin, opt_level, debug_info, None)
+}
+
+fn ensure_output_dir(out_bin: &Path) -> Result<(), String> {
     if let Some(parent) = out_bin.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
         }
     }
+    Ok(())
+}
 
+fn needs_metal(ir: &str) -> bool {
+    ir.lines().any(|line| {
+        line.contains("@axiom_")
+            && !line.trim_start().starts_with("declare ")
+            && (line.contains("@axiom_gpu_")
+                || line.contains("@axiom_tensor_")
+                || line.contains("@axiom_gguf_")
+                || line.contains("@axiom_kv_"))
+    })
+}
+
+fn link_llvm_file(
+    ll_path: &Path,
+    out_bin: &Path,
+    opt_level: &str,
+    debug_info: bool,
+    emitted_ir: Option<&str>,
+) -> Result<(), String> {
     let clang_bin = if Path::new("/opt/homebrew/opt/llvm/bin/clang").exists() {
         "/opt/homebrew/opt/llvm/bin/clang"
     } else {
@@ -827,19 +843,14 @@ pub fn link_llvm_ir_with_runtime_level(
     cmd.arg("-Wno-override-module").arg(ll_path);
     cmd.arg(&archive);
     if cfg!(target_os = "macos") {
-        let needs_metal = fs::read_to_string(ll_path)
-            .map(|ir| {
-                ir.lines().any(|line| {
-                    let t = line.trim_start();
-                    !t.starts_with("declare ")
-                        && (t.contains("@axiom_gpu_")
-                            || t.contains("@axiom_tensor_")
-                            || t.contains("@axiom_gguf_")
-                            || t.contains("@axiom_kv_"))
-                })
-            })
-            .unwrap_or(true);
-        if needs_metal {
+        // Native builds still own the IR. Only standalone links read it back.
+        let link_metal = match emitted_ir {
+            Some(ir) => needs_metal(ir),
+            None => fs::read_to_string(ll_path)
+                .map(|ir| needs_metal(&ir))
+                .unwrap_or(true),
+        };
+        if link_metal {
             cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
         }
     } else {
@@ -873,34 +884,7 @@ pub fn compile_to_native_with_opt_level(
     keep_ll: bool,
     opt_level: &str,
 ) -> Result<NativeBuildResult, String> {
-    let t0 = Instant::now();
-    let (llvm_ir, elided, guarded, soa_tables, opt_stats, metal_kernels) =
-        emit_llvm_ir_with_debug(m, proven_fns, None)?;
-    let ll_path = out_bin.with_extension("ll");
-    if let Some(parent) = out_bin.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
-        }
-    }
-    fs::write(&ll_path, &llvm_ir).map_err(|e| format!("failed writing LLVM IR: {}", e))?;
-
-    link_llvm_ir_with_runtime_level(&ll_path, out_bin, opt_level, false)?;
-
-    if !keep_ll {
-        let _ = fs::remove_file(&ll_path);
-    }
-
-    Ok(NativeBuildResult {
-        ll_path,
-        bin_path: out_bin.to_path_buf(),
-        llvm_ir,
-        elided_overflow_checks: elided,
-        guarded_overflow_checks: guarded,
-        soa_tables,
-        opt_stats,
-        metal_kernels,
-        compile_ms: t0.elapsed().as_millis(),
-    })
+    compile_native(m, proven_fns, out_bin, keep_ll, opt_level, None)
 }
 
 pub fn compile_to_native_with_debug(
@@ -910,18 +894,32 @@ pub fn compile_to_native_with_debug(
     keep_ll: bool,
     debug_source: Option<&Path>,
 ) -> Result<NativeBuildResult, String> {
+    let opt_level = if debug_source.is_some() { "-O2" } else { "-O3" };
+    compile_native(m, proven_fns, out_bin, keep_ll, opt_level, debug_source)
+}
+
+fn compile_native(
+    m: &Module,
+    proven_fns: &BTreeSet<String>,
+    out_bin: &Path,
+    keep_ll: bool,
+    opt_level: &str,
+    debug_source: Option<&Path>,
+) -> Result<NativeBuildResult, String> {
     let t0 = Instant::now();
     let (llvm_ir, elided, guarded, soa_tables, opt_stats, metal_kernels) =
         emit_llvm_ir_with_debug(m, proven_fns, debug_source)?;
     let ll_path = out_bin.with_extension("ll");
-    if let Some(parent) = out_bin.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
-        }
-    }
+    ensure_output_dir(out_bin)?;
     fs::write(&ll_path, &llvm_ir).map_err(|e| format!("failed writing LLVM IR: {}", e))?;
 
-    link_llvm_ir_with_runtime_opts(&ll_path, out_bin, debug_source.is_some())?;
+    link_llvm_file(
+        &ll_path,
+        out_bin,
+        opt_level,
+        debug_source.is_some(),
+        Some(&llvm_ir),
+    )?;
 
     if !keep_ll {
         let _ = fs::remove_file(&ll_path);
@@ -940,15 +938,18 @@ pub fn compile_to_native_with_debug(
     })
 }
 
-struct LlvmCodegen {
-    structs: BTreeMap<String, StructDef>,
-    tables: BTreeMap<String, TableDef>,
-    typestates: BTreeMap<String, TypestateDef>,
+struct LlvmCodegen<'a> {
+    structs: BTreeMap<&'a str, &'a StructDef>,
+    tables: BTreeMap<&'a str, &'a TableDef>,
+    typestates: BTreeMap<&'a str, &'a TypestateDef>,
     layout: crate::backend::layout::NativeTypeLayout,
-    fns: BTreeMap<String, FnDef>,
-    extern_fns: BTreeMap<String, ExternFnDef>,
-    proven_fns: BTreeSet<String>,
-    str_lits: Vec<String>,
+    fns: BTreeMap<&'a str, &'a FnDef>,
+    extern_fns: BTreeMap<&'a str, &'a ExternFnDef>,
+    proven_fns: &'a BTreeSet<String>,
+    // The vector preserves first-use order for deterministic IR. Share each
+    // literal with its lookup key so large strings are allocated only once.
+    str_lits: Vec<Rc<str>>,
+    str_indices: HashMap<Rc<str>, usize>,
     metal_kernels: Vec<String>,
     extra_fn_ir: String,
     par_counter: usize,
@@ -968,8 +969,7 @@ fn llvm_escape_dbg_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn attach_dbg_locations(body: &str, loc_md: usize) -> String {
-    let mut out = String::with_capacity(body.len() + 256);
+fn attach_dbg_locations(body: &str, loc_md: usize, out: &mut String) {
     for line in body.lines() {
         let trimmed = line.trim_start();
         let is_dbg_inst = !trimmed.is_empty()
@@ -986,10 +986,9 @@ fn attach_dbg_locations(body: &str, loc_md: usize) -> String {
         }
         out.push('\n');
     }
-    out
 }
 
-impl LlvmCodegen {
+impl LlvmCodegen<'_> {
     fn tmp(&mut self) -> String {
         self.tmp_counter += 1;
         format!("%t{}", self.tmp_counter)
@@ -1001,11 +1000,13 @@ impl LlvmCodegen {
     }
 
     fn intern_str(&mut self, s: &str) -> String {
-        if let Some(pos) = self.str_lits.iter().position(|x| x == s) {
+        if let Some(pos) = self.str_indices.get(s) {
             return format!("@.str.{}", pos);
         }
         let idx = self.str_lits.len();
-        self.str_lits.push(s.to_string());
+        let literal = Rc::<str>::from(s);
+        self.str_indices.insert(Rc::clone(&literal), idx);
+        self.str_lits.push(literal);
         format!("@.str.{}", idx)
     }
 
@@ -1039,9 +1040,9 @@ impl LlvmCodegen {
                     )
                 {
                     "ptr".into()
-                } else if self.structs.contains_key(n) {
+                } else if self.structs.contains_key(n.as_str()) {
                     format!("%struct.{}", n)
-                } else if self.typestates.contains_key(n) {
+                } else if self.typestates.contains_key(n.as_str()) {
                     format!("%ts.{}", n)
                 } else {
                     "i64".into()
@@ -1066,7 +1067,7 @@ impl LlvmCodegen {
         }
     }
 
-    fn emit_soa_table(&mut self, t: &TableDef) -> String {
+    fn emit_soa_table(&self, t: &TableDef) -> String {
         let mut out = format!("; === True SoA Columnar Table `{}` ===\n", t.name);
         out.push_str(&format!("@tbl_{}_len = internal global i64 0\n", t.name));
         out.push_str(&format!("@tbl_{}_cap = internal global i64 0\n", t.name));
@@ -1185,7 +1186,8 @@ impl LlvmCodegen {
         &mut self,
         f: &FnDef,
         lowering: &crate::ssa::SsaLowering<'_>,
-    ) -> Result<String, String> {
+        ir: &mut String,
+    ) -> Result<(), String> {
         self.current_fn_proven = self.proven_fns.contains(&f.name);
         self.current_fn_fast_math = f.fast_math;
 
@@ -1206,7 +1208,6 @@ impl LlvmCodegen {
             }
         }
 
-        let mut ir = String::new();
         let is_memo_u64 = f.memo
             && f.params.len() == 1
             && f.params[0].mode == ParamMode::Read
@@ -1288,7 +1289,7 @@ impl LlvmCodegen {
             if let Some(body) = self.emit_ssa_body(f, &ssa) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa);
                 let pattr = self.effect_purity_llvm_attrs(f, &ssa, is_memo_u64);
-                (format!("{assume_prefix}{body}"), pattr)
+                (body, pattr)
             } else {
                 (
                     self.tmp_counter,
@@ -1305,7 +1306,7 @@ impl LlvmCodegen {
                 }
                 let pattr = self.effect_purity_llvm_attrs(f, &full_ssa, is_memo_u64);
                 let body = self.emit_full_ssa_body(f, &full_ssa)?;
-                (format!("{assume_prefix}{body}"), pattr)
+                (body, pattr)
             }
         } else {
             let (full_ssa, workers) =
@@ -1317,7 +1318,7 @@ impl LlvmCodegen {
             }
             let pattr = self.effect_purity_llvm_attrs(f, &full_ssa, is_memo_u64);
             let body = self.emit_full_ssa_body(f, &full_ssa)?;
-            (format!("{assume_prefix}{body}"), pattr)
+            (body, pattr)
         };
 
         let dbg_loc = if self.debug_info {
@@ -1354,12 +1355,14 @@ impl LlvmCodegen {
         };
 
         if let Some(loc_id) = dbg_loc {
-            ir.push_str(&attach_dbg_locations(&fn_body, loc_id));
+            attach_dbg_locations(&assume_prefix, loc_id, ir);
+            attach_dbg_locations(&fn_body, loc_id, ir);
         } else {
+            ir.push_str(&assume_prefix);
             ir.push_str(&fn_body);
         }
         ir.push_str("}\n");
-        Ok(ir)
+        Ok(())
     }
 
     /// Derive sound LLVM memory/purity attributes directly from Axiom's Effect + MVS + Z3 proof
@@ -1553,7 +1556,7 @@ impl LlvmCodegen {
 
     fn box_ty_to_i64(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
         if let TypeExpr::Named(sn) = ty {
-            if let Some(sd) = self.structs.get(sn) {
+            if let Some(sd) = self.structs.get(sn.as_str()) {
                 if sd.fields.len() == 1
                     && matches!(&sd.fields[0].ty, TypeExpr::Named(p) if p == "Ptr")
                 {
@@ -1589,7 +1592,7 @@ impl LlvmCodegen {
 
     fn unbox_i64_to_ty(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
         if let TypeExpr::Named(sn) = ty {
-            if let Some(sd) = self.structs.get(sn) {
+            if let Some(sd) = self.structs.get(sn.as_str()) {
                 if sd.fields.len() == 1
                     && matches!(&sd.fields[0].ty, TypeExpr::Named(p) if p == "Ptr")
                 {
@@ -1625,7 +1628,7 @@ impl LlvmCodegen {
 }
 
 fn llvm_escape_cstr(s: &str) -> (String, usize) {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len() + 3);
     let bytes = s.as_bytes();
     for &b in bytes {
         match b {
@@ -1635,9 +1638,55 @@ fn llvm_escape_cstr(s: &str) -> (String, usize) {
             b'\r' => out.push_str("\\0D"),
             b'\t' => out.push_str("\\09"),
             0x20..=0x7E => out.push(b as char),
-            other => out.push_str(&format!("\\{:02X}", other)),
+            other => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('\\');
+                out.push(HEX[(other >> 4) as usize] as char);
+                out.push(HEX[(other & 15) as usize] as char);
+            }
         }
     }
     out.push_str("\\00");
     (out, bytes.len() + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_pool_is_deduplicated_in_first_use_order() {
+        let module = crate::parser::parse_module(
+            r#"module literals
+fn main() -> u64 uses { Console } {
+    Console.print("z", "alpha", "z");
+    0
+}"#,
+        )
+        .unwrap();
+        let (ir, ..) = emit_llvm_ir(&module, &BTreeSet::new()).unwrap();
+        let globals: Vec<_> = ir
+            .lines()
+            .filter(|line| line.starts_with("@.str."))
+            .collect();
+        assert_eq!(
+            globals,
+            [
+                r#"@.str.0 = private unnamed_addr constant [2 x i8] c"z\00""#,
+                r#"@.str.1 = private unnamed_addr constant [6 x i8] c"alpha\00""#,
+            ]
+        );
+        assert_eq!(llvm_escape_cstr("中").0, r"\E4\B8\AD\00");
+    }
+
+    #[test]
+    fn only_metal_uses_require_frameworks() {
+        let cpu = "  declare void @axiom_gpu_map_u64(i64)\n  call void @axiom_vec_drop(ptr %v)";
+        assert!(!needs_metal(cpu));
+        for prefix in ["gpu", "tensor", "gguf", "kv"] {
+            assert!(needs_metal(&format!(
+                "{cpu}\n  call void @axiom_{prefix}_op()"
+            )));
+        }
+    }
 }

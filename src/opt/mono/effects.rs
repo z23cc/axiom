@@ -11,6 +11,9 @@ struct EffectSpecializer {
 }
 
 pub(super) fn specialize_effects(m: &mut Module, stats: &mut MonoStats) {
+    if !m.items.iter().any(|item| matches!(item, Item::Effect(_))) {
+        return;
+    }
     let mut effects = BTreeMap::new();
     let mut orig_fns = BTreeMap::new();
     for item in &m.items {
@@ -23,9 +26,6 @@ pub(super) fn specialize_effects(m: &mut Module, stats: &mut MonoStats) {
             }
             _ => {}
         }
-    }
-    if effects.is_empty() {
-        return;
     }
 
     let mut sp = EffectSpecializer {

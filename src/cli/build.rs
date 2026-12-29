@@ -23,6 +23,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
+// Once names have been resolved, these commands only use the merged AST.
+// Release the source texts and per-file ASTs before verification and codegen.
+struct BuildInput {
+    merged: Module,
+    root_dir: PathBuf,
+    file_count: usize,
+}
+
+fn build_input(path: &Path) -> BuildInput {
+    let ws = load_workspace(path).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        process::exit(1);
+    });
+    BuildInput {
+        merged: ws.merged,
+        root_dir: ws.root_dir,
+        file_count: ws.files.len(),
+    }
+}
+
 /// The CLI is a caller too. The entry's own proof assumes its preconditions, so
 /// prove the zero-argument call separately before handing control to native code.
 fn verify_jit_call(module: &Module, entry: &FnDef) -> Result<(), String> {
@@ -80,13 +100,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     return true;
                 }
             }
-            let ws = match load_workspace(path) {
-                Ok(w) => w,
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    process::exit(1);
-                }
-            };
+            let ws = build_input(path);
             let incremental = args.iter().any(|a| a == "--incremental");
             if incremental {
                 let mut db = IncrementalDb::load_from_dir(&ws.root_dir);
@@ -108,7 +122,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         "{{\"ok\":{},\"module\":{},\"files\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
                         !failed,
                         crate::util::json::esc(&rep.module_name),
-                        ws.files.len(),
+                        ws.file_count,
                         rep.tier0.diagnostics.len(),
                         proven,
                         failed_cnt,
@@ -124,8 +138,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 }
                 println!(
                     "=== Axiom Incremental Check: module `{}` ({} files) ===",
-                    rep.module_name,
-                    ws.files.len()
+                    rep.module_name, ws.file_count
                 );
                 println!(
                     "  Time: {:.2} ms | Z3 runs: {} | Cache hits: {} | Early cutoffs: {}",
@@ -165,8 +178,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             if json_flag {
                 println!("{}", acp::render_check_json(&report));
             } else {
-                if ws.files.len() > 1 {
-                    println!("Loaded multi-file workspace ({} modules)", ws.files.len());
+                if ws.file_count > 1 {
+                    println!("Loaded multi-file workspace ({} modules)", ws.file_count);
                 }
                 print!("{}", acp::render_check_human(&report));
             }
@@ -176,13 +189,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             }
         }
         "build" => {
-            let ws = match load_workspace(path) {
-                Ok(w) => w,
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    process::exit(1);
-                }
-            };
+            let ws = build_input(path);
             let no_cache = args.iter().any(|a| a == "--no-cache");
             let report = if no_cache {
                 acp::analyze_module(&ws.merged)
@@ -502,10 +509,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             }
         }
         "split" => {
-            let ws = load_workspace(path).unwrap_or_else(|e| {
-                eprintln!("error: {}", e);
-                process::exit(1);
-            });
+            let ws = build_input(path);
             let out_dir = flag_val(args, "-o")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(format!("./dist_{}", ws.merged.name)));
@@ -538,10 +542,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             }
         }
         "serve" => {
-            let ws = load_workspace(path).unwrap_or_else(|e| {
-                eprintln!("error: {}", e);
-                process::exit(1);
-            });
+            let ws = build_input(path);
             let port = flag_val(args, "--port")
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(8787);
@@ -570,10 +571,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let explicit_seed = flag_val(args, "--seed").map(|s| parse_seed(&s));
             let seed = explicit_seed.unwrap_or(0xA10_0000_0001);
             let db_opt = flag_val(args, "--db").map(PathBuf::from);
-            let ws = load_workspace(path).unwrap_or_else(|e| {
-                eprintln!("error: {}", e);
-                process::exit(1);
-            });
+            let ws = build_input(path);
             let report = acp::analyze_module(&ws.merged);
             let rejected = if jit_flag {
                 !report.allows_codegen()
@@ -684,10 +682,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 .unwrap_or(300);
             let fixed_seed = flag_val(args, "--seed").map(|s| parse_seed(&s));
             let jit_flag = args.iter().any(|a| a == "--jit");
-            let ws = load_workspace(path).unwrap_or_else(|e| {
-                eprintln!("error: {}", e);
-                process::exit(1);
-            });
+            let ws = build_input(path);
             let reps = simulate_module_with_mode(&ws.merged, seeds, fixed_seed, jit_flag);
             if json_flag {
                 println!("{}", acp::render_sim_json(&reps));
@@ -718,10 +713,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .unwrap_or(&s);
                 parse_seed(c)
             });
-            let ws = load_workspace(path).unwrap_or_else(|e| {
-                eprintln!("error: {}", e);
-                process::exit(1);
-            });
+            let ws = build_input(path);
             let cfg = ChaosConfig {
                 num_nodes,
                 seeds,

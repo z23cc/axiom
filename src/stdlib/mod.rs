@@ -87,6 +87,22 @@ fn parsed_stdlib_items(mod_name: &str) -> Option<&'static [Item]> {
 /// `Gguf`, `KvCache`, `Tokenizer`) and inject only the referenced stdlib `.ax` modules.
 /// Idempotent and skips any type already defined in `m`.
 pub fn link_referenced_stdlib(m: &mut Module) {
+    m.items.extend(referenced_items(m));
+}
+
+/// Checking an already linked module should not copy every function body.
+pub(crate) fn with_referenced_stdlib(m: &Module) -> std::borrow::Cow<'_, Module> {
+    let extra = referenced_items(m);
+    if extra.is_empty() {
+        return std::borrow::Cow::Borrowed(m);
+    }
+    let mut linked = m.clone();
+    linked.items.extend(extra);
+    std::borrow::Cow::Owned(linked)
+}
+
+fn referenced_items(m: &Module) -> Vec<Item> {
+    let mut extra = Vec::new();
     let mut refs = BTreeSet::new();
     collect_module_refs(m, &mut refs);
 
@@ -122,7 +138,7 @@ pub fn link_referenced_stdlib(m: &mut Module) {
             for item in items {
                 if let Item::TypeAlias(ta) = item {
                     if refs.contains(&ta.name) && defined_aliases.insert(ta.name.clone()) {
-                        m.items.push(item.clone());
+                        extra.push(item.clone());
                     }
                 }
             }
@@ -144,7 +160,7 @@ pub fn link_referenced_stdlib(m: &mut Module) {
                     _ => false,
                 };
                 if keep {
-                    m.items.push(item.clone());
+                    extra.push(item.clone());
                 }
             }
         }
@@ -162,7 +178,7 @@ pub fn link_referenced_stdlib(m: &mut Module) {
                         || (s.name == "Tuple3" && want_t3)
                         || (s.name == "Tuple4" && want_t4);
                     if keep && defined_structs.insert(s.name.clone()) {
-                        m.items.push(item.clone());
+                        extra.push(item.clone());
                     }
                 }
             }
@@ -203,9 +219,10 @@ pub fn link_referenced_stdlib(m: &mut Module) {
                 Item::ExternFn(ef) if !defined_externs.insert(ef.name.clone()) => continue,
                 _ => {}
             }
-            m.items.push(item.clone());
+            extra.push(item.clone());
         }
     }
+    extra
 }
 
 /// Prune uncalled `<stdlib>/*` helper functions not reachable from `main` (post-monomorphization).

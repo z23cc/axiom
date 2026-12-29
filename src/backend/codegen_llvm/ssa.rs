@@ -9,10 +9,10 @@ use super::*;
 use crate::ssa::{BlockId, SsaFn, SsaOp, SsaTableOp, SsaType, SsaWorkerKind, Terminator, ValueId};
 use std::fmt::Write;
 
-impl LlvmCodegen {
+impl LlvmCodegen<'_> {
     fn aggregate_lanes(&self, ty: &TypeExpr) -> Option<Vec<(String, String)>> {
         let TypeExpr::Named(n) = ty else { return None };
-        if let Some(def) = self.structs.get(n) {
+        if let Some(def) = self.structs.get(n.as_str()) {
             return Some(
                 def.fields
                     .iter()
@@ -21,7 +21,7 @@ impl LlvmCodegen {
                     .collect(),
             );
         }
-        let ts = self.typestates.get(n)?;
+        let ts = self.typestates.get(n.as_str())?;
         let mut lanes = vec![("0".into(), "i64".into())];
         if ts.variants.iter().any(|v| !v.fields.is_empty()) {
             lanes.push(("1, 0".into(), "i64".into()));
@@ -108,7 +108,7 @@ impl LlvmCodegen {
                             }
                             callee.clone()
                         } else {
-                            let def = self.fns.get(callee)?;
+                            let def = self.fns.get(callee.as_str())?;
                             if def.ret_ty != ty {
                                 return None;
                             }
@@ -587,7 +587,7 @@ impl LlvmCodegen {
             other => other,
         };
         if let TypeExpr::Named(sn) = unwrapped {
-            if let Some(sdef) = self.structs.get(sn).cloned() {
+            if let Some(sdef) = self.structs.get(sn.as_str()).copied() {
                 for (idx, fd) in sdef.fields.iter().enumerate() {
                     let fv = self.tmp();
                     ir.push_str(&format!(
@@ -597,7 +597,7 @@ impl LlvmCodegen {
                 }
                 return;
             }
-            if self.typestates.contains_key(sn) {
+            if self.typestates.contains_key(sn.as_str()) {
                 let pw = self.layout.typestate_payload_words(sn);
                 let tag = self.tmp();
                 ir.push_str(&format!("  {tag} = extractvalue %ts.{sn} {reg}, 0\n"));
@@ -638,7 +638,7 @@ impl LlvmCodegen {
             other => other,
         };
         if let TypeExpr::Named(sn) = unwrapped {
-            if let Some(sdef) = self.structs.get(sn).cloned() {
+            if let Some(sdef) = self.structs.get(sn.as_str()).copied() {
                 let mut agg = "zeroinitializer".to_string();
                 for (idx, fd) in sdef.fields.iter().enumerate() {
                     let fv =
@@ -652,7 +652,7 @@ impl LlvmCodegen {
                 }
                 return agg;
             }
-            if self.typestates.contains_key(sn) {
+            if self.typestates.contains_key(sn.as_str()) {
                 let pw = self.layout.typestate_payload_words(sn);
                 let tag_idx = *word_idx;
                 *word_idx += 1;
@@ -827,7 +827,7 @@ impl LlvmCodegen {
                 Ok(gep)
             }
             SsaOp::StructInit { name, fields } => {
-                let sdef = self.structs[name].clone();
+                let sdef = self.structs[name.as_str()];
                 let mut agg = "undef".to_string();
                 for (idx, (fdef, fvid)) in sdef.fields.iter().zip(fields.iter()).enumerate() {
                     let fv = get(fvid)?;
@@ -859,7 +859,7 @@ impl LlvmCodegen {
                 variant_idx,
                 fields,
             } => {
-                let ts = self.typestates[typestate].clone();
+                let ts = self.typestates[typestate.as_str()];
                 let vdef = &ts.variants[*variant_idx];
                 let init = self.tmp();
                 ir.push_str(&format!(
@@ -900,7 +900,7 @@ impl LlvmCodegen {
                 field_ty,
             } => {
                 let b = get(base)?;
-                let ts = self.typestates[typestate].clone();
+                let ts = self.typestates[typestate.as_str()];
                 let vdef = &ts.variants[*variant_idx];
                 let mut word_idx: usize = vdef.fields[..*field_idx]
                     .iter()
@@ -972,7 +972,7 @@ impl LlvmCodegen {
                 args,
                 ret_ty,
             } => {
-                let ef = self.extern_fns[callee].clone();
+                let ef = self.extern_fns[callee.as_str()];
                 let mut operands = Vec::with_capacity(args.len());
                 for (a, p) in args.iter().zip(ef.params.iter()) {
                     let v = get(a)?;
@@ -995,8 +995,8 @@ impl LlvmCodegen {
             SsaOp::Call { callee, args, .. } => {
                 let def = self
                     .fns
-                    .get(callee)
-                    .cloned()
+                    .get(callee.as_str())
+                    .copied()
                     .ok_or_else(|| format!("llvm ssa: unknown fn '{callee}'"))?;
                 let mut operands = Vec::with_capacity(args.len());
                 for ((mode, a), p) in args.iter().zip(def.params.iter()) {
@@ -1525,7 +1525,7 @@ impl LlvmCodegen {
                 Ok("0".into())
             }
             SsaTableOp::Insert { table, args } => {
-                let tdef = self.tables[table].clone();
+                let tdef = self.tables[table.as_str()];
                 let mut ops = Vec::with_capacity(args.len());
                 for (a, col) in args.iter().zip(tdef.fields.iter()) {
                     let v = get(a)?;
@@ -1633,10 +1633,10 @@ impl LlvmCodegen {
             } => {
                 let gfn = self
                     .fns
-                    .get(gpu_fn)
-                    .cloned()
+                    .get(gpu_fn.as_str())
+                    .copied()
                     .ok_or_else(|| format!("codegen: unknown @gpu fn '{gpu_fn}'"))?;
-                let compiled = compile_gpu_fn_to_msl(&gfn)?;
+                let compiled = compile_gpu_fn_to_msl(gfn)?;
                 if !self.metal_kernels.contains(&compiled.kernel_name) {
                     self.metal_kernels.push(compiled.kernel_name.clone());
                 }
@@ -1664,10 +1664,10 @@ impl LlvmCodegen {
             } => {
                 let gfn = self
                     .fns
-                    .get(gpu_fn)
-                    .cloned()
+                    .get(gpu_fn.as_str())
+                    .copied()
                     .ok_or_else(|| format!("codegen: unknown @gpu fn '{gpu_fn}'"))?;
-                let compiled = crate::backend::codegen_metal::compile_gpu_fn2_to_msl(&gfn)?;
+                let compiled = crate::backend::codegen_metal::compile_gpu_fn2_to_msl(gfn)?;
                 if !self.metal_kernels.contains(&compiled.kernel_name) {
                     self.metal_kernels.push(compiled.kernel_name.clone());
                 }

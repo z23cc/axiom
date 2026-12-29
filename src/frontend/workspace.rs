@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::parser::parse_module;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,7 +40,7 @@ pub fn import_path_to_rel_ax(imp_path: &str) -> PathBuf {
 pub fn load_workspace(path: &Path) -> Result<LoadedWorkspace, String> {
     let mut files: BTreeMap<String, (PathBuf, String, Module)> = BTreeMap::new();
     let mut aliases: BTreeMap<(String, String), String> = BTreeMap::new();
-    let mut visited = BTreeSet::new();
+    let mut visited = BTreeMap::new();
 
     if path.is_dir() {
         // Package root with `axiom.toml`: honor `[package] entry` or `src/main.ax` / `main.ax`.
@@ -154,11 +154,15 @@ fn resolve_subpath_candidates(base: &Path, segs: &[&str]) -> Option<PathBuf> {
 
 fn load_file_recursive(
     fpath: &Path,
-    visited: &mut BTreeSet<PathBuf>,
+    visited: &mut BTreeMap<PathBuf, String>,
     files: &mut BTreeMap<String, (PathBuf, String, Module)>,
     aliases: &mut BTreeMap<(String, String), String>,
 ) -> Result<String, String> {
     let canon = fs::canonicalize(fpath).unwrap_or_else(|_| fpath.to_path_buf());
+    // Cache the declared name before following imports, including cycles.
+    if let Some(name) = visited.get(&canon) {
+        return Ok(name.clone());
+    }
     let src = fs::read_to_string(&canon)
         .map_err(|e| format!("error reading '{}': {}", fpath.display(), e))?;
     let m = parse_module(&src).map_err(|e| {
@@ -171,12 +175,14 @@ fn load_file_recursive(
         )
     })?;
     let mname = m.name.clone();
-    if !visited.insert(canon.clone()) {
-        return Ok(mname);
-    }
+    visited.insert(canon.clone(), mname.clone());
 
     let dir = canon.parent().unwrap_or_else(|| Path::new("."));
-    let (manifest_dir, manifest_deps, manifest_dep_dirs) = discover_manifest_info(dir);
+    let (manifest_dir, manifest_deps, manifest_dep_dirs) = if m.imports.is_empty() {
+        Default::default()
+    } else {
+        discover_manifest_info(dir)
+    };
     for imp_raw in &m.imports {
         let (imp_path, alias) = parse_import_spec(imp_raw);
         let segs: Vec<&str> = imp_path.split("::").filter(|s| !s.is_empty()).collect();

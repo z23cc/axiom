@@ -951,6 +951,12 @@ pub fn profile_memory_module(m: &Module, measure_live: bool) -> Result<MemProfil
         });
     }
 
+    if stats.vector_fills_presized > 0 {
+        global_hints.push(format!(
+            "Compiler applied Vec.with_capacity to {} fixed-size fill loop(s)",
+            stats.vector_fills_presized
+        ));
+    }
     if soa_dead_cols_eliminated > 0 {
         global_hints.push(format!(
             "Auto-SoA DCE eliminated {} dead struct column(s) at compile time",

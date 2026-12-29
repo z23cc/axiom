@@ -556,6 +556,40 @@ typedef struct {
     uint8_t is_arena;
 } AxVec;
 
+static _Noreturn void ax_vec_alloc_failed(void) {
+    fprintf(stderr, "[Axiom Panic] Vec allocation failed\n");
+    exit(102);
+}
+
+// Grow the data buffer only. A tail allocation can use the rest of the current
+// slab in place. Interleaved allocations and slab changes require a copy.
+static void* ax_vec_grow(void* data, uint64_t len, uint64_t cap, uint64_t new_cap,
+                         size_t elem_size, uint8_t is_arena) {
+    // Leave room for slab alignment and keep doubling representable in uint64_t.
+    if (new_cap > PTRDIFF_MAX / elem_size) {
+        fprintf(stderr, "[Axiom Panic] Vec capacity overflow\n");
+        exit(102);
+    }
+    size_t bytes = (size_t)new_cap * elem_size;
+    void* next;
+    if (is_arena) {
+        AxArenaSlab* s = tl_arena ? tl_arena->head : NULL;
+        size_t old_bytes = (size_t)cap * elem_size;
+        if (data && s && old_bytes <= s->off && data == s->base + (s->off - old_bytes)
+            && bytes - old_bytes <= s->cap - s->off) {
+            s->off += bytes - old_bytes;
+            return data;
+        }
+        // Vec reads only initialized elements below len, never the spare capacity.
+        next = s ? ax_arena_alloc_uninit(bytes, 8) : NULL;
+        if (next && len) memcpy(next, data, (size_t)len * elem_size);
+    } else {
+        next = data ? realloc(data, bytes) : malloc(bytes);
+    }
+    if (!next) ax_vec_alloc_failed();
+    return next;
+}
+
 void* axiom_vec_new(void) {
     AxVec* v = (AxVec*)ax_arena_alloc_aligned(sizeof(AxVec), 8);
     if (v) {
@@ -563,46 +597,22 @@ void* axiom_vec_new(void) {
         return v;
     }
     AxVec* hv = (AxVec*)calloc(1, sizeof(AxVec));
-    if (hv) ax_mem_track_alloc();
+    if (!hv) ax_vec_alloc_failed();
+    ax_mem_track_alloc();
     return hv;
-}
-
-void* axiom_vec_with_capacity(uint64_t cap) {
-    AxVec* v = (AxVec*)axiom_vec_new();
-    if (!v || cap == 0) return v;
-    if (v->is_arena && tl_arena != NULL) {
-        uint64_t* nd = (uint64_t*)ax_arena_alloc_uninit((size_t)cap * sizeof(uint64_t), 8);
-        if (nd) {
-            v->data = nd;
-            v->cap = cap;
-        }
-    } else {
-        uint64_t* nd = (uint64_t*)malloc((size_t)cap * sizeof(uint64_t));
-        if (nd) {
-            v->data = nd;
-            v->cap = cap;
-        }
-    }
-    return v;
 }
 
 void axiom_vec_reserve(void* vp, uint64_t cap) {
     AxVec* v = (AxVec*)vp;
     if (!v || cap <= v->cap) return;
-    if (v->is_arena && tl_arena != NULL) {
-        uint64_t* nd = (uint64_t*)ax_arena_alloc_uninit((size_t)cap * sizeof(uint64_t), 8);
-        if (nd) {
-            if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(uint64_t));
-            v->data = nd;
-            v->cap = cap;
-        }
-    } else {
-        uint64_t* nd = (uint64_t*)realloc(v->data, (size_t)cap * sizeof(uint64_t));
-        if (nd) {
-            v->data = nd;
-            v->cap = cap;
-        }
-    }
+    v->data = ax_vec_grow(v->data, v->len, v->cap, cap, sizeof(*v->data), v->is_arena);
+    v->cap = cap;
+}
+
+void* axiom_vec_with_capacity(uint64_t cap) {
+    AxVec* v = (AxVec*)axiom_vec_new();
+    axiom_vec_reserve(v, cap);
+    return v;
 }
 
 void axiom_vec_drop(void* vp) {
@@ -617,18 +627,7 @@ void axiom_vec_push(void* vp, uint64_t val) {
     AxVec* v = (AxVec*)vp;
     if (!v) return;
     if (v->len == v->cap) {
-        uint64_t nc = v->cap == 0 ? 16 : v->cap * 2;
-        if (v->is_arena && tl_arena != NULL) {
-            uint64_t* nd = (uint64_t*)ax_arena_alloc_aligned((size_t)nc * sizeof(uint64_t), 8);
-            if (nd) {
-                if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(uint64_t));
-                v->data = nd;
-                v->cap = nc;
-            }
-        } else {
-            v->data = (uint64_t*)realloc(v->data, (size_t)nc * sizeof(uint64_t));
-            v->cap = nc;
-        }
+        axiom_vec_reserve(v, v->cap == 0 ? 16 : v->cap * 2);
     }
     v->data[v->len++] = val;
 }
@@ -1009,46 +1008,22 @@ void* axiom_vec_u8_new(void) {
         return v;
     }
     AxVecU8* hv = (AxVecU8*)calloc(1, sizeof(AxVecU8));
-    if (hv) ax_mem_track_alloc();
+    if (!hv) ax_vec_alloc_failed();
+    ax_mem_track_alloc();
     return hv;
-}
-
-void* axiom_vec_u8_with_capacity(uint64_t cap) {
-    AxVecU8* v = (AxVecU8*)axiom_vec_u8_new();
-    if (!v || cap == 0) return v;
-    if (v->is_arena && tl_arena != NULL) {
-        uint8_t* nd = (uint8_t*)ax_arena_alloc_uninit((size_t)cap, 8);
-        if (nd) {
-            v->data = nd;
-            v->cap = cap;
-        }
-    } else {
-        uint8_t* nd = (uint8_t*)malloc((size_t)cap);
-        if (nd) {
-            v->data = nd;
-            v->cap = cap;
-        }
-    }
-    return v;
 }
 
 void axiom_vec_u8_reserve(void* vp, uint64_t cap) {
     AxVecU8* v = (AxVecU8*)vp;
     if (!v || cap <= v->cap) return;
-    if (v->is_arena && tl_arena != NULL) {
-        uint8_t* nd = (uint8_t*)ax_arena_alloc_uninit((size_t)cap, 8);
-        if (nd) {
-            if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len);
-            v->data = nd;
-            v->cap = cap;
-        }
-    } else {
-        uint8_t* nd = (uint8_t*)realloc(v->data, (size_t)cap);
-        if (nd) {
-            v->data = nd;
-            v->cap = cap;
-        }
-    }
+    v->data = ax_vec_grow(v->data, v->len, v->cap, cap, sizeof(*v->data), v->is_arena);
+    v->cap = cap;
+}
+
+void* axiom_vec_u8_with_capacity(uint64_t cap) {
+    AxVecU8* v = (AxVecU8*)axiom_vec_u8_new();
+    axiom_vec_u8_reserve(v, cap);
+    return v;
 }
 
 void axiom_vec_u8_drop(void* vp) {
@@ -1063,18 +1038,7 @@ void axiom_vec_u8_push(void* vp, uint64_t val) {
     AxVecU8* v = (AxVecU8*)vp;
     if (!v) return;
     if (v->len == v->cap) {
-        uint64_t nc = v->cap == 0 ? 16 : v->cap * 2;
-        if (v->is_arena && tl_arena != NULL) {
-            uint8_t* nd = (uint8_t*)ax_arena_alloc_aligned((size_t)nc, 8);
-            if (nd) {
-                if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len);
-                v->data = nd;
-                v->cap = nc;
-            }
-        } else {
-            v->data = (uint8_t*)realloc(v->data, (size_t)nc);
-            v->cap = nc;
-        }
+        axiom_vec_u8_reserve(v, v->cap == 0 ? 16 : v->cap * 2);
     }
     v->data[v->len++] = (uint8_t)val;
 }
@@ -1148,46 +1112,22 @@ void* axiom_vec_f32_new(void) {
         return v;
     }
     AxVecF32* hv = (AxVecF32*)calloc(1, sizeof(AxVecF32));
-    if (hv) ax_mem_track_alloc();
+    if (!hv) ax_vec_alloc_failed();
+    ax_mem_track_alloc();
     return hv;
-}
-
-void* axiom_vec_f32_with_capacity(uint64_t cap) {
-    AxVecF32* v = (AxVecF32*)axiom_vec_f32_new();
-    if (!v || cap == 0) return v;
-    if (v->is_arena && tl_arena != NULL) {
-        float* nd = (float*)ax_arena_alloc_uninit((size_t)cap * sizeof(float), 8);
-        if (nd) {
-            v->data = nd;
-            v->cap = cap;
-        }
-    } else {
-        float* nd = (float*)malloc((size_t)cap * sizeof(float));
-        if (nd) {
-            v->data = nd;
-            v->cap = cap;
-        }
-    }
-    return v;
 }
 
 void axiom_vec_f32_reserve(void* vp, uint64_t cap) {
     AxVecF32* v = (AxVecF32*)vp;
     if (!v || cap <= v->cap) return;
-    if (v->is_arena && tl_arena != NULL) {
-        float* nd = (float*)ax_arena_alloc_uninit((size_t)cap * sizeof(float), 8);
-        if (nd) {
-            if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(float));
-            v->data = nd;
-            v->cap = cap;
-        }
-    } else {
-        float* nd = (float*)realloc(v->data, (size_t)cap * sizeof(float));
-        if (nd) {
-            v->data = nd;
-            v->cap = cap;
-        }
-    }
+    v->data = ax_vec_grow(v->data, v->len, v->cap, cap, sizeof(*v->data), v->is_arena);
+    v->cap = cap;
+}
+
+void* axiom_vec_f32_with_capacity(uint64_t cap) {
+    AxVecF32* v = (AxVecF32*)axiom_vec_f32_new();
+    axiom_vec_f32_reserve(v, cap);
+    return v;
 }
 
 void axiom_vec_f32_drop(void* vp) {
@@ -1202,18 +1142,7 @@ void axiom_vec_f32_push(void* vp, double val) {
     AxVecF32* v = (AxVecF32*)vp;
     if (!v) return;
     if (v->len == v->cap) {
-        uint64_t nc = v->cap == 0 ? 16 : v->cap * 2;
-        if (v->is_arena && tl_arena != NULL) {
-            float* nd = (float*)ax_arena_alloc_aligned((size_t)nc * sizeof(float), 8);
-            if (nd) {
-                if (v->data && v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(float));
-                v->data = nd;
-                v->cap = nc;
-            }
-        } else {
-            v->data = (float*)realloc(v->data, (size_t)nc * sizeof(float));
-            v->cap = nc;
-        }
+        axiom_vec_f32_reserve(v, v->cap == 0 ? 16 : v->cap * 2);
     }
     v->data[v->len++] = (float)val;
 }
@@ -1276,19 +1205,24 @@ uint64_t axiom_vec_f32_bytes(void* vp) {
 #define AX_CTRL_EMPTY   ((uint8_t)0x80u)
 #define AX_CTRL_DELETED ((uint8_t)0xFEu)
 
-static inline uint32_t ax_swiss_match_tag(const uint8_t* ctrl, uint8_t tag) {
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    static const uint8_t bit_w[16] = {
-        1, 2, 4, 8, 16, 32, 64, 128,
-        1, 2, 4, 8, 16, 32, 64, 128
-    };
-    uint8x16_t g = vld1q_u8(ctrl);
-    uint8x16_t eq = vceqq_u8(g, vdupq_n_u8(tag));
-    uint8x16_t w = vandq_u8(eq, vld1q_u8(bit_w));
-    uint8x8_t p1 = vpadd_u8(vget_low_u8(w), vget_high_u8(w));
-    uint8x8_t p2 = vpadd_u8(p1, p1);
-    uint8x8_t p3 = vpadd_u8(p2, p2);
-    return (uint32_t)vget_lane_u16(vreinterpret_u16_u8(p3), 0);
+#if (defined(__ARM_NEON) || defined(__aarch64__)) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define AX_SWISS_NEON 1
+// SHRN packs adjacent comparison bytes into nibbles. Keep one bit per
+// nibble so the standard mask &= mask - 1 iterator still visits each match once.
+typedef uint64_t AxSwissMask;
+static inline AxSwissMask ax_swiss_arm_mask(uint8x16_t matches) {
+    uint8x8_t packed = vshrn_n_u16(vreinterpretq_u16_u8(matches), 4);
+    return vget_lane_u64(vreinterpret_u64_u8(packed), 0) & 0x1111111111111111ULL;
+}
+static inline unsigned ax_swiss_first(AxSwissMask bits) { return __builtin_ctzll(bits) >> 2; }
+#else
+typedef uint32_t AxSwissMask;
+static inline unsigned ax_swiss_first(AxSwissMask bits) { return __builtin_ctz(bits); }
+#endif
+
+static inline AxSwissMask ax_swiss_match_tag(const uint8_t* ctrl, uint8_t tag) {
+#ifdef AX_SWISS_NEON
+    return ax_swiss_arm_mask(vceqq_u8(vld1q_u8(ctrl), vdupq_n_u8(tag)));
 #elif defined(__SSE2__)
     __m128i g = _mm_loadu_si128((const __m128i*)ctrl);
     return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_set1_epi8((char)tag)));
@@ -1301,19 +1235,9 @@ static inline uint32_t ax_swiss_match_tag(const uint8_t* ctrl, uint8_t tag) {
 #endif
 }
 
-static inline uint32_t ax_swiss_match_empty_or_deleted(const uint8_t* ctrl) {
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    static const uint8_t bit_w[16] = {
-        1, 2, 4, 8, 16, 32, 64, 128,
-        1, 2, 4, 8, 16, 32, 64, 128
-    };
-    int8x16_t g = vld1q_s8((const int8_t*)ctrl);
-    uint8x16_t neg = vcltzq_s8(g); // MSB == 1 iff EMPTY (0x80) or DELETED (0xFE)
-    uint8x16_t w = vandq_u8(neg, vld1q_u8(bit_w));
-    uint8x8_t p1 = vpadd_u8(vget_low_u8(w), vget_high_u8(w));
-    uint8x8_t p2 = vpadd_u8(p1, p1);
-    uint8x8_t p3 = vpadd_u8(p2, p2);
-    return (uint32_t)vget_lane_u16(vreinterpret_u16_u8(p3), 0);
+static inline AxSwissMask ax_swiss_match_empty_or_deleted(const uint8_t* ctrl) {
+#ifdef AX_SWISS_NEON
+    return ax_swiss_arm_mask(vcltzq_s8(vld1q_s8((const int8_t*)ctrl)));
 #elif defined(__SSE2__)
     __m128i g = _mm_loadu_si128((const __m128i*)ctrl);
     return (uint32_t)_mm_movemask_epi8(g);
@@ -1333,17 +1257,26 @@ static inline uint64_t ax_swiss_hash_u64(uint64_t x) {
     return x;
 }
 
-static inline uint64_t ax_swiss_next_pow2_for(uint64_t want_elems) {
-    uint64_t target = (want_elems * 8ULL) / 7ULL + 1ULL;
-    uint64_t cap = 16ULL;
-    while (cap < target && cap < (1ULL << 30)) cap <<= 1;
-    return cap;
-}
-
 typedef struct {
     uint64_t key;
     uint64_t val;
 } AxMapEntry;
+
+static _Noreturn void ax_map_alloc_failed(void) {
+    fprintf(stderr, "[Axiom Panic] Map allocation failed or capacity exceeded\n");
+    exit(102);
+}
+
+static inline uint64_t ax_swiss_next_pow2_for(uint64_t want_elems) {
+    // The last slot in the 7/8 load budget is usable. Avoid doubling a
+    // reservation of exactly 14, 28, ... entries, and never multiply the request.
+    if (want_elems > PTRDIFF_MAX / sizeof(AxMapEntry)) ax_map_alloc_failed();
+    // Keep the existing limit on speculative reservations. Actual insertions
+    // may grow beyond it, with a size check at each table allocation.
+    uint64_t cap = 16;
+    while (want_elems > cap - cap / 8 && cap < (1ULL << 30)) cap *= 2;
+    return cap;
+}
 
 typedef struct {
     uint8_t* ctrl;      // cap + 16 mirrored control bytes
@@ -1360,20 +1293,22 @@ static inline void ax_map_set_ctrl(AxMap* m, uint64_t idx, uint8_t tag) {
 }
 
 static void ax_map_alloc_table(AxMap* m, uint64_t new_cap) {
+    if (new_cap > PTRDIFF_MAX / sizeof(AxMapEntry)) ax_map_alloc_failed();
     size_t ctrl_bytes = (size_t)(new_cap + 16);
     size_t ent_bytes = (size_t)new_cap * sizeof(AxMapEntry);
     uint8_t* nc = NULL;
     AxMapEntry* ne = NULL;
     if (m->is_arena && tl_arena != NULL) {
-        nc = (uint8_t*)ax_arena_alloc_aligned(ctrl_bytes, 16);
-        ne = (AxMapEntry*)ax_arena_alloc_aligned(ent_bytes, 16);
+        // Control bytes are filled below. Only occupied slots have initialized payloads.
+        nc = (uint8_t*)ax_arena_alloc_uninit(ctrl_bytes, 16);
+        ne = (AxMapEntry*)ax_arena_alloc_uninit(ent_bytes, 16);
     } else {
         nc = (uint8_t*)malloc(ctrl_bytes);
         ne = (AxMapEntry*)malloc(ent_bytes);
     }
     if (!nc || !ne) {
         if (!m->is_arena) { free(nc); free(ne); }
-        return;
+        ax_map_alloc_failed();
     }
     memset(nc, AX_CTRL_EMPTY, ctrl_bytes);
     uint8_t* old_ctrl = m->ctrl;
@@ -1392,9 +1327,9 @@ static void ax_map_alloc_table(AxMap* m, uint64_t new_cap) {
                 uint64_t h = ax_swiss_hash_u64(k);
                 uint64_t pos = (h >> 7) & mask;
                 for (uint64_t step = 0;; step += 16) {
-                    uint32_t em = ax_swiss_match_empty_or_deleted(m->ctrl + pos);
+                    AxSwissMask em = ax_swiss_match_empty_or_deleted(m->ctrl + pos);
                     if (em) {
-                        uint64_t dst = (pos + (uint64_t)__builtin_ctz(em)) & mask;
+                        uint64_t dst = (pos + (uint64_t)ax_swiss_first(em)) & mask;
                         ax_map_set_ctrl(m, dst, tag);
                         m->entries[dst] = old_entries[i];
                         m->growth_left--;
@@ -1417,10 +1352,10 @@ void* axiom_map_with_capacity(uint64_t cap_elems) {
         m->is_arena = 1;
     } else {
         m = (AxMap*)calloc(1, sizeof(AxMap));
-        if (!m) return NULL;
+        if (!m) ax_map_alloc_failed();
         ax_mem_track_alloc();
     }
-    uint64_t init_cap = cap_elems > 0 ? ax_swiss_next_pow2_for(cap_elems) : 16ULL;
+    uint64_t init_cap = ax_swiss_next_pow2_for(cap_elems);
     ax_map_alloc_table(m, init_cap);
     return m;
 }
@@ -1475,19 +1410,15 @@ void* axiom_map_values(void* mp) {
 void axiom_map_set(void* mp, uint64_t key, uint64_t val) {
     AxMap* m = (AxMap*)mp;
     if (!m) return;
-    if (__builtin_expect(m->growth_left == 0, 0)) {
-        uint64_t next_cap = (m->len * 2ULL >= m->cap) ? (m->cap ? m->cap * 2ULL : 16ULL) : m->cap;
-        ax_map_alloc_table(m, next_cap);
-    }
     uint64_t h = ax_swiss_hash_u64(key);
     uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
     uint64_t pos = (h >> 7) & mask;
     uint64_t first_del = UINT64_MAX;
-    for (uint64_t step = 0;; step += 16) {
-        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+    for (uint64_t step = 0;;) {
+        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
         while (match) {
-            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (m->entries[idx].key == key) {
                 m->entries[idx].val = val;
                 return;
@@ -1495,16 +1426,24 @@ void axiom_map_set(void* mp, uint64_t key, uint64_t val) {
             match &= match - 1;
         }
         if (first_del == UINT64_MAX) {
-            uint32_t dm = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_DELETED);
-            if (dm) first_del = (pos + (uint64_t)__builtin_ctz(dm)) & mask;
+            AxSwissMask dm = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_DELETED);
+            if (dm) first_del = (pos + (uint64_t)ax_swiss_first(dm)) & mask;
         }
-        uint32_t em = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY);
+        AxSwissMask em = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY);
         if (em) {
             uint64_t dst;
             if (first_del != UINT64_MAX) {
                 dst = first_del;
+            } else if (__builtin_expect(m->growth_left == 0, 0)) {
+                // Updating a key or reusing a tombstone consumes no empty slots.
+                uint64_t next_cap = m->len * 2ULL >= m->cap ? m->cap * 2ULL : m->cap;
+                ax_map_alloc_table(m, next_cap);
+                mask = m->cap - 1;
+                pos = (h >> 7) & mask;
+                step = 0;
+                continue;
             } else {
-                dst = (pos + (uint64_t)__builtin_ctz(em)) & mask;
+                dst = (pos + (uint64_t)ax_swiss_first(em)) & mask;
                 m->growth_left--;
             }
             ax_map_set_ctrl(m, dst, h2);
@@ -1513,7 +1452,8 @@ void axiom_map_set(void* mp, uint64_t key, uint64_t val) {
             m->len++;
             return;
         }
-        pos = (pos + step + 16) & mask;
+        step += 16;
+        pos = (pos + step) & mask;
     }
 }
 
@@ -1525,9 +1465,9 @@ uint64_t axiom_map_get(void* mp, uint64_t key) {
     uint64_t mask = m->cap - 1;
     uint64_t pos = (h >> 7) & mask;
     for (uint64_t step = 0;; step += 16) {
-        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
         while (match) {
-            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (m->entries[idx].key == key) return m->entries[idx].val;
             match &= match - 1;
         }
@@ -1544,9 +1484,9 @@ int8_t axiom_map_has(void* mp, uint64_t key) {
     uint64_t mask = m->cap - 1;
     uint64_t pos = (h >> 7) & mask;
     for (uint64_t step = 0;; step += 16) {
-        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
         while (match) {
-            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (m->entries[idx].key == key) return 1;
             match &= match - 1;
         }
@@ -1568,9 +1508,9 @@ int8_t axiom_map_remove(void* mp, uint64_t key) {
     uint64_t mask = m->cap - 1;
     uint64_t pos = (h >> 7) & mask;
     for (uint64_t step = 0;; step += 16) {
-        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
         while (match) {
-            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (m->entries[idx].key == key) {
                 ax_map_set_ctrl(m, idx, AX_CTRL_DELETED);
                 m->entries[idx].val = 0;
@@ -2358,22 +2298,24 @@ static inline void ax_smap_set_ctrl(AxStrMap* m, uint64_t idx, uint8_t tag) {
 }
 
 static void ax_smap_alloc_table(AxStrMap* m, uint64_t new_cap) {
+    if (new_cap > PTRDIFF_MAX / sizeof(AxMapEntry)) ax_map_alloc_failed();
     size_t ctrl_bytes = (size_t)(new_cap + 16);
     uint8_t* nc = NULL;
     char** nk = NULL;
     uint64_t* nv = NULL;
     if (m->is_arena && tl_arena != NULL) {
-        nc = (uint8_t*)ax_arena_alloc_aligned(ctrl_bytes, 16);
-        nk = (char**)ax_arena_alloc_aligned((size_t)new_cap * sizeof(char*), 16);
-        nv = (uint64_t*)ax_arena_alloc_aligned((size_t)new_cap * sizeof(uint64_t), 16);
+        // Control bytes are filled below. Only occupied slots have initialized payloads.
+        nc = (uint8_t*)ax_arena_alloc_uninit(ctrl_bytes, 16);
+        nk = (char**)ax_arena_alloc_uninit((size_t)new_cap * sizeof(char*), 16);
+        nv = (uint64_t*)ax_arena_alloc_uninit((size_t)new_cap * sizeof(uint64_t), 16);
     } else {
         nc = (uint8_t*)malloc(ctrl_bytes);
-        nk = (char**)calloc((size_t)new_cap, sizeof(char*));
-        nv = (uint64_t*)calloc((size_t)new_cap, sizeof(uint64_t));
+        nk = (char**)malloc((size_t)new_cap * sizeof(char*));
+        nv = (uint64_t*)malloc((size_t)new_cap * sizeof(uint64_t));
     }
     if (!nc || !nk || !nv) {
         if (!m->is_arena) { free(nc); free(nk); free(nv); }
-        return;
+        ax_map_alloc_failed();
     }
     memset(nc, AX_CTRL_EMPTY, ctrl_bytes);
     uint8_t* oc = m->ctrl;
@@ -2393,9 +2335,9 @@ static void ax_smap_alloc_table(AxStrMap* m, uint64_t new_cap) {
                 uint64_t h = ax_fnv1a_str(ok[i]);
                 uint64_t pos = (h >> 7) & mask;
                 for (uint64_t step = 0;; step += 16) {
-                    uint32_t em = ax_swiss_match_empty_or_deleted(m->ctrl + pos);
+                    AxSwissMask em = ax_swiss_match_empty_or_deleted(m->ctrl + pos);
                     if (em) {
-                        uint64_t dst = (pos + (uint64_t)__builtin_ctz(em)) & mask;
+                        uint64_t dst = (pos + (uint64_t)ax_swiss_first(em)) & mask;
                         ax_smap_set_ctrl(m, dst, tag);
                         m->keys[dst] = ok[i];
                         m->vals[dst] = ov[i];
@@ -2418,10 +2360,10 @@ void* axiom_smap_with_capacity(uint64_t cap_elems) {
         m->is_arena = 1;
     } else {
         m = (AxStrMap*)calloc(1, sizeof(AxStrMap));
-        if (!m) return NULL;
+        if (!m) ax_map_alloc_failed();
         ax_mem_track_alloc();
     }
-    uint64_t init_cap = cap_elems > 0 ? ax_swiss_next_pow2_for(cap_elems) : 16ULL;
+    uint64_t init_cap = ax_swiss_next_pow2_for(cap_elems);
     ax_smap_alloc_table(m, init_cap);
     return m;
 }
@@ -2456,19 +2398,15 @@ void axiom_smap_drop(void* mp) {
 void axiom_smap_set(void* mp, const char* key, uint64_t val) {
     AxStrMap* m = (AxStrMap*)mp;
     if (!m || !key) return;
-    if (__builtin_expect(m->growth_left == 0, 0)) {
-        uint64_t next_cap = (m->len * 2ULL >= m->cap) ? (m->cap ? m->cap * 2ULL : 16ULL) : m->cap;
-        ax_smap_alloc_table(m, next_cap);
-    }
     uint64_t h = ax_fnv1a_str(key);
     uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
     uint64_t pos = (h >> 7) & mask;
     uint64_t first_del = UINT64_MAX;
-    for (uint64_t step = 0;; step += 16) {
-        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+    for (uint64_t step = 0;;) {
+        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
         while (match) {
-            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (strcmp(m->keys[idx], key) == 0) {
                 m->vals[idx] = val;
                 return;
@@ -2476,32 +2414,38 @@ void axiom_smap_set(void* mp, const char* key, uint64_t val) {
             match &= match - 1;
         }
         if (first_del == UINT64_MAX) {
-            uint32_t dm = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_DELETED);
-            if (dm) first_del = (pos + (uint64_t)__builtin_ctz(dm)) & mask;
+            AxSwissMask dm = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_DELETED);
+            if (dm) first_del = (pos + (uint64_t)ax_swiss_first(dm)) & mask;
         }
-        uint32_t em = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY);
+        AxSwissMask em = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY);
         if (em) {
             uint64_t dst;
             if (first_del != UINT64_MAX) {
                 dst = first_del;
+            } else if (__builtin_expect(m->growth_left == 0, 0)) {
+                // Updating a key or reusing a tombstone consumes no empty slots.
+                uint64_t next_cap = m->len * 2ULL >= m->cap ? m->cap * 2ULL : m->cap;
+                ax_smap_alloc_table(m, next_cap);
+                mask = m->cap - 1;
+                pos = (h >> 7) & mask;
+                step = 0;
+                continue;
             } else {
-                dst = (pos + (uint64_t)__builtin_ctz(em)) & mask;
+                dst = (pos + (uint64_t)ax_swiss_first(em)) & mask;
                 m->growth_left--;
             }
-            ax_smap_set_ctrl(m, dst, h2);
-            if (m->is_arena && tl_arena != NULL) {
-                size_t kn = strlen(key) + 1;
-                char* kp = (char*)ax_arena_alloc_aligned(kn, 1);
-                if (kp) memcpy(kp, key, kn);
-                m->keys[dst] = kp ? kp : (char*)"";
-            } else {
-                m->keys[dst] = ax_strdup(key);
-            }
+            size_t kn = strlen(key) + 1;
+            char* kp = m->is_arena ? (char*)ax_arena_alloc_uninit(kn, 1) : (char*)malloc(kn);
+            if (!kp) ax_map_alloc_failed();
+            memcpy(kp, key, kn);
+            m->keys[dst] = kp;
             m->vals[dst] = val;
+            ax_smap_set_ctrl(m, dst, h2);
             m->len++;
             return;
         }
-        pos = (pos + step + 16) & mask;
+        step += 16;
+        pos = (pos + step) & mask;
     }
 }
 
@@ -2513,9 +2457,9 @@ uint64_t axiom_smap_get(void* mp, const char* key) {
     uint64_t mask = m->cap - 1;
     uint64_t pos = (h >> 7) & mask;
     for (uint64_t step = 0;; step += 16) {
-        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
         while (match) {
-            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (strcmp(m->keys[idx], key) == 0) return m->vals[idx];
             match &= match - 1;
         }
@@ -2532,9 +2476,9 @@ uint64_t axiom_smap_has(void* mp, const char* key) {
     uint64_t mask = m->cap - 1;
     uint64_t pos = (h >> 7) & mask;
     for (uint64_t step = 0;; step += 16) {
-        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
         while (match) {
-            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (strcmp(m->keys[idx], key) == 0) return 1;
             match &= match - 1;
         }
@@ -2588,9 +2532,9 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
     uint64_t mask = m->cap - 1;
     uint64_t pos = (h >> 7) & mask;
     for (uint64_t step = 0;; step += 16) {
-        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        AxSwissMask match = ax_swiss_match_tag(m->ctrl + pos, h2);
         while (match) {
-            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (strcmp(m->keys[idx], key) == 0) {
                 if (!m->is_arena) free(m->keys[idx]);
                 m->keys[idx] = NULL;
@@ -2609,11 +2553,9 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
 void axiom_smap_clear(void* mp) {
     AxStrMap* m = (AxStrMap*)mp;
     if (!m || m->cap == 0) return;
-    for (uint64_t i = 0; i < m->cap; i++) {
-        if ((m->ctrl[i] & 0x80u) == 0 && m->keys[i]) {
-            if (!m->is_arena) free(m->keys[i]);
-            m->keys[i] = NULL;
-            m->vals[i] = 0;
+    if (!m->is_arena) {
+        for (uint64_t i = 0; i < m->cap; i++) {
+            if ((m->ctrl[i] & 0x80u) == 0) free(m->keys[i]);
         }
     }
     memset(m->ctrl, AX_CTRL_EMPTY, (size_t)(m->cap + 16));

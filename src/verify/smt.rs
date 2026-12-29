@@ -75,58 +75,66 @@ pub struct FnVerification {
 /// `m` with stdlib types linked and every generic struct and enum replaced by its instances.
 /// A proof needs the declared type of each field.
 pub(crate) fn with_concrete_types(m: &Module) -> Cow<'_, Module> {
-    let mut concrete = m.clone();
-    let orig_len = concrete.items.len();
-    crate::stdlib::link_referenced_stdlib(&mut concrete);
-    let linked_stdlib = concrete.items.len() != orig_len;
-    let has_generics = crate::opt::generic_types::has_generic_adts(&concrete);
-    if !linked_stdlib && !has_generics {
-        return Cow::Borrowed(m);
+    let mut concrete = crate::stdlib::with_referenced_stdlib(m);
+    if crate::opt::generic_types::has_generic_adts(&concrete) {
+        monomorphize_generic_fns(concrete.to_mut(), OnUnknownType::KeepCall);
+        crate::opt::generic_types::monomorphize_generic_types(concrete.to_mut());
     }
-    if has_generics {
-        monomorphize_generic_fns(&mut concrete, OnUnknownType::KeepCall);
-        crate::opt::generic_types::monomorphize_generic_types(&mut concrete);
-    }
-    Cow::Owned(concrete)
+    concrete
 }
 
 pub fn verify_module(m: &Module) -> Vec<FnVerification> {
     let m = &*with_concrete_types(m);
-    let defs = Definitions::new(m);
-    let fn_list: Vec<&FnDef> = m
+    let functions: Vec<_> = m
         .items
         .iter()
         .filter_map(|it| match it {
             Item::Fn(f) => Some(f),
             _ => None,
         })
+        .enumerate()
         .collect();
+    let mut results = vec![None; functions.len()];
+    verify_pending(m, &functions, &mut results);
+    results
+        .into_iter()
+        .map(|v| v.expect("missing verification result"))
+        .collect()
+}
 
-    let contract_fns = fn_list
-        .iter()
-        .filter(|f| fn_has_smt_obligations(f, &defs.refinements, &defs.fns))
-        .count();
-
-    // Parallel multi-core Z3 verification via `std::thread::scope` (zero external crates!)
-    let workers = match contract_fns {
-        0 => return fn_list.iter().map(|f| defs.verify(f)).collect(),
-        1 => 1,
-        _ => z3_pool::recommended_parallelism().min(fn_list.len()),
-    };
-    let chunk_size = fn_list.len().div_ceil(workers);
-    let mut results = vec![None; fn_list.len()];
-    let defs = &defs;
-
+/// Only build the solver's definitions and reserve worker stacks for functions
+/// that need a proof. The caller supplies the source order, including cache hits.
+pub(super) fn verify_pending(
+    m: &Module,
+    functions: &[(usize, &FnDef)],
+    results: &mut [Option<FnVerification>],
+) -> usize {
+    if functions.is_empty() {
+        return 0;
+    }
+    let index = ObligationIndex::new(m);
+    let mut pending = Vec::new();
+    for &(idx, f) in functions {
+        if index.needs_prover(f) {
+            pending.push((idx, f));
+        } else {
+            results[idx] = Some(unchecked(f));
+        }
+    }
+    if pending.is_empty() {
+        return 0;
+    }
+    let defs = Definitions::new(m);
+    let workers = z3_pool::recommended_parallelism().min(pending.len());
     std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for (chunk_idx, chunk) in fn_list.chunks(chunk_size).enumerate() {
-            let base = chunk_idx * chunk_size;
+        let mut handles = Vec::with_capacity(workers);
+        let defs = &defs;
+        for chunk in pending.chunks(pending.len().div_ceil(workers)) {
             handles.push(spawn_prover(s, move || {
-                let mut local = Vec::with_capacity(chunk.len());
-                for (off, f) in chunk.iter().enumerate() {
-                    local.push((base + off, defs.verify(f)));
-                }
-                local
+                chunk
+                    .iter()
+                    .map(|&(idx, f)| (idx, verify_fn(f, defs)))
+                    .collect::<Vec<_>>()
             }));
         }
         for h in handles {
@@ -135,16 +143,12 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
             }
         }
     });
-
-    results
-        .into_iter()
-        .map(|v| v.expect("missing verification result"))
-        .collect()
+    pending.len()
 }
 
 /// A thread that can prove long functions. A proof recurses once per statement, and the default
 /// stack of a thread ends after less than a thousand.
-pub(super) fn spawn_prover<'scope, T: Send + 'scope>(
+fn spawn_prover<'scope, T: Send + 'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     prove: impl FnOnce() -> T + Send + 'scope,
 ) -> std::thread::ScopedJoinHandle<'scope, T> {
@@ -186,108 +190,100 @@ fn block_has_loop_contract(blk: &Block) -> bool {
     false
 }
 
-pub(crate) fn fn_has_smt_obligations(
-    f: &FnDef,
-    refinements: &BTreeMap<String, RefinementTypeDef>,
-    fns: &BTreeMap<String, FnDef>,
-) -> bool {
-    if !f.requires.is_empty()
-        || !f.ensures.is_empty()
-        || f.decreases.is_some()
-        || block_has_loop_contract(&f.body)
-    {
-        return true;
-    }
-    if refinements.is_empty() {
-        return false;
-    }
-    let is_ref = |ty: &TypeExpr| {
-        matches!(
-            ty,
-            TypeExpr::Named(n)
-                if refinements
-                    .get(n)
-                    .is_some_and(|td| !matches!(td.predicate, Expr::BoolLit(true, _)))
-        )
-    };
-    if is_ref(&f.ret_ty) || f.params.iter().any(|p| is_ref(&p.ty)) {
-        return true;
-    }
-    fn block_uses_refinement(
-        blk: &Block,
-        refinements: &BTreeMap<String, RefinementTypeDef>,
-        fns: &BTreeMap<String, FnDef>,
-    ) -> bool {
-        let is_ref = |ty: &TypeExpr| {
-            matches!(
-                ty,
-                TypeExpr::Named(n)
-                    if refinements
-                        .get(n)
-                        .is_some_and(|td| !matches!(td.predicate, Expr::BoolLit(true, _)))
-            )
+/// Only refinement predicates and parameter types affect whether a call
+/// needs a proof. Borrow the declarations without copying any bodies.
+struct ObligationIndex<'a> {
+    refinements: BTreeSet<&'a str>,
+    refined_params: BTreeSet<&'a str>,
+}
+
+impl<'a> ObligationIndex<'a> {
+    fn new(m: &'a Module) -> Self {
+        let mut index = Self {
+            refinements: BTreeSet::new(),
+            refined_params: BTreeSet::new(),
         };
-        fn expr_calls_refined(
-            e: &Expr,
-            refinements: &BTreeMap<String, RefinementTypeDef>,
-            fns: &BTreeMap<String, FnDef>,
-        ) -> bool {
-            match e {
-                Expr::Call { callee, args, .. } => {
-                    if let Some(cf) = fns.get(callee) {
-                        if cf.params.iter().any(|p| {
-                            matches!(
-                                &p.ty,
-                                TypeExpr::Named(n)
-                                    if refinements.get(n).is_some_and(|td| {
-                                        !matches!(td.predicate, Expr::BoolLit(true, _))
-                                    })
-                            )
-                        }) {
-                            return true;
-                        }
-                    }
-                    args.iter()
-                        .any(|a| expr_calls_refined(&a.expr, refinements, fns))
+        for item in &m.items {
+            if let Item::TypeAlias(td) = item {
+                if matches!(td.predicate, Expr::BoolLit(true, _)) {
+                    index.refinements.remove(td.name.as_str());
+                } else {
+                    index.refinements.insert(&td.name);
                 }
-                Expr::Binary { lhs, rhs, .. } => {
-                    expr_calls_refined(lhs, refinements, fns)
-                        || expr_calls_refined(rhs, refinements, fns)
-                }
-                Expr::IfExpr {
-                    cond,
-                    then_blk,
-                    else_blk,
-                    ..
-                } => {
-                    expr_calls_refined(cond, refinements, fns)
-                        || block_uses_refinement(then_blk, refinements, fns)
-                        || block_uses_refinement(else_blk, refinements, fns)
-                }
-                _ => false,
             }
         }
-        for s in &blk.stmts {
-            match s {
-                Stmt::Let { ty: Some(t), .. } if is_ref(t) => return true,
-                Stmt::Let { value, .. }
-                | Stmt::Assign { value, .. }
-                | Stmt::ExprStmt { expr: value, .. } => {
-                    if expr_calls_refined(value, refinements, fns) {
-                        return true;
+        if !index.refinements.is_empty() {
+            for item in &m.items {
+                if let Item::Fn(f) = item {
+                    if f.params.iter().any(|p| index.is_refined(&p.ty)) {
+                        index.refined_params.insert(&f.name);
+                    } else {
+                        index.refined_params.remove(f.name.as_str());
                     }
                 }
-                Stmt::Return { value: Some(v), .. } => {
-                    if expr_calls_refined(v, refinements, fns) {
+            }
+        }
+        index
+    }
+
+    fn is_refined(&self, ty: &TypeExpr) -> bool {
+        matches!(ty, TypeExpr::Named(n) if self.refinements.contains(n.as_str()))
+    }
+
+    fn needs_prover(&self, f: &FnDef) -> bool {
+        !f.requires.is_empty()
+            || !f.ensures.is_empty()
+            || f.decreases.is_some()
+            || block_has_loop_contract(&f.body)
+            || (!self.refinements.is_empty()
+                && (self.is_refined(&f.ret_ty)
+                    || f.params.iter().any(|p| self.is_refined(&p.ty))
+                    || self.block_uses_refinement(&f.body)))
+    }
+
+    fn expr_calls_refined(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Call { callee, args, .. } => {
+                self.refined_params.contains(callee.as_str())
+                    || args.iter().any(|a| self.expr_calls_refined(&a.expr))
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.expr_calls_refined(lhs) || self.expr_calls_refined(rhs)
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.expr_calls_refined(cond)
+                    || self.block_uses_refinement(then_blk)
+                    || self.block_uses_refinement(else_blk)
+            }
+            _ => false,
+        }
+    }
+
+    fn block_uses_refinement(&self, blk: &Block) -> bool {
+        for s in &blk.stmts {
+            match s {
+                Stmt::Let { ty: Some(t), .. } if self.is_refined(t) => return true,
+                Stmt::Let { value, .. }
+                | Stmt::Assign { value, .. }
+                | Stmt::Return {
+                    value: Some(value), ..
+                }
+                | Stmt::ExprStmt { expr: value, .. } => {
+                    if self.expr_calls_refined(value) {
                         return true;
                     }
                 }
                 Stmt::If {
                     then_blk, else_blk, ..
-                } if block_uses_refinement(then_blk, refinements, fns)
+                } if self.block_uses_refinement(then_blk)
                     || else_blk
                         .as_ref()
-                        .is_some_and(|e| block_uses_refinement(e, refinements, fns)) =>
+                        .is_some_and(|e| self.block_uses_refinement(e)) =>
                 {
                     return true;
                 }
@@ -296,20 +292,35 @@ pub(crate) fn fn_has_smt_obligations(
         }
         blk.tail
             .as_deref()
-            .is_some_and(|t| expr_calls_refined(t, refinements, fns))
+            .is_some_and(|t| self.expr_calls_refined(t))
     }
-    block_uses_refinement(&f.body, refinements, fns)
 }
 
-/// Checks one function. It copies the whole module's definitions, so a loop over functions
-/// must share one `Definitions` instead.
+fn unchecked(f: &FnDef) -> FnVerification {
+    FnVerification {
+        fn_name: f.name.clone(),
+        status: VerifyStatus::Unchecked,
+        obligations_checked: 0,
+        obligations_proven: 0,
+        counterexample: None,
+        note: Some("no requires/ensures contract declared".into()),
+    }
+}
+
+/// Check a single function. Batch callers should use `verify_module` to share definitions.
 pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {
-    let defs = Definitions::new(m);
-    Some(defs.verify(defs.fns.get(fn_name)?))
+    let f = m.items.iter().rev().find_map(|item| match item {
+        Item::Fn(f) if f.name == fn_name => Some(f),
+        _ => None,
+    })?;
+    if !ObligationIndex::new(m).needs_prover(f) {
+        return Some(unchecked(f));
+    }
+    Some(verify_fn(f, &Definitions::new(m)))
 }
 
 /// The definitions a proof can use.
-pub(crate) struct Definitions {
+struct Definitions {
     structs: BTreeMap<String, StructDef>,
     tables: BTreeMap<String, TableDef>,
     typestates: BTreeMap<String, TypestateDef>,
@@ -331,7 +342,7 @@ fn mentions_any(ty: &TypeExpr, names: &BTreeSet<String>) -> bool {
 }
 
 impl Definitions {
-    pub(crate) fn new(m: &Module) -> Self {
+    fn new(m: &Module) -> Self {
         let mut defs = Self {
             structs: BTreeMap::new(),
             tables: BTreeMap::new(),
@@ -409,10 +420,6 @@ impl Definitions {
         }
         writers
     }
-
-    pub(crate) fn verify(&self, f: &FnDef) -> FnVerification {
-        verify_fn(f, self)
-    }
 }
 
 fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
@@ -427,17 +434,6 @@ fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
         call_graph,
         drop_writers,
     } = defs;
-    if !fn_has_smt_obligations(f, refinements, fns) {
-        return FnVerification {
-            fn_name: f.name.clone(),
-            status: VerifyStatus::Unchecked,
-            obligations_checked: 0,
-            obligations_proven: 0,
-            counterexample: None,
-            note: Some("no requires/ensures contract declared".into()),
-        };
-    }
-
     let mut builder = SmtBuilder {
         structs,
         tables,

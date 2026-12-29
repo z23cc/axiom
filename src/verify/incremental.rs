@@ -1,12 +1,10 @@
 use crate::ast::*;
 use crate::check::{check_module, CheckResult};
 use crate::frontend::fn_key::{proof_keys, Digest};
-use crate::smt::{
-    fn_has_smt_obligations, spawn_prover, with_concrete_types, Definitions, FnVerification,
-    VerifyStatus,
-};
+use crate::smt::{verify_pending, with_concrete_types, FnVerification, VerifyStatus};
 use crate::util::sha256::to_hex;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,8 +122,14 @@ impl IncrementalDb {
                 return db;
             }
             for line in lines {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() == 6 {
+                let mut fields = line.split('\t');
+                let mut parts = [""; 6];
+                let mut count = 0;
+                for (dst, src) in parts.iter_mut().zip(&mut fields) {
+                    *dst = src;
+                    count += 1;
+                }
+                if count == 6 && fields.next().is_none() {
                     let name = parts[0].to_string();
                     let full_hash = parts[1].to_string();
                     let spec_hash = parts[2].to_string();
@@ -159,15 +163,17 @@ impl IncrementalDb {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut out = format!("{PROOF_CACHE_HEADER}\n");
         for ((name, _), entry) in &self.proof_cache {
-            out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\n",
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}",
                 name,
                 entry.full_hash,
                 entry.spec_hash,
                 entry.status.as_str(),
                 entry.obligations_checked,
                 entry.obligations_proven
-            ));
+            )
+            .expect("writing to a string is infallible");
         }
         // Atomic temp-file write + rename prevents torn reads under concurrent `axiom check`/`build`.
         let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -199,13 +205,14 @@ impl IncrementalDb {
         let full_hashes = hex_by_name(|k| k.key);
 
         // Detect which callees changed body while preserving their spec_hash!
-        let mut body_only_changed: BTreeMap<String, bool> = BTreeMap::new();
+        let mut body_only_changed = BTreeSet::new();
         for (name, sh) in &spec_hashes {
             let prev_s = self.last_spec_hashes.get(name);
             let prev_f = self.last_full_hashes.get(name);
             let cur_f = full_hashes.get(name);
-            let is_body_only = prev_s == Some(sh) && prev_f.is_some() && prev_f != cur_f;
-            body_only_changed.insert(name.clone(), is_body_only);
+            if prev_s == Some(sh) && prev_f.is_some() && prev_f != cur_f {
+                body_only_changed.insert(name.as_str());
+            }
         }
 
         let mut verifications = Vec::new();
@@ -214,41 +221,20 @@ impl IncrementalDb {
         let mut early_cutoffs = 0usize;
 
         if !tier0.has_errors() {
-            let fn_items: Vec<&FnDef> = m
-                .items
-                .iter()
-                .filter_map(|it| match it {
-                    Item::Fn(f) => Some(f),
-                    _ => None,
-                })
-                .collect();
-            let refinements_map: BTreeMap<String, RefinementTypeDef> = m
-                .items
-                .iter()
-                .filter_map(|it| match it {
-                    Item::TypeAlias(td) => Some((td.name.clone(), td.clone())),
-                    _ => None,
-                })
-                .collect();
-            let fns_map: BTreeMap<String, FnDef> = fn_items
-                .iter()
-                .map(|f| (f.name.clone(), (*f).clone()))
-                .collect();
+            let fn_items = m.items.iter().filter_map(|it| match it {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            });
+            let mut slots = vec![None; keys.len()];
+            let mut misses = Vec::new();
 
-            let mut slots: Vec<Option<FnVerification>> = vec![None; fn_items.len()];
-            let mut misses: Vec<(usize, String, String, String)> = Vec::new();
-
-            for (idx, (f, k)) in fn_items.iter().zip(&keys).enumerate() {
-                let fh = to_hex(&k.key);
-                let sh = to_hex(&k.summary);
-                let key = (f.name.clone(), fh.clone());
+            for (idx, (f, k)) in fn_items.zip(&keys).enumerate() {
+                let key = (f.name.clone(), full_hashes[&f.name].clone());
 
                 if let Some(cached) = self.proof_cache.get(&key) {
                     cache_hits += 1;
-                    let had_body_only_dep = k
-                        .callees
-                        .iter()
-                        .any(|&d| body_only_changed.get(d) == Some(&true));
+                    let had_body_only_dep =
+                        k.callees.iter().any(|&d| body_only_changed.contains(d));
                     if had_body_only_dep {
                         early_cutoffs += 1;
                     }
@@ -266,57 +252,33 @@ impl IncrementalDb {
                         }),
                     });
                 } else {
-                    if fn_has_smt_obligations(f, &refinements_map, &fns_map) {
-                        z3_invocations += 1;
-                    }
-                    misses.push((idx, f.name.clone(), fh, sh));
+                    misses.push((idx, f));
                 }
             }
 
-            // Verify cache-missing functions in parallel across our multi-core Z3 pool!
-            let verified: Vec<FnVerification> = if misses.is_empty() {
-                Vec::new()
-            } else {
-                let defs = Definitions::new(m);
-                let workers = crate::z3_pool::recommended_parallelism().min(misses.len());
-                let (defs, fn_items) = (&defs, &fn_items);
-                std::thread::scope(|s| {
-                    let handles: Vec<_> = misses
-                        .chunks(misses.len().div_ceil(workers))
-                        .map(|chunk| {
-                            spawn_prover(s, move || {
-                                chunk
-                                    .iter()
-                                    .map(|x| defs.verify(fn_items[x.0]))
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|h| h.join().expect("incremental verification worker failed"))
-                        .collect()
-                })
-            };
-
-            for ((idx, name, fh, sh), v) in misses.into_iter().zip(verified) {
+            z3_invocations = verify_pending(m, &misses, &mut slots);
+            for (idx, f) in misses {
+                let v = slots[idx].as_ref().expect("missing verification result");
                 // `FallbackSim` may only mean that the solver ran out of time or did not start.
                 if matches!(v.status, VerifyStatus::Proven | VerifyStatus::Unchecked) {
+                    let fh = &full_hashes[&f.name];
                     self.proof_cache.insert(
-                        (name, fh.clone()),
+                        (f.name.clone(), fh.clone()),
                         CachedProof {
-                            full_hash: fh,
-                            spec_hash: sh,
+                            full_hash: fh.clone(),
+                            spec_hash: spec_hashes[&f.name].clone(),
                             status: v.status.clone(),
                             obligations_checked: v.obligations_checked,
                             obligations_proven: v.obligations_proven,
                         },
                     );
                 }
-                slots[idx] = Some(v);
             }
 
-            verifications = slots.into_iter().flatten().collect();
+            verifications = slots
+                .into_iter()
+                .map(|v| v.expect("missing verification result"))
+                .collect();
         }
 
         // Older versions stay cached for undo and branch switches, but not without bound.

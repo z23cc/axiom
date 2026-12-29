@@ -215,3 +215,22 @@ fn main() -> u64 {
 }
 "#
 );
+
+case!(
+    counted_vector_fills,
+    406,
+    r#"module fill
+fn main() -> u64 {
+    let mut a = Vec.new();
+    for j in 0..65 { a.push(j * 2); }
+    let mut b = Vec.new();
+    let mut i: u64 = 0;
+    while i < 70 {
+        b.push(i + 2);
+        i += 1;
+    }
+    a.push(72);
+    a.get(64) + a.get(65) + a.len() + b.get(68) + b.len()
+}
+"#
+);

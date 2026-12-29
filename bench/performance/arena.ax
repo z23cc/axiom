@@ -1,0 +1,18 @@
+module arena_grow
+fn main() -> u64 {
+    let mut total: u64 = 0;
+    let mut iter: u64 = 0;
+    arena {
+        while iter < 32 {
+            let mut v = Vec.new();
+            let mut i: u64 = 0;
+            while i < 250000 {
+                v.push(i + iter);
+                i += 1;
+            }
+            total += v.get(20) + v.get(249999);
+            iter += 1;
+        }
+    }
+    total
+}

@@ -1,6 +1,6 @@
 use super::*;
 
-impl LlvmCodegen {
+impl LlvmCodegen<'_> {
     pub(super) fn emit_binary_values(
         &mut self,
         op: &BinOp,

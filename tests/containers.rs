@@ -510,3 +510,70 @@ fn a_compact_vector_is_packed_in_every_place() {
     ];
     frees(&bodies.map(|(body, n)| (body.to_string(), n)));
 }
+
+#[test]
+fn interleaved_arena_growth_preserves_values() {
+    runs(
+        r#"fn main() -> u64 {
+            let mut result: u64 = 0;
+            arena {
+                let mut a = Vec.with_capacity(3);
+                for i in 0..65 { a.push(i); }
+                a.reserve(200);
+                let mut b = Vec.with_capacity(1);
+                b.push(77);
+                a.reserve(300);
+                b.push(99);
+                result = a.get(64) + a.len() + b.get(0) + b.get(1);
+            }
+            result
+        }"#,
+        "305",
+    );
+}
+
+#[test]
+fn arena_map_updates_at_growth_threshold_preserve_keys() {
+    runs(
+        r#"fn main() -> u64 {
+            let mut result: u64 = 0;
+            arena {
+                let mut m = Map.new();
+                for i in 0..14 { m.set(i, i); }
+                m.set(7, 55);
+                m.remove(8);
+                m.set(8, 80);
+                m.set(14, 140);
+                result = m.len() + m.get(7) + m.get(8) + m.get(14);
+            }
+            result
+        }"#,
+        "290",
+    );
+}
+
+#[test]
+fn reserve_only_for_fixed_fills_and_report_remaining_opportunities() {
+    let report = axiom::mem_profile::profile_memory_source(
+        r#"module fills
+fn main() -> u64 {
+    let mut a = Vec.new();
+    for i in 0..40 { a.push(i); }
+    let mut b = Vec.new();
+    let mut j = 0;
+    while j < 64 { b.push(j * 2); j += 1; }
+    let mut c = Vec.new();
+    for k in 0..100 { if k < 5 { c.push(k); } }
+    a.len() + b.len() + c.len()
+}"#,
+        false,
+    )
+    .unwrap();
+    let hints = report.hints.join("\n");
+    assert!(
+        hints.contains("Compiler applied Vec.with_capacity to 2"),
+        "{hints}"
+    );
+    assert!(hints.contains("Pre-allocate `c`"), "{hints}");
+    assert!(!hints.contains("Pre-allocate `a`") && !hints.contains("Pre-allocate `b`"));
+}

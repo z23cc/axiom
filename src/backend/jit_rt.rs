@@ -67,9 +67,9 @@ extern "C" {
     pub fn axiom_map_reserve(m: *mut c_void, cap: u64);
     pub fn axiom_map_set(m: *mut c_void, key: u64, val: u64);
     pub fn axiom_map_get(m: *mut c_void, key: u64) -> u64;
-    pub fn axiom_map_has(m: *mut c_void, key: u64) -> u64;
+    pub fn axiom_map_has(m: *mut c_void, key: u64) -> i8;
     pub fn axiom_map_len(m: *mut c_void) -> u64;
-    pub fn axiom_map_remove(m: *mut c_void, key: u64) -> u64;
+    pub fn axiom_map_remove(m: *mut c_void, key: u64) -> i8;
     pub fn axiom_map_clear(m: *mut c_void);
     pub fn axiom_smap_clear(m: *mut c_void);
     pub fn axiom_map_keys(m: *mut c_void) -> *mut c_void;

@@ -74,19 +74,24 @@ pub(super) fn store(entries: &[(Digest, Mode, CachedFnCode)]) {
     if entries.is_empty() {
         return;
     }
-    let mut mem_records = Vec::new();
+    // Persist only relocatable code. Process-local addresses stay in
+    // memory, and each record (including its checksum) is encoded once.
     let mut disk_records = Vec::new();
+    let mut local_records = Vec::new();
     for (digest, mode, code) in entries {
-        encode_record(&mut mem_records, digest, *mode, code);
-        if *mode != Mode::JitMem {
-            encode_record(&mut disk_records, digest, *mode, code);
-        }
+        let out = if *mode == Mode::JitMem {
+            &mut local_records
+        } else {
+            &mut disk_records
+        };
+        encode_record(out, digest, *mode, code);
     }
     if let Ok(mut log) = log().write() {
-        if log.bytes.len() + mem_records.len() > MAX_BYTES {
+        if log.bytes.len() + disk_records.len() + local_records.len() > MAX_BYTES {
             *log = Log::default();
         }
-        log.append(&mem_records);
+        log.append(&disk_records);
+        log.append(&local_records);
     }
     if !disk_records.is_empty() {
         // The cache only saves time, so a failed write is not an error.
@@ -112,8 +117,11 @@ fn append_to_disk(records: &[u8]) -> std::io::Result<()> {
 fn log() -> &'static RwLock<Log> {
     static LOG: OnceLock<RwLock<Log>> = OnceLock::new();
     LOG.get_or_init(|| {
-        let mut log = Log::default();
-        log.append(&fs::read(fn_cache_disk_path()).unwrap_or_default());
+        let mut log = Log {
+            bytes: fs::read(fn_cache_disk_path()).unwrap_or_default(),
+            index: HashMap::new(),
+        };
+        log.index_from(0);
         RwLock::new(log)
     })
 }
@@ -130,8 +138,12 @@ struct Log {
 
 impl Log {
     fn append(&mut self, records: &[u8]) {
-        let mut at = self.bytes.len();
+        let start = self.bytes.len();
         self.bytes.extend_from_slice(records);
+        self.index_from(start);
+    }
+
+    fn index_from(&mut self, mut at: usize) {
         while let Some(len) = self.bytes.get(at..at + 4) {
             let start = at + 4;
             let end = start + u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
