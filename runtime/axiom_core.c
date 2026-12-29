@@ -169,6 +169,20 @@ AxMemScope* ax_cur_mem_scope(void) {
     return g_ax_mem_scope;
 }
 
+/* The arena, its spare slab and the memory scope that a thread works with. The interpreter gives
+   them to the thread that goes on with its work. */
+void axiom_thread_work_get(void** work) {
+    work[0] = tl_arena;
+    work[1] = tl_arena_slab_cache;
+    work[2] = ax_cur_mem_scope();
+}
+
+void axiom_thread_work_set(void* const* work) {
+    tl_arena = (AxArenaFrame*)work[0];
+    tl_arena_slab_cache = (AxArenaSlab*)work[1];
+    g_ax_mem_scope = (AxMemScope*)work[2];
+}
+
 void ax_mem_track_alloc(void) {
     AxMemScope* s = ax_cur_mem_scope();
     if (s) __atomic_add_fetch(&s->live, 1, __ATOMIC_RELAXED);

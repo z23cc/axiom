@@ -88,7 +88,20 @@ pub fn merge_namespaced_modules_with_aliases(
 
     // 3. Rewrite every module cleanly and merge in deterministic order (imports first, entry last).
     let mut items = Vec::new();
-    let mut seen_names = BTreeSet::new();
+    let mut test_count: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, _, m) in files.values() {
+        let names: BTreeSet<&String> = m
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Test(t) => Some(&t.name),
+                _ => None,
+            })
+            .collect();
+        for name in names {
+            *test_count.entry(name.clone()).or_insert(0) += 1;
+        }
+    }
 
     let mut ordered_mods: Vec<&String> = files.keys().filter(|k| k.as_str() != entry).collect();
     if files.contains_key(entry) {
@@ -129,13 +142,15 @@ pub fn merge_namespaced_modules_with_aliases(
         let mut cloned = orig_mod.clone();
         let local_map = per_mod_local_map.get(mname).cloned().unwrap_or_default();
         rewrite_module_items(&mut cloned.items, &local_map, &caller_qual_map);
-        for it in cloned.items {
-            // A type can have any number of impls.
-            let is_impl = matches!(it, Item::Impl(_));
-            if is_impl || seen_names.insert(crate::frontend::workspace::item_name(&it)) {
-                items.push(it);
+        for it in &mut cloned.items {
+            if let Item::Test(t) = it {
+                if mname != entry && test_count[&t.name] > 1 {
+                    t.name = format!("{mname}::{}", t.name);
+                }
             }
         }
+        // Two items of one module with the same name both stay, for the checker to report.
+        items.append(&mut cloned.items);
     }
 
     Module {

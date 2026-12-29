@@ -9,9 +9,13 @@ use std::sync::Arc;
 
 mod expr;
 mod int_ty;
+mod memory;
 mod methods;
 mod stmt;
-use int_ty::{eval_bitwise, keep_int_ty, same_int_ty, Container};
+mod tasks;
+use int_ty::{eval_bitwise, keep_int_ty, same_int_ty};
+use memory::{Container, Owners};
+use tasks::{Program, Stack, Tasks};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -29,7 +33,6 @@ pub enum Value {
     VecF32Handle(usize),
     VecStructHandle(usize),
     MapHandle(usize),
-    StrMapHandle(usize),
     ChanHandle(usize),
     TensorPtr(usize),
     FnRef(String),
@@ -56,7 +59,6 @@ impl Value {
             Value::VecF32Handle(id) => format!("Vec<f32>#{}", id),
             Value::VecStructHandle(id) => format!("Vec<struct>#{}", id),
             Value::MapHandle(id) => format!("Map#{}", id),
-            Value::StrMapHandle(id) => format!("Map<str,u64>#{}", id),
             Value::ChanHandle(id) => format!("Channel#{}", id),
             Value::TensorPtr(p) => format!("Tensor@0x{:x}", p),
             Value::Ptr(_) => "Ptr".into(),
@@ -105,6 +107,29 @@ impl Value {
     }
 }
 
+/// The key of a map entry. Its kind comes from the value and not from the type of the map, which
+/// `let m: Map<str, u64> = Map.new()` does not name where it makes the map.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MapKey {
+    Int(u64),
+    Str(String),
+}
+
+impl MapKey {
+    fn new(key: Value) -> Result<Self, RuntimeFault> {
+        match key {
+            Value::U64(n) | Value::Key(_, n) => Ok(MapKey::Int(n)),
+            Value::I64(n) => Ok(MapKey::Int(n as u64)),
+            Value::Bool(b) => Ok(MapKey::Int(b.into())),
+            Value::Str(s) => Ok(MapKey::Str(s)),
+            other => Err(RuntimeFault::RuntimeError(format!(
+                "{} cannot be the key of a Map",
+                other.display()
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum RuntimeFault {
     Overflow(String),
@@ -119,6 +144,8 @@ pub enum RuntimeFault {
     /// Not a failure: a `return` inside an expression, on its way to the enclosing block.
     /// The interpreter never hands it to a caller.
     ReturnFromExpr(Box<Value>),
+    /// Not a failure: the end of a task that waits for a message when the program ends.
+    ProgramEnded,
 }
 
 impl RuntimeFault {
@@ -137,6 +164,7 @@ impl RuntimeFault {
             RuntimeFault::RuntimeError(s) => format!("runtime error: {}", s),
             RuntimeFault::StepLimitExceeded => "deterministic step fuel exhausted".into(),
             RuntimeFault::ReturnFromExpr(v) => format!("return {}", v.display()),
+            RuntimeFault::ProgramEnded => "the program has ended".into(),
         }
     }
 }
@@ -174,9 +202,10 @@ pub struct VirtualWorld {
     pub vec_u8s: Vec<Vec<u8>>,
     pub vec_f32s: Vec<Vec<f32>>,
     pub vec_structs: Vec<Vec<Value>>,
-    pub maps: Vec<BTreeMap<u64, Value>>,
-    pub smaps: Vec<BTreeMap<String, Value>>,
+    pub maps: Vec<BTreeMap<MapKey, Value>>,
     pub chans: Vec<VecDeque<Value>>,
+    owners: Owners,
+    /// Containers hold untyped values. The ones declared with `i64` elements are recorded here.
     i64_containers: BTreeSet<Container>,
     pub audit_log: Vec<String>,
     pub console_out: Vec<String>,
@@ -206,8 +235,8 @@ impl VirtualWorld {
             vec_f32s: Vec::new(),
             vec_structs: Vec::new(),
             maps: Vec::new(),
-            smaps: Vec::new(),
             chans: Vec::new(),
+            owners: Owners::default(),
             i64_containers: BTreeSet::new(),
             audit_log: Vec::new(),
             console_out: Vec::new(),
@@ -261,27 +290,25 @@ enum ControlFlow {
 }
 
 pub struct Interpreter<'a> {
-    module: &'a Module,
-    tables_def: BTreeMap<String, &'a TableDef>,
-    fns: BTreeMap<String, Arc<FnDef>>,
-    types: DeclaredTypes,
-    tests: BTreeMap<String, Block>,
+    module: Program<'a>,
+    tables_def: Arc<BTreeMap<String, Arc<TableDef>>>,
+    fns: Arc<BTreeMap<String, Arc<FnDef>>>,
+    types: Arc<DeclaredTypes>,
+    tests: Arc<BTreeMap<String, Block>>,
     handlers: Vec<(String, Vec<HandlerArm>)>,
     memo_cache: BTreeMap<(String, i128), Value>,
     resources: crate::stdlib::Resources,
     pub world: VirtualWorld,
+    tasks: Tasks,
+    /// The task that this interpreter runs.
+    task: usize,
+    /// The number of calls that it is in.
+    depth: usize,
+    stack: Stack,
 }
 
 impl<'a> Interpreter<'a> {
     pub fn new(m: &'a Module, seed: u64) -> Self {
-        let tables_def = m
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Table(t) => Some((t.name.clone(), t)),
-                _ => None,
-            })
-            .collect();
         let mut lowered = m.clone();
         crate::stdlib::link_referenced_stdlib(&mut lowered);
         if crate::opt::generic_types::has_generic_adts(&lowered) {
@@ -290,12 +317,17 @@ impl<'a> Interpreter<'a> {
         }
         crate::opt::generic_types::erase_labels(&mut lowered);
         crate::opt::mono::lower_try_exprs(&mut lowered);
-        crate::opt::drop_pass::lower_drops(&mut lowered, true);
+        crate::opt::mono::mark_merged_stages(&mut lowered);
+        crate::opt::drop_pass::insert_deterministic_drops(&mut lowered);
         let mut fns = BTreeMap::new();
         let types = DeclaredTypes::of(&lowered);
         let mut tests = BTreeMap::new();
+        let mut tables_def = BTreeMap::new();
         for item in lowered.items {
             match item {
+                Item::Table(t) => {
+                    tables_def.insert(t.name.clone(), Arc::new(t));
+                }
                 Item::Fn(f) => {
                     fns.insert(f.name.clone(), Arc::new(f));
                 }
@@ -312,7 +344,6 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Item::Struct(_)
-                | Item::Table(_)
                 | Item::Typestate(_)
                 | Item::Effect(_)
                 | Item::ExternFn(_)
@@ -321,26 +352,33 @@ impl<'a> Interpreter<'a> {
             }
         }
         Interpreter {
-            module: m,
-            tables_def,
-            tests,
-            fns,
-            types,
+            module: Program::Borrowed(m),
+            tables_def: Arc::new(tables_def),
+            tests: Arc::new(tests),
+            fns: Arc::new(fns),
+            types: Arc::new(types),
             handlers: Vec::new(),
             memo_cache: BTreeMap::new(),
             resources: crate::stdlib::Resources::default(),
             world: VirtualWorld::new(seed),
+            tasks: Tasks::default(),
+            task: 0,
+            depth: 0,
+            stack: Stack::default(),
         }
     }
 
     pub fn run_test(&mut self, t: &TestDef) -> Result<(), RuntimeFault> {
-        let mut env = BTreeMap::new();
-        let body = self.tests.get(&t.name).unwrap_or(&t.body).clone();
-        let _ = self.exec_block(&body, &mut env)?;
-        Ok(())
+        let tests = self.tests.clone();
+        let body = tests.get(&t.name).unwrap_or(&t.body);
+        self.deeper(|this| this.exec_block(body, &mut BTreeMap::new()).map(|_| ()))
     }
 
     pub fn call_fn(&mut self, name: &str, args: &mut [Value]) -> Result<Value, RuntimeFault> {
+        self.deeper(|this| this.run_fn(name, args))
+    }
+
+    fn run_fn(&mut self, name: &str, args: &mut [Value]) -> Result<Value, RuntimeFault> {
         let f =
             self.fns.get(name).cloned().ok_or_else(|| {
                 RuntimeFault::RuntimeError(format!("unknown function '{}'", name))

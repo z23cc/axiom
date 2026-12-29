@@ -2,6 +2,7 @@ use super::*;
 
 mod calls;
 mod methods;
+use super::maps::KeyUse;
 use crate::verify::expr_ty::{container_elem_ty, container_method_ty};
 
 impl Checker {
@@ -308,7 +309,8 @@ impl Checker {
                             )],
                         );
                     }
-                    let _kty = self.check_expr(key, f, active_tier, env, None, in_contract);
+                    let index = (key.as_ref(), KeyUse::LookedUp);
+                    self.check_index(index, Some(&vinfo.ty), f, active_tier, env, in_contract);
                     container_elem_ty(&vinfo.ty).unwrap_or_else(|| {
                         self.error(
                             "TYPE_MISMATCH",

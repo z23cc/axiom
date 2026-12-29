@@ -9,6 +9,7 @@ use crate::ast::*;
 use crate::opt::generic_types::{
     parse_generic_inst_str, subst_type_expr, unify_type_params, Aliases,
 };
+use crate::opt::mono::merged_stage;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the code around an expression says about a name: `None` if it is not a variable, and
@@ -690,6 +691,7 @@ impl<'e> Typer<'_, 'e> {
         args: &'e [CallArg],
     ) -> Option<TypeExpr> {
         let types = self.types;
+        let (method, _) = merged_stage(method);
         match types.resolve(&ty) {
             TypeExpr::Named(owner) => container_method_ty(owner, method)
                 .or_else(|| types.method(owner, method, &mut || self.arg_tys(args)))

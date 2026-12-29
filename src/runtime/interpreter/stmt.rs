@@ -33,6 +33,23 @@ impl<'a> Interpreter<'a> {
         env: &mut BTreeMap<String, Value>,
     ) -> Result<ControlFlow, RuntimeFault> {
         for stmt in &blk.stmts {
+            // The drop pass added these to the program, so they use no fuel.
+            if let Stmt::ExprStmt {
+                expr: Expr::MethodCall {
+                    receiver, method, ..
+                },
+                ..
+            } = stmt
+            {
+                if matches!(method.as_str(), "__drop" | "__retain") {
+                    match env.get(receiver) {
+                        Some(v) if method == "__drop" => self.world.release(v),
+                        Some(v) => self.world.retain(v),
+                        None => {}
+                    }
+                    continue;
+                }
+            }
             self.tick()?;
             match stmt {
                 Stmt::Let {
@@ -43,59 +60,6 @@ impl<'a> Interpreter<'a> {
                     ..
                 } => {
                     let mut v = self.eval_expr(value, env, None, None)?;
-                    if let Some(TypeExpr::Named(n)) = ty {
-                        match (n.as_str(), &v) {
-                            ("Vec<u8>", Value::VecHandle(vid)) => {
-                                let packed: Vec<u8> = self
-                                    .world
-                                    .vecs
-                                    .get(*vid)
-                                    .cloned()
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|x| x as u8)
-                                    .collect();
-                                let uid = self.world.vec_u8s.len();
-                                self.world.vec_u8s.push(packed);
-                                v = Value::VecU8Handle(uid);
-                            }
-                            ("Vec<f32>", Value::VecF64Handle(vid)) => {
-                                let packed: Vec<f32> = self
-                                    .world
-                                    .vec_f64s
-                                    .get(*vid)
-                                    .cloned()
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|x| x as f32)
-                                    .collect();
-                                let fid = self.world.vec_f32s.len();
-                                self.world.vec_f32s.push(packed);
-                                v = Value::VecF32Handle(fid);
-                            }
-                            ("Vec<f32>", Value::VecHandle(vid))
-                                if self.world.vecs.get(*vid).is_some_and(|w| w.is_empty()) =>
-                            {
-                                let fid = self.world.vec_f32s.len();
-                                self.world.vec_f32s.push(Vec::new());
-                                v = Value::VecF32Handle(fid);
-                            }
-                            (vn, Value::VecHandle(vid))
-                                if vn.starts_with("Vec<")
-                                    && vn.ends_with('>')
-                                    && vn != "Vec<f64>"
-                                    && vn != "Vec<str>"
-                                    && vn != "Vec<u8>"
-                                    && vn != "Vec<f32>"
-                                    && self.world.vecs.get(*vid).is_some_and(|w| w.is_empty()) =>
-                            {
-                                let sid = self.world.vec_structs.len();
-                                self.world.vec_structs.push(Vec::new());
-                                v = Value::VecStructHandle(sid);
-                            }
-                            _ => {}
-                        }
-                    }
                     if let Some(ty) = ty {
                         v = self.conform(v, ty);
                     }
@@ -224,10 +188,7 @@ impl<'a> Interpreter<'a> {
                         return Ok(ControlFlow::Return(v));
                     }
                 }
-                Stmt::Spawn { body, .. } => {
-                    // A `return` ends the task, not the function that started it.
-                    let _ = self.exec_block(body, env)?;
-                }
+                Stmt::Spawn { body, .. } => self.spawn(body, env)?,
                 Stmt::Arena { body, .. } => {
                     unsafe { crate::backend::jit_rt::axiom_arena_enter() };
                     let res = self.exec_block(body, env);
@@ -528,7 +489,7 @@ impl<'a> Interpreter<'a> {
                         v[idx] = rhs;
                     }
                     Value::MapHandle(mid) => {
-                        let k = iv.as_i128().unwrap_or(0) as u64;
+                        let k = MapKey::new(iv)?;
                         let stored = self
                             .world
                             .maps
@@ -539,24 +500,6 @@ impl<'a> Interpreter<'a> {
                         let old = self.world.element(Container::Map(mid), stored);
                         let nv = apply_assign_op(&old, op, &rhs, base)?;
                         self.world.maps[mid].insert(k, nv);
-                    }
-                    Value::StrMapHandle(mid) => {
-                        let k = match iv {
-                            Value::Str(s) => s,
-                            o => o.display(),
-                        };
-                        let stored = self
-                            .world
-                            .smaps
-                            .get(mid)
-                            .ok_or_else(|| {
-                                RuntimeFault::RuntimeError("invalid Map<str,V> handle".into())
-                            })?
-                            .get(&k)
-                            .cloned();
-                        let old = self.world.element(Container::StrMap(mid), stored);
-                        let nv = apply_assign_op(&old, op, &rhs, base)?;
-                        self.world.smaps[mid].insert(k, nv);
                     }
                     _ => {
                         return Err(RuntimeFault::RuntimeError(format!(

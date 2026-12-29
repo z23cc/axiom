@@ -344,26 +344,30 @@ fn generic_signed_field_proofs_agree_across_checkers() {
 }
 
 #[test]
-fn reordering_duplicate_definitions_invalidates_the_callers_proof() {
+fn a_proof_does_not_hide_a_second_definition() {
     let mut daemon = AxiomDaemonEngine::new();
-    for (first, last, expected) in [
-        (2, 1, VerifyStatus::Proven),
-        (1, 2, VerifyStatus::ProofFailed),
+    let one = "fn helper() -> u64 { 1 }";
+    let two = "fn helper() -> u64 { 2 }";
+    for (helpers, duplicate) in [
+        (one.to_string(), false),
+        (format!("{one} {two}"), true),
+        (format!("{two} {one}"), true),
+        (one.to_string(), false),
     ] {
         let source = format!(
             "module m
-            fn helper() -> u64 {{ {first} }}
-            fn helper() -> u64 {{ {last} }}
-            fn main() -> u64 ensures |r| {{ r == 1 }} {{ helper() }}"
+            {helpers}
+            fn f() -> u64 ensures |r| {{ r == 1 }} {{ helper() }}
+            fn main() -> u64 {{ f() }}"
         );
         let report = daemon.check_source_incremental(&source).unwrap();
-        assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
-        let main = report
-            .verifications
-            .iter()
-            .find(|v| v.fn_name == "main")
-            .unwrap();
-        assert_eq!(main.status, expected, "{source}\n{main:?}");
+        let codes: Vec<_> = report.tier0.diagnostics.iter().map(|d| &d.code).collect();
+        if duplicate {
+            assert_eq!(codes, ["DUPLICATE_DEFINITION"], "{source}");
+        } else {
+            assert!(codes.is_empty(), "{source}: {codes:?}");
+            assert_proof(report, VerifyStatus::Proven);
+        }
     }
 }
 

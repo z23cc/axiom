@@ -380,14 +380,7 @@ pub struct Block {
 }
 
 pub(crate) fn expr_always_terminates(e: &Expr) -> bool {
-    let mut cur = e;
-    while let Expr::Sanitize { expr, .. }
-    | Expr::Declassify { expr, .. }
-    | Expr::Comptime { expr, .. } = cur
-    {
-        cur = expr;
-    }
-    match cur {
+    match e.transparent() {
         Expr::IfExpr {
             then_blk, else_blk, ..
         } => block_always_terminates(then_blk) && block_always_terminates(else_blk),
@@ -796,6 +789,41 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// The `e` in `taint(e)`, `secret(e)`, `sanitize(e)` and `declassify(e)`. Each of them is the
+    /// value `e` itself, with another label in the checker.
+    pub(crate) fn relabelled(&self) -> Option<&Expr> {
+        match self {
+            Expr::Sanitize { expr, .. } | Expr::Declassify { expr, .. } => Some(expr),
+            Expr::Call { callee, args, .. } if matches!(callee.as_str(), "taint" | "secret") => {
+                match args.as_slice() {
+                    [arg] => Some(&arg.expr),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The expression that decides which value `self` is and who owns it.
+    pub(crate) fn transparent(&self) -> &Expr {
+        match self {
+            Expr::Comptime { expr, .. } => expr.transparent(),
+            _ => self.relabelled().map_or(self, Expr::transparent),
+        }
+    }
+
+    /// `self` in a block of its own, after `stmts`.
+    pub(crate) fn in_block(self, stmts: Vec<Stmt>) -> Expr {
+        let span = self.span();
+        let block = |stmts, tail| Block { stmts, tail, span };
+        Expr::IfExpr {
+            cond: Box::new(Expr::BoolLit(true, span)),
+            then_blk: block(stmts, Some(Box::new(self))),
+            else_blk: block(Vec::new(), None),
+            span,
+        }
+    }
+
     /// A constant of type `i64`. A bare non-negative `IntLit` means `u64`; a negation is
     /// always `i64`, so it carries the type of a non-negative one.
     pub fn i64_const(n: i64, span: Span) -> Expr {

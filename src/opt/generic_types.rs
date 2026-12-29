@@ -648,10 +648,46 @@ pub(crate) fn unlabelled(ty: &TypeExpr) -> TypeExpr {
     }
 }
 
-/// Takes `Secret` and `Tainted` out of every type written in `m`. Only the checker uses them. A
-/// value holds no trace of them, so `Map<Tainted<str>, u64>` must run as `Map<str, u64>` does.
+/// Takes `Secret` and `Tainted` out of every type written in `m`, and `taint(e)` and the like out
+/// of every expression. Only the checker uses them. A value holds no trace of them, so that
+/// `Map<Tainted<str>, u64>` must run as `Map<str, u64>` does, and `taint(v)` must move `v`.
 pub(crate) fn erase_labels(m: &mut Module) {
-    map_module_types(m, &unlabelled);
+    map_module_types(m, &Unlabelled);
+}
+
+struct Unlabelled;
+
+impl Rewrite for Unlabelled {
+    fn ty(&self, ty: &TypeExpr) -> TypeExpr {
+        unlabelled(ty)
+    }
+
+    fn expr(&self, e: &mut Expr) {
+        while let Some(inner) = e.relabelled() {
+            *e = inner.clone();
+        }
+        // The parser writes a call on a variable in this way.
+        if let Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            span,
+        } = e
+        {
+            if receiver.relabelled().is_none() {
+                return;
+            }
+            self.expr(receiver);
+            if let Expr::Var(name, _) = receiver.as_ref() {
+                *e = Expr::MethodCall {
+                    receiver: name.clone(),
+                    method: std::mem::take(method),
+                    args: std::mem::take(args),
+                    span: *span,
+                };
+            }
+        }
+    }
 }
 
 /// The aliases that are defined by themselves, such as `A` and `B` in `type A = B; type B = Vec<A>`.
@@ -898,14 +934,28 @@ impl Aliases {
 }
 
 pub fn subst_fn_types(f: &mut FnDef, subst: &BTreeMap<String, TypeExpr>) {
-    map_fn_types(f, &|ty| subst_type_expr(ty, subst));
+    map_fn_types(f, &|ty: &TypeExpr| subst_type_expr(ty, subst));
 }
 
-type TypeMap<'a> = &'a dyn Fn(&TypeExpr) -> TypeExpr;
+/// What to put in the place of the types, and of the expressions, of a module.
+pub(super) trait Rewrite {
+    fn ty(&self, ty: &TypeExpr) -> TypeExpr;
+
+    /// Called before the types in `e`.
+    fn expr(&self, _e: &mut Expr) {}
+}
+
+impl<F: Fn(&TypeExpr) -> TypeExpr> Rewrite for F {
+    fn ty(&self, ty: &TypeExpr) -> TypeExpr {
+        self(ty)
+    }
+}
+
+type TypeMap<'a> = &'a dyn Rewrite;
 
 /// Replaces every type written in `m`.
 pub(super) fn map_module_types(m: &mut Module, subst: TypeMap<'_>) {
-    let map = |ty: &mut TypeExpr| *ty = subst(ty);
+    let map = |ty: &mut TypeExpr| *ty = subst.ty(ty);
     let map_params = |params: &mut Vec<Param>| params.iter_mut().for_each(|p| map(&mut p.ty));
     let map_fields = |fs: &mut Vec<FieldDef>| fs.iter_mut().for_each(|f| map(&mut f.ty));
     for item in &mut m.items {
@@ -944,9 +994,9 @@ pub(super) fn map_module_types(m: &mut Module, subst: TypeMap<'_>) {
 /// Replaces every type written in `f`.
 pub(super) fn map_fn_types(f: &mut FnDef, subst: TypeMap<'_>) {
     for p in &mut f.params {
-        p.ty = subst(&p.ty);
+        p.ty = subst.ty(&p.ty);
     }
-    f.ret_ty = subst(&f.ret_ty);
+    f.ret_ty = subst.ty(&f.ret_ty);
     for e in f.requires.iter_mut().chain(&mut f.ensures) {
         subst_expr_types(e, subst);
     }
@@ -958,16 +1008,16 @@ pub(super) fn map_fn_types(f: &mut FnDef, subst: TypeMap<'_>) {
 
 /// Replaces a type that an expression holds by name.
 fn subst_name(name: &mut String, subst: TypeMap<'_>) {
-    *name = subst(&TypeExpr::Named(std::mem::take(name))).display();
+    *name = subst.ty(&TypeExpr::Named(std::mem::take(name))).display();
 }
 
 /// Replaces every type written in `blk`.
-pub fn subst_block_types(blk: &mut Block, subst: TypeMap<'_>) {
+fn subst_block_types(blk: &mut Block, subst: TypeMap<'_>) {
     for s in &mut blk.stmts {
         match s {
             Stmt::Let { ty, value, .. } => {
                 if let Some(t) = ty {
-                    *t = subst(t);
+                    *t = subst.ty(t);
                 }
                 subst_expr_types(value, subst);
             }
@@ -1035,6 +1085,7 @@ pub fn subst_block_types(blk: &mut Block, subst: TypeMap<'_>) {
 }
 
 fn subst_expr_types(e: &mut Expr, subst: TypeMap<'_>) {
+    subst.expr(e);
     match e {
         Expr::Binary { lhs, rhs, .. } => {
             subst_expr_types(lhs, subst);

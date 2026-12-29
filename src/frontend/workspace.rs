@@ -247,6 +247,13 @@ fn load_file_recursive(
         }
     }
 
+    if let Some((other, ..)) = files.get(&mname) {
+        return Err(format!(
+            "module '{mname}' has two files: '{}' and '{}'",
+            other.display(),
+            canon.display()
+        ));
+    }
     files.insert(mname.clone(), (canon, src, m));
     Ok(mname)
 }
@@ -357,19 +364,4 @@ fn merge_modules(
     aliases: &BTreeMap<(String, String), String>,
 ) -> Module {
     crate::frontend::namespaces::merge_namespaced_modules_with_aliases(entry, files, aliases)
-}
-
-pub fn item_name(it: &Item) -> String {
-    match it {
-        Item::Struct(s) => s.name.clone(),
-        Item::Table(t) => t.name.clone(),
-        Item::Typestate(ts) => ts.name.clone(),
-        Item::Effect(ef) => ef.name.clone(),
-        Item::Fn(f) => f.name.clone(),
-        Item::ExternFn(ef) => ef.name.clone(),
-        Item::Test(t) => format!("test::{}", t.name),
-        Item::TypeAlias(td) => td.name.clone(),
-        Item::Trait(tr) => tr.name.clone(),
-        Item::Impl(im) => format!("impl::{}::{}", im.trait_name, im.target_ty),
-    }
 }

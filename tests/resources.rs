@@ -56,15 +56,14 @@ fn cli(name: &str, source: &str, args: &[&str], code: i32) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn assert_released(output: &str, expected_freed: u64) {
+fn assert_released(output: &str) {
     let events: Vec<_> = output
         .lines()
         .filter(|line| line.starts_with("released ") || line.starts_with("freed "))
         .collect();
-    let freed_line = format!("freed {expected_freed} live 0");
     assert_eq!(
         events,
-        ["released 20", "released 20", freed_line.as_str()],
+        ["released 20", "released 20", "freed 10 live 0"],
         "{output}"
     );
 }
@@ -72,8 +71,7 @@ fn assert_released(output: &str, expected_freed: u64) {
 #[test]
 fn interpreter_releases_moved_resources_and_imports_std_ffi() {
     let output = cli("interp-drop", RESOURCES, &["run", "main.ax"], 0);
-    // Interpreter drops the 4 C-backed stdlib handles per call (Tokenizer is now pure-Axiom Vec<str>).
-    assert_released(&output, 8);
+    assert_released(&output);
     assert!(output.trim_end().ends_with("=> 41"), "{output}");
     let ffi = cli("interp-ffi", IMPORT, &["run", "main.ax"], 0);
     assert!(ffi.trim_end().ends_with("=> 41"), "{ffi}");
@@ -86,7 +84,7 @@ fn interpreter_releases_moved_resources_and_imports_std_ffi() {
 ))]
 fn jit_drops_resources_on_early_and_normal_return() {
     let output = cli("jit-drop", RESOURCES, &["run", "main.ax", "--jit"], 0);
-    assert_released(&output, 10);
+    assert_released(&output);
     assert!(
         output.contains("JIT") && output.trim_end().ends_with("=> 41"),
         "{output}"
@@ -116,7 +114,7 @@ fn llvm_releases_moved_resources_and_imports_std_ffi() {
         "--run",
     ];
     let output = cli("llvm-drop", RESOURCES, &args, 0);
-    assert_released(&output, 10);
+    assert_released(&output);
     assert!(output.trim_end().ends_with("[Axiom Native] 41"), "{output}");
     let ffi = cli("llvm-ffi", IMPORT, &args, 0);
     assert!(ffi.trim_end().ends_with("[Axiom Native] 41"), "{ffi}");

@@ -24,6 +24,12 @@ pub(super) fn is_container_store_arg(
     var_types: &BTreeMap<String, TypeExpr>,
     ip: &InterprocInfo,
 ) -> bool {
+    // Whoever receives the message owns it. A type of the program can have a `send`, too.
+    if method == "send" {
+        return var_types
+            .get(receiver)
+            .is_none_or(|ty| ip.kind_from_type(ty) == Some(OwnedKind::Channel));
+    }
     if !receiver_is_container(receiver, var_types, ip) {
         return false;
     }
@@ -168,7 +174,10 @@ pub(super) fn expr_provenance_inner(
                 Provenance::Owned
             }
         }
-        Expr::StructLit { .. } | Expr::VariantLit { .. } | Expr::Call { .. } => Provenance::Owned,
+        Expr::StructLit { .. }
+        | Expr::VariantLit { .. }
+        | Expr::VecLit { .. }
+        | Expr::Call { .. } => Provenance::Owned,
         Expr::FieldAccess { expr, .. } => {
             if matches!(peel_transparent(expr), Expr::Var(b, _) if soa_ret_vars.contains(b)) {
                 Provenance::Owned

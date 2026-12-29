@@ -1,6 +1,7 @@
 //! Shadowed-binding alpha renaming and short-circuit boolean desugaring for deterministic drops.
 
 use super::*;
+use crate::opt::mono::merged_stage;
 
 // ============================================================================
 // PRE-PASS 1: Alpha-rename shadowed bindings so every local has a unique name.
@@ -284,6 +285,47 @@ pub(super) fn alpha_rename_expr(
     }
 }
 
+/// Gives a place to the temporaries that a loop needs before it runs its body. What a `for` reads
+/// goes into variables before the loop, and the condition of a `while` into a block of its own.
+pub(super) fn bind_loop_inputs(
+    stmts: Vec<Stmt>,
+    ip: &InterprocInfo,
+    counter: &mut usize,
+) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    let mut bind = |e: &mut Expr, out: &mut Vec<Stmt>| {
+        *counter += 1;
+        let name = format!("__ax_loop_{}", *counter);
+        let span = e.span();
+        out.push(Stmt::Let {
+            mutable: false,
+            name: name.clone(),
+            ty: None,
+            value: std::mem::replace(e, Expr::Var(name, span)),
+            span,
+        });
+    };
+    for mut stmt in stmts {
+        match &mut stmt {
+            Stmt::ForIn { iter, .. } if !matches!(iter, Expr::Var(_, _)) => bind(iter, &mut out),
+            Stmt::ForRange { start, end, .. } | Stmt::ParFor { start, end, .. }
+                if expr_may_produce_owned_temp(start, ip)
+                    || expr_may_produce_owned_temp(end, ip) =>
+            {
+                bind(start, &mut out);
+                bind(end, &mut out);
+            }
+            Stmt::While { cond, .. } if expr_may_produce_owned_temp(cond, ip) => {
+                let unit = Expr::UnitLit(cond.span());
+                *cond = std::mem::replace(cond, unit).in_block(Vec::new());
+            }
+            _ => {}
+        }
+        out.push(stmt);
+    }
+    out
+}
+
 // ============================================================================
 // PRE-PASS 2: Lower short-circuit `&&` / `||` whose RHS moves an owner into
 // explicit `if` branches so drop flags only clear when the RHS actually runs.
@@ -363,22 +405,27 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
         | Expr::Hole { .. }
         | Expr::Closure { .. } => false,
         Expr::StructLit { name, fields, .. } => {
-            ip.custom_kind(name).is_some_and(|k| ip.owns(k))
+            ip.custom_kind(name).is_some()
                 || fields
                     .iter()
                     .any(|(_, v)| expr_may_produce_owned_temp(v, ip))
         }
-        Expr::VariantLit { fields, .. } => fields
-            .iter()
-            .any(|(_, v)| expr_may_produce_owned_temp(v, ip)),
+        Expr::VariantLit {
+            typestate, fields, ..
+        } => {
+            ip.custom_kind(typestate).is_some()
+                || fields
+                    .iter()
+                    .any(|(_, v)| expr_may_produce_owned_temp(v, ip))
+        }
         Expr::Call { callee, args, .. } => {
-            if (!ip.interpreter
-                && (callee.starts_with("__ax_vec_map_") || callee.starts_with("__ax_vec_filter_")))
+            if callee.starts_with("__ax_vec_map_")
+                || callee.starts_with("__ax_vec_filter_")
                 || ip
                     .fn_ret_types
                     .get(callee)
                     .and_then(|rt| ip.kind_from_type(rt))
-                    .is_some_and(|k| ip.owns(k))
+                    .is_some()
             {
                 return true;
             }
@@ -391,10 +438,12 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
             args,
             ..
         } => {
-            let owned_ret = ip.impl_method_ret_types.iter().any(|((_, m), rt)| {
-                m == method && ip.kind_from_type(rt).is_some_and(|k| ip.owns(k))
-            });
+            let owned_ret = ip
+                .impl_method_ret_types
+                .iter()
+                .any(|((_, m), rt)| m == method && ip.kind_from_type(rt).is_some());
             owned_ret
+                || matches!(merged_stage(method).0, "map" | "filter")
                 || expr_may_produce_owned_temp(receiver, ip)
                 || args
                     .iter()
@@ -406,47 +455,49 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
             args,
             ..
         } => {
-            let static_owned = !ip.interpreter
-                && ((matches!(method.as_str(), "new" | "with_capacity")
-                    && (matches!(receiver.as_str(), "Vec" | "Map" | "StrMap" | "Channel")
-                        || receiver.starts_with("Vec<")
-                        || receiver.starts_with("Map<")
-                        || receiver.starts_with("Channel<")))
-                    || matches!(
-                        (receiver.as_str(), method.as_str()),
-                        (
-                            "Vec",
-                            "new_f64"
-                                | "new_str"
-                                | "new_u8"
-                                | "new_f32"
-                                | "with_capacity_f64"
-                                | "with_capacity_str"
-                                | "with_capacity_u8"
-                                | "with_capacity_f32"
-                        ) | ("Map", "new_str" | "with_capacity_str")
-                            | ("Tensor", "zeros" | "fill" | "arange" | "load_gguf")
-                    )
-                    || matches!(
-                        method.as_str(),
-                        "add"
-                            | "matmul"
-                            | "gelu"
-                            | "softmax"
-                            | "rmsnorm"
-                            | "backward_mse"
-                            | "linear_backward_w"
-                            | "quantize_q4"
-                            | "matmul_q4"
-                            | "transpose"
-                            | "silu"
-                            | "rope"
-                    ));
+            let static_owned = (matches!(method.as_str(), "new" | "with_capacity")
+                && (matches!(receiver.as_str(), "Vec" | "Map" | "StrMap" | "Channel")
+                    || receiver.starts_with("Vec<")
+                    || receiver.starts_with("Map<")
+                    || receiver.starts_with("Channel<")))
+                || matches!(
+                    (receiver.as_str(), method.as_str()),
+                    (
+                        "Vec",
+                        "new_f64"
+                            | "new_str"
+                            | "new_u8"
+                            | "new_f32"
+                            | "with_capacity_f64"
+                            | "with_capacity_str"
+                            | "with_capacity_u8"
+                            | "with_capacity_f32"
+                    ) | ("Map", "new_str" | "with_capacity_str")
+                        | ("Tensor", "zeros" | "fill" | "arange" | "load_gguf")
+                )
+                || matches!(
+                    merged_stage(method).0,
+                    "map"
+                        | "filter"
+                        | "add"
+                        | "matmul"
+                        | "gelu"
+                        | "softmax"
+                        | "rmsnorm"
+                        | "backward_mse"
+                        | "linear_backward_w"
+                        | "quantize_q4"
+                        | "matmul_q4"
+                        | "transpose"
+                        | "silu"
+                        | "rope"
+                );
             if static_owned
                 || method == "recv"
-                || ip.impl_method_ret_types.iter().any(|((_, m), rt)| {
-                    m == method && ip.kind_from_type(rt).is_some_and(|k| ip.owns(k))
-                })
+                || ip
+                    .impl_method_ret_types
+                    .iter()
+                    .any(|((_, m), rt)| m == method && ip.kind_from_type(rt).is_some())
             {
                 return true;
             }
@@ -464,7 +515,7 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
         | Expr::Comptime { expr: x, .. }
         | Expr::Try { expr: x, .. }
         | Expr::Old(x, _) => expr_may_produce_owned_temp(x, ip),
-        Expr::VecLit { elems, .. } => elems.iter().any(|el| expr_may_produce_owned_temp(el, ip)),
+        Expr::VecLit { .. } => true,
         Expr::FormatStr { parts, .. } => parts.iter().any(|p| match p {
             FormatPart::Expr(ex) => expr_may_produce_owned_temp(ex, ip),
             FormatPart::Lit(_) => false,

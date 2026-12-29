@@ -288,7 +288,7 @@ pub(super) fn lower_refinement_types(m: &mut Module, stats: &mut MonoStats) {
         return;
     }
     stats.refinement_types_lowered = aliases.len();
-    map_module_types(m, &|ty| aliases.expand(ty));
+    map_module_types(m, &|ty: &TypeExpr| aliases.expand(ty));
 }
 
 // ============================================================================

@@ -281,6 +281,44 @@ fn extract_iter_chain(expr: &Expr) -> Option<(Expr, Vec<IterStage>, IterSink, Sp
     Some((source_expr, stages_rev, sink, *span))
 }
 
+const MERGED: &str = "__merged_";
+
+/// `method`, and whether it is a stage that `mark_merged_stages` marked.
+pub(crate) fn merged_stage(method: &str) -> (&str, bool) {
+    match method.strip_prefix(MERGED) {
+        Some(method) => (method, true),
+        None => (method, false),
+    }
+}
+
+/// Marks each `map` and `filter` that is merged into the next stage of its chain, so that a
+/// native program makes no vector for it. The interpreter runs the stages one by one, and must
+/// not count these vectors in `Mem.live_allocs()`.
+pub(crate) fn mark_merged_stages(m: &mut Module) {
+    map_module_types(m, &MergedStages);
+}
+
+struct MergedStages;
+
+impl Rewrite for MergedStages {
+    fn ty(&self, ty: &TypeExpr) -> TypeExpr {
+        ty.clone()
+    }
+
+    fn expr(&self, chain: &mut Expr) {
+        if extract_iter_chain(chain).is_none() {
+            return;
+        }
+        let mut stage = chain;
+        while let Expr::MethodCallExpr { receiver, .. } = stage {
+            stage = receiver;
+            if let Expr::MethodCallExpr { method, .. } | Expr::MethodCall { method, .. } = stage {
+                method.insert_str(0, MERGED);
+            }
+        }
+    }
+}
+
 fn build_fused_stage_stmts(
     stages: &[IterStage],
     cur_var: &str,

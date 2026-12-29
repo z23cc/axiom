@@ -1,4 +1,7 @@
 use super::*;
+use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
+use crate::opt::mono::merged_stage;
+use crate::verify::expr_ty::vec_elem_ty;
 
 impl<'a> Interpreter<'a> {
     #[inline(never)]
@@ -11,6 +14,7 @@ impl<'a> Interpreter<'a> {
         old_env: Option<&BTreeMap<String, Value>>,
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
+        let (method, merged) = merged_stage(method);
         // Zero-cost higher-order Vec combinators (`v.map(|x| ...)`, `v.filter(|x| ...)`, `v.fold(init, |a, x| ...)`)
         if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
             if matches!(method, "map" | "filter" | "fold") {
@@ -32,9 +36,7 @@ impl<'a> Interpreter<'a> {
                             let res = self.eval_own_body(body, &mut cenv, old_env, old_tables)?;
                             out_vec.push(res.as_i128().unwrap_or(0) as u64);
                         }
-                        let new_id = self.world.vecs.len();
-                        self.world.vecs.push(out_vec);
-                        Ok(Value::VecHandle(new_id))
+                        Ok(self.world.stage_vec(out_vec, merged))
                     }
                     "filter" => {
                         let Some(Expr::Closure { params, body, .. }) =
@@ -57,9 +59,7 @@ impl<'a> Interpreter<'a> {
                                 out_vec.push(val);
                             }
                         }
-                        let new_id = self.world.vecs.len();
-                        self.world.vecs.push(out_vec);
-                        Ok(Value::VecHandle(new_id))
+                        Ok(self.world.stage_vec(out_vec, merged))
                     }
                     "fold" => {
                         let init = if let Some(a0) = args.first() {
@@ -619,7 +619,7 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::U64(self.world.audit_log.len() as u64))
             }
             (tbl, "insert") if self.tables_def.contains_key(tbl) => {
-                let tdef = self.tables_def[tbl];
+                let tdef = self.tables_def[tbl].clone();
                 let row = if eval_args.len() == 1 {
                     if let Value::Struct(_, fs) = &eval_args[0] {
                         fs.clone()
@@ -665,7 +665,7 @@ impl<'a> Interpreter<'a> {
             (tbl, "fill_seq") if self.tables_def.contains_key(tbl) => {
                 let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
                 let start = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
-                let tdef = self.tables_def[tbl];
+                let tdef = self.tables_def[tbl].clone();
                 let mut filled = Vec::with_capacity(n as usize);
                 for i in 0..n {
                     let mut row = BTreeMap::new();
@@ -858,133 +858,25 @@ impl<'a> Interpreter<'a> {
                 let res = unsafe { crate::backend::jit_rt::axiom_gpu_gemv_q4_f16(rows, cols) };
                 Ok(Value::F64(res))
             }
-            ("Vec", "new" | "with_capacity") => {
-                let cap = eval_args
-                    .first()
-                    .and_then(|x| x.as_i128())
-                    .unwrap_or(0)
-                    .clamp(0, 16_777_216) as usize;
-                let id = self.world.vecs.len();
-                self.world.vecs.push(Vec::with_capacity(cap));
-                Ok(Value::VecHandle(id))
+            // The capacity changes only the speed of a native program.
+            ("Vec", "new_f64" | "with_capacity_f64") => Ok(self.world.new_vec("Vec<f64>")),
+            ("Vec", "new_str" | "with_capacity_str") => Ok(self.world.new_vec("Vec<str>")),
+            ("Vec", "new_u8" | "with_capacity_u8") => Ok(self.world.new_vec("Vec<u8>")),
+            ("Vec", "new_f32" | "with_capacity_f32") => Ok(self.world.new_vec("Vec<f32>")),
+            (vec, "new" | "with_capacity") if vec_elem_ty(vec).is_some() => {
+                Ok(self.world.new_vec(vec))
             }
-            ("Vec", "new_f64" | "with_capacity_f64") => {
-                let cap = eval_args
-                    .first()
-                    .and_then(|x| x.as_i128())
-                    .unwrap_or(0)
-                    .clamp(0, 16_777_216) as usize;
-                let id = self.world.vec_f64s.len();
-                self.world.vec_f64s.push(Vec::with_capacity(cap));
-                Ok(Value::VecF64Handle(id))
+            (ty, "new" | "new_str" | "with_capacity" | "with_capacity_str")
+                if parse_map_kv_tys(ty).is_some() =>
+            {
+                let map = self.world.new_map();
+                Ok(self.conform(map, &TypeExpr::Named(ty.to_string())))
             }
-            ("Vec", "new_str" | "with_capacity_str") => {
-                let cap = eval_args
-                    .first()
-                    .and_then(|x| x.as_i128())
-                    .unwrap_or(0)
-                    .clamp(0, 16_777_216) as usize;
-                let id = self.world.vec_strs.len();
-                self.world.vec_strs.push(Vec::with_capacity(cap));
-                Ok(Value::VecStrHandle(id))
+            (ty, "new") if parse_channel_elem_ty(ty).is_some() => {
+                let chan = self.world.new_chan();
+                Ok(self.conform(chan, &TypeExpr::Named(ty.to_string())))
             }
-            ("Vec", "new_u8" | "with_capacity_u8") => {
-                let cap = eval_args
-                    .first()
-                    .and_then(|x| x.as_i128())
-                    .unwrap_or(0)
-                    .clamp(0, 16_777_216) as usize;
-                let id = self.world.vec_u8s.len();
-                self.world.vec_u8s.push(Vec::with_capacity(cap));
-                Ok(Value::VecU8Handle(id))
-            }
-            ("Vec", "new_f32" | "with_capacity_f32") => {
-                let cap = eval_args
-                    .first()
-                    .and_then(|x| x.as_i128())
-                    .unwrap_or(0)
-                    .clamp(0, 16_777_216) as usize;
-                let id = self.world.vec_f32s.len();
-                self.world.vec_f32s.push(Vec::with_capacity(cap));
-                Ok(Value::VecF32Handle(id))
-            }
-            (recv, "new" | "with_capacity") if recv.starts_with("Vec<") && recv.ends_with('>') => {
-                let cap = eval_args
-                    .first()
-                    .and_then(|x| x.as_i128())
-                    .unwrap_or(0)
-                    .clamp(0, 16_777_216) as usize;
-                match recv {
-                    "Vec<u64>" => {
-                        let id = self.world.vecs.len();
-                        self.world.vecs.push(Vec::with_capacity(cap));
-                        Ok(Value::VecHandle(id))
-                    }
-                    "Vec<f64>" => {
-                        let id = self.world.vec_f64s.len();
-                        self.world.vec_f64s.push(Vec::with_capacity(cap));
-                        Ok(Value::VecF64Handle(id))
-                    }
-                    "Vec<str>" => {
-                        let id = self.world.vec_strs.len();
-                        self.world.vec_strs.push(Vec::with_capacity(cap));
-                        Ok(Value::VecStrHandle(id))
-                    }
-                    "Vec<u8>" => {
-                        let id = self.world.vec_u8s.len();
-                        self.world.vec_u8s.push(Vec::with_capacity(cap));
-                        Ok(Value::VecU8Handle(id))
-                    }
-                    "Vec<f32>" => {
-                        let id = self.world.vec_f32s.len();
-                        self.world.vec_f32s.push(Vec::with_capacity(cap));
-                        Ok(Value::VecF32Handle(id))
-                    }
-                    _ => {
-                        let id = self.world.vec_structs.len();
-                        self.world.vec_structs.push(Vec::with_capacity(cap));
-                        Ok(Value::VecStructHandle(id))
-                    }
-                }
-            }
-            ("Map", "new") => {
-                let id = self.world.maps.len();
-                self.world.maps.push(BTreeMap::new());
-                Ok(Value::MapHandle(id))
-            }
-            ("Map", "with_capacity") => {
-                let id = self.world.maps.len();
-                self.world.maps.push(BTreeMap::new());
-                Ok(Value::MapHandle(id))
-            }
-            ("Map", "new_str" | "with_capacity_str") | ("StrMap", "new" | "with_capacity") => {
-                let id = self.world.smaps.len();
-                self.world.smaps.push(BTreeMap::new());
-                Ok(Value::StrMapHandle(id))
-            }
-            (recv, "new" | "with_capacity") if recv.starts_with("Map<") && recv.ends_with('>') => {
-                let map = if recv.starts_with("Map<str,") {
-                    let id = self.world.smaps.len();
-                    self.world.smaps.push(BTreeMap::new());
-                    Value::StrMapHandle(id)
-                } else {
-                    let id = self.world.maps.len();
-                    self.world.maps.push(BTreeMap::new());
-                    Value::MapHandle(id)
-                };
-                Ok(self.conform(map, &TypeExpr::Named(recv.to_string())))
-            }
-            ("Channel", "new") => {
-                let id = self.world.chans.len();
-                self.world.chans.push(VecDeque::new());
-                Ok(Value::ChanHandle(id))
-            }
-            (recv, "new") if recv.starts_with("Channel<") && recv.ends_with('>') => {
-                let id = self.world.chans.len();
-                self.world.chans.push(VecDeque::new());
-                Ok(self.conform(Value::ChanHandle(id), &TypeExpr::Named(recv.to_string())))
-            }
-            ("Task", "join_all") => Ok(Value::Unit),
+            ("Task", "join_all") => self.join_all().map(|()| Value::Unit),
             ("Tensor", "zeros") => {
                 let r = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
                 let c = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
@@ -1023,14 +915,6 @@ impl<'a> Interpreter<'a> {
                 crate::backend::jit_rt::axiom_mem_freed_allocs()
             })),
             _ => {
-                if method == "__drop" {
-                    if let Some(val) = env.get(receiver).cloned() {
-                        if let Value::TensorPtr(p) = val {
-                            unsafe { crate::backend::jit_rt::axiom_tensor_drop(p as *mut c_void) }
-                        }
-                        return Ok(Value::Unit);
-                    }
-                }
                 if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
                     let vec =
                         self.world.vecs.get_mut(vid).ok_or_else(|| {
@@ -1096,28 +980,22 @@ impl<'a> Interpreter<'a> {
                         self.world.maps.get_mut(mid).ok_or_else(|| {
                             RuntimeFault::RuntimeError("invalid Map handle".into())
                         })?;
+                    let mut args = eval_args.into_iter();
+                    let mut key = || MapKey::new(args.next().unwrap_or(Value::Unit));
                     return match method {
                         "set" => {
-                            let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            let v = eval_args.get(1).cloned().unwrap_or(Value::U64(0));
-                            map.insert(k, v);
+                            let k = key()?;
+                            map.insert(k, args.next().unwrap_or(Value::U64(0)));
                             Ok(Value::Unit)
                         }
                         "get" => {
-                            let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            let stored = map.get(&k).cloned();
+                            let stored = map.get(&key()?).cloned();
                             Ok(self.world.element(Container::Map(mid), stored))
                         }
-                        "has" => {
-                            let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            Ok(Value::Bool(map.contains_key(&k)))
-                        }
+                        "has" => Ok(Value::Bool(map.contains_key(&key()?))),
                         "len" => Ok(Value::U64(map.len() as u64)),
                         "reserve" => Ok(Value::Unit),
-                        "remove" => {
-                            let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            Ok(Value::Bool(map.remove(&k).is_some()))
-                        }
+                        "remove" => Ok(Value::Bool(map.remove(&key()?).is_some())),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Map method '{}'",
                             method
@@ -1373,58 +1251,16 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Unit)
                         }
                         "len" => Ok(Value::U64(vec.len() as u64)),
-                        "__drop" => Ok(Value::Unit),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Vec<struct> method '{}'",
                             method
                         ))),
                     };
                 }
-                if let Some(Value::StrMapHandle(mid)) = env.get(receiver).cloned() {
-                    let map = self.world.smaps.get_mut(mid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Map<str,V> handle".into())
-                    })?;
-                    return match method {
-                        "set" => {
-                            let k = match eval_args.first() {
-                                Some(Value::Str(s)) => s.clone(),
-                                _ => String::new(),
-                            };
-                            let v = eval_args.get(1).cloned().unwrap_or(Value::U64(0));
-                            map.insert(k, v);
-                            Ok(Value::Unit)
-                        }
-                        "get" => {
-                            let k = match eval_args.first() {
-                                Some(Value::Str(s)) => s.as_str(),
-                                _ => "",
-                            };
-                            let stored = map.get(k).cloned();
-                            Ok(self.world.element(Container::StrMap(mid), stored))
-                        }
-                        "has" => {
-                            let k = match eval_args.first() {
-                                Some(Value::Str(s)) => s.as_str(),
-                                _ => "",
-                            };
-                            Ok(Value::Bool(map.contains_key(k)))
-                        }
-                        "remove" => {
-                            let k = match eval_args.first() {
-                                Some(Value::Str(s)) => s.as_str(),
-                                _ => "",
-                            };
-                            Ok(Value::Bool(map.remove(k).is_some()))
-                        }
-                        "len" => Ok(Value::U64(map.len() as u64)),
-                        "reserve" => Ok(Value::Unit),
-                        _ => Err(RuntimeFault::RuntimeError(format!(
-                            "unknown Map<str,V> method '{}'",
-                            method
-                        ))),
-                    };
-                }
                 if let Some(Value::ChanHandle(cid)) = env.get(receiver).cloned() {
+                    if method == "recv" {
+                        self.wait_for_message(cid)?;
+                    }
                     let q = self.world.chans.get_mut(cid).ok_or_else(|| {
                         RuntimeFault::RuntimeError("invalid Channel handle".into())
                     })?;
@@ -1439,7 +1275,6 @@ impl<'a> Interpreter<'a> {
                             Ok(self.world.element(Container::Chan(cid), sent))
                         }
                         "len" => Ok(Value::U64(q.len() as u64)),
-                        "__retain" => Ok(Value::Unit),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Channel method '{}'",
                             method

@@ -226,7 +226,7 @@ pub(super) fn expr_will_hoist_temp(
                     || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false));
                 !is_take
                     && infer_owned_ctor(&arg.expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
-                        .is_some_and(|(_, k, _)| ip.owns(k))
+                        .is_some()
             })
         }
         Expr::MethodCallExpr { receiver, args, .. } => {
@@ -243,7 +243,7 @@ pub(super) fn expr_will_hoist_temp(
                         soa_ret_vars,
                         ip,
                     )
-                    .is_some_and(|(_, k, _)| ip.owns(k)));
+                    .is_some());
             recv_hoist
                 || args.iter().any(|arg| {
                     expr_will_hoist_temp(&arg.expr, var_types, borrowed_vars, soa_ret_vars, ip)
@@ -256,7 +256,7 @@ pub(super) fn expr_will_hoist_temp(
                                 soa_ret_vars,
                                 ip,
                             )
-                            .is_some_and(|(_, k, _)| ip.owns(k)))
+                            .is_some())
                 })
         }
         Expr::MethodCall {
@@ -265,7 +265,7 @@ pub(super) fn expr_will_hoist_temp(
             args,
             ..
         } => {
-            if matches!(method.as_str(), "__drop" | "__retain" | "send") {
+            if matches!(method.as_str(), "__drop" | "__retain") {
                 return false;
             }
             let takes = ip.method_take_params(receiver, method, var_types);
@@ -278,13 +278,13 @@ pub(super) fn expr_will_hoist_temp(
                     || is_container_store_arg(receiver, method, idx, var_types, ip);
                 !is_take
                     && infer_owned_ctor(&arg.expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
-                        .is_some_and(|(_, k, _)| ip.owns(k))
+                        .is_some()
             })
         }
         Expr::FieldAccess { expr, .. } => {
             expr_will_hoist_temp(expr, var_types, borrowed_vars, soa_ret_vars, ip)
                 || infer_owned_ctor(expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
-                    .is_some_and(|(_, k, _)| ip.owns(k))
+                    .is_some()
         }
         Expr::Binary { op, lhs, rhs, .. } => {
             if matches!(op, BinOp::And | BinOp::Or) {
@@ -307,7 +307,7 @@ pub(super) fn expr_will_hoist_temp(
             expr_will_hoist_temp(x, var_types, borrowed_vars, soa_ret_vars, ip)
                 || (!matches!(peel_transparent(x), Expr::Var(_, _))
                     && infer_owned_ctor(x, None, var_types, borrowed_vars, soa_ret_vars, ip)
-                        .is_some_and(|(_, k, _)| ip.owns(k)))
+                        .is_some())
         }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => fields
             .iter()
@@ -456,7 +456,6 @@ pub(super) fn bind_ord_prefix_expr(
         var_types.entry(ord.clone()).or_insert(owned_ty);
         if is_owned_transfer
             && prov == Provenance::Owned
-            && ip.owns(kind)
             && (!in_arena || matches!(kind, OwnedKind::Custom(_)))
         {
             local_owned.push((ord, sp));
@@ -491,6 +490,9 @@ pub(super) fn hoist_single_owned_temp(
     *counter += 1;
     let tmp = format!("__ax_tmp_{}", *counter);
     let mut val = std::mem::replace(slot, Expr::Var(tmp.clone(), sp));
+    // Only the interpreter has literals here. For the native backends `lower_ergonomics_and_bounds`
+    // has put them in variables, which live until the end of the block.
+    let is_literal = matches!(peel_transparent(&val), Expr::VecLit { .. });
     if prov == Provenance::Mixed {
         *counter += 1;
         let flag = format!("__ax_live_{}_{}", tmp, *counter);
@@ -547,7 +549,8 @@ pub(super) fn hoist_single_owned_temp(
     });
     var_kinds.insert(tmp.clone(), kind);
     var_types.insert(tmp.clone(), ty);
-    stmt_temps.push((tmp, sp));
+    let owned_by = if is_literal { local_owned } else { stmt_temps };
+    owned_by.push((tmp, sp));
 }
 
 /// Hoist fresh owned temporaries passed as non-`take` call arguments or projected through
@@ -591,7 +594,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                                 soa_ret_vars,
                                 ip,
                             )
-                            .is_some_and(|(_, k, _)| ip.owns(k)));
+                            .is_some());
                 will_hoist.then_some(idx)
             });
             let Some(lh) = last_hoist else {
@@ -630,30 +633,28 @@ pub(super) fn hoist_owned_temps_in_expr(
                         soa_ret_vars,
                         ip,
                     ) {
-                        if ip.owns(kind) {
-                            hoist_single_owned_temp(
-                                &mut arg.expr,
-                                arg.span,
-                                ty,
-                                kind,
-                                prov,
-                                in_arena,
-                                ip,
-                                var_kinds,
-                                var_types,
-                                borrowed_vars,
-                                soa_ret_vars,
-                                out,
-                                stmt_temps,
-                                local_owned,
-                                outer_live,
-                                flags,
-                                counter,
-                                inserted,
-                                moves_tracked,
-                            );
-                            hoisted_self = true;
-                        }
+                        hoist_single_owned_temp(
+                            &mut arg.expr,
+                            arg.span,
+                            ty,
+                            kind,
+                            prov,
+                            in_arena,
+                            ip,
+                            var_kinds,
+                            var_types,
+                            borrowed_vars,
+                            soa_ret_vars,
+                            out,
+                            stmt_temps,
+                            local_owned,
+                            outer_live,
+                            flags,
+                            counter,
+                            inserted,
+                            moves_tracked,
+                        );
+                        hoisted_self = true;
                     }
                 }
                 if !hoisted_self
@@ -711,32 +712,30 @@ pub(super) fn hoist_owned_temps_in_expr(
                 if let Some((ty, kind, prov)) =
                     infer_owned_ctor(receiver, None, var_types, borrowed_vars, soa_ret_vars, ip)
                 {
-                    if ip.owns(kind) {
-                        let rspan = receiver.span();
-                        hoist_single_owned_temp(
-                            receiver,
-                            rspan,
-                            ty,
-                            kind,
-                            prov,
-                            in_arena,
-                            ip,
-                            var_kinds,
-                            var_types,
-                            borrowed_vars,
-                            soa_ret_vars,
-                            out,
-                            stmt_temps,
-                            local_owned,
-                            outer_live,
-                            flags,
-                            counter,
-                            inserted,
-                            moves_tracked,
-                        );
-                        if let Expr::Var(vname, _) = receiver.as_ref() {
-                            hoisted_recv_var = Some(vname.clone());
-                        }
+                    let rspan = receiver.span();
+                    hoist_single_owned_temp(
+                        receiver,
+                        rspan,
+                        ty,
+                        kind,
+                        prov,
+                        in_arena,
+                        ip,
+                        var_kinds,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        out,
+                        stmt_temps,
+                        local_owned,
+                        outer_live,
+                        flags,
+                        counter,
+                        inserted,
+                        moves_tracked,
+                    );
+                    if let Expr::Var(vname, _) = receiver.as_ref() {
+                        hoisted_recv_var = Some(vname.clone());
                     }
                 }
             }
@@ -767,29 +766,27 @@ pub(super) fn hoist_owned_temps_in_expr(
                         soa_ret_vars,
                         ip,
                     ) {
-                        if ip.owns(kind) {
-                            hoist_single_owned_temp(
-                                &mut arg.expr,
-                                arg.span,
-                                ty,
-                                kind,
-                                prov,
-                                in_arena,
-                                ip,
-                                var_kinds,
-                                var_types,
-                                borrowed_vars,
-                                soa_ret_vars,
-                                out,
-                                stmt_temps,
-                                local_owned,
-                                outer_live,
-                                flags,
-                                counter,
-                                inserted,
-                                moves_tracked,
-                            );
-                        }
+                        hoist_single_owned_temp(
+                            &mut arg.expr,
+                            arg.span,
+                            ty,
+                            kind,
+                            prov,
+                            in_arena,
+                            ip,
+                            var_kinds,
+                            var_types,
+                            borrowed_vars,
+                            soa_ret_vars,
+                            out,
+                            stmt_temps,
+                            local_owned,
+                            outer_live,
+                            flags,
+                            counter,
+                            inserted,
+                            moves_tracked,
+                        );
                     }
                 }
             }
@@ -808,7 +805,7 @@ pub(super) fn hoist_owned_temps_in_expr(
             args,
             ..
         } => {
-            if matches!(method.as_str(), "__drop" | "__retain" | "send") {
+            if matches!(method.as_str(), "__drop" | "__retain") {
                 return;
             }
             let takes = ip.method_take_params(receiver, method, var_types).cloned();
@@ -829,7 +826,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                                 soa_ret_vars,
                                 ip,
                             )
-                            .is_some_and(|(_, k, _)| ip.owns(k)));
+                            .is_some());
                 will_hoist.then_some(idx)
             });
             let Some(lh) = last_hoist else {
@@ -872,30 +869,28 @@ pub(super) fn hoist_owned_temps_in_expr(
                         soa_ret_vars,
                         ip,
                     ) {
-                        if ip.owns(kind) {
-                            hoist_single_owned_temp(
-                                &mut arg.expr,
-                                arg.span,
-                                ty,
-                                kind,
-                                prov,
-                                in_arena,
-                                ip,
-                                var_kinds,
-                                var_types,
-                                borrowed_vars,
-                                soa_ret_vars,
-                                out,
-                                stmt_temps,
-                                local_owned,
-                                outer_live,
-                                flags,
-                                counter,
-                                inserted,
-                                moves_tracked,
-                            );
-                            hoisted_self = true;
-                        }
+                        hoist_single_owned_temp(
+                            &mut arg.expr,
+                            arg.span,
+                            ty,
+                            kind,
+                            prov,
+                            in_arena,
+                            ip,
+                            var_kinds,
+                            var_types,
+                            borrowed_vars,
+                            soa_ret_vars,
+                            out,
+                            stmt_temps,
+                            local_owned,
+                            outer_live,
+                            flags,
+                            counter,
+                            inserted,
+                            moves_tracked,
+                        );
+                        hoisted_self = true;
                     }
                 }
                 if !hoisted_self
@@ -949,29 +944,27 @@ pub(super) fn hoist_owned_temps_in_expr(
             if let Some((ty, kind, prov)) =
                 infer_owned_ctor(expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
             {
-                if ip.owns(kind) {
-                    hoist_single_owned_temp(
-                        expr.as_mut(),
-                        *span,
-                        ty,
-                        kind,
-                        prov,
-                        in_arena,
-                        ip,
-                        var_kinds,
-                        var_types,
-                        borrowed_vars,
-                        soa_ret_vars,
-                        out,
-                        stmt_temps,
-                        local_owned,
-                        outer_live,
-                        flags,
-                        counter,
-                        inserted,
-                        moves_tracked,
-                    );
-                }
+                hoist_single_owned_temp(
+                    expr.as_mut(),
+                    *span,
+                    ty,
+                    kind,
+                    prov,
+                    in_arena,
+                    ip,
+                    var_kinds,
+                    var_types,
+                    borrowed_vars,
+                    soa_ret_vars,
+                    out,
+                    stmt_temps,
+                    local_owned,
+                    outer_live,
+                    flags,
+                    counter,
+                    inserted,
+                    moves_tracked,
+                );
             }
         }
         Expr::Binary { op, lhs, rhs, .. } => {
@@ -1106,7 +1099,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                 if let Some((sty, kind, prov)) =
                     infer_owned_ctor(scrutinee, None, var_types, borrowed_vars, soa_ret_vars, ip)
                 {
-                    if ip.owns(kind) && (!in_arena || matches!(kind, OwnedKind::Custom(_))) {
+                    if !in_arena || matches!(kind, OwnedKind::Custom(_)) {
                         let sp = scrutinee.span();
                         *counter += 1;
                         let tmp = format!("__ax_mscrut_{}", *counter);

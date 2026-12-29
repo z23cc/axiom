@@ -19,6 +19,7 @@ pub(super) fn process_block(
     inserted: &mut usize,
     moves_tracked: &mut usize,
 ) {
+    blk.stmts = bind_loop_inputs(std::mem::take(&mut blk.stmts), ip, counter);
     let mut cond_moved = BTreeSet::new();
     collect_cond_moved_in_block(blk, ip, var_types, false, false, &mut cond_moved);
 
@@ -96,8 +97,7 @@ pub(super) fn process_block(
                 };
                 let mut mixed_flag_allocated = false;
                 if let Some((_, kind, Provenance::Mixed)) = pre_owned_ctor {
-                    if ip.owns(kind)
-                        && (!in_arena || matches!(kind, OwnedKind::Custom(_)))
+                    if (!in_arena || matches!(kind, OwnedKind::Custom(_)))
                         && !escaped.contains(&bname)
                     {
                         *counter += 1;
@@ -202,8 +202,7 @@ pub(super) fn process_block(
                     var_kinds.insert(bname.clone(), kind);
                     var_types.entry(bname.clone()).or_insert(owned_ty);
                     borrowed_vars.remove(&bname);
-                    if ip.owns(kind)
-                        && (!in_arena || matches!(kind, OwnedKind::Custom(_)))
+                    if (!in_arena || matches!(kind, OwnedKind::Custom(_)))
                         && !escaped.contains(&bname)
                         && seen_names.insert(bname.clone())
                     {
@@ -259,8 +258,7 @@ pub(super) fn process_block(
                     moves_tracked,
                 );
                 let discard_owned =
-                    infer_owned_ctor(expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
-                        .filter(|(_, k, _)| ip.owns(*k));
+                    infer_owned_ctor(expr, None, var_types, borrowed_vars, soa_ret_vars, ip);
                 let mut discard_tmp_and_flag: Option<(String, Option<String>)> = None;
                 if let Some((_, _, prov)) = &discard_owned {
                     *counter += 1;
@@ -910,7 +908,7 @@ pub(super) fn process_block(
                 for vn in &moved_in_spawn {
                     let was_live = local_owned.iter().any(|(n, _)| n == vn)
                         || outer_live.iter().any(|(n, _)| n == vn);
-                    if was_live && var_kinds.get(vn).is_some_and(|k| ip.owns(*k)) {
+                    if was_live && var_kinds.contains_key(vn) {
                         spawn_initial_owned.push((vn.clone(), *span));
                     }
                 }
@@ -930,7 +928,6 @@ pub(super) fn process_block(
                 collect_all_vars_in_block(body, &mut used_in_spawn);
                 for vn in &used_in_spawn {
                     if !moved_in_spawn.contains(vn)
-                        && !ip.interpreter
                         && var_kinds.get(vn) == Some(&OwnedKind::Channel)
                     {
                         out.push(make_retain_stmt(vn, *span));

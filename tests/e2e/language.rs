@@ -1531,8 +1531,11 @@ fn main() -> u64 {
     );
 
     // 4. ARM64 JIT with proofs
-    let jit = axiom::codegen_arm64::jit_run_arm64_with_proofs(&m, &proven).expect("jit b1");
-    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let jit = axiom::codegen_arm64::jit_run_arm64_with_proofs(&m, &proven).expect("jit b1");
+        assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+    }
 
     // 5. x86_64 JIT codegen with proofs
     let _x64 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&m, &proven)
@@ -2100,8 +2103,11 @@ fn bad_i32(x: i32) -> i32 { x + 1 }
     );
 
     // 5. ARM64 Native JIT (with proofs, 0 leaks!)
-    let jit = axiom::codegen_arm64::jit_run_arm64_with_proofs(&m, &proven).expect("jit b4");
-    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let jit = axiom::codegen_arm64::jit_run_arm64_with_proofs(&m, &proven).expect("jit b4");
+        assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+    }
 
     // 6. x86_64 Native JIT codegen (with proofs!)
     let _x64 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&m, &proven)
@@ -2715,6 +2721,7 @@ fn main() -> f64 { run_exact() }
     let Value::F64(interp_f64) = ainterp.call_fn("main", &mut []).expect("interp axpy") else {
         panic!("expected F64 from axpy interpreter");
     };
+    assert!(interp_f64.is_finite());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let empty = std::collections::BTreeSet::new();
