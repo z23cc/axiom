@@ -280,6 +280,7 @@ impl<'a> Interpreter<'a> {
             monomorphize_generic_fns(&mut lowered, OnUnknownType::KeepCall);
             crate::opt::generic_types::monomorphize_generic_types(&mut lowered);
         }
+        crate::opt::generic_types::erase_labels(&mut lowered);
         crate::opt::drop_pass::lower_drops(&mut lowered, true);
         let mut fns = BTreeMap::new();
         let types = DeclaredTypes::of(&lowered);

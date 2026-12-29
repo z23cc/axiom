@@ -432,14 +432,8 @@ impl<'e> Typer<'_, 'e> {
             | Expr::Comptime { expr: inner, .. }
             | Expr::Try { expr: inner, .. }
             | Expr::Handle { body: inner, .. } => self.expr(inner)?,
-            Expr::Declassify { expr: inner, .. } => match self.expr(inner)? {
-                TypeExpr::Secret(_, inner) => *inner,
-                ty => ty,
-            },
-            Expr::Sanitize { expr: inner, .. } => match self.expr(inner)? {
-                TypeExpr::Tainted(inner) => *inner,
-                ty => ty,
-            },
+            Expr::Declassify { expr: inner, .. } => self.expr(inner)?.declassified(),
+            Expr::Sanitize { expr: inner, .. } => self.expr(inner)?.sanitized(),
             Expr::Unary {
                 op: UnaryOp::Not, ..
             } => TypeExpr::Bool,
@@ -493,10 +487,7 @@ impl<'e> Typer<'_, 'e> {
                 expr: base, field, ..
             } => types.member(&self.expr(base)?, field)?,
             Expr::TableIndex { table, .. } if !types.tables.contains(table) => {
-                match self.var(table)? {
-                    Some(TypeExpr::Named(container)) => container_elem_ty(&container)?,
-                    _ => return None,
-                }
+                container_elem_ty(&self.var(table)??)?
             }
             Expr::TableIndex { table, .. } => TypeExpr::Named(table.clone()),
             Expr::StructLit { name, .. } => TypeExpr::Named(name.clone()),
@@ -837,7 +828,11 @@ pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
     })
 }
 
-/// The type of `container[i]`.
-pub(super) fn container_elem_ty(container: &str) -> Option<TypeExpr> {
-    vec_elem_ty(container).or_else(|| Some(parse_map_kv_tys(container)?.1))
+/// The type of `x[i]` for an `x` of type `container`.
+pub(super) fn container_elem_ty(container: &TypeExpr) -> Option<TypeExpr> {
+    // The text of a union can start and end like a container, too.
+    let TypeExpr::Named(name) = container else {
+        return None;
+    };
+    vec_elem_ty(name).or_else(|| Some(parse_map_kv_tys(name)?.1))
 }

@@ -267,12 +267,41 @@ impl TypeExpr {
         }
     }
 
+    /// A value of a union can be one of any of its types.
     pub fn is_secret(&self) -> bool {
-        matches!(self, TypeExpr::Secret(_, _))
+        match self {
+            TypeExpr::Union(alts) => alts.iter().any(TypeExpr::is_secret),
+            ty => matches!(ty, TypeExpr::Secret(..)),
+        }
     }
 
     pub fn is_tainted(&self) -> bool {
-        matches!(self, TypeExpr::Tainted(_))
+        match self {
+            TypeExpr::Union(alts) => alts.iter().any(TypeExpr::is_tainted),
+            ty => matches!(ty, TypeExpr::Tainted(_)),
+        }
+    }
+
+    /// The type of `audit declassify(e)` for an `e` of this type.
+    pub(crate) fn declassified(self) -> TypeExpr {
+        match self {
+            TypeExpr::Secret(_, inner) => *inner,
+            TypeExpr::Union(alts) => {
+                TypeExpr::Union(alts.into_iter().map(TypeExpr::declassified).collect())
+            }
+            ty => ty,
+        }
+    }
+
+    /// The type of `sanitize(e)` for an `e` of this type.
+    pub(crate) fn sanitized(self) -> TypeExpr {
+        match self {
+            TypeExpr::Tainted(inner) => *inner,
+            TypeExpr::Union(alts) => {
+                TypeExpr::Union(alts.into_iter().map(TypeExpr::sanitized).collect())
+            }
+            ty => ty,
+        }
     }
 }
 

@@ -630,8 +630,36 @@ pub fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> Typ
             TypeExpr::Secret(o.clone(), Box::new(subst_type_expr(inner, subst)))
         }
         TypeExpr::Tainted(inner) => TypeExpr::Tainted(Box::new(subst_type_expr(inner, subst))),
+        TypeExpr::Key(table) => match subst.get(table) {
+            Some(rep) => TypeExpr::Key(rep.display()),
+            None => ty.clone(),
+        },
         other => other.clone(),
     }
+}
+
+/// `ty` without `Secret` and `Tainted`.
+pub(crate) fn unlabelled(ty: &TypeExpr) -> TypeExpr {
+    match ty {
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => unlabelled(inner),
+        TypeExpr::Union(alts) => TypeExpr::Union(alts.iter().map(unlabelled).collect()),
+        TypeExpr::Named(n) if n.contains("Secret<") || n.contains("Tainted<") => {
+            match parse_generic_inst_str(n) {
+                Some((base, args)) => {
+                    let args: Vec<_> = args.iter().map(|a| unlabelled(a).display()).collect();
+                    generic_instance(&base, &args.join(","))
+                }
+                None => ty.clone(),
+            }
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// Takes `Secret` and `Tainted` out of every type written in `m`. Only the checker uses them. A
+/// value holds no trace of them, so `Map<Tainted<str>, u64>` must run as `Map<str, u64>` does.
+pub(crate) fn erase_labels(m: &mut Module) {
+    map_module_types(m, &unlabelled);
 }
 
 /// The aliases that are defined by themselves, such as `A` and `B` in `type A = B; type B = Vec<A>`.
@@ -869,6 +897,44 @@ pub fn subst_fn_types(f: &mut FnDef, subst: &BTreeMap<String, TypeExpr>) {
 }
 
 type TypeMap<'a> = &'a dyn Fn(&TypeExpr) -> TypeExpr;
+
+/// Replaces every type written in `m`.
+pub(super) fn map_module_types(m: &mut Module, subst: TypeMap<'_>) {
+    let map = |ty: &mut TypeExpr| *ty = subst(ty);
+    let map_params = |params: &mut Vec<Param>| params.iter_mut().for_each(|p| map(&mut p.ty));
+    let map_fields = |fs: &mut Vec<FieldDef>| fs.iter_mut().for_each(|f| map(&mut f.ty));
+    for item in &mut m.items {
+        match item {
+            Item::Fn(f) => map_fn_types(f, subst),
+            Item::Impl(im) => im.methods.iter_mut().for_each(|f| map_fn_types(f, subst)),
+            Item::Test(t) => subst_block_types(&mut t.body, subst),
+            Item::Struct(s) => map_fields(&mut s.fields),
+            Item::Table(t) => map_fields(&mut t.fields),
+            Item::Typestate(ts) => {
+                for v in &mut ts.variants {
+                    map_fields(&mut v.fields);
+                }
+            }
+            Item::ExternFn(f) => {
+                map_params(&mut f.params);
+                map(&mut f.ret_ty);
+            }
+            Item::Effect(e) => {
+                for op in &mut e.ops {
+                    map_params(&mut op.params);
+                    map(&mut op.ret_ty);
+                }
+            }
+            Item::Trait(t) => {
+                for method in &mut t.methods {
+                    map_params(&mut method.params);
+                    map(&mut method.ret_ty);
+                }
+            }
+            Item::TypeAlias(td) => map(&mut td.base_ty),
+        }
+    }
+}
 
 /// Replaces every type written in `f`.
 pub(super) fn map_fn_types(f: &mut FnDef, subst: TypeMap<'_>) {
@@ -1130,6 +1196,13 @@ pub fn unify_type_params(
         TypeExpr::Tainted(param) => {
             if let TypeExpr::Tainted(arg) = arg_ty {
                 unify_type_params(param, arg, type_params, subst);
+            }
+        }
+        TypeExpr::Key(tp) if type_params.contains(tp) => {
+            if let TypeExpr::Key(table) = arg_ty {
+                subst
+                    .entry(tp.clone())
+                    .or_insert_with(|| TypeExpr::Named(table.clone()));
             }
         }
         _ => {}
