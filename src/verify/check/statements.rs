@@ -1,4 +1,5 @@
 use super::*;
+use crate::verify::expr_ty::container_elem_ty;
 
 impl Checker {
     pub(super) fn check_stmt(
@@ -244,19 +245,7 @@ impl Checker {
                                     vec![format!("declare `let mut {} = ...;`", base)],
                                 );
                             }
-                            match vinfo.ty {
-                                TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
-                                TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
-                                TypeExpr::Named(ref n) if parse_map_kv_tys(n).is_some() => {
-                                    parse_map_kv_tys(n).unwrap().1
-                                }
-                                TypeExpr::Named(ref n)
-                                    if n.starts_with("Vec<") && n.ends_with('>') =>
-                                {
-                                    TypeExpr::Named(n[4..n.len() - 1].to_string())
-                                }
-                                _ => TypeExpr::U64,
-                            }
+                            container_elem_ty(&vinfo.ty.display()).unwrap_or(TypeExpr::U64)
                         } else {
                             self.error(
                                 "UNDEFINED_VAR",

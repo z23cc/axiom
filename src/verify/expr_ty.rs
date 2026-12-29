@@ -7,7 +7,7 @@
 use super::check::{parse_channel_elem_ty, parse_map_kv_tys};
 use crate::ast::*;
 use crate::opt::generic_types::{
-    parse_generic_inst_str, parse_type_from_str, subst_type_expr, unify_type_params, Aliases,
+    parse_generic_inst_str, subst_type_expr, unify_type_params, Aliases,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -540,7 +540,7 @@ impl<'e> Typer<'_, 'e> {
                 self.locals.extend(params_ty);
                 let ret = self.expr(body);
                 self.locals.truncate(outer);
-                TypeExpr::Named(format!("__Closure<{}|{}>", params.len(), ret?.display()))
+                TypeExpr::Named(format!("__Closure<{},{}>", params.len(), ret?.display()))
             }
             Expr::FormatStr { parts, .. } => {
                 let tainted = parts.iter().any(|p| match p {
@@ -585,8 +585,8 @@ impl<'e> Typer<'_, 'e> {
         let var = self.var(callee);
         if hides_fn(&var) {
             let closure = var??.display();
-            let (_, ret) = closure.strip_suffix('>')?.split_once('|')?;
-            return Some(parse_type_from_str(ret));
+            let (_, ret) = closure.strip_suffix('>')?.split_once(',')?;
+            return Some(TypeExpr::parse(ret));
         }
         let types = self.types;
         if let Some(sig) = types.fns.get(callee) {
@@ -826,16 +826,18 @@ pub(crate) fn table_method_ty(table: &str, method: &str) -> TypeExpr {
 }
 
 pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
-    Some(match container {
-        "Vec" => TypeExpr::U64,
-        "Vec<f64>" => TypeExpr::F64,
-        "Vec<str>" => TypeExpr::Str,
-        // The checker refuses the other scalar types because of this.
-        _ => TypeExpr::Named(container.strip_prefix("Vec<")?.strip_suffix('>')?.into()),
+    if container == "Vec" {
+        return Some(TypeExpr::U64);
+    }
+    let elem = container.strip_prefix("Vec<")?.strip_suffix('>')?;
+    Some(match elem {
+        // The checker refuses these scalar types because of this.
+        "i64" | "bool" | "unit" => TypeExpr::Named(elem.into()),
+        _ => TypeExpr::parse(elem),
     })
 }
 
 /// The type of `container[i]`.
-fn container_elem_ty(container: &str) -> Option<TypeExpr> {
+pub(super) fn container_elem_ty(container: &str) -> Option<TypeExpr> {
     vec_elem_ty(container).or_else(|| Some(parse_map_kv_tys(container)?.1))
 }

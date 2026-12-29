@@ -165,8 +165,8 @@ impl GenericMonoCtx {
     fn ensure_instance(&mut self, base: &str, args: &[TypeExpr]) -> Option<String> {
         // First rewrite nested generic arguments inside `args`
         let mut norm_args = args.to_vec();
-        for (i, arg) in norm_args.iter_mut().enumerate() {
-            if self.aliases.brackets.holds_type(base, i) {
+        if self.aliases.brackets.hold_types(base) {
+            for arg in &mut norm_args {
                 *arg = self.aliases.expand(arg);
                 self.rewrite_type(arg);
             }
@@ -294,7 +294,7 @@ impl GenericMonoCtx {
             }
             TypeExpr::Typestate(base, arg) => {
                 if self.is_generic_adt(base) {
-                    let arg_ty = parse_type_from_str(arg);
+                    let arg_ty = TypeExpr::parse(arg);
                     if let Some(mangled) = self.ensure_instance(base, &[arg_ty]) {
                         *ty = TypeExpr::Named(mangled);
                     }
@@ -580,43 +580,10 @@ fn mangle_adt_name(base: &str, args: &[TypeExpr]) -> String {
     format!("{}__{}", base, parts.join("__"))
 }
 
-fn split_top_level(s: &str, separator: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
-            _ if ch == separator && depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if start <= s.len() {
-        parts.push(&s[start..]);
-    }
-    parts
-}
-
-pub(crate) fn parse_type_from_str(raw: &str) -> TypeExpr {
-    let s = raw.trim();
-    match s {
-        "u64" => TypeExpr::U64,
-        "i64" => TypeExpr::I64,
-        "f64" => TypeExpr::F64,
-        "bool" => TypeExpr::Bool,
-        "str" => TypeExpr::Str,
-        "unit" => TypeExpr::Unit,
-        _ => TypeExpr::Named(s.to_string()),
-    }
-}
-
+/// The base and the arguments of `raw` if it is the text of one generic type, not of a union.
 pub fn parse_generic_inst_str(raw: &str) -> Option<(String, Vec<TypeExpr>)> {
     let lt = raw.find('<')?;
-    if !raw.ends_with('>') {
+    if !raw.ends_with('>') || split_top_level(raw, '|').len() > 1 {
         return None;
     }
     let base = raw[..lt].trim().to_string();
@@ -624,7 +591,7 @@ pub fn parse_generic_inst_str(raw: &str) -> Option<(String, Vec<TypeExpr>)> {
     let args = split_top_level(inner, ',')
         .into_iter()
         .filter(|p| !p.trim().is_empty())
-        .map(parse_type_from_str)
+        .map(TypeExpr::parse)
         .collect::<Vec<_>>();
     if args.is_empty() {
         None
@@ -714,19 +681,12 @@ impl Brackets {
         brackets
     }
 
-    pub(super) fn holds_type(&self, base: &str, index: usize) -> bool {
-        // In the brackets of another type, `str | Conn<Open>` is one text. Its `base` is `str | Conn`.
-        match base.rsplit('|').next().map_or(base, str::trim) {
-            "Vec" | "Map" | "Channel" | "Tainted" => true,
-            "Key" => false,
-            "Secret" => index > 0,
-            base => !self.enums.contains(base),
-        }
+    pub(super) fn hold_types(&self, base: &str) -> bool {
+        matches!(base, "Vec" | "Map" | "Channel") || !self.enums.contains(base)
     }
 
     fn can_be_enum(&self, base: &str) -> bool {
-        let built_in = matches!(base, "Vec" | "Map" | "Channel" | "Tainted" | "Secret");
-        !built_in && !self.generic_types.contains(base)
+        !matches!(base, "Vec" | "Map" | "Channel") && !self.generic_types.contains(base)
     }
 }
 
@@ -792,12 +752,7 @@ impl<'m> AliasSearch<'m> {
         match ty {
             TypeExpr::Named(n) if self.aliases.contains_key(n.as_str()) => self.visit(n, None),
             TypeExpr::Named(n) => {
-                // A type in brackets is kept as text, so it can be a union here.
-                let alts = split_top_level(n, '|');
-                if alts.len() > 1 {
-                    alts.iter()
-                        .for_each(|t| self.follow(&parse_type_from_str(t)));
-                } else if let Some((base, args)) = parse_generic_inst_str(n) {
+                if let Some((base, args)) = parse_generic_inst_str(n) {
                     self.follow_args(&base, &args);
                     // `Vec<I>` is `Vec` if `I` is an alias of `u64`, and `Vec` can be an alias.
                     let args: Vec<_> = args.iter().map(|a| self.target(a).display()).collect();
@@ -806,7 +761,7 @@ impl<'m> AliasSearch<'m> {
                     }
                 }
             }
-            TypeExpr::Typestate(base, arg) => self.follow_args(base, &[parse_type_from_str(arg)]),
+            TypeExpr::Typestate(base, arg) => self.follow_args(base, &[TypeExpr::parse(arg)]),
             TypeExpr::Union(alts) => alts.iter().for_each(|t| self.follow(t)),
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.follow(inner),
             _ => {}
@@ -814,10 +769,10 @@ impl<'m> AliasSearch<'m> {
     }
 
     fn follow_args(&mut self, base: &str, args: &[TypeExpr]) {
-        for (i, arg) in args.iter().enumerate() {
-            if !self.brackets.holds_type(base, i) {
-                continue;
-            }
+        if !self.brackets.hold_types(base) {
+            return;
+        }
+        for arg in args {
             match arg {
                 TypeExpr::Named(n) if self.aliases.contains_key(n.as_str()) => {
                     let can_be_enum = args.len() == 1 && self.brackets.can_be_enum(base);
@@ -904,14 +859,11 @@ impl Aliases {
                 let Some((base, args)) = parse_generic_inst_str(n) else {
                     return ty.clone();
                 };
-                let args = args.iter().enumerate().map(|(i, arg)| {
-                    if self.brackets.holds_type(&base, i) {
-                        self.expand(arg).display()
-                    } else {
-                        arg.display()
-                    }
-                });
-                generic_instance(&base, &args.collect::<Vec<_>>().join(","))
+                if !self.brackets.hold_types(&base) {
+                    return ty.clone();
+                }
+                let args: Vec<_> = args.iter().map(|a| self.expand(a).display()).collect();
+                generic_instance(&base, &args.join(","))
             }
             _ => ty.clone(),
         }

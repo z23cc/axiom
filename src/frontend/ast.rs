@@ -220,6 +220,37 @@ impl TypeExpr {
         }
     }
 
+    /// The type that `display` writes as `text`. A type in brackets is kept as this text.
+    pub(crate) fn parse(text: &str) -> TypeExpr {
+        let text = text.trim();
+        let alts = split_top_level(text, '|');
+        if alts.len() > 1 {
+            return TypeExpr::Union(alts.into_iter().map(TypeExpr::parse).collect());
+        }
+        let in_brackets_of = |base| {
+            let args = text.strip_prefix(base)?.strip_prefix('<')?;
+            args.strip_suffix('>')
+        };
+        if let Some(inner) = in_brackets_of("Tainted") {
+            return TypeExpr::Tainted(Box::new(TypeExpr::parse(inner)));
+        }
+        if let Some((owner, inner)) = in_brackets_of("Secret").and_then(|a| a.split_once(',')) {
+            return TypeExpr::Secret(owner.trim().into(), Box::new(TypeExpr::parse(inner)));
+        }
+        if let Some(table) = in_brackets_of("Key") {
+            return TypeExpr::Key(table.into());
+        }
+        match text {
+            "i64" => TypeExpr::I64,
+            "u64" => TypeExpr::U64,
+            "f64" => TypeExpr::F64,
+            "bool" => TypeExpr::Bool,
+            "str" => TypeExpr::Str,
+            "unit" => TypeExpr::Unit,
+            _ => TypeExpr::Named(text.into()),
+        }
+    }
+
     pub fn is_numeric(&self) -> bool {
         matches!(self, TypeExpr::I64 | TypeExpr::U64 | TypeExpr::F64)
     }
@@ -243,6 +274,26 @@ impl TypeExpr {
     pub fn is_tainted(&self) -> bool {
         matches!(self, TypeExpr::Tainted(_))
     }
+}
+
+/// The parts of the text of a type between each `separator` that is not in brackets.
+pub(crate) fn split_top_level(text: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in text.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if ch == separator && depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

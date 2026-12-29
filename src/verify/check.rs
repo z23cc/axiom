@@ -1258,26 +1258,12 @@ impl Checker {
     }
 }
 
-fn parse_type_str_simple(s: &str) -> TypeExpr {
-    match s.trim() {
-        "u64" => TypeExpr::U64,
-        "i64" => TypeExpr::I64,
-        "f64" => TypeExpr::F64,
-        "bool" => TypeExpr::Bool,
-        "str" => TypeExpr::Str,
-        "unit" => TypeExpr::Unit,
-        other => TypeExpr::Named(other.to_string()),
-    }
-}
-
 pub(crate) fn parse_channel_elem_ty(name: &str) -> Option<TypeExpr> {
     if name == "Channel" {
         return Some(TypeExpr::U64);
     }
-    if name.starts_with("Channel<") && name.ends_with('>') {
-        return Some(parse_type_str_simple(&name[8..name.len() - 1]));
-    }
-    None
+    let elem = name.strip_prefix("Channel<")?.strip_suffix('>')?;
+    Some(TypeExpr::parse(elem))
 }
 
 pub(crate) fn parse_map_kv_tys(name: &str) -> Option<(TypeExpr, TypeExpr)> {
@@ -1287,28 +1273,11 @@ pub(crate) fn parse_map_kv_tys(name: &str) -> Option<(TypeExpr, TypeExpr)> {
     if name == "StrMap" {
         return Some((TypeExpr::Str, TypeExpr::U64));
     }
-    if name.starts_with("Map<") && name.ends_with('>') {
-        let inner = &name[4..name.len() - 1];
-        let mut depth = 0usize;
-        let mut split_at = None;
-        for (i, ch) in inner.char_indices() {
-            match ch {
-                '<' => depth += 1,
-                '>' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    split_at = Some(i);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if let Some(pos) = split_at {
-            let k = parse_type_str_simple(&inner[..pos]);
-            let v = parse_type_str_simple(&inner[pos + 1..]);
-            return Some((k, v));
-        }
+    let args = name.strip_prefix("Map<")?.strip_suffix('>')?;
+    match split_top_level(args, ',')[..] {
+        [key, value] => Some((TypeExpr::parse(key), TypeExpr::parse(value))),
+        _ => None,
     }
-    None
 }
 
 impl Checker {
