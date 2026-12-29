@@ -19,6 +19,18 @@ pub struct BoundCheckObligation {
 /// The most generic types that the type arguments of one call can hold.
 const MAX_TYPE_NESTING: usize = 32;
 
+/// A call that needs a larger copy of a generic function every time, as in
+/// `fn f<T>(x: T) { f(Box<T> { v: x }) }`.
+#[derive(Clone)]
+pub struct EndlessCall {
+    /// The generic function with the call.
+    pub caller: String,
+    pub callee: String,
+    pub span: Span,
+    /// For example `f<u64> -> f<Box<u64>>`.
+    pub path: String,
+}
+
 /// What to do with a call whose argument types do not decide the type arguments.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OnUnknownType {
@@ -33,6 +45,8 @@ pub struct GenericFns {
     pub instances: usize,
     /// Trait bounds, to be checked after `impl<T>` blocks are instantiated.
     pub bounds: Vec<BoundCheckObligation>,
+    /// The calls that would need copies without an end. They have none for their largest types.
+    pub endless: Vec<EndlessCall>,
 }
 
 pub fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> GenericFns {
@@ -55,6 +69,9 @@ pub fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> Ge
         generated: Vec::new(),
         bounds: Vec::new(),
         cur_caller: String::new(),
+        copying: Vec::new(),
+        endless: Vec::new(),
+        endless_fns: BTreeSet::new(),
     };
     if !mono.templates.is_empty() {
         mono.types = DeclaredTypes::of(m);
@@ -69,6 +86,7 @@ pub fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> Ge
     GenericFns {
         instances,
         bounds: mono.bounds,
+        endless: mono.endless,
     }
 }
 
@@ -89,6 +107,12 @@ struct GenericMonomorphizer {
     generated: Vec<FnDef>,
     bounds: Vec<BoundCheckObligation>,
     cur_caller: String,
+    /// The copies being made, as function and `name<type arguments>`. Each one calls the next.
+    copying: Vec<(String, String)>,
+    endless: Vec<EndlessCall>,
+    /// The functions that an endless call goes through. In a copy of one of them, the calls of
+    /// all of them stay as they are: with two such calls, the copies would double every time.
+    endless_fns: BTreeSet<String>,
 }
 
 impl GenericMonomorphizer {
@@ -406,7 +430,17 @@ impl GenericMonomorphizer {
         if let Some(name) = self.instances.get(&instance) {
             return Some(name.clone());
         }
-        // `fn f<T>(x: T) { f(Box<T> { v: x }) }` needs a copy for every depth.
+        if self.endless_fns.contains(callee)
+            && (self.copying.iter()).any(|(f, _)| self.endless_fns.contains(f))
+        {
+            return None;
+        }
+        if let Some(call) = self.endless_call(callee, &instance, span) {
+            self.endless.push(call);
+            let cycle = self.copying.iter().skip_while(|(f, _)| f != callee);
+            self.endless_fns.extend(cycle.map(|(f, _)| f.clone()));
+            return None;
+        }
         if instance.matches('<').count() > MAX_TYPE_NESTING {
             return None;
         }
@@ -414,7 +448,7 @@ impl GenericMonomorphizer {
         while !self.names.insert(name.clone()) {
             name.push('_');
         }
-        self.instances.insert(instance, name.clone());
+        self.instances.insert(instance.clone(), name.clone());
 
         let mut spec = template.clone();
         spec.name = name.clone();
@@ -423,10 +457,40 @@ impl GenericMonomorphizer {
         subst_fn_types(&mut spec, &subst);
         self.types.record_fn(&spec);
         let caller = std::mem::replace(&mut self.cur_caller, name.clone());
+        self.copying.push((callee.into(), instance));
         self.rewrite_fn(&mut spec);
+        self.copying.pop();
         self.cur_caller = caller;
         self.generated.push(spec);
         Some(name)
+    }
+
+    /// The call of `callee` at `span` if its copy `instance` is too large, and is made for a
+    /// smaller copy of the same function.
+    fn endless_call(&self, callee: &str, instance: &str, span: Span) -> Option<EndlessCall> {
+        // A union can grow, too.
+        let size = |instance: &str| instance.matches(['<', '|']).count();
+        if size(instance) <= MAX_TYPE_NESTING {
+            return None;
+        }
+        let this = (callee.to_string(), instance.to_string());
+        let first = self.copying.iter().position(|(f, _)| f == callee)?;
+        let copies: Vec<_> = self.copying[first..].iter().chain([&this]).collect();
+        let grows = |(f, i): &&(String, String)| f == callee && size(i) > size(&copies[0].1);
+        let next = copies.iter().position(grows)?;
+        let mut path = copies[0].1.clone();
+        for (_, copy) in &copies[1..=next] {
+            // Each type can be twice as long as the one before.
+            if path.len() < 200 {
+                path = format!("{path} -> {copy}");
+            }
+        }
+        Some(EndlessCall {
+            caller: self.copying.last()?.0.clone(),
+            callee: callee.into(),
+            span,
+            path,
+        })
     }
 }
 

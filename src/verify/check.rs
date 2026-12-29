@@ -6,7 +6,7 @@ mod statements;
 
 use crate::ast::*;
 use crate::fmt;
-use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
+use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns, OnUnknownType};
 use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
 use crate::opt::generic_types::alias_cycles;
 use crate::verify::expr_ty::builtin_method_ty;
@@ -99,6 +99,22 @@ fn endless_generic_type(growth: &EndlessGrowth) -> Diagnostic {
     }
 }
 
+fn endless_generic_fn(call: &EndlessCall) -> Diagnostic {
+    Diagnostic {
+        code: "ENDLESS_GENERIC_FN".into(),
+        severity: "ERROR".into(),
+        symbol: call.caller.clone(),
+        line: call.span.line,
+        col: call.span.col,
+        message: format!(
+            "the call of '{}' in generic function '{}' needs a larger copy every time: {} -> ...",
+            call.callee, call.caller, call.path
+        ),
+        suggestions: vec!["call it with values of the same types there".into()],
+        auto_patches: Vec::new(),
+    }
+}
+
 fn recursive_type_alias(cycle: &[&RefinementTypeDef]) -> Diagnostic {
     let first = cycle[0];
     let names: Vec<&str> = cycle.iter().map(|td| td.name.as_str()).collect();
@@ -133,8 +149,18 @@ fn check_module_linked(m: &Module) -> CheckResult {
     }
     if crate::opt::generic_types::has_generic_adts(m) {
         let mut mono_mod = m.clone();
-        let bound_obligations =
-            monomorphize_generic_fns(&mut mono_mod, OnUnknownType::AssumeU64).bounds;
+        let GenericFns {
+            bounds: bound_obligations,
+            endless,
+            ..
+        } = monomorphize_generic_fns(&mut mono_mod, OnUnknownType::AssumeU64);
+        // No error in a module without generic types: the interpreter needs no copies there.
+        if !endless.is_empty() {
+            return CheckResult {
+                diagnostics: endless.iter().map(endless_generic_fn).collect(),
+                holes: Vec::new(),
+            };
+        }
         crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
         let mut res = check_module_linked(&mono_mod);
         // Verify all trait-bound obligations recorded before monomorphization against concrete impls!
