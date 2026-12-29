@@ -186,7 +186,7 @@ pub fn emit_llvm_ir_with_debug(
     let mut header = String::new();
     header.push_str(&format!("; Axiom Native LLVM IR — module `{}`\n", m.name));
     header.push_str(&format!(
-        "; Proof-Guided Optimization: {} overflow checks ELIDED (Z3 Proven nuw), {} runtime-guarded\n",
+        "; Proof-Guided Optimization: {} overflow checks ELIDED (nuw/nsw), {} runtime-guarded\n",
         cg.elided_checks, cg.guarded_checks
     ));
     header.push_str(&format!(
@@ -450,9 +450,13 @@ pub fn emit_llvm_ir_with_debug(
     }
     header.push_str("declare i32 @printf(ptr, ...)\n");
     header.push_str("declare void @exit(i32)\n");
-    header.push_str("declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)\n");
-    header.push_str("declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64)\n");
-    header.push_str("declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n\n");
+    header.push_str("declare void @axiom_integer_fault(i32) cold noreturn\n");
+    for op in ["uadd", "usub", "umul", "sadd", "ssub", "smul"] {
+        header.push_str(&format!(
+            "declare {{ i64, i1 }} @llvm.{op}.with.overflow.i64(i64, i64)\n"
+        ));
+    }
+    header.push('\n');
 
     header.push_str("@__axiom_audit_seq = internal global i64 0\n");
     header.push_str("@.fmt_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
@@ -1217,7 +1221,7 @@ impl LlvmCodegen<'_> {
             && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64);
         if self.current_fn_proven {
             ir.push_str(&format!(
-                "; [✓ Z3 PROVEN] `{}`: overflow checks elided via `nuw`\n",
+                "; [✓ Z3 PROVEN] `{}`: overflow checks elided via `nuw` or `nsw`\n",
                 f.name
             ));
         }
@@ -1655,6 +1659,57 @@ fn llvm_escape_cstr(s: &str) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::parse_module;
+
+    #[test]
+    fn only_proven_arithmetic_gets_nowrap_flags() {
+        let module = parse_module(
+            "module guards
+         fn signed(x: i64, y: i64) -> i64 { x + y }
+         fn unsigned(x: u64, y: u64) -> u64 { x - y }
+         fn wrapping(x: i64, y: i64) -> i64 { x *% y }",
+        )
+        .unwrap();
+        let (ir, elided, guarded, _) = emit_llvm_ir(&module, &BTreeSet::new()).unwrap();
+        assert_eq!((elided, guarded), (0, 2));
+        for op in ["sadd", "usub"] {
+            assert!(ir.contains(&format!("call {{ i64, i1 }} @llvm.{op}.with.overflow.i64")));
+        }
+        assert!(ir.contains("call void @axiom_integer_fault(i32 1)"));
+        assert!(ir.contains("call void @axiom_integer_fault(i32 2)"));
+
+        let proven = BTreeSet::from(["signed".into(), "unsigned".into(), "wrapping".into()]);
+        let (ir, elided, guarded, _) = emit_llvm_ir(&module, &proven).unwrap();
+        assert_eq!((elided, guarded), (2, 0));
+        assert!(ir.contains("add nsw i64 %arg_x, %arg_y"));
+        assert!(ir.contains("sub nuw i64 %arg_x, %arg_y"));
+        assert!(ir.contains("mul i64 %arg_x, %arg_y"));
+        assert!(!ir.contains("call void @axiom_integer_fault"));
+    }
+
+    #[test]
+    fn a_nonzero_divisor_proof_still_preserves_signed_minimum() {
+        let module = parse_module(
+            "module quotients
+         fn quotient(x: i64, d: i64) -> i64 requires { d != 0 } { x / d }
+         fn remainder(x: i64, d: i64) -> i64 requires { d != 0 } { x % d }",
+        )
+        .unwrap();
+        let proven = BTreeSet::from(["quotient".into(), "remainder".into()]);
+        for set in [BTreeSet::new(), proven] {
+            let (ir, ..) = emit_llvm_ir(&module, &set).unwrap();
+            let guards = ir.matches("call void @axiom_integer_fault(i32 3)").count();
+            assert_eq!(guards, if set.is_empty() { 2 } else { 0 });
+            for op in ["sdiv", "srem"] {
+                let line = ir
+                    .lines()
+                    .find(|l| l.contains(&format!(" = {op} i64 ")))
+                    .unwrap();
+                let divisor = line.split_once(", ").unwrap().1;
+                assert!(ir.contains(&format!("{divisor} = select i1 ")));
+            }
+        }
+    }
 
     #[test]
     fn literal_pool_is_deduplicated_in_first_use_order() {

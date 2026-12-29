@@ -601,6 +601,15 @@ fn smt_proves_machine_integer_arithmetic() {
         ("i64", "let x: i64 = 0; x -% 1", "r > 0", "r == -1"),
         ("i64", "let x: i64 = -7; x / 2", "r == -4", "r == -3"),
         ("i64", "let x: i64 = -7; x % 4", "r >= 0", "r == -3"),
+        ("i64", "let x: i64 = -7; x >> 65", "r == -3", "r == -4"),
+        (
+            "i64",
+            "let x: i64 = -7; let n = 127; x >> n",
+            "r == 0",
+            "r == -1",
+        ),
+        ("u64", "1 << 63", "r == 0", "r == 9223372036854775808"),
+        ("u64", "let n = 64; 1 << n", "r == 0", "r == 1"),
         ("i64", "let x: i64 = -7; x >> 1", "r == -3", "r == -4"),
         ("i64", "let x: i64 = -7; x *% 3", "r > 0", "r == -21"),
         (
@@ -720,7 +729,8 @@ fn smt_rejects_claims_invalidated_by_signed_overflow() {
 #[test]
 fn smt_proves_valid_claims_at_signed_boundaries() {
     for source in [
-        "fn f(x: i64) -> i64 ensures |r| { r == x + 1 } { x + 1 }",
+        "fn f(x: i64) -> i64 requires { x < 9223372036854775807 }
+         ensures |r| { r == x + 1 } { x + 1 }",
         "fn f() -> i64 ensures |r| { r == -9223372036854775808 } { -9223372036854775807 - 1 }",
     ] {
         assert_contract(source, VerifyStatus::Proven);

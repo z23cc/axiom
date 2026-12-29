@@ -959,6 +959,26 @@ impl X86Emitter {
     }
 
     fn finalize(&mut self) -> Result<(), String> {
+        for fault in super::integer::Fault::ALL {
+            if !self
+                .call_patches
+                .iter()
+                .any(|(_, name)| name == fault.label())
+            {
+                continue;
+            }
+            self.fn_offsets
+                .insert(fault.label().into(), self.code.len());
+            if self.jit_mode {
+                super::codegen_ssa_x86_64::jit_fault_stub(&mut self.code, fault);
+            } else if self.obj_mode {
+                self.emit(&[0x48, 0x83, 0xe4, 0xf0, 0xbf, fault as u8, 0, 0, 0]);
+                self.emit_x86_ext_rt_call("axiom_integer_fault")?;
+            } else {
+                self.emit_write_literal(fault.message());
+                self.emit(&[0xb8, 60, 0, 0, 0, 0xbf, 101, 0, 0, 0, 0x0f, 0x05]);
+            }
+        }
         if self.needs_print_u64 {
             self.emit_print_int_helper("__axiom_x64_print_u64", false);
         }
@@ -1442,7 +1462,7 @@ fn jit_run_x86_64_entry(module: &Module, entry: &str) -> Result<Arm64JitResult, 
         return Err("Linux x86_64 mmap(RWX) failed".into());
     }
 
-    let raw_ret: u64;
+    let raw_ret;
     let exec_ns: u128;
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -1452,12 +1472,12 @@ fn jit_run_x86_64_entry(module: &Module, entry: &str) -> Result<Arm64JitResult, 
         );
         let entry: extern "C" fn() -> u64 = std::mem::transmute(ptr);
         let t_exec = Instant::now();
-        raw_ret = entry();
-        crate::backend::jit_rt::axiom_spawn_wait_all();
+        raw_ret = crate::backend::jit_rt::checked_entry(entry);
         exec_ns = t_exec.elapsed().as_nanos();
         munmap(ptr, map_sz);
     }
 
+    let raw_ret = raw_ret?;
     let value = match compiled.main_kind_tag {
         1 => JitValue::I64(raw_ret as i64),
         2 => JitValue::F64(f64::from_bits(raw_ret)),

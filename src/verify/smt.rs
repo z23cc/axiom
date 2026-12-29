@@ -313,10 +313,9 @@ pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {
         Item::Fn(f) if f.name == fn_name => Some(f),
         _ => None,
     })?;
-    if !ObligationIndex::new(m).needs_prover(f) {
-        return Some(unchecked(f));
-    }
-    Some(verify_fn(f, &Definitions::new(m)))
+    let mut result = [None];
+    verify_pending(m, &[(0, f)], &mut result);
+    result[0].take()
 }
 
 /// The definitions a proof can use.
@@ -472,6 +471,7 @@ fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
     }
 
     let mut init_state = SymState::default();
+    let mut check_entry = !f.requires.is_empty();
 
     for p in &f.params {
         if p.mode == ParamMode::Take {
@@ -487,6 +487,7 @@ fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
         // Automatically assume refinement predicate for refined parameter types!
         if let TypeExpr::Named(aname) = &p.ty {
             if let Some(td) = refinements.get(aname) {
+                check_entry = true;
                 let mut rstate = init_state.clone();
                 rstate.vars.insert("self".into(), v);
                 let rsnap = rstate.clone();
@@ -502,6 +503,28 @@ fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
     for req in &f.requires {
         if let Some(s) = builder.eval_scalar(req, &mut init_state, &req_snap, false) {
             init_state.assumptions.push(s);
+        }
+    }
+
+    let stopped = |status, reason| FnVerification {
+        fn_name: f.name.clone(),
+        status,
+        obligations_checked: 0,
+        obligations_proven: 0,
+        counterexample: None,
+        note: Some(reason),
+    };
+    let fallback = |reason| stopped(VerifyStatus::FallbackSim, reason);
+    if let Some(reason) = builder.unsupported_reason {
+        return fallback(reason);
+    }
+    // Do this before the body, even for a requires-only function. A witness
+    // allows verification to continue but is not a proof of any obligation.
+    if check_entry {
+        if let Err((status, reason)) =
+            check_preconditions(&builder.symbols, &init_state.assumptions)
+        {
+            return stopped(status, reason);
         }
     }
 
@@ -541,14 +564,6 @@ fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
         builder.unsupported_reason = Some("a statement has no SMT form".into());
     }
 
-    let fallback = |reason| FnVerification {
-        fn_name: f.name.clone(),
-        status: VerifyStatus::FallbackSim,
-        obligations_checked: 0,
-        obligations_proven: 0,
-        counterexample: None,
-        note: Some(reason),
-    };
     if let Some(reason) = builder.unsupported_reason {
         return fallback(reason);
     }

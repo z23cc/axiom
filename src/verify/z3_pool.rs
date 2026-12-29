@@ -49,9 +49,11 @@ impl Z3Session {
         })
     }
 
-    fn run_query(&mut self, script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, String> {
+    fn submit(&mut self, script: &str) -> Result<(), String> {
+        // Resource settings survive (reset) on some Z3 builds. A cheap
+        // rewrite must never cap the following proof on this worker.
         self.stdin
-            .write_all(b"(reset)\n")
+            .write_all(b"(reset)\n(set-option :rlimit 0)\n(set-option :timeout 0)\n")
             .map_err(|e| e.to_string())?;
         self.stdin
             .write_all(script.as_bytes())
@@ -60,6 +62,12 @@ impl Z3Session {
             .write_all(format!("\n(echo \"{}\")\n", SENTINEL).as_bytes())
             .map_err(|e| e.to_string())?;
         self.stdin.flush().map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    fn run_query(&mut self, script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, String> {
+        self.submit(script)?;
 
         let mut status = String::new();
         let mut line = String::new();
@@ -115,16 +123,7 @@ impl Z3Session {
     }
 
     fn run_batch_statuses(&mut self, script: &str, count: usize) -> Result<Vec<String>, String> {
-        self.stdin
-            .write_all(b"(reset)\n")
-            .map_err(|e| e.to_string())?;
-        self.stdin
-            .write_all(script.as_bytes())
-            .map_err(|e| e.to_string())?;
-        self.stdin
-            .write_all(format!("\n(echo \"{}\")\n", SENTINEL).as_bytes())
-            .map_err(|e| e.to_string())?;
-        self.stdin.flush().map_err(|e| e.to_string())?;
+        self.submit(script)?;
 
         let mut statuses = Vec::with_capacity(count);
         let mut line = String::new();
@@ -276,12 +275,16 @@ pub fn query_z3(script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, St
                     }
                 }
                 p.queries_executed.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut cache_w) = p.cache.write() {
-                    if cache_w.len() < 16384 && !cache_w.contains_key(&key) {
-                        if reply.status == "unsat" {
-                            append_z3_unsat_disk_cache(&key);
+                // Resource limits and solver errors are transient. Let later
+                // verification attempts retry them, including entry checks.
+                if matches!(reply.status.as_str(), "sat" | "unsat") {
+                    if let Ok(mut cache_w) = p.cache.write() {
+                        if cache_w.len() < 16384 && !cache_w.contains_key(&key) {
+                            if reply.status == "unsat" {
+                                append_z3_unsat_disk_cache(&key);
+                            }
+                            cache_w.insert(key, reply.clone());
                         }
-                        cache_w.insert(key, reply.clone());
                     }
                 }
                 return Ok(reply);
@@ -395,4 +398,20 @@ pub fn pool_worker_count() -> usize {
 
 pub fn recommended_parallelism() -> usize {
     pool().max_idle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_resets_resource_limits_between_queries_and_batches() {
+        let mut session = Z3Session::spawn().unwrap();
+        let limited = "(set-option :rlimit 1)\n(check-sat)";
+        let query = "(declare-const x Int)\n(assert (= (* x x) 4))\n(check-sat)";
+        session.run_query(limited, None).unwrap();
+        assert_eq!(session.run_query(query, None).unwrap().status, "sat");
+        session.run_query(limited, None).unwrap();
+        assert_eq!(session.run_batch_statuses(query, 1).unwrap(), ["sat"]);
+    }
 }

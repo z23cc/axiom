@@ -1,0 +1,144 @@
+use axiom::synth::{diff_verify_modules, synth_from_spec, DiffStatus, FnDiffResult};
+
+fn compare(sig: &str, before: &str, after: &str) -> FnDiffResult {
+    let source = |body: &str| format!("module m\nfn f{sig} {{ {body} }}");
+    diff_verify_modules(&source(before), &source(after))
+        .unwrap()
+        .functions
+        .remove(0)
+}
+
+#[test]
+fn signed_division_truncates_toward_zero_and_remainder_has_dividend_sign() {
+    let signed = "(x: i64) -> i64";
+    let r = compare(signed, "x / 2", "x >> 1");
+    assert_eq!(r.status, DiffStatus::Divergent, "{r:?}");
+    let n = r.counterexample["x"].parse::<i64>().unwrap();
+    assert_ne!(n / 2, n >> 1);
+    assert_eq!(
+        compare(signed, "x % 2", "x & 1").status,
+        DiffStatus::Divergent
+    );
+    assert_eq!(
+        compare("(x: i64) -> i64 requires { x >= 0 }", "x / 2", "x >> 1").status,
+        DiffStatus::Equivalent
+    );
+    assert_eq!(
+        compare("(x: u64) -> u64", "x / 2", "x >> 1").status,
+        DiffStatus::Equivalent
+    );
+}
+
+#[test]
+fn equivalence_observes_intermediate_faults_and_short_circuiting() {
+    let sig = "(x: u64) -> u64";
+    for expr in [
+        "(x + 1) - 1",
+        "let ignored = x + 1; x",
+        "let mut y = x; y += 1; x",
+    ] {
+        let r = compare(sig, expr, "x");
+        assert_eq!(r.status, DiffStatus::Divergent, "{r:?}");
+        assert_eq!(r.counterexample["x"], u64::MAX.to_string());
+        assert_eq!(r.counterexample["old_result"], "overflow");
+    }
+    assert_eq!(compare(sig, "x / x", "1").status, DiffStatus::Divergent);
+    for (before, after) in [
+        ("(x +% 1) -% 1", "x"),
+        ("x *% 8", "x << 3"),
+        ("x << 64", "x"),
+        ("if x == 0 { 1 } else { x / x }", "1"),
+    ] {
+        let r = compare(sig, before, after);
+        assert_eq!(r.status, DiffStatus::Equivalent, "{r:?}");
+    }
+    assert_eq!(
+        compare("(x: u64) -> bool", "x == 0 || x / x == 1", "true").status,
+        DiffStatus::Equivalent
+    );
+    assert_eq!(
+        compare("(x: i64) -> i64", "x + 1", "x +% 1").status,
+        DiffStatus::Divergent
+    );
+}
+
+#[test]
+fn triangular_summary_needs_a_bound_and_a_zero_case() {
+    let body = "let mut a: u64 = 0; let mut i: u64 = 0; while i < n { a += i; i += 1; } a";
+    let formula = "(n * (n - 1)) / 2";
+    let sig = "(n: u64) -> u64 requires { n < 10000 }";
+    let r = compare(sig, body, formula);
+    assert_eq!(r.status, DiffStatus::Divergent, "{r:?}");
+    assert_eq!(r.counterexample["n"], "0");
+    assert_eq!(r.counterexample["new_result"], "underflow");
+    assert_eq!(
+        compare("(n: u64) -> u64", body, formula).status,
+        DiffStatus::Unchecked
+    );
+}
+
+#[test]
+fn empty_domains_and_unsupported_constructs_do_not_prove_equivalence() {
+    for (sig, body) in [
+        ("(x: u64) -> u64 requires { x == 0, x > 0 }", "x"),
+        ("(x: f64) -> f64", "x"),
+        (
+            "(x: u64) -> u64",
+            "let mut i = 0; while i < x { i += 1; } i",
+        ),
+    ] {
+        assert_eq!(compare(sig, body, body).status, DiffStatus::Unchecked);
+    }
+    let r = diff_verify_modules(
+        "module m\nfn f(x: u64) -> u64 { x }",
+        "module m\nfn f(x: u64) -> u64 requires { x > 0 } { x }",
+    )
+    .unwrap();
+    assert_eq!(r.functions[0].status, DiffStatus::ContractWeakened);
+}
+
+#[test]
+fn synthesis_rejects_absent_and_unchecked_proofs() {
+    for source in [
+        "module m",
+        "module m\nfn identity(x: u64) -> u64 { x }",
+        "module m\nfn identity(x: u64) -> u64 requires { x > 0 } { x }",
+        "module m\nfn p(x: u64) -> u64 ensures |r| { r == x } { x }\nfn q(x: u64) -> u64 { x }",
+    ] {
+        let report = synth_from_spec(source).unwrap();
+        assert!(!report.fully_proven, "{report:?}");
+    }
+    let report = synth_from_spec(
+        "module m\nfn p(x: u64) -> u64 ensures |r| { r == x } { x }\nfn empty() -> u64 { ?synth }",
+    )
+    .unwrap();
+    assert!(!report.fully_proven, "{report:?}");
+    assert!(report.synthesized_source.contains("?synth"), "{report:?}");
+    assert!(report.synthesized_fns.is_empty(), "{report:?}");
+}
+
+#[test]
+fn superopt_distinguishes_source_proofs_from_benchmark_agreement() {
+    use axiom::superopt::{render_superopt_human, render_superopt_json, superoptimize_source};
+    for (body, expected) in [
+        ("x +% 1", DiffStatus::Equivalent),
+        (
+            "let mut i: u64 = 0; while i < x { i += 1; } i",
+            DiffStatus::Unchecked,
+        ),
+    ] {
+        let report =
+            superoptimize_source(&format!("module m\nfn f(x: u64) -> u64 {{ {body} }}")).unwrap();
+        let f = &report.functions[0];
+        assert_eq!(f.source_status, expected);
+        assert_eq!(f.z3_proven_equivalent, expected == DiffStatus::Equivalent);
+        assert_eq!(f.optimized_source.is_empty(), !f.z3_proven_equivalent);
+        assert_eq!(report.all_z3_proven, f.z3_proven_equivalent);
+        assert!(f.candidates.iter().all(|c| !c.z3_proven_equivalent));
+        let json: serde_json::Value = serde_json::from_str(&render_superopt_json(&report)).unwrap();
+        assert_eq!(json["functions"][0]["winner_basis"], "measured");
+        assert_eq!(json["functions"][0]["proof_scope"], "source");
+        assert_eq!(json["functions"][0]["source_status"], expected.as_str());
+        assert!(render_superopt_human(&report).contains("fastest measured"));
+    }
+}

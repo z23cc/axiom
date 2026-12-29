@@ -110,9 +110,10 @@ fn compute_opt(n: u64, a: u64, b: u64) -> u64 {
     let mut acc: u64 = 0;
     let mode: u64 = 10 * 4 + 2;
     for i in 0..n {
-        let inv1: u64 = (a * 37 + b) ^ (b + a * 37 + 1);
-        let inv2: u64 = (a * 37 + b) * 3;
-        let dead_calc: u64 = i * 12345 + 77;
+        // Only non-trapping invariants can be hoisted out of a possibly empty loop.
+        let inv1: u64 = (a *% 37 +% b) ^ (b +% a *% 37 +% 1);
+        let inv2: u64 = (a *% 37 +% b) *% 3;
+        let dead_calc: u64 = i *% 12345 +% 77;
         if mode == 42 {
             acc = acc + inv1 + inv2 + i;
         } else {

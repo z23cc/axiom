@@ -306,7 +306,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
     let simd_loops: BTreeMap<usize, crate::opt::ssa::SsaSimdLoop> = if pc_local.is_some() {
         crate::opt::ssa::detect_ssa_simd_loops(ssa, true)
             .into_iter()
-            .filter(|(_, sl)| wasm_simd_loop_supported(sl, f.fast_math))
+            .filter(|(_, sl)| !sl.checked_arithmetic && wasm_simd_loop_supported(sl, f.fast_math))
             .collect()
     } else {
         BTreeMap::new()
@@ -1092,6 +1092,10 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                             &val_tys,
                             fn_indices,
                             fn_defs,
+                            &mut super::WasmArithmetic {
+                                ssa,
+                                helpers: rt_helpers,
+                            },
                             &mut code,
                         )?;
                     }
@@ -1103,6 +1107,10 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                         &val_tys,
                         fn_indices,
                         fn_defs,
+                        &mut super::WasmArithmetic {
+                            ssa,
+                            helpers: rt_helpers,
+                        },
                         &mut code,
                     )?;
                 }

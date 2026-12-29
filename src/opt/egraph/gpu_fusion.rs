@@ -189,22 +189,6 @@ pub(super) fn optimize_block(
     blk.stmts = fused_stmts;
 }
 
-/// An expression is `i64` if any leaf is, so a rewrite that drops a leaf (`x - x` to `0`) can
-/// turn it into `u64`.
-pub(super) fn keeps_int_type(before: &Expr, after: &Expr) -> bool {
-    fn has_negative_literal(e: &Expr) -> bool {
-        match e {
-            Expr::IntLit(n, _) => *n < 0,
-            Expr::Binary { lhs, rhs, .. } => has_negative_literal(lhs) || has_negative_literal(rhs),
-            _ => false,
-        }
-    }
-    let (mut vars_before, mut vars_after) = (BTreeSet::new(), BTreeSet::new());
-    collect_expr_vars(before, &mut vars_before);
-    collect_expr_vars(after, &mut vars_after);
-    vars_before == vars_after && (!has_negative_literal(before) || has_negative_literal(after))
-}
-
 fn opt_expr_recursive(
     expr: &mut Expr,
     table_names: &BTreeSet<String>,

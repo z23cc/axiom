@@ -1,10 +1,6 @@
-//! FoundationDB / Antithesis-Grade Deterministic Distributed Cluster Chaos Simulator.
-//!
-//! Executes N isolated Axiom virtual nodes connected via a deterministic virtual network
-//! seeded by a single 64-bit integer (`sim://cluster:0x...`). Injects packet reordering,
-//! packet drops, packet duplication, and clock skew, checking global cluster invariants
-//! after EVERY message delivery. When an invariant breaks, automatically shrinks the
-//! fault schedule down to the minimal causal trace!
+//! Deterministic distributed simulation with replayable network choices.
+//! Both the original schedule and shrink candidates run through the same
+//! message queue. A delivery is only possible after its matching send.
 
 use crate::ast::*;
 use crate::json;
@@ -113,6 +109,152 @@ impl Default for ChaosConfig {
     }
 }
 
+impl ChaosConfig {
+    /// Legacy seeds use the caller's network settings. New replay URIs also
+    /// record the settings that determined the schedule.
+    pub fn with_replay(mut self, replay: Option<&str>) -> Result<Self, String> {
+        let Some(replay) = replay else {
+            return Ok(self);
+        };
+        let raw = replay
+            .strip_prefix("sim://cluster:")
+            .or_else(|| replay.strip_prefix("sim://"))
+            .unwrap_or(replay);
+        let (seed, settings) = raw
+            .split_once('/')
+            .map_or((raw, None), |(s, rest)| (s, Some(rest)));
+        self.fixed_seed = Some(super::sim::parse_sim_seed(seed)?);
+        if let Some(settings) = settings {
+            let mut fields = settings.split('/');
+            self.num_nodes = fields
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid replay node count")?;
+            self.drop_pct = fields
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid replay drop percentage")?;
+            self.dup_pct = fields
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid replay duplicate percentage")?;
+            if fields.next().is_some() {
+                return Err("unexpected cluster replay parameters".into());
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Drop,
+    Duplicate,
+    Deliver,
+}
+
+#[derive(Clone)]
+struct Step {
+    action: Action,
+    msg: NetMessage,
+}
+
+impl Step {
+    fn into_event(self) -> ClusterEvent {
+        let NetMessage {
+            src,
+            dst,
+            kind,
+            payload,
+            msg_id,
+        } = self.msg;
+        match self.action {
+            Action::Drop => ClusterEvent::Drop {
+                src,
+                dst,
+                kind,
+                payload,
+                msg_id,
+            },
+            Action::Duplicate => ClusterEvent::DuplicateDeliver {
+                src,
+                dst,
+                kind,
+                payload,
+                msg_id,
+            },
+            Action::Deliver => ClusterEvent::Deliver {
+                src,
+                dst,
+                kind,
+                payload,
+                msg_id,
+            },
+        }
+    }
+}
+
+struct Cluster<'a> {
+    nodes: Vec<Interpreter<'a>>,
+    in_flight: Vec<NetMessage>,
+    expected_sum: Option<u64>,
+    deliveries: usize,
+}
+
+impl<'a> Cluster<'a> {
+    fn new(
+        m: &'a Module,
+        count: usize,
+        seed: u64,
+        expected_sum: Option<u64>,
+    ) -> Result<Self, String> {
+        let mut nodes = Vec::with_capacity(count);
+        let mut in_flight = Vec::new();
+        for id in 0..count as u64 {
+            let mut node = Interpreter::new(m, seed.wrapping_add((id + 1) * 7919));
+            node.world.node_id = id;
+            let mut args = [Value::U64(id), Value::U64(count as u64)];
+            node.call_fn("on_init", &mut args)
+                .map_err(|e| format!("on_init failed on node {id}: {}", e.display()))?;
+            in_flight.append(&mut node.world.outbox);
+            nodes.push(node);
+        }
+        Ok(Self {
+            nodes,
+            in_flight,
+            expected_sum,
+            deliveries: 0,
+        })
+    }
+
+    fn apply(&mut self, pick: usize, action: Action) -> Result<(), String> {
+        let msg = if action == Action::Duplicate {
+            self.in_flight[pick].clone()
+        } else {
+            self.in_flight.remove(pick)
+        };
+        if action == Action::Drop {
+            return Ok(());
+        }
+        if let Some(node) = self.nodes.get_mut(msg.dst as usize) {
+            let mut args = [msg.dst, msg.src, msg.kind, msg.payload, msg.msg_id].map(Value::U64);
+            node.call_fn("on_message", &mut args)
+                .map_err(|fault| format!("node {} fault: {}", msg.dst, fault.display()))?;
+            self.in_flight.append(&mut node.world.outbox);
+            self.deliveries += 1;
+        }
+        if let Some(exp) = self.expected_sum {
+            let actual = measure_cluster_sum(&mut self.nodes);
+            if actual > exp {
+                return Err(format!(
+                    "GLOBAL CONSERVATION VIOLATED: cluster sum {actual} > expected {exp} (duplicate/non-idempotent credit!)"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport, String> {
     let has_fn = |name: &str| {
         m.items
@@ -127,28 +269,20 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
     }
     let has_expected = has_fn("expected_cluster_sum");
 
-    let seed_list: Vec<u64> = if let Some(s) = cfg.fixed_seed {
-        vec![s]
+    let count = if cfg.fixed_seed.is_some() {
+        1
     } else {
-        (0..cfg.seeds)
-            .map(|i| 0xC105_7E00_0001u64.wrapping_add((i as u64).wrapping_mul(0x9E3779B97F4A7C15)))
-            .collect()
+        cfg.seeds
     };
-
     let mut total_deliveries = 0usize;
     let mut total_drops = 0usize;
     let mut total_duplicates = 0usize;
 
-    for (idx, &seed) in seed_list.iter().enumerate() {
+    for idx in 0..count {
+        let seed = cfg.fixed_seed.unwrap_or_else(|| {
+            0xC105_7E00_0001u64.wrapping_add((idx as u64).wrapping_mul(0x9E3779B97F4A7C15))
+        });
         let mut net_rng = VirtualWorld::new(seed);
-        let mut nodes: Vec<Interpreter> = (0..cfg.num_nodes)
-            .map(|nid| {
-                let mut interp = Interpreter::new(m, seed.wrapping_add((nid as u64 + 1) * 7919));
-                interp.world.node_id = nid as u64;
-                interp
-            })
-            .collect();
-
         // Compute expected global conservation target if provided
         let expected_sum: Option<u64> = if has_expected {
             let mut probe = Interpreter::new(m, seed);
@@ -161,136 +295,58 @@ pub fn simulate_cluster(m: &Module, cfg: ChaosConfig) -> Result<ClusterSimReport
             None
         };
 
-        let mut in_flight: Vec<NetMessage> = Vec::new();
-        let mut trace: Vec<ClusterEvent> = Vec::new();
-
-        // Initialize every node
-        for (nid, node) in nodes.iter_mut().enumerate() {
-            let mut init_args = vec![Value::U64(nid as u64), Value::U64(cfg.num_nodes as u64)];
-            node.call_fn("on_init", &mut init_args)
-                .map_err(|e| format!("on_init failed on node {}: {}", nid, e.display()))?;
-            in_flight.append(&mut node.world.outbox);
-        }
-
-        // Deterministic chaos delivery loop (reordering, drops, duplicates)
+        let mut cluster = Cluster::new(m, cfg.num_nodes, seed, expected_sum)?;
+        let mut trace = Vec::new();
         for _tick in 0..80 {
-            if in_flight.is_empty() {
+            if cluster.in_flight.is_empty() {
                 break;
             }
-            let pick = (net_rng.next_u64() as usize) % in_flight.len();
+            let pick = (net_rng.next_u64() as usize) % cluster.in_flight.len();
             let roll = net_rng.next_u64() % 100;
-
-            if roll < cfg.drop_pct {
-                let msg = in_flight.remove(pick);
+            let action = if roll < cfg.drop_pct {
                 total_drops += 1;
-                trace.push(ClusterEvent::Drop {
-                    src: msg.src,
-                    dst: msg.dst,
-                    kind: msg.kind,
-                    payload: msg.payload,
-                    msg_id: msg.msg_id,
-                });
-                continue;
-            }
-
-            let (msg, is_dup) = if roll < cfg.drop_pct + cfg.dup_pct {
-                // Keep a duplicate copy in-flight while delivering this one!
+                Action::Drop
+            } else if roll < cfg.drop_pct.saturating_add(cfg.dup_pct) {
                 total_duplicates += 1;
-                (in_flight[pick].clone(), true)
+                Action::Duplicate
             } else {
-                (in_flight.remove(pick), false)
+                Action::Deliver
             };
 
-            let dst = msg.dst as usize;
-            if dst < nodes.len() {
-                let mut margs = vec![
-                    Value::U64(msg.dst),
-                    Value::U64(msg.src),
-                    Value::U64(msg.kind),
-                    Value::U64(msg.payload),
-                    Value::U64(msg.msg_id),
-                ];
-                if let Err(fault) = nodes[dst].call_fn("on_message", &mut margs) {
-                    let ev = ClusterEvent::Deliver {
-                        src: msg.src,
-                        dst: msg.dst,
-                        kind: msg.kind,
-                        payload: msg.payload,
-                        msg_id: msg.msg_id,
-                    };
-                    trace.push(ev);
-                    let shrunk = shrink_cluster_trace(m, cfg.num_nodes, seed, expected_sum, &trace);
-                    return Ok(ClusterSimReport {
-                        module_name: m.name.clone(),
-                        status: "CLUSTER_BUG_FOUND".into(),
-                        nodes: cfg.num_nodes,
-                        seeds_tested: idx + 1,
-                        total_deliveries,
-                        total_drops,
-                        total_duplicates,
-                        failure: Some(ClusterFailure {
-                            replay_seed: format!("sim://cluster:0x{:016x}", seed),
-                            fault: format!("node {} fault: {}", dst, fault.display()),
-                            original_steps: trace.len(),
-                            shrunk_trace: shrunk,
-                        }),
-                    });
-                }
-                in_flight.append(&mut nodes[dst].world.outbox);
-                total_deliveries += 1;
-                trace.push(if is_dup {
-                    ClusterEvent::DuplicateDeliver {
-                        src: msg.src,
-                        dst: msg.dst,
-                        kind: msg.kind,
-                        payload: msg.payload,
-                        msg_id: msg.msg_id,
-                    }
-                } else {
-                    ClusterEvent::Deliver {
-                        src: msg.src,
-                        dst: msg.dst,
-                        kind: msg.kind,
-                        payload: msg.payload,
-                        msg_id: msg.msg_id,
-                    }
+            let msg = cluster.in_flight[pick].clone();
+            trace.push(Step { action, msg });
+            if let Err(fault) = cluster.apply(pick, action) {
+                let original_steps = trace.len();
+                let shrunk_trace =
+                    shrink_cluster_trace(m, cfg.num_nodes, seed, expected_sum, trace, &fault);
+                return Ok(ClusterSimReport {
+                    module_name: m.name.clone(),
+                    status: "CLUSTER_BUG_FOUND".into(),
+                    nodes: cfg.num_nodes,
+                    seeds_tested: idx + 1,
+                    total_deliveries: total_deliveries + cluster.deliveries,
+                    total_drops,
+                    total_duplicates,
+                    failure: Some(ClusterFailure {
+                        replay_seed: format!(
+                            "sim://cluster:0x{seed:016x}/{}/{}/{}",
+                            cfg.num_nodes, cfg.drop_pct, cfg.dup_pct
+                        ),
+                        fault,
+                        original_steps,
+                        shrunk_trace,
+                    }),
                 });
             }
-
-            // Global safety invariant check after EVERY message delivery!
-            if let Some(exp) = expected_sum {
-                let actual = measure_cluster_sum(&mut nodes);
-                if actual > exp {
-                    let orig_len = trace.len();
-                    let shrunk = shrink_cluster_trace(m, cfg.num_nodes, seed, Some(exp), &trace);
-                    return Ok(ClusterSimReport {
-                        module_name: m.name.clone(),
-                        status: "CLUSTER_BUG_FOUND".into(),
-                        nodes: cfg.num_nodes,
-                        seeds_tested: idx + 1,
-                        total_deliveries,
-                        total_drops,
-                        total_duplicates,
-                        failure: Some(ClusterFailure {
-                            replay_seed: format!("sim://cluster:0x{:016x}", seed),
-                            fault: format!(
-                                "GLOBAL CONSERVATION VIOLATED: cluster sum {} > expected {} (duplicate/non-idempotent credit!)",
-                                actual, exp
-                            ),
-                            original_steps: orig_len,
-                            shrunk_trace: shrunk,
-                        }),
-                    });
-                }
-            }
         }
+        total_deliveries += cluster.deliveries;
     }
 
     Ok(ClusterSimReport {
         module_name: m.name.clone(),
         status: "CLUSTER_VERIFIED".into(),
         nodes: cfg.num_nodes,
-        seeds_tested: seed_list.len(),
+        seeds_tested: count,
         total_deliveries,
         total_drops,
         total_duplicates,
@@ -309,104 +365,53 @@ fn measure_cluster_sum(nodes: &mut [Interpreter]) -> u64 {
     sum
 }
 
-/// Delta-debugging schedule shrinker: strips irrelevant drops/deliveries while preserving failure!
+/// Keep the terminal event. Any earlier failure, different fault, or event
+/// with no corresponding message in flight invalidates a candidate prefix.
 fn shrink_cluster_trace(
     m: &Module,
     num_nodes: usize,
     seed: u64,
     expected_sum: Option<u64>,
-    orig: &[ClusterEvent],
+    mut trace: Vec<Step>,
+    expected_fault: &str,
 ) -> Vec<ClusterEvent> {
-    let mut best: Vec<ClusterEvent> = orig
-        .iter()
-        .filter(|e| !matches!(e, ClusterEvent::Drop { .. }))
-        .cloned()
-        .collect();
-    if !replay_trace_fails(m, num_nodes, seed, expected_sum, &best) {
-        best = orig.to_vec();
-    }
+    let replay = |steps: &[Step]| {
+        let Ok(mut cluster) = Cluster::new(m, num_nodes, seed, expected_sum) else {
+            return false;
+        };
+        for (i, step) in steps.iter().enumerate() {
+            let Some(pick) = cluster.in_flight.iter().position(|msg| msg == &step.msg) else {
+                return false;
+            };
+            if let Err(fault) = cluster.apply(pick, step.action) {
+                return i + 1 == steps.len() && fault == expected_fault;
+            }
+        }
+        false
+    };
 
-    for _round in 0..4 {
-        let mut improved = false;
+    // Removing drops leaves extra messages in flight. Never synthesize a
+    // missing message to compensate for a removed delivery.
+    let mut no_drops = trace.clone();
+    no_drops.retain(|step| step.action != Action::Drop);
+    if no_drops.len() < trace.len() && replay(&no_drops) {
+        trace = no_drops;
+    }
+    for _ in 0..4 {
+        let before = trace.len();
         let mut i = 0;
-        while i < best.len() && best.len() > 1 {
-            let mut trial = best.clone();
-            trial.remove(i);
-            if replay_trace_fails(m, num_nodes, seed, expected_sum, &trial) {
-                best = trial;
-                improved = true;
-            } else {
+        while i + 1 < trace.len() {
+            let removed = trace.remove(i);
+            if !replay(&trace) {
+                trace.insert(i, removed);
                 i += 1;
             }
         }
-        if !improved {
+        if trace.len() == before {
             break;
         }
     }
-    best
-}
-
-fn replay_trace_fails(
-    m: &Module,
-    num_nodes: usize,
-    seed: u64,
-    expected_sum: Option<u64>,
-    events: &[ClusterEvent],
-) -> bool {
-    let mut nodes: Vec<Interpreter> = (0..num_nodes)
-        .map(|nid| {
-            let mut interp = Interpreter::new(m, seed.wrapping_add((nid as u64 + 1) * 7919));
-            interp.world.node_id = nid as u64;
-            interp
-        })
-        .collect();
-
-    for (nid, node) in nodes.iter_mut().enumerate() {
-        let mut init_args = vec![Value::U64(nid as u64), Value::U64(num_nodes as u64)];
-        if node.call_fn("on_init", &mut init_args).is_err() {
-            return true;
-        }
-    }
-
-    for ev in events {
-        match ev {
-            ClusterEvent::Deliver {
-                src,
-                dst,
-                kind,
-                payload,
-                msg_id,
-            }
-            | ClusterEvent::DuplicateDeliver {
-                src,
-                dst,
-                kind,
-                payload,
-                msg_id,
-            } => {
-                let d = *dst as usize;
-                if d < nodes.len() {
-                    let mut margs = vec![
-                        Value::U64(*dst),
-                        Value::U64(*src),
-                        Value::U64(*kind),
-                        Value::U64(*payload),
-                        Value::U64(*msg_id),
-                    ];
-                    if nodes[d].call_fn("on_message", &mut margs).is_err() {
-                        return true;
-                    }
-                }
-                if let Some(exp) = expected_sum {
-                    if measure_cluster_sum(&mut nodes) > exp {
-                        return true;
-                    }
-                }
-            }
-            ClusterEvent::Drop { .. } => {}
-        }
-    }
-    false
+    trace.into_iter().map(Step::into_event).collect()
 }
 
 pub fn render_cluster_sim_human(rep: &ClusterSimReport) -> String {

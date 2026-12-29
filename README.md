@@ -20,13 +20,29 @@ After Tier 0 static checks pass, Tier 1 reports a status for each function. The 
 | `PROVEN` | Z3 proved every generated obligation, with at least one checked. | 0 | Allowed | Allowed |
 | `UNCHECKED` | No local proof obligations were checked. | 0 | Allowed | Allowed |
 | `FALLBACK_SIM` | Verification was inconclusive, for example due to an unsupported expression or a solver timeout. | 2 | Checks contracts on executed paths | Blocked |
-| `PROOF_FAILED` | The solver found a counterexample to an obligation. | 2 | Blocked | Blocked |
+| `PROOF_FAILED` | An obligation has a counterexample, or the input constraints are inconsistent. | 2 | Blocked | Blocked |
+
+Tier 1 checks the function's input constraints separately from its body. An impossible combination of parameter ranges, refinements and `requires` produces `UNSATISFIABLE_PRECONDITION` in the verification note. An inconclusive entry check reports `PRECONDITION_UNKNOWN` and falls back to simulation. A satisfiable entry alone contributes zero proven obligations.
 
 Proofs cover the generated obligations under the function's assumptions. For example, a function with only a `requires` clause can be `UNCHECKED` because it assumes the precondition. When Z3 verifies a caller, it checks the callee's precondition at each modeled call. An `UNCHECKED` caller may pass `check` with an invalid argument. For direct calls from such functions, the CLI (`run --jit`, `build`, `ship`) adds a runtime assertion at the callee's entry. A violation stops native execution with exit code 102 or traps in WebAssembly. The interpreter reports a contract violation. A successful check gives no proof of unspecified behavior or of the generated machine code.
 
 To inspect proof coverage, run `axiom check main.ax --json` and read each entry in `tier1_verifications`. A module with status `OK` can contain `UNCHECKED` functions with zero obligations. The incremental JSON summary counts only `PROVEN` functions under `proven` and counts both blocking statuses under `failed`. Shipping also requires resolved verification obligations.
 
 `run --db` requires the interpreter and reports database initialization and write errors before printing a successful result.
+
+### Integer behavior and proof scope
+
+For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and `*%` to keep the low 64 bits. Division and remainder by zero fault. Signed division truncates toward zero, with `i64::MIN / -1` returning `i64::MIN` and remainder zero. Shifts use the low six bits of the shift count. Signed right shift extends the sign bit.
+
+The native JIT returns an arithmetic error to its caller after joining child tasks. On that error the runtime restores nested arenas and releases live Vec, Map, StrBuf and Channel handles tracked for the invocation. Standalone native binaries exit with code 101 on an arithmetic fault. WebAssembly traps.
+
+- `synth` requires a complete proof with at least one obligation per function, no remaining holes or static errors, and all tests passing for `fully_proven`.
+- `diff-verify` compares the return value and first arithmetic fault for supported scalar functions. Unsupported constructs can yield `UNCHECKED`.
+- `superopt` reports the fastest measured candidate separately from source equivalence. A winning time comes from three runs on one input. The Z3 checks in [the native rule tests](src/backend/integer/rules.rs) cover selected integer guards and reductions. They leave register allocation and the rest of the compiler outside the proof.
+
+### Replaying a failure
+
+Pass the complete `replay_seed` back to `axiom sim file.ax --seed <URI>` or `axiom cluster-sim file.ax --seed <URI>` with the same program. A native replay includes the generator prefix length and function name. A cluster replay includes the node count and drop and duplication percentages. Older cluster seeds require the original network settings. Shrinking keeps the observed failure and, for cluster schedules, checks that a send enabled each retained delivery.
 
 ## Entry points and backend tests
 
@@ -212,7 +228,7 @@ LLVM, ARM64 and x86_64 consume verified `SsaFn` graphs for eligible functions. S
 - **Zero-Lifetime Memory & Security Safety (Tier 0)**: Mutable Value Semantics (`x: T`, `mut x: T`, `take x: T`), compile-time aliasing rejection, affine/linear `typestate` state machines (preventing double-spend), explicit typed effects (`uses`/`fails`), static Information-Flow Security (`Secret<owner, T>`, `Tainted<T>`, `audit declassify`), and `@server`/`@client` tier boundary verification.
 - **Modular Interprocedural & Inductive Loop Z3 Proofs (Tier 1)**: Path-sensitive symbolic execution + SMT Array theory for `table` columns + **Hoare Inductive Loop Invariants** (`while cond invariant { ... }`). Automatically proves `u64` overflow/underflow safety, call-site preconditions, loops for all inputs, and `requires`/`ensures` postconditions (`old(...)`), returning structured minimal counterexamples on failure.
 - **1-Command Auto-Repair, SyGuS Hole Synthesis & Automatic Loop Invariant Inference (`axiom fix`)**: Infers missing `uses`/`fails`, inserts `mut`/`take`, synthesizes Z3 overflow guards, synthesizes `?hole` expressions, AND **automatically infers & Z3-proves inductive `while` loop invariants** via postcondition generalization.
-- **Deterministic Distributed Cluster Chaos Simulator (`axiom cluster-sim` / MCP `axiom_cluster_sim`)**: FoundationDB/Antithesis-grade multi-node simulation injecting packet reordering, drops, and duplicates under `sim://cluster:0x...` seeds, checking global cluster invariants after every message delivery and delta-shrinking failing schedules down to the minimal 2-step causal trace.
+- **Deterministic cluster simulator** (`axiom cluster-sim`, MCP `axiom_cluster_sim`) explores packet reordering, drops and duplicates and shrinks failing schedules while preserving message dependencies.
 - **Custom `@gpu fn` → Apple Metal Shading Language (MSL) Compiler (`src/backend/codegen_metal.rs`)**: Write ordinary memory-safe, Z3-proven `@gpu fn` functions and execute them zero-copy over 16KB page-aligned Unified Memory SoA tables directly on **Apple Silicon Metal GPU** via `Table.gpu_apply`.
 - **Zero-Trust Safe FFI (`extern fn`)**: Call native C/Rust symbols directly via LLVM with zero runtime overhead, while Tier 0 automatically requires `uses { Ffi }` and wraps every foreign return value in `Tainted<T>` until explicitly validated by `sanitize(...)`.
 - **Peak Hardware Performance (LLVM + SoA + Apple Metal GPU)**:
@@ -268,7 +284,7 @@ docs/DESIGN.md                 # Full Axiom language architecture specification
 | **10M-Iter Inlined `ssa_hot` — Axiom v3.0 SSA-Direct `--jit` vs `clang -O3`** | **Axiom v3.0 `--jit`: `11.042 ms` exec + `0.300 ms` compile (`11.390 ms` total, 114 ARM64 insns)** vs **`clang -O3`: `22.290 ms` exec + `102.79 ms` compile (`125.08 ms` total)** — **`2.02×` faster runtime, `342×` faster compile, `11.0×` faster end-to-end** (bit-exact `712959421`)! |
 | **201-Function CSG Incremental Multi-Core JIT (`src/backend/inc_jit.rs`)** | **16-Core Cold Compile: `2.373 ms`** (`11.8 µs/fn`) \| **Edit 1 Single Fn Incremental Recompile: `155 µs`** (`200/201` CSG cache hits, `1` recompiled, `~663×` faster than `clang -O3`!) \| Exec: **`125 ns`** |
 | **Full `v30_apex_singularity.ax` in Zero-LLVM `MAP_JIT`** | **`0.932 ms` JIT compile** + **`47.4 µs` exec** (`1.029 ms` total, 588 insns): SSA Cross-Fn Inlining + 4× Unrolled SSA-Direct + Z3-Proven `tri_sum` + Real OS Pthread `Channel<Vec>` + Generic `Map<str, u64>` (`0` leaks)! |
-| **Z3-Verified Auto-Superoptimizer (`axiom superopt v30_apex_singularity.ax`)** | `tri_sum`: **`86,333 ns → 41 ns` (`2,105.7×` speedup, `✓ Z3 ∀x EQUIVALENT`)** \| `apex_compute`: **`1,139,750 ns → 1,125 ns` (`1,013.1×` speedup)** \| Full tournament in **`8.13 ms`**! |
+| **Superoptimizer** (`axiom superopt`) | Compare measured candidate times and inspect source proof status independently with `--json`. |
 | **Spec-First Whole-Repo Semantic Index (`axiom repo-map examples/`)** | **35 `.ax` modules / 176 symbols / 132 fns** (100% bodies stripped): `~15,963 → ~3,366` tokens (**`78.9%` immediate token reduction** across the full repo!) |
 | **Self-Certifying Fixed-Point Bootstrap (`axiom bootstrap`, v3.0)** | `stage2.ll == stage3.ll` **100% bit-for-bit identical** (22 SoA tables, 113 fns, 33,078 tokens, 776.2 KB IR in **`1,473 ms`**) + all **90/90 tests passing in `2.49 s`**! |
 | **Full `v22_ssa_concurrent_ownership.ax` in Zero-LLVM `MAP_JIT` vs LLVM** | **`1.141 ms` JIT compile** (vs `145 ms` LLVM — **127× faster compile!**) + **`134.8 µs` exec** (`1.314 ms` total, real OS pthreads inside `MAP_JIT`!): SSA IR (`SCCP`/`GVN`/`LICM`/`Bounds`/`DCE`, `2/2` verified) + Concurrent `Channel<Vec>`/`Channel<Tensor>`/`Channel<Job>`/`Channel<f64>` + Generic `Map<K,V>` (`0` leaks)! |

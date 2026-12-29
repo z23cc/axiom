@@ -134,13 +134,13 @@ pub(super) fn try_synthesize_fib_matrix_fast_pow(f: &mut FnDef) -> bool {
         }
     };
 
-    let mut stmts = Vec::new();
+    let mut stmts = vec![if_stmt.clone()];
     if let Some(ref mp) = matched_mod {
         stmts.push(Stmt::If {
             cond: bin(BinOp::Le, Expr::Var(mp.clone(), s), Expr::IntLit(1, s), s),
             then_blk: Block {
                 stmts: vec![Stmt::Return {
-                    value: Some(Expr::IntLit(0, s)),
+                    value: Some(wrap_mod(Expr::IntLit(0, s))),
                     span: s,
                 }],
                 tail: None,
@@ -267,32 +267,38 @@ pub(super) fn try_synthesize_fib_matrix_fast_pow(f: &mut FnDef) -> bool {
                     else_blk: None,
                     span: s,
                 },
-                Stmt::Let {
-                    mutable: false,
-                    name: "__nmb".into(),
-                    ty: Some(f.ret_ty.clone()),
-                    value: nmb_expr,
-                    span: s,
-                },
-                Stmt::Let {
-                    mutable: false,
-                    name: "__nmc".into(),
-                    ty: Some(f.ret_ty.clone()),
-                    value: nmc_expr,
-                    span: s,
-                },
-                Stmt::Assign {
-                    target: LValue::Var("__mb".into(), s),
-                    op: AssignOp::Assign,
-                    value: Expr::Var("__nmb".into(), s),
-                    span: s,
-                },
-                Stmt::Assign {
-                    target: LValue::Var("__mc".into(), s),
-                    op: AssignOp::Assign,
-                    value: Expr::Var("__nmc".into(), s),
-                    span: s,
-                },
+                square_if_needed(
+                    &fk,
+                    vec![
+                        Stmt::Let {
+                            mutable: false,
+                            name: "__nmb".into(),
+                            ty: Some(f.ret_ty.clone()),
+                            value: nmb_expr,
+                            span: s,
+                        },
+                        Stmt::Let {
+                            mutable: false,
+                            name: "__nmc".into(),
+                            ty: Some(f.ret_ty.clone()),
+                            value: nmc_expr,
+                            span: s,
+                        },
+                        Stmt::Assign {
+                            target: LValue::Var("__mb".into(), s),
+                            op: AssignOp::Assign,
+                            value: Expr::Var("__nmb".into(), s),
+                            span: s,
+                        },
+                        Stmt::Assign {
+                            target: LValue::Var("__mc".into(), s),
+                            op: AssignOp::Assign,
+                            value: Expr::Var("__nmc".into(), s),
+                            span: s,
+                        },
+                    ],
+                    s,
+                ),
                 Stmt::Assign {
                     target: LValue::Var("__fk".into(), s),
                     op: AssignOp::Assign,
@@ -312,6 +318,21 @@ pub(super) fn try_synthesize_fib_matrix_fast_pow(f: &mut FnDef) -> bool {
         span: s,
     };
     true
+}
+
+// The final square is dead. For fib(80) it would compute fib(128) and
+// introduce a checked overflow that the original recurrence never reaches.
+fn square_if_needed(exponent: &Expr, square: Vec<Stmt>, span: Span) -> Stmt {
+    Stmt::If {
+        cond: bin(BinOp::Gt, exponent.clone(), Expr::IntLit(1, span), span),
+        then_blk: Block {
+            stmts: square,
+            tail: None,
+            span,
+        },
+        else_blk: None,
+        span,
+    }
 }
 
 fn is_fib_sum_calls(e: &Expr, fn_name: &str, n_param: &str, m_param: Option<&str>) -> bool {
@@ -486,6 +507,7 @@ pub(super) fn try_synthesize_linear_recurrence_fast_pow(f: &mut FnDef) -> bool {
         }
 
         f.body = synthesize_companion_matrix_body(
+            base_stmts,
             2,
             &[c1, c2, 0],
             &n_param,
@@ -524,6 +546,7 @@ pub(super) fn try_synthesize_linear_recurrence_fast_pow(f: &mut FnDef) -> bool {
         }
 
         f.body = synthesize_companion_matrix_body(
+            base_stmts,
             3,
             &[c1, c2, c3],
             &n_param,
@@ -701,8 +724,12 @@ fn extract_linear_rec_terms(
     false
 }
 
-/// Synthesize a k×k (k = 2 or 3) binary matrix exponentiation loop `R = C^n` in O(k^3 log n) time.
+/// Compute C^(n-k) [f(k), ..., f(1)] and read the first row. The old
+/// C^n projection computed future terms that could overflow before f(n).
+/// Here the starting vector is strictly positive for exact recurrences.
+/// Every entry of every power used is therefore bounded by f(n).
 fn synthesize_companion_matrix_body(
+    base_stmts: &[Stmt],
     k: usize,
     c: &[i128; 3],
     n_param: &str,
@@ -718,7 +745,7 @@ fn synthesize_companion_matrix_body(
         }
     };
 
-    let mut stmts = Vec::new();
+    let mut stmts = base_stmts.to_vec();
     if let Some(mp) = m_param {
         stmts.push(Stmt::If {
             cond: bin(
@@ -729,7 +756,7 @@ fn synthesize_companion_matrix_body(
             ),
             then_blk: Block {
                 stmts: vec![Stmt::Return {
-                    value: Some(Expr::IntLit(0, s)),
+                    value: Some(wrap_mod(Expr::IntLit(0, s))),
                     span: s,
                 }],
                 tail: None,
@@ -744,21 +771,28 @@ fn synthesize_companion_matrix_body(
         mutable: true,
         name: "__fk".into(),
         ty: Some(ty.clone()),
-        value: Expr::Var(n_param.to_string(), s),
+        value: bin(
+            BinOp::Sub,
+            Expr::Var(n_param.to_string(), s),
+            Expr::IntLit(k as i128, s),
+            s,
+        ),
         span: s,
     });
 
-    // Initialize result matrix R = I_k and base matrix M = companion(c)
+    // Only the first row of the accumulator R is needed. The base matrix
+    // M = companion(c) is still squared in full.
     for r in 0..k {
         for (col, &coeff) in c.iter().enumerate().take(k) {
-            let r_init = if r == col { 1 } else { 0 };
-            stmts.push(Stmt::Let {
-                mutable: true,
-                name: format!("__r{}{}", r, col),
-                ty: Some(ty.clone()),
-                value: Expr::IntLit(r_init, s),
-                span: s,
-            });
+            if r == 0 {
+                stmts.push(Stmt::Let {
+                    mutable: true,
+                    name: format!("__r0{col}"),
+                    ty: Some(ty.clone()),
+                    value: Expr::IntLit(i128::from(col == 0), s),
+                    span: s,
+                });
+            }
             let m_init = if r == 0 {
                 coeff
             } else if col + 1 == r {
@@ -776,16 +810,16 @@ fn synthesize_companion_matrix_body(
         }
     }
 
-    let mat_mul_stmts = |a_pfx: &str, b_pfx: &str, dst_pfx: &str, tmp_pfx: &str| -> Vec<Stmt> {
+    let mat_mul_stmts = |rows: usize, a_pfx: &str, tmp_pfx: &str| -> Vec<Stmt> {
         let mut out = Vec::new();
-        for r in 0..k {
+        for r in 0..rows {
             for col in 0..k {
                 let mut sum_expr: Option<Expr> = None;
                 for j in 0..k {
                     let prod = bin(
                         BinOp::Mul,
                         Expr::Var(format!("{}{}{}", a_pfx, r, j), s),
-                        Expr::Var(format!("{}{}{}", b_pfx, j, col), s),
+                        Expr::Var(format!("__m{j}{col}"), s),
                         s,
                     );
                     let prod_m = wrap_mod(prod);
@@ -803,10 +837,10 @@ fn synthesize_companion_matrix_body(
                 });
             }
         }
-        for r in 0..k {
+        for r in 0..rows {
             for col in 0..k {
                 out.push(Stmt::Assign {
-                    target: LValue::Var(format!("{}{}{}", dst_pfx, r, col), s),
+                    target: LValue::Var(format!("{}{}{}", a_pfx, r, col), s),
                     op: AssignOp::Assign,
                     value: Expr::Var(format!("{}{}{}", tmp_pfx, r, col), s),
                     span: s,
@@ -817,29 +851,30 @@ fn synthesize_companion_matrix_body(
     };
 
     let fk = Expr::Var("__fk".into(), s);
-    let mut loop_stmts = Vec::new();
-    loop_stmts.push(Stmt::If {
-        cond: bin(
-            BinOp::Ne,
-            bin(BinOp::BitAnd, fk.clone(), Expr::IntLit(1, s), s),
-            Expr::IntLit(0, s),
-            s,
-        ),
-        then_blk: Block {
-            stmts: mat_mul_stmts("__r", "__m", "__r", "__nr"),
-            tail: None,
+    let loop_stmts = vec![
+        Stmt::If {
+            cond: bin(
+                BinOp::Ne,
+                bin(BinOp::BitAnd, fk.clone(), Expr::IntLit(1, s), s),
+                Expr::IntLit(0, s),
+                s,
+            ),
+            then_blk: Block {
+                stmts: mat_mul_stmts(1, "__r", "__nr"),
+                tail: None,
+                span: s,
+            },
+            else_blk: None,
             span: s,
         },
-        else_blk: None,
-        span: s,
-    });
-    loop_stmts.extend(mat_mul_stmts("__m", "__m", "__m", "__nm"));
-    loop_stmts.push(Stmt::Assign {
-        target: LValue::Var("__fk".into(), s),
-        op: AssignOp::Assign,
-        value: bin(BinOp::Shr, fk.clone(), Expr::IntLit(1, s), s),
-        span: s,
-    });
+        square_if_needed(&fk, mat_mul_stmts(k, "__m", "__nm"), s),
+        Stmt::Assign {
+            target: LValue::Var("__fk".into(), s),
+            op: AssignOp::Assign,
+            value: bin(BinOp::Shr, fk.clone(), Expr::IntLit(1, s), s),
+            span: s,
+        },
+    ];
 
     stmts.push(Stmt::While {
         cond: bin(BinOp::Gt, fk, Expr::IntLit(0, s), s),
@@ -853,18 +888,23 @@ fn synthesize_companion_matrix_body(
         span: s,
     });
 
-    // Order 2: f(n) = (C^n * [1, 0]^T)[1] = R[1][0]
-    // Order 3: T(n) = (C^n * [1, 1, 0]^T)[2] = R[2][0] + R[2][1]
-    let tail_expr = if k == 2 {
-        wrap_mod(Expr::Var("__r10".into(), s))
-    } else {
-        wrap_mod(bin(
+    // f(k) is c1 for order 2 and c1 + c2 for order 3. Every other
+    // entry in the initial vector is 1.
+    let first = c[..k - 1].iter().sum();
+    let mut tail_expr = wrap_mod(bin(
+        BinOp::Mul,
+        Expr::Var("__r00".into(), s),
+        wrap_mod(Expr::IntLit(first, s)),
+        s,
+    ));
+    for j in 1..k {
+        tail_expr = wrap_mod(bin(
             BinOp::Add,
-            Expr::Var("__r20".into(), s),
-            Expr::Var("__r21".into(), s),
+            tail_expr,
+            Expr::Var(format!("__r0{j}"), s),
             s,
-        ))
-    };
+        ));
+    }
 
     Block {
         stmts,

@@ -1,0 +1,178 @@
+//! Execute actual WebAssembly code in V8 and compare against unbounded BigInt.
+use axiom::codegen_wasm::{emit_wasm_module, RpcSiteBinding};
+use axiom::parser::parse_module;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn run_in_v8(bytes: &[u8], checks: &str) {
+    let script = r#"
+        const assert = require('node:assert/strict');
+        let calls = 0;
+        const env = {rpc_call() { ++calls; return 1n; }, clock_now: () => 0n, console_i64: () => {}};
+        const wasm = new WebAssembly.Module(require('node:fs').readFileSync(0));
+        const f = new WebAssembly.Instance(wasm, {env}).exports;
+        const min = -(1n << 63n), max = -min - 1n, umax = (1n << 64n) - 1n;
+        const bits = n => BigInt.asIntN(64, n);
+    "#;
+    let mut child = Command::new("node")
+        .args(["-e", &format!("{script}\n{checks}")])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute Wasm");
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn scalar_arithmetic_matches_bigint_and_traps_on_checked_overflow() {
+    let mut src = String::from("module arithmetic\n");
+    for kind in ["u", "i"] {
+        for (name, op) in [
+            ("add", "+"),
+            ("sub", "-"),
+            ("mul", "*"),
+            ("wrap_add", "+%"),
+            ("wrap_sub", "-%"),
+            ("wrap_mul", "*%"),
+            ("div", "/"),
+            ("rem", "%"),
+        ] {
+            src.push_str(&format!(
+                "fn {kind}_{name}(a: {kind}64, b: {kind}64) -> {kind}64 {{ a {op} b }}\n"
+            ));
+        }
+    }
+    let wasm = emit_wasm_module(&parse_module(&src).unwrap(), &Default::default()).unwrap();
+    assert_eq!(wasm.ssa_compiled_fns, 16);
+    run_in_v8(
+        &wasm.bytes,
+        r#"
+        const ops = {add: (a,b) => a+b, sub: (a,b) => a-b, mul: (a,b) => a*b};
+        for (const [kind, lo, hi] of [['i',min,max], ['u',0n,umax]]) {
+            const values = [lo, lo+1n, -3n, -2n, -1n, 0n, 1n, 2n, 3n, 3037000499n,
+                3037000500n, 4294967295n, 4294967296n, hi-1n, hi].filter(x => x >= lo);
+            for (const a of values) for (const b of values) {
+                for (const [op, evalOp] of Object.entries(ops)) {
+                    const expected = evalOp(a,b);
+                    const label = kind + '_' + op;
+                    const ctx = [label, a, b].join(' ');
+                    if (expected < lo || expected > hi) {
+                        assert.throws(() => f[label](a,b), /unreachable/, ctx);
+                    } else {
+                        assert.equal(f[label](a,b), bits(expected), ctx);
+                    }
+                    assert.equal(f[kind+'_wrap_'+op](a,b), bits(expected), 'wrap '+ctx);
+                }
+                if (b == 0n) {
+                    assert.throws(() => f[kind+'_div'](a,b), WebAssembly.RuntimeError);
+                    assert.throws(() => f[kind+'_rem'](a,b), WebAssembly.RuntimeError);
+                } else {
+                    assert.equal(f[kind+'_div'](a,b), bits(a/b));
+                    assert.equal(f[kind+'_rem'](a,b), bits(a%b));
+                }
+            }
+        }
+    "#,
+    );
+}
+
+#[test]
+fn checked_faults_survive_ssa_control_flow_and_full_ssa() {
+    let module = parse_module(
+        r#"module arithmetic
+        fn guard(x: i64) -> i64 {
+            if x < 0 { x + 1 } else { x }
+        }
+        fn unused(x: u64) -> u64 { let y = x + 1; 42 }
+        fn from_vec(a: u64, b: u64) -> u64 {
+            let mut v = Vec.new();
+            v.push(a);
+            v.get(0) * b
+        }
+        fn accumulate(x: u64) -> u64 {
+            let mut n = x;
+            let mut i: u64 = 0;
+            while i < 3 { n += 1; i += 1; }
+            n
+        }
+    "#,
+    )
+    .unwrap();
+    let wasm = emit_wasm_module(&module, &Default::default()).unwrap();
+    assert_eq!(wasm.ssa_compiled_fns, 4);
+    run_in_v8(
+        &wasm.bytes,
+        r#"
+        assert.equal(f.guard(max), max);
+        assert.equal(f.guard(min), min + 1n);
+        assert.throws(() => f.unused(umax), /unreachable/);
+        assert.throws(() => f.from_vec(umax,2n), /unreachable/);
+        assert.equal(f.from_vec(7n,8n), 56n);
+        assert.throws(() => f.accumulate(umax-2n), /unreachable/);
+        assert.equal(f.accumulate(umax-3n), -1n);
+    "#,
+    );
+}
+
+#[test]
+fn rpc_ast_arithmetic_evaluates_each_operand_once() {
+    let module = parse_module(
+        r#"module rpc
+        @client fn plus(x: u64) -> u64 { x + @server { 1 } }
+        @client fn minus(x: i64) -> i64 {
+            let mut a: i64 = x;
+            a -= @server { 1 };
+            a
+        }
+        @client fn divide(x: i64) -> i64 { x / -(@server { 1 }) }
+        @client fn branch(x: i64) -> i64 { (if x < 0 { x } else { @server { 1 } }) / 2 }
+    "#,
+    )
+    .unwrap();
+    let bindings = ["plus", "minus", "divide", "branch"]
+        .into_iter()
+        .map(|name| {
+            (
+                (name.to_string(), 0),
+                RpcSiteBinding {
+                    rpc_id: 1,
+                    captured_vars: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    let wasm = emit_wasm_module(&module, &bindings).unwrap();
+    assert_eq!(wasm.rpc_imports_used, 4);
+    run_in_v8(
+        &wasm.bytes,
+        r#"
+        assert.throws(() => f.plus(umax), /unreachable/);
+        assert.throws(() => f.minus(min), /unreachable/);
+        assert.equal(f.divide(min), min);
+        assert.equal(f.branch(-3n), -1n);
+        assert.equal(calls, 3);
+    "#,
+    );
+}
+
+#[test]
+fn wasm_select_reduction_uses_simd_only_for_wrapping_arithmetic() {
+    let source = r#"module sum
+        fn total(n: u64) -> u64 {
+            let mut v = Vec.with_capacity(n);
+            for i in 0..n { v.push(18446744073709551615); }
+            return v.filter(|x| (x & 1) == 1).map(|x| x +% 1).fold(0, |acc, x| acc +% x);
+        }
+    "#;
+    let wrapping = emit_wasm_module(&parse_module(source).unwrap(), &Default::default()).unwrap();
+    assert!(wrapping.simd_loops_vectorized > 0);
+    run_in_v8(&wrapping.bytes, "assert.equal(f.total(9n), 0n);");
+
+    let checked = source.replace("x +% 1", "x + 1");
+    let checked = emit_wasm_module(&parse_module(&checked).unwrap(), &Default::default()).unwrap();
+    assert_eq!(checked.simd_loops_vectorized, 0);
+    run_in_v8(
+        &checked.bytes,
+        "assert.throws(() => f.total(9n), /unreachable/);",
+    );
+}

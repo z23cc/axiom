@@ -104,16 +104,43 @@ fn jit_rejects_aggregate_result_instead_of_calling_without_a_return_buffer() {
 
 #[test]
 fn jit_proves_entry_preconditions_before_execution() {
+    // The modular contract allows 0 and 1. The CLI cannot establish that
+    // the selected entry's call always gets 1, and the interpreter gets 0.
+    let source = "module entry
+        fn provider() -> u64 ensures |r| { r <= 1 } { 0 }
+        fn blocked() -> u64 requires { provider() == 1 } { 7 }
+        fn allowed() -> u64 requires { 1 < 2 } { 8 }";
+    assert_entry(source, "allowed", "8");
+    let (out, err) = cli(source, &["run", "--fn", "blocked"], 2);
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("requires violated") && err.contains("provider() == 1"),
+        "{err}"
+    );
+    let (out, err) = cli(source, &["run", "--jit", "--fn", "blocked"], 2);
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("cannot establish requires for JIT entry 'blocked'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn contradictory_preconditions_block_the_entire_module_before_execution() {
     let source = "module entry
         fn blocked() -> u64 requires { true, false } ensures |r| { r == 7 } { 7 }
         fn allowed() -> u64 requires { 1 < 2 } { 8 }
         fn main() -> u64 requires { false } { 42 }";
-    assert_entry(source, "allowed", "8");
-    for name in ["blocked", "main"] {
+    for name in ["blocked", "main", "allowed"] {
         for args in [&["run", "--fn", name][..], &["run", "--jit", "--fn", name]] {
             let (out, err) = cli(source, args, 2);
-            assert!(out.is_empty(), "{out}");
-            assert!(err.contains("requires") && err.contains("false"), "{err}");
+            assert_eq!(
+                out.matches("UNSATISFIABLE_PRECONDITION").count(),
+                2,
+                "{out}"
+            );
+            assert!(!out.contains("=>"), "{out}");
+            assert!(err.is_empty(), "{err}");
         }
     }
 }

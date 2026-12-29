@@ -51,8 +51,8 @@ USAGE:
   axiom lsp       (start native JSON-RPC 2.0 Language Server with inline Z3 CodeLens & Auto-Fix)
   axiom mcp       (start native MCP JSON-RPC 2.0 server over stdio)
   axiom patch     <file.ax> --fn <name> (--hole <id> --expr <e> | --body <blk> | --guard <cond> --ret <e>) [--write] [--json]
-  axiom sim         <file.ax|dir> [--seeds 300] [--seed 0x1234] [--json]
-  axiom cluster-sim <file.ax|dir> [--nodes 3] [--seeds 150] [--drop-pct 15] [--dup-pct 20] [--seed 0x...] [--json]
+  axiom sim         <file.ax|dir> [--seeds 300] [--seed 0x1234|sim://...] [--jit] [--json]
+  axiom cluster-sim <file.ax|dir> [--nodes 3] [--seeds 150] [--drop-pct 15] [--dup-pct 20] [--seed 0x...|sim://cluster:...] [--json]
   axiom slice       <file.ax|dir> <symbol> [--budget 500] [--json]
   axiom holes     <file.ax|dir> [--json]
   axiom audit       <file.ax|dir> [--json]

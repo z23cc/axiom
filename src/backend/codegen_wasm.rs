@@ -276,9 +276,13 @@ fn emit_wasm_module_impl(
                             if !uses_wasi_host_op {
                                 ssa_fn.if_convert_diamonds();
                                 ssa_fn.merge_linear_blocks();
-                                if let Some(body) =
-                                    emit_wasm_body_from_ssa(f, &ssa_fn, &fn_indices, &fn_defs_map)
-                                {
+                                if let Some(body) = emit_wasm_body_from_ssa(
+                                    f,
+                                    &ssa_fn,
+                                    &fn_indices,
+                                    &fn_defs_map,
+                                    &mut rt_helpers,
+                                ) {
                                     code_bodies.push(body);
                                     ssa_compiled_fns += 1;
                                     exported_fns.push(f.name.clone());
@@ -315,6 +319,7 @@ fn emit_wasm_module_impl(
                     break;
                 }
                 let mut fc = FnWasmCompiler {
+                    helpers: &mut rt_helpers,
                     fn_name: f.name.clone(),
                     fn_indices: &fn_indices,
                     fn_defs: &fn_defs_map,
@@ -333,7 +338,7 @@ fn emit_wasm_module_impl(
                 }
 
                 let mut expr_bytes = Vec::new();
-                let terminated = fc.emit_block(&f.body, &mut expr_bytes)?;
+                let (terminated, _) = fc.emit_block(&f.body, &mut expr_bytes)?;
                 if !terminated && f.body.tail.is_none() {
                     if wasm_val_ty(&f.ret_ty) == VAL_I32 {
                         expr_bytes.push(0x41); // i32.const 0
@@ -652,7 +657,9 @@ fn emit_wasm_body_from_ssa(
     ssa: &SsaFn,
     fn_indices: &BTreeMap<String, u32>,
     fn_defs: &BTreeMap<String, &FnDef>,
+    helpers: &mut WasmRtHelpers,
 ) -> Option<Vec<u8>> {
+    let mut arithmetic = WasmArithmetic { ssa, helpers };
     if ssa.params.len() != f.params.len() {
         return None;
     }
@@ -726,14 +733,24 @@ fn emit_wasm_body_from_ssa(
             }
             let pure_inlineable = bb.insts.iter().all(|inst| {
                 !matches!(inst.op, SsaOp::Call { .. } | SsaOp::GlobalClockNow)
-                    && use_counts.get(&inst.id).copied().unwrap_or(0) <= 1
+                    // Unused expressions may still fault. Keep the original evaluation
+                    // order when there are instructions outside the return tree.
+                    && (matches!(inst.op, SsaOp::Param(..))
+                        || use_counts.get(&inst.id).copied() == Some(1))
             });
             if pure_inlineable {
                 let def_map: BTreeMap<ValueId, &crate::opt::ssa::SsaInst> =
                     bb.insts.iter().map(|i| (i.id, i)).collect();
                 let mut expr_bytes = Vec::new();
                 if let Some(rv) = ret_opt {
-                    emit_wasm_ssa_tree_val(rv, &def_map, &param_map, &val_tys, &mut expr_bytes)?;
+                    emit_wasm_ssa_tree_val(
+                        rv,
+                        &def_map,
+                        &param_map,
+                        &val_tys,
+                        &mut arithmetic,
+                        &mut expr_bytes,
+                    )?;
                 } else {
                     emit_wasm_zero(ret_wty, &mut expr_bytes);
                 }
@@ -812,7 +829,15 @@ fn emit_wasm_body_from_ssa(
             if matches!(inst.op, SsaOp::Param(..)) {
                 continue;
             }
-            emit_wasm_ssa_inst(inst, &val_locals, &val_tys, fn_indices, fn_defs, &mut code)?;
+            emit_wasm_ssa_inst(
+                inst,
+                &val_locals,
+                &val_tys,
+                fn_indices,
+                fn_defs,
+                &mut arithmetic,
+                &mut code,
+            )?;
             let dst = val_locals[&inst.id];
             code.push(0x21); // local.set dst
             write_u32_leb(&mut code, dst);
@@ -967,10 +992,22 @@ fn emit_wasm_phi_copies(
     }
 }
 
-fn emit_wasm_binop(op: BinOp, lhs_ty: &SsaType, out: &mut Vec<u8>) -> Option<()> {
+struct WasmArithmetic<'a> {
+    ssa: &'a SsaFn,
+    helpers: &'a mut WasmRtHelpers,
+}
+
+fn emit_wasm_binop(
+    op: BinOp,
+    lhs_ty: &SsaType,
+    rhs_ty: &SsaType,
+    native_safe: bool,
+    helpers: &mut WasmRtHelpers,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let is_f64 = *lhs_ty == SsaType::F64;
     let is_bool = *lhs_ty == SsaType::Bool;
-    let signed = *lhs_ty == SsaType::I64;
+    let signed = *lhs_ty == SsaType::I64 || *rhs_ty == SsaType::I64;
     if is_f64 {
         let opc = match op {
             BinOp::Add | BinOp::WrapAdd => 0xA0, // f64.add
@@ -988,6 +1025,15 @@ fn emit_wasm_binop(op: BinOp, lhs_ty: &SsaType, out: &mut Vec<u8>) -> Option<()>
         out.push(opc);
         return Some(());
     }
+    if !native_safe {
+        if let Some(index) = helpers.integer(op, signed) {
+            out.push(0x10); // call
+            write_u32_leb(out, index);
+            return Some(());
+        }
+    }
+    // Unsigned division and both remainders already have the right zero
+    // trap. WebAssembly rem_s(MIN, -1) returns zero.
     let opc = match op {
         BinOp::Add | BinOp::WrapAdd => 0x7C,
         BinOp::Sub | BinOp::WrapSub => 0x7D,
@@ -1088,6 +1134,7 @@ fn emit_wasm_ssa_tree_val(
     defs: &BTreeMap<ValueId, &crate::opt::ssa::SsaInst>,
     param_map: &BTreeMap<ValueId, u32>,
     val_tys: &BTreeMap<ValueId, SsaType>,
+    arithmetic: &mut WasmArithmetic<'_>,
     out: &mut Vec<u8>,
 ) -> Option<()> {
     if let Some(&pi) = param_map.get(&vid) {
@@ -1118,10 +1165,10 @@ fn emit_wasm_ssa_tree_val(
             write_i64_sleb(out, 0);
         }
         SsaOp::Copy(v) => {
-            emit_wasm_ssa_tree_val(*v, defs, param_map, val_tys, out)?;
+            emit_wasm_ssa_tree_val(*v, defs, param_map, val_tys, arithmetic, out)?;
         }
         SsaOp::Coerce { val, to_ty } => {
-            emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, out)?;
+            emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, arithmetic, out)?;
             let from_w = ssa_wasm_val_ty(val_tys.get(val)?)?;
             let to_w = wasm_val_ty(to_ty);
             emit_wasm_coerce(from_w, to_w, out)?;
@@ -1130,35 +1177,46 @@ fn emit_wasm_ssa_tree_val(
             let vty = val_tys.get(val)?;
             match op {
                 UnaryOp::Not => {
-                    emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, out)?;
+                    emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, arithmetic, out)?;
                     out.push(0x45); // i32.eqz
                 }
                 UnaryOp::Neg if *vty == SsaType::F64 => {
-                    emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, out)?;
+                    emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, arithmetic, out)?;
                     out.push(0x9A); // f64.neg
                 }
                 UnaryOp::Neg => {
                     out.push(0x42);
                     write_i64_sleb(out, 0);
-                    emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, out)?;
+                    emit_wasm_ssa_tree_val(*val, defs, param_map, val_tys, arithmetic, out)?;
                     out.push(0x7D); // i64.sub
                 }
             }
         }
         SsaOp::BinOp { op, lhs, rhs } => {
-            emit_wasm_ssa_tree_val(*lhs, defs, param_map, val_tys, out)?;
-            emit_wasm_ssa_tree_val(*rhs, defs, param_map, val_tys, out)?;
-            let lty = val_tys.get(lhs)?;
-            emit_wasm_binop(*op, lty, out)?;
+            emit_wasm_ssa_tree_val(*lhs, defs, param_map, val_tys, arithmetic, out)?;
+            emit_wasm_ssa_tree_val(*rhs, defs, param_map, val_tys, arithmetic, out)?;
+            emit_wasm_binop(
+                *op,
+                val_tys.get(lhs)?,
+                val_tys.get(rhs)?,
+                // A nonzero proof alone cannot exclude MIN / -1.
+                if *op == BinOp::Div {
+                    matches!(defs.get(rhs).map(|v| &v.op), Some(SsaOp::ConstInt(n)) if *n as i64 != -1)
+                } else {
+                    arithmetic.ssa.proven_ops.contains(&inst.id)
+                },
+                arithmetic.helpers,
+                out,
+            )?;
         }
         SsaOp::Select {
             cond,
             then_val,
             else_val,
         } => {
-            emit_wasm_ssa_tree_val(*then_val, defs, param_map, val_tys, out)?;
-            emit_wasm_ssa_tree_val(*else_val, defs, param_map, val_tys, out)?;
-            emit_wasm_ssa_tree_val(*cond, defs, param_map, val_tys, out)?;
+            emit_wasm_ssa_tree_val(*then_val, defs, param_map, val_tys, arithmetic, out)?;
+            emit_wasm_ssa_tree_val(*else_val, defs, param_map, val_tys, arithmetic, out)?;
+            emit_wasm_ssa_tree_val(*cond, defs, param_map, val_tys, arithmetic, out)?;
             out.push(0x1B); // select
         }
         _ => return None,
@@ -1172,6 +1230,7 @@ fn emit_wasm_ssa_inst(
     val_tys: &BTreeMap<ValueId, SsaType>,
     fn_indices: &BTreeMap<String, u32>,
     fn_defs: &BTreeMap<String, &FnDef>,
+    arithmetic: &mut WasmArithmetic<'_>,
     out: &mut Vec<u8>,
 ) -> Option<()> {
     let get = |v: &ValueId, o: &mut Vec<u8>| -> Option<()> {
@@ -1226,8 +1285,14 @@ fn emit_wasm_ssa_inst(
         SsaOp::BinOp { op, lhs, rhs } => {
             get(lhs, out)?;
             get(rhs, out)?;
-            let lty = val_tys.get(lhs)?;
-            emit_wasm_binop(*op, lty, out)?;
+            emit_wasm_binop(
+                *op,
+                val_tys.get(lhs)?,
+                val_tys.get(rhs)?,
+                *op != BinOp::Div && arithmetic.ssa.proven_ops.contains(&inst.id),
+                arithmetic.helpers,
+                out,
+            )?;
         }
         SsaOp::Select {
             cond,
@@ -1315,6 +1380,7 @@ fn wasm_val_ty(ty: &TypeExpr) -> u8 {
 }
 
 struct FnWasmCompiler<'a> {
+    helpers: &'a mut WasmRtHelpers,
     fn_name: String,
     fn_indices: &'a BTreeMap<String, u32>,
     fn_defs: &'a BTreeMap<String, &'a FnDef>,
@@ -1336,18 +1402,18 @@ impl<'a> FnWasmCompiler<'a> {
         idx
     }
 
-    fn emit_block(&mut self, blk: &Block, out: &mut Vec<u8>) -> Result<bool, String> {
+    fn emit_block(&mut self, blk: &Block, out: &mut Vec<u8>) -> Result<(bool, TypeExpr), String> {
         for stmt in &blk.stmts {
             if self.emit_stmt(stmt, out)? {
-                return Ok(true);
+                return Ok((true, TypeExpr::Unit));
             }
         }
-        if let Some(ref tail) = blk.tail {
-            let _ = self.emit_expr(tail, out)?;
-            Ok(false)
+        let ty = if let Some(ref tail) = blk.tail {
+            self.emit_expr(tail, out)?
         } else {
-            Ok(false)
-        }
+            TypeExpr::Unit
+        };
+        Ok((false, ty))
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt, out: &mut Vec<u8>) -> Result<bool, String> {
@@ -1375,20 +1441,18 @@ impl<'a> FnWasmCompiler<'a> {
                         AssignOp::Assign => {
                             let _ = self.emit_expr(value, out)?;
                         }
-                        AssignOp::AddAssign => {
+                        AssignOp::AddAssign | AssignOp::SubAssign => {
                             out.push(0x20); // local.get
                             write_u32_leb(out, idx);
-                            let _ = self.emit_expr(value, out)?;
-                            out.push(0x7C); // i64.add
-                        }
-                        AssignOp::SubAssign => {
-                            out.push(0x20); // local.get
-                            write_u32_leb(out, idx);
-                            let _ = self.emit_expr(value, out)?;
-                            out.push(0x7D); // i64.sub
+                            let rhs = self.emit_expr(value, out)?;
+                            let binary = if *op == AssignOp::AddAssign {
+                                BinOp::Add
+                            } else {
+                                BinOp::Sub
+                            };
+                            self.emit_numeric_op(binary, &vty, &rhs, out)?;
                         }
                     }
-                    let _ = vty;
                     out.push(0x21); // local.set
                     write_u32_leb(out, idx);
                     Ok(false)
@@ -1516,6 +1580,22 @@ impl<'a> FnWasmCompiler<'a> {
         }
     }
 
+    fn emit_numeric_op(
+        &mut self,
+        op: BinOp,
+        lhs: &TypeExpr,
+        rhs: &TypeExpr,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let ty = |t: &TypeExpr| match t {
+            TypeExpr::I64 => SsaType::I64,
+            TypeExpr::F64 => SsaType::F64,
+            _ => SsaType::U64,
+        };
+        emit_wasm_binop(op, &ty(lhs), &ty(rhs), false, self.helpers, out)
+            .ok_or_else(|| format!("wasm: unsupported numeric operation {op:?}"))
+    }
+
     fn emit_expr(&mut self, expr: &Expr, out: &mut Vec<u8>) -> Result<TypeExpr, String> {
         match expr {
             Expr::IntLit(v, _) => {
@@ -1585,44 +1665,20 @@ impl<'a> FnWasmCompiler<'a> {
                 let signed = lt == TypeExpr::I64 || rt == TypeExpr::I64;
                 let num_ty = if signed { TypeExpr::I64 } else { TypeExpr::U64 };
                 match op {
-                    BinOp::Add | BinOp::WrapAdd => {
-                        out.push(0x7C);
-                        Ok(num_ty)
-                    }
-                    BinOp::Sub | BinOp::WrapSub => {
-                        out.push(0x7D);
-                        Ok(num_ty)
-                    }
-                    BinOp::Mul | BinOp::WrapMul => {
-                        out.push(0x7E);
-                        Ok(num_ty)
-                    }
-                    BinOp::Div => {
-                        out.push(if signed { 0x7F } else { 0x80 });
-                        Ok(num_ty)
-                    }
-                    BinOp::Mod => {
-                        out.push(if signed { 0x81 } else { 0x82 });
-                        Ok(num_ty)
-                    }
-                    BinOp::BitAnd => {
-                        out.push(0x83);
-                        Ok(num_ty)
-                    }
-                    BinOp::BitOr => {
-                        out.push(0x84);
-                        Ok(num_ty)
-                    }
-                    BinOp::BitXor => {
-                        out.push(0x85);
-                        Ok(num_ty)
-                    }
-                    BinOp::Shl => {
-                        out.push(0x86);
-                        Ok(num_ty)
-                    }
-                    BinOp::Shr => {
-                        out.push(if signed { 0x87 } else { 0x88 });
+                    BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::WrapAdd
+                    | BinOp::WrapSub
+                    | BinOp::WrapMul
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr => {
+                        self.emit_numeric_op(*op, &lt, &rt, out)?;
                         Ok(num_ty)
                     }
                     BinOp::Eq => {
@@ -1741,11 +1797,16 @@ impl<'a> FnWasmCompiler<'a> {
                 let _ = self.emit_expr(cond, out)?;
                 out.push(0x04); // if -> i64
                 out.push(VAL_I64);
-                let _ = self.emit_block(then_blk, out)?;
+                let (_, then_ty) = self.emit_block(then_blk, out)?;
                 out.push(0x05); // else
-                let _ = self.emit_block(else_blk, out)?;
+                let (_, else_ty) = self.emit_block(else_blk, out)?;
                 out.push(0x0B); // end
-                Ok(TypeExpr::U64)
+                                // As in the interpreter, i64 dominates a u64 literal at a join.
+                Ok(if then_ty == TypeExpr::I64 || else_ty == TypeExpr::I64 {
+                    TypeExpr::I64
+                } else {
+                    TypeExpr::U64
+                })
             }
             other => Err(format!("wasm: unsupported expr {:?}", other)),
         }

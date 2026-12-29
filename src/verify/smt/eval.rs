@@ -176,9 +176,25 @@ impl<'a> SmtBuilder<'a> {
             .collect()
     }
 
-    /// The result of a checked operator. A `u64` result is in range, because that is an
-    /// obligation of its own. There is none for `i64`, so there the result wraps, as it does
-    /// in compiled code. `s` may leave the range by at most 2^64, which needs no `mod`.
+    /// The interpreter traps on signed addition, subtraction or multiplication
+    /// outside the i64 range. Keep the exact mathematical result on success.
+    pub(super) fn checked_i64(&mut self, term: String, label: String, state: &SymState) -> SymVal {
+        self.obligations.push(Obligation {
+            clause_label: format!("arithmetic safety: {label}"),
+            fault_kind: format!("i64_overflow on {label}"),
+            path_conds: state.path_conds.clone(),
+            assertion: format!(
+                "(let ((r! {term})) (and (>= r! {I64_MIN_STR}) (<= r! {I64_MAX_STR})))"
+            ),
+            extra_assumptions: state.assumptions.clone(),
+            suggestions: vec!["bound the operands so the result fits in i64".into()],
+            inspect_exprs: state.inspect_exprs.clone(),
+        });
+        SymVal::Int(term, TypeExpr::I64)
+    }
+
+    /// Normalize a signed result at most one word out of range, including
+    /// i64::MIN / -1 and negation of i64::MIN. Measures use unbounded integers.
     pub(super) fn checked(&self, ty: TypeExpr, s: String) -> SymVal {
         if ty != TypeExpr::I64 || self.in_measure {
             return SymVal::Int(s, ty);
@@ -1392,6 +1408,9 @@ impl<'a> SmtBuilder<'a> {
                 match op {
                     BinOp::Add => {
                         let res = format!("(+ {} {})", ls, rs);
+                        if check_safety && num_ty == TypeExpr::I64 {
+                            return Some(self.checked_i64(res, fmt::format_expr(expr), state));
+                        }
                         if check_safety && num_ty == TypeExpr::U64 {
                             self.obligations.push(Obligation {
                                 clause_label: format!(
@@ -1419,6 +1438,9 @@ impl<'a> SmtBuilder<'a> {
                     }
                     BinOp::Sub => {
                         let res = format!("(- {} {})", ls, rs);
+                        if check_safety && num_ty == TypeExpr::I64 {
+                            return Some(self.checked_i64(res, fmt::format_expr(expr), state));
+                        }
                         if check_safety && num_ty == TypeExpr::U64 {
                             self.obligations.push(Obligation {
                                 clause_label: format!(
@@ -1441,6 +1463,9 @@ impl<'a> SmtBuilder<'a> {
                     }
                     BinOp::Mul => {
                         let res = format!("(* {} {})", ls, rs);
+                        if check_safety && num_ty == TypeExpr::I64 {
+                            return Some(self.checked_i64(res, fmt::format_expr(expr), state));
+                        }
                         if check_safety && num_ty == TypeExpr::U64 {
                             self.obligations.push(Obligation {
                                 clause_label: format!(
@@ -1504,29 +1529,29 @@ impl<'a> SmtBuilder<'a> {
                         }
                         Some(SymVal::Int(truncating("mod", &num_ty, &ls, &rs), num_ty))
                     }
-                    BinOp::Shl => {
+                    BinOp::Shl | BinOp::Shr => {
+                        // Native and Wasm shifts consume the low six bits.
+                        // Keep constant shifts in integer arithmetic. SMT div
+                        // by a positive power of two rounds negative values
+                        // down, which matches arithmetic right shift.
                         if let Expr::IntLit(k, _) = rhs.as_ref() {
-                            if (0..=60).contains(k) {
-                                let factor = 1u64 << (*k as u32);
-                                return Some(SymVal::wrapped(
-                                    num_ty,
-                                    &format!("(* {ls} {factor})"),
-                                ));
-                            }
+                            let factor = 1u64 << (k & 63);
+                            return Some(if *op == BinOp::Shl {
+                                SymVal::wrapped(num_ty, &format!("(* {ls} {factor})"))
+                            } else {
+                                SymVal::Int(format!("(div {ls} {factor})"), num_ty)
+                            });
                         }
-                        None
-                    }
-                    BinOp::Shr => {
-                        if let Expr::IntLit(k, _) = rhs.as_ref() {
-                            if (0..=60).contains(k) {
-                                let factor = 1u64 << (*k as u32);
-                                return Some(SymVal::Int(
-                                    format!("(div {} {})", ls, factor),
-                                    num_ty,
-                                ));
-                            }
-                        }
-                        None
+                        let shift = if *op == BinOp::Shl {
+                            "bvshl"
+                        } else if num_ty == TypeExpr::I64 {
+                            "bvashr"
+                        } else {
+                            "bvlshr"
+                        };
+                        let bits =
+                            format!("({shift} ((_ int2bv 64) {ls}) ((_ int2bv 64) (mod {rs} 64)))");
+                        Some(SymVal::wrapped(num_ty, &format!("(bv2int {bits})")))
                     }
                     BinOp::BitAnd => {
                         if let Expr::IntLit(mask, _) = rhs.as_ref() {

@@ -25,8 +25,9 @@ fn silicon_10m_metal_gpu_and_simd_executes_exact_math() {
 
 #[test]
 fn egraph_equality_saturation_and_gpu_kernel_fusion() {
-    // 1. Algebraic factoring: (k * a) + (k * b) -> k * (a + b) (eliminates a multiply!)
-    let expr = axiom::parser::parse_expr_str("(k * a) + (k * b)").unwrap();
+    // A positive constant factor preserves checked overflow. An arbitrary k
+    // might be zero, making the new addition trap spuriously.
+    let expr = axiom::parser::parse_expr_str("(2 * a) + (2 * b)").unwrap();
     let (opt, before, after) = optimize_expr_egraph(&expr).expect("should factor via e-graph");
     assert!(after < before, "cost should drop: {} -> {}", before, after);
     assert!(
