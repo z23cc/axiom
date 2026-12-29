@@ -319,6 +319,128 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             _ => {}
         }
 
+        // Zero-alloc format-string fusion for `sb.push_str(f"...")`:
+        // Append each literal and interpolated expression directly into `StrBuf` with zero
+        // temporary `axiom_str_concat` heap allocations.
+        if method == "push_str" && args.len() == 1 {
+            if let Expr::FormatStr { parts, .. } = &args[0].expr {
+                if let Some(VarSlot {
+                    ptr: slot,
+                    ty: TypeExpr::Named(rty),
+                }) = env.get(receiver).cloned()
+                {
+                    if rty == "StrBuf" {
+                        let h = self.emit_load(slot, &TypeExpr::Named(rty), span);
+                        for p in parts {
+                            match p {
+                                FormatPart::Lit(s) if s.is_empty() => {}
+                                FormatPart::Lit(s) if s.len() == 1 => {
+                                    let b = self.emit_ty(
+                                        TypeExpr::U64,
+                                        SsaOp::ConstInt(s.as_bytes()[0] as i128),
+                                        span,
+                                    );
+                                    self.emit_rt(
+                                        "axiom_strbuf_push_byte",
+                                        &[h, b],
+                                        TypeExpr::Unit,
+                                        span,
+                                    );
+                                }
+                                FormatPart::Lit(s) => {
+                                    let sv = self.emit_ty(
+                                        TypeExpr::Str,
+                                        SsaOp::ConstStr(s.clone()),
+                                        span,
+                                    );
+                                    self.emit_rt(
+                                        "axiom_strbuf_push_str",
+                                        &[h, sv],
+                                        TypeExpr::Unit,
+                                        span,
+                                    );
+                                }
+                                FormatPart::Expr(pe) => {
+                                    let v = self.lower_expr(pe, env)?;
+                                    match self.val_ty(v) {
+                                        TypeExpr::Str => {
+                                            self.emit_rt(
+                                                "axiom_strbuf_push_str",
+                                                &[h, v],
+                                                TypeExpr::Unit,
+                                                span,
+                                            );
+                                        }
+                                        TypeExpr::U64 => {
+                                            self.emit_rt(
+                                                "axiom_strbuf_push_u64",
+                                                &[h, v],
+                                                TypeExpr::Unit,
+                                                span,
+                                            );
+                                        }
+                                        TypeExpr::Bool => {
+                                            let ext = self.coerce(v, &TypeExpr::U64, span);
+                                            let bs = self.emit_rt(
+                                                "axiom_bool_to_str",
+                                                &[ext],
+                                                TypeExpr::Str,
+                                                span,
+                                            );
+                                            self.emit_rt(
+                                                "axiom_strbuf_push_str",
+                                                &[h, bs],
+                                                TypeExpr::Unit,
+                                                span,
+                                            );
+                                        }
+                                        TypeExpr::I64 => {
+                                            let is = self.emit_rt(
+                                                "axiom_i64_to_str",
+                                                &[v],
+                                                TypeExpr::Str,
+                                                span,
+                                            );
+                                            self.emit_rt(
+                                                "axiom_strbuf_push_str",
+                                                &[h, is],
+                                                TypeExpr::Unit,
+                                                span,
+                                            );
+                                        }
+                                        TypeExpr::F64 => {
+                                            let fs = self.emit_rt(
+                                                "axiom_f64_to_str",
+                                                &[v],
+                                                TypeExpr::Str,
+                                                span,
+                                            );
+                                            self.emit_rt(
+                                                "axiom_strbuf_push_str",
+                                                &[h, fs],
+                                                TypeExpr::Unit,
+                                                span,
+                                            );
+                                        }
+                                        _ => {
+                                            let u = self.coerce(v, &TypeExpr::U64, span);
+                                            self.emit_rt(
+                                                "axiom_strbuf_push_u64",
+                                                &[h, u],
+                                                TypeExpr::Unit,
+                                                span,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(self.emit_ty(TypeExpr::Unit, SsaOp::ConstInt(0), span));
+                    }
+                }
+            }
+        }
+
         // 3. Evaluate arguments for remaining static and instance calls
         let mut eval_args = Vec::with_capacity(args.len());
         for a in args {

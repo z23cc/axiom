@@ -795,11 +795,7 @@ fn bench() -> u64 {{
     let n = {json_n};
     let mut sb = StrBuf.with_capacity(n * 28);
     for i in 0..n {{
-        sb.push_str("{{\"id\":");
-        sb.push_u64(i);
-        sb.push_str(",\"v\":");
-        sb.push_u64((i * 17 + 5) & 4095);
-        sb.push_str("}}\n");
+        sb.push_str(f"{{{{\"id\":{{i}},\"v\":{{(i * 17 + 5) & 4095}}}}}}\n");
     }}
     let doc = sb.as_str();
     let mut total = Str.count_byte(doc, 10);
@@ -973,7 +969,164 @@ print(f"ARENA {{total}} {{us}}")
         safety_py: "str.find + GC",
     };
 
-    vec![w1, w2, w3, w4, w5, w6]
+    // Workload 7: Concurrent 4-Producer MPMC Channel Pipeline (Zero-Data-Race Concurrency)
+    let chan_k = (cfg.n / 4).max(1_000);
+    let w7 = WorkloadSpec {
+        id: "channel_pipeline",
+        title: "4-Producer Lock-Free MPMC Channel Pipeline",
+        axiom_src: format!(
+            r#"module arena_channel_pipeline
+fn bench() -> u64 {{
+    let k = {chan_k};
+    let ch = Channel.new();
+    spawn {{ for i in 0..k {{ ch.send(i * 3 + 1); }} }}
+    spawn {{ for i in 0..k {{ ch.send(i * 3 + 2); }} }}
+    spawn {{ for i in 0..k {{ ch.send(i * 3 + 3); }} }}
+    spawn {{ for i in 0..k {{ ch.send(i * 3 + 4); }} }}
+    let mut total: u64 = 0;
+    for _j in 0..(k * 4) {{
+        total +%= ch.recv();
+    }}
+    Task.join_all();
+    total
+}}
+fn main() -> u64 uses {{ Console }} {{
+    let t0 = Time.now_ns();
+    let res = bench();
+    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
+    res
+}}
+"#
+        ),
+        c_src: format!(
+            r#"#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#define CAP 1024
+typedef struct {{
+    uint64_t buf[CAP];
+    size_t head, tail, count;
+    pthread_mutex_t mu;
+    pthread_cond_t not_empty, not_full;
+}} Ring;
+static Ring g_ring;
+static void ring_push(uint64_t v) {{
+    pthread_mutex_lock(&g_ring.mu);
+    while (g_ring.count == CAP) pthread_cond_wait(&g_ring.not_full, &g_ring.mu);
+    g_ring.buf[g_ring.tail] = v;
+    g_ring.tail = (g_ring.tail + 1) & (CAP - 1);
+    g_ring.count++;
+    pthread_cond_signal(&g_ring.not_empty);
+    pthread_mutex_unlock(&g_ring.mu);
+}}
+static uint64_t ring_pop(void) {{
+    pthread_mutex_lock(&g_ring.mu);
+    while (g_ring.count == 0) pthread_cond_wait(&g_ring.not_empty, &g_ring.mu);
+    uint64_t v = g_ring.buf[g_ring.head];
+    g_ring.head = (g_ring.head + 1) & (CAP - 1);
+    g_ring.count--;
+    pthread_cond_signal(&g_ring.not_full);
+    pthread_mutex_unlock(&g_ring.mu);
+    return v;
+}}
+static void* producer(void* arg) {{
+    uint64_t w = (uint64_t)(uintptr_t)arg;
+    for (uint64_t i = 0; i < {chan_k}ULL; i++) ring_push(i * 3ULL + w);
+    return NULL;
+}}
+static uint64_t now_ns(void) {{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}}
+int main(void) {{
+    uint64_t t0 = now_ns();
+    pthread_mutex_init(&g_ring.mu, NULL);
+    pthread_cond_init(&g_ring.not_empty, NULL);
+    pthread_cond_init(&g_ring.not_full, NULL);
+    pthread_t th[4];
+    for (int w = 0; w < 4; w++) pthread_create(&th[w], NULL, producer, (void*)(uintptr_t)(w + 1));
+    uint64_t total = 0;
+    for (uint64_t j = 0; j < {chan_k}ULL * 4ULL; j++) total += ring_pop();
+    for (int w = 0; w < 4; w++) pthread_join(th[w], NULL);
+    printf("ARENA %llu %llu\n", (unsigned long long)total, (unsigned long long)((now_ns() - t0) / 1000ULL));
+    return 0;
+}}
+"#
+        ),
+        rust_src: format!(
+            r#"use std::sync::mpsc;
+use std::thread;
+use std::time::Instant;
+fn main() {{
+    let t0 = Instant::now();
+    let k: u64 = {chan_k};
+    let (tx, rx) = mpsc::channel::<u64>();
+    let mut hs = Vec::with_capacity(4);
+    for w in 1u64..=4 {{
+        let t = tx.clone();
+        hs.push(thread::spawn(move || {{
+            for i in 0..k {{ let _ = t.send(i * 3 + w); }}
+        }}));
+    }}
+    drop(tx);
+    let mut total: u64 = 0;
+    for _ in 0..(k * 4) {{
+        total = total.wrapping_add(rx.recv().unwrap());
+    }}
+    for h in hs {{ let _ = h.join(); }}
+    println!("ARENA {{}} {{}}", total, t0.elapsed().as_micros());
+}}
+"#
+        ),
+        go_src: format!(
+            r#"package main
+import ("fmt"; "sync"; "time")
+func main() {{
+    t0 := time.Now()
+    const k uint64 = {chan_k}
+    ch := make(chan uint64, 1024)
+    var wg sync.WaitGroup
+    for w := uint64(1); w <= 4; w++ {{
+        wg.Add(1)
+        go func(w uint64) {{
+            defer wg.Done()
+            for i := uint64(0); i < k; i++ {{ ch <- i*3 + w }}
+        }}(w)
+    }}
+    var total uint64
+    for j := uint64(0); j < k*4; j++ {{ total += <-ch }}
+    wg.Wait()
+    fmt.Printf("ARENA %d %d\n", total, time.Since(t0).Microseconds())
+}}
+"#
+        ),
+        py_src: format!(
+            r#"import queue, threading, time
+t0 = time.perf_counter_ns()
+k = {chan_k}
+q = queue.Queue(maxsize=1024)
+def prod(w):
+    for i in range(k):
+        q.put(i * 3 + w)
+ts = [threading.Thread(target=prod, args=(w,)) for w in range(1, 5)]
+for t in ts: t.start()
+total = 0
+for _ in range(k * 4):
+    total += q.get()
+for t in ts: t.join()
+us = (time.perf_counter_ns() - t0) // 1000
+print(f"ARENA {{total}} {{us}}")
+"#
+        ),
+        safety_axiom: "0-Data-Race Spawn + Lock-Free MPMC",
+        safety_c: "Manual pthreads + mutex/condvar",
+        safety_rust: "Send + mpsc::channel",
+        safety_go: "Goroutines + Buffered Chan",
+        safety_py: "GIL Threads + queue.Queue",
+    };
+
+    vec![w1, w2, w3, w4, w5, w6, w7]
 }
 
 pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String> {

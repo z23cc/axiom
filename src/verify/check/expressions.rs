@@ -1135,6 +1135,7 @@ impl Checker {
                     tier: Tier::Shared,
                     reactive: false,
                     memo: false,
+                    fast_math: false,
                     is_priv: false,
                     origin_module: f.origin_module.clone(),
                     name: f.name.clone(),

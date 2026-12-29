@@ -48,7 +48,18 @@ fn is_scalar_ssa_ty(ty: &SsaType) -> bool {
 fn is_scalar_or_vec_ssa_ty(ty: &SsaType, allow_jit_rt: bool) -> bool {
     is_scalar_ssa_ty(ty)
         || (allow_jit_rt
-            && matches!(ty, SsaType::Ptr(n) if n == "Vec" || n == "Vec<f64>" || n=="Map" || n=="Map<u64,u64>"))
+            && matches!(
+                ty,
+                SsaType::Ptr(n)
+                    if n == "Vec"
+                        || n == "Vec<f64>"
+                        || n == "StrBuf"
+                        || n == "str"
+                        || n == "Str"
+                        || n == "StrMap"
+                        || n == "Map"
+                        || n.starts_with("Map<")
+            ))
 }
 
 /// Check if an `SsaFn` is eligible for SSA-Direct ARM64 emission (supports u64, i64, f64, bool, calls, & spilling!).
@@ -71,6 +82,25 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
         return false;
     }
     let rpo = ssa.compute_rpo();
+    let mut ty_of: HashMap<ValueId, &SsaType> = HashMap::new();
+    for (_, t, id) in &ssa.params {
+        ty_of.insert(*id, t);
+    }
+    for &bid in &rpo {
+        let bb = &ssa.blocks[bid];
+        for phi in &bb.phis {
+            ty_of.insert(phi.id, &phi.ty);
+        }
+        for inst in &bb.insts {
+            ty_of.insert(inst.id, &inst.ty);
+        }
+    }
+    let is_vec64 = |vid: ValueId| {
+        matches!(
+            ty_of.get(&vid),
+            Some(SsaType::Ptr(n)) if n == "Vec" || n == "Vec<f64>"
+        )
+    };
     for &bid in &rpo {
         let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
@@ -94,17 +124,18 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
                 | SsaOp::Crc32Byte { .. } => {}
                 SsaOp::RuntimeCall { args, .. }
                     if allow_jit_rt
-                        && args.len() <= 3
+                        && args.len() <= 4
                         && inst.ty != SsaType::F64
-                        && args.iter().all(|(_, a)| {
-                            ssa.blocks.iter().all(|b| {
-                                b.phis.iter().all(|p| p.id != *a || p.ty != SsaType::F64)
-                                    && b.insts.iter().all(|i| i.id != *a || i.ty != SsaType::F64)
-                            })
-                        }) => {}
-                SsaOp::Call { args, .. } if args.len() <= 8 => {}
-                SsaOp::VecGet { .. } | SsaOp::VecSet { .. } | SsaOp::VecLen { .. }
-                    if allow_jit_rt => {}
+                        && args
+                            .iter()
+                            .all(|(_, a)| ty_of.get(a) != Some(&&SsaType::F64)) => {}
+                SsaOp::Call { args, .. }
+                    if args.len() <= 8
+                        && args.iter().all(|(m, _)| *m != crate::ast::ParamMode::Mut) => {}
+                SsaOp::VecGet { vec_val, .. }
+                | SsaOp::VecSet { vec_val, .. }
+                | SsaOp::VecLen { vec_val, .. }
+                    if allow_jit_rt && is_vec64(*vec_val) => {}
                 SsaOp::MethodCall {
                     receiver_val,
                     receiver_name,
@@ -112,15 +143,16 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
                     args,
                     ..
                 } if allow_jit_rt => match (
-                    receiver_val.is_some(),
+                    *receiver_val,
                     receiver_name.as_str(),
                     method.as_str(),
                     args.len(),
                 ) {
-                    (false, "Vec", "new" | "new_f64", 0)
-                    | (false, "Vec", "with_capacity" | "with_capacity_f64", 1)
-                    | (true, _, "push" | "push_unchecked" | "reserve" | "__set_len", 1)
-                    | (true, _, "pop" | "sum" | "__drop", 0) => {}
+                    (None, "Vec", "new" | "new_f64", 0)
+                    | (None, "Vec", "with_capacity" | "with_capacity_f64", 1) => {}
+                    (Some(rv), _, "push" | "push_unchecked" | "reserve" | "__set_len", 1)
+                    | (Some(rv), _, "pop" | "sum" | "__drop", 0)
+                        if is_vec64(rv) => {}
                     _ => return false,
                 },
                 _ => return false,
@@ -656,6 +688,87 @@ fn emit_ssa_fn_arm64_inner(
                     }
                 }
                 store_gpr(words, dst, rd);
+            }
+            SsaOp::RuntimeCall { callee, args }
+                if callee == "axiom_str_parse_u64_at" && args.len() == 2 =>
+            {
+                // Inline AArch64 digit parser (ZERO FFI overhead!): X15 = s, X16 = pos -> X0 = acc
+                let rs = mat_gpr(words, args[0].1, 15)?;
+                if rs != 15 {
+                    words.push(enc_mov_reg(15, rs));
+                }
+                let rp = mat_gpr(words, args[1].1, 16)?;
+                if rp != 16 {
+                    words.push(enc_mov_reg(16, rp));
+                }
+                words.push(0xd280_0000); // MOVZ X0, #0
+                let j_null = words.len();
+                words.push(0); // CBZ X15, .done
+                words.push(enc_add_reg(15, 15, 16)); // p = s + pos
+                let loop_top = words.len();
+                words.push(0x3840_15f0); // LDRB W16, [X15], #1
+                words.push(enc_sub_imm(16, 16, 48)); // d = ch - '0'
+                words.push(enc_cmp_imm(16, 9));
+                let j_done = words.len();
+                words.push(0); // B.HI .done
+                words.push(enc_add_reg_lsl(17, 0, 0, 2)); // X17 = acc * 5
+                words.push(enc_add_reg_lsl(0, 16, 17, 1)); // X0 = d + acc * 10
+                let back = words.len();
+                words.push(enc_b(back, loop_top));
+                let done = words.len();
+                words[j_null] = enc_cbz(15, j_null, done);
+                words[j_done] = enc_b_cond(j_done, done, COND_HI);
+                if let Some(dst) = dst_opt {
+                    store_gpr(words, dst, 0);
+                }
+            }
+            SsaOp::RuntimeCall { callee, args }
+                if callee == "axiom_strbuf_len" && args.len() == 1 =>
+            {
+                let rsb = mat_gpr(words, args[0].1, 15)?;
+                words.push(0xd280_0000); // MOVZ X0, #0
+                let j_null = words.len();
+                words.push(0); // CBZ rsb, .done
+                words.push(enc_ldr_x_uoff(0, rsb, 1)); // X0 = sb->len
+                let done = words.len();
+                words[j_null] = enc_cbz(rsb, j_null, done);
+                if let Some(dst) = dst_opt {
+                    store_gpr(words, dst, 0);
+                }
+            }
+            SsaOp::RuntimeCall { callee, args }
+                if callee == "axiom_strbuf_push_byte" && args.len() == 2 =>
+            {
+                let rsb = mat_gpr(words, args[0].1, 15)?;
+                if rsb != 15 {
+                    words.push(enc_mov_reg(15, rsb));
+                }
+                let rb = mat_gpr(words, args[1].1, 1)?;
+                if rb != 1 {
+                    words.push(enc_mov_reg(1, rb));
+                }
+                let j_null = words.len();
+                words.push(0); // CBZ X15, .done
+                words.push(enc_ldr_x_uoff(16, 15, 1)); // X16 = len
+                words.push(enc_ldr_x_uoff(17, 15, 2)); // X17 = cap
+                words.push(enc_add_imm(2, 16, 1)); // X2 = len + 1
+                words.push(enc_cmp_reg(2, 17)); // len + 1 < cap?
+                let j_slow = words.len();
+                words.push(0); // B.HS .slow
+                words.push(enc_ldr_x_uoff(17, 15, 0)); // X17 = data
+                words.push(enc_add_reg(17, 17, 16)); // data + len
+                words.push(0x3900_0221); // STRB W1, [X17]
+                words.push(0x3900_063f); // STRB WZR, [X17, #1]
+                words.push(enc_str_x_uoff(2, 15, 1)); // sb->len = len + 1
+                let j_done = words.len();
+                words.push(0); // B .done
+                let slow_pos = words.len();
+                words[j_slow] = enc_b_cond(j_slow, slow_pos, COND_CS);
+                words.push(enc_mov_reg(0, 15));
+                emit_rt_call(words, ext_call_patches, "axiom_strbuf_push_byte")?;
+                let done = words.len();
+                words[j_null] = enc_cbz(15, j_null, done);
+                words[j_done] = enc_b(j_done, done);
             }
             SsaOp::RuntimeCall { callee, args } | SsaOp::Call { callee, args, .. } => {
                 // Stage all args (u64/i64/bool & f64 raw bits) via stack push/pop into X0..X7!

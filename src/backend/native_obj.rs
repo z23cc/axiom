@@ -456,7 +456,8 @@ pub fn link_native_object_with_runtime(obj_bytes: &[u8], out_bin: &Path) -> Resu
 
 /// Link a relocatable native `.o` directly with the cached `libaxiom_rt.a` (ZERO LLVM passes!).
 /// On macOS ARM64, invokes `/usr/bin/ld` directly (bypassing the `clang` driver and skipping
-/// unused Metal/Foundation frameworks when `!needs_metal`) for ~20 ms full-runtime AOT builds.
+/// unused Metal/Foundation frameworks when `!needs_metal`) and maintains a content-addressed
+/// linked-binary cache so repeat `--fast` builds of unchanged machine code finish in < 1 ms.
 pub fn link_native_object_with_runtime_opts(
     obj_bytes: &[u8],
     out_bin: &Path,
@@ -468,9 +469,52 @@ pub fn link_native_object_with_runtime_opts(
         }
     }
     let archive = cached_runtime_archive_path()?;
+
+    // Content-addressed linked-binary cache: SHA-256(obj_bytes + runtime archive identity + flags)
+    let link_cache_path = {
+        let mut h_in = Vec::with_capacity(obj_bytes.len() + 128);
+        h_in.extend_from_slice(b"ax_fast_link_v1\0");
+        h_in.extend_from_slice(archive.to_string_lossy().as_bytes());
+        if let Ok(meta) = fs::metadata(&archive) {
+            h_in.extend_from_slice(&meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                    h_in.extend_from_slice(&dur.as_nanos().to_le_bytes());
+                }
+            }
+        }
+        h_in.push(u8::from(needs_metal));
+        h_in.extend_from_slice(obj_bytes);
+        let digest = crate::sha256::sha256_bytes(&h_in);
+        let mut hex = String::with_capacity(32);
+        for b in &digest[..16] {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let dir = std::env::temp_dir().join("axiom_fast_link_cache_v1");
+        let _ = fs::create_dir_all(&dir);
+        dir.join(format!("{hex}.bin"))
+    };
+    if link_cache_path.exists() && fs::copy(&link_cache_path, out_bin).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(out_bin, fs::Permissions::from_mode(0o755));
+        }
+        return Ok(());
+    }
+
     let seq = OBJ_SEQ.fetch_add(1, Ordering::Relaxed);
     let obj_path = std::env::temp_dir().join(format!("axiom_fast_{}_{seq}.o", std::process::id()));
     fs::write(&obj_path, obj_bytes).map_err(|e| format!("failed writing native object: {e}"))?;
+
+    let cache_linked_bin = |bin: &Path| {
+        let tmp = link_cache_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        if fs::copy(bin, &tmp).is_ok() {
+            let _ = fs::rename(&tmp, &link_cache_path);
+            let _ = fs::remove_file(&tmp);
+        }
+    };
 
     // Fast path on macOS ARM64: invoke `/usr/bin/ld` directly (skips clang driver ~55 ms + unused frameworks ~40 ms!)
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -497,6 +541,7 @@ pub fn link_native_object_with_runtime_opts(
             if let Ok(out) = ld.output() {
                 if out.status.success() {
                     let _ = fs::remove_file(&obj_path);
+                    cache_linked_bin(out_bin);
                     return Ok(());
                 }
             }
@@ -532,5 +577,6 @@ pub fn link_native_object_with_runtime_opts(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("native object link failed:\n{stderr}"));
     }
+    cache_linked_bin(out_bin);
     Ok(())
 }

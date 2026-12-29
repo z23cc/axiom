@@ -919,6 +919,7 @@ fn outline_spawns_in_block(
                     tier: Tier::Shared,
                     reactive: false,
                     memo: false,
+                    fast_math: false,
                     is_priv: false,
                     origin_module: None,
                     params: vec![Param {

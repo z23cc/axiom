@@ -205,6 +205,7 @@ fn fold_comptime_expr(expr: &mut Expr, snapshot: &Module, mod_sig: &str, stats: 
             tier: Tier::Shared,
             reactive: false,
             memo: false,
+            fast_math: false,
             is_priv: false,
             origin_module: None,
             name: "__ax_comptime_eval".into(),

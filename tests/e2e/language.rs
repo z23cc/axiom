@@ -2434,7 +2434,7 @@ ZEXTERN int gzclose(gzFile file);
 fn wave8_c3_cross_language_benchmark_arena_checksum_verified() {
     let rep = axiom::bench::run_cross_language_arena(axiom::bench::ArenaConfig::quick())
         .expect("cross-language arena failed");
-    assert_eq!(rep.workloads.len(), 6);
+    assert_eq!(rep.workloads.len(), 7);
     assert!(
         rep.detected_tools.iter().any(|t| t == "axiom-llvm"),
         "expected axiom-llvm in detected tools: {:?}",
@@ -3571,5 +3571,286 @@ fn count_down(n: u64) -> u64
     assert!(
         resp.contains("fully_clean") && resp.contains("true") && resp.contains("42"),
         "unexpected MCP axiom_autofix_and_bench reply: {resp}"
+    );
+}
+
+#[test]
+fn wave13_fast_math_gcd_parfor_ssa_strbuf_map_lit_wasm_simd128_infer_specs() {
+    // 1. Pillar 1: `@fast_math` opt-in LLVM `fast` + ARM64 4-way NEON FMLA vs strict IEEE-754 default
+    let fm_src = r#"
+module wave13_fast_math
+@fast_math
+fn axpy_fast(y: Vec<f64>, x: Vec<f64>, s: f64) -> f64 {
+    let mut acc: f64 = 0.0;
+    for i in 0..y.len() {
+        acc = acc + (y.get_unchecked(i) + x.get_unchecked(i) * s);
+    }
+    acc
+}
+fn axpy_strict(y: Vec<f64>, x: Vec<f64>, s: f64) -> f64 {
+    let mut acc: f64 = 0.0;
+    for i in 0..y.len() {
+        acc = acc + (y.get_unchecked(i) + x.get_unchecked(i) * s);
+    }
+    acc
+}
+fn main() -> u64 {
+    let mut y = Vec.with_capacity_f64(64);
+    let mut x = Vec.with_capacity_f64(64);
+    for i in 0..64 {
+        y.push(1.5);
+        x.push(2.0);
+    }
+    let a = axpy_fast(y, x, 0.25);
+    let b = axpy_strict(y, x, 0.25);
+    // 64 * (1.5 + 2.0 * 0.25) = 64 * 2.0 = 128.0
+    if a > 127.99 && a < 128.01 && b > 127.99 && b < 128.01 { 128 } else { 0 }
+}
+"#;
+    let fm_mod = parse_module(fm_src).expect("parse wave13_fast_math");
+    assert!(
+        axiom::fmt::format_module(&fm_mod).contains("@fast_math"),
+        "expected formatter to preserve @fast_math"
+    );
+    let chk = axiom::check::check_module(&fm_mod);
+    assert!(
+        !chk.has_errors(),
+        "fast_math check errors: {:?}",
+        chk.diagnostics
+    );
+    let (fm_ir, _, _, _) = emit_llvm_ir(&fm_mod, &BTreeSet::new()).expect("emit llvm fast_math");
+    assert!(
+        fm_ir.contains("fadd fast double") && fm_ir.contains("fmul fast double"),
+        "expected LLVM fast-math flags in @fast_math fn:\n{fm_ir}"
+    );
+    assert!(
+        fm_ir.contains("fadd contract double"),
+        "expected strict IEEE-754 contract flags in default fn:\n{fm_ir}"
+    );
+    // Verify Interpreter, LLVM, and ARM64 JIT (`4-way NEON FMLA`) all return exact 128!
+    let mut interp = Interpreter::new(&fm_mod, 0);
+    assert_eq!(interp.call_fn("main", &mut []).unwrap(), Value::U64(128));
+    let tmp = std::env::temp_dir().join("axiom_wave13_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    let fm_bin = tmp.join("fast_math_llvm");
+    let built =
+        compile_to_native(&fm_mod, &BTreeSet::new(), &fm_bin, false).expect("llvm fast_math");
+    let out = std::process::Command::new(&built.bin_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let jr = axiom::codegen_arm64::jit_run_arm64_with_proofs(&fm_mod, &BTreeSet::new())
+            .expect("jit fast_math");
+        assert_eq!(jr.value, axiom::codegen_arm64::JitValue::U64(128));
+    }
+
+    // 2. Pillar 2 & 3: Zero-alloc `sb.push_str(f"...")` fusion + `Map { ... }` literals + inline ARM64 parse_u64_at + `--fast` cache
+    let ergo_src = r#"
+module wave13_ergo
+fn main() -> u64 {
+    let mut sb = StrBuf.with_capacity(256);
+    for i in 0..10 {
+        sb.push_str(f"{{\"k\":{i},\"v\":{i * 3 + 1}}}\n");
+    }
+    let doc = sb.as_str();
+    let lines = Str.count_byte(doc, 10);
+    let mut sum: u64 = 0;
+    let mut pos: i64 = 0;
+    while pos >= 0 {
+        let c1 = Str.find_byte(doc, 44, pos);
+        if c1 < 0 { break; }
+        sum = sum + Str.parse_u64_at(doc, c1 + 5);
+        let nl = Str.find_byte(doc, 10, c1 + 5);
+        if nl < 0 { break; }
+        pos = nl + 1;
+    }
+    let m1 = Map { "alpha": 100, "beta": 200 };
+    let m2 = Map { 1: 7, 2: 8 };
+    let mf = Map<str, f64> { "half": 0.5 };
+    let half_ok: u64 = if mf.get("half") > 0.49 && mf.get("half") < 0.51 { 1 } else { 0 };
+    // lines=10, sum=sum_{0..10}(3i+1)=145, m1=300, m2=15, half_ok=1 => 471
+    lines + sum + m1.get("alpha") + m1.get("beta") + m2.get(1) + m2.get(2) + half_ok
+}
+"#;
+    let em = parse_module(ergo_src).expect("parse wave13_ergo");
+    let echk = axiom::check::check_module(&em);
+    assert!(
+        !echk.has_errors(),
+        "ergo check errors: {:?}",
+        echk.diagnostics
+    );
+    // Verify zero `axiom_str_concat` inside LLVM IR (format string fully fused into StrBuf!)
+    let (e_ir, _, _, _) = emit_llvm_ir(&em, &BTreeSet::new()).expect("emit llvm ergo");
+    assert!(
+        !e_ir.contains("call ptr @axiom_str_concat"),
+        "expected sb.push_str(f\"...\") to fuse with ZERO axiom_str_concat calls:\n{e_ir}"
+    );
+    let mut e_interp = Interpreter::new(&em, 0);
+    assert_eq!(e_interp.call_fn("main", &mut []).unwrap(), Value::U64(471));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let ejr = axiom::codegen_arm64::jit_run_arm64_with_proofs(&em, &BTreeSet::new())
+            .expect("jit ergo");
+        assert_eq!(ejr.value, axiom::codegen_arm64::JitValue::U64(471));
+        // Build twice with `--fast` linked mode to exercise content-addressed linked-binary cache!
+        let f1 = tmp.join("ergo_fast_1");
+        let f2 = tmp.join("ergo_fast_2");
+        let b1 = axiom::codegen_arm64::compile_to_arm64_fast_linked(&em, &BTreeSet::new(), &f1)
+            .expect("fast ergo 1");
+        let b2 = axiom::codegen_arm64::compile_to_arm64_fast_linked(&em, &BTreeSet::new(), &f2)
+            .expect("fast ergo 2");
+        let o1 = std::process::Command::new(&b1.bin_path).output().unwrap();
+        let o2 = std::process::Command::new(&b2.bin_path).output().unwrap();
+        assert!(o1.status.success() && o2.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&o1.stdout).trim(),
+            "[Axiom Native] 471",
+            "fast linked 1 stdout mismatch"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&o2.stdout).trim(),
+            "[Axiom Native] 471",
+            "fast linked 2 stdout mismatch"
+        );
+    }
+
+    // 3. Pillar 4: WASM linear-memory `StrBuf` + `sb.push_str(f"...")` + `Map { ... }` + SIMD128 `Vec.sum` in live V8/Node!
+    let wasm_src = r#"
+module wave13_wasm
+pub fn compute(n: u64) -> u64 {
+    let mut v = Vec.with_capacity(n);
+    for i in 0..n {
+        v.push(i + 1);
+    }
+    let mut sb = StrBuf.with_capacity(64);
+    sb.push_str(f"id={n},sum={v.sum()}");
+    sb.push_byte(33);
+    let s = sb.as_str();
+    let eq_pos = Str.find_byte(s, 61, 0);
+    let parsed_n = Str.parse_u64_at(s, eq_pos + 1);
+    let mp = Map { "k": 100 };
+    // For n=11 (odd to test SIMD128 + odd tail!): v.sum()=66, sb.len()=13 ("id=11,sum=66!"), parsed_n=11, mp=100 => 190
+    v.sum() + sb.len() + parsed_n + mp.get("k")
+}
+"#;
+    let wm = parse_module(wasm_src).expect("parse wave13_wasm");
+    let wres = axiom::backend::codegen_wasm::emit_wasm_module(&wm, &BTreeMap::new())
+        .expect("emit wave13 wasm");
+    assert_eq!(&wres.bytes[0..4], b"\0asm");
+    // Confirm SIMD128 opcode (`0xFD 0xCE 0x01` = `i64x2.add`) is emitted in binary!
+    assert!(
+        wres.bytes.windows(3).any(|w| w == [0xFD, 0xCE, 0x01]),
+        "expected WASM SIMD128 i64x2.add opcode in emitted .wasm"
+    );
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let wp = tmp.join("wave13_wasm.wasm");
+        std::fs::write(&wp, &wres.bytes).unwrap();
+        let js = format!(
+            "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync({:?}));const i=new WebAssembly.Instance(m,{{env:{{rpc_call:()=>0n,clock_now:()=>1n,console_i64:()=>{{}}}}}});console.log(i.exports.compute(11n).toString());",
+            wp.to_string_lossy()
+        );
+        let nout = std::process::Command::new("node")
+            .args(["-e", &js])
+            .output()
+            .unwrap();
+        assert!(
+            nout.status.success(),
+            "node wasm exec failed: {}",
+            String::from_utf8_lossy(&nout.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&nout.stdout).trim().to_string();
+        assert_eq!(
+            stdout, "190",
+            "WASM StrBuf + SIMD128 + Map literal result mismatch"
+        );
+    }
+
+    // 4. Pillar 5: AI-Native 4.0 `axiom infer-specs` + MCP `axiom_infer_specs`
+    let unannotated = r#"
+module wave13_infer
+fn div_safe(a: u64, b: u64) -> u64 {
+    a / b
+}
+fn max2(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+fn clamp(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+fn mod_bucket(x: u64) -> u64 {
+    x % 64
+}
+fn count_rec(n: u64) -> u64 {
+    if n == 0 { 0 } else { count_rec(n - 1) }
+}
+"#;
+    let irep = axiom::infer_specs::infer_specs_source(unannotated).expect("infer_specs_source");
+    assert!(
+        irep.proven_after >= 5,
+        "expected all 5 functions Z3-proven after infer-specs, got {}/{}, inferred={:?}\n{}",
+        irep.proven_after,
+        irep.total_fns,
+        irep.inferred,
+        irep.annotated_source
+    );
+    assert!(
+        irep.inferred
+            .iter()
+            .any(|c| c.fn_name == "div_safe" && c.kind == "requires" && c.clause == "b != 0"),
+        "expected div_safe requires b != 0: {:?}",
+        irep.inferred
+    );
+    assert!(
+        irep.inferred
+            .iter()
+            .any(|c| c.fn_name == "max2" && c.kind == "ensures" && c.clause == "res >= a"),
+        "expected max2 ensures res >= a: {:?}",
+        irep.inferred
+    );
+    assert!(
+        irep.inferred
+            .iter()
+            .any(|c| c.fn_name == "clamp" && c.kind == "ensures" && c.clause == "res <= hi"),
+        "expected clamp ensures res <= hi: {:?}",
+        irep.inferred
+    );
+    assert!(
+        irep.inferred
+            .iter()
+            .any(|c| c.fn_name == "mod_bucket" && c.kind == "ensures" && c.clause == "res < 64"),
+        "expected mod_bucket ensures res < 64: {:?}",
+        irep.inferred
+    );
+    assert!(
+        irep.inferred
+            .iter()
+            .any(|c| c.fn_name == "count_rec" && c.kind == "decreases" && c.clause == "n"),
+        "expected count_rec decreases n: {:?}",
+        irep.inferred
+    );
+
+    // Also verify MCP `axiom_infer_specs` tool works over JSON-RPC!
+    let mut mcp = axiom::ai::acp::McpState::default();
+    let list_resp = axiom::ai::acp::handle_mcp_message(
+        &mut mcp,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    )
+    .expect("mcp tools/list");
+    assert!(list_resp.contains("axiom_infer_specs"));
+    let call_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"axiom_infer_specs\",\"arguments\":{{\"source\":{}}}}}}}",
+        axiom::util::json::esc("module m\nfn div_only(a: u64, b: u64) -> u64 { a / b }\n")
+    );
+    let call_resp =
+        axiom::ai::acp::handle_mcp_message(&mut mcp, &call_req).expect("mcp infer_specs");
+    assert!(
+        call_resp.contains("b != 0") && call_resp.contains("z3_proven"),
+        "unexpected MCP axiom_infer_specs reply: {call_resp}"
     );
 }

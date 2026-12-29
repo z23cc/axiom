@@ -355,6 +355,7 @@ pub struct FnDef {
     pub tier: Tier,
     pub reactive: bool,
     pub memo: bool,
+    pub fast_math: bool,
     pub is_priv: bool,
     pub origin_module: Option<String>,
     pub name: String,

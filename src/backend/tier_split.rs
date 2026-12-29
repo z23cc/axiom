@@ -351,6 +351,7 @@ fn extract_rpcs_from_expr(
                 tier: Tier::Server,
                 reactive: false,
                 memo: false,
+                fast_math: false,
                 is_priv: false,
                 origin_module: client_fn.origin_module.clone(),
                 name: rpc_name.clone(),

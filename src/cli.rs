@@ -33,6 +33,7 @@ USAGE:
   axiom fuzz         <file.ax> [--fn <name>] [--iters 100000] [--json] (in-process --jit million-exec/s concolic fuzzer)
   axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]  (zero-trust C header -> Tainted extern fn bindgen)
   axiom fix          <file.ax> [--write] [--json]  (AI syntax normalize + Z3 CEGIS branched synthesis + auto-guards)
+  axiom infer-specs  <file.ax> [--write] [--json]  (AI-Native 4.0 Z3-proven contract, invariant & termination inference)
   axiom migrate      <file> [--from auto|python|go|rust|blood] [--json] (translate to verified, optimized Axiom)
   axiom pkg          <dir> [--json]                (audit axiom.toml capability sandbox & CSG dependency hashes)
   axiom init         <dir> [--name <pkg>]          (scaffold an axiom.toml multi-file package with src/main.ax + tests)

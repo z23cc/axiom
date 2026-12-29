@@ -183,18 +183,35 @@ impl Arm64Emitter {
                 self.emit(0xf940_018c); // LDR X12, [X12]
                 self.emit(0x8b0a_0d8c); // ADD X12, X12, X10, LSL #3
 
-                // X11 = count = end - start; X10 = count >> 2; X11 = count & 3
+                // X11 = count = end - start; 4-way unrolled 8-element NEON (`V4,V5,V6,V7`) saturates Apple Silicon 4-wide pipes!
                 self.emit(enc_sub_reg(11, 11, 10));
-                self.emit(0xd342_fd6a); // LSR X10, X11, #2
-                self.emit(0x9240_056b); // AND X11, X11, #3
+                self.emit(0xd343_fd6a); // LSR X10, X11, #3 (count / 8)
+                self.emit(0x9240_096b); // AND X11, X11, #7 (count % 8)
 
                 self.emit(0x6f00_e404); // MOVI V4.2D, #0
                 self.emit(0x6f00_e405); // MOVI V5.2D, #0
+                self.emit(0x6f00_e406); // MOVI V6.2D, #0
+                self.emit(0x6f00_e407); // MOVI V7.2D, #0
                 let j_skip_vec = self.emit(0);
 
                 let vec_top = self.words.len();
                 self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32
+                self.emit(0xacc1_4590); // LDP Q16, Q17, [X12], #32
                 self.emit_neon_vec_accum_v4_v5(sl.rop);
+                match sl.rop {
+                    0 | 1 => {
+                        self.emit(0x4ef0_84c6); // ADD V6.2D, V6.2D, V16.2D
+                        self.emit(0x4ef1_84e7); // ADD V7.2D, V7.2D, V17.2D
+                    }
+                    2 => {
+                        self.emit(0x6e30_1cc6); // EOR V6.16B, V6.16B, V16.16B
+                        self.emit(0x6e31_1ce7); // EOR V7.16B, V7.16B, V17.16B
+                    }
+                    _ => {
+                        self.emit(0x4e70_d4c6); // FADD V6.2D, V6.2D, V16.2D
+                        self.emit(0x4e71_d4e7); // FADD V7.2D, V7.2D, V17.2D
+                    }
+                }
                 self.emit(0xf100_054a); // SUBS X10, X10, #1
                 let back = self.words.len();
                 self.emit(enc_b_cond(back, vec_top, COND_NE));
@@ -202,10 +219,25 @@ impl Arm64Emitter {
                 let skip_vec = self.words.len();
                 self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
 
+                // Merge V6->V4 and V7->V5 before horizontal reduce
+                match sl.rop {
+                    0 | 1 => {
+                        self.emit(0x4ee6_8484); // ADD V4.2D, V4.2D, V6.2D
+                        self.emit(0x4ee7_84a5); // ADD V5.2D, V5.2D, V7.2D
+                    }
+                    2 => {
+                        self.emit(0x6e26_1c84); // EOR V4.16B, V4.16B, V6.16B
+                        self.emit(0x6e27_1ca5); // EOR V5.16B, V5.16B, V7.16B
+                    }
+                    _ => {
+                        self.emit(0x4e66_d484); // FADD V4.2D, V4.2D, V6.2D
+                        self.emit(0x4e67_d4a5); // FADD V5.2D, V5.2D, V7.2D
+                    }
+                }
                 self.emit_neon_hreduce_v4_v5_to_x0(sl.rop);
                 self.emit_neon_combine_x0_into_alloca(layout, sl.acc_slot, sl.rop);
 
-                // Scalar remainder tail (0..3 elements)
+                // Scalar remainder tail (0..7 elements)
                 let j_skip_rem = self.emit(0);
                 let rem_top = self.words.len();
                 self.emit(0xf840_8580); // LDR X0, [X12], #8
@@ -568,47 +600,93 @@ impl Arm64Emitter {
                 self.emit(0xf940_01ad); // LDR X13, [X13]
                 self.emit(0x8b0a_0dad); // ADD X13, X13, X10, LSL #3
 
-                // X10 = count >> 2, X11 = count & 3
+                // X10 = count >> 2, X11 = count & 3 (or count >> 3, count & 7 under `@fast_math` 4-way FMLA!)
                 self.emit(enc_sub_reg(11, 11, 10));
-                self.emit(0xd342_fd6a); // LSR X10, X11, #2
-                self.emit(0x9240_056b); // AND X11, X11, #3
-
                 let acc_d2 = if sl.rop == 4 {
                     0x1e62_3884
                 } else {
                     0x1e62_2884
                 }; // FSUB/FADD D4, D4, D2
-                let acc_d3 = if sl.rop == 4 {
-                    0x1e63_3884
+                if self.current_fn_fast_math {
+                    // `@fast_math` 4-way unrolled NEON FMLA/FMLS (8 f64/iter, 4 independent pipes!)
+                    self.emit(0xd343_fd6a); // LSR X10, X11, #3
+                    self.emit(0x9240_096b); // AND X11, X11, #7
+                    self.emit(0x6f00_e405); // MOVI V5.2D, #0
+                    self.emit(0x6f00_e410); // MOVI V16.2D, #0
+                    self.emit(0x6f00_e411); // MOVI V17.2D, #0
+                    self.emit(0x6f00_e412); // MOVI V18.2D, #0
+                    let j_skip_vec = self.emit(0);
+                    let vec_top = self.words.len();
+                    self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32 (y0, y1)
+                    self.emit(0xacc1_5193); // LDP Q19, Q20, [X12], #32 (y2, y3)
+                    self.emit(0xacc1_1da6); // LDP Q6, Q7, [X13], #32 (x0, x1)
+                    self.emit(0xacc1_59b5); // LDP Q21, Q22, [X13], #32 (x2, x3)
+                    let fma_op = if *is_sub {
+                        0x4ee0_cc00u32
+                    } else {
+                        0x4e60_cc00u32
+                    };
+                    // y_k +/-= x_k * s (single-cycle pipelined 4-way FMLA/FMLS)
+                    self.emit(fma_op | (6 << 5) | 2); // FMLA/FMLS V2.2D, V6.2D, V0.2D
+                    self.emit(fma_op | (7 << 5) | 3); // FMLA/FMLS V3.2D, V7.2D, V0.2D
+                    self.emit(fma_op | (21 << 5) | 19); // FMLA/FMLS V19.2D, V21.2D, V0.2D
+                    self.emit(fma_op | (22 << 5) | 20); // FMLA/FMLS V20.2D, V22.2D, V0.2D
+                    let acc_vop = if sl.rop == 4 {
+                        0x4ee0_d400u32
+                    } else {
+                        0x4e60_d400u32
+                    };
+                    self.emit(acc_vop | (2 << 16) | (5 << 5) | 5); // V5 +=/-= V2
+                    self.emit(acc_vop | (3 << 16) | (16 << 5) | 16); // V16 +=/-= V3
+                    self.emit(acc_vop | (19 << 16) | (17 << 5) | 17); // V17 +=/-= V19
+                    self.emit(acc_vop | (20 << 16) | (18 << 5) | 18); // V18 +=/-= V20
+                    self.emit(0xf100_054a); // SUBS X10, X10, #1
+                    let back = self.words.len();
+                    self.emit(enc_b_cond(back, vec_top, COND_NE));
+                    let skip_vec = self.words.len();
+                    self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
+                    // Tree reduce V5 + V16 + V17 + V18 -> D5, then combine into D4
+                    self.emit(0x4e70_d4a5); // FADD V5.2D, V5.2D, V16.2D
+                    self.emit(0x4e72_d631); // FADD V17.2D, V17.2D, V18.2D
+                    self.emit(0x4e71_d4a5); // FADD V5.2D, V5.2D, V17.2D
+                    self.emit(0x7e70_d8a5); // FADDP D5, V5.2D
+                    self.emit(0x1e65_2884); // FADD D4, D4, D5
                 } else {
-                    0x1e63_2884
-                }; // FSUB/FADD D4, D4, D3
+                    self.emit(0xd342_fd6a); // LSR X10, X11, #2
+                    self.emit(0x9240_056b); // AND X11, X11, #3
 
-                let j_skip_vec = self.emit(0);
-                let vec_top = self.words.len();
-                self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32 (y)
-                self.emit(0xacc1_1da6); // LDP Q6, Q7, [X13], #32 (x)
-                self.emit(0x6e60_dcc6); // FMUL V6.2D, V6.2D, V0.2D
-                self.emit(0x6e60_dce7); // FMUL V7.2D, V7.2D, V0.2D
-                if *is_sub {
-                    self.emit(0x4ee6_d442); // FSUB V2.2D, V2.2D, V6.2D
-                    self.emit(0x4ee7_d463); // FSUB V3.2D, V3.2D, V7.2D
-                } else {
-                    self.emit(0x4e66_d442); // FADD V2.2D, V2.2D, V6.2D
-                    self.emit(0x4e67_d463); // FADD V3.2D, V3.2D, V7.2D
+                    let acc_d3 = if sl.rop == 4 {
+                        0x1e63_3884
+                    } else {
+                        0x1e63_2884
+                    }; // FSUB/FADD D4, D4, D3
+
+                    let j_skip_vec = self.emit(0);
+                    let vec_top = self.words.len();
+                    self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32 (y)
+                    self.emit(0xacc1_1da6); // LDP Q6, Q7, [X13], #32 (x)
+                    self.emit(0x6e60_dcc6); // FMUL V6.2D, V6.2D, V0.2D
+                    self.emit(0x6e60_dce7); // FMUL V7.2D, V7.2D, V0.2D
+                    if *is_sub {
+                        self.emit(0x4ee6_d442); // FSUB V2.2D, V2.2D, V6.2D
+                        self.emit(0x4ee7_d463); // FSUB V3.2D, V3.2D, V7.2D
+                    } else {
+                        self.emit(0x4e66_d442); // FADD V2.2D, V2.2D, V6.2D
+                        self.emit(0x4e67_d463); // FADD V3.2D, V3.2D, V7.2D
+                    }
+                    self.emit(acc_d2); // acc +/-= lane 0
+                    self.emit(0x5e18_0442); // DUP D2, V2.D[1]
+                    self.emit(acc_d2); // acc +/-= lane 1
+                    self.emit(acc_d3); // acc +/-= lane 2
+                    self.emit(0x5e18_0463); // DUP D3, V3.D[1]
+                    self.emit(acc_d3); // acc +/-= lane 3
+                    self.emit(0xf100_054a); // SUBS X10, X10, #1
+                    let back = self.words.len();
+                    self.emit(enc_b_cond(back, vec_top, COND_NE));
+
+                    let skip_vec = self.words.len();
+                    self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
                 }
-                self.emit(acc_d2); // acc +/-= lane 0
-                self.emit(0x5e18_0442); // DUP D2, V2.D[1]
-                self.emit(acc_d2); // acc +/-= lane 1
-                self.emit(acc_d3); // acc +/-= lane 2
-                self.emit(0x5e18_0463); // DUP D3, V3.D[1]
-                self.emit(acc_d3); // acc +/-= lane 3
-                self.emit(0xf100_054a); // SUBS X10, X10, #1
-                let back = self.words.len();
-                self.emit(enc_b_cond(back, vec_top, COND_NE));
-
-                let skip_vec = self.words.len();
-                self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
 
                 // Scalar remainder tail (0..3 elements; D0 = scalar, D4 = running acc)
                 let j_skip_rem = self.emit(0);

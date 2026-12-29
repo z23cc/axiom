@@ -46,7 +46,18 @@ fn is_scalar_ssa_ty(ty: &SsaType) -> bool {
 fn is_scalar_or_vec_ssa_ty(ty: &SsaType, allow_jit_rt: bool) -> bool {
     is_scalar_ssa_ty(ty)
         || (allow_jit_rt
-            && matches!(ty, SsaType::Ptr(n) if n == "Vec" || n == "Vec<f64>" || n=="Map" || n=="Map<u64,u64>"))
+            && matches!(
+                ty,
+                SsaType::Ptr(n)
+                    if n == "Vec"
+                        || n == "Vec<f64>"
+                        || n == "StrBuf"
+                        || n == "str"
+                        || n == "Str"
+                        || n == "StrMap"
+                        || n == "Map"
+                        || n.starts_with("Map<")
+            ))
 }
 
 pub fn is_ssa_direct_x86_eligible(ssa: &SsaFn) -> bool {
@@ -68,6 +79,25 @@ pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bo
         return false;
     }
     let rpo = ssa.compute_rpo();
+    let mut ty_of: HashMap<ValueId, &SsaType> = HashMap::new();
+    for (_, t, id) in &ssa.params {
+        ty_of.insert(*id, t);
+    }
+    for &bid in &rpo {
+        let bb = &ssa.blocks[bid];
+        for phi in &bb.phis {
+            ty_of.insert(phi.id, &phi.ty);
+        }
+        for inst in &bb.insts {
+            ty_of.insert(inst.id, &inst.ty);
+        }
+    }
+    let is_vec64 = |vid: ValueId| {
+        matches!(
+            ty_of.get(&vid),
+            Some(SsaType::Ptr(n)) if n == "Vec" || n == "Vec<f64>"
+        )
+    };
     for &bid in &rpo {
         let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
@@ -91,17 +121,18 @@ pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bo
                 | SsaOp::Crc32Byte { .. } => {}
                 SsaOp::RuntimeCall { args, .. }
                     if allow_jit_rt
-                        && args.len() <= 3
+                        && args.len() <= 4
                         && inst.ty != SsaType::F64
-                        && args.iter().all(|(_, a)| {
-                            ssa.blocks.iter().all(|b| {
-                                b.phis.iter().all(|p| p.id != *a || p.ty != SsaType::F64)
-                                    && b.insts.iter().all(|i| i.id != *a || i.ty != SsaType::F64)
-                            })
-                        }) => {}
-                SsaOp::Call { args, .. } if args.len() <= 6 => {}
-                SsaOp::VecGet { .. } | SsaOp::VecSet { .. } | SsaOp::VecLen { .. }
-                    if allow_jit_rt => {}
+                        && args
+                            .iter()
+                            .all(|(_, a)| ty_of.get(a) != Some(&&SsaType::F64)) => {}
+                SsaOp::Call { args, .. }
+                    if args.len() <= 6
+                        && args.iter().all(|(m, _)| *m != crate::ast::ParamMode::Mut) => {}
+                SsaOp::VecGet { vec_val, .. }
+                | SsaOp::VecSet { vec_val, .. }
+                | SsaOp::VecLen { vec_val, .. }
+                    if allow_jit_rt && is_vec64(*vec_val) => {}
                 SsaOp::MethodCall {
                     receiver_val,
                     receiver_name,
@@ -109,15 +140,16 @@ pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bo
                     args,
                     ..
                 } if allow_jit_rt => match (
-                    receiver_val.is_some(),
+                    *receiver_val,
                     receiver_name.as_str(),
                     method.as_str(),
                     args.len(),
                 ) {
-                    (false, "Vec", "new" | "new_f64", 0)
-                    | (false, "Vec", "with_capacity" | "with_capacity_f64", 1)
-                    | (true, _, "push" | "push_unchecked" | "reserve" | "__set_len", 1)
-                    | (true, _, "pop" | "sum" | "__drop", 0) => {}
+                    (None, "Vec", "new" | "new_f64", 0)
+                    | (None, "Vec", "with_capacity" | "with_capacity_f64", 1) => {}
+                    (Some(rv), _, "push" | "push_unchecked" | "reserve" | "__set_len", 1)
+                    | (Some(rv), _, "pop" | "sum" | "__drop", 0)
+                        if is_vec64(rv) => {}
                     _ => return false,
                 },
                 _ => return false,

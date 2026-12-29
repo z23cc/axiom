@@ -159,6 +159,7 @@ impl EffectSpecializer {
                             tier: Tier::Shared,
                             reactive: false,
                             memo: false,
+                            fast_math: false,
                             is_priv: false,
                             origin_module: None,
                             name: helper_name.clone(),

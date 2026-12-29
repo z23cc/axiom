@@ -59,6 +59,7 @@ fn hash_without_body(f: &FnDef, h: &mut KeyHasher) {
         tier,
         reactive,
         memo,
+        fast_math,
         is_priv,
         origin_module,
         name,
@@ -75,7 +76,16 @@ fn hash_without_body(f: &FnDef, h: &mut KeyHasher) {
         body: _,
         span: _,
     } = f;
-    (tier, reactive, memo, is_priv, origin_module, name).hash(h);
+    (
+        tier,
+        reactive,
+        memo,
+        fast_math,
+        is_priv,
+        origin_module,
+        name,
+    )
+        .hash(h);
     (type_params, type_bounds, params, ret_ty, uses, fails).hash(h);
     (requires, ensures_bind, ensures, decreases).hash(h);
 }

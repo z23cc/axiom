@@ -642,6 +642,7 @@ fn check_items(m: &Module) -> CheckResult {
                     tier: Tier::Shared,
                     reactive: false,
                     memo: false,
+                    fast_math: false,
                     is_priv: false,
                     origin_module: Some(m.name.clone()),
                     name: format!("test::{}", t.name),

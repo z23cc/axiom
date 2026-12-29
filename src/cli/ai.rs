@@ -386,6 +386,49 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 }
             }
         }
+        "infer-specs" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let write_disk = args.iter().any(|a| a == "--write");
+            match crate::infer_specs::infer_specs_source(&src) {
+                Ok(rep) => {
+                    if write_disk && !rep.inferred.is_empty() {
+                        if let Err(e) = fs::write(path, &rep.annotated_source) {
+                            eprintln!("failed writing annotated file: {}", e);
+                            process::exit(1);
+                        }
+                    }
+                    if json_flag {
+                        println!("{}", crate::infer_specs::render_infer_specs_json(&rep));
+                    } else {
+                        println!(
+                            "=== Axiom Infer-Specs: {} Z3-proven clause(s) inferred | proven {}/{} -> {}/{} ===",
+                            rep.inferred.len(),
+                            rep.proven_before,
+                            rep.total_fns,
+                            rep.proven_after,
+                            rep.total_fns
+                        );
+                        for c in &rep.inferred {
+                            println!("  ✓ [fn {}] {} {{ {} }}", c.fn_name, c.kind, c.clause);
+                        }
+                        if !write_disk && !rep.inferred.is_empty() {
+                            println!("\n{}", rep.annotated_source);
+                            println!(
+                                "(pass `--write` to apply specs directly to {})",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("infer-specs error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
         "patch" => {
             let src = match fs::read_to_string(path) {
                 Ok(s) => s,

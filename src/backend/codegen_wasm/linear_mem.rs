@@ -154,12 +154,15 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_str_slice" | "axiom_str_replace" if args.len() == 3 => {
                         needs_heap = true;
                     }
-                    "axiom_vec_new" | "axiom_map_new" | "axiom_smap_new" if args.is_empty() => {
+                    "axiom_vec_new" | "axiom_map_new" | "axiom_smap_new" | "axiom_strbuf_new"
+                        if args.is_empty() =>
+                    {
                         needs_heap = true;
                     }
                     "axiom_vec_with_capacity"
                     | "axiom_map_with_capacity"
                     | "axiom_smap_with_capacity"
+                    | "axiom_strbuf_with_capacity"
                         if args.len() == 1 =>
                     {
                         needs_heap = true;
@@ -167,7 +170,15 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_vec_reserve" | "axiom_map_reserve" | "axiom_smap_reserve"
                         if args.len() == 2 => {}
                     "axiom_arena_enter" | "axiom_arena_exit" if args.is_empty() => {}
-                    "axiom_vec_push" if args.len() == 2 => {
+                    "axiom_vec_push"
+                    | "axiom_strbuf_push_str"
+                    | "axiom_strbuf_push_byte"
+                    | "axiom_strbuf_push_u64"
+                        if args.len() == 2 =>
+                    {
+                        needs_heap = true;
+                    }
+                    "axiom_strbuf_push_slice" if args.len() == 4 => {
                         needs_heap = true;
                     }
                     "axiom_map_set" | "axiom_smap_set" if args.len() == 3 => {
@@ -176,9 +187,19 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_map_get" | "axiom_map_has" | "axiom_map_remove" | "axiom_smap_get"
                     | "axiom_smap_has" | "axiom_smap_remove"
                         if args.len() == 2 => {}
-                    "axiom_vec_pop" | "axiom_vec_sum" | "axiom_vec_sum_f64" | "axiom_vec_len"
-                    | "axiom_vec_drop" | "axiom_map_len" | "axiom_smap_len" | "axiom_map_drop"
+                    "axiom_vec_pop"
+                    | "axiom_vec_sum"
+                    | "axiom_vec_sum_f64"
+                    | "axiom_vec_len"
+                    | "axiom_vec_drop"
+                    | "axiom_map_len"
+                    | "axiom_smap_len"
+                    | "axiom_map_drop"
                     | "axiom_smap_drop"
+                    | "axiom_strbuf_len"
+                    | "axiom_strbuf_clear"
+                    | "axiom_strbuf_as_str"
+                    | "axiom_strbuf_drop"
                         if args.len() == 1 => {}
                     _ => return None,
                 },

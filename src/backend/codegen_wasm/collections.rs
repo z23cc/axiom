@@ -7,9 +7,12 @@
 use super::{write_i64_sleb, write_u32_leb, WasmMemPool, VAL_I32, VAL_I64};
 use std::collections::BTreeMap;
 
+const VAL_V128: u8 = 0x7B;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum RtHelper {
     BumpAlloc,
+    VecSumSimd,
     StrAlloc,
     StrPtr,
     StrByteLen,
@@ -21,6 +24,13 @@ pub(super) enum RtHelper {
     StrReplace,
     StrEqSlice,
     StrSliceEq,
+    StrBufNew,
+    StrBufWithCap,
+    StrBufReserve,
+    StrBufPushByte,
+    StrBufPushStr,
+    StrBufPushSlice,
+    StrBufPushU64,
     MapNew,
     MapSet,
     MapGet,
@@ -36,6 +46,7 @@ impl RtHelper {
     pub(super) fn signature(self) -> (Vec<u8>, Vec<u8>) {
         match self {
             RtHelper::BumpAlloc => (vec![VAL_I32], vec![VAL_I32]),
+            RtHelper::VecSumSimd => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::StrAlloc => (vec![VAL_I32], vec![VAL_I64]),
             RtHelper::StrPtr | RtHelper::StrByteLen => (vec![VAL_I64], vec![VAL_I32]),
             RtHelper::StrEqI32 => (vec![VAL_I64, VAL_I64], vec![VAL_I32]),
@@ -49,6 +60,13 @@ impl RtHelper {
                 vec![VAL_I64, VAL_I64, VAL_I64, VAL_I64, VAL_I64],
                 vec![VAL_I32],
             ),
+            RtHelper::StrBufNew => (vec![], vec![VAL_I64]),
+            RtHelper::StrBufWithCap => (vec![VAL_I64], vec![VAL_I64]),
+            RtHelper::StrBufReserve => (vec![VAL_I32, VAL_I32], vec![]),
+            RtHelper::StrBufPushByte | RtHelper::StrBufPushStr | RtHelper::StrBufPushU64 => {
+                (vec![VAL_I64, VAL_I64], vec![])
+            }
+            RtHelper::StrBufPushSlice => (vec![VAL_I64, VAL_I64, VAL_I64, VAL_I64], vec![]),
             RtHelper::MapNew => (vec![], vec![VAL_I64]),
             RtHelper::MapSet | RtHelper::SMapSet => (vec![VAL_I64, VAL_I64, VAL_I64], vec![]),
             RtHelper::MapGet | RtHelper::SMapGet | RtHelper::SMapHas | RtHelper::SMapRemove => {
@@ -86,9 +104,21 @@ impl WasmRtHelpers {
             RtHelper::StrAlloc
             | RtHelper::StrTrim
             | RtHelper::StrReplace
+            | RtHelper::StrBufWithCap
+            | RtHelper::StrBufReserve
             | RtHelper::MapNew
             | RtHelper::MapSet => {
                 self.require(RtHelper::BumpAlloc, mem_pool);
+            }
+            RtHelper::StrBufNew => {
+                self.require(RtHelper::StrBufWithCap, mem_pool);
+            }
+            RtHelper::StrBufPushByte | RtHelper::StrBufPushStr | RtHelper::StrBufPushSlice => {
+                self.require(RtHelper::StrBufReserve, mem_pool);
+            }
+            RtHelper::StrBufPushU64 => {
+                self.require(RtHelper::StrBufReserve, mem_pool);
+                self.require(RtHelper::StrBufPushByte, mem_pool);
             }
             RtHelper::SMapSet => {
                 self.require(RtHelper::BumpAlloc, mem_pool);
@@ -99,7 +129,8 @@ impl WasmRtHelpers {
                 self.require(RtHelper::StrHashI32, mem_pool);
                 self.require(RtHelper::StrEqI32, mem_pool);
             }
-            RtHelper::StrPtr
+            RtHelper::VecSumSimd
+            | RtHelper::StrPtr
             | RtHelper::StrByteLen
             | RtHelper::StrEqI32
             | RtHelper::StrHashI32
@@ -145,6 +176,7 @@ impl WasmRtHelpers {
     fn emit_body(&self, helper: RtHelper) -> Vec<u8> {
         match helper {
             RtHelper::BumpAlloc => emit_bump_alloc(),
+            RtHelper::VecSumSimd => emit_vec_sum_simd(),
             RtHelper::StrAlloc => emit_str_alloc(self.idx(RtHelper::BumpAlloc)),
             RtHelper::StrPtr => emit_str_ptr(),
             RtHelper::StrByteLen => emit_str_byte_len(),
@@ -156,6 +188,16 @@ impl WasmRtHelpers {
             RtHelper::StrReplace => emit_str_replace(self.idx(RtHelper::BumpAlloc)),
             RtHelper::StrEqSlice => emit_str_eq_slice(),
             RtHelper::StrSliceEq => emit_str_slice_eq(),
+            RtHelper::StrBufNew => emit_strbuf_new(self.idx(RtHelper::StrBufWithCap)),
+            RtHelper::StrBufWithCap => emit_strbuf_with_cap(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::StrBufReserve => emit_strbuf_reserve(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::StrBufPushByte => emit_strbuf_push_byte(self.idx(RtHelper::StrBufReserve)),
+            RtHelper::StrBufPushStr => emit_strbuf_push_str(self.idx(RtHelper::StrBufReserve)),
+            RtHelper::StrBufPushSlice => emit_strbuf_push_slice(self.idx(RtHelper::StrBufReserve)),
+            RtHelper::StrBufPushU64 => emit_strbuf_push_u64(
+                self.idx(RtHelper::StrBufReserve),
+                self.idx(RtHelper::StrBufPushByte),
+            ),
             RtHelper::MapNew => emit_map_new(self.idx(RtHelper::BumpAlloc)),
             RtHelper::MapSet => emit_map_set(false, self.idx(RtHelper::BumpAlloc), 0, 0),
             RtHelper::SMapSet => emit_map_set(
@@ -375,8 +417,28 @@ impl WasmAsm {
     fn i64_mul(&mut self) {
         self.buf.push(0x7E);
     }
+    fn i64_div_u(&mut self) {
+        self.buf.push(0x80);
+    }
+    fn i64_rem_u(&mut self) {
+        self.buf.push(0x82);
+    }
     fn i64_shr_u(&mut self) {
         self.buf.push(0x88);
+    }
+    fn v128_const_zero(&mut self) {
+        self.buf
+            .extend_from_slice(&[0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    fn v128_load(&mut self, off: u32) {
+        self.buf.extend_from_slice(&[0xFD, 0x00, 0x03]);
+        write_u32_leb(&mut self.buf, off);
+    }
+    fn i64x2_add(&mut self) {
+        self.buf.extend_from_slice(&[0xFD, 0xCE, 0x01]);
+    }
+    fn i64x2_extract_lane(&mut self, lane: u8) {
+        self.buf.extend_from_slice(&[0xFD, 0x1D, lane]);
     }
 
     fn i32_wrap_i64(&mut self) {
@@ -1707,5 +1769,580 @@ fn emit_map_lookup(
     emit_const(&mut a, 0);
     a.finish(&[
         VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64, VAL_I64,
+    ])
+}
+
+/// WebAssembly SIMD128 (`v128`) 2-lane `i64x2.add` reduction for `Vec.sum` (`(vec: i64) -> i64`).
+fn emit_vec_sum_simd() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // param: 0=vec(i64)
+    // locals: 1=p(i32), 2=data(i32), 3=len(i32), 4=vec_end(i32), 5=i(i32), 6=acc_v(v128), 7=sum(i64)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.i32_eqz();
+    a.if_void();
+    a.i64_const(0);
+    a.ret();
+    a.end();
+
+    a.local_get(1);
+    a.i32_load(0);
+    a.local_set(2); // data
+    a.local_get(1);
+    a.i32_load(4);
+    a.local_tee(3); // len
+    a.i32_const(-2);
+    a.i32_and();
+    a.local_set(4); // vec_end = len & ~1
+
+    a.v128_const_zero();
+    a.local_set(6);
+    a.i32_const(0);
+    a.local_set(5);
+
+    a.block();
+    a.loop_();
+    a.local_get(5);
+    a.local_get(4);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(6);
+    a.local_get(2);
+    a.local_get(5);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.v128_load(0);
+    a.i64x2_add();
+    a.local_set(6);
+    a.local_get(5);
+    a.i32_const(2);
+    a.i32_add();
+    a.local_set(5);
+    a.br(0);
+    a.end();
+    a.end();
+
+    // Horizontal reduce: lane0 + lane1
+    a.local_get(6);
+    a.i64x2_extract_lane(0);
+    a.local_get(6);
+    a.i64x2_extract_lane(1);
+    a.i64_add();
+    a.local_set(7);
+
+    // Odd tail element if `i < len`
+    a.local_get(5);
+    a.local_get(3);
+    a.i32_lt_u();
+    a.if_void();
+    a.local_get(7);
+    a.local_get(2);
+    a.local_get(5);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.i64_load(0);
+    a.i64_add();
+    a.local_set(7);
+    a.end();
+
+    a.local_get(7);
+    a.finish(&[
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_V128, VAL_I64,
+    ])
+}
+
+/// `StrBuf.new() -> i64`: delegates to `StrBufWithCap(64)`.
+fn emit_strbuf_new(with_cap_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.i64_const(64);
+    a.call(with_cap_idx);
+    a.finish(&[])
+}
+
+/// `StrBuf.with_capacity(cap: i64) -> i64`:
+/// Header (16B): `[data_i32 (0), len_i32 (4), cap_i32 (8), pad (12)]`.
+/// `data` directly uses WASM `Str` layout `[len_i32 (0), bytes... (4..4+len), NUL]` so
+/// `as_str()` is O(1) zero-copy!
+fn emit_strbuf_with_cap(bump_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // param: 0=cap_i64(i64); locals: 1=cap(i32), 2=hdr(i32), 3=buf(i32)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.i32_const(64);
+    a.i32_lt_u();
+    a.if_void();
+    a.i32_const(64);
+    a.local_set(1);
+    a.end();
+
+    a.i32_const(16);
+    a.call(bump_idx);
+    a.local_set(2);
+    a.local_get(1);
+    a.i32_const(8);
+    a.i32_add();
+    a.call(bump_idx);
+    a.local_set(3);
+
+    a.local_get(2);
+    a.local_get(3);
+    a.i32_store(0); // hdr.data = buf
+    a.local_get(2);
+    a.i32_const(0);
+    a.i32_store(4); // hdr.len = 0
+    a.local_get(2);
+    a.local_get(1);
+    a.i32_store(8); // hdr.cap = cap
+    a.local_get(2);
+    a.i32_const(0);
+    a.i32_store(12);
+    a.local_get(3);
+    a.i32_const(0);
+    a.i32_store(0); // buf.str_len = 0
+    a.local_get(3);
+    a.i32_const(0);
+    a.i32_store8(4); // buf.bytes[0] = NUL
+
+    a.local_get(2);
+    a.i64_extend_i32_u();
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32])
+}
+
+/// `(sb: i32, need: i32) -> ()` ensures `sb.cap >= need`.
+fn emit_strbuf_reserve(bump_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=sb, 1=need
+    // locals: 2=cap, 3=ncap, 4=ndata, 5=odata, 6=len, 7=i
+    a.local_get(0);
+    a.i32_load(8);
+    a.local_tee(2);
+    a.local_get(1);
+    a.i32_ge_u();
+    a.if_void();
+    a.ret();
+    a.end();
+
+    a.local_get(2);
+    a.local_tee(3);
+    a.i32_const(64);
+    a.i32_lt_u();
+    a.if_void();
+    a.i32_const(64);
+    a.local_set(3);
+    a.end();
+
+    a.block();
+    a.loop_();
+    a.local_get(3);
+    a.local_get(1);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(3);
+    a.i32_const(1);
+    a.i32_shl();
+    a.local_set(3);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(3);
+    a.i32_const(8);
+    a.i32_add();
+    a.call(bump_idx);
+    a.local_set(4); // ndata
+    a.local_get(0);
+    a.i32_load(0);
+    a.local_set(5); // odata
+    a.local_get(0);
+    a.i32_load(4);
+    a.local_set(6); // len
+
+    a.i32_const(0);
+    a.local_set(7);
+    a.block();
+    a.loop_();
+    a.local_get(7);
+    a.local_get(6);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(4);
+    a.local_get(7);
+    a.i32_add();
+    a.local_get(5);
+    a.local_get(7);
+    a.i32_add();
+    a.i32_load8_u(4);
+    a.i32_store8(4);
+    a.local_get(7);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(7);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(4);
+    a.local_get(6);
+    a.i32_store(0);
+    a.local_get(4);
+    a.local_get(6);
+    a.i32_add();
+    a.i32_const(0);
+    a.i32_store8(4);
+
+    a.local_get(0);
+    a.local_get(4);
+    a.i32_store(0);
+    a.local_get(0);
+    a.local_get(3);
+    a.i32_store(8);
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32])
+}
+
+/// `(sb: i64, b: i64) -> ()`
+fn emit_strbuf_push_byte(reserve_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=sb_i64, 1=b_i64; locals: 2=sb, 3=len, 4=nlen, 5=data
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(2);
+    a.i32_eqz();
+    a.if_void();
+    a.ret();
+    a.end();
+
+    a.local_get(2);
+    a.i32_load(4);
+    a.local_tee(3);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(4);
+
+    a.local_get(2);
+    a.local_get(4);
+    a.call(reserve_idx);
+
+    a.local_get(2);
+    a.i32_load(0);
+    a.local_tee(5);
+    a.local_get(3);
+    a.i32_add();
+    a.local_get(1);
+    a.i32_wrap_i64();
+    a.i32_store8(4);
+
+    a.local_get(5);
+    a.local_get(4);
+    a.i32_add();
+    a.i32_const(0);
+    a.i32_store8(4);
+
+    a.local_get(2);
+    a.local_get(4);
+    a.i32_store(4);
+    a.local_get(5);
+    a.local_get(4);
+    a.i32_store(0);
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32])
+}
+
+/// `(sb: i64, s: i64) -> ()`
+fn emit_strbuf_push_str(reserve_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=sb_i64, 1=s_i64; locals: 2=sb, 3=sp, 4=slen, 5=len, 6=nlen, 7=data, 8=i
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(2);
+    a.i32_eqz();
+    a.if_void();
+    a.ret();
+    a.end();
+
+    a.local_get(1);
+    a.i32_wrap_i64();
+    a.local_tee(3);
+    a.i32_eqz();
+    a.if_void();
+    a.ret();
+    a.end();
+
+    a.local_get(3);
+    a.i32_load(0);
+    a.local_tee(4);
+    a.i32_eqz();
+    a.if_void();
+    a.ret();
+    a.end();
+
+    a.local_get(2);
+    a.i32_load(4);
+    a.local_tee(5);
+    a.local_get(4);
+    a.i32_add();
+    a.local_set(6);
+
+    a.local_get(2);
+    a.local_get(6);
+    a.call(reserve_idx);
+
+    a.local_get(2);
+    a.i32_load(0);
+    a.local_set(7);
+
+    a.i32_const(0);
+    a.local_set(8);
+    a.block();
+    a.loop_();
+    a.local_get(8);
+    a.local_get(4);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(7);
+    a.local_get(5);
+    a.i32_add();
+    a.local_get(8);
+    a.i32_add();
+    a.local_get(3);
+    a.local_get(8);
+    a.i32_add();
+    a.i32_load8_u(4);
+    a.i32_store8(4);
+    a.local_get(8);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(8);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(7);
+    a.local_get(6);
+    a.i32_add();
+    a.i32_const(0);
+    a.i32_store8(4);
+    a.local_get(2);
+    a.local_get(6);
+    a.i32_store(4);
+    a.local_get(7);
+    a.local_get(6);
+    a.i32_store(0);
+    a.finish(&[
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
+    ])
+}
+
+/// `(sb: i64, s: i64, start: i64, end: i64) -> ()`
+fn emit_strbuf_push_slice(reserve_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=sb_i64, 1=s_i64, 2=st_i64, 3=en_i64
+    // locals: 4=sb, 5=sp, 6=slen, 7=st, 8=en, 9=n, 10=len, 11=nlen, 12=data, 13=i
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(4);
+    a.i32_eqz();
+    a.if_void();
+    a.ret();
+    a.end();
+
+    a.local_get(1);
+    a.i32_wrap_i64();
+    a.local_tee(5);
+    a.i32_eqz();
+    a.if_void();
+    a.ret();
+    a.end();
+
+    a.local_get(5);
+    a.i32_load(0);
+    a.local_set(6); // slen
+    a.local_get(2);
+    a.i32_wrap_i64();
+    a.local_set(7); // st
+    a.local_get(3);
+    a.i32_wrap_i64();
+    a.local_tee(8); // en
+    a.local_get(6);
+    a.i32_gt_u();
+    a.if_void();
+    a.local_get(6);
+    a.local_set(8);
+    a.end();
+
+    a.local_get(8);
+    a.local_get(7);
+    a.i32_le_u();
+    a.if_void();
+    a.ret();
+    a.end();
+
+    a.local_get(8);
+    a.local_get(7);
+    a.i32_sub();
+    a.local_set(9); // n
+    a.local_get(4);
+    a.i32_load(4);
+    a.local_tee(10); // len
+    a.local_get(9);
+    a.i32_add();
+    a.local_set(11); // nlen
+
+    a.local_get(4);
+    a.local_get(11);
+    a.call(reserve_idx);
+
+    a.local_get(4);
+    a.i32_load(0);
+    a.local_set(12); // data
+
+    a.i32_const(0);
+    a.local_set(13);
+    a.block();
+    a.loop_();
+    a.local_get(13);
+    a.local_get(9);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(12);
+    a.local_get(10);
+    a.i32_add();
+    a.local_get(13);
+    a.i32_add();
+    a.local_get(5);
+    a.local_get(7);
+    a.i32_add();
+    a.local_get(13);
+    a.i32_add();
+    a.i32_load8_u(4);
+    a.i32_store8(4);
+    a.local_get(13);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(13);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(12);
+    a.local_get(11);
+    a.i32_add();
+    a.i32_const(0);
+    a.i32_store8(4);
+    a.local_get(4);
+    a.local_get(11);
+    a.i32_store(4);
+    a.local_get(12);
+    a.local_get(11);
+    a.i32_store(0);
+    a.finish(&[
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
+    ])
+}
+
+/// `(sb: i64, v: i64) -> ()` zero-temp decimal formatting directly into `StrBuf`.
+fn emit_strbuf_push_u64(reserve_idx: u32, push_byte_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=sb_i64, 1=v(i64)
+    // locals: 2=sb(i32), 3=tmp(i64), 4=d(i32), 5=len(i32), 6=nlen(i32), 7=data(i32), 8=pos(i32)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(2);
+    a.i32_eqz();
+    a.if_void();
+    a.ret();
+    a.end();
+
+    a.local_get(1);
+    a.i64_eqz();
+    a.if_void();
+    a.local_get(0);
+    a.i64_const(48);
+    a.call(push_byte_idx);
+    a.ret();
+    a.end();
+
+    // Pass 1: count digits
+    a.local_get(1);
+    a.local_set(3);
+    a.i32_const(0);
+    a.local_set(4);
+    a.loop_();
+    a.local_get(3);
+    a.i64_const(10);
+    a.i64_div_u();
+    a.local_set(3);
+    a.local_get(4);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(4);
+    a.local_get(3);
+    a.i64_const(0);
+    a.i64_ne();
+    a.br_if(0);
+    a.end();
+
+    a.local_get(2);
+    a.i32_load(4);
+    a.local_tee(5);
+    a.local_get(4);
+    a.i32_add();
+    a.local_set(6);
+
+    a.local_get(2);
+    a.local_get(6);
+    a.call(reserve_idx);
+
+    a.local_get(2);
+    a.i32_load(0);
+    a.local_set(7);
+    a.local_get(6);
+    a.i32_const(1);
+    a.i32_sub();
+    a.local_set(8);
+    a.local_get(1);
+    a.local_set(3);
+
+    // Pass 2: write digits back-to-front directly into buffer
+    a.loop_();
+    a.local_get(7);
+    a.local_get(8);
+    a.i32_add();
+    a.local_get(3);
+    a.i64_const(10);
+    a.i64_rem_u();
+    a.i32_wrap_i64();
+    a.i32_const(48);
+    a.i32_add();
+    a.i32_store8(4);
+    a.local_get(3);
+    a.i64_const(10);
+    a.i64_div_u();
+    a.local_set(3);
+    a.local_get(8);
+    a.i32_const(1);
+    a.i32_sub();
+    a.local_set(8);
+    a.local_get(3);
+    a.i64_const(0);
+    a.i64_ne();
+    a.br_if(0);
+    a.end();
+
+    a.local_get(7);
+    a.local_get(6);
+    a.i32_add();
+    a.i32_const(0);
+    a.i32_store8(4);
+    a.local_get(2);
+    a.local_get(6);
+    a.i32_store(4);
+    a.local_get(7);
+    a.local_get(6);
+    a.i32_store(0);
+    a.finish(&[
+        VAL_I32, VAL_I64, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
     ])
 }

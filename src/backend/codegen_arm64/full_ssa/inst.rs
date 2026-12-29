@@ -711,6 +711,69 @@ impl Arm64Emitter {
                 {
                     return Ok(());
                 }
+                if callee == "axiom_str_parse_u64_at" && args.len() == 2 {
+                    self.emit_load_val_word(layout, args[0].1, 0, 9);
+                    self.emit_load_val_word(layout, args[1].1, 0, 10);
+                    self.emit(0xd280_0000); // MOVZ X0, #0
+                    let j_null = self.emit(0);
+                    self.emit(0x8b0a_0129); // ADD X9, X9, X10
+                    let loop_top = self.words.len();
+                    self.emit(0x3840_152a); // LDRB W10, [X9], #1
+                    self.emit(0xd100_c14a); // SUB X10, X10, #48
+                    self.emit(0xf100_255f); // CMP X10, #9
+                    let j_done = self.emit(0);
+                    self.emit(0x8b00_080b); // ADD X11, X0, X0, LSL #2
+                    self.emit(0x8b0b_0540); // ADD X0, X10, X11, LSL #1
+                    let back = self.words.len();
+                    self.emit(enc_b(back, loop_top));
+                    let done = self.words.len();
+                    self.words[j_null] = enc_cbz(9, j_null, done);
+                    self.words[j_done] = enc_b_cond(j_done, done, COND_HI);
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                    return Ok(());
+                }
+                if callee == "axiom_strbuf_len" && args.len() == 1 {
+                    self.emit_load_val_word(layout, args[0].1, 0, 9);
+                    self.emit(0xd280_0000); // MOVZ X0, #0
+                    let j_null = self.emit(0);
+                    self.emit(0xf940_0520); // LDR X0, [X9, #8]
+                    let done = self.words.len();
+                    self.words[j_null] = enc_cbz(9, j_null, done);
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                    return Ok(());
+                }
+                if callee == "axiom_strbuf_push_byte"
+                    && args.len() == 2
+                    && (self.jit_mode || self.obj_mode)
+                {
+                    self.emit_load_val_word(layout, args[0].1, 0, 9);
+                    self.emit_load_val_word(layout, args[1].1, 0, 10);
+                    let j_null = self.emit(0);
+                    self.emit(0xf940_052b); // LDR X11, [X9, #8] (len)
+                    self.emit(0xf940_092c); // LDR X12, [X9, #16] (cap)
+                    self.emit(0x9100_056d); // ADD X13, X11, #1
+                    self.emit(0xeb0c_01bf); // CMP X13, X12
+                    let j_slow = self.emit(0);
+                    self.emit(0xf940_012c); // LDR X12, [X9, #0] (data)
+                    self.emit(0x8b0b_018c); // ADD X12, X12, X11
+                    self.emit(0x3900_018a); // STRB W10, [X12]
+                    self.emit(0x3900_059f); // STRB WZR, [X12, #1]
+                    self.emit(0xf900_052d); // STR X13, [X9, #8]
+                    let j_done = self.emit(0);
+                    let slow = self.words.len();
+                    self.words[j_slow] = enc_b_cond(j_slow, slow, COND_HS);
+                    self.emit_arm64_c_runtime_call(
+                        callee,
+                        &[args[0].1, args[1].1],
+                        layout,
+                        false,
+                        None,
+                    )?;
+                    let done = self.words.len();
+                    self.words[j_null] = enc_cbz(9, j_null, done);
+                    self.words[j_done] = enc_b(j_done, done);
+                    return Ok(());
+                }
                 let arg_ids: Vec<ValueId> = args.iter().map(|(_, v)| *v).collect();
                 let is_i8_bool = inst.ty == SsaType::Bool;
                 self.emit_arm64_c_runtime_call(callee, &arg_ids, layout, is_i8_bool, None)?;

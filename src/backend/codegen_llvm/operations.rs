@@ -13,12 +13,22 @@ impl LlvmCodegen {
             let out = self.tmp();
             return match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    let instr = match op {
-                        BinOp::Add => "fadd contract",
-                        BinOp::Sub => "fsub contract",
-                        BinOp::Mul => "fmul contract",
-                        BinOp::Div => "fdiv",
-                        _ => "frem",
+                    let instr = if self.current_fn_fast_math {
+                        match op {
+                            BinOp::Add => "fadd fast",
+                            BinOp::Sub => "fsub fast",
+                            BinOp::Mul => "fmul fast",
+                            BinOp::Div => "fdiv fast",
+                            _ => "frem",
+                        }
+                    } else {
+                        match op {
+                            BinOp::Add => "fadd contract",
+                            BinOp::Sub => "fsub contract",
+                            BinOp::Mul => "fmul contract",
+                            BinOp::Div => "fdiv",
+                            _ => "frem",
+                        }
                     };
                     ir.push_str(&format!(
                         "  {} = {} double {}, {}\n",
@@ -226,10 +236,11 @@ impl LlvmCodegen {
         let is_u64 = matches!(ty, TypeExpr::U64 | TypeExpr::Key(_));
         let out = self.tmp();
         if matches!(ty, TypeExpr::F64) {
-            let instr = if op == AssignOp::AddAssign {
-                "fadd contract"
-            } else {
-                "fsub contract"
+            let instr = match (op == AssignOp::AddAssign, self.current_fn_fast_math) {
+                (true, true) => "fadd fast",
+                (false, true) => "fsub fast",
+                (true, false) => "fadd contract",
+                (false, false) => "fsub contract",
             };
             ir.push_str(&format!("  {} = {} double {}, {}\n", out, instr, lhs, rhs));
             return out;

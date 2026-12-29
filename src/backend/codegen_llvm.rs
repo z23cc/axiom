@@ -108,6 +108,7 @@ pub fn emit_llvm_ir_with_debug(
         elided_checks: 0,
         guarded_checks: 0,
         current_fn_proven: false,
+        current_fn_fast_math: false,
         ssa_opt_stats: OptStats::default(),
         debug_info: debug_source.is_some(),
         dbg_next_md: 11,
@@ -877,6 +878,7 @@ struct LlvmCodegen {
     elided_checks: usize,
     guarded_checks: usize,
     current_fn_proven: bool,
+    current_fn_fast_math: bool,
     ssa_opt_stats: OptStats,
     debug_info: bool,
     dbg_next_md: usize,
@@ -1106,6 +1108,7 @@ impl LlvmCodegen {
         lowering: &crate::ssa::SsaLowering<'_>,
     ) -> Result<String, String> {
         self.current_fn_proven = self.proven_fns.contains(&f.name);
+        self.current_fn_fast_math = f.fast_math;
 
         let ret_ty = self.llvm_ty(&f.ret_ty);
         let mut param_sigs = Vec::new();

@@ -172,6 +172,9 @@ fn format_fn(f: &FnDef, include_body: bool) -> String {
     if f.memo {
         out.push_str("@memo ");
     }
+    if f.fast_math {
+        out.push_str("@fast_math ");
+    }
     if f.reactive {
         out.push_str("reactive ");
     }

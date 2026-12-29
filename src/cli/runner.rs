@@ -223,6 +223,7 @@ fn try_run_test_jit(
         tier: crate::ast::Tier::Shared,
         reactive: false,
         memo: false,
+        fast_math: false,
         name: "main".into(),
         type_params: Vec::new(),
         type_bounds: Vec::new(),

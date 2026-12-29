@@ -519,6 +519,7 @@ fn try_simulate_fn_jit(
         tier: Tier::Shared,
         reactive: false,
         memo: false,
+        fast_math: false,
         name: "main".into(),
         type_params: Vec::new(),
         type_bounds: Vec::new(),

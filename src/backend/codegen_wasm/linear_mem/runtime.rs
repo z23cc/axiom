@@ -511,70 +511,11 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x0B); // end if
         }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_sum" => {
+            // Hardware WASM SIMD128 (`v128.load` + `i64x2.add` 2-lane vector sum + odd tail)
             get(&args[0].1, code)?;
-            code.push(0xA7);
-            code.push(0x22);
-            write_u32_leb(code, sc.aux);
-            code.push(0x28); // data
-            code.push(0x02);
-            write_u32_leb(code, 0);
-            code.push(0x21);
-            write_u32_leb(code, sc.ptr);
-            code.push(0x20);
-            write_u32_leb(code, sc.aux);
-            code.push(0x28); // len
-            code.push(0x02);
-            write_u32_leb(code, 4);
-            code.push(0x21);
-            write_u32_leb(code, sc.len);
-            code.push(0x42);
-            write_i64_sleb(code, 0);
-            code.push(0x21);
-            write_u32_leb(code, sc.i64a);
-            code.push(0x41);
-            write_i64_sleb(code, 0);
-            code.push(0x21);
-            write_u32_leb(code, sc.idx);
-            code.push(0x02);
-            code.push(0x40);
-            code.push(0x03);
-            code.push(0x40);
-            code.push(0x20);
-            write_u32_leb(code, sc.idx);
-            code.push(0x20);
-            write_u32_leb(code, sc.len);
-            code.push(0x4F); // i32.ge_u
-            code.push(0x0D);
-            write_u32_leb(code, 1);
-            code.push(0x20);
-            write_u32_leb(code, sc.i64a);
-            code.push(0x20);
-            write_u32_leb(code, sc.ptr);
-            code.push(0x20);
-            write_u32_leb(code, sc.idx);
-            code.push(0x41);
-            write_i64_sleb(code, 3);
-            code.push(0x74);
-            code.push(0x6A);
-            code.push(0x29); // i64.load
-            code.push(0x03);
-            write_u32_leb(code, 0);
-            code.push(0x7C); // i64.add
-            code.push(0x21);
-            write_u32_leb(code, sc.i64a);
-            code.push(0x20);
-            write_u32_leb(code, sc.idx);
-            code.push(0x41);
-            write_i64_sleb(code, 1);
-            code.push(0x6A);
-            code.push(0x21);
-            write_u32_leb(code, sc.idx);
-            code.push(0x0C);
-            write_u32_leb(code, 0);
-            code.push(0x0B);
-            code.push(0x0B);
-            code.push(0x20);
-            write_u32_leb(code, sc.i64a);
+            let helper_idx = rt_helpers.require(RtHelper::VecSumSimd, mem_pool);
+            code.push(0x10);
+            write_u32_leb(code, helper_idx);
         }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_sum_f64" => {
             get(&args[0].1, code)?;
@@ -927,6 +868,7 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_vec_drop"
                     | "axiom_map_drop"
                     | "axiom_smap_drop"
+                    | "axiom_strbuf_drop"
                     | "axiom_vec_reserve"
                     | "axiom_map_reserve"
                     | "axiom_smap_reserve"
@@ -936,6 +878,89 @@ pub(super) fn emit_wasm_runtime_call(
         {
             // Linear-memory bump arena: drop/reserve/arena markers are zero-cost no-ops.
             has_result = false;
+        }
+        SsaOp::RuntimeCall { callee, args } if callee == "axiom_strbuf_len" => {
+            get(&args[0].1, code)?;
+            code.push(0xA7);
+            code.push(0x28); // i32.load offset=4 (len)
+            code.push(0x02);
+            write_u32_leb(code, 4);
+            code.push(0xAD); // i64.extend_i32_u
+        }
+        SsaOp::RuntimeCall { callee, args } if callee == "axiom_strbuf_as_str" => {
+            // O(1) zero-copy: `sb.data` already has WASM `Str` `[len_i32, bytes..., NUL]` layout!
+            get(&args[0].1, code)?;
+            code.push(0xA7);
+            code.push(0x28); // i32.load offset=0 (data)
+            code.push(0x02);
+            write_u32_leb(code, 0);
+            code.push(0xAD); // i64.extend_i32_u
+        }
+        SsaOp::RuntimeCall { callee, args } if callee == "axiom_strbuf_clear" => {
+            get(&args[0].1, code)?;
+            code.push(0xA7);
+            code.push(0x22);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x41);
+            write_i64_sleb(code, 0);
+            code.push(0x36); // sb.len = 0
+            code.push(0x02);
+            write_u32_leb(code, 4);
+            code.push(0x20);
+            write_u32_leb(code, sc.ptr);
+            code.push(0x28); // data
+            code.push(0x02);
+            write_u32_leb(code, 0);
+            code.push(0x22);
+            write_u32_leb(code, sc.aux);
+            code.push(0x41);
+            write_i64_sleb(code, 0);
+            code.push(0x36); // data.str_len = 0
+            code.push(0x02);
+            write_u32_leb(code, 0);
+            code.push(0x20);
+            write_u32_leb(code, sc.aux);
+            code.push(0x41);
+            write_i64_sleb(code, 0);
+            code.push(0x3A); // data.bytes[0] = NUL
+            code.push(0x00);
+            write_u32_leb(code, 4);
+            has_result = false;
+        }
+        SsaOp::RuntimeCall { callee, args }
+            if matches!(
+                callee.as_str(),
+                "axiom_strbuf_new"
+                    | "axiom_strbuf_with_capacity"
+                    | "axiom_strbuf_push_str"
+                    | "axiom_strbuf_push_byte"
+                    | "axiom_strbuf_push_u64"
+                    | "axiom_strbuf_push_slice"
+            ) =>
+        {
+            for (_, av) in args {
+                get(av, code)?;
+                match full_ssa_wasm_val_ty(val_tys.get(av)?)? {
+                    VAL_F64 => code.push(0xBD),
+                    VAL_I32 => code.push(0xAD),
+                    _ => {}
+                }
+            }
+            let (helper, void_ret) = match callee.as_str() {
+                "axiom_strbuf_new" => (RtHelper::StrBufNew, false),
+                "axiom_strbuf_with_capacity" => (RtHelper::StrBufWithCap, false),
+                "axiom_strbuf_push_str" => (RtHelper::StrBufPushStr, true),
+                "axiom_strbuf_push_byte" => (RtHelper::StrBufPushByte, true),
+                "axiom_strbuf_push_u64" => (RtHelper::StrBufPushU64, true),
+                "axiom_strbuf_push_slice" => (RtHelper::StrBufPushSlice, true),
+                _ => unreachable!(),
+            };
+            let helper_idx = rt_helpers.require(helper, mem_pool);
+            code.push(0x10);
+            write_u32_leb(code, helper_idx);
+            if void_ret {
+                has_result = false;
+            }
         }
         SsaOp::RuntimeCall { callee, .. }
             if matches!(

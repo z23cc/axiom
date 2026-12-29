@@ -95,6 +95,7 @@ impl Parser {
     pub(super) fn parse_item(&mut self) -> Result<Item, ParseError> {
         let mut tier = Tier::Shared;
         let mut memo = false;
+        let mut fast_math = false;
         while let TokenKind::AtIdent(name) = self.peek().kind.clone() {
             let span = self.bump().span;
             match name.as_str() {
@@ -103,6 +104,7 @@ impl Parser {
                 "edge" => tier = Tier::Edge,
                 "gpu" => tier = Tier::Gpu,
                 "memo" => memo = true,
+                "fast_math" => fast_math = true,
                 _ => {
                     return Err(ParseError {
                         message: format!("unknown annotation '@{}'", name),
@@ -166,7 +168,7 @@ impl Parser {
                         span: self.peek().span,
                     });
                 }
-                Ok(Item::Fn(self.parse_fn(tier, reactive, memo)?))
+                Ok(Item::Fn(self.parse_fn(tier, reactive, memo, fast_math)?))
             }
             _ => Err(ParseError {
                 message: format!(
@@ -366,6 +368,7 @@ impl Parser {
                 tier: Tier::Shared,
                 reactive: false,
                 memo: false,
+                fast_math: false,
                 is_priv,
                 origin_module: None,
                 name: mname,
@@ -614,6 +617,7 @@ impl Parser {
         tier: Tier,
         reactive: bool,
         memo: bool,
+        fast_math: bool,
     ) -> Result<FnDef, ParseError> {
         let span = self.expect(&TokenKind::Fn, "'fn'")?.span;
         let (name, _) = self.expect_ident("function name")?;
@@ -714,6 +718,7 @@ impl Parser {
             tier,
             reactive,
             memo,
+            fast_math,
             is_priv: false,
             origin_module: None,
             name,

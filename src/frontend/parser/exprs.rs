@@ -573,6 +573,10 @@ impl Parser {
                         span: tok.span,
                     });
                 }
+                // Map literal: `Map { k0: v0, ... }` or `Map<K, V> { k0: v0, ... }`
+                if (name == "Map" || name.starts_with("Map<")) && self.check(&TokenKind::LBrace) {
+                    return self.parse_map_lit(name, tok.span);
+                }
                 // Struct literal: CapitalizedIdent { field: val, ... } or Pair<u64, f64> { ... }
                 if self.check(&TokenKind::LBrace) && is_upper_head && self.looks_like_struct_lit() {
                     let fields = self.parse_struct_field_inits()?;
@@ -597,6 +601,124 @@ impl Parser {
             (&self.peek_n(1).kind, &self.peek_n(2).kind),
             (TokenKind::RBrace, _) | (TokenKind::Ident(_), TokenKind::Colon)
         )
+    }
+
+    pub(super) fn parse_map_lit(
+        &mut self,
+        raw_name: String,
+        span: Span,
+    ) -> Result<Expr, ParseError> {
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut entries: Vec<(Expr, Expr)> = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let k = self.parse_expr()?;
+            self.expect(&TokenKind::Colon, "':'")?;
+            let v = self.parse_expr()?;
+            entries.push((k, v));
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+
+        let map_ty = if raw_name.starts_with("Map<") {
+            raw_name
+        } else if let Some((k0, v0)) = entries.first() {
+            let kt = match k0 {
+                Expr::StrLit(_, _) | Expr::FormatStr { .. } => "str",
+                Expr::BoolLit(_, _) => "bool",
+                Expr::Unary {
+                    op: UnaryOp::Neg, ..
+                } => "i64",
+                _ => "u64",
+            };
+            let vt = match v0 {
+                Expr::FloatLit(_, _) => "f64",
+                Expr::StrLit(_, _) | Expr::FormatStr { .. } => "str",
+                Expr::BoolLit(_, _) => "bool",
+                Expr::Unary {
+                    op: UnaryOp::Neg, ..
+                } => "i64",
+                _ => "u64",
+            };
+            if kt == "u64" && vt == "u64" {
+                "Map".to_string()
+            } else {
+                format!("Map<{kt},{vt}>")
+            }
+        } else {
+            "Map".to_string()
+        };
+
+        if entries.is_empty() {
+            return Ok(Expr::MethodCall {
+                receiver: map_ty,
+                method: "new".into(),
+                args: Vec::new(),
+                span,
+            });
+        }
+
+        let tmp = format!("__map_lit_{}", span.start);
+        let mut stmts = Vec::with_capacity(1 + entries.len());
+        stmts.push(Stmt::Let {
+            mutable: true,
+            name: tmp.clone(),
+            ty: Some(TypeExpr::Named(map_ty.clone())),
+            value: Expr::MethodCall {
+                receiver: map_ty.clone(),
+                method: "with_capacity".into(),
+                args: vec![CallArg {
+                    mode: ParamMode::Read,
+                    expr: Expr::IntLit(entries.len() as i128, span),
+                    span,
+                }],
+                span,
+            },
+            span,
+        });
+        for (k, v) in entries {
+            let esp = k.span();
+            stmts.push(Stmt::ExprStmt {
+                expr: Expr::MethodCall {
+                    receiver: tmp.clone(),
+                    method: "set".into(),
+                    args: vec![
+                        CallArg {
+                            mode: ParamMode::Read,
+                            expr: k,
+                            span: esp,
+                        },
+                        CallArg {
+                            mode: ParamMode::Read,
+                            expr: v,
+                            span: esp,
+                        },
+                    ],
+                    span: esp,
+                },
+                span: esp,
+            });
+        }
+        Ok(Expr::IfExpr {
+            cond: Box::new(Expr::BoolLit(true, span)),
+            then_blk: Block {
+                stmts,
+                tail: Some(Box::new(Expr::Var(tmp, span))),
+                span,
+            },
+            else_blk: Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(Expr::MethodCall {
+                    receiver: map_ty,
+                    method: "new".into(),
+                    args: Vec::new(),
+                    span,
+                })),
+                span,
+            },
+            span,
+        })
     }
 
     pub(super) fn parse_handle(&mut self) -> Result<Expr, ParseError> {

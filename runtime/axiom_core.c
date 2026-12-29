@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #endif
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -329,7 +330,7 @@ uint64_t axiom_str_contains(const char* haystack, const char* needle) {
 const char* axiom_str_concat(const char* a, const char* b) {
     size_t la = a ? strlen(a) : 0;
     size_t lb = b ? strlen(b) : 0;
-    char* out = ax_alloc_str_buf(la + lb);
+    char* out = ax_alloc_str_buf(la + lb + 1);
     if (!out) return "";
     if (la > 0) memcpy(out, a, la);
     if (lb > 0) memcpy(out + la, b, lb);
@@ -2290,9 +2291,9 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
 #include <sched.h>
 #include <stdatomic.h>
 
-// Lock-free Vyukov MPMC ring buffer fast-path (1024 slots, zero mutex on common send/recv)
-// with unbounded mutex-backed overflow deque when >1024 unread items accumulate.
-#define AX_CHAN_RING 1024u
+// Lock-free Vyukov MPMC ring buffer fast-path (4096 slots, 128B cache-line isolated cursors)
+// with unbounded mutex-backed overflow deque when >4096 unread items accumulate.
+#define AX_CHAN_RING 4096u
 #define AX_CHAN_MASK (AX_CHAN_RING - 1u)
 
 typedef struct {
@@ -2302,9 +2303,9 @@ typedef struct {
 
 typedef struct {
     AxChanCell ring[AX_CHAN_RING];
-    _Atomic uint64_t enq_pos;
-    _Atomic uint64_t deq_pos;
-    _Atomic int32_t waiters;
+    _Alignas(128) _Atomic uint64_t enq_pos;
+    _Alignas(128) _Atomic uint64_t deq_pos;
+    _Alignas(128) _Atomic int32_t waiters;
     _Atomic uint64_t overflow_cnt;
     uint64_t* ov_buf;
     uint64_t ov_head;
@@ -2405,16 +2406,19 @@ static int ax_chan_try_deq_ring(AxChannel* ch, uint64_t* out) {
 void axiom_chan_send(void* cp, uint64_t val) {
     AxChannel* ch = (AxChannel*)cp;
     if (!ch) return;
-    if (ax_chan_try_enq_ring(ch, val)) {
-        atomic_thread_fence(memory_order_seq_cst);
-        if (atomic_load_explicit(&ch->waiters, memory_order_relaxed) > 0) {
-            pthread_mutex_lock(&ch->mu);
-            pthread_cond_signal(&ch->cv);
-            pthread_mutex_unlock(&ch->mu);
+    for (int spin = 0; spin < 8; spin++) {
+        if (ax_chan_try_enq_ring(ch, val)) {
+            atomic_thread_fence(memory_order_seq_cst);
+            if (atomic_load_explicit(&ch->waiters, memory_order_relaxed) > 0) {
+                pthread_mutex_lock(&ch->mu);
+                pthread_cond_signal(&ch->cv);
+                pthread_mutex_unlock(&ch->mu);
+            }
+            return;
         }
-        return;
+        ax_cpu_relax();
     }
-    // Unbounded overflow fallback when >1024 items are queued simultaneously
+    // Unbounded overflow fallback when >4096 items are queued simultaneously
     pthread_mutex_lock(&ch->mu);
     if (ch->ov_count == ch->ov_cap) {
         uint64_t nc = ch->ov_cap ? ch->ov_cap * 2 : 64;
@@ -2432,7 +2436,9 @@ void axiom_chan_send(void* cp, uint64_t val) {
     ch->ov_tail = (ch->ov_tail + 1) % ch->ov_cap;
     ch->ov_count++;
     atomic_fetch_add_explicit(&ch->overflow_cnt, 1, memory_order_release);
-    pthread_cond_signal(&ch->cv);
+    if (atomic_load_explicit(&ch->waiters, memory_order_relaxed) > 0) {
+        pthread_cond_signal(&ch->cv);
+    }
     pthread_mutex_unlock(&ch->mu);
 }
 
@@ -2894,6 +2900,31 @@ static inline void ax_ws_wake_all(void) {
     pthread_mutex_unlock(&g_ws_pool.wake_mu);
 }
 
+#ifdef __APPLE__
+typedef struct {
+    axiom_par_chunk_fn fn;
+    void* ctx;
+    AxMemScope* scope;
+    uint64_t start;
+    uint64_t end;
+    uint64_t chunk_sz;
+} AxGcdParForCtx;
+
+static void ax_gcd_parfor_cb(void* raw, size_t idx) {
+    AxGcdParForCtx* p = (AxGcdParForCtx*)raw;
+    AxMemScope* prev = g_ax_mem_scope;
+    g_ax_mem_scope = p->scope;
+    uint64_t lo = p->start + (uint64_t)idx * p->chunk_sz;
+    uint64_t hi = lo + p->chunk_sz;
+    if (hi > p->end) hi = p->end;
+    if (lo < hi) {
+        p->fn(lo, hi, p->ctx);
+        atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
+    }
+    g_ax_mem_scope = prev;
+}
+#endif
+
 void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx) {
     if (fn == NULL || start >= end) return;
     uint64_t total = end - start;
@@ -2901,6 +2932,29 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
         fn(start, end, ctx);
         return;
     }
+#ifdef __APPLE__
+    static int s_gcd_ncpu = 0;
+    int w = s_gcd_ncpu;
+    if (w == 0) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        w = (ncpu >= 2) ? (int)ncpu : 2;
+        if (w > AX_WS_MAX_WORKERS) w = AX_WS_MAX_WORKERS;
+        s_gcd_ncpu = w;
+    }
+    uint64_t target_chunks = total >= 4000000ULL ? (uint64_t)w * 2ULL : (uint64_t)w;
+    uint64_t max_chunks = total / 64ULL;
+    if (max_chunks < 2) max_chunks = 2;
+    uint64_t nchunks = target_chunks < max_chunks ? target_chunks : max_chunks;
+    uint64_t chunk_sz = (total + nchunks - 1) / nchunks;
+    uint64_t actual = (total + chunk_sz - 1) / chunk_sz;
+    if (actual <= 1) {
+        fn(start, end, ctx);
+        return;
+    }
+    AxGcdParForCtx pctx = { fn, ctx, g_ax_mem_scope, start, end, chunk_sz };
+    dispatch_apply_f((size_t)actual, DISPATCH_APPLY_AUTO, &pctx, ax_gcd_parfor_cb);
+    return;
+#else
     ax_ws_ensure_init();
     int w = g_ws_pool.num_workers;
     // Match worker count for sub-millisecond loops (low dispatch overhead), 2x over-subscribe for huge loops.
@@ -2948,6 +3002,7 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
             ax_cpu_relax();
         }
     }
+#endif
 }
 
 void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs) {
@@ -2982,13 +3037,64 @@ void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs
     }
 }
 
+#ifdef __APPLE__
+typedef struct {
+    axiom_par_task_fn fn;
+    void* ctx;
+    AxMemScope* scope;
+    uint64_t inline_words[4];
+    int use_inline;
+} AxGcdSpawnCtx;
+
+static void ax_gcd_spawn_cb(void* raw) {
+    AxGcdSpawnCtx* g = (AxGcdSpawnCtx*)raw;
+    AxMemScope* prev = g_ax_mem_scope;
+    g_ax_mem_scope = g->scope;
+    if (g->fn) {
+        if (g->use_inline) {
+            g->fn((void*)g->inline_words);
+        } else {
+            g->fn(g->ctx);
+        }
+    }
+    g_ax_mem_scope = prev;
+    atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
+    AxMemScope* scope = g->scope;
+    free(g);
+    if (scope) {
+        if (__atomic_sub_fetch(&scope->active_spawns, 1, __ATOMIC_SEQ_CST) == 0) {
+            if (__atomic_load_n(&scope->join_waiters, __ATOMIC_SEQ_CST) > 0) {
+                pthread_mutex_lock(&scope->spawn_mu);
+                pthread_cond_broadcast(&scope->spawn_cv);
+                pthread_mutex_unlock(&scope->spawn_mu);
+            }
+        }
+    }
+}
+#endif
+
 void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
     if (!fn) return;
-    ax_ws_ensure_init();
     AxMemScope* scope = ax_cur_mem_scope();
     if (scope) {
         __atomic_add_fetch(&scope->active_spawns, 1, __ATOMIC_SEQ_CST);
     }
+#ifdef __APPLE__
+    AxGcdSpawnCtx* g = (AxGcdSpawnCtx*)malloc(sizeof(AxGcdSpawnCtx));
+    if (g) {
+        g->fn = fn;
+        g->ctx = ctx;
+        g->scope = scope;
+        g->use_inline = 0;
+        dispatch_async_f(
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+            g,
+            ax_gcd_spawn_cb
+        );
+        return;
+    }
+#endif
+    ax_ws_ensure_init();
     AxWsTask t = { fn, NULL, 0, 0, ctx, scope, NULL, {0, 0, 0, 0}, 0 };
     int target = tl_ws_wid >= 0 ? tl_ws_wid : (int)(atomic_fetch_add_explicit(&g_ws_pool.rr_cursor, 1, memory_order_relaxed) % (uint64_t)g_ws_pool.num_workers);
     ax_ws_submit_task(t, target);
@@ -2997,11 +3103,30 @@ void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
 
 void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) {
     if (!fn) return;
-    ax_ws_ensure_init();
     AxMemScope* scope = ax_cur_mem_scope();
     if (scope) {
         __atomic_add_fetch(&scope->active_spawns, 1, __ATOMIC_SEQ_CST);
     }
+#ifdef __APPLE__
+    AxGcdSpawnCtx* g = (AxGcdSpawnCtx*)malloc(sizeof(AxGcdSpawnCtx));
+    if (g) {
+        g->fn = fn;
+        g->ctx = NULL;
+        g->scope = scope;
+        g->inline_words[0] = w0;
+        g->inline_words[1] = w1;
+        g->inline_words[2] = w2;
+        g->inline_words[3] = w3;
+        g->use_inline = 1;
+        dispatch_async_f(
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+            g,
+            ax_gcd_spawn_cb
+        );
+        return;
+    }
+#endif
+    ax_ws_ensure_init();
     AxWsTask t = { fn, NULL, 0, 0, NULL, scope, NULL, {w0, w1, w2, w3}, 1 };
     int target = tl_ws_wid >= 0 ? tl_ws_wid : (int)(atomic_fetch_add_explicit(&g_ws_pool.rr_cursor, 1, memory_order_relaxed) % (uint64_t)g_ws_pool.num_workers);
     ax_ws_submit_task(t, target);
@@ -3011,6 +3136,28 @@ void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uin
 void axiom_spawn_wait_all(void) {
     AxMemScope* scope = ax_cur_mem_scope();
     if (!scope) return;
+#ifdef __APPLE__
+    for (;;) {
+        if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) break;
+        int done = 0;
+        for (int s = 0; s < 128; s++) {
+            if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) {
+                done = 1;
+                break;
+            }
+            ax_cpu_relax();
+        }
+        if (done) break;
+        pthread_mutex_lock(&scope->spawn_mu);
+        __atomic_add_fetch(&scope->join_waiters, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&scope->active_spawns, __ATOMIC_SEQ_CST) > 0) {
+            pthread_cond_wait(&scope->spawn_cv, &scope->spawn_mu);
+        }
+        __atomic_sub_fetch(&scope->join_waiters, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&scope->spawn_mu);
+    }
+    return;
+#else
     AxWsTask work;
     for (;;) {
         if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) break;
@@ -3042,6 +3189,7 @@ void axiom_spawn_wait_all(void) {
         __atomic_sub_fetch(&scope->join_waiters, 1, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&scope->spawn_mu);
     }
+#endif
 }
 
 uint64_t axiom_ws_pool_workers(void) {

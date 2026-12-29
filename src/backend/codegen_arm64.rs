@@ -469,6 +469,7 @@ struct Arm64Emitter {
     reg_cache: crate::backend::layout::FullSsaRegCache,
     ssa_opt_stats: OptStats,
     proven_fns: BTreeSet<String>,
+    current_fn_fast_math: bool,
 }
 
 impl Arm64Emitter {
@@ -517,6 +518,7 @@ impl Arm64Emitter {
             ]),
             ssa_opt_stats: OptStats::default(),
             proven_fns: BTreeSet::new(),
+            current_fn_fast_math: false,
         })
     }
 
@@ -761,6 +763,7 @@ impl Arm64Emitter {
             ]),
             ssa_opt_stats: OptStats::default(),
             proven_fns: BTreeSet::new(),
+            current_fn_fast_math: false,
         }
     }
 
@@ -1063,6 +1066,7 @@ impl Arm64Emitter {
     ) -> Result<(), String> {
         let f_off = self.words.len();
         let is_proven = self.proven_fns.contains(&f.name);
+        self.current_fn_fast_math = f.fast_math;
 
         // Fast-path BEFORE `lower_full`: when `f` has no memo, no self-recursion, and no SIMD
         // reduction candidate, try SSA-Direct immediately (including `--fast` `obj_mode`!).
@@ -1142,19 +1146,26 @@ impl Arm64Emitter {
             && (!self.jit_mode || !ssa_uses_jit_trampoline(&full_ssa))
             && extra_workers.is_empty();
 
-        // Fast-path for SIMD-candidate functions that turned out not to vectorize
+        // Fast-path for SIMD-candidate or promoted Full-SSA functions (`break`/`continue` loops, etc.)
+        // that turned out not to vectorize: try `SSA-Direct` directly on promoted `full_ssa` first,
+        // falling back to `for_codegen_with_proof` when not yet tried.
         let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode).is_empty();
-        let direct_ssa = if !tried_direct
-            && memo_idx.is_none()
+        let can_try_direct = memo_idx.is_none()
             && !ssa_is_self_recursive(&full_ssa)
             && !has_simd
-            && extra_workers.is_empty()
-        {
-            lowering.for_codegen_with_proof(f, is_proven)
+            && extra_workers.is_empty();
+        let direct_candidate: Option<SsaFn> = if can_try_direct {
+            if is_direct_eligible(&full_ssa, self.jit_mode || self.obj_mode) {
+                Some(full_ssa.clone())
+            } else if !tried_direct {
+                lowering.for_codegen_with_proof(f, is_proven)
+            } else {
+                None
+            }
         } else {
             None
         };
-        let direct_in_one_mode = direct_ssa
+        let direct_in_one_mode = direct_candidate
             .as_ref()
             .is_some_and(|s| is_direct_eligible(s, true) != is_direct_eligible(s, false));
         let cache_mode = if ssa_is_mode_dependent(&full_ssa) || direct_in_one_mode {
@@ -1162,7 +1173,7 @@ impl Arm64Emitter {
         } else {
             Mode::Shared
         };
-        if let Some(ssa_fn) = direct_ssa {
+        if let Some(ssa_fn) = direct_candidate {
             self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
             let ssa_code_opt = if self.obj_mode {
                 emit_ssa_fn_arm64_obj(&ssa_fn)
@@ -1575,10 +1586,10 @@ pub fn compile_to_arm64_fast_linked(
     emitter.finalize_code()?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
-    let needs_metal = emitter
-        .obj_ext_calls
-        .iter()
-        .any(|(_, s)| s.starts_with("axiom_gpu_") || s.starts_with("axiom_tensor_"));
+    let needs_metal = emitter.obj_ext_calls.iter().any(|(_, s)| {
+        let bare = s.trim_start_matches('_');
+        bare.starts_with("axiom_gpu_") || bare.starts_with("axiom_tensor_")
+    });
     let obj = crate::backend::native_obj::emit_arm64_macho_object(
         &emitter.words,
         "_main",
