@@ -14,7 +14,7 @@ use crate::durable_sqlite::SqliteStore;
 use crate::incremental::IncrementalDb;
 use crate::runtime::Interpreter;
 use crate::server;
-use crate::sim::simulate_module_with_mode;
+use crate::sim::simulate_with_replay;
 use crate::smt::VerifyStatus;
 use crate::tier_split::{split_fullstack, write_split_bundle};
 use crate::workspace::load_workspace;
@@ -680,10 +680,14 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let seeds = flag_val(args, "--seeds")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(300);
-            let fixed_seed = flag_val(args, "--seed").map(|s| parse_seed(&s));
+            let replay = flag_val(args, "--seed");
             let jit_flag = args.iter().any(|a| a == "--jit");
             let ws = build_input(path);
-            let reps = simulate_module_with_mode(&ws.merged, seeds, fixed_seed, jit_flag);
+            let reps = simulate_with_replay(&ws.merged, seeds, replay.as_deref(), jit_flag)
+                .unwrap_or_else(|e| {
+                    eprintln!("sim error: {e}");
+                    process::exit(1)
+                });
             if json_flag {
                 println!("{}", acp::render_sim_json(&reps));
             } else {
@@ -706,22 +710,19 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             let dup_pct = flag_val(args, "--dup-pct")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(20);
-            let fixed_seed = flag_val(args, "--seed").map(|s| {
-                let c = s
-                    .strip_prefix("sim://cluster:")
-                    .or_else(|| s.strip_prefix("sim://"))
-                    .unwrap_or(&s);
-                parse_seed(c)
-            });
+            let replay = flag_val(args, "--seed");
             let ws = build_input(path);
             let cfg = ChaosConfig {
                 num_nodes,
                 seeds,
                 drop_pct,
                 dup_pct,
-                fixed_seed,
+                fixed_seed: None,
             };
-            match simulate_cluster(&ws.merged, cfg) {
+            match cfg
+                .with_replay(replay.as_deref())
+                .and_then(|cfg| simulate_cluster(&ws.merged, cfg))
+            {
                 Ok(rep) => {
                     if json_flag {
                         println!("{}", render_cluster_sim_json(&rep));

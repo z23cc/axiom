@@ -11,6 +11,7 @@ use crate::verify::effects::root_var;
 use crate::z3_pool;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod checked;
 mod closed_form;
 mod const_prop;
 mod gpu_fusion;
@@ -18,7 +19,7 @@ mod matrix_pow;
 mod u64_scope;
 use closed_form::{bin, try_synthesize_closed_form_loop};
 use const_prop::{count_self_calls_in_block, propagate_copies_and_constants};
-use gpu_fusion::{keeps_int_type, optimize_block};
+use gpu_fusion::optimize_block;
 use matrix_pow::{try_synthesize_fib_matrix_fast_pow, try_synthesize_linear_recurrence_fast_pow};
 use u64_scope::{u64_fns, U64Scope};
 
@@ -98,18 +99,15 @@ struct EGraph {
     classes: BTreeMap<EId, Vec<ENode>>,
     memo: HashMap<ENode, EId>,
     worklist: Vec<EId>,
-    /// Every variable is `u64`, so shifts and masks may replace `*`, `/` and `%`.
-    unsigned: bool,
 }
 
 impl EGraph {
-    fn new(unsigned: bool) -> Self {
+    fn new() -> Self {
         EGraph {
             parent: Vec::new(),
             classes: BTreeMap::new(),
             memo: HashMap::new(),
             worklist: Vec::new(),
-            unsigned,
         }
     }
 
@@ -210,6 +208,21 @@ impl EGraph {
         })
     }
 
+    /// Checked multiplication traps when the shift would discard high bits.
+    /// Avoid generating the unsafe candidate in the common unbounded case.
+    fn fits_before_shift(&self, id: EId, shift: u32) -> bool {
+        let bound = (u64::MAX >> shift) as i128;
+        self.classes[&id].iter().any(|node| match *node {
+            ENode::Const(n) => n <= bound,
+            ENode::BitAnd(a, b) => [a, b]
+                .iter()
+                .any(|&x| self.const_val(x).is_some_and(|k| k <= bound)),
+            ENode::Shr(_, n) => self.const_val(n).is_some_and(|v| v & 63 >= shift as i128),
+            ENode::Mod(_, n) => self.const_val(n).is_some_and(|v| v > 0 && v - 1 <= bound),
+            _ => false,
+        })
+    }
+
     /// Run bounded equality saturation until fixed point (or 8 iterations / 256 classes cap).
     fn saturate(&mut self) {
         for _iter in 0..8 {
@@ -228,7 +241,9 @@ impl EGraph {
                         ENode::Add(a, b) => {
                             // Constant folding
                             if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                                if let Some(s) = ca.checked_add(cb) {
+                                if let Some(s) =
+                                    ca.checked_add(cb).filter(|&v| v <= u64::MAX as i128)
+                                {
                                     merges.push((*cid, ENode::Const(s)));
                                 }
                             }
@@ -247,7 +262,10 @@ impl EGraph {
                                     for an in anodes {
                                         if let ENode::Add(x, y) = an {
                                             if let Some(c1) = self.const_val(y) {
-                                                if let Some(s) = c1.checked_add(c2) {
+                                                if let Some(s) = c1
+                                                    .checked_add(c2)
+                                                    .filter(|&v| v <= u64::MAX as i128)
+                                                {
                                                     let cs = self.add(ENode::Const(s));
                                                     merges.push((*cid, ENode::Add(x, cs)));
                                                 }
@@ -276,7 +294,9 @@ impl EGraph {
                                     .collect();
                                 for (ax, ay) in &a_muls {
                                     for (bx, by) in &b_muls {
-                                        if ax == bx {
+                                        // An arbitrary k may be zero, in which case a+b
+                                        // could overflow even though both products are zero.
+                                        if ax == bx && self.const_val(*ax).is_some_and(|k| k > 0) {
                                             let sum = self.add(ENode::Add(*ay, *by));
                                             merges.push((*cid, ENode::Mul(*ax, sum)));
                                         }
@@ -301,7 +321,9 @@ impl EGraph {
                         }
                         ENode::Mul(a, b) => {
                             if let (Some(ca), Some(cb)) = (self.const_val(a), self.const_val(b)) {
-                                if let Some(p) = ca.checked_mul(cb) {
+                                if let Some(p) =
+                                    ca.checked_mul(cb).filter(|&v| v <= u64::MAX as i128)
+                                {
                                     merges.push((*cid, ENode::Const(p)));
                                 }
                             }
@@ -316,10 +338,10 @@ impl EGraph {
                             }
                             merges.push((*cid, ENode::Mul(b, a)));
                             // Strength reduction: x * 2^k => x << k (6 cycles -> 1 cycle!)
-                            if let Some(c) = self.const_val(b).filter(|_| self.unsigned) {
+                            if let Some(c) = self.const_val(b) {
                                 if c > 1 && (c & (c - 1)) == 0 {
                                     let shift = c.trailing_zeros() as i128;
-                                    if shift <= 60 {
+                                    if shift <= 63 && self.fits_before_shift(a, shift as u32) {
                                         let cs = self.add(ENode::Const(shift));
                                         merges.push((*cid, ENode::Shl(a, cs)));
                                     }
@@ -331,7 +353,10 @@ impl EGraph {
                                     for an in anodes {
                                         if let ENode::Mul(x, y) = an {
                                             if let Some(c1) = self.const_val(y) {
-                                                if let Some(p) = c1.checked_mul(c2) {
+                                                if let Some(p) = c1
+                                                    .checked_mul(c2)
+                                                    .filter(|&v| v <= u64::MAX as i128)
+                                                {
                                                     let cp = self.add(ENode::Const(p));
                                                     merges.push((*cid, ENode::Mul(x, cp)));
                                                 }
@@ -356,7 +381,7 @@ impl EGraph {
                                 merges.push((*cid, ENode::Const(0)));
                             }
                             // Strength reduction: x / 2^k => x >> k (24 cycles -> 1 cycle!)
-                            if let Some(c) = self.const_val(b).filter(|_| self.unsigned) {
+                            if let Some(c) = self.const_val(b) {
                                 if c > 1 && (c & (c - 1)) == 0 {
                                     let shift = c.trailing_zeros() as i128;
                                     if shift <= 60 {
@@ -376,7 +401,7 @@ impl EGraph {
                                 merges.push((*cid, ENode::Const(0)));
                             }
                             // Strength reduction: x % 2^k => x & (2^k - 1) (24 cycles -> 1 cycle!)
-                            if let Some(c) = self.const_val(b).filter(|_| self.unsigned) {
+                            if let Some(c) = self.const_val(b) {
                                 if c > 1 && (c & (c - 1)) == 0 && c <= (1i128 << 60) {
                                     let mask = self.add(ENode::Const(c - 1));
                                     merges.push((*cid, ENode::BitAnd(a, mask)));
@@ -568,7 +593,7 @@ fn expr_cost(e: &Expr) -> usize {
 
 fn lower_to_egraph(e: &Expr, eg: &mut EGraph) -> Option<EId> {
     match e {
-        Expr::IntLit(v, _) => Some(eg.add(ENode::Const(*v))),
+        Expr::IntLit(v, _) if u64::try_from(*v).is_ok() => Some(eg.add(ENode::Const(*v))),
         Expr::Var(s, _) => Some(eg.add(ENode::Var(s.clone()))),
         Expr::Binary { op, lhs, rhs, .. } => {
             let a = lower_to_egraph(lhs, eg)?;
@@ -601,12 +626,17 @@ fn expr_node_count(e: &Expr) -> usize {
 }
 
 /// Optimize a pure arithmetic expression over `u64` variables using E-Graph equality saturation,
-/// validated for mathematical equivalence via Z3 Translation Validation.
+/// validating both the result bits and first arithmetic fault with Z3.
 pub fn optimize_expr_egraph(expr: &Expr) -> Option<(Expr, usize, usize)> {
     optimize_int_expr(expr, true)
 }
 
 fn optimize_int_expr(expr: &Expr, unsigned: bool) -> Option<(Expr, usize, usize)> {
+    // Scope information only proves u64. Other leaves can be i64, mixed
+    // signed/unsigned or floating point; applying u64 laws to them is unsound.
+    if !unsigned {
+        return None;
+    }
     // Only run on compound arithmetic expressions within combinatorial saturation budget
     let Expr::Binary { op, lhs, rhs, .. } = expr else {
         return None;
@@ -631,42 +661,12 @@ fn optimize_int_expr(expr: &Expr, unsigned: bool) -> Option<(Expr, usize, usize)
         return None;
     }
     let before = expr_cost(expr);
-    let mut eg = EGraph::new(unsigned);
+    let mut eg = EGraph::new();
     let root = lower_to_egraph(expr, &mut eg)?;
     eg.saturate();
     let (best_expr, after) = eg.extract(root, expr.span());
-    let better = after < before
-        && (unsigned || keeps_int_type(expr, &best_expr))
-        && verify_expr_equiv_z3(expr, &best_expr, unsigned);
+    let better = after < before && checked::equivalent(expr, &best_expr);
     better.then_some((best_expr, before, after))
-}
-
-/// Self-Verifying Compiler: Z3 Translation Validation proving `orig == opt` for all inputs!
-fn verify_expr_equiv_z3(orig: &Expr, opt: &Expr, unsigned: bool) -> bool {
-    let mut vars = BTreeSet::new();
-    collect_expr_vars(orig, &mut vars);
-    collect_expr_vars(opt, &mut vars);
-    let Some(s1) = expr_to_smt(orig) else {
-        return false;
-    };
-    let Some(s2) = expr_to_smt(opt) else {
-        return false;
-    };
-    let mut script = String::from("(set-option :rlimit 1000000)\n");
-    for v in &vars {
-        script.push_str(&format!("(declare-const {} Int)\n", v));
-        if unsigned {
-            script.push_str(&format!("(assert (>= {} 0))\n", v));
-        }
-    }
-    let mut divisors = Vec::new();
-    collect_divisors(orig, &mut divisors);
-    collect_divisors(opt, &mut divisors);
-    for d in divisors {
-        script.push_str(&format!("(assert (not (= {} 0)))\n", d));
-    }
-    script.push_str(&format!("(assert (not (= {} {})))\n(check-sat)\n", s1, s2));
-    run_z3_unsat(&script)
 }
 
 /// Z3 Translation Validation for GPU kernel fusion:
@@ -706,76 +706,6 @@ fn smt_real(v: i128) -> String {
         format!("(- {}.0)", v.unsigned_abs())
     } else {
         format!("{}.0", v)
-    }
-}
-
-fn collect_expr_vars(e: &Expr, out: &mut BTreeSet<String>) {
-    match e {
-        Expr::Var(s, _) => {
-            out.insert(s.clone());
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_vars(lhs, out);
-            collect_expr_vars(rhs, out);
-        }
-        _ => {}
-    }
-}
-
-fn collect_divisors(e: &Expr, out: &mut Vec<String>) {
-    if let Expr::Binary { op, lhs, rhs, .. } = e {
-        collect_divisors(lhs, out);
-        collect_divisors(rhs, out);
-        if matches!(op, BinOp::Div | BinOp::Mod) {
-            if let Some(rs) = expr_to_smt(rhs) {
-                out.push(rs);
-            }
-        }
-    }
-}
-
-fn expr_to_smt(e: &Expr) -> Option<String> {
-    match e {
-        Expr::IntLit(v, _) => Some(smt_int(*v)),
-        Expr::Var(s, _) => Some(s.clone()),
-        Expr::Binary { op, lhs, rhs, .. } => {
-            let l = expr_to_smt(lhs)?;
-            if *op == BinOp::Shl {
-                if let Expr::IntLit(k, _) = rhs.as_ref() {
-                    if (0..=60).contains(k) {
-                        return Some(format!("(* {} {})", l, 1u64 << (*k as u32)));
-                    }
-                }
-                return None;
-            }
-            if *op == BinOp::Shr {
-                if let Expr::IntLit(k, _) = rhs.as_ref() {
-                    if (0..=60).contains(k) {
-                        return Some(format!("(div {} {})", l, 1u64 << (*k as u32)));
-                    }
-                }
-                return None;
-            }
-            if *op == BinOp::BitAnd {
-                if let Expr::IntLit(mask, _) = rhs.as_ref() {
-                    if *mask > 0 && (*mask & (*mask + 1)) == 0 {
-                        return Some(format!("(mod {} {})", l, *mask + 1));
-                    }
-                }
-                return None;
-            }
-            let r = expr_to_smt(rhs)?;
-            let sym = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Div => "div",
-                BinOp::Mod => "mod",
-                _ => return None,
-            };
-            Some(format!("({} {} {})", sym, l, r))
-        }
-        _ => None,
     }
 }
 

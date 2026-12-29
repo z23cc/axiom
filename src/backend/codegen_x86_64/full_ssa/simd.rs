@@ -206,6 +206,8 @@ impl X86Emitter {
                     }
                 }
 
+                // On the nonempty path the source loop exits with i == end.
+                self.emit_store_rbp_neg_rax(iv_off);
                 // R10 = (end - start) >> 2, R9 = (end - start) & 3
                 self.emit(&[0x48, 0x29, 0xc8]); // SUB RAX, RCX
                 self.emit(&[0x49, 0x89, 0xc2]); // MOV R10, RAX
@@ -218,6 +220,16 @@ impl X86Emitter {
                 self.emit(&[0x4c, 0x8b, 0x18]); // MOV R11, [RAX]
                 self.emit(&[0x4d, 0x8d, 0x1c, 0xcb]); // LEA R11, [R11 + RCX*8]
 
+                if sl.checked_arithmetic {
+                    self.emit_mov_rr(7, 11); // RDI = data at start
+                    self.emit(&[0x4b, 0x8d, 0x34, 0x91]); // RSI = R9 + R10*4
+                    self.emit_load_rbp_neg_argreg(layout.alloca_offs[&sl.acc_slot], 2);
+                    self.emit(&[0xb9, u8::from(sl.rop == 1), 0, 0, 0]);
+                    self.emit_x86_ext_rt_call("axiom_checked_reduce")?;
+                    self.emit_store_rbp_neg_rax(layout.alloca_offs[&sl.acc_slot]);
+                    self.patch_rel32(j_done, self.code.len());
+                    return Ok(());
+                }
                 self.emit(&[0x66, 0x0f, 0xef, 0xe4]); // PXOR XMM4, XMM4
                 self.emit(&[0x66, 0x0f, 0xef, 0xed]); // PXOR XMM5, XMM5
                 self.emit(&[0x4d, 0x85, 0xd2]); // TEST R10, R10
@@ -401,6 +413,14 @@ impl X86Emitter {
                 self.emit(&[0x4c, 0x8b, 0x00]); // MOV R8, [RAX]
                 self.emit(&[0x4d, 0x8d, 0x04, 0xc8]); // LEA R8, [R8 + RCX*8]
 
+                if sl.checked_arithmetic {
+                    self.emit_mov_rr(2, 8); // RDX = dst
+                    self.emit(&[0x4b, 0x8d, 0x0c, 0x91]); // RCX = R9 + R10*4
+                    self.emit(&[0x41, 0xb8, u8::from(*op == VecSimdOp::Sub), 0, 0, 0]);
+                    self.emit_x86_ext_rt_call("axiom_checked_map")?;
+                    self.patch_rel32(j_done, self.code.len());
+                    return Ok(());
+                }
                 self.emit(&[0x4d, 0x85, 0xd2]); // TEST R10, R10
                 self.emit(&[0x0f, 0x84]); // JZ skip_vec
                 let j_skip_vec = self.code.len();

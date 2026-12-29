@@ -1,0 +1,241 @@
+mod support;
+use serde_json::Value;
+
+fn run(source: &str, args: &[&str]) -> Value {
+    let (out, _) = support::cli(source, args, 2);
+    serde_json::from_str(&out).unwrap()
+}
+
+const IDENTITY: &str = r#"module replay_case
+fn ident(x: u64) -> u64 ensures |r| { r < 25 } { x }
+"#;
+
+#[test]
+fn interpreter_replays_the_input_bucket_including_legacy_seeds() {
+    let batch = run(IDENTITY, &["sim", "--seeds", "2", "--json"]);
+    let first = &batch["tier2_simulations"][0]["failure"];
+    for seed in [
+        first["replay_seed"].as_str().unwrap(),
+        "sim://0x9e3783c97f4a7c16",
+    ] {
+        let fixed = run(IDENTITY, &["sim", "--seed", seed, "--json"]);
+        assert_eq!(&fixed["tier2_simulations"][0]["failure"], first);
+    }
+    assert_eq!(first["original_inputs"]["x"], "105");
+    assert_eq!(first["shrunk_inputs"]["x"], "25");
+}
+
+#[test]
+fn shrink_does_not_replace_a_postcondition_failure_with_division_by_zero() {
+    let source = r#"module shrink
+fn check(x: u64) -> u64 ensures |r| { x < 25 } { 100 / x }
+"#;
+    let report = run(source, &["sim", "--seeds", "2", "--json"]);
+    let fail = &report["tier2_simulations"][0]["failure"];
+    assert!(fail["fault"].as_str().unwrap().contains("ensures"));
+    assert_eq!(fail["shrunk_inputs"]["x"], "25");
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn native_replay_recreates_the_rng_stream_and_the_violated_clause() {
+    for (effects, body) in [("", "x"), ("uses { Rand }", "let v = Rand.next_u64(); x")] {
+        let source = format!(
+            r#"module jit_case
+fn ident(x: u64) -> u64 {effects} ensures |r| {{ r == x, r != 733 }} {{ {body} }}
+"#
+        );
+        let batch = run(&source, &["sim", "--seeds", "23", "--jit", "--json"]);
+        let report = &batch["tier2_simulations"][0];
+        assert_eq!(report["seeds_tested"], 19);
+        assert_eq!(report["valid_cases_run"], 19);
+        let first = &report["failure"];
+        assert_eq!(first["original_inputs"]["x"], "733");
+        assert!(first["fault"].as_str().unwrap().contains("733"));
+        let seed = first["replay_seed"].as_str().unwrap();
+        let fixed = run(&source, &["sim", "--seed", seed, "--json"]);
+        assert_eq!(&fixed["tier2_simulations"][0]["failure"], first);
+    }
+}
+
+const CAUSAL: &str = r#"module causal
+fn on_init(node: u64, n: u64) uses { Net } {
+    if node == 0 { Net.send(1, 1, 100, 1001); }
+}
+fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64) uses { Net } {
+    if kind == 1 { Net.send(2, 2, 100, 1002); }
+    if kind == 2 { let bad = 1 / (payload - 100); }
+}
+fn node_metric(node: u64) -> u64 { 0 }
+"#;
+
+#[test]
+fn cluster_cannot_shrink_away_the_send_that_enabled_a_delivery() {
+    let report = run(
+        CAUSAL,
+        &[
+            "cluster-sim",
+            "--seeds",
+            "1",
+            "--nodes",
+            "4",
+            "--drop-pct",
+            "0",
+            "--dup-pct",
+            "0",
+            "--json",
+        ],
+    );
+    let fail = &report["failure"];
+    assert_eq!(fail["original_steps"], 2);
+    assert_eq!(fail["shrunk_steps"].as_array().unwrap().len(), 2);
+    assert!(fail["shrunk_steps"][0].as_str().unwrap().contains("1001"));
+    let seed = fail["replay_seed"].as_str().unwrap();
+    let fixed = run(CAUSAL, &["cluster-sim", "--seed", seed, "--json"]);
+    assert_eq!(fixed, report);
+}
+
+#[test]
+fn legacy_cluster_seed_preserves_duplicate_delivery() {
+    let report = run(
+        include_str!("../examples/distributed_buggy.ax"),
+        &[
+            "cluster-sim",
+            "--seed",
+            "sim://cluster:0xf1bc8ed17853e0a9",
+            "--json",
+        ],
+    );
+    let steps = report["failure"]["shrunk_steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert!(steps[0].as_str().unwrap().contains("DUPLICATE"));
+}
+
+#[test]
+fn cluster_shrink_keeps_the_faulting_state_transition() {
+    // Both messages are in flight at initialization. Omitting the first one
+    // changes the second failure from division by zero to underflow.
+    let source = r#"module state
+table Status { value: u64, }
+fn on_init(node: u64, n: u64) uses { Net, Status } {
+    let key = Status.insert(0);
+    if node == 0 {
+        Net.send(1, 1, 100, 1001);
+        Net.send(1, 2, 100, 1002);
+    }
+}
+fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64) uses { Status } {
+    if kind == 1 { Status[0].value += 1; }
+    if kind == 2 {
+        if Status[0].value == 0 { let underflow = 0 - payload; }
+        let bad = 1 / (payload - 100);
+    }
+}
+fn node_metric(node: u64) -> u64 { 0 }
+"#;
+    let report = run(
+        source,
+        &[
+            "cluster-sim",
+            "--seeds",
+            "1",
+            "--drop-pct",
+            "0",
+            "--dup-pct",
+            "0",
+            "--json",
+        ],
+    );
+    assert!(report["failure"]["fault"]
+        .as_str()
+        .unwrap()
+        .contains("div_by_zero"));
+    assert_eq!(
+        report["failure"]["shrunk_steps"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn mcp_simulation_tools_accept_the_reported_uri() {
+    use axiom::acp::{handle_mcp_message, McpState};
+    use serde_json::json;
+
+    let mut state = McpState::default();
+    let mut rpc = |method: &str, params: Value| -> Value {
+        let msg = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let response = handle_mcp_message(&mut state, &msg.to_string()).unwrap();
+        serde_json::from_str(&response).unwrap()
+    };
+    let list = rpc("tools/list", json!({}));
+    for (name, source, field) in [
+        ("axiom_sim", IDENTITY, "/tier2_simulations/0/failure"),
+        ("axiom_cluster_sim", CAUSAL, "/failure"),
+    ] {
+        let schema = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        assert_eq!(
+            schema["inputSchema"]["properties"]["seed"]["type"],
+            "string"
+        );
+        let mut call = |args: Value| -> Value {
+            let resp = rpc("tools/call", json!({"name":name,"arguments":args}));
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let batch = call(json!({"source":source,"seeds":2,"nodes":4,"drop_pct":0,"dup_pct":0}));
+        let fail = batch.pointer(field).unwrap();
+        let replay = call(json!({"source":source,"seed":fail["replay_seed"].as_str().unwrap()}));
+        assert_eq!(replay.pointer(field).unwrap(), fail);
+        if name == "axiom_cluster_sim" {
+            assert_eq!(replay["nodes"], 4);
+        }
+    }
+}
+
+#[test]
+fn malformed_replay_is_an_error_instead_of_a_different_simulation() {
+    for seed in [
+        "sim://not-a-seed",
+        "sim://0x1/jit/0/ident",
+        "sim://0x1/jit/3/missing",
+    ] {
+        let (_, err) = support::cli(IDENTITY, &["sim", "--seed", seed, "--json"], 1);
+        assert!(err.contains("sim error"), "{err}");
+    }
+    let (_, err) = support::cli(
+        CAUSAL,
+        &[
+            "cluster-sim",
+            "--seed",
+            "sim://cluster:0x1234/2/0",
+            "--json",
+        ],
+        1,
+    );
+    assert!(err.contains("cluster-sim error"), "{err}");
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn native_replay_generates_negative_signed_inputs() {
+    let source = r#"module signed_replay
+fn ident(x: i64) -> i64 ensures |r| { r != -53 } { x }
+"#;
+    let batch = run(source, &["sim", "--seeds", "19", "--jit", "--json"]);
+    let failure = &batch["tier2_simulations"][0]["failure"];
+    assert_eq!(failure["original_inputs"]["x"], "-53");
+    let seed = failure["replay_seed"].as_str().unwrap();
+    assert!(seed.contains("/jit/"));
+    let fixed = run(source, &["sim", "--seed", seed, "--json"]);
+    assert_eq!(&fixed["tier2_simulations"][0]["failure"], failure);
+}

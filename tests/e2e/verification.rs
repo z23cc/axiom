@@ -236,7 +236,7 @@ table T { v: u64 }
 fn f(k: u64, a: u64, b: u64) -> u64 uses { T } {
     T.add_all(v, 10);
     T.map_gpu(v, 2, 5);
-    (k * a) + (k * b)
+    (2 * a) + (2 * b)
 }
 "#;
     let mut m = parse_module(src).unwrap();

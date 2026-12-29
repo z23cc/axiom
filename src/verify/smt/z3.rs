@@ -8,6 +8,61 @@ pub(super) enum Z3Outcome {
     Unknown(String),
 }
 
+/// Declare only the symbols used by a query, in dependency order.
+fn declare_terms<'a>(
+    script: &mut String,
+    symbols: &'a Symbols,
+    terms: impl IntoIterator<Item = &'a String>,
+) {
+    for i in symbols.reached_by(terms) {
+        let Symbol {
+            name, sort, term, ..
+        } = &symbols.list[i];
+        script.push_str(&match term {
+            Some(term) => format!("(define-fun {name} () {sort} {term})\n"),
+            None => format!("(declare-const {name} {sort})\n"),
+        });
+    }
+}
+
+/// The entry assumptions need a witness. Keep this query independent of the
+/// body so candidate postconditions can reuse the same solver cache entry.
+pub(super) fn check_preconditions(
+    symbols: &Symbols,
+    assumptions: &[String],
+) -> Result<(), (VerifyStatus, String)> {
+    let mut script = String::from("(set-option :rlimit 5000000)\n");
+    declare_terms(&mut script, symbols, assumptions);
+    for a in assumptions {
+        script.push_str(&format!("(assert {a})\n"));
+    }
+    script.push_str("(check-sat)\n");
+    classify_preconditions(z3_pool::query_z3(&script, None))
+}
+
+fn classify_preconditions(
+    reply: Result<z3_pool::Z3Reply, String>,
+) -> Result<(), (VerifyStatus, String)> {
+    let reason = match reply {
+        Ok(r) if r.status == "sat" => return Ok(()),
+        Ok(r) if r.status == "unsat" => {
+            return Err((
+                VerifyStatus::ProofFailed,
+                "UNSATISFIABLE_PRECONDITION: no input satisfies the parameter types, refinements and requires clauses together".into(),
+            ));
+        }
+        Ok(r) => r.status,
+        Err(e) => e,
+    };
+    Err((
+        VerifyStatus::FallbackSim,
+        format!("PRECONDITION_UNKNOWN: could not establish satisfiability of the entry assumptions ({reason})"),
+    ))
+}
+
+#[cfg(test)]
+mod tests;
+
 /// Batch-verify multiple obligations of one function using a single Z3 `(push 1)/(pop 1)`
 /// script sharing all symbol declarations. Returns per-obligation status strings (`"unsat"`,
 /// `"sat"`, `"unknown"`), letting the caller skip individual Z3 queries for every `"unsat"`.
@@ -26,15 +81,7 @@ pub(super) fn batch_precheck_obligations(
             .chain(&ob.path_conds)
             .chain([&ob.assertion])
     });
-    for i in symbols.reached_by(terms) {
-        let Symbol {
-            name, sort, term, ..
-        } = &symbols.list[i];
-        header.push_str(&match term {
-            Some(term) => format!("(define-fun {name} () {sort} {term})\n"),
-            None => format!("(declare-const {name} {sort})\n"),
-        });
-    }
+    declare_terms(&mut header, symbols, terms);
     let mut checks = Vec::with_capacity(obs.len());
     for ob in obs {
         let mut c = String::new();
@@ -73,16 +120,7 @@ pub(super) fn check_obligation_with_z3(symbols: &Symbols, ob: &Obligation) -> Z3
     let terms = (ob.extra_assumptions.iter().chain(&ob.path_conds))
         .chain([&ob.assertion])
         .chain(ob.inspect_exprs.iter().map(|(_, term)| term));
-    // A symbol comes after those in its own term.
-    for i in symbols.reached_by(terms) {
-        let Symbol {
-            name, sort, term, ..
-        } = &symbols.list[i];
-        script.push_str(&match term {
-            Some(term) => format!("(define-fun {name} () {sort} {term})\n"),
-            None => format!("(declare-const {name} {sort})\n"),
-        });
-    }
+    declare_terms(&mut script, symbols, terms);
     for a in &ob.extra_assumptions {
         script.push_str(&format!("(assert {})\n", a));
     }

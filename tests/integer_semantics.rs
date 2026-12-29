@@ -1,0 +1,173 @@
+#![cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+mod support;
+
+fn check(body: &str, expected: Result<&str, &str>) {
+    let source = format!("module arithmetic\n{body}");
+    for (args, failure) in [
+        (&["run"][..], 2),
+        (&["run", "--jit"], 1),
+        (&["build", "--fast", "-o", "./app", "--run"], 101),
+        (&["build", "-o", "./app", "--run"], 101),
+    ] {
+        let (out, err) = support::cli(&source, args, if expected.is_ok() { 0 } else { failure });
+        match expected {
+            Ok(value) => assert!(
+                out.trim_end().ends_with(&format!(" {value}")),
+                "{args:?} {body}: {out} {err}"
+            ),
+            Err(fault) => assert!(
+                format!("{out}{err}").contains(fault),
+                "{args:?} {body}: {out} {err}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn checked_operations_preserve_faults() {
+    for (expr, fault) in [
+        ("18446744073709551615 + 1", "overflow"),
+        ("x + 1", "overflow"),
+        ("1 - x", "underflow"),
+        ("x * 2", "overflow"),
+        ("x / (x - x)", "div"),
+        ("x % (x - x)", "zero"),
+    ] {
+        let body = format!("fn main() -> u64 {{ let mut v = Vec.new(); v.push(18446744073709551615); let x = v.get(0); {expr} }}");
+        check(&body, Err(fault));
+    }
+    check("fn main() -> u64 { let mut v = Vec.new(); v.push(18446744073709551615); let unused = v.get(0) + 1; 42 }",Err("overflow"));
+}
+
+#[test]
+fn wrapping_and_signed_boundaries() {
+    for (expr, expected) in [
+        ("x - 1", Err("overflow")),
+        ("x * -1", Err("overflow")),
+        ("x / -1", Ok("-9223372036854775808")),
+        ("x % -1", Ok("0")),
+        ("x >> 65", Ok("-4611686018427387904")),
+        ("x -% 1", Ok("9223372036854775807")),
+    ] {
+        check(
+            &format!(
+                "fn f(x: i64) -> i64 {{ {expr} }} fn main() -> i64 {{ f(-9223372036854775808) }}"
+            ),
+            expected,
+        );
+    }
+    check("fn main() -> u64 { 18446744073709551615 +% 1 }", Ok("0"));
+}
+
+#[test]
+fn vec_add_preserves_overflow_and_wrap() {
+    let body = r#"
+fn plus(mut out: Vec, a: Vec, b: Vec, n: u64) -> u64 {
+    let mut i: u64 = 0;
+    while i < n {
+        out.set(i, a.get(i) + b.get(i));
+        i = i + 1;
+    }
+    out.get(0)
+}
+fn main() -> u64 {
+    let mut a: Vec = Vec.new();
+    let mut b: Vec = Vec.new();
+    let mut out: Vec = Vec.new();
+    let mut i: u64 = 0;
+    while i < 8 {
+        a.push(18446744073709551615);
+        b.push(1);
+        out.push(0);
+        i = i + 1;
+    }
+    plus(mut out, a, b, 8)
+}
+"#;
+    check(body, Err("overflow"));
+    check(&body.replace(" + b.get", " +% b.get"), Ok("0"));
+}
+
+#[test]
+fn checked_reductions_include_the_start_value_and_tail() {
+    let body = r#"
+fn sum(v: Vec, n: u64) -> u64 {
+    let mut acc: u64 = 1;
+    for i in 0..n { acc += v.get(i); }
+    acc
+}
+fn main() -> u64 {
+    let mut v = Vec.new();
+    for i in 0..8 { v.push(2305843009213693951); }
+    v.push(7);
+    sum(v, 9)
+}
+"#;
+    check(body, Err("overflow"));
+    check(
+        &body.replace("v.push(7)", "v.push(6)"),
+        Ok("18446744073709551615"),
+    );
+    check(&body.replace("acc +=", "acc -="), Err("underflow"));
+    check(&body.replace("acc +=", "acc +%="), Ok("0"));
+}
+
+#[test]
+fn empty_loop_and_untaken_branch_cannot_speculate_faults() {
+    check(
+        r#"
+fn choose(x: u64, n: u64) -> u64 {
+    let mut acc: u64 = 42;
+    for i in 0..n { acc +%= x * 2; }
+    if x == 0 { x + 1 } else { acc }
+}
+fn main() -> u64 { choose(18446744073709551615, 0) }
+"#,
+        Ok("42"),
+    );
+}
+
+#[test]
+fn cached_jit_arithmetic_fault_returns_to_the_same_host() {
+    use axiom::codegen_arm64::JitValue;
+    use axiom::codegen_x86_64::jit_run_native_entry;
+    let module = axiom::parser::parse_module(
+        r#"module recover
+        fn bad(x: u64) -> u64 { x + 1 }
+        fn main() -> u64 { bad(18446744073709551615) }
+        fn good() -> u64 { bad(41) }
+    "#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let err = jit_run_native_entry(&module, "main").expect_err("checked overflow");
+        assert!(err.contains("overflow"), "{err}");
+        assert_eq!(
+            jit_run_native_entry(&module, "good").unwrap().value,
+            JitValue::U64(42)
+        );
+    }
+}
+
+#[test]
+fn vector_stream_preserves_final_index_and_skips_empty_ranges() {
+    let body = r#"
+fn sum(v: Vec, n: u64) -> u64 {
+    let mut i: u64 = 1;
+    let mut acc: u64 = 0;
+    while i < n { acc = acc + v.get(i); i = i + 1; }
+    acc + i
+}
+fn main() -> u64 {
+    let mut v = Vec.new();
+    v.push(1); v.push(2); v.push(3); v.push(4);
+    sum(v, 4)
+}
+"#;
+    check(body, Ok("13"));
+    check(&body.replace("acc + v", "acc +% v"), Ok("13"));
+    check(&body.replace("sum(v, 4)", "sum(v, 0)"), Ok("1"));
+}

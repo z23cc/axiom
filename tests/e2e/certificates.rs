@@ -140,7 +140,8 @@ fn v19_zero_llvm_jit_simd_autovec_neon_sse2_and_axiom_ship_fuzz_heal_impact() {
 fn xor_mix(n: u64) -> u64 {
     let mut h: u64 = 0;
     for i in 0..n {
-        h = h ^ ((i * 2654435761) ^ (i >> 3));
+        // Hash mixing intentionally discards high product bits.
+        h = h ^ ((i *% 2654435761) ^ (i >> 3));
     }
     h
 }

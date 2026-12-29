@@ -1108,6 +1108,17 @@ fn match_wasm_select_vec_loop(
         _ => return None,
     };
 
+    // SIMD integer arithmetic wraps. The induction increment is safe under
+    // the strict loop bound. Other checked operations, including conditional
+    // reductions, need a proof before we may reorder or speculate them.
+    if body
+        .insts
+        .iter()
+        .any(|inst| inst.id != iv_next && inst.may_overflow(&ssa.proven_ops))
+    {
+        return None;
+    }
+
     // Verify `acc_next` is an associative Add/WrapAdd/BitXor reduction into `acc_phi`
     // (either directly or wrapped in a top-level `Select(cond, acc op mapped, acc)`).
     let acc_next_idx = body.insts.iter().position(|i| i.id == acc_next)?;
@@ -1537,7 +1548,8 @@ pub(super) fn emit_wasm_select_vec_loop(
                 }
             },
             SsaOp::BinOp { op, lhs, rhs } => {
-                let is_signed = val_tys.get(lhs) == Some(&SsaType::I64);
+                let is_signed = val_tys.get(lhs) == Some(&SsaType::I64)
+                    || val_tys.get(rhs) == Some(&SsaType::I64);
                 match op {
                     BinOp::Shl | BinOp::Shr => {
                         emit_v128_operand(*lhs, &svl_locs.v_vals, val_locals, val_tys, code)?;

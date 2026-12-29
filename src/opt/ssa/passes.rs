@@ -9,6 +9,21 @@ fn wrap_int(ty: &SsaType, n: i128) -> i128 {
     }
 }
 
+impl SsaInst {
+    /// An integer exception is observable even when the result is unused.
+    pub(crate) fn may_overflow(&self, proven: &BTreeSet<ValueId>) -> bool {
+        matches!(self.ty, SsaType::U64 | SsaType::I64)
+            && matches!(
+                self.op,
+                SsaOp::BinOp {
+                    op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+                    ..
+                }
+            )
+            && !proven.contains(&self.id)
+    }
+}
+
 impl SsaFn {
     /// Values of type `i64`. Comparisons, division and shifts pick signed or unsigned from
     /// their operands' types, so a pass may only replace a value by one of the same type.
@@ -271,15 +286,13 @@ impl SsaFn {
                                 BinOp::WrapAdd => Lat::Int(wrap(x.wrapping_add(y))),
                                 BinOp::WrapSub => Lat::Int(wrap(x.wrapping_sub(y))),
                                 BinOp::WrapMul => Lat::Int(wrap(x.wrapping_mul(y))),
-                                BinOp::Div if y != 0 => exact(Some(x / y)),
+                                BinOp::Div if y != 0 => Lat::Int(wrap(x / y)),
                                 BinOp::Mod if y != 0 => Lat::Int(x % y),
                                 BinOp::BitAnd => Lat::Int(x & y),
                                 BinOp::BitOr => Lat::Int(x | y),
                                 BinOp::BitXor => Lat::Int(x ^ y),
-                                BinOp::Shl if (0..64).contains(&y) => {
-                                    Lat::Int(wrap(x.wrapping_shl(y as u32)))
-                                }
-                                BinOp::Shr if (0..64).contains(&y) => Lat::Int(x >> y),
+                                BinOp::Shl => Lat::Int(wrap(x << (y & 63))),
+                                BinOp::Shr => Lat::Int(x >> (y & 63)),
                                 BinOp::Eq => Lat::Bool(x == y),
                                 BinOp::Ne => Lat::Bool(x != y),
                                 BinOp::Lt => Lat::Bool(x < y),
@@ -1368,7 +1381,9 @@ impl SsaFn {
                                     && !resized_vec_vals.contains(vec_val)
                             }
                             SsaOp::ConstStr(_) if self.is_full_ssa => false,
-                            other => other.is_hoistable_pure(),
+                            other => {
+                                other.is_hoistable_pure() && !inst.may_overflow(&self.proven_ops)
+                            }
                         };
                         let nontrivial = !matches!(
                             inst.op,
@@ -2002,6 +2017,7 @@ impl SsaFn {
             for inst in &bb.insts {
                 def_operands.insert(inst.id, inst.op.operands());
                 let keep_root = !inst.op.is_pure()
+                    || inst.may_overflow(&self.proven_ops)
                     || matches!(inst.op, SsaOp::Param(_, _) | SsaOp::ParamPtr(_, _))
                     || (self.is_full_ssa
                         && matches!(
@@ -2075,49 +2091,77 @@ impl SsaFn {
     // PASS 5b: BRANCHLESS IF-CONVERSION (`Select` -> ARM64 CSEL / x86_64 CMOV)
     // ========================================================================
 
-    /// Flatten pure, trap-free diamond & triangle `if` CFGs into branchless `SsaOp::Select`,
-    /// eliminating branch mispredictions in binary search, heapsort, and bitwise CRC loops!
-    pub fn if_convert_diamonds(&mut self) {
-        self.if_convert_diamonds_inner(self.is_full_ssa);
-    }
-
-    /// Strict overflow-safe variant used by LLVM SSA-Direct: never speculates an unproven
-    /// `u64` `Add`/`Sub`/`Mul` that could emit a runtime overflow trap.
+    /// Compatibility entry point. All backends now require trap-free speculation.
     pub fn if_convert_diamonds_strict(&mut self) {
-        self.if_convert_diamonds_inner(true);
+        self.if_convert_diamonds();
     }
 
-    fn if_convert_diamonds_inner(&mut self, strict_u64_overflow: bool) {
-        let proven_ops = self.proven_ops.clone();
-        let is_speculable_inst = |inst: &SsaInst| -> bool {
-            match &inst.op {
-                SsaOp::ConstInt(_)
-                | SsaOp::ConstFloat(_)
-                | SsaOp::ConstBool(_)
-                | SsaOp::Copy(_)
-                | SsaOp::UnaryOp { .. }
-                | SsaOp::Select { .. }
-                | SsaOp::Crc32Byte { .. } => true,
-                SsaOp::BinOp { op, .. } => {
-                    // A nonzero divisor may be proven only inside this branch (e.g.
-                    // n != 0 && 120 / n < 10). A select evaluates both operands.
-                    if matches!(op, BinOp::Div | BinOp::Mod) {
-                        return false;
-                    }
-                    // Non-wrapping u64 Add/Sub/Mul may emit runtime overflow traps on LLVM
-                    // unless proven safe — never speculate an unproven trapping op in strict mode.
-                    if strict_u64_overflow
-                        && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
-                        && matches!(inst.ty, SsaType::U64)
-                        && !proven_ops.contains(&inst.id)
-                    {
-                        return false;
-                    }
-                    true
-                }
-                _ => false,
-            }
+    /// Keep a checked update in a converted branch safe on the inactive
+    /// path. For any integer x, x + 0, x - 0 and x * 0 cannot overflow.
+    /// Mask the operand *before* the arithmetic, and retain the normal
+    /// check for the selected path. This also works for signed MIN.
+    fn take_predicated_arm(
+        &mut self,
+        block: BlockId,
+        cond: ValueId,
+        on_true: bool,
+    ) -> Vec<SsaInst> {
+        let mut arm = std::mem::take(&mut self.blocks[block].insts);
+        if !arm.last().is_some_and(|i| i.may_overflow(&self.proven_ops)) {
+            return arm;
+        }
+        let mut update = arm.pop().unwrap();
+        let SsaOp::BinOp { rhs, .. } = &mut update.op else {
+            unreachable!()
         };
+        let zero = self.next_val;
+        let masked = zero + 1;
+        self.next_val += 2;
+        arm.push(SsaInst {
+            id: zero,
+            ty: update.ty.clone(),
+            op: SsaOp::ConstInt(0),
+            span: update.span,
+        });
+        let (then_val, else_val) = if on_true { (*rhs, zero) } else { (zero, *rhs) };
+        arm.push(SsaInst {
+            id: masked,
+            ty: update.ty.clone(),
+            op: SsaOp::Select {
+                cond,
+                then_val,
+                else_val,
+            },
+            span: update.span,
+        });
+        *rhs = masked;
+        arm.push(update);
+        arm
+    }
+
+    /// Flatten short, pure diamonds and triangles into branchless selects.
+    pub fn if_convert_diamonds(&mut self) {
+        fn can_predicate(arm: &BasicBlock, proven: &BTreeSet<ValueId>) -> bool {
+            // Only the final update can need a mask. A divisor must never
+            // be speculated, even with a branch-local proof of nonzero.
+            arm.insts
+                .iter()
+                .enumerate()
+                .all(|(idx, inst)| match &inst.op {
+                    SsaOp::ConstInt(_)
+                    | SsaOp::ConstFloat(_)
+                    | SsaOp::ConstBool(_)
+                    | SsaOp::Copy(_)
+                    | SsaOp::UnaryOp { .. }
+                    | SsaOp::Select { .. }
+                    | SsaOp::Crc32Byte { .. } => true,
+                    SsaOp::BinOp { op, .. } => {
+                        !matches!(op, BinOp::Div | BinOp::Mod)
+                            && (idx + 1 == arm.insts.len() || !inst.may_overflow(proven))
+                    }
+                    _ => false,
+                })
+        }
 
         for _iter in 0..32 {
             let mut changed = false;
@@ -2151,8 +2195,8 @@ impl SsaFn {
                             && self.blocks[m1].preds.contains(&else_bb)
                             && self.blocks[then_bb].insts.len() <= 8
                             && self.blocks[else_bb].insts.len() <= 8
-                            && self.blocks[then_bb].insts.iter().all(is_speculable_inst)
-                            && self.blocks[else_bb].insts.iter().all(is_speculable_inst) =>
+                            && can_predicate(&self.blocks[then_bb], &self.proven_ops)
+                            && can_predicate(&self.blocks[else_bb], &self.proven_ops) =>
                     {
                         Some(m1)
                     }
@@ -2160,8 +2204,8 @@ impl SsaFn {
                 };
 
                 if let Some(merge_bb) = full_diamond {
-                    let then_insts = std::mem::take(&mut self.blocks[then_bb].insts);
-                    let else_insts = std::mem::take(&mut self.blocks[else_bb].insts);
+                    let then_insts = self.take_predicated_arm(then_bb, cond, true);
+                    let else_insts = self.take_predicated_arm(else_bb, cond, false);
                     let merge_phis = std::mem::take(&mut self.blocks[merge_bb].phis);
                     let merge_insts = std::mem::take(&mut self.blocks[merge_bb].insts);
                     let merge_term = self.blocks[merge_bb].term;
@@ -2285,11 +2329,11 @@ impl SsaFn {
                     && self.blocks[else_bb].preds.contains(&cond_bb)
                     && self.blocks[else_bb].preds.contains(&then_bb)
                     && self.blocks[then_bb].insts.len() <= 8
-                    && self.blocks[then_bb].insts.iter().all(is_speculable_inst);
+                    && can_predicate(&self.blocks[then_bb], &self.proven_ops);
 
                 if tri_then {
                     let merge_bb = else_bb;
-                    let then_insts = std::mem::take(&mut self.blocks[then_bb].insts);
+                    let then_insts = self.take_predicated_arm(then_bb, cond, true);
                     let merge_phis = std::mem::take(&mut self.blocks[merge_bb].phis);
                     let merge_insts = std::mem::take(&mut self.blocks[merge_bb].insts);
                     let merge_term = self.blocks[merge_bb].term;
@@ -2633,7 +2677,11 @@ impl SsaFn {
                 continue;
             }
             // Verify no side effects in body and no external uses of body insts or bit_phi
-            if self.blocks[body].insts.iter().any(|i| !i.op.is_pure()) {
+            // The matched bit counter runs from 0 to 8. Other checked
+            // operations (including unused results) must keep their traps.
+            if self.blocks[body].insts.iter().any(|i| {
+                !i.op.is_pure() || (Some(i.id) != bit_next && i.may_overflow(&self.proven_ops))
+            }) {
                 continue;
             }
             let mut internal_defs: BTreeSet<ValueId> =

@@ -694,7 +694,7 @@ pure_math = { path = "deps/pure_math", csg_hash = "#deadbeef00000000" }
 
 #[test]
 fn v16_z3_semantic_diff_verify_equivalence_and_spec_driven_synth() {
-    // 1. Z3 proves slow O(n) loop == O(1) closed-form AND `x * 8 + y == (x << 3) + y` for ALL 2^64 inputs!
+    // Check both transformations under their declared bounds, including n == 0.
     let old_src = r#"module v1
 fn fast_scale(x: u64, y: u64) -> u64
     requires { x < 1000000, y < 1000000 }
@@ -724,7 +724,7 @@ fn fast_scale(x: u64, y: u64) -> u64
 fn sum_to(n: u64) -> u64
     requires { n < 10000 }
 {
-    (n * (n - 1)) / 2
+    if n == 0 { 0 } else { (n * (n - 1)) / 2 }
 }
 "#;
     let eq_rep = diff_verify_modules(old_src, new_equiv).expect("diff_verify equivalent");

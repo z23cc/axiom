@@ -8,10 +8,14 @@
 use std::ffi::c_void;
 
 extern "C" {
+    fn axiom_checked_entry(entry: extern "C" fn() -> u64, out: *mut u64) -> i32;
+    pub(super) fn axiom_integer_fault(fault: i32) -> !;
     pub fn malloc(size: usize) -> *mut c_void;
     pub fn free(ptr: *mut c_void);
 
     // Arena Vec
+    fn axiom_checked_reduce(src: *const u64, n: u64, acc: u64, sub: u64) -> u64;
+    fn axiom_checked_map(a: *const u64, b: *const u64, dst: *mut u64, n: u64, sub: u64);
     pub fn axiom_vec_new() -> *mut c_void;
     pub fn axiom_vec_with_capacity(cap: u64) -> *mut c_void;
     pub fn axiom_vec_reserve(v: *mut c_void, cap: u64);
@@ -277,10 +281,26 @@ extern "C" {
     pub fn axiom_json_doc_get_bool(doc: *mut c_void, key: *const i8) -> u64;
 }
 
+/// The JIT owns the entry buffer until the guarded call returns.
+/// The C invocation drains child tasks before returning. The caller
+/// can then unmap its code on both the success and error paths.
+pub(crate) fn checked_entry(entry: extern "C" fn() -> u64) -> Result<u64, String> {
+    let mut value = 0;
+    match unsafe { axiom_checked_entry(entry, &mut value) } {
+        0 => Ok(value),
+        1 => Err("arithmetic overflow".into()),
+        2 => Err("arithmetic underflow".into()),
+        _ => Err("division by zero".into()),
+    }
+}
+
 /// Resolve a native runtime symbol address for zero-LLVM in-process JIT dispatch.
 /// Returns `(raw_fn_addr, returns_f64_in_fp_reg)`.
 pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
     let pair = match sym {
+        "axiom_checked_reduce" => (axiom_checked_reduce as *const () as usize as u64, false),
+        "axiom_checked_map" => (axiom_checked_map as *const () as usize as u64, false),
+        "axiom_integer_fault" => (axiom_integer_fault as *const () as usize as u64, false),
         "axiom_vec_new" => (axiom_vec_new as *const () as usize as u64, false),
         "axiom_vec_with_capacity" => (axiom_vec_with_capacity as *const () as usize as u64, false),
         "axiom_vec_reserve" => (axiom_vec_reserve as *const () as usize as u64, false),
@@ -602,7 +622,13 @@ mod hal_tests {
 
     #[test]
     fn virtual_hal_deterministic_clock_time_and_rng_and_restores_real_on_drop() {
-        assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
+        // Concurrent simulation tests may enter their own virtual HAL
+        // between samples. Inspect global state under the same lock.
+        let assert_real = || {
+            let _lock = VIRTUAL_HAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
+        };
+        assert_real();
         let sample = |seed: u64| {
             let guard = VirtualHalGuard::enter(seed);
             assert_eq!(unsafe { axiom_hal_is_virtual() }, 1);
@@ -618,12 +644,12 @@ mod hal_tests {
             (t0, t1, us, c0, c1, r0, r1)
         };
         let a = sample(0x1234);
-        assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
+        assert_real();
         let b = sample(0x1234);
         let c = sample(0x5678);
         assert_eq!(a, b);
         assert_ne!(a.5, c.5);
-        assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
+        assert_real();
 
         // Verify virtual in-memory Fs isolation + fault injection (zero host disk I/O!)
         {
@@ -680,6 +706,6 @@ mod hal_tests {
             assert_eq!(r_drop, "");
             guard.inject_net_fault(false);
         }
-        assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
+        assert_real();
     }
 }

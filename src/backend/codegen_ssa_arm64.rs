@@ -642,6 +642,13 @@ fn emit_ssa_fn_arm64_inner(
                 let rc = const_ints.get(rhs).copied();
                 let lc = const_ints.get(lhs).copied();
 
+                if super::integer::needs_check(*op, ssa.proven_ops.contains(&inst.id), rc) {
+                    let rn = mat_gpr(words, *lhs, 15)?;
+                    let rm = mat_gpr(words, *rhs, 16)?;
+                    checked_binop(words, call_patches, *op, is_signed, [rd, rn, rm]);
+                    store_gpr(words, dst, rd);
+                    return Some(());
+                }
                 if let Some(c) = rc {
                     if matches!(op, BinOp::Add | BinOp::WrapAdd) && (0..4096).contains(&c) {
                         let rn = mat_gpr(words, *lhs, 15)?;
@@ -1400,7 +1407,11 @@ fn emit_ssa_fn_arm64_inner(
                                 if inst.id == acc_next {
                                     if let SsaOp::BinOp { op, lhs, rhs } = inst.op {
                                         let is_xor = match op {
-                                            BinOp::Add | BinOp::WrapAdd => false,
+                                            BinOp::Add | BinOp::WrapAdd
+                                                if !inst.may_overflow(&ssa.proven_ops) =>
+                                            {
+                                                false
+                                            }
                                             BinOp::BitXor => true,
                                             _ => return None,
                                         };
@@ -1732,4 +1743,76 @@ fn emit_ssa_fn_arm64_inner(
         f64_ops,
         uses_jit_rt,
     })
+}
+
+use super::integer::Fault;
+
+/// X17 is reserved. Read the high half before MUL can overwrite an input.
+pub(super) fn checked_binop(
+    words: &mut Vec<u32>,
+    patches: &mut Vec<(usize, String)>,
+    op: BinOp,
+    signed: bool,
+    [rd, rn, rm]: [u32; 3],
+) {
+    let (success, fault) = match op {
+        BinOp::Add | BinOp::Sub => {
+            let add = op == BinOp::Add;
+            let base = if add {
+                enc_add_reg(rd, rn, rm)
+            } else {
+                enc_sub_reg(rd, rn, rm)
+            };
+            words.push(base | 0x2000_0000); // ADDS / SUBS
+            if signed {
+                (7, Fault::Overflow)
+            }
+            // VC
+            else if add {
+                (COND_CC, Fault::Overflow)
+            } else {
+                (COND_CS, Fault::Underflow)
+            }
+        }
+        BinOp::Mul => {
+            let high = if signed { 0x9b40_7c00 } else { 0x9bc0_7c00 }; // SMULH / UMULH
+            words.push(high | (rm << 16) | (rn << 5) | 17);
+            words.push(enc_mul(rd, rn, rm));
+            if signed {
+                words.push(0xeb80_fc1f | (rd << 16) | (17 << 5)); // CMP X17, Xd, ASR #63
+            } else {
+                words.push(enc_cmp_imm(17, 0));
+            }
+            (COND_EQ, Fault::Overflow)
+        }
+        BinOp::Div | BinOp::Mod => {
+            words.push(enc_cmp_imm(rm, 0));
+            (COND_NE, Fault::Zero)
+        }
+        _ => unreachable!(),
+    };
+    words.push(enc_b_cond(0, 2, success));
+    patches.push((words.len(), fault.label().into()));
+    words.push(0x9400_0000);
+    if matches!(op, BinOp::Div | BinOp::Mod) {
+        let q = if op == BinOp::Mod { 17 } else { rd };
+        words.push(if signed {
+            enc_sdiv(q, rn, rm)
+        } else {
+            enc_udiv(q, rn, rm)
+        });
+        if op == BinOp::Mod {
+            words.push(enc_msub(rd, q, rm, rn));
+        }
+    }
+}
+
+pub(super) fn jit_fault_stub(words: &mut Vec<u32>, fault: Fault) {
+    emit_imm64_reg(words, 0, fault as u64);
+    emit_imm64_reg(
+        words,
+        16,
+        crate::backend::jit_rt::axiom_integer_fault as *const () as usize as u64,
+    );
+    words.push(enc_blr(16));
 }

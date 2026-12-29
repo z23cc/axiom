@@ -332,6 +332,23 @@ impl Arm64Emitter {
                 if !is_fp {
                     let lc = layout.const_ints.get(lhs).copied();
                     let rc = layout.const_ints.get(rhs).copied();
+                    if crate::backend::integer::needs_check(
+                        *op,
+                        layout.proven_ops.contains(&inst.id),
+                        rc,
+                    ) {
+                        self.emit_load_val_word(layout, *lhs, 0, 0);
+                        self.emit_load_val_word(layout, *rhs, 0, 1);
+                        crate::backend::codegen_ssa_arm64::checked_binop(
+                            &mut self.words,
+                            &mut self.call_patches,
+                            *op,
+                            signed,
+                            [0, 0, 1],
+                        );
+                        self.emit_store_val_word(layout, inst.id, 0, 0);
+                        return Ok(());
+                    }
                     match (op, lc, rc) {
                         (BinOp::Add | BinOp::WrapAdd, _, Some(c)) if (0..4096).contains(&c) => {
                             self.emit_load_val_word(layout, *lhs, 0, 0);

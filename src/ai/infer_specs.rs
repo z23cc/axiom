@@ -18,7 +18,7 @@ use crate::ast::*;
 use crate::fmt;
 use crate::json;
 use crate::parser::{parse_expr_str, parse_module};
-use crate::smt::{verify_module, VerifyStatus};
+use crate::smt::{verify_module, verify_single_fn, with_concrete_types, VerifyStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -49,17 +49,12 @@ pub struct WorkspaceInferSpecsReport {
 }
 
 fn fn_status(m: &Module, fn_name: &str) -> VerifyStatus {
-    verify_module(m)
-        .into_iter()
-        .find(|v| v.fn_name == fn_name)
+    // Only this candidate changed. Keep the full item list so declarations
+    // and original item indices survive interleaved tests. The same verifier
+    // checks entry satisfiability before accepting any proof.
+    verify_single_fn(&with_concrete_types(m), fn_name)
         .map(|v| v.status)
         .unwrap_or(VerifyStatus::Unchecked)
-}
-
-fn single_fn_module(m: &Module, _target_idx: usize) -> Module {
-    let mut sub = m.clone();
-    sub.items.retain(|it| !matches!(it, Item::Test(_)));
-    sub
 }
 
 fn expr_uses_only_params_and_pure_ops(e: &Expr, params: &BTreeSet<String>) -> bool {
@@ -742,8 +737,7 @@ fn infer_while_invariants(
                     span: blk.span,
                 };
             }
-            let sub = single_fn_module(&probe, fn_idx);
-            if fn_status(&sub, fn_name) == VerifyStatus::Proven {
+            if fn_status(&probe, fn_name) == VerifyStatus::Proven {
                 found.push(InferredClause {
                     fn_name: fn_name.to_string(),
                     kind: "invariant".into(),
@@ -996,7 +990,7 @@ pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
         }
 
         // 1. Safety preconditions (`requires`) — only when function is not already Proven!
-        let cur_status = fn_status(&single_fn_module(m, idx), &fn_name);
+        let cur_status = fn_status(m, &fn_name);
         let param_tys: Vec<(String, TypeExpr)> = match &m.items[idx] {
             Item::Fn(f) => f
                 .params
@@ -1027,7 +1021,8 @@ pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
 
             // Try adding candidates greedily; commit if they fix proof failure!
             let mut added_exprs: Vec<(String, Expr)> = Vec::new();
-            let mut probe = single_fn_module(m, idx);
+            let mut probe = m.clone();
+            let mut proven = false;
             for r_str in &req_cands {
                 let Ok(r_expr) = parse_expr_str(r_str) else {
                     continue;
@@ -1044,14 +1039,15 @@ pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
                 }
                 added_exprs.push((r_str.clone(), r_expr));
                 if fn_status(&probe, &fn_name) == VerifyStatus::Proven {
+                    proven = true;
                     break;
                 }
             }
-            if !added_exprs.is_empty() && fn_status(&probe, &fn_name) == VerifyStatus::Proven {
+            if proven {
                 // Minimize: drop any candidate that is not needed for Proven
                 let mut kept = Vec::new();
                 for i in 0..added_exprs.len() {
-                    let mut test_mod = single_fn_module(m, idx);
+                    let mut test_mod = m.clone();
                     if let Item::Fn(pf) = &mut test_mod.items[idx] {
                         for (j, (_, ex)) in added_exprs.iter().enumerate() {
                             if j != i && (j > i || kept.iter().any(|(k, _)| *k == j)) {
@@ -1096,7 +1092,7 @@ pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
                 parse_expr_str("res >= lo"),
                 parse_expr_str("res <= hi"),
             ) {
-                let mut probe = single_fn_module(m, idx);
+                let mut probe = m.clone();
                 if let Item::Fn(pf) = &mut probe.items[idx] {
                     pf.requires.push(r_ex.clone());
                     pf.ensures_bind = Some("res".into());
@@ -1132,7 +1128,7 @@ pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
             let Ok(d_expr) = parse_expr_str(&d_str) else {
                 continue;
             };
-            let mut probe = single_fn_module(m, idx);
+            let mut probe = m.clone();
             if let Item::Fn(pf) = &mut probe.items[idx] {
                 pf.decreases = Some(d_expr.clone());
             }
@@ -1181,7 +1177,7 @@ pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
             let Ok(e_expr) = parse_expr_str(&e_str) else {
                 continue;
             };
-            let mut probe = single_fn_module(m, idx);
+            let mut probe = m.clone();
             if let Item::Fn(pf) = &mut probe.items[idx] {
                 if pf.ensures_bind.is_none() {
                     pf.ensures_bind = Some("res".into());

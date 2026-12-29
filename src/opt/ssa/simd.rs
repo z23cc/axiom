@@ -90,6 +90,7 @@ pub struct SsaSimdLoop {
     /// 0=Add, 1=Sub, 2=Xor, 3=FAdd, 4=FSub
     pub rop: u8,
     pub signed: bool,
+    pub checked_arithmetic: bool,
     pub kind: SsaSimdKind,
 }
 
@@ -365,6 +366,26 @@ fn match_simd_loop(
     //   Case C (JIT): Element-wise vector writeback (`VecMap2` / `VecAxpy` / SoA column loops)
     //   Case A/B: Scalar or `VecStream` reduction ending with `Store(acc_slot, acc_new)`
     let prefix = &bblk.insts[..inc_start];
+    // A checked u64 map or stream has an ordered/widened kernel. All
+    // other unproven arithmetic must keep its original scalar order.
+    let mut checked_arithmetic = false;
+    for inst in prefix {
+        if inst.may_overflow(&ssa.proven_ops) {
+            if checked_arithmetic
+                || inst.ty != SsaType::U64
+                || !matches!(
+                    inst.op,
+                    SsaOp::BinOp {
+                        op: BinOp::Add | BinOp::Sub,
+                        ..
+                    }
+                )
+            {
+                return None;
+            }
+            checked_arithmetic = true;
+        }
+    }
     if prefix.len() < 3 {
         return None;
     }
@@ -386,6 +407,7 @@ fn match_simd_loop(
                 acc_slot: iv_slot,
                 rop: 0,
                 signed,
+                checked_arithmetic,
                 kind,
             });
         }
@@ -482,6 +504,7 @@ fn match_simd_loop(
                     acc_slot,
                     rop,
                     signed,
+                    checked_arithmetic: false,
                     kind,
                 });
             }
@@ -509,11 +532,15 @@ fn match_simd_loop(
                 acc_slot,
                 rop,
                 signed,
+                checked_arithmetic,
                 kind,
             });
         }
     }
 
+    if checked_arithmetic {
+        return None;
+    }
     // Check Case A: Pure scalar 4x-unrolled lane compute
     let mut lane_insts = Vec::new();
     let mut has_non_trivial = false;
@@ -582,6 +609,7 @@ fn match_simd_loop(
         acc_slot,
         rop,
         signed,
+        checked_arithmetic: false,
         kind: SsaSimdKind::PureCompute {
             lane_insts,
             rhs_val,

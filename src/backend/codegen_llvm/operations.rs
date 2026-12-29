@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::integer::{needs_check, Fault};
 
 impl LlvmCodegen<'_> {
     pub(super) fn emit_binary_values(
@@ -91,74 +92,13 @@ impl LlvmCodegen<'_> {
                     ty: res_ty,
                 })
             }
-            BinOp::Add => {
-                if !is_signed && proven {
-                    self.elided_checks += 1;
-                    let out = self.tmp();
-                    ir.push_str(&format!("  {} = add nuw i64 {}, {}\n", out, l.reg, r.reg));
-                    return Ok(LlvmVal {
-                        reg: out,
-                        ty: res_ty,
-                    });
-                }
-                let reg = self.emit_checked_or_proven_arith(
-                    AssignOp::AddAssign,
-                    &l.reg,
-                    &r.reg,
-                    &res_ty,
-                    ir,
-                );
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                let reg = self.emit_integer_arithmetic(*op, &l.reg, &r.reg, is_signed, proven, ir);
                 Ok(LlvmVal { reg, ty: res_ty })
             }
-            BinOp::Sub => {
-                if !is_signed && proven {
-                    self.elided_checks += 1;
-                    let out = self.tmp();
-                    ir.push_str(&format!("  {} = sub nuw i64 {}, {}\n", out, l.reg, r.reg));
-                    return Ok(LlvmVal {
-                        reg: out,
-                        ty: res_ty,
-                    });
-                }
-                let reg = self.emit_checked_or_proven_arith(
-                    AssignOp::SubAssign,
-                    &l.reg,
-                    &r.reg,
-                    &res_ty,
-                    ir,
-                );
+            BinOp::Div | BinOp::Mod => {
+                let reg = self.emit_integer_division(*op, &l.reg, &r.reg, is_signed, proven, ir);
                 Ok(LlvmVal { reg, ty: res_ty })
-            }
-            BinOp::Mul => {
-                if !is_signed && proven {
-                    self.elided_checks += 1;
-                    let out = self.tmp();
-                    ir.push_str(&format!("  {} = mul nuw i64 {}, {}\n", out, l.reg, r.reg));
-                    return Ok(LlvmVal {
-                        reg: out,
-                        ty: res_ty,
-                    });
-                }
-                let reg = self.emit_checked_or_proven_mul(&l.reg, &r.reg, &res_ty, ir);
-                Ok(LlvmVal { reg, ty: res_ty })
-            }
-            BinOp::Div => {
-                let out = self.tmp();
-                let instr = if is_signed { "sdiv" } else { "udiv" };
-                ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, l.reg, r.reg));
-                Ok(LlvmVal {
-                    reg: out,
-                    ty: res_ty,
-                })
-            }
-            BinOp::Mod => {
-                let out = self.tmp();
-                let instr = if is_signed { "srem" } else { "urem" };
-                ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, l.reg, r.reg));
-                Ok(LlvmVal {
-                    reg: out,
-                    ty: res_ty,
-                })
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
                 let out = self.tmp();
@@ -175,7 +115,19 @@ impl LlvmCodegen<'_> {
                         }
                     }
                 };
-                ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, l.reg, r.reg));
+                // LLVM shifts are poison for counts >= the bit width.
+                let rhs = if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    if let Ok(count) = r.reg.parse::<i128>() {
+                        (count & 63).to_string()
+                    } else {
+                        let masked = self.tmp();
+                        ir.push_str(&format!("  {masked} = and i64 {}, 63\n", r.reg));
+                        masked
+                    }
+                } else {
+                    r.reg
+                };
+                ir.push_str(&format!("  {out} = {instr} i64 {}, {rhs}\n", l.reg));
                 Ok(LlvmVal {
                     reg: out,
                     ty: res_ty,
@@ -225,105 +177,111 @@ impl LlvmCodegen<'_> {
         }
     }
 
-    pub(super) fn emit_checked_or_proven_arith(
-        &mut self,
-        op: AssignOp,
-        lhs: &str,
-        rhs: &str,
-        ty: &TypeExpr,
-        ir: &mut String,
-    ) -> String {
-        let is_u64 = matches!(ty, TypeExpr::U64 | TypeExpr::Key(_));
-        let out = self.tmp();
-        if matches!(ty, TypeExpr::F64) {
-            let instr = match (op == AssignOp::AddAssign, self.current_fn_fast_math) {
-                (true, true) => "fadd fast",
-                (false, true) => "fsub fast",
-                (true, false) => "fadd contract",
-                (false, false) => "fsub contract",
-            };
-            ir.push_str(&format!("  {} = {} double {}, {}\n", out, instr, lhs, rhs));
-            return out;
-        }
-        if !is_u64 {
-            let instr = if op == AssignOp::AddAssign {
-                "add"
-            } else {
-                "sub"
-            };
-            ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, lhs, rhs));
-            return out;
-        }
-        if self.current_fn_proven {
-            // PROOF-GUIDED OPTIMIZATION: Z3 proved overflow impossible -> zero runtime check!
-            self.elided_checks += 1;
-            let instr = if op == AssignOp::AddAssign {
-                "add nuw"
-            } else {
-                "sub nuw"
-            };
-            ir.push_str(&format!("  {} = {} i64 {}, {}\n", out, instr, lhs, rhs));
-            out
-        } else {
-            self.guarded_checks += 1;
-            let intr = if op == AssignOp::AddAssign {
-                "@llvm.uadd.with.overflow.i64"
-            } else {
-                "@llvm.usub.with.overflow.i64"
-            };
-            let pair = self.tmp();
-            let ovf = self.tmp();
-            let l_trap = self.lbl("ovf_trap");
-            let l_ok = self.lbl("ovf_ok");
-            ir.push_str(&format!(
-                "  {} = call {{ i64, i1 }} {}(i64 {}, i64 {})\n\
-                   {} = extractvalue {{ i64, i1 }} {}, 0\n\
-                   {} = extractvalue {{ i64, i1 }} {}, 1\n\
-                   br i1 {}, label %{}, label %{}\n\n\
-                 {}:\n\
-                   call void @__axiom_panic_overflow()\n\
-                   unreachable\n\n\
-                 {}:\n",
-                pair, intr, lhs, rhs, out, pair, ovf, pair, ovf, l_trap, l_ok, l_trap, l_ok
-            ));
-            out
-        }
+    /// Both SSA emitters end predecessor blocks in a dedicated exit label.
+    /// Keep that edge intact when splitting a block for an integer guard.
+    fn emit_integer_guard(&mut self, condition: &str, fault: Fault, ir: &mut String) {
+        let trap = self.lbl("int_trap");
+        let ok = self.lbl("int_ok");
+        ir.push_str(&format!(
+            "  br i1 {condition}, label %{trap}, label %{ok}\n\n\
+             {trap}:\n\
+             \x20 call void @axiom_integer_fault(i32 {})\n\
+             \x20 unreachable\n\n\
+             {ok}:\n",
+            fault as u8,
+        ));
     }
 
-    fn emit_checked_or_proven_mul(
+    fn emit_integer_arithmetic(
         &mut self,
+        op: BinOp,
         lhs: &str,
         rhs: &str,
-        ty: &TypeExpr,
+        signed: bool,
+        proven: bool,
         ir: &mut String,
     ) -> String {
-        let is_u64 = matches!(ty, TypeExpr::U64 | TypeExpr::Key(_));
+        let instr = match op {
+            BinOp::Add => "add",
+            BinOp::Sub => "sub",
+            BinOp::Mul => "mul",
+            _ => unreachable!(),
+        };
         let out = self.tmp();
-        if !is_u64 || self.current_fn_proven {
-            if is_u64 {
-                self.elided_checks += 1;
-                ir.push_str(&format!("  {} = mul nuw i64 {}, {}\n", out, lhs, rhs));
-            } else {
-                ir.push_str(&format!("  {} = mul i64 {}, {}\n", out, lhs, rhs));
-            }
+        if !needs_check(op, proven, None) {
+            self.elided_checks += 1;
+            let nowrap = if signed { "nsw" } else { "nuw" };
+            ir.push_str(&format!("  {out} = {instr} {nowrap} i64 {lhs}, {rhs}\n"));
             return out;
         }
+
         self.guarded_checks += 1;
+        let prefix = if signed { "s" } else { "u" };
         let pair = self.tmp();
-        let ovf = self.tmp();
-        let l_trap = self.lbl("mul_trap");
-        let l_ok = self.lbl("mul_ok");
+        let overflow = self.tmp();
         ir.push_str(&format!(
-            "  {} = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 {}, i64 {})\n\
-               {} = extractvalue {{ i64, i1 }} {}, 0\n\
-               {} = extractvalue {{ i64, i1 }} {}, 1\n\
-               br i1 {}, label %{}, label %{}\n\n\
-             {}:\n\
-               call void @__axiom_panic_overflow()\n\
-               unreachable\n\n\
-             {}:\n",
-            pair, lhs, rhs, out, pair, ovf, pair, ovf, l_trap, l_ok, l_trap, l_ok
+            "  {pair} = call {{ i64, i1 }} @llvm.{prefix}{instr}.with.overflow.i64(i64 {lhs}, i64 {rhs})\n\
+             \x20 {out} = extractvalue {{ i64, i1 }} {pair}, 0\n\
+             \x20 {overflow} = extractvalue {{ i64, i1 }} {pair}, 1\n"
         ));
+        let fault = if op == BinOp::Sub && !signed {
+            Fault::Underflow
+        } else {
+            Fault::Overflow
+        };
+        self.emit_integer_guard(&overflow, fault, ir);
+        out
+    }
+
+    fn emit_integer_division(
+        &mut self,
+        op: BinOp,
+        lhs: &str,
+        rhs: &str,
+        signed: bool,
+        proven: bool,
+        ir: &mut String,
+    ) -> String {
+        let divisor = rhs.parse::<i128>().ok();
+        if needs_check(op, proven, divisor) {
+            let zero = self.tmp();
+            ir.push_str(&format!("  {zero} = icmp eq i64 {rhs}, 0\n"));
+            self.emit_integer_guard(&zero, Fault::Zero, ir);
+        }
+
+        // Both sdiv and srem are undefined for MIN / -1. A divisor of 1
+        // gives exactly Axiom's quotient MIN and remainder 0 in that case.
+        let out = self.tmp();
+        let safe;
+        let rhs = if signed && divisor.is_some_and(|d| d as i64 == -1) {
+            if op == BinOp::Mod {
+                return "0".into();
+            }
+            ir.push_str(&format!("  {out} = sub i64 0, {lhs}\n"));
+            return out;
+        } else if signed && divisor.is_none() {
+            let min = self.tmp();
+            let neg_one = self.tmp();
+            let exceptional = self.tmp();
+            safe = self.tmp();
+            ir.push_str(&format!(
+                "  {min} = icmp eq i64 {lhs}, -9223372036854775808\n\
+                 \x20 {neg_one} = icmp eq i64 {rhs}, -1\n\
+                 \x20 {exceptional} = and i1 {min}, {neg_one}\n\
+                 \x20 {safe} = select i1 {exceptional}, i64 1, i64 {rhs}\n"
+            ));
+            &safe
+        } else {
+            rhs
+        };
+        let instr = match (signed, op) {
+            (true, BinOp::Div) => "sdiv",
+            (false, BinOp::Div) => "udiv",
+            (true, BinOp::Mod) => "srem",
+            (false, BinOp::Mod) => "urem",
+            _ => unreachable!(),
+        };
+        ir.push_str(&format!("  {out} = {instr} i64 {lhs}, {rhs}\n"));
         out
     }
 

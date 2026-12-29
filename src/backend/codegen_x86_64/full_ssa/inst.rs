@@ -320,6 +320,25 @@ impl X86Emitter {
                 if !is_fp {
                     let lc = layout.const_ints.get(lhs).copied();
                     let rc = layout.const_ints.get(rhs).copied();
+                    if crate::backend::integer::needs_check(
+                        *op,
+                        layout.proven_ops.contains(&inst.id),
+                        rc,
+                    ) || (signed
+                        && matches!(op, BinOp::Div | BinOp::Mod)
+                        && rc.is_none_or(|c| c as i64 == -1))
+                    {
+                        self.emit_load_val_word_rax(layout, *lhs, 0);
+                        self.emit_load_val_word_rcx(layout, *rhs, 0);
+                        crate::backend::codegen_ssa_x86_64::checked_binop(
+                            &mut self.code,
+                            &mut self.call_patches,
+                            *op,
+                            signed,
+                        );
+                        self.emit_store_val_word_rax(layout, inst.id, 0);
+                        return Ok(());
+                    }
                     match (op, lc, rc) {
                         (BinOp::Add | BinOp::WrapAdd, _, Some(c)) if i32::try_from(c).is_ok() => {
                             self.emit_load_val_word_rax(layout, *lhs, 0);

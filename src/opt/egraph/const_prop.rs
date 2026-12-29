@@ -220,9 +220,27 @@ fn is_pure_dead_removable(e: &Expr) -> bool {
         Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::BoolLit(_, _) | Expr::Var(_, _) => true,
         Expr::Unary { expr, .. } => is_pure_dead_removable(expr),
         Expr::Binary { op, lhs, rhs, .. } => {
-            !matches!(op, BinOp::Div | BinOp::Mod)
-                && is_pure_dead_removable(lhs)
-                && is_pure_dead_removable(rhs)
+            // Even an unused binding evaluates its initializer. Keep checked
+            // arithmetic unless a constant calculation rules out a trap.
+            if matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+            ) {
+                let (Expr::IntLit(x, _), Expr::IntLit(y, _)) = (&**lhs, &**rhs) else {
+                    return false;
+                };
+                let (Ok(x), Ok(y)) = (u64::try_from(*x), u64::try_from(*y)) else {
+                    return false;
+                };
+                return match op {
+                    BinOp::Add => x.checked_add(y).is_some(),
+                    BinOp::Sub => x.checked_sub(y).is_some(),
+                    BinOp::Mul => x.checked_mul(y).is_some(),
+                    BinOp::Div | BinOp::Mod => y != 0,
+                    _ => unreachable!(),
+                };
+            }
+            is_pure_dead_removable(lhs) && is_pure_dead_removable(rhs)
         }
         _ => false,
     }

@@ -606,6 +606,19 @@ fn emit_ssa_fn_x86_64_inner(
                     || val_types.get(rhs) == Some(&SsaType::I64);
                 let rc = const_ints.get(rhs).copied();
 
+                if super::integer::needs_check(*op, ssa.proven_ops.contains(&inst.id), rc)
+                    || (is_signed
+                        && matches!(op, BinOp::Div | BinOp::Mod)
+                        && rc.is_none_or(|c| c as i64 == -1))
+                {
+                    let rn = mat_gpr(code, *lhs, RAX)?;
+                    let rm = mat_gpr(code, *rhs, RCX)?;
+                    emit_mov_rr(code, RAX, rn);
+                    emit_mov_rr(code, RCX, rm);
+                    checked_binop(code, call_patches, *op, is_signed);
+                    store_gpr(code, dst, RAX);
+                    return Some(());
+                }
                 if let Some(c) = rc {
                     if matches!(op, BinOp::Add | BinOp::WrapAdd)
                         && (i32::MIN as i128..=i32::MAX as i128).contains(&c)
@@ -1299,4 +1312,77 @@ fn emit_ssa_fn_x86_64_inner(
         f64_ops,
         uses_jit_rt,
     })
+}
+
+use super::integer::Fault;
+
+/// Inputs in RAX and RCX. RDX is reserved for high product / remainder.
+pub(super) fn checked_binop(
+    code: &mut Vec<u8>,
+    patches: &mut Vec<(usize, String)>,
+    op: BinOp,
+    signed: bool,
+) {
+    let (cc, fault) = match op {
+        BinOp::Add | BinOp::Sub => {
+            emit_alu_rr(code, if op == BinOp::Add { 0x01 } else { 0x29 }, RAX, RCX);
+            if signed {
+                (0x80, Fault::Overflow)
+            }
+            // JO
+            else if op == BinOp::Add {
+                (0x82, Fault::Overflow)
+            }
+            // JC
+            else {
+                (0x82, Fault::Underflow)
+            }
+        }
+        BinOp::Mul => {
+            if signed {
+                emit_imul_rr(code, RAX, RCX);
+            } else {
+                code.extend_from_slice(&[0x48, 0xf7, 0xe1]);
+            } // MUL RCX
+            (0x80, Fault::Overflow)
+        }
+        BinOp::Div | BinOp::Mod => {
+            emit_test_rr(code, RCX, RCX);
+            (0x84, Fault::Zero)
+        }
+        _ => unreachable!(),
+    };
+    code.extend_from_slice(&[0x0f, cc]);
+    patches.push((code.len(), fault.label().into()));
+    code.extend_from_slice(&[0; 4]);
+    if matches!(op, BinOp::Div | BinOp::Mod) {
+        if signed {
+            // IDIV traps on MIN / -1. NEG wraps exactly as Axiom requires.
+            emit_cmp_ri32(code, RCX, -1);
+            code.extend_from_slice(&[
+                0x75, 0x07, // jne idiv
+                0x48, 0xf7, 0xd8, // neg rax
+                0x31, 0xd2, // xor edx,edx
+                0xeb, 0x05, // jmp done
+                0x48, 0x99, // cqo
+                0x48, 0xf7, 0xf9, // idiv rcx
+            ]);
+        } else {
+            code.extend_from_slice(&[0x31, 0xd2, 0x48, 0xf7, 0xf1]);
+        }
+        if op == BinOp::Mod {
+            emit_mov_rr(code, RAX, RDX);
+        }
+    }
+}
+
+pub(super) fn jit_fault_stub(code: &mut Vec<u8>, fault: Fault) {
+    code.extend_from_slice(&[0x48, 0x83, 0xe4, 0xf0]); // align RSP, noreturn
+    emit_mov_ri64(code, RDI, fault as u64);
+    emit_mov_ri64(
+        code,
+        RAX,
+        crate::backend::jit_rt::axiom_integer_fault as *const () as usize as u64,
+    );
+    code.extend_from_slice(&[0xff, 0xd0]);
 }

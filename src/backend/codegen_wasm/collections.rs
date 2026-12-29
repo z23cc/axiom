@@ -5,12 +5,20 @@
 //! (non-exported) WASM functions appended after user functions so call sites stay compact.
 
 use super::{write_i64_sleb, write_u32_leb, WasmMemPool, VAL_F64, VAL_I32, VAL_I64};
+use crate::ast::BinOp;
 use std::collections::BTreeMap;
 
 const VAL_V128: u8 = 0x7B;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum RtHelper {
+    AddU64,
+    AddI64,
+    SubU64,
+    SubI64,
+    MulU64,
+    MulI64,
+    DivI64,
     BumpAlloc,
     VecPush,
     VecSort,
@@ -83,9 +91,16 @@ impl RtHelper {
             | RtHelper::VecReverse
             | RtHelper::MapClear => (vec![VAL_I64], vec![]),
             RtHelper::VecSlice => (vec![VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64]),
-            RtHelper::VecContains | RtHelper::VecContainsF64 | RtHelper::VecContainsStr => {
-                (vec![VAL_I64, VAL_I64], vec![VAL_I64])
-            }
+            RtHelper::AddU64
+            | RtHelper::AddI64
+            | RtHelper::SubU64
+            | RtHelper::SubI64
+            | RtHelper::MulU64
+            | RtHelper::MulI64
+            | RtHelper::DivI64
+            | RtHelper::VecContains
+            | RtHelper::VecContainsF64
+            | RtHelper::VecContainsStr => (vec![VAL_I64, VAL_I64], vec![VAL_I64]),
             RtHelper::VecSumSimd => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::VecSumF64Simd => (vec![VAL_I64], vec![VAL_F64]),
             RtHelper::WasiWriteU64 | RtHelper::WasiWriteI64 | RtHelper::WasiWriteStr => {
@@ -215,7 +230,15 @@ impl WasmRtHelpers {
                 self.require(RtHelper::StrBufWithCap, mem_pool);
                 self.require(RtHelper::StrBufReserve, mem_pool);
             }
-            RtHelper::WasiExit | RtHelper::WasiFsWrite => {}
+            RtHelper::AddU64
+            | RtHelper::AddI64
+            | RtHelper::SubU64
+            | RtHelper::SubI64
+            | RtHelper::MulU64
+            | RtHelper::MulI64
+            | RtHelper::DivI64
+            | RtHelper::WasiExit
+            | RtHelper::WasiFsWrite => {}
             RtHelper::VecSort
             | RtHelper::VecSortF64
             | RtHelper::VecReverse
@@ -244,6 +267,30 @@ impl WasmRtHelpers {
             | RtHelper::MapRemove
             | RtHelper::MapClear => {}
         }
+        self.register(helper)
+    }
+
+    // Arithmetic helpers have no heap, host imports or other dependencies.
+    pub(super) fn integer(&mut self, op: BinOp, signed: bool) -> Option<u32> {
+        let helper = match (op, signed) {
+            (BinOp::Div, true) => RtHelper::DivI64,
+            (BinOp::Add, false) => RtHelper::AddU64,
+            (BinOp::Add, true) => RtHelper::AddI64,
+            (BinOp::Sub, false) => RtHelper::SubU64,
+            (BinOp::Sub, true) => RtHelper::SubI64,
+            (BinOp::Mul, false) => RtHelper::MulU64,
+            (BinOp::Mul, true) => RtHelper::MulI64,
+            _ => return None,
+        };
+        Some(
+            self.indices
+                .get(&helper)
+                .copied()
+                .unwrap_or_else(|| self.register(helper)),
+        )
+    }
+
+    fn register(&mut self, helper: RtHelper) -> u32 {
         let idx = self.base_fn_idx + self.order.len() as u32;
         self.indices.insert(helper, idx);
         self.order.push(helper);
@@ -277,6 +324,13 @@ impl WasmRtHelpers {
 
     fn emit_body(&self, helper: RtHelper) -> Vec<u8> {
         match helper {
+            RtHelper::AddU64
+            | RtHelper::AddI64
+            | RtHelper::SubU64
+            | RtHelper::SubI64
+            | RtHelper::MulU64
+            | RtHelper::MulI64
+            | RtHelper::DivI64 => emit_integer(helper),
             RtHelper::BumpAlloc => emit_bump_alloc(),
             RtHelper::VecPush => emit_vec_push(self.idx(RtHelper::BumpAlloc)),
             RtHelper::VecSort => emit_vec_sort(VecSortKind::U64, 0),
@@ -643,6 +697,98 @@ impl WasmAsm {
         self.i32_eq();
         self.i32_or();
     }
+}
+
+// Internal (i64, i64) -> i64 functions keep each call site small. Both
+// operands have already been evaluated exactly once in source order.
+fn emit_integer(helper: RtHelper) -> Vec<u8> {
+    use RtHelper::*;
+    let mut w = WasmAsm::new();
+    if helper == DivI64 {
+        // Axiom truncates toward zero, then keeps the low 64 bits. Wasm
+        // div_s traps on MIN/-1, so negate modulo 2^64 for divisor -1.
+        w.local_get(1);
+        w.i64_const(-1);
+        w.i64_eq();
+        w.if_void();
+        w.i64_const(0);
+        w.local_get(0);
+        w.i64_sub();
+        w.ret();
+        w.end();
+        w.local_get(0);
+        w.local_get(1);
+        w.buf.push(0x7f); // i64.div_s; zero still traps
+        return w.finish(&[]);
+    }
+
+    w.local_get(0);
+    w.local_get(1);
+    match helper {
+        AddU64 | AddI64 => w.i64_add(),
+        SubU64 | SubI64 => w.i64_sub(),
+        MulU64 | MulI64 => w.i64_mul(),
+        _ => unreachable!(),
+    }
+    w.local_set(2);
+    match helper {
+        AddU64 | SubU64 => {
+            // Borrow iff rhs > lhs. Carry iff lhs > result.
+            let (a, b) = if helper == AddU64 { (0, 2) } else { (1, 0) };
+            w.local_get(a);
+            w.local_get(b);
+            w.i64_gt_u();
+        }
+        AddI64 | SubI64 => {
+            // Overflow is the sign bit of (lhs ^ result) & (rhs ^ result)
+            // for addition and (lhs ^ result) & (rhs ^ lhs) for subtraction.
+            w.local_get(0);
+            w.local_get(2);
+            w.buf.push(0x85); // i64.xor
+            w.local_get(1);
+            w.local_get(if helper == AddI64 { 2 } else { 0 });
+            w.buf.push(0x85);
+            w.buf.push(0x83); // i64.and
+            w.i64_const(0);
+            w.i64_lt_s();
+        }
+        MulI64 | MulU64 => {
+            // Check the wrapped product by dividing back. Zero always fits.
+            w.local_get(1);
+            w.i64_eqz();
+            w.if_void();
+            w.i64_const(0);
+            w.ret();
+            w.end();
+            if helper == MulI64 {
+                // Avoid div_s trapping before our overflow check on MIN * -1.
+                w.local_get(1);
+                w.i64_const(-1);
+                w.i64_eq();
+                w.if_void();
+                w.local_get(0);
+                w.i64_const(i64::MIN);
+                w.i64_eq();
+                w.if_void();
+                w.buf.push(0x00); // unreachable
+                w.end();
+                w.local_get(2);
+                w.ret();
+                w.end();
+            }
+            w.local_get(2);
+            w.local_get(1);
+            w.buf.push(if helper == MulI64 { 0x7f } else { 0x80 }); // i64.div_s/u
+            w.local_get(0);
+            w.i64_ne();
+        }
+        _ => unreachable!(),
+    }
+    w.if_void();
+    w.buf.push(0x00); // unreachable
+    w.end();
+    w.local_get(2);
+    w.finish(&[VAL_I64])
 }
 
 /// `(sz: i32) -> (ptr: i32)` 8-byte-aligned linear-memory bump allocator with auto `memory.grow`.

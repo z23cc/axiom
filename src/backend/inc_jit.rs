@@ -239,6 +239,12 @@ impl IncrementalJitEngine {
         }
 
         // Patch BL main & all inter-function BL relocations!
+        for fault in super::integer::Fault::ALL {
+            if all_patches.iter().any(|(_, name)| *name == fault.label()) {
+                fn_offsets.insert(fault.label(), words.len());
+                super::codegen_ssa_arm64::jit_fault_stub(&mut words, fault);
+            }
+        }
         let main_off = *fn_offsets
             .get("main")
             .ok_or_else(|| "missing `main` offset".to_string())?;
@@ -321,6 +327,12 @@ impl IncrementalJitEngine {
             loops_unrolled += entry.loops_unrolled;
         }
 
+        for fault in super::integer::Fault::ALL {
+            if all_patches.iter().any(|(_, name)| *name == fault.label()) {
+                fn_offsets.insert(fault.label(), bytes.len());
+                super::codegen_ssa_x86_64::jit_fault_stub(&mut bytes, fault);
+            }
+        }
         let main_off = *fn_offsets
             .get("main")
             .ok_or_else(|| "missing `main` offset".to_string())?;
@@ -407,7 +419,7 @@ impl IncrementalJitEngine {
                 if ptr == map_failed || ptr.is_null() {
                     return Err("MAP_JIT mmap failed in IncrementalJitEngine".into());
                 }
-                let raw_ret: u64;
+                let raw_ret;
                 let exec_ns: u128;
                 unsafe {
                     pthread_jit_write_protect_np(0);
@@ -420,10 +432,11 @@ impl IncrementalJitEngine {
                     sys_icache_invalidate(ptr, code_bytes);
                     let entry: extern "C" fn() -> u64 = std::mem::transmute(ptr);
                     let t_exec = Instant::now();
-                    raw_ret = entry();
+                    raw_ret = crate::backend::jit_rt::checked_entry(entry);
                     exec_ns = t_exec.elapsed().as_nanos();
                     munmap(ptr, map_sz);
                 }
+                let raw_ret = raw_ret?;
                 let value = match main_tag {
                     1 => JitValue::I64(raw_ret as i64),
                     2 => JitValue::F64(f64::from_bits(raw_ret)),
@@ -494,16 +507,17 @@ impl IncrementalJitEngine {
                 if ptr == map_failed || ptr.is_null() {
                     return Err("mmap(RWX) failed in IncrementalJitEngine".into());
                 }
-                let raw_ret: u64;
+                let raw_ret;
                 let exec_ns: u128;
                 unsafe {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
                     let entry: extern "C" fn() -> u64 = std::mem::transmute(ptr);
                     let t_exec = Instant::now();
-                    raw_ret = entry();
+                    raw_ret = crate::backend::jit_rt::checked_entry(entry);
                     exec_ns = t_exec.elapsed().as_nanos();
                     munmap(ptr, map_sz);
                 }
+                let raw_ret = raw_ret?;
                 let value = match main_tag {
                     1 => JitValue::I64(raw_ret as i64),
                     2 => JitValue::F64(f64::from_bits(raw_ret)),

@@ -55,7 +55,8 @@ fn score(c: Color) -> u64 { match c { Color.Red => 1, Color.Green => 2 } }
     );
 
     // 4. Verify Z3-validated E-Graph bitwise strength reduction (`* 8` -> `<< 3`, `/ 4` -> `>> 2`, `% 16` -> `& 15`)
-    let sr_expr = axiom::parser::parse_expr_str("(x * 8) + (x / 4) + (x % 16)").unwrap();
+    // Bound the multiplicand so a left shift cannot hide checked overflow.
+    let sr_expr = axiom::parser::parse_expr_str("((x & 255) * 8) + (x / 4) + (x % 16)").unwrap();
     let (opt, before, after) = optimize_expr_egraph(&sr_expr).expect("strength reduction");
     assert!(
         after < before,
@@ -4613,11 +4614,12 @@ fn simd_loops_kernel(n: u64) -> u64 {
         fout.push(0.0);
     }
     for i in 0..n {
-        out.set_unchecked(i, a.get_unchecked(i) + b.get_unchecked(i));
+        // SIMD128 i64x2.add is a wrapping operation.
+        out.set_unchecked(i, a.get_unchecked(i) +% b.get_unchecked(i));
     }
     let mut isum: u64 = 0;
     for i in 0..n {
-        isum = isum + out.get_unchecked(i);
+        isum = isum +% out.get_unchecked(i);
     }
     let dt: f64 = 0.5;
     for i in 0..n {

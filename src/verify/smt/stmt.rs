@@ -773,12 +773,8 @@ impl<'a> SmtBuilder<'a> {
         state: &SymState,
     ) -> Option<SymVal> {
         let ty = old_val.map_or(TypeExpr::Unit, SymVal::ty);
-        let rhs_val = if ty == TypeExpr::I64 {
-            rhs_val.clone().into_i64()
-        } else {
-            rhs_val.clone()
-        };
-        let (Some(ls), Some(rs)) = (old_val.and_then(SymVal::smt_expr), rhs_val.smt_expr()) else {
+        let (left, right) = SymVal::same_int_ty(old_val?.clone(), rhs_val.clone());
+        let (Some(ls), Some(rs)) = (left.smt_expr(), right.smt_expr()) else {
             self.unsupported_reason = Some(format!(
                 "cannot translate `{lhs_label} {} {}` to SMT",
                 op.as_str(),
@@ -786,6 +782,16 @@ impl<'a> SmtBuilder<'a> {
             ));
             return None;
         };
+        if left.ty() == TypeExpr::I64 {
+            let operator = match op {
+                AssignOp::AddAssign => "+",
+                AssignOp::SubAssign => "-",
+                AssignOp::Assign => return Some(right),
+            };
+            let label = format!("{lhs_label} {} {}", op.as_str(), fmt::format_expr(rhs_expr));
+            let value = self.checked_i64(format!("({operator} {ls} {rs})"), label, state);
+            return Some(self.short(value.stored_over(old_val)));
+        }
         match op {
             AssignOp::AddAssign => {
                 let res = format!("(+ {} {})", ls, rs);
@@ -847,7 +853,7 @@ impl<'a> SmtBuilder<'a> {
                 let difference = self.checked(ty, res);
                 Some(self.short(difference))
             }
-            AssignOp::Assign => Some(rhs_val),
+            AssignOp::Assign => Some(right),
         }
     }
 }

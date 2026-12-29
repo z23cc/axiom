@@ -1,8 +1,7 @@
 //! Axiom v1.6 AI-Native Formal Verification & Synthesis Engine:
 //!   1. `axiom diff-verify <old.ax> <new.ax>`: Z3 Mathematical Equivalence & Axiom-Lock Diff Prover.
-//!      Proves `∀x. old_fn(x) == new_fn(x)` across refactors & optimizations (even across
-//!      loop -> closed-form rewrites and bitwise strength reductions!), or produces the exact
-//!      minimal counterexample input where behavior diverged.
+//!      Checks return values and traps on the original input domain for supported scalar code.
+//!      Unsupported semantics and inconclusive solver results are reported as unchecked.
 //!   2. `axiom synth <spec.ax>`: Spec-Driven Whole-Module Synthesis.
 //!      Takes a spec-only module (`requires`/`ensures`/`test` + `?synth`/`?hole` bodies) and
 //!      synthesizes a Z3-proven, test-passing implementation automatically.
@@ -10,19 +9,15 @@
 use crate::acp;
 use crate::ast::*;
 use crate::autofix::auto_fix_source;
-use crate::egraph::optimize_module;
 use crate::fmt;
 use crate::json;
-use crate::mono::specialize_module;
 use crate::parser::parse_module;
 use crate::runtime::Interpreter;
-use crate::smt::VerifyStatus;
+use crate::smt::{FnVerification, VerifyStatus};
 use crate::z3_pool;
 use std::collections::{BTreeMap, BTreeSet};
 
-const U64_MAX_STR: &str = "18446744073709551615";
-const I64_MIN_STR: &str = "(- 9223372036854775808)";
-const I64_MAX_STR: &str = "9223372036854775807";
+mod equivalence;
 
 // ============================================================================
 // 1. Z3 Semantic Equivalence Diff Verifier (`axiom diff-verify`)
@@ -76,13 +71,7 @@ pub fn diff_verify_modules(old_src: &str, new_src: &str) -> Result<DiffVerifyRep
 
 /// Compare two already-parsed Axiom modules directly with Z3 (`∀x: old(x) == new(x)` + Axiom Lock).
 pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyReport {
-    let mut old_opt = old_raw.clone();
-    let mut new_opt = new_raw.clone();
-    let _ = specialize_module(&mut old_opt);
-    let _ = optimize_module(&mut old_opt);
-    let _ = specialize_module(&mut new_opt);
-    let _ = optimize_module(&mut new_opt);
-
+    // Never normalize both inputs with the optimizer whose rewrites we are checking.
     let old_raw_fns: BTreeMap<String, &FnDef> = old_raw
         .items
         .iter()
@@ -99,23 +88,6 @@ pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyRepor
             _ => None,
         })
         .collect();
-    let old_opt_fns: BTreeMap<String, &FnDef> = old_opt
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Fn(f) => Some((f.name.clone(), f)),
-            _ => None,
-        })
-        .collect();
-    let new_opt_fns: BTreeMap<String, &FnDef> = new_opt
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Fn(f) => Some((f.name.clone(), f)),
-            _ => None,
-        })
-        .collect();
-
     let mut results = Vec::new();
     for (name, old_f_raw) in &old_raw_fns {
         let Some(new_f_raw) = new_raw_fns.get(name) else {
@@ -154,14 +126,7 @@ pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyRepor
             continue;
         }
 
-        let Some(old_f) = old_opt_fns.get(name) else {
-            continue;
-        };
-        let Some(new_f) = new_opt_fns.get(name) else {
-            continue;
-        };
-
-        results.push(prove_fn_pair_equivalence(old_f, new_f));
+        results.push(equivalence::compare(old_f_raw, new_f_raw));
     }
 
     let all_equivalent = !results.is_empty()
@@ -174,158 +139,6 @@ pub fn diff_verify_parsed(old_raw: &Module, new_raw: &Module) -> DiffVerifyRepor
         new_module: new_raw.name.clone(),
         functions: results,
         all_equivalent,
-    }
-}
-
-fn prove_fn_pair_equivalence(old_f: &FnDef, new_f: &FnDef) -> FnDiffResult {
-    let mut decls = Vec::new();
-    let mut assumptions = Vec::new();
-    let mut shared_env_old: BTreeMap<String, String> = BTreeMap::new();
-    let mut shared_env_new: BTreeMap<String, String> = BTreeMap::new();
-    let mut inspect_vars = Vec::new();
-
-    for (idx, (op, np)) in old_f.params.iter().zip(new_f.params.iter()).enumerate() {
-        let sym = format!("__arg_{}", idx);
-        match op.ty {
-            TypeExpr::Bool => {
-                decls.push(format!("(declare-const {} Bool)", sym));
-            }
-            TypeExpr::I64 => {
-                decls.push(format!("(declare-const {} Int)", sym));
-                assumptions.push(format!(
-                    "(and (>= {} {}) (<= {} {}))",
-                    sym, I64_MIN_STR, sym, I64_MAX_STR
-                ));
-            }
-            TypeExpr::U64 | TypeExpr::Key(_) | TypeExpr::Named(_) => {
-                decls.push(format!("(declare-const {} Int)", sym));
-                assumptions.push(format!("(and (>= {} 0) (<= {} {}))", sym, sym, U64_MAX_STR));
-            }
-            _ => {
-                return FnDiffResult {
-                    fn_name: old_f.name.clone(),
-                    status: DiffStatus::Unchecked,
-                    contract_preserved: true,
-                    counterexample: BTreeMap::new(),
-                    detail: format!(
-                        "equivalence checking skipped for non-scalar parameter type `{}`",
-                        op.ty.display()
-                    ),
-                };
-            }
-        }
-        shared_env_old.insert(op.name.clone(), sym.clone());
-        shared_env_new.insert(np.name.clone(), sym.clone());
-        inspect_vars.push((op.name.clone(), sym));
-    }
-
-    // Assume shared `requires` preconditions (domain of validity)
-    for req in &old_f.requires {
-        if let Some(r_smt) = encode_pure_expr(req, &shared_env_old) {
-            assumptions.push(r_smt);
-        }
-    }
-
-    let Some(old_ret) = encode_pure_block(&old_f.body, &shared_env_old) else {
-        return FnDiffResult {
-            fn_name: old_f.name.clone(),
-            status: DiffStatus::Unchecked,
-            contract_preserved: true,
-            counterexample: BTreeMap::new(),
-            detail:
-                "old body contains non-collapsible loop/effect; requires Tier 2 differential sim"
-                    .into(),
-        };
-    };
-    let Some(new_ret) = encode_pure_block(&new_f.body, &shared_env_new) else {
-        return FnDiffResult {
-            fn_name: old_f.name.clone(),
-            status: DiffStatus::Unchecked,
-            contract_preserved: true,
-            counterexample: BTreeMap::new(),
-            detail:
-                "new body contains non-collapsible loop/effect; requires Tier 2 differential sim"
-                    .into(),
-        };
-    };
-
-    let ret_sort = if old_f.ret_ty == TypeExpr::Bool {
-        "Bool"
-    } else {
-        "Int"
-    };
-    let mut smt = String::new();
-    for d in &decls {
-        smt.push_str(d);
-        smt.push('\n');
-    }
-    smt.push_str(&format!("(declare-const __old_ret {})\n", ret_sort));
-    smt.push_str(&format!("(declare-const __new_ret {})\n", ret_sort));
-    for a in &assumptions {
-        smt.push_str(&format!("(assert {})\n", a));
-    }
-    smt.push_str(&format!("(assert (= __old_ret {}))\n", old_ret));
-    smt.push_str(&format!("(assert (= __new_ret {}))\n", new_ret));
-    smt.push_str("(assert (not (= __old_ret __new_ret)))\n");
-    smt.push_str("(check-sat)\n");
-
-    let mut get_vals: Vec<String> = inspect_vars.iter().map(|(_, s)| s.clone()).collect();
-    get_vals.push("__old_ret".into());
-    get_vals.push("__new_ret".into());
-    let gv_cmd = format!("(get-value ({}))", get_vals.join(" "));
-
-    let reply = match z3_pool::query_z3(&smt, Some(&gv_cmd)) {
-        Ok(o) => o,
-        Err(e) => {
-            return FnDiffResult {
-                fn_name: old_f.name.clone(),
-                status: DiffStatus::Unchecked,
-                contract_preserved: true,
-                counterexample: BTreeMap::new(),
-                detail: format!("Z3 invocation error: {}", e),
-            };
-        }
-    };
-
-    let first_line = reply.status.trim();
-    if first_line == "unsat" {
-        FnDiffResult {
-            fn_name: old_f.name.clone(),
-            status: DiffStatus::Equivalent,
-            contract_preserved: true,
-            counterexample: BTreeMap::new(),
-            detail: "Z3 mathematically proved ∀x: old(x) == new(x) across all inputs!".into(),
-        }
-    } else if first_line == "sat" {
-        let mut ce = BTreeMap::new();
-        let raw_vals = parse_z3_get_value(&reply.model_raw);
-        for (human, sym) in &inspect_vars {
-            if let Some(v) = raw_vals.get(sym) {
-                ce.insert(human.clone(), v.clone());
-            }
-        }
-        if let Some(ov) = raw_vals.get("__old_ret") {
-            ce.insert("old_result".into(), ov.clone());
-        }
-        if let Some(nv) = raw_vals.get("__new_ret") {
-            ce.insert("new_result".into(), nv.clone());
-        }
-        FnDiffResult {
-            fn_name: old_f.name.clone(),
-            status: DiffStatus::Divergent,
-            contract_preserved: true,
-            counterexample: ce,
-            detail: "Z3 found concrete input where refactored function diverges from original!"
-                .into(),
-        }
-    } else {
-        FnDiffResult {
-            fn_name: old_f.name.clone(),
-            status: DiffStatus::Unchecked,
-            contract_preserved: true,
-            counterexample: BTreeMap::new(),
-            detail: format!("Z3 returned `{}`", first_line),
-        }
     }
 }
 
@@ -375,210 +188,6 @@ fn parse_z3_get_value(out: &str) -> BTreeMap<String, String> {
         i += 1;
     }
     map
-}
-
-fn encode_pure_block(blk: &Block, init_env: &BTreeMap<String, String>) -> Option<String> {
-    encode_pure_stmts(&blk.stmts, blk.tail.as_deref(), init_env)
-}
-
-fn encode_pure_stmts(
-    stmts: &[Stmt],
-    tail: Option<&Expr>,
-    env: &BTreeMap<String, String>,
-) -> Option<String> {
-    let Some((first, rest)) = stmts.split_first() else {
-        return tail.and_then(|t| encode_pure_expr(t, env));
-    };
-    let mut cur = env.clone();
-    match first {
-        Stmt::Let { name, value, .. } => {
-            let v = encode_pure_expr(value, &cur)?;
-            cur.insert(name.clone(), v);
-            encode_pure_stmts(rest, tail, &cur)
-        }
-        Stmt::Assign {
-            target: LValue::Var(name, _),
-            op,
-            value,
-            ..
-        } => {
-            let rhs = encode_pure_expr(value, &cur)?;
-            let next_v = match op {
-                AssignOp::Assign => rhs,
-                AssignOp::AddAssign => format!("(+ {} {})", cur.get(name)?, rhs),
-                AssignOp::SubAssign => format!("(- {} {})", cur.get(name)?, rhs),
-            };
-            cur.insert(name.clone(), next_v);
-            encode_pure_stmts(rest, tail, &cur)
-        }
-        Stmt::Return { value: Some(v), .. } => encode_pure_expr(v, &cur),
-        Stmt::If {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            let c = encode_pure_expr(cond, &cur)?;
-            // If `then_blk` returns early (guard pattern), join with `rest` as the else continuation!
-            let t_has_ret = then_blk
-                .stmts
-                .iter()
-                .any(|s| matches!(s, Stmt::Return { .. }));
-            if t_has_ret && else_blk.is_none() {
-                let tv = encode_pure_block(then_blk, &cur)?;
-                let ev = encode_pure_stmts(rest, tail, &cur)?;
-                Some(format!("(ite {} {} {})", c, tv, ev))
-            } else if let Some(eb) = else_blk {
-                let e_has_ret = eb.stmts.iter().any(|s| matches!(s, Stmt::Return { .. }));
-                if then_blk.tail.is_some() || eb.tail.is_some() || t_has_ret || e_has_ret {
-                    let tv = encode_pure_block(then_blk, &cur)?;
-                    let ev = encode_pure_block(eb, &cur)?;
-                    Some(format!("(ite {} {} {})", c, tv, ev))
-                } else {
-                    // Statement-form `if c { stmts } else { stmts }` (e.g., SSA-rebuilt branches!)
-                    let then_env = apply_pure_branch_stmts(&then_blk.stmts, &cur)?;
-                    let else_env = apply_pure_branch_stmts(&eb.stmts, &cur)?;
-                    let mut merged = cur.clone();
-                    let all_keys: BTreeSet<String> =
-                        then_env.keys().chain(else_env.keys()).cloned().collect();
-                    for k in all_keys {
-                        match (then_env.get(&k), else_env.get(&k)) {
-                            (Some(vt), Some(ve)) if vt != ve => {
-                                merged.insert(k, format!("(ite {} {} {})", c, vt, ve));
-                            }
-                            (Some(vt), Some(_)) => {
-                                merged.insert(k, vt.clone());
-                            }
-                            _ => {}
-                        }
-                    }
-                    encode_pure_stmts(rest, tail, &merged)
-                }
-            } else {
-                // Single-branch assignment update (e.g., `if n > 0 { acc += closed_form; }`)
-                let then_env = apply_pure_branch_stmts(&then_blk.stmts, &cur)?;
-                let mut merged = cur.clone();
-                for (k, v_then) in &then_env {
-                    if let Some(v_else) = cur.get(k) {
-                        if v_then != v_else {
-                            merged.insert(k.clone(), format!("(ite {} {} {})", c, v_then, v_else));
-                        }
-                    }
-                }
-                encode_pure_stmts(rest, tail, &merged)
-            }
-        }
-        _ => None,
-    }
-}
-
-fn apply_pure_branch_stmts(
-    stmts: &[Stmt],
-    init: &BTreeMap<String, String>,
-) -> Option<BTreeMap<String, String>> {
-    let mut env = init.clone();
-    for s in stmts {
-        match s {
-            Stmt::Assign {
-                target: LValue::Var(n, _),
-                op,
-                value,
-                ..
-            } => {
-                let rhs = encode_pure_expr(value, &env)?;
-                let nv = match op {
-                    AssignOp::Assign => rhs,
-                    AssignOp::AddAssign => format!("(+ {} {})", env.get(n)?, rhs),
-                    AssignOp::SubAssign => format!("(- {} {})", env.get(n)?, rhs),
-                };
-                env.insert(n.clone(), nv);
-            }
-            Stmt::Let { name, value, .. } => {
-                let v = encode_pure_expr(value, &env)?;
-                env.insert(name.clone(), v);
-            }
-            _ => return None,
-        }
-    }
-    Some(env)
-}
-
-fn encode_pure_expr(e: &Expr, env: &BTreeMap<String, String>) -> Option<String> {
-    match e {
-        Expr::IntLit(v, _) => {
-            if *v < 0 {
-                Some(format!("(- {})", -*v))
-            } else {
-                Some(v.to_string())
-            }
-        }
-        Expr::BoolLit(b, _) => Some(if *b { "true" } else { "false" }.into()),
-        Expr::Var(n, _) => env.get(n).cloned(),
-        Expr::Unary { op, expr, .. } => {
-            let v = encode_pure_expr(expr, env)?;
-            match op {
-                UnaryOp::Neg => Some(format!("(- {})", v)),
-                UnaryOp::Not => Some(format!("(not {})", v)),
-            }
-        }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            let l = encode_pure_expr(lhs, env)?;
-            let r = encode_pure_expr(rhs, env)?;
-            match op {
-                BinOp::Add => Some(format!("(+ {} {})", l, r)),
-                BinOp::Sub => Some(format!("(- {} {})", l, r)),
-                BinOp::Mul => Some(format!("(* {} {})", l, r)),
-                BinOp::Div => Some(format!("(div {} {})", l, r)),
-                BinOp::Mod => Some(format!("(mod {} {})", l, r)),
-                BinOp::Shl => {
-                    if let Expr::IntLit(k, _) = rhs.as_ref() {
-                        if (0..=60).contains(k) {
-                            return Some(format!("(* {} {})", l, 1u64 << (*k as u32)));
-                        }
-                    }
-                    None
-                }
-                BinOp::Shr => {
-                    if let Expr::IntLit(k, _) = rhs.as_ref() {
-                        if (0..=60).contains(k) {
-                            return Some(format!("(div {} {})", l, 1u64 << (*k as u32)));
-                        }
-                    }
-                    None
-                }
-                BinOp::BitAnd => {
-                    if let Expr::IntLit(mask, _) = rhs.as_ref() {
-                        if *mask > 0 && (*mask & (*mask + 1)) == 0 {
-                            return Some(format!("(mod {} {})", l, *mask + 1));
-                        }
-                    }
-                    None
-                }
-                BinOp::Eq => Some(format!("(= {} {})", l, r)),
-                BinOp::Ne => Some(format!("(not (= {} {}))", l, r)),
-                BinOp::Lt => Some(format!("(< {} {})", l, r)),
-                BinOp::Le => Some(format!("(<= {} {})", l, r)),
-                BinOp::Gt => Some(format!("(> {} {})", l, r)),
-                BinOp::Ge => Some(format!("(>= {} {})", l, r)),
-                BinOp::And => Some(format!("(and {} {})", l, r)),
-                BinOp::Or => Some(format!("(or {} {})", l, r)),
-                _ => None,
-            }
-        }
-        Expr::IfExpr {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            let c = encode_pure_expr(cond, env)?;
-            let t = encode_pure_block(then_blk, env)?;
-            let el = encode_pure_block(else_blk, env)?;
-            Some(format!("(ite {} {} {})", c, t, el))
-        }
-        Expr::Declassify { expr, .. } | Expr::Sanitize { expr, .. } => encode_pure_expr(expr, env),
-        _ => None,
-    }
 }
 
 pub fn render_diff_verify_human(rep: &DiffVerifyReport) -> String {
@@ -662,22 +271,73 @@ pub struct SynthReport {
     pub notes: Vec<String>,
 }
 
+fn proof_complete(report: &FnVerification) -> bool {
+    report.status == VerifyStatus::Proven
+        && report.obligations_checked > 0
+        && report.obligations_checked == report.obligations_proven
+}
+
+fn module_proven(module: &Module, reports: &[FnVerification]) -> bool {
+    let mut names = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(f) => Some(f.name.as_str()),
+            _ => None,
+        })
+        .peekable();
+    let proven: BTreeSet<_> = reports
+        .iter()
+        .filter(|r| proof_complete(r))
+        .map(|r| r.fn_name.as_str())
+        .collect();
+    names.peek().is_some()
+        && names.all(|name| proven.contains(name))
+        && reports.iter().all(proof_complete)
+}
+
 /// Synthesize complete Z3-proven, test-passing function implementations from a spec-only
 /// Axiom file (`requires`/`ensures`/`test` + `?synth`/`?hole` bodies).
 pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
     let mut notes = Vec::new();
     let mut synthesized_fns = Vec::new();
+    let orig_mod = parse_module(spec_src).map_err(|e| format!("parse error: {}", e.message))?;
 
-    // Stage 1: Try Axiom's built-in CEGIS AutoFix synthesizer first!
+    // An AutoFix transaction can also contain proofs of unrelated functions.
+    // Retain a completed hole only with a proof for its own function.
     let fix_rep = auto_fix_source(spec_src)?;
-    let mut current_src = fix_rep.fixed_source.clone();
-    for act in &fix_rep.applied_fixes {
-        notes.push(act.clone());
+    let mut module =
+        parse_module(&fix_rep.fixed_source).map_err(|e| format!("parse error: {}", e.message))?;
+    for item in &orig_mod.items {
+        let Item::Fn(original) = item else { continue };
+        if !fn_has_hole(original) {
+            continue;
+        }
+        if let Some(Item::Fn(filled)) = module
+            .items
+            .iter_mut()
+            .find(|item| matches!(item, Item::Fn(f) if f.name == original.name))
+        {
+            if !fn_has_hole(filled)
+                && !fix_rep
+                    .final_check
+                    .tier1
+                    .iter()
+                    .any(|r| r.fn_name == original.name && proof_complete(r))
+            {
+                *filled = original.clone();
+                notes.push(format!(
+                    "Discarded AutoFix candidate for `{}` without a complete proof",
+                    original.name
+                ));
+            }
+        }
+    }
+    if notes.is_empty() {
+        notes = fix_rep.applied_fixes;
     }
 
     // Stage 2: For any remaining `?hole`/`?synth` functions, run Expanded Beam Template Synthesis!
-    let mut module =
-        parse_module(&current_src).map_err(|e| format!("parse error: {}", e.message))?;
     let hole_fn_names: Vec<String> = module
         .items
         .iter()
@@ -750,8 +410,7 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
                 .tier1
                 .iter()
                 .find(|v| v.fn_name == *fname)
-                .map(|v| v.status != VerifyStatus::ProofFailed)
-                .unwrap_or(true);
+                .is_some_and(proof_complete);
             if z3_ok {
                 chosen = Some(cand_expr);
                 notes.push(format!(
@@ -775,7 +434,6 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
     }
 
     // Track functions already synthesized by Stage 1 CEGIS too
-    let orig_mod = parse_module(spec_src).map_err(|e| format!("parse error: {}", e.message))?;
     for it in &orig_mod.items {
         if let Item::Fn(f) = it {
             if fn_has_hole(f) && !synthesized_fns.contains(&f.name) {
@@ -794,7 +452,7 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
         }
     }
 
-    current_src = fmt::format_module(&module);
+    let current_src = fmt::format_module(&module);
 
     // Final full verification & test execution
     let mut tests_total = 0usize;
@@ -812,10 +470,7 @@ pub fn synth_from_spec(spec_src: &str) -> Result<SynthReport, String> {
     let fully_proven = !final_rep.tier0.has_errors()
         && final_rep.tier0.holes.is_empty()
         && tests_passed == tests_total
-        && !final_rep
-            .tier1
-            .iter()
-            .any(|v| v.status == VerifyStatus::ProofFailed);
+        && module_proven(&module, &final_rep.tier1);
 
     Ok(SynthReport {
         synthesized_source: current_src,
@@ -1008,4 +663,44 @@ pub fn render_synth_json(rep: &SynthReport) -> String {
         json::str_array(&rep.notes),
         json::esc(&rep.synthesized_source)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_proof_requires_one_complete_report_per_function() {
+        let module = parse_module("module m\nfn f() -> u64 { 0 }\nfn g() -> u64 { 1 }").unwrap();
+        let proven = FnVerification {
+            fn_name: "f".into(),
+            status: VerifyStatus::Proven,
+            obligations_checked: 1,
+            obligations_proven: 1,
+            counterexample: None,
+            note: None,
+        };
+        assert!(!module_proven(&module, std::slice::from_ref(&proven)));
+        let mut reports = [
+            proven.clone(),
+            FnVerification {
+                fn_name: "g".into(),
+                ..proven
+            },
+        ];
+        assert!(module_proven(&module, &reports));
+        for status in [
+            VerifyStatus::Unchecked,
+            VerifyStatus::ProofFailed,
+            VerifyStatus::FallbackSim,
+        ] {
+            reports[1].status = status;
+            assert!(!module_proven(&module, &reports));
+        }
+        reports[1].status = VerifyStatus::Proven;
+        reports[1].obligations_proven = 0;
+        assert!(!module_proven(&module, &reports));
+        reports[1].obligations_checked = 0;
+        assert!(!module_proven(&module, &reports));
+    }
 }

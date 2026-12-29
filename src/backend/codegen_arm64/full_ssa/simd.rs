@@ -391,12 +391,24 @@ impl Arm64Emitter {
                     self.emit_arm64_vec_range_check(12);
                 }
 
+                // On the nonempty path the source loop exits with i == end.
+                self.emit_store_fp_neg(11, iv_off);
                 // X12 = AxVec.data + start*8
                 self.emit(0xf940_018c); // LDR X12, [X12]
                 self.emit(0x8b0a_0d8c); // ADD X12, X12, X10, LSL #3
 
                 // X11 = count = end - start; 4-way unrolled 8-element NEON (`V4,V5,V6,V7`) saturates Apple Silicon 4-wide pipes!
                 self.emit(enc_sub_reg(11, 11, 10));
+                if sl.checked_arithmetic {
+                    self.emit(enc_mov_reg(0, 12)); // data at start
+                    self.emit(enc_mov_reg(1, 11)); // count
+                    self.emit_load_fp_neg(2, layout.alloca_offs[&sl.acc_slot]);
+                    self.emit_imm64_reg(3, u64::from(sl.rop == 1));
+                    self.emit_ext_rt_call("axiom_checked_reduce")?;
+                    self.emit_store_fp_neg(0, layout.alloca_offs[&sl.acc_slot]);
+                    self.words[j_done] = enc_b_cond(j_done, self.words.len(), false_cond);
+                    return Ok(());
+                }
                 self.emit(0xd343_fd6a); // LSR X10, X11, #3 (count / 8)
                 self.emit(0x9240_096b); // AND X11, X11, #7 (count % 8)
 
@@ -578,6 +590,15 @@ impl Arm64Emitter {
 
                 // X10 = (end - start) >> 2, X11 = (end - start) & 3
                 self.emit(enc_sub_reg(11, 11, 10));
+                if sl.checked_arithmetic {
+                    for (dst, src) in [(0, 12), (1, 13), (2, 14), (3, 11)] {
+                        self.emit(enc_mov_reg(dst, src));
+                    }
+                    self.emit_imm64_reg(4, u64::from(*op == VecSimdOp::Sub));
+                    self.emit_ext_rt_call("axiom_checked_map")?;
+                    self.words[j_done] = enc_b_cond(j_done, self.words.len(), false_cond);
+                    return Ok(());
+                }
                 self.emit(0xd342_fd6a); // LSR X10, X11, #2
                 self.emit(0x9240_056b); // AND X11, X11, #3
 

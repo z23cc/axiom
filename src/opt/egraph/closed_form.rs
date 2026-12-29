@@ -155,7 +155,7 @@ pub(super) fn try_synthesize_closed_form_loop(
         // Visits i = 0, s, 2s, ..., (t-1)s where t = ceil(m / s) = (m + s - 1) / s.
         // Sum_{j=0}^{t-1} (a1 * s * j + a0) = (a1 * s) * t*(t-1)/2 + a0 * t, final i = t * s!
         if a3 == 0 && a2 == 0 && step >= 2 {
-            let ks = a1.checked_mul(step)?;
+            let ks = a1.checked_mul(step).filter(|&v| v <= u64::MAX as i128)?;
             // Pure polynomial inductive divisibility + recurrence proof over Real (Z ⊂ R),
             // complete and decidable across all Z3 versions (4.8.x – 5.x):
             //   P1(0)=0 ∧ P1(t+1)=P1(t)+2t => 2 | P1(t) ∀t∈Z>=0 (exact shift >> 1)
@@ -676,7 +676,9 @@ fn extract_poly3_accum_step(
 }
 
 fn match_poly3_in_var(e: &Expr, var: &str) -> Option<(i128, i128, i128, i128)> {
-    match e {
+    // Coefficients become u64 literals in the generated program. Reject
+    // overflowing subexpressions even if a later term would cancel them.
+    let result = match e {
         Expr::Var(v, _) if v == var => Some((0, 0, 1, 0)),
         Expr::IntLit(c, _) => Some((0, 0, 0, *c)),
         Expr::Binary {
@@ -694,27 +696,24 @@ fn match_poly3_in_var(e: &Expr, var: &str) -> Option<(i128, i128, i128, i128)> {
             {
                 return None;
             }
-            let c3 = p3 * q0 + p2 * q1 + p1 * q2 + p0 * q3;
-            let c2 = p2 * q0 + p1 * q1 + p0 * q2;
-            let c1 = p1 * q0 + p0 * q1;
-            let c0 = p0 * q0;
+            // A zero factor can hide a trapping subexpression.
+            if (p3, p2, p1, p0) == (0, 0, 0, 0) || (q3, q2, q1, q0) == (0, 0, 0, 0) {
+                return None;
+            }
+            let c3 = p3
+                .checked_mul(q0)?
+                .checked_add(p2.checked_mul(q1)?)?
+                .checked_add(p1.checked_mul(q2)?)?
+                .checked_add(p0.checked_mul(q3)?)?;
+            let c2 = p2
+                .checked_mul(q0)?
+                .checked_add(p1.checked_mul(q1)?)?
+                .checked_add(p0.checked_mul(q2)?)?;
+            let c1 = p1.checked_mul(q0)?.checked_add(p0.checked_mul(q1)?)?;
+            let c0 = p0.checked_mul(q0)?;
             Some((c3, c2, c1, c0))
         }
-        Expr::Binary {
-            op: BinOp::Shl,
-            lhs,
-            rhs,
-            ..
-        } => {
-            let (a3, a2, a1, a0) = match_poly3_in_var(lhs, var)?;
-            if let Expr::IntLit(sh, _) = rhs.as_ref() {
-                if (0..=30).contains(sh) {
-                    let mul = 1i128 << (*sh as u32);
-                    return Some((a3 * mul, a2 * mul, a1 * mul, a0 * mul));
-                }
-            }
-            None
-        }
+        // A left shift discards high bits, unlike polynomial multiplication.
         Expr::Binary {
             op: BinOp::Add,
             lhs,
@@ -726,7 +725,11 @@ fn match_poly3_in_var(e: &Expr, var: &str) -> Option<(i128, i128, i128, i128)> {
             Some((a3 + b3, a2 + b2, a1 + b1, a0 + b0))
         }
         _ => None,
-    }
+    }?;
+    [result.0, result.1, result.2, result.3]
+        .into_iter()
+        .all(|n| u64::try_from(n).is_ok())
+        .then_some(result)
 }
 
 fn expr_mentions_var(e: &Expr, var: &str) -> bool {
