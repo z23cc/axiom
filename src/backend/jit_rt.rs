@@ -22,6 +22,9 @@ extern "C" {
     pub fn axiom_vec_set_unchecked(v: *mut c_void, idx: u64, val: u64);
     pub fn axiom_vec_len(v: *mut c_void) -> u64;
     pub fn axiom_vec_pop(v: *mut c_void) -> u64;
+    pub fn axiom_vec_sort(v: *mut c_void);
+    pub fn axiom_vec_sort_f64(v: *mut c_void);
+    pub fn axiom_vec_sort_str(v: *mut c_void);
     pub fn axiom_vec_sum(v: *mut c_void) -> u64;
     pub fn axiom_vec_bytes(v: *mut c_void) -> u64;
     // Truly packed Vec<u8> (1 byte/elem) and Vec<f32> (4 bytes/elem)
@@ -61,6 +64,8 @@ extern "C" {
     pub fn axiom_map_has(m: *mut c_void, key: u64) -> u64;
     pub fn axiom_map_len(m: *mut c_void) -> u64;
     pub fn axiom_map_remove(m: *mut c_void, key: u64) -> u64;
+    pub fn axiom_map_keys(m: *mut c_void) -> *mut c_void;
+    pub fn axiom_map_values(m: *mut c_void) -> *mut c_void;
 
     // Metal 3 / Portable C GPU Primitives
     pub fn axiom_gpu_matmul_f32(n: u64) -> f64;
@@ -84,6 +89,8 @@ extern "C" {
     pub fn axiom_smap_has(m: *mut c_void, key: *const i8) -> u64;
     pub fn axiom_smap_len(m: *mut c_void) -> u64;
     pub fn axiom_smap_remove(m: *mut c_void, key: *const i8) -> u64;
+    pub fn axiom_smap_keys(m: *mut c_void) -> *mut c_void;
+    pub fn axiom_smap_values(m: *mut c_void) -> *mut c_void;
 
     // Thread-Safe Refcounted Channel, Context Packets, Structured `spawn` & Native POSIX Socket Http
     pub fn axiom_chan_new() -> *mut c_void;
@@ -227,6 +234,7 @@ extern "C" {
     pub fn axiom_str_starts_with(s: *const i8, pfx: *const i8) -> u64;
     pub fn axiom_str_ends_with(s: *const i8, sfx: *const i8) -> u64;
     pub fn axiom_str_replace(s: *const i8, from: *const i8, to: *const i8) -> *const i8;
+    pub fn axiom_str_split(s: *const i8, delim: *const i8) -> *mut c_void;
     pub fn axiom_timer_us() -> u64;
     pub fn axiom_time_now_ms() -> u64;
     pub fn axiom_time_now_ns() -> u64;
@@ -267,6 +275,9 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_set_unchecked" => (axiom_vec_set_unchecked as *const () as usize as u64, false),
         "axiom_vec_len" => (axiom_vec_len as *const () as usize as u64, false),
         "axiom_vec_pop" => (axiom_vec_pop as *const () as usize as u64, false),
+        "axiom_vec_sort" => (axiom_vec_sort as *const () as usize as u64, false),
+        "axiom_vec_sort_f64" => (axiom_vec_sort_f64 as *const () as usize as u64, false),
+        "axiom_vec_sort_str" => (axiom_vec_sort_str as *const () as usize as u64, false),
         "axiom_vec_sum" => (axiom_vec_sum as *const () as usize as u64, false),
         "axiom_vec_bytes" => (axiom_vec_bytes as *const () as usize as u64, false),
         "axiom_vec_u8_new" => (axiom_vec_u8_new as *const () as usize as u64, false),
@@ -321,6 +332,8 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_map_has" => (axiom_map_has as *const () as usize as u64, false),
         "axiom_map_len" => (axiom_map_len as *const () as usize as u64, false),
         "axiom_map_remove" => (axiom_map_remove as *const () as usize as u64, false),
+        "axiom_map_keys" => (axiom_map_keys as *const () as usize as u64, false),
+        "axiom_map_values" => (axiom_map_values as *const () as usize as u64, false),
         "axiom_gpu_matmul_f32" => (axiom_gpu_matmul_f32 as *const () as usize as u64, true),
         "axiom_gpu_matmul_f16" => (axiom_gpu_matmul_f16 as *const () as usize as u64, true),
         "axiom_gpu_matmul_f16_relu" => {
@@ -352,6 +365,8 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_smap_has" => (axiom_smap_has as *const () as usize as u64, false),
         "axiom_smap_len" => (axiom_smap_len as *const () as usize as u64, false),
         "axiom_smap_remove" => (axiom_smap_remove as *const () as usize as u64, false),
+        "axiom_smap_keys" => (axiom_smap_keys as *const () as usize as u64, false),
+        "axiom_smap_values" => (axiom_smap_values as *const () as usize as u64, false),
         "axiom_chan_new" => (axiom_chan_new as *const () as usize as u64, false),
         "axiom_chan_retain" => (axiom_chan_retain as *const () as usize as u64, false),
         "axiom_chan_send" => (axiom_chan_send as *const () as usize as u64, false),
@@ -482,6 +497,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_str_starts_with" => (axiom_str_starts_with as *const () as usize as u64, false),
         "axiom_str_ends_with" => (axiom_str_ends_with as *const () as usize as u64, false),
         "axiom_str_replace" => (axiom_str_replace as *const () as usize as u64, false),
+        "axiom_str_split" => (axiom_str_split as *const () as usize as u64, false),
         "axiom_timer_us" => (axiom_timer_us as *const () as usize as u64, false),
         "axiom_time_now_ms" => (axiom_time_now_ms as *const () as usize as u64, false),
         "axiom_time_now_ns" => (axiom_time_now_ns as *const () as usize as u64, false),

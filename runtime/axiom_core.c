@@ -671,6 +671,183 @@ uint64_t axiom_vec_pop(void* vp) {
     return v->data[--v->len];
 }
 
+// Fast iterative in-place introsort/quicksort + insertion sort for Vec<u64>, Vec<f64>, Vec<str>
+static inline void ax_isort_u64(uint64_t* a, size_t lo, size_t hi) {
+    for (size_t i = lo + 1; i <= hi; i++) {
+        uint64_t key = a[i];
+        size_t j = i;
+        while (j > lo && a[j - 1] > key) {
+            a[j] = a[j - 1];
+            j--;
+        }
+        a[j] = key;
+    }
+}
+
+void axiom_vec_sort(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || !v->data || v->len < 2) return;
+    uint64_t* a = v->data;
+    size_t stack_lo[64], stack_hi[64];
+    int top = 0;
+    stack_lo[top] = 0;
+    stack_hi[top] = (size_t)(v->len - 1);
+    top++;
+    while (top > 0) {
+        top--;
+        size_t lo = stack_lo[top], hi = stack_hi[top];
+        while (hi > lo) {
+            if (hi - lo <= 16) {
+                ax_isort_u64(a, lo, hi);
+                break;
+            }
+            size_t mid = lo + ((hi - lo) >> 1);
+            if (a[mid] < a[lo]) { uint64_t t = a[lo]; a[lo] = a[mid]; a[mid] = t; }
+            if (a[hi] < a[lo])  { uint64_t t = a[lo]; a[lo] = a[hi];  a[hi] = t; }
+            if (a[hi] < a[mid]) { uint64_t t = a[mid]; a[mid] = a[hi]; a[hi] = t; }
+            uint64_t pivot = a[mid];
+            size_t i = lo, j = hi;
+            for (;;) {
+                while (a[i] < pivot) i++;
+                while (a[j] > pivot) j--;
+                if (i >= j) break;
+                uint64_t t = a[i]; a[i] = a[j]; a[j] = t;
+                i++; j--;
+            }
+            if (j - lo < hi - j) {
+                if (j + 1 < hi && top < 64) { stack_lo[top] = j + 1; stack_hi[top] = hi; top++; }
+                hi = j;
+            } else {
+                if (lo < j && top < 64) { stack_lo[top] = lo; stack_hi[top] = j; top++; }
+                lo = j + 1;
+            }
+        }
+    }
+}
+
+static inline int ax_f64_lt(uint64_t ba, uint64_t bb) {
+    double a = 0.0, b = 0.0;
+    memcpy(&a, &ba, sizeof(double));
+    memcpy(&b, &bb, sizeof(double));
+    if (isnan(a)) return 0;
+    if (isnan(b)) return 1;
+    return a < b;
+}
+
+static inline void ax_isort_f64(uint64_t* a, size_t lo, size_t hi) {
+    for (size_t i = lo + 1; i <= hi; i++) {
+        uint64_t key = a[i];
+        size_t j = i;
+        while (j > lo && ax_f64_lt(key, a[j - 1])) {
+            a[j] = a[j - 1];
+            j--;
+        }
+        a[j] = key;
+    }
+}
+
+void axiom_vec_sort_f64(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || !v->data || v->len < 2) return;
+    uint64_t* a = v->data;
+    size_t stack_lo[64], stack_hi[64];
+    int top = 0;
+    stack_lo[top] = 0;
+    stack_hi[top] = (size_t)(v->len - 1);
+    top++;
+    while (top > 0) {
+        top--;
+        size_t lo = stack_lo[top], hi = stack_hi[top];
+        while (hi > lo) {
+            if (hi - lo <= 16) {
+                ax_isort_f64(a, lo, hi);
+                break;
+            }
+            size_t mid = lo + ((hi - lo) >> 1);
+            if (ax_f64_lt(a[mid], a[lo])) { uint64_t t = a[lo]; a[lo] = a[mid]; a[mid] = t; }
+            if (ax_f64_lt(a[hi], a[lo]))  { uint64_t t = a[lo]; a[lo] = a[hi];  a[hi] = t; }
+            if (ax_f64_lt(a[hi], a[mid])) { uint64_t t = a[mid]; a[mid] = a[hi]; a[hi] = t; }
+            uint64_t pivot = a[mid];
+            size_t i = lo, j = hi;
+            for (;;) {
+                while (ax_f64_lt(a[i], pivot)) i++;
+                while (ax_f64_lt(pivot, a[j])) j--;
+                if (i >= j) break;
+                uint64_t t = a[i]; a[i] = a[j]; a[j] = t;
+                i++; j--;
+            }
+            if (j - lo < hi - j) {
+                if (j + 1 < hi && top < 64) { stack_lo[top] = j + 1; stack_hi[top] = hi; top++; }
+                hi = j;
+            } else {
+                if (lo < j && top < 64) { stack_lo[top] = lo; stack_hi[top] = j; top++; }
+                lo = j + 1;
+            }
+        }
+    }
+}
+
+static inline int ax_str_lt(uint64_t ba, uint64_t bb) {
+    const char* a = (const char*)(uintptr_t)ba;
+    const char* b = (const char*)(uintptr_t)bb;
+    if (!a) a = "";
+    if (!b) b = "";
+    return strcmp(a, b) < 0;
+}
+
+static inline void ax_isort_str(uint64_t* a, size_t lo, size_t hi) {
+    for (size_t i = lo + 1; i <= hi; i++) {
+        uint64_t key = a[i];
+        size_t j = i;
+        while (j > lo && ax_str_lt(key, a[j - 1])) {
+            a[j] = a[j - 1];
+            j--;
+        }
+        a[j] = key;
+    }
+}
+
+void axiom_vec_sort_str(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || !v->data || v->len < 2) return;
+    uint64_t* a = v->data;
+    size_t stack_lo[64], stack_hi[64];
+    int top = 0;
+    stack_lo[top] = 0;
+    stack_hi[top] = (size_t)(v->len - 1);
+    top++;
+    while (top > 0) {
+        top--;
+        size_t lo = stack_lo[top], hi = stack_hi[top];
+        while (hi > lo) {
+            if (hi - lo <= 16) {
+                ax_isort_str(a, lo, hi);
+                break;
+            }
+            size_t mid = lo + ((hi - lo) >> 1);
+            if (ax_str_lt(a[mid], a[lo])) { uint64_t t = a[lo]; a[lo] = a[mid]; a[mid] = t; }
+            if (ax_str_lt(a[hi], a[lo]))  { uint64_t t = a[lo]; a[lo] = a[hi];  a[hi] = t; }
+            if (ax_str_lt(a[hi], a[mid])) { uint64_t t = a[mid]; a[mid] = a[hi]; a[hi] = t; }
+            uint64_t pivot = a[mid];
+            size_t i = lo, j = hi;
+            for (;;) {
+                while (ax_str_lt(a[i], pivot)) i++;
+                while (ax_str_lt(pivot, a[j])) j--;
+                if (i >= j) break;
+                uint64_t t = a[i]; a[i] = a[j]; a[j] = t;
+                i++; j--;
+            }
+            if (j - lo < hi - j) {
+                if (j + 1 < hi && top < 64) { stack_lo[top] = j + 1; stack_hi[top] = hi; top++; }
+                hi = j;
+            } else {
+                if (lo < j && top < 64) { stack_lo[top] = lo; stack_hi[top] = j; top++; }
+                lo = j + 1;
+            }
+        }
+    }
+}
+
 uint64_t ax_platform_timer_us(void) {
 #ifdef __APPLE__
     static mach_timebase_info_data_t tb = {0, 0};
@@ -1202,6 +1379,30 @@ void axiom_map_drop(void* mp) {
     free(m->entries);
     free(m);
     ax_mem_track_free();
+}
+
+void* axiom_map_keys(void* mp) {
+    AxMap* m = (AxMap*)mp;
+    if (!m || m->len == 0) return axiom_vec_new();
+    void* out = axiom_vec_with_capacity(m->len);
+    for (uint64_t i = 0; i < m->cap; i++) {
+        if ((m->ctrl[i] & 0x80u) == 0) {
+            axiom_vec_push(out, m->entries[i].key);
+        }
+    }
+    return out;
+}
+
+void* axiom_map_values(void* mp) {
+    AxMap* m = (AxMap*)mp;
+    if (!m || m->len == 0) return axiom_vec_new();
+    void* out = axiom_vec_with_capacity(m->len);
+    for (uint64_t i = 0; i < m->cap; i++) {
+        if ((m->ctrl[i] & 0x80u) == 0) {
+            axiom_vec_push(out, m->entries[i].val);
+        }
+    }
+    return out;
 }
 
 void axiom_map_set(void* mp, uint64_t key, uint64_t val) {
@@ -2262,6 +2463,38 @@ uint64_t axiom_smap_len(void* mp) {
     return m ? m->len : 0;
 }
 
+void* axiom_smap_keys(void* mp) {
+    AxStrMap* m = (AxStrMap*)mp;
+    if (!m || m->len == 0) return axiom_vec_new();
+    void* out = axiom_vec_with_capacity(m->len);
+    for (uint64_t i = 0; i < m->cap; i++) {
+        if ((m->ctrl[i] & 0x80u) == 0) {
+            const char* k = m->keys[i] ? m->keys[i] : "";
+            size_t kn = strlen(k);
+            char* copy = ax_alloc_str_buf(kn + 1);
+            if (copy) {
+                memcpy(copy, k, kn + 1);
+                axiom_vec_push(out, (uint64_t)(uintptr_t)copy);
+            } else {
+                axiom_vec_push(out, (uint64_t)(uintptr_t)"");
+            }
+        }
+    }
+    return out;
+}
+
+void* axiom_smap_values(void* mp) {
+    AxStrMap* m = (AxStrMap*)mp;
+    if (!m || m->len == 0) return axiom_vec_new();
+    void* out = axiom_vec_with_capacity(m->len);
+    for (uint64_t i = 0; i < m->cap; i++) {
+        if ((m->ctrl[i] & 0x80u) == 0) {
+            axiom_vec_push(out, m->vals[i]);
+        }
+    }
+    return out;
+}
+
 uint64_t axiom_smap_remove(void* mp, const char* key) {
     AxStrMap* m = (AxStrMap*)mp;
     if (!m || !key || m->cap == 0) return 0;
@@ -2291,9 +2524,10 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
 #include <sched.h>
 #include <stdatomic.h>
 
-// Lock-free Vyukov MPMC ring buffer fast-path (512 slots = 8 KB L1D-resident, 128B cache-line
-// isolated cursors) with unbounded mutex-backed overflow deque when >512 unread items accumulate.
-#define AX_CHAN_RING 512u
+// Lock-free Vyukov MPMC ring buffer fast-path (2048 slots lazily allocated on first send so
+// idle channels occupy only ~320 bytes, 128B cache-line isolated cursors, zero DMB ISH fence)
+// with unbounded mutex-backed overflow deque when >2048 unread items accumulate.
+#define AX_CHAN_RING 2048u
 #define AX_CHAN_MASK (AX_CHAN_RING - 1u)
 
 typedef struct {
@@ -2302,7 +2536,7 @@ typedef struct {
 } AxChanCell;
 
 typedef struct {
-    AxChanCell ring[AX_CHAN_RING];
+    _Atomic(AxChanCell*) ring;
     _Alignas(128) _Atomic uint64_t enq_pos;
     _Alignas(128) _Atomic uint64_t deq_pos;
     _Alignas(128) _Atomic int32_t waiters;
@@ -2327,12 +2561,28 @@ static inline void ax_cpu_relax(void) {
 #endif
 }
 
+static AxChanCell* ax_chan_ensure_ring(AxChannel* ch) {
+    AxChanCell* r = atomic_load_explicit(&ch->ring, memory_order_acquire);
+    if (__builtin_expect(r != NULL, 1)) return r;
+    pthread_mutex_lock(&ch->mu);
+    r = atomic_load_explicit(&ch->ring, memory_order_relaxed);
+    if (!r) {
+        r = (AxChanCell*)calloc(AX_CHAN_RING, sizeof(AxChanCell));
+        if (r) {
+            for (uint64_t i = 0; i < AX_CHAN_RING; i++) {
+                atomic_init(&r[i].seq, i);
+            }
+            atomic_store_explicit(&ch->ring, r, memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&ch->mu);
+    return r;
+}
+
 void* axiom_chan_new(void) {
     AxChannel* ch = (AxChannel*)calloc(1, sizeof(AxChannel));
     if (!ch) return NULL;
-    for (uint64_t i = 0; i < AX_CHAN_RING; i++) {
-        atomic_init(&ch->ring[i].seq, i);
-    }
+    atomic_init(&ch->ring, NULL);
     atomic_init(&ch->enq_pos, 0);
     atomic_init(&ch->deq_pos, 0);
     atomic_init(&ch->waiters, 0);
@@ -2356,36 +2606,42 @@ void axiom_chan_drop(void* cp) {
     if (__atomic_sub_fetch(&ch->refcount, 1, __ATOMIC_ACQ_REL) > 0) return;
     pthread_mutex_destroy(&ch->mu);
     pthread_cond_destroy(&ch->cv);
+    AxChanCell* r = atomic_load_explicit(&ch->ring, memory_order_relaxed);
+    free(r);
     free(ch->ov_buf);
     free(ch);
     ax_mem_track_free();
 }
 
-static int ax_chan_try_enq_ring(AxChannel* ch, uint64_t val) {
+static int ax_chan_try_enq_ring(AxChannel* ch, AxChanCell* ring, uint64_t val) {
     uint64_t pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);
     for (;;) {
-        AxChanCell* cell = &ch->ring[pos & AX_CHAN_MASK];
+        AxChanCell* cell = &ring[pos & AX_CHAN_MASK];
         uint64_t seq = atomic_load_explicit(&cell->seq, memory_order_acquire);
         int64_t diff = (int64_t)seq - (int64_t)pos;
         if (diff == 0) {
             if (atomic_compare_exchange_weak_explicit(
                     &ch->enq_pos, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
                 cell->val = val;
-                atomic_store_explicit(&cell->seq, pos + 1, memory_order_release);
+                atomic_store_explicit(&cell->seq, pos + 1, memory_order_seq_cst);
                 return 1;
             }
+            ax_cpu_relax();
         } else if (diff < 0) {
             return 0; // ring full
         } else {
+            ax_cpu_relax();
             pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);
         }
     }
 }
 
 static int ax_chan_try_deq_ring(AxChannel* ch, uint64_t* out) {
+    AxChanCell* ring = atomic_load_explicit(&ch->ring, memory_order_acquire);
+    if (!ring) return 0;
     uint64_t pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
     for (;;) {
-        AxChanCell* cell = &ch->ring[pos & AX_CHAN_MASK];
+        AxChanCell* cell = &ring[pos & AX_CHAN_MASK];
         uint64_t seq = atomic_load_explicit(&cell->seq, memory_order_acquire);
         int64_t diff = (int64_t)seq - (int64_t)(pos + 1);
         if (diff == 0) {
@@ -2406,19 +2662,22 @@ static int ax_chan_try_deq_ring(AxChannel* ch, uint64_t* out) {
 void axiom_chan_send(void* cp, uint64_t val) {
     AxChannel* ch = (AxChannel*)cp;
     if (!ch) return;
-    for (int spin = 0; spin < 8; spin++) {
-        if (ax_chan_try_enq_ring(ch, val)) {
-            atomic_thread_fence(memory_order_seq_cst);
-            if (atomic_load_explicit(&ch->waiters, memory_order_relaxed) > 0) {
-                pthread_mutex_lock(&ch->mu);
-                pthread_cond_signal(&ch->cv);
-                pthread_mutex_unlock(&ch->mu);
+    AxChanCell* ring = ax_chan_ensure_ring(ch);
+    if (__builtin_expect(ring != NULL, 1)) {
+        for (int spin = 0; spin < 32; spin++) {
+            if (ax_chan_try_enq_ring(ch, ring, val)) {
+                if (__builtin_expect(
+                        atomic_load_explicit(&ch->waiters, memory_order_acquire) > 0, 0)) {
+                    pthread_mutex_lock(&ch->mu);
+                    pthread_cond_signal(&ch->cv);
+                    pthread_mutex_unlock(&ch->mu);
+                }
+                return;
             }
-            return;
+            ax_cpu_relax();
         }
-        ax_cpu_relax();
     }
-    // Unbounded overflow fallback when >4096 items are queued simultaneously
+    // Unbounded overflow fallback when >2048 items are queued simultaneously
     pthread_mutex_lock(&ch->mu);
     if (ch->ov_count == ch->ov_cap) {
         uint64_t nc = ch->ov_cap ? ch->ov_cap * 2 : 64;
@@ -3341,6 +3600,43 @@ const char* axiom_str_replace(const char* s, const char* from, const char* to) {
     size_t tail = strlen(cur);
     memcpy(dst, cur, tail);
     dst[tail] = '\0';
+    return out;
+}
+
+void* axiom_str_split(const char* s, const char* delim) {
+    void* out = axiom_vec_new();
+    if (!s) return out;
+    size_t slen = strlen(s);
+    size_t dlen = delim ? strlen(delim) : 0;
+    if (dlen == 0) {
+        if (slen > 0) axiom_vec_reserve(out, (uint64_t)slen);
+        for (size_t i = 0; i < slen; i++) {
+            char* part = ax_alloc_str_buf(2);
+            if (part) {
+                part[0] = s[i];
+                part[1] = '\0';
+                axiom_vec_push(out, (uint64_t)(uintptr_t)part);
+            } else {
+                axiom_vec_push(out, (uint64_t)(uintptr_t)"");
+            }
+        }
+        return out;
+    }
+    const char* cur = s;
+    for (;;) {
+        const char* hit = strstr(cur, delim);
+        size_t n = hit ? (size_t)(hit - cur) : strlen(cur);
+        char* part = ax_alloc_str_buf(n + 1);
+        if (part) {
+            if (n > 0) memcpy(part, cur, n);
+            part[n] = '\0';
+            axiom_vec_push(out, (uint64_t)(uintptr_t)part);
+        } else {
+            axiom_vec_push(out, (uint64_t)(uintptr_t)"");
+        }
+        if (!hit) break;
+        cur = hit + dlen;
+    }
     return out;
 }
 

@@ -5,6 +5,7 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_wasm_runtime_call(
     inst: &crate::opt::ssa::SsaInst,
+    fast_math: bool,
     sc: &ScratchLocals,
     val_locals: &BTreeMap<ValueId, u32>,
     val_tys: &BTreeMap<ValueId, SsaType>,
@@ -518,70 +519,78 @@ pub(super) fn emit_wasm_runtime_call(
             write_u32_leb(code, helper_idx);
         }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_sum_f64" => {
-            get(&args[0].1, code)?;
-            code.push(0xA7);
-            code.push(0x22);
-            write_u32_leb(code, sc.aux);
-            code.push(0x28);
-            code.push(0x02);
-            write_u32_leb(code, 0);
-            code.push(0x21);
-            write_u32_leb(code, sc.ptr);
-            code.push(0x20);
-            write_u32_leb(code, sc.aux);
-            code.push(0x28);
-            code.push(0x02);
-            write_u32_leb(code, 4);
-            code.push(0x21);
-            write_u32_leb(code, sc.len);
-            code.push(0x44);
-            code.extend_from_slice(&0.0f64.to_le_bytes());
-            code.push(0x21);
-            write_u32_leb(code, sc.f64a);
-            code.push(0x41);
-            write_i64_sleb(code, 0);
-            code.push(0x21);
-            write_u32_leb(code, sc.idx);
-            code.push(0x02);
-            code.push(0x40);
-            code.push(0x03);
-            code.push(0x40);
-            code.push(0x20);
-            write_u32_leb(code, sc.idx);
-            code.push(0x20);
-            write_u32_leb(code, sc.len);
-            code.push(0x4F);
-            code.push(0x0D);
-            write_u32_leb(code, 1);
-            code.push(0x20);
-            write_u32_leb(code, sc.f64a);
-            code.push(0x20);
-            write_u32_leb(code, sc.ptr);
-            code.push(0x20);
-            write_u32_leb(code, sc.idx);
-            code.push(0x41);
-            write_i64_sleb(code, 3);
-            code.push(0x74);
-            code.push(0x6A);
-            code.push(0x2B); // f64.load
-            code.push(0x03);
-            write_u32_leb(code, 0);
-            code.push(0xA0); // f64.add
-            code.push(0x21);
-            write_u32_leb(code, sc.f64a);
-            code.push(0x20);
-            write_u32_leb(code, sc.idx);
-            code.push(0x41);
-            write_i64_sleb(code, 1);
-            code.push(0x6A);
-            code.push(0x21);
-            write_u32_leb(code, sc.idx);
-            code.push(0x0C);
-            write_u32_leb(code, 0);
-            code.push(0x0B);
-            code.push(0x0B);
-            code.push(0x20);
-            write_u32_leb(code, sc.f64a);
+            if fast_math {
+                // Hardware WASM SIMD128 (`v128.load` + `f64x2.add` 2-lane vector sum + odd tail)
+                get(&args[0].1, code)?;
+                let helper_idx = rt_helpers.require(RtHelper::VecSumF64Simd, mem_pool);
+                code.push(0x10);
+                write_u32_leb(code, helper_idx);
+            } else {
+                get(&args[0].1, code)?;
+                code.push(0xA7);
+                code.push(0x22);
+                write_u32_leb(code, sc.aux);
+                code.push(0x28);
+                code.push(0x02);
+                write_u32_leb(code, 0);
+                code.push(0x21);
+                write_u32_leb(code, sc.ptr);
+                code.push(0x20);
+                write_u32_leb(code, sc.aux);
+                code.push(0x28);
+                code.push(0x02);
+                write_u32_leb(code, 4);
+                code.push(0x21);
+                write_u32_leb(code, sc.len);
+                code.push(0x44);
+                code.extend_from_slice(&0.0f64.to_le_bytes());
+                code.push(0x21);
+                write_u32_leb(code, sc.f64a);
+                code.push(0x41);
+                write_i64_sleb(code, 0);
+                code.push(0x21);
+                write_u32_leb(code, sc.idx);
+                code.push(0x02);
+                code.push(0x40);
+                code.push(0x03);
+                code.push(0x40);
+                code.push(0x20);
+                write_u32_leb(code, sc.idx);
+                code.push(0x20);
+                write_u32_leb(code, sc.len);
+                code.push(0x4F);
+                code.push(0x0D);
+                write_u32_leb(code, 1);
+                code.push(0x20);
+                write_u32_leb(code, sc.f64a);
+                code.push(0x20);
+                write_u32_leb(code, sc.ptr);
+                code.push(0x20);
+                write_u32_leb(code, sc.idx);
+                code.push(0x41);
+                write_i64_sleb(code, 3);
+                code.push(0x74);
+                code.push(0x6A);
+                code.push(0x2B); // f64.load
+                code.push(0x03);
+                write_u32_leb(code, 0);
+                code.push(0xA0); // f64.add
+                code.push(0x21);
+                write_u32_leb(code, sc.f64a);
+                code.push(0x20);
+                write_u32_leb(code, sc.idx);
+                code.push(0x41);
+                write_i64_sleb(code, 1);
+                code.push(0x6A);
+                code.push(0x21);
+                write_u32_leb(code, sc.idx);
+                code.push(0x0C);
+                write_u32_leb(code, 0);
+                code.push(0x0B);
+                code.push(0x0B);
+                code.push(0x20);
+                write_u32_leb(code, sc.f64a);
+            }
         }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_vec_with_capacity" => {
             // Allocate 16-byte header + optional `cap * 8` data buffer in linear memory.
@@ -989,8 +998,12 @@ pub(super) fn emit_wasm_runtime_call(
                     | "axiom_str_to_u64"
                     | "axiom_str_trim"
                     | "axiom_str_replace"
+                    | "axiom_str_split"
                     | "axiom_str_eq_slice"
                     | "axiom_str_slice_eq"
+                    | "axiom_vec_sort"
+                    | "axiom_vec_sort_f64"
+                    | "axiom_vec_sort_str"
                     | "axiom_map_new"
                     | "axiom_smap_new"
                     | "axiom_map_set"
@@ -998,9 +1011,13 @@ pub(super) fn emit_wasm_runtime_call(
                     | "axiom_map_get"
                     | "axiom_map_has"
                     | "axiom_map_remove"
+                    | "axiom_map_keys"
+                    | "axiom_map_values"
                     | "axiom_smap_get"
                     | "axiom_smap_has"
                     | "axiom_smap_remove"
+                    | "axiom_smap_keys"
+                    | "axiom_smap_values"
             ) =>
         {
             for (_, av) in args {
@@ -1016,14 +1033,20 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_str_to_u64" => (RtHelper::StrToU64, false),
                 "axiom_str_trim" => (RtHelper::StrTrim, false),
                 "axiom_str_replace" => (RtHelper::StrReplace, false),
+                "axiom_str_split" => (RtHelper::StrSplit, false),
                 "axiom_str_eq_slice" => (RtHelper::StrEqSlice, false),
                 "axiom_str_slice_eq" => (RtHelper::StrSliceEq, false),
+                "axiom_vec_sort" => (RtHelper::VecSort, true),
+                "axiom_vec_sort_f64" => (RtHelper::VecSortF64, true),
+                "axiom_vec_sort_str" => (RtHelper::VecSortStr, true),
                 "axiom_map_new" | "axiom_smap_new" => (RtHelper::MapNew, false),
                 "axiom_map_set" => (RtHelper::MapSet, true),
                 "axiom_smap_set" => (RtHelper::SMapSet, true),
                 "axiom_map_get" => (RtHelper::MapGet, false),
                 "axiom_map_has" => (RtHelper::MapHas, false),
                 "axiom_map_remove" => (RtHelper::MapRemove, false),
+                "axiom_map_keys" | "axiom_smap_keys" => (RtHelper::MapKeys, false),
+                "axiom_map_values" | "axiom_smap_values" => (RtHelper::MapValues, false),
                 "axiom_smap_get" => (RtHelper::SMapGet, false),
                 "axiom_smap_has" => (RtHelper::SMapHas, false),
                 "axiom_smap_remove" => (RtHelper::SMapRemove, false),

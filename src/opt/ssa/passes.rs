@@ -2080,10 +2080,62 @@ impl SsaFn {
                             let op = if then_val == else_val {
                                 SsaOp::Copy(then_val)
                             } else {
-                                SsaOp::Select {
-                                    cond,
-                                    then_val,
-                                    else_val,
+                                // Break loop-carried reduction dependency:
+                                // `select(cond, acc +% delta, acc)` -> `acc +% select(cond, delta, 0)`
+                                // so ARM64/x86_64 CSEL/CMOV and LLVM vectorizers keep the accumulator
+                                // update single-cycle independent of the predicate!
+                                let split = self.blocks[cond_bb].insts.iter().rev().find_map(|i| {
+                                    if i.id == then_val
+                                        && matches!(phi.ty, SsaType::U64 | SsaType::I64)
+                                    {
+                                        if let SsaOp::BinOp {
+                                            op: BinOp::WrapAdd,
+                                            lhs,
+                                            rhs,
+                                        } = i.op
+                                        {
+                                            if lhs == else_val {
+                                                return Some(rhs);
+                                            }
+                                            if rhs == else_val {
+                                                return Some(lhs);
+                                            }
+                                        }
+                                    }
+                                    None
+                                });
+                                if let Some(delta) = split {
+                                    let zero_id = self.next_val;
+                                    self.next_val += 1;
+                                    self.blocks[cond_bb].insts.push(SsaInst {
+                                        id: zero_id,
+                                        ty: phi.ty.clone(),
+                                        op: SsaOp::ConstInt(0),
+                                        span: sp,
+                                    });
+                                    let sel_id = self.next_val;
+                                    self.next_val += 1;
+                                    self.blocks[cond_bb].insts.push(SsaInst {
+                                        id: sel_id,
+                                        ty: phi.ty.clone(),
+                                        op: SsaOp::Select {
+                                            cond,
+                                            then_val: delta,
+                                            else_val: zero_id,
+                                        },
+                                        span: sp,
+                                    });
+                                    SsaOp::BinOp {
+                                        op: BinOp::WrapAdd,
+                                        lhs: else_val,
+                                        rhs: sel_id,
+                                    }
+                                } else {
+                                    SsaOp::Select {
+                                        cond,
+                                        then_val,
+                                        else_val,
+                                    }
                                 }
                             };
                             self.blocks[cond_bb].insts.push(SsaInst {
@@ -2155,10 +2207,62 @@ impl SsaFn {
                             let op = if then_val == else_val {
                                 SsaOp::Copy(then_val)
                             } else {
-                                SsaOp::Select {
-                                    cond,
-                                    then_val,
-                                    else_val,
+                                // Break loop-carried reduction dependency:
+                                // `select(cond, acc +% delta, acc)` -> `acc +% select(cond, delta, 0)`
+                                // so ARM64/x86_64 CSEL/CMOV and LLVM vectorizers keep the accumulator
+                                // update single-cycle independent of the predicate!
+                                let split = self.blocks[cond_bb].insts.iter().rev().find_map(|i| {
+                                    if i.id == then_val
+                                        && matches!(phi.ty, SsaType::U64 | SsaType::I64)
+                                    {
+                                        if let SsaOp::BinOp {
+                                            op: BinOp::WrapAdd,
+                                            lhs,
+                                            rhs,
+                                        } = i.op
+                                        {
+                                            if lhs == else_val {
+                                                return Some(rhs);
+                                            }
+                                            if rhs == else_val {
+                                                return Some(lhs);
+                                            }
+                                        }
+                                    }
+                                    None
+                                });
+                                if let Some(delta) = split {
+                                    let zero_id = self.next_val;
+                                    self.next_val += 1;
+                                    self.blocks[cond_bb].insts.push(SsaInst {
+                                        id: zero_id,
+                                        ty: phi.ty.clone(),
+                                        op: SsaOp::ConstInt(0),
+                                        span: sp,
+                                    });
+                                    let sel_id = self.next_val;
+                                    self.next_val += 1;
+                                    self.blocks[cond_bb].insts.push(SsaInst {
+                                        id: sel_id,
+                                        ty: phi.ty.clone(),
+                                        op: SsaOp::Select {
+                                            cond,
+                                            then_val: delta,
+                                            else_val: zero_id,
+                                        },
+                                        span: sp,
+                                    });
+                                    SsaOp::BinOp {
+                                        op: BinOp::WrapAdd,
+                                        lhs: else_val,
+                                        rhs: sel_id,
+                                    }
+                                } else {
+                                    SsaOp::Select {
+                                        cond,
+                                        then_val,
+                                        else_val,
+                                    }
                                 }
                             };
                             self.blocks[cond_bb].insts.push(SsaInst {

@@ -297,7 +297,7 @@ impl Checker {
                                 in_contract,
                             );
                         }
-                        if matches!(method.as_str(), "push" | "set" | "pop" | "reserve")
+                        if matches!(method.as_str(), "push" | "set" | "pop" | "reserve" | "sort")
                             && !vinfo.mutable
                         {
                             self.error(
@@ -317,7 +317,9 @@ impl Checker {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
-                        if matches!(method.as_str(), "push" | "set" | "reserve") && !vinfo.mutable {
+                        if matches!(method.as_str(), "push" | "set" | "reserve" | "sort")
+                            && !vinfo.mutable
+                        {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -335,7 +337,9 @@ impl Checker {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
-                        if matches!(method.as_str(), "push" | "set" | "reserve") && !vinfo.mutable {
+                        if matches!(method.as_str(), "push" | "set" | "reserve" | "sort")
+                            && !vinfo.mutable
+                        {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -991,7 +995,7 @@ impl Checker {
                 }
                 if matches!(
                     method.as_str(),
-                    "push" | "set" | "set_unchecked" | "pop" | "reserve"
+                    "push" | "set" | "set_unchecked" | "pop" | "reserve" | "sort"
                 ) && !root_mut
                 {
                     self.error(
@@ -1013,7 +1017,7 @@ impl Checker {
                 }
                 if matches!(
                     method.as_str(),
-                    "push" | "set" | "set_unchecked" | "pop" | "reserve"
+                    "push" | "set" | "set_unchecked" | "pop" | "reserve" | "sort"
                 ) && !root_mut
                 {
                     self.error(

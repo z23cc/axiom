@@ -25,6 +25,7 @@ pub(crate) fn module_source(name: &str) -> Option<&'static str> {
         "std_tokenizer" => Some(include_str!("std_tokenizer.ax")),
         "std_result" => Some(include_str!("std_result.ax")),
         "std_compact" => Some(include_str!("std_compact.ax")),
+        "std_tuple" => Some(include_str!("std_tuple.ax")),
         _ => None,
     }
 }
@@ -67,6 +68,7 @@ fn parsed_stdlib_items(mod_name: &str) -> Option<&'static [Item]> {
             "std_tokenizer",
             "std_result",
             "std_compact",
+            "std_tuple",
         ] {
             if let Some(src) = module_source(name) {
                 let mut std_mod = crate::parser::parse_module(src).unwrap_or_else(|e| {
@@ -143,6 +145,25 @@ pub fn link_referenced_stdlib(m: &mut Module) {
                 };
                 if keep {
                     m.items.push(item.clone());
+                }
+            }
+        }
+    }
+
+    // Selectively link built-in Tuple2/Tuple3/Tuple4 generic structs on demand.
+    let want_t2 = refs.contains("Tuple2") && !defined_structs.contains("Tuple2");
+    let want_t3 = refs.contains("Tuple3") && !defined_structs.contains("Tuple3");
+    let want_t4 = refs.contains("Tuple4") && !defined_structs.contains("Tuple4");
+    if want_t2 || want_t3 || want_t4 {
+        if let Some(items) = parsed_stdlib_items("std_tuple") {
+            for item in items {
+                if let Item::Struct(s) = item {
+                    let keep = (s.name == "Tuple2" && want_t2)
+                        || (s.name == "Tuple3" && want_t3)
+                        || (s.name == "Tuple4" && want_t4);
+                    if keep && defined_structs.insert(s.name.clone()) {
+                        m.items.push(item.clone());
+                    }
                 }
             }
         }

@@ -205,6 +205,17 @@ impl Parser {
         let mut expr = self.parse_primary()?;
         loop {
             if self.eat(&TokenKind::Dot) {
+                if let TokenKind::Int(idx) = self.peek().kind {
+                    if idx >= 0 {
+                        let ispan = self.bump().span;
+                        expr = Expr::FieldAccess {
+                            expr: Box::new(expr),
+                            field: format!("_{}", idx),
+                            span: ispan,
+                        };
+                        continue;
+                    }
+                }
                 let (field, fspan) = self.expect_ident("field or method name")?;
                 // Built-in numeric type constants: u64.MAX, i64.MAX, i64.MIN
                 if let Expr::Var(ref base_name, bspan) = expr {
@@ -494,6 +505,36 @@ impl Parser {
                                 span: tok.span,
                             },
                         ],
+                        span: tok.span,
+                    });
+                }
+                if self.eat(&TokenKind::Comma) {
+                    let mut elems = vec![inner];
+                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                        elems.push(self.parse_expr()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    let rspan = self.expect(&TokenKind::RParen, "')'")?.span;
+                    if elems.len() < 2 || elems.len() > 4 {
+                        return Err(ParseError {
+                            message: format!(
+                                "tuple literals support between 2 and 4 elements, found {}",
+                                elems.len()
+                            ),
+                            span: rspan,
+                        });
+                    }
+                    let name = format!("Tuple{}", elems.len());
+                    let fields = elems
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, e)| (format!("_{}", i), e))
+                        .collect();
+                    return Ok(Expr::StructLit {
+                        name,
+                        fields,
                         span: tok.span,
                     });
                 }

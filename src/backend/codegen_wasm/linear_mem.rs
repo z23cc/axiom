@@ -24,6 +24,7 @@ pub(super) use helpers::{
 
 /// Compile a Full-SSA `SsaFn` using WebAssembly Linear Memory (static UTF-8 strings +
 /// `$heap_ptr` auto-growing bump allocator for structs, payload enums, `Str.*`, and `Vec.*`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_wasm_body_from_full_ssa(
     f: &FnDef,
     ssa: &SsaFn,
@@ -32,6 +33,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
     fn_defs: &BTreeMap<String, &FnDef>,
     mem_pool: &mut WasmMemPool,
     rt_helpers: &mut WasmRtHelpers,
+    is_wasi: bool,
 ) -> Option<Vec<u8>> {
     if ssa.params.len() != f.params.len() {
         return None;
@@ -77,7 +79,6 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 | SsaOp::BoxI64(_)
                 | SsaOp::UnboxI64 { .. }
                 | SsaOp::Select { .. }
-                | SsaOp::GlobalClockNow
                 | SsaOp::UnaryOp { .. }
                 | SsaOp::VecGet { .. }
                 | SsaOp::VecSet { .. }
@@ -87,6 +88,11 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 | SsaOp::Print { .. }
                 | SsaOp::Assert { .. }
                 | SsaOp::Trap => {}
+                SsaOp::GlobalClockNow => {
+                    if is_wasi {
+                        return None;
+                    }
+                }
                 SsaOp::Alloca(ty) => {
                     if layout.type_expr_word_width(ty) == 0 {
                         return None;
@@ -148,7 +154,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_str_trim" if args.len() == 1 => {
                         needs_heap = true;
                     }
-                    "axiom_str_concat" if args.len() == 2 => {
+                    "axiom_str_concat" | "axiom_str_split" if args.len() == 2 => {
                         needs_heap = true;
                     }
                     "axiom_str_slice" | "axiom_str_replace" if args.len() == 3 => {
@@ -187,7 +193,16 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_map_get" | "axiom_map_has" | "axiom_map_remove" | "axiom_smap_get"
                     | "axiom_smap_has" | "axiom_smap_remove"
                         if args.len() == 2 => {}
+                    "axiom_map_keys" | "axiom_map_values" | "axiom_smap_keys"
+                    | "axiom_smap_values"
+                        if args.len() == 1 =>
+                    {
+                        needs_heap = true;
+                    }
                     "axiom_vec_pop"
+                    | "axiom_vec_sort"
+                    | "axiom_vec_sort_f64"
+                    | "axiom_vec_sort_str"
                     | "axiom_vec_sum"
                     | "axiom_vec_sum_f64"
                     | "axiom_vec_len"
@@ -853,19 +868,50 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     has_result = false;
                     for av in args {
                         let aty = val_tys.get(av)?;
-                        match full_ssa_wasm_val_ty(aty)? {
-                            VAL_I64 => {
-                                get(av, &mut code)?;
-                                code.push(0x10);
-                                write_u32_leb(&mut code, 2); // env.console_i64
+                        if is_wasi {
+                            match aty {
+                                SsaType::Str => {
+                                    get(av, &mut code)?;
+                                    let h = rt_helpers.require(RtHelper::WasiWriteStr, mem_pool);
+                                    code.push(0x10);
+                                    write_u32_leb(&mut code, h);
+                                }
+                                SsaType::I64 => {
+                                    get(av, &mut code)?;
+                                    let h = rt_helpers.require(RtHelper::WasiWriteI64, mem_pool);
+                                    code.push(0x10);
+                                    write_u32_leb(&mut code, h);
+                                }
+                                SsaType::Bool => {
+                                    get(av, &mut code)?;
+                                    code.push(0xAD);
+                                    let h = rt_helpers.require(RtHelper::WasiWriteU64, mem_pool);
+                                    code.push(0x10);
+                                    write_u32_leb(&mut code, h);
+                                }
+                                _ if full_ssa_wasm_val_ty(aty)? == VAL_I64 => {
+                                    get(av, &mut code)?;
+                                    let h = rt_helpers.require(RtHelper::WasiWriteU64, mem_pool);
+                                    code.push(0x10);
+                                    write_u32_leb(&mut code, h);
+                                }
+                                _ => {}
                             }
-                            VAL_I32 => {
-                                get(av, &mut code)?;
-                                code.push(0xAD);
-                                code.push(0x10);
-                                write_u32_leb(&mut code, 2);
+                        } else {
+                            match full_ssa_wasm_val_ty(aty)? {
+                                VAL_I64 => {
+                                    get(av, &mut code)?;
+                                    code.push(0x10);
+                                    write_u32_leb(&mut code, 2); // env.console_i64
+                                }
+                                VAL_I32 => {
+                                    get(av, &mut code)?;
+                                    code.push(0xAD);
+                                    code.push(0x10);
+                                    write_u32_leb(&mut code, 2);
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -890,6 +936,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 SsaOp::RuntimeCall { .. } => {
                     if let Some(res) = runtime::emit_wasm_runtime_call(
                         inst,
+                        f.fast_math,
                         &sc,
                         &val_locals,
                         &val_tys,

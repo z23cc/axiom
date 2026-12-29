@@ -256,6 +256,10 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_smap_has(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_smap_len(ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_smap_remove(ptr, ptr)\n");
+    header.push_str("declare noalias ptr @axiom_smap_keys(ptr)\n");
+    header.push_str("declare noalias ptr @axiom_smap_values(ptr)\n");
+    header.push_str("declare noalias ptr @axiom_map_keys(ptr)\n");
+    header.push_str("declare noalias ptr @axiom_map_values(ptr)\n");
     header.push_str("declare ptr @axiom_chan_new()\n");
     header.push_str("declare void @axiom_chan_retain(ptr)\n");
     header.push_str("declare void @axiom_chan_send(ptr, i64)\n");
@@ -340,6 +344,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_str_starts_with(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_str_ends_with(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare ptr @axiom_str_replace(ptr, ptr, ptr)\n");
+    header.push_str("declare noalias ptr @axiom_str_split(ptr, ptr)\n");
     header.push_str("declare i64 @axiom_time_now_ms()\n");
     header.push_str("declare i64 @axiom_time_now_ns()\n");
     header.push_str("declare i64 @axiom_clock_now()\n");
@@ -356,6 +361,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @axiom_vec_set_unchecked(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_vec_len(ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_vec_pop(ptr)\n");
+    header.push_str("declare void @axiom_vec_sort(ptr)\n");
+    header.push_str("declare void @axiom_vec_sort_f64(ptr)\n");
+    header.push_str("declare void @axiom_vec_sort_str(ptr)\n");
     header.push_str("declare i64 @axiom_vec_sum(ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_vec_bytes(ptr) readonly nounwind willreturn\n");
     header.push_str("declare noalias ptr @axiom_vec_u8_new()\n");

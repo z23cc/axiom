@@ -19,6 +19,40 @@ impl Parser {
     }
 
     pub(super) fn parse_single_type(&mut self) -> Result<TypeExpr, ParseError> {
+        // Unit `()` or tuple types `(T0, T1)` .. `(T0, T1, T2, T3)`
+        if self.eat(&TokenKind::LParen) {
+            if self.eat(&TokenKind::RParen) {
+                return Ok(TypeExpr::Unit);
+            }
+            let first = self.parse_type()?;
+            if self.eat(&TokenKind::Comma) {
+                let mut elems = vec![first];
+                while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                    elems.push(self.parse_type()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let rspan = self.expect(&TokenKind::RParen, "')'")?.span;
+                if elems.len() < 2 || elems.len() > 4 {
+                    return Err(ParseError {
+                        message: format!(
+                            "tuples support between 2 and 4 elements, found {}",
+                            elems.len()
+                        ),
+                        span: rspan,
+                    });
+                }
+                let joined = elems
+                    .iter()
+                    .map(|t| t.display())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                return Ok(TypeExpr::Named(format!("Tuple{}<{}>", elems.len(), joined)));
+            }
+            self.expect(&TokenKind::RParen, "')'")?;
+            return Ok(first);
+        }
         let (mut name, _span) = self.expect_ident("type name")?;
         while self.eat(&TokenKind::ColonColon) {
             let (sub, _) = self.expect_ident("qualified type name")?;

@@ -12,7 +12,7 @@ impl Parser {
 
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             match self.peek().kind {
-                TokenKind::Let => stmts.push(self.parse_let()?),
+                TokenKind::Let => stmts.extend(self.parse_let_stmts()?),
                 TokenKind::Return => stmts.push(self.parse_return()?),
                 TokenKind::Fail => stmts.push(self.parse_fail()?),
                 TokenKind::While => stmts.push(self.parse_while()?),
@@ -203,8 +203,112 @@ impl Parser {
         }
     }
 
-    pub(super) fn parse_let(&mut self) -> Result<Stmt, ParseError> {
+    pub(super) fn parse_let_stmts(&mut self) -> Result<Vec<Stmt>, ParseError> {
         let span = self.expect(&TokenKind::Let, "'let'")?.span;
+        // Tuple destructuring: `let (a, mut b, _) [: (T0, T1, T2)] = expr;`
+        if self.eat(&TokenKind::LParen) {
+            let mut bindings: Vec<(bool, Option<String>, Span)> = Vec::new();
+            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                let bspan = self.peek().span;
+                if self.eat(&TokenKind::Underscore) {
+                    bindings.push((false, None, bspan));
+                } else {
+                    let is_mut = self.eat(&TokenKind::Mut);
+                    let (bname, nspan) = self.expect_ident("tuple binding name")?;
+                    bindings.push((is_mut, Some(bname), nspan));
+                }
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let rspan = self.expect(&TokenKind::RParen, "')'")?.span;
+            if bindings.len() < 2 || bindings.len() > 4 {
+                return Err(ParseError {
+                    message: format!(
+                        "tuple destructuring supports between 2 and 4 elements, found {}",
+                        bindings.len()
+                    ),
+                    span: rspan,
+                });
+            }
+            let ty = if self.eat(&TokenKind::Colon) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::Eq, "'='")?;
+            let value = self.parse_expr()?;
+            self.expect(&TokenKind::Semi, "';'")?;
+
+            // Direct destructuring of a tuple literal without explicit type annotation
+            // evaluates elements into temps first so `let (a, b) = (b, a);` and moving
+            // owned containers (`Vec`/`Map`) both work cleanly without DROP_ALIAS.
+            if ty.is_none() {
+                if let Expr::StructLit {
+                    ref name,
+                    ref fields,
+                    ..
+                } = value
+                {
+                    if matches!(name.as_str(), "Tuple2" | "Tuple3" | "Tuple4")
+                        && fields.len() == bindings.len()
+                    {
+                        let mut out = Vec::with_capacity(bindings.len() * 2);
+                        let mut tmps = Vec::with_capacity(bindings.len());
+                        for (idx, (_, fexpr)) in fields.iter().enumerate() {
+                            let tname = format!("__tup_{}_{}", span.start, idx);
+                            out.push(Stmt::Let {
+                                mutable: false,
+                                name: tname.clone(),
+                                ty: None,
+                                value: fexpr.clone(),
+                                span,
+                            });
+                            tmps.push(tname);
+                        }
+                        for (idx, (is_mut, bname, bspan)) in bindings.into_iter().enumerate() {
+                            if let Some(var) = bname {
+                                out.push(Stmt::Let {
+                                    mutable: is_mut,
+                                    name: var,
+                                    ty: None,
+                                    value: Expr::Var(tmps[idx].clone(), bspan),
+                                    span: bspan,
+                                });
+                            }
+                        }
+                        return Ok(out);
+                    }
+                }
+            }
+
+            let tmp = format!("__tup_{}", span.start);
+            let mut out = Vec::with_capacity(1 + bindings.len());
+            out.push(Stmt::Let {
+                mutable: false,
+                name: tmp.clone(),
+                ty,
+                value,
+                span,
+            });
+            for (idx, (is_mut, bname, bspan)) in bindings.into_iter().enumerate() {
+                if let Some(var) = bname {
+                    out.push(Stmt::Let {
+                        mutable: is_mut,
+                        name: var,
+                        ty: None,
+                        value: Expr::FieldAccess {
+                            expr: Box::new(Expr::Var(tmp.clone(), bspan)),
+                            field: format!("_{}", idx),
+                            span: bspan,
+                        },
+                        span: bspan,
+                    });
+                }
+            }
+            return Ok(out);
+        }
+
         let mutable = self.eat(&TokenKind::Mut);
         let (name, _) = self.expect_ident("variable name")?;
         let ty = if self.eat(&TokenKind::Colon) {
@@ -215,13 +319,13 @@ impl Parser {
         self.expect(&TokenKind::Eq, "'='")?;
         let value = self.parse_expr()?;
         self.expect(&TokenKind::Semi, "';'")?;
-        Ok(Stmt::Let {
+        Ok(vec![Stmt::Let {
             mutable,
             name,
             ty,
             value,
             span,
-        })
+        }])
     }
 
     pub(super) fn parse_return(&mut self) -> Result<Stmt, ParseError> {
@@ -313,6 +417,147 @@ impl Parser {
 
     pub(super) fn parse_for_range(&mut self) -> Result<Stmt, ParseError> {
         let span = self.expect(&TokenKind::For, "'for'")?.span;
+        // Map entry iteration: `for (k, v) in map { ... }`
+        if self.eat(&TokenKind::LParen) {
+            let k_span = self.peek().span;
+            let k_bind = if self.eat(&TokenKind::Underscore) {
+                None
+            } else {
+                let (k, ks) = self.expect_ident("map key variable")?;
+                Some((k, ks))
+            };
+            self.expect(&TokenKind::Comma, "','")?;
+            let v_bind = if self.eat(&TokenKind::Underscore) {
+                None
+            } else {
+                let (v, vs) = self.expect_ident("map value variable")?;
+                Some((v, vs))
+            };
+            let _ = self.eat(&TokenKind::Comma);
+            self.expect(&TokenKind::RParen, "')'")?;
+            self.expect(&TokenKind::In, "'in'")?;
+            let iter_expr = self.parse_expr()?;
+            let mut body = self.parse_block()?;
+
+            let id = span.start;
+            let mut scope_stmts = Vec::new();
+            let map_var = if let Expr::Var(ref vname, _) = iter_expr {
+                vname.clone()
+            } else {
+                let mv = format!("__map_{id}");
+                scope_stmts.push(Stmt::Let {
+                    mutable: false,
+                    name: mv.clone(),
+                    ty: None,
+                    value: iter_expr,
+                    span,
+                });
+                mv
+            };
+
+            let need_keys = k_bind.is_some() || v_bind.is_none();
+            let need_vals = v_bind.is_some();
+            let mk = format!("__mk_{id}");
+            let mv = format!("__mv_{id}");
+            let mi = format!("__mi_{id}");
+
+            if need_keys {
+                scope_stmts.push(Stmt::Let {
+                    mutable: false,
+                    name: mk.clone(),
+                    ty: None,
+                    value: Expr::MethodCall {
+                        receiver: map_var.clone(),
+                        method: "keys".into(),
+                        args: Vec::new(),
+                        span,
+                    },
+                    span,
+                });
+            }
+            if need_vals {
+                scope_stmts.push(Stmt::Let {
+                    mutable: false,
+                    name: mv.clone(),
+                    ty: None,
+                    value: Expr::MethodCall {
+                        receiver: map_var,
+                        method: "values".into(),
+                        args: Vec::new(),
+                        span,
+                    },
+                    span,
+                });
+            }
+
+            let len_recv = if need_keys { mk.clone() } else { mv.clone() };
+            let mut prefix_stmts = Vec::new();
+            if let Some((kname, ksp)) = k_bind {
+                prefix_stmts.push(Stmt::Let {
+                    mutable: false,
+                    name: kname,
+                    ty: None,
+                    value: Expr::MethodCall {
+                        receiver: mk,
+                        method: "get".into(),
+                        args: vec![CallArg {
+                            mode: ParamMode::Read,
+                            expr: Expr::Var(mi.clone(), ksp),
+                            span: ksp,
+                        }],
+                        span: ksp,
+                    },
+                    span: ksp,
+                });
+            }
+            if let Some((vname, vsp)) = v_bind {
+                prefix_stmts.push(Stmt::Let {
+                    mutable: false,
+                    name: vname,
+                    ty: None,
+                    value: Expr::MethodCall {
+                        receiver: mv,
+                        method: "get".into(),
+                        args: vec![CallArg {
+                            mode: ParamMode::Read,
+                            expr: Expr::Var(mi.clone(), vsp),
+                            span: vsp,
+                        }],
+                        span: vsp,
+                    },
+                    span: vsp,
+                });
+            }
+            let _ = k_span;
+            prefix_stmts.extend(body.stmts);
+            body.stmts = prefix_stmts;
+
+            scope_stmts.push(Stmt::ForRange {
+                var: mi,
+                start: Expr::IntLit(0, span),
+                end: Expr::MethodCall {
+                    receiver: len_recv,
+                    method: "len".into(),
+                    args: Vec::new(),
+                    span,
+                },
+                body,
+                span,
+            });
+
+            // Wrap in a tight lexical `if true { ... }` scope so `__mk` and `__mv` are
+            // deterministically dropped immediately when the `for (k, v)` loop exits!
+            return Ok(Stmt::If {
+                cond: Expr::BoolLit(true, span),
+                then_blk: Block {
+                    stmts: scope_stmts,
+                    tail: None,
+                    span,
+                },
+                else_blk: None,
+                span,
+            });
+        }
         let (var, _) = self.expect_ident("loop variable")?;
         self.expect(&TokenKind::In, "'in'")?;
         let start = self.parse_expr()?;

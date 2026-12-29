@@ -367,6 +367,21 @@ impl<'a> Interpreter<'a> {
                 };
                 Ok(Value::Str(out))
             }
+            ("Str", "split") => {
+                let parts: Vec<String> = match (eval_args.first(), eval_args.get(1)) {
+                    (Some(Value::Str(s)), Some(Value::Str(delim))) => {
+                        if delim.is_empty() {
+                            s.bytes().map(|b| (b as char).to_string()).collect()
+                        } else {
+                            s.split(delim.as_str()).map(String::from).collect()
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                let id = self.world.vec_strs.len();
+                self.world.vec_strs.push(parts);
+                Ok(Value::VecStrHandle(id))
+            }
             ("Time", "now_ms") => Ok(Value::U64(unsafe {
                 crate::backend::jit_rt::axiom_time_now_ms()
             })),
@@ -1033,6 +1048,10 @@ impl<'a> Interpreter<'a> {
                         }
                         "len" => Ok(Value::U64(vec.len() as u64)),
                         "pop" => Ok(Value::U64(vec.pop().unwrap_or(0))),
+                        "sort" => {
+                            vec.sort_unstable();
+                            Ok(Value::Unit)
+                        }
                         "sum" => Ok(Value::U64(vec.iter().copied().sum())),
                         "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
                         "reserve" => {
@@ -1054,6 +1073,81 @@ impl<'a> Interpreter<'a> {
                     };
                 }
                 if let Some(Value::MapHandle(mid)) = env.get(receiver).cloned() {
+                    if method == "keys" {
+                        let keys: Vec<MapKey> = self
+                            .world
+                            .maps
+                            .get(mid)
+                            .ok_or_else(|| RuntimeFault::RuntimeError("invalid Map handle".into()))?
+                            .keys()
+                            .cloned()
+                            .collect();
+                        if matches!(keys.first(), Some(MapKey::Str(_))) {
+                            let id = self.world.vec_strs.len();
+                            self.world.vec_strs.push(
+                                keys.into_iter()
+                                    .map(|k| match k {
+                                        MapKey::Str(s) => s,
+                                        MapKey::Int(n) => n.to_string(),
+                                    })
+                                    .collect(),
+                            );
+                            return Ok(Value::VecStrHandle(id));
+                        } else {
+                            let id = self.world.vecs.len();
+                            self.world.vecs.push(
+                                keys.into_iter()
+                                    .map(|k| match k {
+                                        MapKey::Int(n) => n,
+                                        MapKey::Str(_) => 0,
+                                    })
+                                    .collect(),
+                            );
+                            return Ok(Value::VecHandle(id));
+                        }
+                    }
+                    if method == "values" {
+                        let vals: Vec<Value> = self
+                            .world
+                            .maps
+                            .get(mid)
+                            .ok_or_else(|| RuntimeFault::RuntimeError("invalid Map handle".into()))?
+                            .values()
+                            .cloned()
+                            .collect();
+                        return match vals.first() {
+                            Some(Value::Str(_)) => {
+                                let id = self.world.vec_strs.len();
+                                self.world.vec_strs.push(
+                                    vals.into_iter()
+                                        .map(|v| match v {
+                                            Value::Str(s) => s,
+                                            other => other.display(),
+                                        })
+                                        .collect(),
+                                );
+                                Ok(Value::VecStrHandle(id))
+                            }
+                            Some(Value::F64(_)) => {
+                                let id = self.world.vec_f64s.len();
+                                self.world.vec_f64s.push(
+                                    vals.into_iter()
+                                        .map(|v| v.as_f64().unwrap_or(0.0))
+                                        .collect(),
+                                );
+                                Ok(Value::VecF64Handle(id))
+                            }
+                            _ => {
+                                let id = self.world.vecs.len();
+                                self.world.vecs.push(
+                                    vals.into_iter()
+                                        .map(|v| v.as_i128().unwrap_or(0) as u64)
+                                        .collect(),
+                                );
+                                Ok(Value::VecHandle(id))
+                            }
+                        };
+                    }
                     let map =
                         self.world.maps.get_mut(mid).ok_or_else(|| {
                             RuntimeFault::RuntimeError("invalid Map handle".into())
@@ -1105,6 +1199,10 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Unit)
                         }
                         "len" => Ok(Value::U64(vec.len() as u64)),
+                        "sort" => {
+                            vec.sort_by(|a, b| a.total_cmp(b));
+                            Ok(Value::Unit)
+                        }
                         "sum" => Ok(Value::F64(vec.iter().copied().sum())),
                         "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
                         "reserve" => {
@@ -1254,12 +1352,12 @@ impl<'a> Interpreter<'a> {
                             vec.push(s);
                             Ok(Value::Unit)
                         }
-                        "get" => {
+                        "get" | "get_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
                             Ok(Value::Str(vec.get(idx).cloned().unwrap_or_default()))
                         }
-                        "set" => {
+                        "set" | "set_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
                             let s = match eval_args.get(1) {
@@ -1272,6 +1370,10 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Unit)
                         }
                         "len" => Ok(Value::U64(vec.len() as u64)),
+                        "sort" => {
+                            vec.sort();
+                            Ok(Value::Unit)
+                        }
                         "reserve" => {
                             let cap = eval_args
                                 .first()

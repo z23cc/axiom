@@ -8,6 +8,7 @@ pub mod diff_fuzz;
 pub mod fuzzer;
 pub mod infer_specs;
 pub mod lsp;
+pub mod mem_profile;
 pub mod migrate;
 pub mod oracle;
 pub mod patch;

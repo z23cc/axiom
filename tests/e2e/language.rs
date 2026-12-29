@@ -3993,3 +3993,369 @@ fn main() -> u64 { bench() }
         .unwrap();
     assert!(String::from_utf8_lossy(&f_out.stdout).contains(&expected.display()));
 }
+
+#[test]
+fn wave15_tuples_map_iter_sort_split_mem_profile_lsp_wasi_simd128() {
+    let tmp = std::env::temp_dir().join("axiom_wave15_test");
+    let _ = std::fs::create_dir_all(&tmp);
+
+    // 1. Reduction-split `select i1 %cond, i64 %delta, i64 0` in LLVM IR + lazy 2048-slot Channel
+    let red_src = r#"
+module wave15_red_select
+fn bench() -> u64 {
+    let mut v = Vec.with_capacity(512);
+    for i in 0..512 {
+        v.push((i * 7 + 3) & 511);
+    }
+    v.filter(|x| x % 2 == 0)
+     .map(|x| x * 3 + 1)
+     .fold(0, |acc, y| acc +% y)
+}
+fn main() -> u64 { bench() }
+"#;
+    let red_mod = parse_module(red_src).expect("parse red_src");
+    let (red_ir, _, _, _) = emit_llvm_ir(&red_mod, &BTreeSet::new()).expect("emit red_ir");
+    assert!(
+        red_ir.contains("select i1 ") && red_ir.contains(", i64 0"),
+        "expected reduction-split `select i1 ..., i64 0` in LLVM IR:\n{red_ir}"
+    );
+    let mut ri = Interpreter::new(&red_mod, 0);
+    let red_expected = ri.call_fn("main", &mut []).unwrap();
+    let red_jit = jit_run_native(&red_mod).expect("jit red_mod");
+    assert_eq!(red_jit.value.display(), red_expected.display());
+
+    // Lazy Channel + zero-leak drop
+    let chan_src = r#"
+module wave15_chan
+fn main() -> u64 {
+    let idle: Channel = Channel.new();
+    let active: Channel = Channel.new();
+    for i in 0..32 {
+        active.send(i + 1);
+    }
+    let mut sum: u64 = 0;
+    for i in 0..32 {
+        sum = sum + active.recv();
+    }
+    sum + idle.len()
+}
+"#;
+    let chan_mod = parse_module(chan_src).expect("parse chan_src");
+    let chan_jit = jit_run_native(&chan_mod).expect("jit chan_mod");
+    assert_eq!(chan_jit.value.display(), "528");
+
+    // 2. Tuples (Z3-proven + nested + destructuring), `for (k, v) in map`, `Map.keys/values`,
+    //    `Vec.sort()`, `Vec<f64>.sort()`, `Vec<str>.sort()`, and `Str.split()` across ALL 5 engines!
+    let lang_src = r#"
+module wave15_lang
+
+fn swap_pair(a: u64, b: str) -> (str, u64) {
+    (b, a)
+}
+
+fn swap_u64(a: u64, b: u64) -> (u64, u64)
+    ensures |r| { r.0 == b && r.1 == a }
+{
+    (b, a)
+}
+
+fn triple_sum(t: (u64, u64, u64)) -> u64 {
+    t.0 + t.1 + t.2
+}
+
+fn main() -> u64 {
+    let p = swap_pair(42, "axiom");
+    let (s, n) = p;
+    let (x, y) = swap_u64(10, 25);
+    let nested = ((10, 20), 30);
+    let nsum = nested.0.0 + nested.0.1 + nested.1;
+
+    let t3: (u64, u64, u64) = (1, 2, 3);
+    let ts = triple_sum(t3);
+
+    let mut v = [50, 10, 40, 20, 30];
+    v.sort();
+    let sorted_ok = if v.get(0) == 10 && v.get(2) == 30 && v.get(4) == 50 { 1 } else { 0 };
+
+    let mut vf = Vec.new_f64();
+    vf.push(3.5);
+    vf.push(1.5);
+    vf.push(2.5);
+    vf.sort();
+    let f_ok = if vf.get(0) < vf.get(1) && vf.get(1) < vf.get(2) { 1 } else { 0 };
+
+    let mut parts = Str.split("pear,apple,banana", ",");
+    let plen = parts.len();
+    parts.sort();
+    let s_ok = if Str.eq(parts.get(0), "apple") && Str.eq(parts.get(2), "pear") { 1 } else { 0 };
+
+    let m = Map { "alpha": 100, "beta": 200, "gamma": 300 };
+    let mut msum: u64 = 0;
+    let mut klen: u64 = 0;
+    for (k, val) in m {
+        klen = klen + Str.len(k);
+        msum = msum + val;
+    }
+
+    let im = Map { 1: 10, 2: 20, 3: 30 };
+    let mut ik_sum: u64 = 0;
+    let mut iv_sum: u64 = 0;
+    for (k, val) in im {
+        ik_sum = ik_sum + k;
+        iv_sum = iv_sum + val;
+    }
+
+    // 5 + 42 + 25 + 10 + 60 + 6 + 1 + 1 + 3 + 1 + 600 + 14 + 6 + 60 = 834
+    Str.len(s) + n + x + y + nsum + ts + sorted_ok + f_ok + plen + s_ok + msum + klen + ik_sum + iv_sum
+}
+"#;
+    let lang_mod = parse_module(lang_src).expect("parse lang_src");
+    let chk = axiom::check::check_module(&lang_mod);
+    assert!(
+        !chk.has_errors(),
+        "wave15 lang_src check failed: {:?}",
+        chk.diagnostics
+    );
+    let ver = axiom::smt::verify_module(&lang_mod);
+    assert!(
+        ver.iter()
+            .any(|v| v.fn_name == "swap_u64" && v.status == axiom::smt::VerifyStatus::Proven),
+        "expected Z3 proof on tuple-returning `swap_u64`: {:?}",
+        ver
+    );
+
+    // Engine 1: Interpreter
+    let mut li = Interpreter::new(&lang_mod, 0);
+    assert_eq!(li.call_fn("main", &mut []).unwrap(), Value::U64(834));
+
+    // Engine 2: Native JIT + 0-leak check
+    let live_before = unsafe { axiom::jit_rt::axiom_mem_live_allocs() };
+    let lj = jit_run_native(&lang_mod).expect("jit lang_mod");
+    let live_after = unsafe { axiom::jit_rt::axiom_mem_live_allocs() };
+    assert_eq!(lj.value.display(), "834");
+    assert_eq!(
+        live_after, live_before,
+        "expected 0 heap leaks after tuples + sort + split + map iter"
+    );
+
+    // Engine 3: LLVM Native binary
+    let l_bin = tmp.join("wave15_lang_llvm");
+    let l_built = compile_to_native(&lang_mod, &BTreeSet::new(), &l_bin, false).expect("llvm");
+    let l_out = std::process::Command::new(&l_built.bin_path)
+        .output()
+        .unwrap();
+    assert!(l_out.status.success());
+    assert!(String::from_utf8_lossy(&l_out.stdout).contains("834"));
+
+    // Engine 4: WASM 1.0 + WASI preview1
+    let wasm_res =
+        axiom::codegen_wasm::emit_wasm_module(&lang_mod, &BTreeMap::new()).expect("wasm lang");
+    let wasi_res = axiom::codegen_wasm::emit_wasi_module(&lang_mod).expect("wasi lang");
+    assert!(wasi_res.exported_fns.iter().any(|e| e == "_start"));
+    let wasi_path = tmp.join("wave15_lang.wasi.wasm");
+    let wasm_path = tmp.join("wave15_lang.wasm");
+    std::fs::write(&wasi_path, &wasi_res.bytes).unwrap();
+    std::fs::write(&wasm_path, &wasm_res.bytes).unwrap();
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
+        if node_ok.status.success() {
+            let wasm_run = std::process::Command::new("node")
+                .args([
+                    "-e",
+                    &format!(
+                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n,console_i64:()=>{{}}}}}}).then(r=>console.log(r.instance.exports.main().toString()))",
+                        wasm_path
+                    ),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                wasm_run.status.success()
+                    && String::from_utf8_lossy(&wasm_run.stdout).trim() == "834",
+                "WASM lang run failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&wasm_run.stdout),
+                String::from_utf8_lossy(&wasm_run.stderr)
+            );
+            let wasi_run = std::process::Command::new("node")
+                .args([
+                    "-e",
+                    &format!(
+                        "const fs=require('fs'),{{WASI}}=require('node:wasi'); const w=new WASI({{version:'preview1'}}); WebAssembly.instantiate(fs.readFileSync({:?}), w.getImportObject()).then(r=>w.start(r.instance))",
+                        wasi_path
+                    ),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                wasi_run.status.success()
+                    && String::from_utf8_lossy(&wasi_run.stdout).trim() == "834",
+                "WASI lang run failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&wasi_run.stdout),
+                String::from_utf8_lossy(&wasi_run.stderr)
+            );
+        }
+    }
+
+    // Immutable `Vec.sort()` must be rejected by Tier 0 checker
+    let immut_sort = parse_module("module m\nfn f() -> u64 { let v = [3, 1, 2]; v.sort(); 0 }\n")
+        .expect("parse immut_sort");
+    let immut_chk = axiom::check::check_module(&immut_sort);
+    assert!(
+        immut_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "IMMUTABLE_MUTATION"),
+        "expected IMMUTABLE_MUTATION on immutable v.sort(): {:?}",
+        immut_chk.diagnostics
+    );
+
+    // 3. AI-Native 4.5: Memory Profiler + MCP `axiom_profile_mem` + LSP `infer-specs` CodeAction/CodeLens
+    let prof_src = r#"
+module wave15_prof
+struct Body {
+    x: f64, y: f64, z: f64,
+    mass: f64,
+}
+fn main() -> u64 {
+    let mut bs = Vec<Body>.with_capacity(64);
+    for i in 0..64 {
+        bs.push(Body { x: 1.0, y: 2.0, z: 3.0, mass: 4.0 });
+    }
+    let mut v = Vec.new();
+    for i in 0..64 {
+        v.push(i);
+    }
+    let mut s: f64 = 0.0;
+    for i in 0..bs.len() {
+        let b = bs.get_unchecked(i);
+        s = s + b.x;
+    }
+    if s > 63.5 { v.len() } else { 0 }
+}
+"#;
+    let prep = axiom::mem_profile::profile_memory_source(prof_src, true).expect("mem profile");
+    assert!(prep.soa_vecs_lowered >= 1);
+    assert_eq!(prep.soa_dead_cols_eliminated, 3);
+    assert!(!prep.metal_linked);
+    assert!(
+        prep.hints.iter().any(|h| h.contains("with_capacity")),
+        "expected Vec.with_capacity hint: {:?}",
+        prep.hints
+    );
+    let live = prep.live.as_ref().expect("live memory sample");
+    assert!(live.exit_ok && live.binary_bytes > 0);
+    assert_eq!(live.jit_live_allocs_delta, Some(0));
+
+    let mut mcp = axiom::ai::acp::McpState::default();
+    let list_resp = axiom::ai::acp::handle_mcp_message(
+        &mut mcp,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+    )
+    .expect("mcp tools/list");
+    assert!(list_resp.contains("axiom_profile_mem"));
+    let prof_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"axiom_profile_mem\",\"arguments\":{{\"source\":{},\"live\":false}}}}}}",
+        axiom::util::json::esc(prof_src)
+    );
+    let prof_resp =
+        axiom::ai::acp::handle_mcp_message(&mut mcp, &prof_req).expect("mcp profile_mem");
+    assert!(
+        prof_resp.contains("soa_dead_cols_eliminated") && prof_resp.contains("with_capacity"),
+        "unexpected MCP axiom_profile_mem reply: {prof_resp}"
+    );
+
+    // LSP CodeLens + CodeAction for `infer-specs`
+    let mut lsp = axiom::lsp::LspState::default();
+    let uri = "file:///wave15_infer.ax";
+    let infer_src = "module m\nfn div_safe(a: u64, b: u64) -> u64 { a / b }\n";
+    let _ = axiom::lsp::handle_lsp_message(
+        &mut lsp,
+        &format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"text\":{}}}}}}}",
+            axiom::util::json::esc(uri),
+            axiom::util::json::esc(infer_src)
+        ),
+    );
+    let lenses = axiom::lsp::handle_lsp_message(
+        &mut lsp,
+        &format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/codeLens\",\"params\":{{\"textDocument\":{{\"uri\":{}}}}}}}",
+            axiom::util::json::esc(uri)
+        ),
+    );
+    assert!(
+        lenses[0].contains("axiom.inferSpecs") && lenses[0].contains("Infer Z3 specs"),
+        "expected inferSpecs CodeLens: {}",
+        lenses[0]
+    );
+    let actions = axiom::lsp::handle_lsp_message(
+        &mut lsp,
+        &format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/codeAction\",\"params\":{{\"textDocument\":{{\"uri\":{}}}}}}}",
+            axiom::util::json::esc(uri)
+        ),
+    );
+    assert!(
+        actions[0].contains("Infer Z3-proven specs") && actions[0].contains("b != 0"),
+        "expected inferSpecs CodeAction with `b != 0`: {}",
+        actions[0]
+    );
+
+    // 4. WASM SIMD128 `f64x2.add` (`@fast_math` only; strict IEEE-754 default stays scalar!)
+    let simd_f64_src = r#"
+module wave15_f64x2
+@fast_math
+fn fast_sum(n: u64) -> f64 {
+    let mut v = Vec.with_capacity_f64(n);
+    for i in 0..n { v.push(0.5); }
+    v.sum()
+}
+fn strict_sum(n: u64) -> f64 {
+    let mut v = Vec.with_capacity_f64(n);
+    for i in 0..n { v.push(0.5); }
+    v.sum()
+}
+"#;
+    let sf_mod = parse_module(simd_f64_src).expect("parse simd_f64");
+    let sf_wasm =
+        axiom::codegen_wasm::emit_wasm_module(&sf_mod, &BTreeMap::new()).expect("emit simd_f64");
+    assert!(
+        sf_wasm.bytes.windows(3).any(|w| w == [0xFD, 0xF0, 0x01]),
+        "expected WASM SIMD128 `f64x2.add` (0xFD 0xF0 0x01) in @fast_math Vec<f64>.sum"
+    );
+    let strict_only = parse_module(
+        "module m\nfn s(n: u64) -> f64 { let mut v = Vec.with_capacity_f64(n); for i in 0..n { v.push(0.5); } v.sum() }\n",
+    )
+    .unwrap();
+    let strict_wasm =
+        axiom::codegen_wasm::emit_wasm_module(&strict_only, &BTreeMap::new()).expect("strict wasm");
+    assert!(
+        !strict_wasm
+            .bytes
+            .windows(3)
+            .any(|w| w == [0xFD, 0xF0, 0x01]),
+        "default non-@fast_math Vec<f64>.sum must remain strict IEEE-754 scalar"
+    );
+
+    let sf_path = tmp.join("wave15_f64x2.wasm");
+    std::fs::write(&sf_path, &sf_wasm.bytes).unwrap();
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
+        if node_ok.status.success() {
+            let run = std::process::Command::new("node")
+                .args([
+                    "-e",
+                    &format!(
+                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n,console_i64:()=>{{}}}}}}).then(r=>console.log(r.instance.exports.fast_sum(101n)+','+r.instance.exports.strict_sum(101n)))",
+                        sf_path
+                    ),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success() && String::from_utf8_lossy(&run.stdout).trim() == "50.5,50.5",
+                "WASM f64x2.add execution failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
+}

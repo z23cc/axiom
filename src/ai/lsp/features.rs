@@ -129,6 +129,15 @@ pub(super) fn build_code_lenses(src: &str) -> Vec<String> {
             "{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":1}}}},\"command\":{{\"title\":{},\"command\":\"axiom.inspect\",\"arguments\":[{}]}}}}",
             l, l, esc(&title), esc(&v.fn_name)
         ));
+        if matches!(
+            v.status,
+            VerifyStatus::Unchecked | VerifyStatus::ProofFailed
+        ) {
+            lenses.push(format!(
+                "{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":1}}}},\"command\":{{\"title\":\"✨ Infer Z3 specs\",\"command\":\"axiom.inferSpecs\",\"arguments\":[{}]}}}}",
+                l, l, esc(&v.fn_name)
+            ));
+        }
     }
     lenses
 }
@@ -226,6 +235,23 @@ pub(super) fn build_code_actions(uri: &str, src: &str) -> Vec<String> {
                     esc(&srep.synthesized_source)
                 ));
             }
+        }
+    }
+    if let Ok(irep) = crate::infer_specs::infer_specs_source(src) {
+        if !irep.inferred.is_empty() && irep.annotated_source != src {
+            let title = format!(
+                "✨ Infer Z3-proven specs ({} clause(s), {} -> {} proven)",
+                irep.inferred.len(),
+                irep.proven_before,
+                irep.proven_after
+            );
+            actions.push(format!(
+                "{{\"title\":{},\"kind\":\"refactor.rewrite\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
+                esc(&title),
+                esc(uri),
+                line_count,
+                esc(&irep.annotated_source)
+            ));
         }
     }
     if let Ok(rep) = auto_fix_source(src) {

@@ -578,7 +578,17 @@ impl<'e> Typer<'_, 'e> {
                 container_elem_ty(&self.var(table)??)?
             }
             Expr::TableIndex { table, .. } => TypeExpr::Named(table.clone()),
-            Expr::StructLit { name, .. } => TypeExpr::Named(name.clone()),
+            Expr::StructLit { name, fields, .. } => {
+                if matches!(name.as_str(), "Tuple2" | "Tuple3" | "Tuple4") && !fields.is_empty() {
+                    let elems: Vec<String> = fields
+                        .iter()
+                        .map(|(_, fe)| self.expr(fe).unwrap_or(TypeExpr::U64).display())
+                        .collect();
+                    TypeExpr::Named(format!("{}<{}>", name, elems.join(",")))
+                } else {
+                    TypeExpr::Named(name.clone())
+                }
+            }
             Expr::VariantLit {
                 typestate, variant, ..
             } => TypeExpr::Typestate(typestate.clone(), variant.clone()),
@@ -810,6 +820,7 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
             TypeExpr::Bool
         }
         ("Str", "concat" | "slice" | "trim" | "replace") => TypeExpr::Str,
+        ("Str", "split") => named("Vec<str>"),
         ("Str", "find_byte") => TypeExpr::I64,
         ("Str", _) => TypeExpr::U64,
         ("Fs", "read_text") => tainted_str(),
@@ -880,10 +891,14 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
             (_, "push" | "set" | "reserve") => TypeExpr::Unit,
             (_, "get") => elem,
             (_, "len") => TypeExpr::U64,
+            ("Vec<str>", "sort") => TypeExpr::Unit,
+            ("Vec<str>", "get_unchecked") => elem,
+            ("Vec<str>", "set_unchecked") => TypeExpr::Unit,
             ("Vec<str>", _) => return None,
             (_, "set_unchecked") => TypeExpr::Unit,
             (_, "get_unchecked") => elem,
             ("Vec" | "Vec<f64>" | "Vec<u8>" | "Vec<f32>", "bytes") => TypeExpr::U64,
+            ("Vec" | "Vec<f64>", "sort") => TypeExpr::Unit,
             ("Vec<f64>", "sum") => TypeExpr::F64,
             ("Vec<f32>", "pop" | "sum") => TypeExpr::F64,
             ("Vec<u8>", "pop" | "sum") => TypeExpr::U64,
@@ -894,12 +909,14 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
             _ => return None,
         });
     }
-    if let Some((_, value)) = parse_map_kv_tys(container) {
+    if let Some((key, value)) = parse_map_kv_tys(container) {
         return Some(match method {
             "set" | "reserve" => TypeExpr::Unit,
             "get" => value,
             "len" => TypeExpr::U64,
             "has" | "remove" => TypeExpr::Bool,
+            "keys" => map_elem_vec_ty(&key),
+            "values" => map_elem_vec_ty(&value),
             _ => return None,
         });
     }
@@ -918,6 +935,14 @@ pub(crate) fn table_method_ty(table: &str, method: &str) -> TypeExpr {
         "len" | "sum" | "map_reduce_sum_gpu" => TypeExpr::U64,
         "exists" => TypeExpr::Bool,
         _ => TypeExpr::Unit,
+    }
+}
+
+pub(crate) fn map_elem_vec_ty(ty: &TypeExpr) -> TypeExpr {
+    match ty {
+        TypeExpr::F64 => TypeExpr::Named("Vec<f64>".into()),
+        TypeExpr::Str => TypeExpr::Named("Vec<str>".into()),
+        _ => TypeExpr::Named("Vec".into()),
     }
 }
 

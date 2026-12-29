@@ -699,6 +699,26 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 print!("{}", render_perf_explain_human(&rep));
             }
         }
+        "profile" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let measure_live = !args.iter().any(|a| a == "--no-live");
+            match crate::mem_profile::profile_memory_module(&ws.merged, measure_live) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::mem_profile::render_mem_profile_json(&rep));
+                    } else {
+                        print!("{}", crate::mem_profile::render_mem_profile_human(&rep));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("profile error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
         "context-pack" => {
             let focus = flag_val(args, "--focus");
             let hops = flag_val(args, "--hops")

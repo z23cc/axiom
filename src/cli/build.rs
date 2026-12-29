@@ -7,7 +7,7 @@ use crate::cluster_sim::{
 };
 use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::codegen_llvm::compile_to_native_with_debug;
-use crate::codegen_wasm::{emit_wasm_module, emit_wasm_module_with_str_abi};
+use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_with_str_abi};
 use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native};
 use crate::durable_sqlite::SqliteStore;
 use crate::incremental::IncrementalDb;
@@ -347,12 +347,14 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 }
                 return true;
             }
-            if target == "wasm" {
+            if target == "wasm" || target == "wasi" {
                 let str_abi = args.iter().any(|a| a == "--str-abi");
                 let out_wasm = flag_val(args, "-o")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(format!("./{}.wasm", ws.merged.name)));
-                let wasm_res = if str_abi {
+                let wasm_res = if target == "wasi" {
+                    emit_wasi_module(&ws.merged)
+                } else if str_abi {
                     emit_wasm_module_with_str_abi(&ws.merged, &BTreeMap::new())
                 } else {
                     emit_wasm_module(&ws.merged, &BTreeMap::new())
@@ -363,15 +365,21 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                             eprintln!("failed writing wasm: {}", e);
                             process::exit(1);
                         }
+                        let label = if target == "wasi" {
+                            "WASI preview1"
+                        } else {
+                            "WebAssembly 1.0"
+                        };
                         println!(
-                            "✓ Built WebAssembly 1.0 binary `{}` ({} bytes) | exports: {:?}",
+                            "✓ Built {} binary `{}` ({} bytes) | exports: {:?}",
+                            label,
                             out_wasm.display(),
                             res.bytes.len(),
                             res.exported_fns
                         );
                     }
                     Err(e) => {
-                        eprintln!("wasm build error: {}", e);
+                        eprintln!("{} build error: {}", target, e);
                         process::exit(1);
                     }
                 }

@@ -36,6 +36,10 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
         return 0;
     }
 
+    // Resolve unparameterized tuple literals (`(e0, e1)` parsed as `StructLit { name: "Tuple2" }`)
+    // into concrete `TupleN<T0,T1,...>` instantiations before monomorphizing generic ADTs.
+    resolve_tuple_literals(m);
+
     let mut gen_structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut gen_enums: BTreeMap<String, TypestateDef> = BTreeMap::new();
     for it in &m.items {
@@ -100,6 +104,366 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
     final_items.extend(finalized_impls);
     m.items = final_items;
     created
+}
+
+/// Resolve bare `StructLit { name: "Tuple2" | "Tuple3" | "Tuple4" }` into concrete
+/// `TupleN<T0,T1,...>` names using bottom-up expression typing and top-down expected types.
+fn resolve_tuple_literals(m: &mut Module) {
+    let declared = crate::verify::expr_ty::DeclaredTypes::of(m);
+    let mut fn_param_tys: BTreeMap<String, Vec<TypeExpr>> = BTreeMap::new();
+    let mut struct_field_tys: BTreeMap<String, BTreeMap<String, TypeExpr>> = BTreeMap::new();
+    for item in &m.items {
+        match item {
+            Item::Fn(f) if f.type_params.is_empty() => {
+                fn_param_tys.insert(
+                    f.name.clone(),
+                    f.params.iter().map(|p| p.ty.clone()).collect(),
+                );
+            }
+            Item::Struct(s) if s.type_params.is_empty() => {
+                let mut flds = BTreeMap::new();
+                for fd in &s.fields {
+                    flds.insert(fd.name.clone(), fd.ty.clone());
+                }
+                struct_field_tys.insert(s.name.clone(), flds);
+            }
+            _ => {}
+        }
+    }
+
+    struct TupleResolver<'a> {
+        declared: &'a crate::verify::expr_ty::DeclaredTypes,
+        fn_param_tys: &'a BTreeMap<String, Vec<TypeExpr>>,
+        struct_field_tys: &'a BTreeMap<String, BTreeMap<String, TypeExpr>>,
+    }
+
+    impl<'a> TupleResolver<'a> {
+        fn expected_tuple_args(
+            &self,
+            expected: Option<&TypeExpr>,
+            arity: usize,
+        ) -> Option<Vec<TypeExpr>> {
+            let ty = expected?;
+            let resolved = self.declared.resolve(ty);
+            let TypeExpr::Named(n) = resolved else {
+                return None;
+            };
+            let (base, args) = parse_generic_inst_str(n)?;
+            if base == format!("Tuple{arity}") && args.len() == arity {
+                Some(args)
+            } else {
+                None
+            }
+        }
+
+        fn infer_ty(&self, e: &Expr, env: &BTreeMap<String, TypeExpr>) -> Option<TypeExpr> {
+            self.declared
+                .expr_ty(e, &|name| env.get(name).cloned().map(Some))
+        }
+
+        fn resolve_block(
+            &self,
+            blk: &mut Block,
+            env: &BTreeMap<String, TypeExpr>,
+            ret_ty: &TypeExpr,
+            tail_expected: Option<&TypeExpr>,
+        ) {
+            let mut local_env = env.clone();
+            for st in &mut blk.stmts {
+                self.resolve_stmt(st, &mut local_env, ret_ty);
+            }
+            if let Some(ref mut t) = blk.tail {
+                self.resolve_expr(t, &local_env, tail_expected);
+            }
+        }
+
+        fn resolve_stmt(
+            &self,
+            st: &mut Stmt,
+            env: &mut BTreeMap<String, TypeExpr>,
+            ret_ty: &TypeExpr,
+        ) {
+            match st {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
+                    self.resolve_expr(value, env, ty.as_ref());
+                    let resolved_ty = ty.clone().or_else(|| self.infer_ty(value, env));
+                    if let Some(t) = resolved_ty {
+                        env.insert(name.clone(), t);
+                    }
+                }
+                Stmt::Assign { target, value, .. } => {
+                    let target_ty = match target {
+                        LValue::Var(vn, _) => env.get(vn).cloned(),
+                        LValue::TableField { key, .. } => {
+                            self.resolve_expr(key, env, None);
+                            None
+                        }
+                        LValue::Index { index, .. } => {
+                            self.resolve_expr(index, env, None);
+                            None
+                        }
+                        _ => None,
+                    };
+                    self.resolve_expr(value, env, target_ty.as_ref());
+                }
+                Stmt::Return { value: Some(v), .. } => {
+                    self.resolve_expr(v, env, Some(ret_ty));
+                }
+                Stmt::Fail {
+                    message: Some(v), ..
+                }
+                | Stmt::ExprStmt { expr: v, .. } => {
+                    self.resolve_expr(v, env, None);
+                }
+                Stmt::If {
+                    cond,
+                    then_blk,
+                    else_blk,
+                    ..
+                } => {
+                    self.resolve_expr(cond, env, Some(&TypeExpr::Bool));
+                    self.resolve_block(then_blk, env, ret_ty, None);
+                    if let Some(eb) = else_blk {
+                        self.resolve_block(eb, env, ret_ty, None);
+                    }
+                }
+                Stmt::While {
+                    cond,
+                    invariants,
+                    decreases,
+                    body,
+                    ..
+                } => {
+                    self.resolve_expr(cond, env, Some(&TypeExpr::Bool));
+                    for inv in invariants {
+                        self.resolve_expr(inv, env, Some(&TypeExpr::Bool));
+                    }
+                    if let Some(d) = decreases {
+                        self.resolve_expr(d, env, None);
+                    }
+                    self.resolve_block(body, env, ret_ty, None);
+                }
+                Stmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                }
+                | Stmt::ParFor {
+                    var,
+                    start,
+                    end,
+                    body,
+                    ..
+                } => {
+                    self.resolve_expr(start, env, Some(&TypeExpr::U64));
+                    self.resolve_expr(end, env, Some(&TypeExpr::U64));
+                    let mut inner = env.clone();
+                    inner.insert(var.clone(), TypeExpr::U64);
+                    self.resolve_block(body, &inner, ret_ty, None);
+                }
+                Stmt::ForIn {
+                    var, iter, body, ..
+                } => {
+                    self.resolve_expr(iter, env, None);
+                    let mut inner = env.clone();
+                    if let Some(TypeExpr::Named(ref n)) = self.infer_ty(iter, env) {
+                        if let Some(elem) = crate::verify::expr_ty::vec_elem_ty(n) {
+                            inner.insert(var.clone(), elem);
+                        }
+                    }
+                    self.resolve_block(body, &inner, ret_ty, None);
+                }
+                Stmt::Parallel { body, .. }
+                | Stmt::Spawn { body, .. }
+                | Stmt::Arena { body, .. } => {
+                    self.resolve_block(body, env, ret_ty, None);
+                }
+                _ => {}
+            }
+        }
+
+        fn resolve_expr(
+            &self,
+            e: &mut Expr,
+            env: &BTreeMap<String, TypeExpr>,
+            expected: Option<&TypeExpr>,
+        ) {
+            match e {
+                Expr::StructLit { name, fields, .. }
+                    if matches!(name.as_str(), "Tuple2" | "Tuple3" | "Tuple4") =>
+                {
+                    let exp_args = self.expected_tuple_args(expected, fields.len());
+                    let mut concrete = Vec::with_capacity(fields.len());
+                    for (i, (_, fe)) in fields.iter_mut().enumerate() {
+                        let exp_i = exp_args.as_ref().and_then(|v| v.get(i));
+                        self.resolve_expr(fe, env, exp_i);
+                        let inferred = self.infer_ty(fe, env);
+                        let chosen = match (inferred, exp_i) {
+                            (None, Some(ex)) => ex.clone(),
+                            (Some(TypeExpr::U64), Some(ex @ (TypeExpr::I64 | TypeExpr::F64))) => {
+                                ex.clone()
+                            }
+                            (Some(inf), _) => inf,
+                            (None, None) => TypeExpr::U64,
+                        };
+                        concrete.push(chosen.display());
+                    }
+                    *name = format!("{}<{}>", name, concrete.join(","));
+                }
+                Expr::StructLit { name, fields, .. } => {
+                    let sfields = self.struct_field_tys.get(name.as_str());
+                    for (fname, fe) in fields {
+                        let fexp = sfields.and_then(|m| m.get(fname.as_str()));
+                        self.resolve_expr(fe, env, fexp);
+                    }
+                }
+                Expr::VariantLit { fields, .. } => {
+                    for (_, fe) in fields {
+                        self.resolve_expr(fe, env, None);
+                    }
+                }
+                Expr::Binary { lhs, rhs, .. } => {
+                    self.resolve_expr(lhs, env, None);
+                    self.resolve_expr(rhs, env, None);
+                }
+                Expr::Unary { expr, .. }
+                | Expr::FieldAccess { expr, .. }
+                | Expr::TableIndex { key: expr, .. }
+                | Expr::Old(expr, _)
+                | Expr::Declassify { expr, .. }
+                | Expr::Sanitize { expr, .. }
+                | Expr::Comptime { expr, .. }
+                | Expr::Try { expr, .. } => self.resolve_expr(expr, env, None),
+                Expr::Call { callee, args, .. } => {
+                    let ptys = self.fn_param_tys.get(callee.as_str());
+                    for (i, a) in args.iter_mut().enumerate() {
+                        self.resolve_expr(&mut a.expr, env, ptys.and_then(|p| p.get(i)));
+                    }
+                }
+                Expr::MethodCall { args, .. } => {
+                    for a in args {
+                        self.resolve_expr(&mut a.expr, env, None);
+                    }
+                }
+                Expr::MethodCallExpr { receiver, args, .. } => {
+                    self.resolve_expr(receiver, env, None);
+                    for a in args {
+                        self.resolve_expr(&mut a.expr, env, None);
+                    }
+                }
+                Expr::IfExpr {
+                    cond,
+                    then_blk,
+                    else_blk,
+                    ..
+                } => {
+                    self.resolve_expr(cond, env, Some(&TypeExpr::Bool));
+                    let dummy_ret = expected.cloned().unwrap_or(TypeExpr::Unit);
+                    self.resolve_block(then_blk, env, &dummy_ret, expected);
+                    self.resolve_block(else_blk, env, &dummy_ret, expected);
+                }
+                Expr::Match {
+                    scrutinee, arms, ..
+                } => {
+                    self.resolve_expr(scrutinee, env, None);
+                    for arm in arms {
+                        let mut arm_env = env.clone();
+                        if let Some((bname, Some(bty))) =
+                            self.declared.bound_ty(&arm.pattern, scrutinee, &|name| {
+                                env.get(name).cloned().map(Some)
+                            })
+                        {
+                            arm_env.insert(bname.to_string(), bty);
+                        }
+                        if let Some(ref mut g) = arm.guard {
+                            self.resolve_expr(g, &arm_env, Some(&TypeExpr::Bool));
+                        }
+                        self.resolve_expr(&mut arm.body, &arm_env, expected);
+                    }
+                }
+                Expr::VecLit { elems, .. } => {
+                    let elem_exp = expected.and_then(|t| match t {
+                        TypeExpr::Named(n) => crate::verify::expr_ty::vec_elem_ty(n),
+                        _ => None,
+                    });
+                    for el in elems {
+                        self.resolve_expr(el, env, elem_exp.as_ref());
+                    }
+                }
+                Expr::FormatStr { parts, .. } => {
+                    for p in parts {
+                        if let FormatPart::Expr(ex) = p {
+                            self.resolve_expr(ex, env, None);
+                        }
+                    }
+                }
+                Expr::Handle { body, arms, .. } => {
+                    self.resolve_expr(body, env, expected);
+                    for arm in arms {
+                        self.resolve_expr(&mut arm.body, env, None);
+                    }
+                }
+                Expr::Closure { params, body, .. } => {
+                    let mut cenv = env.clone();
+                    for p in params {
+                        cenv.insert(p.clone(), TypeExpr::U64);
+                    }
+                    self.resolve_expr(body, &cenv, None);
+                }
+                Expr::TierRpc { body, .. } => {
+                    let dummy_ret = expected.cloned().unwrap_or(TypeExpr::Unit);
+                    self.resolve_block(body, env, &dummy_ret, expected);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let resolver = TupleResolver {
+        declared: &declared,
+        fn_param_tys: &fn_param_tys,
+        struct_field_tys: &struct_field_tys,
+    };
+
+    for item in &mut m.items {
+        match item {
+            Item::Fn(f) if f.type_params.is_empty() => {
+                let mut env = BTreeMap::new();
+                for p in &f.params {
+                    env.insert(p.name.clone(), p.ty.clone());
+                }
+                let ret = f.ret_ty.clone();
+                resolver.resolve_block(&mut f.body, &env, &ret, Some(&ret));
+            }
+            Item::Impl(im) if im.type_params.is_empty() => {
+                let self_ty = TypeExpr::Named(im.target_ty.clone());
+                for mf in &mut im.methods {
+                    if !mf.type_params.is_empty() {
+                        continue;
+                    }
+                    let mut env = BTreeMap::new();
+                    for p in &mf.params {
+                        if p.name == "self" {
+                            env.insert("self".into(), self_ty.clone());
+                        } else {
+                            env.insert(p.name.clone(), p.ty.clone());
+                        }
+                    }
+                    let ret = mf.ret_ty.clone();
+                    resolver.resolve_block(&mut mf.body, &env, &ret, Some(&ret));
+                }
+            }
+            Item::Test(t) => {
+                let env = BTreeMap::new();
+                resolver.resolve_block(&mut t.body, &env, &TypeExpr::Unit, None);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The generic impls. The copies of their types get a copy of each.

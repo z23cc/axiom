@@ -223,6 +223,21 @@ impl TypeExpr {
     /// The type that `display` writes as `text`. A type in brackets is kept as this text.
     pub(crate) fn parse(text: &str) -> TypeExpr {
         let text = text.trim();
+        if text == "()" {
+            return TypeExpr::Unit;
+        }
+        if let Some(inner) = text.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            let parts = split_top_level(inner, ',');
+            let arity = parts.len();
+            if (2..=4).contains(&arity) {
+                let joined = parts
+                    .into_iter()
+                    .map(|p| TypeExpr::parse(p).display())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                return TypeExpr::Named(format!("Tuple{}<{}>", arity, joined));
+            }
+        }
         let alts = split_top_level(text, '|');
         if alts.len() > 1 {
             return TypeExpr::Union(alts.into_iter().map(TypeExpr::parse).collect());

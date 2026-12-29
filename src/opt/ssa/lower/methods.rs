@@ -478,6 +478,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Str", "replace") => {
                 Some(self.emit_rt("axiom_str_replace", &eval_args, TypeExpr::Str, span))
             }
+            ("Str", "split") => Some(self.emit_rt(
+                "axiom_str_split",
+                &eval_args,
+                TypeExpr::Named("Vec<str>".into()),
+                span,
+            )),
             ("Str", "byte_at") => {
                 Some(self.emit_rt("axiom_str_byte_at", &eval_args, TypeExpr::U64, span))
             }
@@ -897,6 +903,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             span,
                         )),
                         "pop" => Ok(self.emit_rt("axiom_vec_pop", &[h], TypeExpr::U64, span)),
+                        "sort" => Ok(self.emit_rt("axiom_vec_sort", &[h], TypeExpr::Unit, span)),
                         "sum" => Ok(self.emit_rt("axiom_vec_sum", &[h], TypeExpr::U64, span)),
                         "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
                         "reserve" => {
@@ -969,6 +976,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             span,
                         )),
                         "sum" => Ok(self.emit_rt("axiom_vec_sum_f64", &[h], TypeExpr::F64, span)),
+                        "sort" => {
+                            Ok(self.emit_rt("axiom_vec_sort_f64", &[h], TypeExpr::Unit, span))
+                        }
                         "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
                         "reserve" => {
                             let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
@@ -1129,6 +1139,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
                             Ok(self.emit_rt("axiom_vec_reserve", &[h, cap], TypeExpr::Unit, span))
                         }
+                        "sort" => {
+                            Ok(self.emit_rt("axiom_vec_sort_str", &[h], TypeExpr::Unit, span))
+                        }
                         _ => Err(format!("ssa lower: unknown Vec<str> method '{method}'")),
                     };
                 }
@@ -1157,6 +1170,18 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
                             Ok(self.emit_rt("axiom_map_reserve", &[h, cap], TypeExpr::Unit, span))
                         }
+                        "keys" => Ok(self.emit_rt(
+                            "axiom_map_keys",
+                            &[h],
+                            TypeExpr::Named("Vec".into()),
+                            span,
+                        )),
+                        "values" => Ok(self.emit_rt(
+                            "axiom_map_values",
+                            &[h],
+                            TypeExpr::Named("Vec".into()),
+                            span,
+                        )),
                         _ => Err(format!("ssa lower: unknown Map method '{method}'")),
                     };
                 }
@@ -1386,6 +1411,32 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             "axiom_map_reserve"
                         };
                         Ok(self.emit_rt(sym, &[h, cap], TypeExpr::Unit, span))
+                    }
+                    "keys" => {
+                        let sym = if is_str_key {
+                            "axiom_smap_keys"
+                        } else {
+                            "axiom_map_keys"
+                        };
+                        Ok(self.emit_rt(
+                            sym,
+                            &[h],
+                            crate::verify::expr_ty::map_elem_vec_ty(&kty),
+                            span,
+                        ))
+                    }
+                    "values" => {
+                        let sym = if is_str_key {
+                            "axiom_smap_values"
+                        } else {
+                            "axiom_map_values"
+                        };
+                        Ok(self.emit_rt(
+                            sym,
+                            &[h],
+                            crate::verify::expr_ty::map_elem_vec_ty(&vty),
+                            span,
+                        ))
                     }
                     _ => Err(format!("ssa lower: unknown Map method '{method}'")),
                 };

@@ -344,7 +344,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 i += 1;
                 col += 1;
             }
-            if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            let prev_is_dot = tokens.last().is_some_and(|t| t.kind == TokenKind::Dot);
+            if !prev_is_dot && i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
                 num_str.push('.');
                 i += 1;
                 col += 1;

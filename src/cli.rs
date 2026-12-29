@@ -39,8 +39,9 @@ USAGE:
   axiom init         <dir> [--name <pkg>]          (scaffold an axiom.toml multi-file package with src/main.ax + tests)
   axiom trace        <file.ax|dir> [--json]        (AI time-travel counterexample & test-failure trace debugger)
   axiom explain      <file.ax|dir> [--json]        (AI Performance Oracle: optimization hits + actionable rewrite hints)
+  axiom profile      <file.ax|dir> [--mem] [--no-live] [--json] (Static + Live OS Memory Profiler: RSS, footprint, Auto-SoA DCE, Auto-Arena & leak delta)
   axiom context-pack <file.ax|dir> [--focus <fn>] [--hops 1] [--json] (blast-radius workspace skeleton; saves 90-99% tokens)
-  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|x86_64-fast|wasm] [--cert [--sign-key seed.bin]] [-o out] [--emit-ssa] [--emit-llvm] [--run]
+  axiom build        <file.ax|dir> [--fast|--target native|arm64-fast|x86_64-fast|wasm|wasi] [--cert [--sign-key seed.bin]] [-o out] [--emit-ssa] [--emit-llvm] [--run]
   axiom run          <file.ax|dir> [--jit] [--fn main] [--seed 0x1234] [--db ./durable.db]
   axiom bootstrap [bootstrap/axiomc_self.ax]    (run Stage-0 -> Stage-1 -> Stage-2 == Stage-3 fixed-point proof)
   axiom split     <file.ax|dir> [-o dist_dir]
