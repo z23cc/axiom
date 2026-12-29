@@ -6,7 +6,13 @@ pub struct Span {
     pub end: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Position is not meaning: moving or reformatting code must not change its hash
+/// (`frontend::fn_key` builds cache keys from it).
+impl std::hash::Hash for Span {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VisibilityViolation {
     pub caller_module: String,
     pub target_module: String,
@@ -14,7 +20,7 @@ pub struct VisibilityViolation {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Module {
     pub name: String,
     pub imports: Vec<String>,
@@ -25,7 +31,7 @@ pub struct Module {
 }
 
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Item {
     Struct(StructDef),
     Table(TableDef),
@@ -39,7 +45,7 @@ pub enum Item {
     Impl(ImplDef),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TraitMethodSig {
     pub name: String,
     pub params: Vec<Param>,
@@ -47,14 +53,14 @@ pub struct TraitMethodSig {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TraitDef {
     pub name: String,
     pub methods: Vec<TraitMethodSig>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImplDef {
     pub type_params: Vec<String>,
     pub trait_name: String,
@@ -63,7 +69,7 @@ pub struct ImplDef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RefinementTypeDef {
     pub name: String,
     pub base_ty: TypeExpr,
@@ -71,7 +77,7 @@ pub struct RefinementTypeDef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EffectOpDef {
     pub name: String,
     pub params: Vec<Param>,
@@ -79,21 +85,21 @@ pub struct EffectOpDef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EffectDef {
     pub name: String,
     pub ops: Vec<EffectOpDef>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TestDef {
     pub name: String,
     pub body: Block,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HandlerArm {
     pub op_name: String,
     pub params: Vec<String>,
@@ -101,7 +107,7 @@ pub struct HandlerArm {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ExternFnDef {
     pub name: String,
     pub params: Vec<Param>,
@@ -134,7 +140,7 @@ impl Tier {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FieldDef {
     pub name: String,
     pub ty: TypeExpr,
@@ -142,7 +148,7 @@ pub struct FieldDef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StructDef {
     pub name: String,
     pub type_params: Vec<String>,
@@ -151,7 +157,7 @@ pub struct StructDef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableDef {
     pub tier: Tier,
     pub durable: bool,
@@ -160,14 +166,14 @@ pub struct TableDef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StateVariant {
     pub name: String,
     pub fields: Vec<FieldDef>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TypestateDef {
     pub name: String,
     pub type_params: Vec<String>,
@@ -256,7 +262,7 @@ impl ParamMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Param {
     pub mode: ParamMode,
     pub name: String,
@@ -264,7 +270,7 @@ pub struct Param {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FnDef {
     pub tier: Tier,
     pub reactive: bool,
@@ -286,7 +292,7 @@ pub struct FnDef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub tail: Option<Box<Expr>>,
@@ -384,7 +390,7 @@ impl Block {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssignOp {
     Assign,
     AddAssign,
@@ -401,7 +407,7 @@ impl AssignOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LValue {
     Var(String, Span),
     Field {
@@ -422,7 +428,7 @@ pub enum LValue {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Stmt {
     Let {
         mutable: bool,
@@ -556,14 +562,14 @@ impl BinOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CallArg {
     pub mode: ParamMode,
     pub expr: Expr,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Pattern {
     Variant {
         typestate: String,
@@ -576,7 +582,7 @@ pub enum Pattern {
     Bool(bool),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MatchArm {
     pub pattern: Pattern,
     pub guard: Option<Expr>,
@@ -584,13 +590,13 @@ pub struct MatchArm {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FormatPart {
     Lit(String),
     Expr(Expr),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Expr {
     IntLit(i128, Span),
     FloatLit(u64, Span),
@@ -700,6 +706,19 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// A constant of type `i64`. A bare non-negative `IntLit` means `u64`; a negation is
+    /// always `i64`, so it carries the type of a non-negative one.
+    pub fn i64_const(n: i64, span: Span) -> Expr {
+        if n < 0 {
+            return Expr::IntLit(n as i128, span);
+        }
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: Box::new(Expr::IntLit(-(n as i128), span)),
+            span,
+        }
+    }
+
     pub fn span(&self) -> Span {
         match self {
             Expr::IntLit(_, s)

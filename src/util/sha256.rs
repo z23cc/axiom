@@ -87,11 +87,16 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in sha256_bytes(data) {
-        s.push_str(&format!("{:02x}", b));
-    }
-    s
+    to_hex(&sha256_bytes(data))
+}
+
+pub fn to_hex(digest: &[u8; 32]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    digest
+        .iter()
+        .flat_map(|b| [b >> 4, b & 15])
+        .map(|nibble| DIGITS[nibble as usize] as char)
+        .collect()
 }
 
 #[cfg(test)]

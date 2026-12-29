@@ -1,21 +1,28 @@
 use crate::ast::*;
 use crate::check::{check_module, CheckResult};
-use crate::csg::{semantic_hash, SemanticGraph};
-use crate::smt::{verify_single_fn, FnVerification, VerifyStatus};
-use std::collections::BTreeMap;
+use crate::frontend::fn_key::{proof_keys, Digest};
+use crate::smt::{with_concrete_types, Definitions, FnVerification, VerifyStatus};
+use crate::util::sha256::to_hex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-// Older entries may omit unsupported contract clauses.
-const PROOF_CACHE_FILE: &str = "proof_cache_v2.tsv";
+const PROOF_CACHE_FILE: &str = "proof_cache.tsv";
+
+/// Proofs of other versions and modules to keep, whatever the size of the module.
+const SPARE_PROOFS: usize = 1024;
+
+/// First line of the cache file. A proof is only as good as the checker that made it, so a
+/// file from another compiler build is ignored and replaced.
+const PROOF_CACHE_HEADER: &str = concat!("axiom-proof-cache\t", env!("AXIOM_BUILD_ID"));
 
 /// Salsa-style Incremental Query Engine with Spec/Body Early Cutoff.
 ///
-/// Key property:
-/// - `spec_hash` hashes ONLY a symbol's Axiom contract (signature, tier, uses, fails, requires, ensures)
-///   plus its type dependencies' `spec_hash`es.
-/// - `full_hash` hashes `spec_hash` + canonical body + direct callees' `spec_hash`es (NOT callee bodies!).
+/// Both hashes come from `frontend::fn_key`:
+/// - `spec_hash` covers what callers may rely on: the contract, or the body as well when there
+///   is no contract, plus every item those mention, transitively.
+/// - `full_hash` covers the function itself plus the `spec_hash` of everything it mentions.
 ///
 /// Therefore, editing a callee's implementation body without altering its Axiom Spec triggers
 /// EARLY CUTOFF: only the edited callee is re-verified by Z3; all callers hit cache in O(1)!
@@ -60,7 +67,11 @@ impl IncrementalDb {
         let mut db = Self::new();
         let cache_file = root_dir.join(".axiom").join(PROOF_CACHE_FILE);
         if let Ok(text) = fs::read_to_string(cache_file) {
-            for line in text.lines() {
+            let mut lines = text.lines();
+            if lines.next() != Some(PROOF_CACHE_HEADER) {
+                return db;
+            }
+            for line in lines {
                 let parts: Vec<&str> = line.split('\t').collect();
                 if parts.len() == 6 {
                     let name = parts[0].to_string();
@@ -68,7 +79,6 @@ impl IncrementalDb {
                     let spec_hash = parts[2].to_string();
                     let status = match parts[3] {
                         "PROVEN" => VerifyStatus::Proven,
-                        "FALLBACK_SIM" => VerifyStatus::FallbackSim,
                         "UNCHECKED" => VerifyStatus::Unchecked,
                         _ => continue,
                     };
@@ -95,11 +105,8 @@ impl IncrementalDb {
     pub fn save_to_dir(&self, root_dir: &Path) -> Result<(), String> {
         let dir = root_dir.join(".axiom");
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut out = String::new();
+        let mut out = format!("{PROOF_CACHE_HEADER}\n");
         for ((name, _), entry) in &self.proof_cache {
-            if entry.status == VerifyStatus::ProofFailed {
-                continue;
-            }
             out.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\t{}\n",
                 name,
@@ -115,46 +122,16 @@ impl IncrementalDb {
 
     pub fn check_incremental(&mut self, m: &Module) -> IncrementalCheckReport {
         let t0 = Instant::now();
-        let csg = SemanticGraph::build(m);
-
-        // Compute `spec_hash` for every node.
-        // Contract-bearing functions use signature+contracts (enabling sound Early Cutoff!).
-        // Contract-less helpers (which Z3 may inline) hash their full body for soundness.
-        let mut has_contract_map: BTreeMap<String, bool> = BTreeMap::new();
-        for item in &m.items {
-            if let Item::Fn(f) = item {
-                has_contract_map.insert(
-                    f.name.clone(),
-                    !f.requires.is_empty() || !f.ensures.is_empty(),
-                );
-            }
-        }
-
-        let mut base_spec_hashes: BTreeMap<String, String> = BTreeMap::new();
-        for (name, node) in &csg.nodes {
-            let summary_src = if node.kind == "fn" && !*has_contract_map.get(name).unwrap_or(&false)
-            {
-                &node.full_canonical
-            } else {
-                &node.signature
-            };
-            base_spec_hashes.insert(name.clone(), semantic_hash(summary_src, &[]));
-        }
-
-        let mut spec_hashes: BTreeMap<String, String> = BTreeMap::new();
-        let mut full_hashes: BTreeMap<String, String> = BTreeMap::new();
-        for (name, node) in &csg.nodes {
-            let dep_spec_hashes: Vec<String> = node
-                .deps
-                .iter()
-                .filter_map(|d| base_spec_hashes.get(d).cloned())
-                .collect();
-            let sh = semantic_hash(&node.signature, &dep_spec_hashes);
-            // Notice: full_hash depends on THIS node's full_canonical + callees' SPEC hashes (NOT callee bodies!)
-            let fh = semantic_hash(&node.full_canonical, &dep_spec_hashes);
-            spec_hashes.insert(name.clone(), sh);
-            full_hashes.insert(name.clone(), fh);
-        }
+        let tier0 = check_module(m);
+        let m = &*with_concrete_types(m);
+        let keys = proof_keys(m);
+        let hex_by_name = |pick: fn(&crate::frontend::fn_key::FnKey) -> Digest| {
+            keys.iter()
+                .map(|k| (k.name.to_string(), to_hex(&pick(k))))
+                .collect::<BTreeMap<String, String>>()
+        };
+        let spec_hashes = hex_by_name(|k| k.summary);
+        let full_hashes = hex_by_name(|k| k.key);
 
         // Detect which callees changed body while preserving their spec_hash!
         let mut body_only_changed: BTreeMap<String, bool> = BTreeMap::new();
@@ -166,7 +143,6 @@ impl IncrementalDb {
             body_only_changed.insert(name.clone(), is_body_only);
         }
 
-        let tier0 = check_module(m);
         let mut verifications = Vec::new();
         let mut z3_invocations = 0usize;
         let mut cache_hits = 0usize;
@@ -185,22 +161,17 @@ impl IncrementalDb {
             let mut slots: Vec<Option<FnVerification>> = vec![None; fn_items.len()];
             let mut misses: Vec<(usize, String, String, String)> = Vec::new();
 
-            for (idx, f) in fn_items.iter().enumerate() {
-                let fh = full_hashes.get(&f.name).cloned().unwrap_or_default();
-                let sh = spec_hashes.get(&f.name).cloned().unwrap_or_default();
+            for (idx, (f, k)) in fn_items.iter().zip(&keys).enumerate() {
+                let fh = to_hex(&k.key);
+                let sh = to_hex(&k.summary);
                 let key = (f.name.clone(), fh.clone());
 
                 if let Some(cached) = self.proof_cache.get(&key) {
                     cache_hits += 1;
-                    let had_body_only_dep = csg
-                        .nodes
-                        .get(&f.name)
-                        .map(|n| {
-                            n.deps
-                                .iter()
-                                .any(|d| *body_only_changed.get(d).unwrap_or(&false))
-                        })
-                        .unwrap_or(false);
+                    let had_body_only_dep = k
+                        .callees
+                        .iter()
+                        .any(|&d| body_only_changed.get(d) == Some(&true));
                     if had_body_only_dep {
                         early_cutoffs += 1;
                     }
@@ -226,72 +197,64 @@ impl IncrementalDb {
             }
 
             // Verify cache-missing functions in parallel across our multi-core Z3 pool!
-            let verified_misses: Vec<(usize, String, String, String, Option<FnVerification>)> =
-                if misses.len() <= 1 {
-                    misses
-                        .into_iter()
-                        .map(|(idx, name, fh, sh)| {
-                            let v = verify_single_fn(m, &name);
-                            (idx, name, fh, sh, v)
-                        })
-                        .collect()
+            let verified: Vec<FnVerification> = if misses.is_empty() {
+                Vec::new()
+            } else {
+                let defs = Definitions::new(m);
+                let workers = crate::z3_pool::recommended_parallelism().min(misses.len());
+                if workers <= 1 {
+                    misses.iter().map(|x| defs.verify(fn_items[x.0])).collect()
                 } else {
-                    let workers = crate::z3_pool::recommended_parallelism().min(misses.len());
-                    let chunk_size = misses.len().div_ceil(workers);
-                    let mut out = Vec::with_capacity(misses.len());
+                    let (defs, fn_items) = (&defs, &fn_items);
                     std::thread::scope(|s| {
-                        let mut handles = Vec::new();
-                        for chunk in misses.chunks(chunk_size) {
-                            handles.push(s.spawn(move || {
-                                chunk
-                                    .iter()
-                                    .map(|(idx, name, fh, sh)| {
-                                        (
-                                            *idx,
-                                            name.clone(),
-                                            fh.clone(),
-                                            sh.clone(),
-                                            verify_single_fn(m, name),
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                            }));
-                        }
-                        for h in handles {
-                            out.extend(h.join().expect("incremental verification worker failed"));
-                        }
-                    });
-                    out
-                };
-
-            for (idx, name, fh, sh, vopt) in verified_misses {
-                if let Some(v) = vopt {
-                    if v.status != VerifyStatus::ProofFailed {
-                        self.proof_cache.insert(
-                            (name, fh.clone()),
-                            CachedProof {
-                                full_hash: fh,
-                                spec_hash: sh,
-                                status: v.status.clone(),
-                                obligations_checked: v.obligations_checked,
-                                obligations_proven: v.obligations_proven,
-                            },
-                        );
-                    }
-                    slots[idx] = Some(v);
+                        let handles: Vec<_> = misses
+                            .chunks(misses.len().div_ceil(workers))
+                            .map(|chunk| {
+                                s.spawn(move || {
+                                    chunk
+                                        .iter()
+                                        .map(|x| defs.verify(fn_items[x.0]))
+                                        .collect::<Vec<_>>()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .flat_map(|h| h.join().expect("incremental verification worker failed"))
+                            .collect()
+                    })
                 }
+            };
+
+            for ((idx, name, fh, sh), v) in misses.into_iter().zip(verified) {
+                // `FallbackSim` may only mean that the solver ran out of time or did not start.
+                if matches!(v.status, VerifyStatus::Proven | VerifyStatus::Unchecked) {
+                    self.proof_cache.insert(
+                        (name, fh.clone()),
+                        CachedProof {
+                            full_hash: fh,
+                            spec_hash: sh,
+                            status: v.status.clone(),
+                            obligations_checked: v.obligations_checked,
+                            obligations_proven: v.obligations_proven,
+                        },
+                    );
+                }
+                slots[idx] = Some(v);
             }
 
             verifications = slots.into_iter().flatten().collect();
         }
 
-        // Update snapshots
-        for (k, v) in &spec_hashes {
-            self.last_spec_hashes.insert(k.clone(), v.clone());
+        // Older versions stay cached for undo and branch switches, but not without bound.
+        if self.proof_cache.len() > 2 * keys.len() + SPARE_PROOFS {
+            let current: BTreeSet<(&str, String)> =
+                keys.iter().map(|k| (k.name, to_hex(&k.key))).collect();
+            self.proof_cache
+                .retain(|(name, hash), _| current.contains(&(name.as_str(), hash.clone())));
         }
-        for (k, v) in &full_hashes {
-            self.last_full_hashes.insert(k.clone(), v.clone());
-        }
+        self.last_spec_hashes.clone_from(&spec_hashes);
+        self.last_full_hashes.clone_from(&full_hashes);
 
         IncrementalCheckReport {
             module_name: m.name.clone(),

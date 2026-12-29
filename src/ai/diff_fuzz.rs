@@ -11,7 +11,7 @@
 //!   - Family 0: High Register Pressure (20..28 simultaneously live locals forcing Poletto–Sarkar Spilling!)
 //!   - Family 1: 4× Loop Unrolling Edge Cases (trip counts 0..25 + cross-fn inlining + LICM + GVN + SCCP)
 //!   - Family 2: Native IEEE-754 `f64` Floating-Point Loops, Comparisons, Unary Neg & Calls
-//!   - Family 3: Signed `i64` Arithmetic, Signed Div/Mod, Negative Constants & Nested Diamond Phis
+//!   - Family 3: Signed `i64` Arithmetic, Wrapping Ops, Shifts, Div/Mod & Nested Diamond Phis
 //!   - Family 4: Multi-Function Callee-Saved & Spill-Frame Stability Across Nested Calls (`has_calls=true`)
 
 use crate::codegen_arm64::{compile_to_arm64_jit_words, JitValue};
@@ -252,9 +252,12 @@ fn gen_signed_i64_diamond(rng: &mut Rng, idx: usize) -> String {
     let d = rng.range(2, 13) as i64;
     let thresh = (rng.range(0, 60) as i64) - 30;
     let iters = rng.range(1, 14) as i64;
+    let bias = rng.range(0, 32);
+    let shift = rng.range(1, 5);
     format!(
         "module fuzz_i64_{idx}\n\n\
         fn signed_kernel(a: i64, b: i64, limit: i64) -> i64 {{\n\
+            let bias: i64 = {bias};\n\
             let mut x: i64 = a;\n\
             let mut y: i64 = -b;\n\
             let mut i: i64 = 0;\n\
@@ -269,11 +272,11 @@ fn gen_signed_i64_diamond(rng: &mut Rng, idx: usize) -> String {
                 }} else {{\n\
                     delta = -(x % {d}) + (y / {d});\n\
                 }}\n\
-                x = x + delta;\n\
-                y = y - (delta / 2);\n\
+                x = x +% delta;\n\
+                y = y -% ((delta -% bias) >> {shift});\n\
                 i = i + 1;\n\
             }}\n\
-            x * 3 - y\n\
+            x *% 3 -% y\n\
         }}\n\n\
         fn main() -> i64 {{\n\
             signed_kernel({a0}, {b0}, {iters})\n\

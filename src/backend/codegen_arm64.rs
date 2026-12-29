@@ -4,20 +4,26 @@
 //! Apple Silicon ARM64 Mach-O executables (`--fast`) or in-process `MAP_JIT` machine code (`--jit`)
 //! in **< 0.3 milliseconds** with **ZERO `clang`, ZERO `ld`, ZERO `codesign`, ZERO LLVM, ZERO AST fallback**!
 
+mod fn_cache;
 mod full_ssa;
 mod macho;
 
+pub use fn_cache::fn_cache_disk_path;
+
 use crate::ast::*;
+use crate::backend::codegen_ssa_arm64::{
+    emit_ssa_fn_arm64_with_rt, is_ssa_direct_arm64_eligible_with_rt as is_direct_eligible,
+};
 use crate::backend::layout::NativeTypeLayout;
 use crate::egraph::{optimize_module, OptStats};
-use crate::fmt;
+use crate::frontend::fn_key::{codegen_keys, Digest};
 use crate::mono::specialize_module;
 use crate::opt::ssa::{detect_ssa_simd_loops, SsaFn, SsaLowering, SsaOp};
 use crate::sha256::sha256_bytes;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use fn_cache::{CachedFnCode, Mode};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -95,215 +101,6 @@ impl ValKind {
             _ => ValKind::Unsigned,
         }
     }
-}
-
-// ============================================================================
-// Function-Level CSG Machine-Code Cache (PC-relative AArch64 blocks!)
-// ============================================================================
-
-#[derive(Debug, Clone)]
-struct CachedFnCode {
-    words: Vec<u32>,
-    call_patches: Vec<(usize, String)>,
-    adrp_patches: Vec<usize>,
-    str_patches: Vec<(usize, Vec<u8>)>,
-    needs_print_u64: bool,
-    needs_print_i64: bool,
-    needs_print_f64: bool,
-    simd_loops: u32,
-    regalloc_reused: u32,
-    spills_avoided: u32,
-    ssa_direct: bool,
-    ssa_loops_unrolled: u32,
-    ssa_spills_used: u32,
-    ssa_f64_ops: u32,
-}
-
-pub fn fn_cache_disk_path() -> PathBuf {
-    std::env::temp_dir().join("axiom_v38_ssa_a64_fn_cache.bin")
-}
-
-fn load_fn_cache_from_disk() -> HashMap<[u8; 32], CachedFnCode> {
-    let mut map = HashMap::new();
-    let Ok(bytes) = fs::read(fn_cache_disk_path()) else {
-        return map;
-    };
-    if bytes.len() < 8 || &bytes[0..8] != b"AXMC38\0\0" {
-        return map;
-    }
-    let mut pos = 8usize;
-    let read_u32 = |buf: &[u8], p: &mut usize| -> Option<u32> {
-        if *p + 4 > buf.len() {
-            return None;
-        }
-        let v = u32::from_le_bytes([buf[*p], buf[*p + 1], buf[*p + 2], buf[*p + 3]]);
-        *p += 4;
-        Some(v)
-    };
-    while pos + 32 < bytes.len() && map.len() < 4096 {
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes[pos..pos + 32]);
-        pos += 32;
-        let Some(flags) = bytes.get(pos).copied() else {
-            break;
-        };
-        pos += 1;
-        let Some(nw) = read_u32(&bytes, &mut pos).map(|v| v as usize) else {
-            break;
-        };
-        if pos + nw * 4 > bytes.len() {
-            break;
-        }
-        let mut words = Vec::with_capacity(nw);
-        for _ in 0..nw {
-            words.push(read_u32(&bytes, &mut pos).unwrap());
-        }
-        let Some(nc) = read_u32(&bytes, &mut pos).map(|v| v as usize) else {
-            break;
-        };
-        let mut call_patches = Vec::with_capacity(nc);
-        let mut ok = true;
-        for _ in 0..nc {
-            let (Some(rel), Some(slen)) = (read_u32(&bytes, &mut pos), read_u32(&bytes, &mut pos))
-            else {
-                ok = false;
-                break;
-            };
-            let sl = slen as usize;
-            if pos + sl > bytes.len() {
-                ok = false;
-                break;
-            }
-            let Ok(s) = std::str::from_utf8(&bytes[pos..pos + sl]) else {
-                ok = false;
-                break;
-            };
-            pos += sl;
-            call_patches.push((rel as usize, s.to_string()));
-        }
-        if !ok {
-            break;
-        }
-        let Some(na) = read_u32(&bytes, &mut pos).map(|v| v as usize) else {
-            break;
-        };
-        if pos + na * 4 > bytes.len() {
-            break;
-        }
-        let mut adrp_patches = Vec::with_capacity(na);
-        for _ in 0..na {
-            adrp_patches.push(read_u32(&bytes, &mut pos).unwrap() as usize);
-        }
-        let Some(ns) = read_u32(&bytes, &mut pos).map(|v| v as usize) else {
-            break;
-        };
-        let mut str_patches = Vec::with_capacity(ns);
-        for _ in 0..ns {
-            let (Some(rel), Some(blen)) = (read_u32(&bytes, &mut pos), read_u32(&bytes, &mut pos))
-            else {
-                ok = false;
-                break;
-            };
-            let bl = blen as usize;
-            if pos + bl > bytes.len() {
-                ok = false;
-                break;
-            }
-            str_patches.push((rel as usize, bytes[pos..pos + bl].to_vec()));
-            pos += bl;
-        }
-        if !ok {
-            break;
-        }
-        let Some(simd_loops) = read_u32(&bytes, &mut pos) else {
-            break;
-        };
-        let Some(regalloc_reused) = read_u32(&bytes, &mut pos) else {
-            break;
-        };
-        let Some(spills_avoided) = read_u32(&bytes, &mut pos) else {
-            break;
-        };
-        let Some(ssa_loops_unrolled) = read_u32(&bytes, &mut pos) else {
-            break;
-        };
-        let Some(ssa_spills_used) = read_u32(&bytes, &mut pos) else {
-            break;
-        };
-        let Some(ssa_f64_ops) = read_u32(&bytes, &mut pos) else {
-            break;
-        };
-        map.insert(
-            key,
-            CachedFnCode {
-                words,
-                call_patches,
-                adrp_patches,
-                str_patches,
-                needs_print_u64: (flags & 1) != 0,
-                needs_print_i64: (flags & 2) != 0,
-                needs_print_f64: (flags & 4) != 0,
-                simd_loops,
-                regalloc_reused,
-                spills_avoided,
-                ssa_direct: (flags & 8) != 0,
-                ssa_loops_unrolled,
-                ssa_spills_used,
-                ssa_f64_ops,
-            },
-        );
-    }
-    map
-}
-
-fn append_fn_cache_to_disk(key: &[u8; 32], entry: &CachedFnCode) {
-    use std::io::Write;
-    let path = fn_cache_disk_path();
-    let needs_header = fs::metadata(&path).map(|m| m.len() < 8).unwrap_or(true);
-    let mut rec = Vec::with_capacity(64 + entry.words.len() * 4);
-    if needs_header {
-        rec.extend_from_slice(b"AXMC38\0\0");
-    }
-    rec.extend_from_slice(key);
-    let flags = u8::from(entry.needs_print_u64)
-        | (u8::from(entry.needs_print_i64) << 1)
-        | (u8::from(entry.needs_print_f64) << 2)
-        | (u8::from(entry.ssa_direct) << 3);
-    rec.push(flags);
-    put_u32le(&mut rec, entry.words.len() as u32);
-    for &w in &entry.words {
-        put_u32le(&mut rec, w);
-    }
-    put_u32le(&mut rec, entry.call_patches.len() as u32);
-    for (rel, callee) in &entry.call_patches {
-        put_u32le(&mut rec, *rel as u32);
-        put_u32le(&mut rec, callee.len() as u32);
-        rec.extend_from_slice(callee.as_bytes());
-    }
-    put_u32le(&mut rec, entry.adrp_patches.len() as u32);
-    for &rel in &entry.adrp_patches {
-        put_u32le(&mut rec, rel as u32);
-    }
-    put_u32le(&mut rec, entry.str_patches.len() as u32);
-    for (rel, b) in &entry.str_patches {
-        put_u32le(&mut rec, *rel as u32);
-        put_u32le(&mut rec, b.len() as u32);
-        rec.extend_from_slice(b);
-    }
-    put_u32le(&mut rec, entry.simd_loops);
-    put_u32le(&mut rec, entry.regalloc_reused);
-    put_u32le(&mut rec, entry.spills_avoided);
-    put_u32le(&mut rec, entry.ssa_loops_unrolled);
-    put_u32le(&mut rec, entry.ssa_spills_used);
-    put_u32le(&mut rec, entry.ssa_f64_ops);
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = f.write_all(&rec);
-    }
-}
-
-fn fn_mc_cache() -> &'static RwLock<HashMap<[u8; 32], CachedFnCode>> {
-    static CACHE: OnceLock<RwLock<HashMap<[u8; 32], CachedFnCode>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(load_fn_cache_from_disk()))
 }
 
 // ============================================================================
@@ -568,25 +365,14 @@ fn ssa_is_self_recursive(ssa: &SsaFn) -> bool {
     })
 }
 
+/// Whether `--jit` and `--fast` can emit different code for this function.
 fn ssa_is_mode_dependent(ssa: &SsaFn) -> bool {
-    ssa.blocks.iter().any(|bb| {
-        bb.insts.iter().any(|inst| {
-            matches!(
-                inst.op,
-                SsaOp::ConstStr(_)
-                    | SsaOp::Print { .. }
-                    | SsaOp::RuntimeCall { .. }
-                    | SsaOp::ExternCall { .. }
-                    | SsaOp::FnAddr(_)
-                    | SsaOp::ParForCall { .. }
-                    | SsaOp::ParallelCall { .. }
-                    | SsaOp::SpawnCall { .. }
-                    | SsaOp::VecGet { .. }
-                    | SsaOp::VecSet { .. }
-                    | SsaOp::VecLen { .. }
-            )
+    ssa_uses_jit_trampoline(ssa)
+        || ssa.blocks.iter().any(|bb| {
+            bb.insts
+                .iter()
+                .any(|inst| matches!(inst.op, SsaOp::Print { .. }))
         })
-    })
 }
 
 fn ssa_uses_jit_trampoline(ssa: &SsaFn) -> bool {
@@ -617,9 +403,6 @@ fn ssa_uses_jit_trampoline(ssa: &SsaFn) -> bool {
 struct Arm64Emitter {
     words: Vec<u32>,
     fn_offsets: HashMap<String, usize>,
-    fn_ret_type: BTreeMap<String, TypeExpr>,
-    fn_param_modes: BTreeMap<String, Vec<ParamMode>>,
-    extern_fns: BTreeMap<String, ExternFnDef>,
     layout: NativeTypeLayout,
     call_patches: Vec<(usize, String)>,
     fn_addr_patches: Vec<(usize, String)>,
@@ -635,6 +418,7 @@ struct Arm64Emitter {
     ssa_spills_used: usize,
     ssa_f64_ops: usize,
     par_counter: usize,
+    new_cache_entries: Vec<(Digest, Mode, CachedFnCode)>,
     needs_print_u64: bool,
     needs_print_i64: bool,
     needs_print_f64: bool,
@@ -645,30 +429,12 @@ struct Arm64Emitter {
 
 impl Arm64Emitter {
     fn new(m: &Module) -> Result<Self, String> {
-        let mut fn_ret_type = BTreeMap::new();
-        let mut fn_param_modes = BTreeMap::new();
-        let mut extern_fns = BTreeMap::new();
-
         for item in &m.items {
-            match item {
-                Item::Table(t) => {
-                    return Err(format!(
-                        "`--fast` direct ARM64 backend does not support SoA table `{}` yet — use default `axiom build` (LLVM + Metal/SQLite runtime)",
-                        t.name
-                    ));
-                }
-                Item::ExternFn(ef) => {
-                    extern_fns.insert(ef.name.clone(), ef.clone());
-                }
-                Item::Fn(f) => {
-                    if !f.type_params.is_empty() {
-                        continue;
-                    }
-                    fn_ret_type.insert(f.name.clone(), f.ret_ty.clone());
-                    fn_param_modes
-                        .insert(f.name.clone(), f.params.iter().map(|p| p.mode).collect());
-                }
-                _ => {}
+            if let Item::Table(t) = item {
+                return Err(format!(
+                    "`--fast` direct ARM64 backend does not support SoA table `{}` yet — use default `axiom build` (LLVM + Metal/SQLite runtime)",
+                    t.name
+                ));
             }
         }
         let layout = NativeTypeLayout::from_module(m, "--fast")?;
@@ -676,9 +442,6 @@ impl Arm64Emitter {
         Ok(Self {
             words: Vec::with_capacity(512),
             fn_offsets: HashMap::new(),
-            fn_ret_type,
-            fn_param_modes,
-            extern_fns,
             layout,
             call_patches: Vec::new(),
             fn_addr_patches: Vec::new(),
@@ -694,6 +457,7 @@ impl Arm64Emitter {
             ssa_spills_used: 0,
             ssa_f64_ops: 0,
             par_counter: 0,
+            new_cache_entries: Vec::new(),
             needs_print_u64: false,
             needs_print_i64: false,
             needs_print_f64: false,
@@ -909,65 +673,58 @@ impl Arm64Emitter {
         self.emit(0xd65f_03c0); // RET
     }
 
-    fn compute_fn_cache_key(&self, f: &FnDef, ssa: &SsaFn, mode_dependent: bool) -> [u8; 32] {
-        use std::fmt::Write;
-        let mut s = String::with_capacity(512);
-        s.push_str("v2.4_ssa_a64|");
-        if mode_dependent {
-            s.push_str(if self.jit_mode { "jit|" } else { "fast|" });
-        } else {
-            s.push_str("shared|");
-        }
-        s.push_str(&fmt::format_module(&Module {
-            name: String::new(),
-            imports: Vec::new(),
-            items: vec![Item::Fn(f.clone())],
-            public_symbols: BTreeSet::new(),
-            private_symbols: BTreeSet::new(),
-            visibility_violations: Vec::new(),
-        }));
-        s.push('|');
-        // Include lowered SSA structure & types so any lowering change invalidates stale cache entries.
-        let _ = write!(
-            &mut s,
-            "SSA:{:?}:{:?}:{:?}:{:?}|",
-            ssa.params, ssa.ret_ty, ssa.param_modes, ssa.proven_ops
-        );
-        for bb in &ssa.blocks {
-            let _ = write!(&mut s, "B{}:{:?}:", bb.id, bb.phis);
-            for inst in &bb.insts {
-                let _ = write!(&mut s, "{}:{:?}:{:?};", inst.id, inst.ty, inst.op);
+    /// Compile every function, reusing cached code where the key matches.
+    fn emit_functions(&mut self, m: &Module) -> Result<(), String> {
+        let lowering = SsaLowering::new(m);
+        let keys = codegen_keys(m, |name| lowering.is_pure(name));
+        let fns = m.items.iter().filter_map(|item| match item {
+            Item::Fn(f) => Some(f),
+            _ => None,
+        });
+        for (f, k) in fns.zip(&keys) {
+            if f.type_params.is_empty() {
+                self.emit_function(f, &lowering, &k.key)?;
             }
-            let _ = write!(&mut s, "T:{:?}|", bb.term);
         }
-        for (k, v) in &self.fn_ret_type {
-            s.push_str(k);
-            s.push('(');
-            if let Some(modes) = self.fn_param_modes.get(k) {
-                for m in modes {
-                    s.push(match m {
-                        ParamMode::Read => 'r',
-                        ParamMode::Mut => 'm',
-                        ParamMode::Take => 't',
-                    });
-                }
-            }
-            s.push_str("):");
-            s.push_str(&v.display());
-            s.push(',');
-        }
-        self.layout.encode_cache_fingerprint(&mut s);
-        for (k, ef) in &self.extern_fns {
-            s.push_str("X:");
-            s.push_str(k);
-            s.push(':');
-            s.push_str(&ef.ret_ty.display());
-            s.push(';');
-        }
-        sha256_bytes(s.as_bytes())
+        fn_cache::store(&self.new_cache_entries);
+        Ok(())
     }
 
-    fn emit_function(&mut self, f: &FnDef, module: &Module) -> Result<(), String> {
+    fn append_cached(&mut self, f_off: usize, memo_idx: Option<usize>, hit: CachedFnCode) {
+        self.words.extend(hit.words);
+        self.call_patches.extend(
+            hit.call_patches
+                .into_iter()
+                .map(|(at, callee)| (f_off + at, callee)),
+        );
+        if let Some(midx) = memo_idx {
+            self.adrp_patches
+                .extend(hit.adrp_patches.iter().map(|at| (f_off + at, midx)));
+        }
+        self.str_patches.extend(
+            hit.str_patches
+                .into_iter()
+                .map(|(at, bytes)| (f_off + at, bytes)),
+        );
+        self.needs_print_u64 |= hit.needs_print_u64;
+        self.needs_print_i64 |= hit.needs_print_i64;
+        self.needs_print_f64 |= hit.needs_print_f64;
+        self.simd_loops_vectorized += hit.simd_loops as usize;
+        self.regalloc_reused_regs += hit.regalloc_reused as usize;
+        self.stack_spills_avoided += hit.spills_avoided as usize;
+        self.ssa_direct_fns += usize::from(hit.ssa_direct);
+        self.ssa_loops_unrolled += hit.ssa_loops_unrolled as usize;
+        self.ssa_spills_used += hit.ssa_spills_used as usize;
+        self.ssa_f64_ops += hit.ssa_f64_ops as usize;
+        self.fn_cache_hits += 1;
+    }
+
+    fn emit_function(
+        &mut self,
+        f: &FnDef,
+        lowering: &SsaLowering,
+        key: &Digest,
+    ) -> Result<(), String> {
         let param_slots: usize = f
             .params
             .iter()
@@ -1010,95 +767,71 @@ impl Arm64Emitter {
             None
         };
 
+        // Look up before lowering: a hit skips all per-function work.
+        if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
+            self.append_cached(f_off, memo_idx, hit);
+            return Ok(());
+        }
+
         // Lower 100% of Axiom constructs into unified Middle-End SSA IR
-        let lowering = SsaLowering::new(module);
         let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut self.par_counter)?;
 
         let use_fn_cache =
             (!self.jit_mode || !ssa_uses_jit_trampoline(&full_ssa)) && extra_workers.is_empty();
-        let mode_dependent = ssa_is_mode_dependent(&full_ssa);
-        let cache_key = self.compute_fn_cache_key(f, &full_ssa, mode_dependent);
-        if use_fn_cache {
-            if let Ok(cache_r) = fn_mc_cache().read() {
-                if let Some(hit) = cache_r.get(&cache_key) {
-                    self.words.extend_from_slice(&hit.words);
-                    for (rel, callee) in &hit.call_patches {
-                        self.call_patches.push((f_off + *rel, callee.clone()));
-                    }
-                    if let Some(midx) = memo_idx {
-                        for &rel in &hit.adrp_patches {
-                            self.adrp_patches.push((f_off + rel, midx));
-                        }
-                    }
-                    for (rel, bytes) in &hit.str_patches {
-                        self.str_patches.push((f_off + *rel, bytes.clone()));
-                    }
-                    self.needs_print_u64 |= hit.needs_print_u64;
-                    self.needs_print_i64 |= hit.needs_print_i64;
-                    self.needs_print_f64 |= hit.needs_print_f64;
-                    self.simd_loops_vectorized += hit.simd_loops as usize;
-                    self.regalloc_reused_regs += hit.regalloc_reused as usize;
-                    self.stack_spills_avoided += hit.spills_avoided as usize;
-                    if hit.ssa_direct {
-                        self.ssa_direct_fns += 1;
-                    }
-                    self.ssa_loops_unrolled += hit.ssa_loops_unrolled as usize;
-                    self.ssa_spills_used += hit.ssa_spills_used as usize;
-                    self.ssa_f64_ops += hit.ssa_f64_ops as usize;
-                    self.fn_cache_hits += 1;
-                    return Ok(());
-                }
-            }
-        }
 
         // Fast-path: 3-Operand Register-Allocated SSA ARM64 Codegen (4x Unroll + CSEL + CRC32B)
         let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode).is_empty();
-        if memo_idx.is_none()
+        let direct_ssa = if memo_idx.is_none()
             && !ssa_is_self_recursive(&full_ssa)
             && !has_simd
             && extra_workers.is_empty()
         {
-            if let Some(ssa_fn) = crate::opt::ssa::build_verified_ssa_fn_for_codegen(f, module) {
-                if let Some(ssa_code) = crate::backend::codegen_ssa_arm64::emit_ssa_fn_arm64_with_rt(
-                    &ssa_fn,
-                    self.jit_mode,
-                ) {
-                    let used_jit_rt = ssa_code.uses_jit_rt;
-                    self.words.extend_from_slice(&ssa_code.words);
-                    for (rel, callee) in &ssa_code.call_patches {
-                        self.call_patches.push((f_off + *rel, callee.clone()));
-                    }
-                    self.ssa_direct_fns += 1;
-                    self.ssa_loops_unrolled += ssa_code.loops_unrolled;
-                    self.ssa_spills_used += ssa_code.spills_used;
-                    self.ssa_f64_ops += ssa_code.f64_ops;
-                    self.regalloc_reused_regs += ssa_code.reused_regs;
-                    self.stack_spills_avoided += ssa_code.spills_avoided;
-                    if use_fn_cache && !used_jit_rt {
-                        let entry = CachedFnCode {
-                            words: ssa_code.words,
-                            call_patches: ssa_code.call_patches,
-                            adrp_patches: Vec::new(),
-                            str_patches: Vec::new(),
-                            needs_print_u64: false,
-                            needs_print_i64: false,
-                            needs_print_f64: false,
-                            simd_loops: 0,
-                            regalloc_reused: ssa_code.reused_regs as u32,
-                            spills_avoided: ssa_code.spills_avoided as u32,
-                            ssa_direct: true,
-                            ssa_loops_unrolled: ssa_code.loops_unrolled as u32,
-                            ssa_spills_used: ssa_code.spills_used as u32,
-                            ssa_f64_ops: ssa_code.f64_ops as u32,
-                        };
-                        if let Ok(mut cache_w) = fn_mc_cache().write() {
-                            cache_w.insert(cache_key, entry.clone());
-                        }
-                        append_fn_cache_to_disk(&cache_key, &entry);
-                    }
-                    return Ok(());
-                }
+            lowering.for_codegen(f)
+        } else {
+            None
+        };
+        let direct_in_one_mode = direct_ssa
+            .as_ref()
+            .is_some_and(|s| is_direct_eligible(s, true) != is_direct_eligible(s, false));
+        let cache_mode = if ssa_is_mode_dependent(&full_ssa) || direct_in_one_mode {
+            Mode::of(self.jit_mode)
+        } else {
+            Mode::Shared
+        };
+        if let Some(ssa_code) =
+            direct_ssa.and_then(|ssa_fn| emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode))
+        {
+            let used_jit_rt = ssa_code.uses_jit_rt;
+            self.words.extend_from_slice(&ssa_code.words);
+            for (rel, callee) in &ssa_code.call_patches {
+                self.call_patches.push((f_off + *rel, callee.clone()));
             }
+            self.ssa_direct_fns += 1;
+            self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+            self.ssa_spills_used += ssa_code.spills_used;
+            self.ssa_f64_ops += ssa_code.f64_ops;
+            self.regalloc_reused_regs += ssa_code.reused_regs;
+            self.stack_spills_avoided += ssa_code.spills_avoided;
+            if use_fn_cache && !used_jit_rt {
+                let entry = CachedFnCode {
+                    words: ssa_code.words,
+                    call_patches: ssa_code.call_patches,
+                    adrp_patches: Vec::new(),
+                    str_patches: Vec::new(),
+                    needs_print_u64: false,
+                    needs_print_i64: false,
+                    needs_print_f64: false,
+                    simd_loops: 0,
+                    regalloc_reused: ssa_code.reused_regs as u32,
+                    spills_avoided: ssa_code.spills_avoided as u32,
+                    ssa_direct: true,
+                    ssa_loops_unrolled: ssa_code.loops_unrolled as u32,
+                    ssa_spills_used: ssa_code.spills_used as u32,
+                    ssa_f64_ops: ssa_code.f64_ops as u32,
+                };
+                self.new_cache_entries.push((*key, cache_mode, entry));
+            }
+            return Ok(());
         }
 
         // General Full-SSA ARM64 Emitter (handles 100% of remaining functions — ZERO AST fallback!)
@@ -1152,12 +885,7 @@ impl Arm64Emitter {
         };
         if use_fn_cache && !self.cur_fn_used_abs_addr && self.fn_addr_patches.len() == fn_addr_start
         {
-            if let Ok(mut cache_w) = fn_mc_cache().write() {
-                if cache_w.len() < 4096 && !cache_w.contains_key(&cache_key) {
-                    append_fn_cache_to_disk(&cache_key, &cached);
-                    cache_w.insert(cache_key, cached);
-                }
-            }
+            self.new_cache_entries.push((*key, cache_mode, cached));
         }
 
         // Emit any outlined ParFor / Parallel / Spawn worker SsaFns
@@ -1278,15 +1006,7 @@ pub fn compile_to_arm64_fast(
     let main_kind = ValKind::from_type(&main_fn.ret_ty);
 
     emitter.emit_start_stub(main_kind);
-
-    for item in &m.items {
-        if let Item::Fn(f) = item {
-            if !f.type_params.is_empty() {
-                continue;
-            }
-            emitter.emit_function(f, &m)?;
-        }
-    }
+    emitter.emit_functions(&m)?;
 
     let macho = emitter.package_macho()?;
     // Unlink any existing Mach-O before writing so macOS AMFI never serves a stale vnode csblob.
@@ -1373,14 +1093,7 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
     };
 
     emitter.emit_jit_entry_stub();
-    for item in &m.items {
-        if let Item::Fn(f) = item {
-            if !f.type_params.is_empty() {
-                continue;
-            }
-            emitter.emit_function(f, &m)?;
-        }
-    }
+    emitter.emit_functions(&m)?;
     emitter.finalize_code()?;
 
     Ok(Arm64JitCompiled {

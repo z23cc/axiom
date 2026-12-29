@@ -981,8 +981,9 @@ impl LlvmCodegen {
                             v.reg
                         ));
                     } else if lty == "i64" {
+                        let fmt = if self.is_i64(&v.ty) { "i64" } else { "u64" };
                         ir.push_str(&format!(
-                            "  call i32 (ptr, ...) @printf(ptr @.fmt_u64, i64 {})\n",
+                            "  call i32 (ptr, ...) @printf(ptr @.fmt_{fmt}, i64 {})\n",
                             v.reg
                         ));
                     } else {

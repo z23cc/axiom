@@ -18,12 +18,14 @@ pub(super) fn inline_small_pure_fns(m: &mut Module) -> usize {
     }
 
     let mut total_inlined = 0usize;
-    let mut counter = 0usize;
     for item in &mut m.items {
         if let Item::Fn(f) = item {
             if !f.type_params.is_empty() || f.tier == Tier::Gpu {
                 continue;
             }
+            // Numbered per function: an edit must not rename temporaries in other functions,
+            // or their cached code would no longer match.
+            let mut counter = 0usize;
             let fname = f.name.clone();
             inline_calls_in_block(
                 &mut f.body,

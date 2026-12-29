@@ -91,6 +91,7 @@ pub(super) fn reconstruct_ast_from_ssa(ssa: &SsaFn, fn_span: Span) -> Option<Blo
         const_vals: &const_vals,
         phi_var_name: &phi_var_name,
         for_iv_phis: &for_iv_phis,
+        i64_vals: ssa.i64_values(),
         fn_span,
     };
 
@@ -117,10 +118,23 @@ struct ReconstructCtx<'a> {
     const_vals: &'a HashMap<ValueId, Expr>,
     phi_var_name: &'a HashMap<ValueId, String>,
     for_iv_phis: &'a BTreeSet<ValueId>,
+    i64_vals: HashSet<ValueId>,
     fn_span: Span,
 }
 
 impl<'a> ReconstructCtx<'a> {
+    /// An operand next to `other`. A constant >= 0 loses its `i64` as a plain literal, which
+    /// changes the operation unless `other` still makes it signed.
+    fn operand(&self, id: ValueId, other: ValueId) -> Option<Expr> {
+        let other_is_i64 = self.i64_vals.contains(&other) && !self.const_vals.contains_key(&other);
+        match self.const_vals.get(&id) {
+            Some(Expr::IntLit(n, span)) if self.i64_vals.contains(&id) && !other_is_i64 => {
+                Some(Expr::i64_const(*n as i64, *span))
+            }
+            _ => self.val_expr(id),
+        }
+    }
+
     fn val_expr(&self, id: ValueId) -> Option<Expr> {
         if let Some(c) = self.const_vals.get(&id) {
             return Some(c.clone());
@@ -178,8 +192,8 @@ impl<'a> ReconstructCtx<'a> {
                     });
                 }
                 SsaOp::BinOp { op, lhs, rhs } => {
-                    let l = self.val_expr(*lhs)?;
-                    let r = self.val_expr(*rhs)?;
+                    let l = self.operand(*lhs, *rhs)?;
+                    let r = self.operand(*rhs, *lhs)?;
                     let dst = self.val_names.get(&inst.id)?.clone();
                     out.push(Stmt::Let {
                         mutable: false,

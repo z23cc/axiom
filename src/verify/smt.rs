@@ -1,11 +1,15 @@
 use crate::ast::*;
+use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
 use crate::fmt;
 use crate::z3_pool;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 const U64_MAX_STR: &str = "18446744073709551615";
 const I64_MIN_STR: &str = "(- 9223372036854775808)";
 const I64_MAX_STR: &str = "9223372036854775807";
+const TWO_63: &str = "9223372036854775808";
+const TWO_64: &str = "18446744073709551616";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyStatus {
@@ -85,6 +89,55 @@ impl SymVal {
             SymVal::Variant(ts, v, _) => TypeExpr::Typestate(ts.clone(), v.clone()),
         }
     }
+
+    /// The low 64 bits of an unbounded SMT integer, read as `ty`.
+    fn wrapped(ty: TypeExpr, s: &str) -> Self {
+        let s = if ty == TypeExpr::I64 {
+            format!("(- (mod (+ {s} {TWO_63}) {TWO_64}) {TWO_63})")
+        } else {
+            format!("(mod {s} {TWO_64})")
+        };
+        SymVal::Int(s, ty)
+    }
+
+    /// Both sides of an integer operator or an `if` in their common type. As in an assignment,
+    /// a `u64` that meets an `i64` becomes `i64`.
+    fn same_int_ty(l: Self, r: Self) -> (Self, Self) {
+        if l.ty() == TypeExpr::I64 || r.ty() == TypeExpr::I64 {
+            (l.into_i64(), r.into_i64())
+        } else {
+            (l, r)
+        }
+    }
+
+    fn into_i64(self) -> Self {
+        match self {
+            SymVal::Int(s, ty) if ty != TypeExpr::I64 => {
+                if s.parse::<i64>().is_ok() {
+                    SymVal::Int(s, TypeExpr::I64)
+                } else {
+                    Self::wrapped(TypeExpr::I64, &s)
+                }
+            }
+            v => v,
+        }
+    }
+}
+
+/// `op` is `div` or `mod`. Signed division rounds toward zero, while SMT-LIB rounds so that
+/// the remainder is never negative.
+fn truncating(op: &str, ty: &TypeExpr, lhs: &str, rhs: &str) -> String {
+    if *ty != TypeExpr::I64 {
+        return format!("({op} {lhs} {rhs})");
+    }
+    format!("(let ((n! {lhs}) (d! {rhs})) (ite (>= n! 0) ({op} n! d!) (- ({op} (- n!) d!))))")
+}
+
+fn holds_i64(container: &str) -> bool {
+    let elem = parse_map_kv_tys(container)
+        .map(|(_, value)| value)
+        .or_else(|| parse_channel_elem_ty(container));
+    elem == Some(TypeExpr::I64) || container == "Vec<i64>"
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +170,7 @@ struct SmtBuilder<'a> {
     typestates: &'a BTreeMap<String, TypestateDef>,
     fns: &'a BTreeMap<String, FnDef>,
     refinements: &'a BTreeMap<String, RefinementTypeDef>,
+    i64_methods: &'a BTreeSet<(String, String)>,
     decls: Vec<(String, String)>, // (sym_name, sort)
     decl_set: BTreeSet<String>,
     fresh_counter: usize,
@@ -126,12 +180,87 @@ struct SmtBuilder<'a> {
     cur_fn_name: String,
     cur_fn_decreases: Option<Expr>,
     entry_decreases_smt: Option<String>,
+    in_measure: bool,
 }
 
 impl<'a> SmtBuilder<'a> {
     fn declare(&mut self, name: &str, sort: &str) {
         if self.decl_set.insert(name.to_string()) {
             self.decls.push((name.to_string(), sort.to_string()));
+        }
+    }
+
+    /// The result of a checked operator. A `u64` result is in range, because that is an
+    /// obligation of its own. There is none for `i64`, so there the result wraps, as it does
+    /// in compiled code. `s` may leave the range by at most 2^64, which needs no `mod`.
+    fn checked(&self, ty: TypeExpr, s: String) -> SymVal {
+        if ty != TypeExpr::I64 || self.in_measure {
+            return SymVal::Int(s, ty);
+        }
+        SymVal::Int(
+            format!(
+                "(let ((r! {s})) (ite (>= r! {TWO_63}) (- r! {TWO_64}) \
+                 (ite (< r! (- {TWO_63})) (+ r! {TWO_64}) r!)))"
+            ),
+            ty,
+        )
+    }
+
+    /// A `decreases` measure. It never runs, so it counts in unbounded integers: `x + 1`
+    /// stays a valid measure for an `i64` `x`.
+    fn eval_measure(
+        &mut self,
+        measure: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<String> {
+        self.in_measure = true;
+        let term = self.eval_scalar(measure, state, initial, false);
+        self.in_measure = false;
+        term
+    }
+
+    /// `v` stored under the declared type `ty`. An integer literal reads as `u64`, so without
+    /// this a signed value would be wrapped, divided and joined as an unsigned one.
+    fn conform(&self, v: SymVal, ty: &TypeExpr) -> SymVal {
+        match ty {
+            TypeExpr::I64 => v.into_i64(),
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.conform(v, inner),
+            TypeExpr::Named(name) => match self.refinements.get(name) {
+                Some(alias) => self.conform(v, &alias.base_ty),
+                None if holds_i64(name) => SymVal::Struct(name.clone(), BTreeMap::new()),
+                None => v,
+            },
+            _ => v,
+        }
+    }
+
+    fn conform_fields(
+        &self,
+        fields: &mut BTreeMap<String, SymVal>,
+        declared: Option<&Vec<FieldDef>>,
+    ) {
+        for f in declared.into_iter().flatten() {
+            if let Some(v) = fields.remove(&f.name) {
+                fields.insert(f.name.clone(), self.conform(v, &f.ty));
+            }
+        }
+    }
+
+    fn method_ret_ty(&self, receiver: &str, method: &str, state: &SymState) -> TypeExpr {
+        let owner = match state.vars.get(receiver) {
+            Some(SymVal::Struct(name, _) | SymVal::Variant(name, _, _)) => name,
+            _ => receiver,
+        };
+        let reads_element = matches!(method, "get" | "get_unchecked" | "pop" | "sum" | "recv");
+        if (reads_element && holds_i64(owner))
+            || self
+                .i64_methods
+                .contains(&(owner.to_string(), method.to_string()))
+        {
+            TypeExpr::I64
+        } else {
+            TypeExpr::U64
         }
     }
 
@@ -291,8 +420,9 @@ impl<'a> SmtBuilder<'a> {
         }
         let callee_fn = self.fns.get(callee)?.clone();
         let mut eval_args = Vec::with_capacity(args.len());
-        for a in args {
-            eval_args.push(self.eval_expr(&a.expr, state, initial, check_safety)?);
+        for (p, a) in callee_fn.params.iter().zip(args) {
+            let v = self.eval_expr(&a.expr, state, initial, check_safety)?;
+            eval_args.push(self.conform(v, &p.ty));
         }
 
         // Verify every refined parameter type at EVERY call site (both contracted and pure inlined)!
@@ -343,7 +473,7 @@ impl<'a> SmtBuilder<'a> {
                     rec_state.vars.insert(p.name.clone(), v.clone());
                 }
                 let rec_snap = rec_state.clone();
-                if let Some(dsmt) = self.eval_scalar(&dec_expr, &mut rec_state, &rec_snap, false) {
+                if let Some(dsmt) = self.eval_measure(&dec_expr, &mut rec_state, &rec_snap) {
                     self.obligations.push(Obligation {
                             clause_label: format!(
                                 "termination `decreases {}` at recursive call `{}`",
@@ -532,7 +662,7 @@ impl<'a> SmtBuilder<'a> {
                 state.tables = done.tables;
                 state.assumptions = done.assumptions;
                 state.inspect_exprs = done.inspect_exprs;
-                return done.return_val;
+                return done.return_val.map(|v| self.conform(v, &callee_fn.ret_ty));
             }
         }
 
@@ -641,16 +771,23 @@ impl<'a> SmtBuilder<'a> {
                 match op {
                     UnaryOp::Not => Some(SymVal::Bool(format!("(not {})", v.smt_expr()?))),
                     UnaryOp::Neg => {
-                        Some(SymVal::Int(format!("(- {})", v.smt_expr()?), TypeExpr::I64))
+                        let s = v.into_i64().smt_expr()?;
+                        let negated = format!("(- {s})");
+                        Some(if s.parse::<i64>().is_ok() {
+                            SymVal::Int(negated, TypeExpr::I64)
+                        } else {
+                            self.checked(TypeExpr::I64, negated)
+                        })
                     }
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
                 let lv = self.eval_expr(lhs, state, initial, check_safety)?;
                 let rv = self.eval_expr(rhs, state, initial, check_safety)?;
+                let (lv, rv) = SymVal::same_int_ty(lv, rv);
                 let ls = lv.smt_expr()?;
                 let rs = rv.smt_expr()?;
-                let num_ty = if lv.ty() == TypeExpr::I64 || rv.ty() == TypeExpr::I64 {
+                let num_ty = if lv.ty() == TypeExpr::I64 {
                     TypeExpr::I64
                 } else {
                     TypeExpr::U64
@@ -681,7 +818,7 @@ impl<'a> SmtBuilder<'a> {
                                 inspect_exprs: state.inspect_exprs.clone(),
                             });
                         }
-                        Some(SymVal::Int(res, num_ty))
+                        Some(self.checked(num_ty, res))
                     }
                     BinOp::Sub => {
                         let res = format!("(- {} {})", ls, rs);
@@ -703,7 +840,7 @@ impl<'a> SmtBuilder<'a> {
                                 inspect_exprs: state.inspect_exprs.clone(),
                             });
                         }
-                        Some(SymVal::Int(res, num_ty))
+                        Some(self.checked(num_ty, res))
                     }
                     BinOp::Mul => {
                         let res = format!("(* {} {})", ls, rs);
@@ -723,23 +860,15 @@ impl<'a> SmtBuilder<'a> {
                                 inspect_exprs: state.inspect_exprs.clone(),
                             });
                         }
-                        Some(SymVal::Int(res, num_ty))
+                        Some(if num_ty == TypeExpr::I64 && !self.in_measure {
+                            SymVal::wrapped(num_ty, &res)
+                        } else {
+                            SymVal::Int(res, num_ty)
+                        })
                     }
-                    BinOp::WrapAdd => Some(SymVal::Int(
-                        format!("(mod (+ {} {}) 18446744073709551616)", ls, rs),
-                        num_ty,
-                    )),
-                    BinOp::WrapSub => Some(SymVal::Int(
-                        format!(
-                            "(mod (+ (- {} {}) 18446744073709551616) 18446744073709551616)",
-                            ls, rs
-                        ),
-                        num_ty,
-                    )),
-                    BinOp::WrapMul => Some(SymVal::Int(
-                        format!("(mod (* {} {}) 18446744073709551616)", ls, rs),
-                        num_ty,
-                    )),
+                    BinOp::WrapAdd => Some(SymVal::wrapped(num_ty, &format!("(+ {ls} {rs})"))),
+                    BinOp::WrapSub => Some(SymVal::wrapped(num_ty, &format!("(- {ls} {rs})"))),
+                    BinOp::WrapMul => Some(SymVal::wrapped(num_ty, &format!("(* {ls} {rs})"))),
                     BinOp::Div => {
                         if check_safety {
                             self.obligations.push(Obligation {
@@ -758,7 +887,8 @@ impl<'a> SmtBuilder<'a> {
                                 inspect_exprs: state.inspect_exprs.clone(),
                             });
                         }
-                        Some(SymVal::Int(format!("(div {} {})", ls, rs), num_ty))
+                        let res = truncating("div", &num_ty, &ls, &rs);
+                        Some(self.checked(num_ty, res))
                     }
                     BinOp::Mod => {
                         if check_safety {
@@ -775,13 +905,16 @@ impl<'a> SmtBuilder<'a> {
                                 inspect_exprs: state.inspect_exprs.clone(),
                             });
                         }
-                        Some(SymVal::Int(format!("(mod {} {})", ls, rs), num_ty))
+                        Some(SymVal::Int(truncating("mod", &num_ty, &ls, &rs), num_ty))
                     }
                     BinOp::Shl => {
                         if let Expr::IntLit(k, _) = rhs.as_ref() {
                             if (0..=60).contains(k) {
                                 let factor = 1u64 << (*k as u32);
-                                return Some(SymVal::Int(format!("(* {} {})", ls, factor), num_ty));
+                                return Some(SymVal::wrapped(
+                                    num_ty,
+                                    &format!("(* {ls} {factor})"),
+                                ));
                             }
                         }
                         None
@@ -801,10 +934,8 @@ impl<'a> SmtBuilder<'a> {
                     BinOp::BitAnd => {
                         if let Expr::IntLit(mask, _) = rhs.as_ref() {
                             if *mask > 0 && (*mask & (*mask + 1)) == 0 {
-                                return Some(SymVal::Int(
-                                    format!("(mod {} {})", ls, *mask + 1),
-                                    num_ty,
-                                ));
+                                let bits = format!("(mod {} {})", ls, *mask + 1);
+                                return Some(self.checked(num_ty, bits));
                             }
                         }
                         None
@@ -882,6 +1013,7 @@ impl<'a> SmtBuilder<'a> {
                 for (k, v) in fields {
                     map.insert(k.clone(), self.eval_expr(v, state, initial, check_safety)?);
                 }
+                self.conform_fields(&mut map, self.structs.get(name).map(|s| &s.fields));
                 Some(SymVal::Struct(name.clone(), map))
             }
             Expr::VariantLit {
@@ -894,14 +1026,24 @@ impl<'a> SmtBuilder<'a> {
                 for (k, v) in fields {
                     map.insert(k.clone(), self.eval_expr(v, state, initial, check_safety)?);
                 }
+                let declared = self
+                    .typestates
+                    .get(typestate)
+                    .and_then(|ts| ts.variants.iter().find(|v| &v.name == variant));
+                self.conform_fields(&mut map, declared.map(|v| &v.fields));
                 Some(SymVal::Variant(typestate.clone(), variant.clone(), map))
             }
             Expr::Call { callee, args, .. } => {
-                self.eval_call_interprocedural(callee, args, state, initial, check_safety)
+                // The callee works on machine integers, also when a measure calls it.
+                let in_measure = std::mem::take(&mut self.in_measure);
+                let result =
+                    self.eval_call_interprocedural(callee, args, state, initial, check_safety);
+                self.in_measure = in_measure;
+                result
             }
             Expr::MethodCall {
                 receiver,
-                method: _,
+                method,
                 args,
                 ..
             } => {
@@ -913,7 +1055,13 @@ impl<'a> SmtBuilder<'a> {
                         Some(self.fresh_int("eff", TypeExpr::U64, &mut state.assumptions))
                     }
                     "Console" => Some(SymVal::Unit),
-                    _ => Some(self.fresh_int("tbl_op", TypeExpr::U64, &mut state.assumptions)),
+                    _ if method == "new" && holds_i64(receiver) => {
+                        Some(SymVal::Struct(receiver.clone(), BTreeMap::new()))
+                    }
+                    _ => {
+                        let ty = self.method_ret_ty(receiver, method, state);
+                        Some(self.fresh_int("tbl_op", ty, &mut state.assumptions))
+                    }
                 }
             }
             Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
@@ -968,6 +1116,10 @@ impl<'a> SmtBuilder<'a> {
                 else_blk,
                 ..
             } => {
+                // Only the tails are translated. A statement could return, assign or fail.
+                if !then_blk.stmts.is_empty() || !else_blk.stmts.is_empty() {
+                    return None;
+                }
                 let c = self
                     .eval_expr(cond, state, initial, check_safety)?
                     .smt_expr()?;
@@ -983,6 +1135,7 @@ impl<'a> SmtBuilder<'a> {
                     .tail
                     .as_ref()
                     .and_then(|e| self.eval_expr(e, &mut s2, initial, check_safety))?;
+                let (t, e) = SymVal::same_int_ty(t, e);
                 match (&t, &e) {
                     (SymVal::Int(a, ty), SymVal::Int(b, _)) => {
                         Some(SymVal::Int(format!("(ite {} {} {})", c, a, b), ty.clone()))
@@ -1036,7 +1189,10 @@ impl<'a> SmtBuilder<'a> {
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                if let Some(v) = self.eval_expr(value, &mut cur, initial, true) {
+                if let Some(mut v) = self.eval_expr(value, &mut cur, initial, true) {
+                    if let Some(ty) = ty {
+                        v = self.conform(v, ty);
+                    }
                     if let Some(TypeExpr::Named(aname)) = ty {
                         if let Some(td) = self.refinements.get(aname) {
                             let mut rstate = cur.clone();
@@ -1079,7 +1235,10 @@ impl<'a> SmtBuilder<'a> {
                 match target {
                     LValue::Var(vname, _) => {
                         let new_val = match op {
-                            AssignOp::Assign => rhs_val,
+                            AssignOp::Assign => match cur.vars.get(vname) {
+                                Some(old) => self.conform(rhs_val, &old.ty()),
+                                None => rhs_val,
+                            },
                             AssignOp::AddAssign | AssignOp::SubAssign => {
                                 let Some(old_v) = cur.vars.get(vname).cloned() else {
                                     return;
@@ -1103,7 +1262,10 @@ impl<'a> SmtBuilder<'a> {
                             _ => None,
                         };
                         let new_val = match op {
-                            AssignOp::Assign => rhs_val,
+                            AssignOp::Assign => match &old_field {
+                                Some(old) => self.conform(rhs_val, &old.ty()),
+                                None => rhs_val,
+                            },
                             AssignOp::AddAssign | AssignOp::SubAssign => {
                                 let Some(ov) = old_field else { return };
                                 let Some(nv) = self
@@ -1148,7 +1310,7 @@ impl<'a> SmtBuilder<'a> {
                             SymVal::Int(format!("(select {} {})", arr, ksmt), fty.clone());
                         let label = format!("{}[{}].{}", table, fmt::format_expr(key), field);
                         let new_val = match op {
-                            AssignOp::Assign => rhs_val,
+                            AssignOp::Assign => self.conform(rhs_val, &fty),
                             AssignOp::AddAssign | AssignOp::SubAssign => {
                                 let Some(nv) = self.apply_compound_assign(
                                     &label, &cur_sel, *op, &rhs_val, value, &cur,
@@ -1289,7 +1451,7 @@ impl<'a> SmtBuilder<'a> {
                 let dec_before_smt = decreases.as_ref().and_then(|dec| {
                     let mut ds = ind_state.clone();
                     let snap = ds.clone();
-                    self.eval_scalar(dec, &mut ds, &snap, false)
+                    self.eval_measure(dec, &mut ds, &snap)
                 });
 
                 let mut step_paths = Vec::new();
@@ -1301,7 +1463,7 @@ impl<'a> SmtBuilder<'a> {
                     }
                     if let (Some(dec), Some(ref before_smt)) = (decreases.as_ref(), &dec_before_smt)
                     {
-                        if let Some(after_smt) = self.eval_scalar(dec, &mut sp, initial, false) {
+                        if let Some(after_smt) = self.eval_measure(dec, &mut sp, initial) {
                             self.obligations.push(Obligation {
                                 clause_label: format!(
                                     "loop termination `decreases {}`",
@@ -1391,9 +1553,14 @@ impl<'a> SmtBuilder<'a> {
         rhs_expr: &Expr,
         state: &SymState,
     ) -> Option<SymVal> {
+        let ty = old_val.ty();
+        let rhs_val = if ty == TypeExpr::I64 {
+            rhs_val.clone().into_i64()
+        } else {
+            rhs_val.clone()
+        };
         let ls = old_val.smt_expr()?;
         let rs = rhs_val.smt_expr()?;
-        let ty = old_val.ty();
         match op {
             AssignOp::AddAssign => {
                 let res = format!("(+ {} {})", ls, rs);
@@ -1424,7 +1591,7 @@ impl<'a> SmtBuilder<'a> {
                         inspect_exprs: state.inspect_exprs.clone(),
                     });
                 }
-                Some(SymVal::Int(res, ty))
+                Some(self.checked(ty, res))
             }
             AssignOp::SubAssign => {
                 let res = format!("(- {} {})", ls, rs);
@@ -1451,51 +1618,28 @@ impl<'a> SmtBuilder<'a> {
                         inspect_exprs: state.inspect_exprs.clone(),
                     });
                 }
-                Some(SymVal::Int(res, ty))
+                Some(self.checked(ty, res))
             }
-            AssignOp::Assign => Some(rhs_val.clone()),
+            AssignOp::Assign => Some(rhs_val),
         }
     }
 }
 
+/// `m` with every generic struct and enum replaced by its instances. A proof needs the
+/// declared type of each field.
+pub(crate) fn with_concrete_types(m: &Module) -> Cow<'_, Module> {
+    if !crate::opt::generic_types::has_generic_adts(m) {
+        return Cow::Borrowed(m);
+    }
+    let mut concrete = m.clone();
+    let _ = crate::opt::mono::monomorphize_generic_fns_with_bounds(&mut concrete);
+    crate::opt::generic_types::monomorphize_generic_types(&mut concrete);
+    Cow::Owned(concrete)
+}
+
 pub fn verify_module(m: &Module) -> Vec<FnVerification> {
-    if crate::opt::generic_types::has_generic_adts(m) {
-        let mut mono_mod = m.clone();
-        let _ = crate::opt::mono::monomorphize_generic_fns_with_bounds(&mut mono_mod);
-        crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
-        return verify_module(&mono_mod);
-    }
-    let mut structs = BTreeMap::new();
-    let mut tables = BTreeMap::new();
-    let mut typestates = BTreeMap::new();
-    let mut fns = BTreeMap::new();
-    let mut refinements = BTreeMap::new();
-
-    for item in &m.items {
-        match item {
-            Item::Struct(s) => {
-                structs.insert(s.name.clone(), s.clone());
-            }
-            Item::Table(t) => {
-                tables.insert(t.name.clone(), t.clone());
-            }
-            Item::Typestate(ts) => {
-                typestates.insert(ts.name.clone(), ts.clone());
-            }
-            Item::Fn(f) => {
-                fns.insert(f.name.clone(), f.clone());
-            }
-            Item::TypeAlias(td) => {
-                refinements.insert(td.name.clone(), td.clone());
-            }
-            Item::ExternFn(_)
-            | Item::Effect(_)
-            | Item::Test(_)
-            | Item::Trait(_)
-            | Item::Impl(_) => {}
-        }
-    }
-
+    let m = &*with_concrete_types(m);
+    let defs = Definitions::new(m);
     let fn_list: Vec<&FnDef> = m
         .items
         .iter()
@@ -1507,25 +1651,18 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
 
     let contract_fns = fn_list
         .iter()
-        .filter(|f| fn_has_smt_obligations(f, &refinements, &fns))
+        .filter(|f| fn_has_smt_obligations(f, &defs.refinements, &defs.fns))
         .count();
 
     if contract_fns <= 1 {
-        return fn_list
-            .iter()
-            .map(|f| verify_fn(f, &structs, &tables, &typestates, &fns, &refinements))
-            .collect();
+        return fn_list.iter().map(|f| defs.verify(f)).collect();
     }
 
     // Parallel multi-core Z3 verification via `std::thread::scope` (zero external crates!)
     let workers = z3_pool::recommended_parallelism().min(fn_list.len());
     let chunk_size = fn_list.len().div_ceil(workers);
     let mut results = vec![None; fn_list.len()];
-    let structs_ref = &structs;
-    let tables_ref = &tables;
-    let typestates_ref = &typestates;
-    let fns_ref = &fns;
-    let ref_ref = &refinements;
+    let defs = &defs;
 
     std::thread::scope(|s| {
         let mut handles = Vec::new();
@@ -1534,10 +1671,7 @@ pub fn verify_module(m: &Module) -> Vec<FnVerification> {
             handles.push(s.spawn(move || {
                 let mut local = Vec::with_capacity(chunk.len());
                 for (off, f) in chunk.iter().enumerate() {
-                    local.push((
-                        base + off,
-                        verify_fn(f, structs_ref, tables_ref, typestates_ref, fns_ref, ref_ref),
-                    ));
+                    local.push((base + off, defs.verify(f)));
                 }
                 local
             }));
@@ -1681,55 +1815,95 @@ fn fn_has_smt_obligations(
     block_uses_refinement(&f.body, refinements, fns)
 }
 
+/// Checks one function. It copies the whole module's definitions, so a loop over functions
+/// must share one `Definitions` instead.
 pub fn verify_single_fn(m: &Module, fn_name: &str) -> Option<FnVerification> {
-    let mut structs = BTreeMap::new();
-    let mut tables = BTreeMap::new();
-    let mut typestates = BTreeMap::new();
-    let mut fns = BTreeMap::new();
-    let mut refinements = BTreeMap::new();
-    for item in &m.items {
-        match item {
-            Item::Struct(s) => {
-                structs.insert(s.name.clone(), s.clone());
-            }
-            Item::Table(t) => {
-                tables.insert(t.name.clone(), t.clone());
-            }
-            Item::Typestate(ts) => {
-                typestates.insert(ts.name.clone(), ts.clone());
-            }
-            Item::Fn(f) => {
-                fns.insert(f.name.clone(), f.clone());
-            }
-            Item::TypeAlias(td) => {
-                refinements.insert(td.name.clone(), td.clone());
-            }
-            Item::ExternFn(_)
-            | Item::Effect(_)
-            | Item::Test(_)
-            | Item::Trait(_)
-            | Item::Impl(_) => {}
-        }
-    }
-    let f = fns.get(fn_name)?;
-    Some(verify_fn(
-        f,
-        &structs,
-        &tables,
-        &typestates,
-        &fns,
-        &refinements,
-    ))
+    let defs = Definitions::new(m);
+    Some(defs.verify(defs.fns.get(fn_name)?))
 }
 
-fn verify_fn(
-    f: &FnDef,
-    structs: &BTreeMap<String, StructDef>,
-    tables: &BTreeMap<String, TableDef>,
-    typestates: &BTreeMap<String, TypestateDef>,
-    fns: &BTreeMap<String, FnDef>,
-    refinements: &BTreeMap<String, RefinementTypeDef>,
-) -> FnVerification {
+/// The definitions a proof can use.
+pub(crate) struct Definitions {
+    structs: BTreeMap<String, StructDef>,
+    tables: BTreeMap<String, TableDef>,
+    typestates: BTreeMap<String, TypestateDef>,
+    fns: BTreeMap<String, FnDef>,
+    refinements: BTreeMap<String, RefinementTypeDef>,
+    /// Trait methods and effect operations that return `i64`, as (owner, name).
+    i64_methods: BTreeSet<(String, String)>,
+}
+
+impl Definitions {
+    pub(crate) fn new(m: &Module) -> Self {
+        let mut defs = Self {
+            structs: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            typestates: BTreeMap::new(),
+            fns: BTreeMap::new(),
+            refinements: BTreeMap::new(),
+            i64_methods: BTreeSet::new(),
+        };
+        let mut methods = Vec::new();
+        for item in &m.items {
+            match item {
+                Item::Struct(s) => {
+                    defs.structs.insert(s.name.clone(), s.clone());
+                }
+                Item::Table(t) => {
+                    defs.tables.insert(t.name.clone(), t.clone());
+                }
+                Item::Typestate(ts) => {
+                    defs.typestates.insert(ts.name.clone(), ts.clone());
+                }
+                Item::Fn(f) => {
+                    defs.fns.insert(f.name.clone(), f.clone());
+                }
+                Item::TypeAlias(td) => {
+                    defs.refinements.insert(td.name.clone(), td.clone());
+                }
+                Item::Impl(i) => {
+                    methods.extend(i.methods.iter().map(|f| (&i.target_ty, &f.name, &f.ret_ty)));
+                }
+                Item::Effect(e) => {
+                    methods.extend(e.ops.iter().map(|op| (&e.name, &op.name, &op.ret_ty)));
+                }
+                Item::ExternFn(_) | Item::Test(_) | Item::Trait(_) => {}
+            }
+        }
+        for (owner, name, ty) in methods {
+            if defs.is_i64(ty) {
+                defs.i64_methods.insert((owner.clone(), name.clone()));
+            }
+        }
+        defs
+    }
+
+    fn is_i64(&self, ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::I64 => true,
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.is_i64(inner),
+            TypeExpr::Named(name) => self
+                .refinements
+                .get(name)
+                .is_some_and(|alias| self.is_i64(&alias.base_ty)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn verify(&self, f: &FnDef) -> FnVerification {
+        verify_fn(f, self)
+    }
+}
+
+fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
+    let Definitions {
+        structs,
+        tables,
+        typestates,
+        fns,
+        refinements,
+        i64_methods,
+    } = defs;
     if !fn_has_smt_obligations(f, refinements, fns) {
         return FnVerification {
             fn_name: f.name.clone(),
@@ -1747,6 +1921,7 @@ fn verify_fn(
         typestates,
         fns,
         refinements,
+        i64_methods,
         decls: Vec::new(),
         decl_set: BTreeSet::new(),
         fresh_counter: 0,
@@ -1756,6 +1931,7 @@ fn verify_fn(
         cur_fn_name: f.name.clone(),
         cur_fn_decreases: f.decreases.clone(),
         entry_decreases_smt: None,
+        in_measure: false,
     };
 
     let mut init_state = SymState {
@@ -1801,7 +1977,7 @@ fn verify_fn(
     // Encode `decreases` entry measure & non-negativity proof obligation!
     if let Some(ref dec) = f.decreases {
         let dec_snap = init_state.clone();
-        if let Some(dsmt) = builder.eval_scalar(dec, &mut init_state, &dec_snap, false) {
+        if let Some(dsmt) = builder.eval_measure(dec, &mut init_state, &dec_snap) {
             builder.obligations.push(Obligation {
                 clause_label: format!(
                     "termination entry `decreases {} >= 0`",
@@ -1849,7 +2025,11 @@ fn verify_fn(
             continue;
         }
         let mut post_state = path.clone();
-        if let (Some(ref bind), Some(ref rv)) = (&f.ensures_bind, &path.return_val) {
+        let return_val = path
+            .return_val
+            .clone()
+            .map(|v| builder.conform(v, &f.ret_ty));
+        if let (Some(ref bind), Some(ref rv)) = (&f.ensures_bind, &return_val) {
             post_state.vars.insert(bind.clone(), rv.clone());
         }
         for (idx, ens) in f.ensures.iter().enumerate() {
@@ -1870,7 +2050,7 @@ fn verify_fn(
             }
         }
         // Automatically verify return refinement type predicate on every normal return path!
-        if let (TypeExpr::Named(aname), Some(ref rv)) = (&f.ret_ty, &path.return_val) {
+        if let (TypeExpr::Named(aname), Some(ref rv)) = (&f.ret_ty, &return_val) {
             if let Some(td) = refinements.get(aname) {
                 let mut rstate = post_state.clone();
                 rstate.vars.insert("self".into(), rv.clone());

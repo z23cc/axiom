@@ -23,14 +23,7 @@ struct VarSlot {
 }
 
 struct FullLowerCtx<'m, 'c> {
-    structs: BTreeMap<String, &'m StructDef>,
-    struct_names: BTreeSet<String>,
-    typestates: BTreeMap<String, &'m TypestateDef>,
-    typestate_names: BTreeSet<String>,
-    tables: BTreeMap<String, &'m TableDef>,
-    fns: BTreeMap<String, &'m FnDef>,
-    extern_fns: BTreeMap<String, &'m ExternFnDef>,
-    pure_fns: BTreeSet<String>,
+    module: &'m SsaLowering<'m>,
     proven_fn: bool,
     par_counter: &'c mut usize,
     extra_workers: Vec<SsaFn>,
@@ -46,7 +39,7 @@ struct FullLowerCtx<'m, 'c> {
 
 pub(super) fn lower_fn_to_full_ssa(
     f: &FnDef,
-    module: &Module,
+    module: &SsaLowering,
     proven_fn: bool,
     par_counter: &mut usize,
 ) -> Result<(SsaFn, Vec<SsaFn>), String> {
@@ -127,52 +120,13 @@ fn unwrap_ty(mut ty: &TypeExpr) -> TypeExpr {
 
 impl<'m, 'c> FullLowerCtx<'m, 'c> {
     fn new(
-        module: &'m Module,
+        module: &'m SsaLowering<'m>,
         proven_fn: bool,
         par_counter: &'c mut usize,
         ret_ty: TypeExpr,
     ) -> Self {
-        let mut structs = BTreeMap::new();
-        let mut struct_names = BTreeSet::new();
-        let mut typestates = BTreeMap::new();
-        let mut typestate_names = BTreeSet::new();
-        let mut tables = BTreeMap::new();
-        let mut fns = BTreeMap::new();
-        let mut extern_fns = BTreeMap::new();
-
-        for item in &module.items {
-            match item {
-                Item::Struct(s) => {
-                    struct_names.insert(s.name.clone());
-                    structs.insert(s.name.clone(), s);
-                }
-                Item::Typestate(ts) => {
-                    typestate_names.insert(ts.name.clone());
-                    typestates.insert(ts.name.clone(), ts);
-                }
-                Item::Table(t) => {
-                    tables.insert(t.name.clone(), t);
-                }
-                Item::Fn(f) => {
-                    fns.insert(f.name.clone(), f);
-                }
-                Item::ExternFn(ef) => {
-                    extern_fns.insert(ef.name.clone(), ef);
-                }
-                _ => {}
-            }
-        }
-
-        let pure_fns = crate::opt::ssa::compute_pure_fns(module);
         Self {
-            structs,
-            struct_names,
-            typestates,
-            typestate_names,
-            tables,
-            fns,
-            extern_fns,
-            pure_fns,
+            module,
             proven_fn,
             par_counter,
             extra_workers: Vec::new(),
@@ -188,7 +142,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
     }
 
     fn ssa_ty(&self, ty: &TypeExpr) -> SsaType {
-        SsaType::from_type_expr_full(ty, &self.struct_names, &self.typestate_names)
+        SsaType::from_type_expr_full(ty, self.module)
     }
 
     fn new_block(&mut self, label: &str) -> BlockId {
@@ -287,7 +241,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
     }
 
     fn is_single_ptr_struct(&self, name: &str) -> bool {
-        self.structs.get(name).is_some_and(|sd| {
+        self.module.structs.get(name).is_some_and(|sd| {
             sd.fields.len() == 1 && matches!(&sd.fields[0].ty, TypeExpr::Named(p) if p == "Ptr")
         })
     }
@@ -300,10 +254,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             | TypeExpr::Bool
             | TypeExpr::Str
             | TypeExpr::Key(_) => true,
-            TypeExpr::Named(n) => {
-                (!self.struct_names.contains(&n) && !self.typestate_names.contains(&n))
-                    || self.is_single_ptr_struct(&n)
-            }
+            TypeExpr::Named(n) => !self.module.is_aggregate(&n) || self.is_single_ptr_struct(&n),
             _ => false,
         }
     }
@@ -540,8 +491,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             return Err(format!("ssa lower: '{base}' is not a struct"));
                         };
                         let sdef = self
+                            .module
                             .structs
-                            .get(sname)
+                            .get(sname.as_str())
                             .cloned()
                             .ok_or_else(|| format!("ssa lower: unknown struct '{sname}'"))?;
                         let fidx = sdef
@@ -592,8 +544,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     } => {
                         let kv = self.lower_expr(key, env)?;
                         let fty = self
+                            .module
                             .tables
-                            .get(table)
+                            .get(table.as_str())
                             .and_then(|t| t.fields.iter().find(|f| &f.name == field))
                             .map(|f| unwrap_ty(&f.ty))
                             .unwrap_or(TypeExpr::U64);
@@ -1251,14 +1204,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
 
     fn spawn_sub_ctx(&mut self, ret_ty: TypeExpr) -> FullLowerCtx<'m, '_> {
         FullLowerCtx {
-            structs: self.structs.clone(),
-            struct_names: self.struct_names.clone(),
-            typestates: self.typestates.clone(),
-            typestate_names: self.typestate_names.clone(),
-            tables: self.tables.clone(),
-            fns: self.fns.clone(),
-            extern_fns: self.extern_fns.clone(),
-            pure_fns: self.pure_fns.clone(),
+            module: self.module,
             proven_fn: self.proven_fn,
             par_counter: self.par_counter,
             extra_workers: Vec::new(),
@@ -1300,7 +1246,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             Expr::Var(name, span) => {
                 if let Some(slot) = env.get(name).cloned() {
                     Ok(self.emit_load(slot.ptr, &slot.ty, *span))
-                } else if self.fns.contains_key(name) {
+                } else if self.module.fns.contains_key(name.as_str()) {
                     Ok(self.emit_ty(
                         TypeExpr::Named("HttpHandler".into()),
                         SsaOp::FnAddr(name.clone()),
@@ -1431,8 +1377,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 if let Expr::TableIndex { table, key, .. } = inner.as_ref() {
                     let kv = self.lower_expr(key, env)?;
                     let fty = self
+                        .module
                         .tables
-                        .get(table)
+                        .get(table.as_str())
                         .and_then(|t| t.fields.iter().find(|f| &f.name == field))
                         .map(|f| unwrap_ty(&f.ty))
                         .unwrap_or(TypeExpr::U64);
@@ -1452,8 +1399,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 match bty {
                     TypeExpr::Named(sname) => {
                         let sdef = self
+                            .module
                             .structs
-                            .get(&sname)
+                            .get(sname.as_str())
                             .cloned()
                             .ok_or_else(|| format!("ssa lower: unknown struct '{sname}'"))?;
                         let fidx = sdef
@@ -1473,10 +1421,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         ))
                     }
                     TypeExpr::Typestate(ts_name, var_name) => {
-                        let ts =
-                            self.typestates.get(&ts_name).cloned().ok_or_else(|| {
-                                format!("ssa lower: unknown typestate '{ts_name}'")
-                            })?;
+                        let ts = *self
+                            .module
+                            .typestates
+                            .get(ts_name.as_str())
+                            .ok_or_else(|| format!("ssa lower: unknown typestate '{ts_name}'"))?;
                         let vidx = ts
                             .variants
                             .iter()
@@ -1510,8 +1459,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             }
             Expr::StructLit { name, fields, span } => {
                 let sdef = self
+                    .module
                     .structs
-                    .get(name)
+                    .get(name.as_str())
                     .cloned()
                     .ok_or_else(|| format!("ssa lower: unknown struct '{name}'"))?;
                 let mut fvals = Vec::with_capacity(sdef.fields.len());
@@ -1543,8 +1493,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 span,
             } => {
                 let ts = self
+                    .module
                     .typestates
-                    .get(typestate)
+                    .get(typestate.as_str())
                     .cloned()
                     .ok_or_else(|| format!("ssa lower: unknown typestate '{typestate}'"))?;
                 let vidx = ts
@@ -1598,7 +1549,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond: cmp }, *span);
                     return Ok(self.emit_unit(*span));
                 }
-                if let Some(&ef) = self.extern_fns.get(callee) {
+                if let Some(&ef) = self.module.extern_fns.get(callee.as_str()) {
                     let mut cargs = Vec::with_capacity(args.len());
                     for (arg, param) in args.iter().zip(ef.params.iter()) {
                         let v = self.lower_expr(&arg.expr, env)?;
@@ -1617,8 +1568,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     ));
                 }
                 let target = *self
+                    .module
                     .fns
-                    .get(callee)
+                    .get(callee.as_str())
                     .ok_or_else(|| format!("ssa lower: unknown fn '{callee}'"))?;
                 let mut cargs = Vec::with_capacity(args.len());
                 for (arg, param) in args.iter().zip(target.params.iter()) {
@@ -1643,7 +1595,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     SsaOp::Call {
                         callee: callee.clone(),
                         args: cargs,
-                        pure: self.pure_fns.contains(callee),
+                        pure: self.module.is_pure(callee),
                     },
                     *span,
                 ))
@@ -1754,21 +1706,24 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let union_ts = if let TypeExpr::Union(alts) = &sv_ty {
                     alts.iter().find_map(|a| match a {
                         TypeExpr::Typestate(n, _) => Some(n.clone()),
-                        TypeExpr::Named(n) if self.typestates.contains_key(n) => Some(n.clone()),
+                        TypeExpr::Named(n) if self.module.typestates.contains_key(n.as_str()) => {
+                            Some(n.clone())
+                        }
                         _ => None,
                     })
                 } else {
                     None
                 };
                 let discr = match &sv_ty {
-                    TypeExpr::Named(n) if self.typestates.contains_key(n) => self.emit_ty(
-                        TypeExpr::U64,
-                        SsaOp::VariantTag {
-                            base: sv,
-                            typestate: n.clone(),
-                        },
-                        *span,
-                    ),
+                    TypeExpr::Named(n) if self.module.typestates.contains_key(n.as_str()) => self
+                        .emit_ty(
+                            TypeExpr::U64,
+                            SsaOp::VariantTag {
+                                base: sv,
+                                typestate: n.clone(),
+                            },
+                            *span,
+                        ),
                     TypeExpr::Typestate(n, _) => self.emit_ty(
                         TypeExpr::U64,
                         SsaOp::VariantTag {
@@ -1868,9 +1823,9 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             variant,
                             bind,
                         } => {
-                            let ts = self.typestates.get(typestate).ok_or_else(|| {
-                                format!("ssa lower: unknown enum/typestate {typestate}")
-                            })?;
+                            let ts = *self.module.typestates.get(typestate.as_str()).ok_or_else(
+                                || format!("ssa lower: unknown enum/typestate {typestate}"),
+                            )?;
                             let vidx = ts
                                 .variants
                                 .iter()
@@ -2047,7 +2002,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         env: &mut BTreeMap<String, VarSlot>,
     ) -> Result<ValueId, String> {
         // 1. Table operations
-        if let Some(tdef) = self.tables.get(receiver).cloned() {
+        if let Some(&tdef) = self.module.tables.get(receiver) {
             return match method {
                 "clear" => Ok(self.emit_ty(
                     TypeExpr::Unit,

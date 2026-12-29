@@ -64,7 +64,9 @@ pub(crate) fn call_extern_runtime(
 
     let res = match callee {
         "malloc" => match args {
-            [Value::U64(n)] => Ok(Value::Ptr(ForeignPtr::allocate(*n as usize))),
+            [Value::U64(_) | Value::I64(_)] => {
+                Ok(Value::Ptr(ForeignPtr::allocate(u64_arg(0) as usize)))
+            }
             _ => Err(RuntimeFault::RuntimeError(
                 "invalid arguments to malloc".into(),
             )),

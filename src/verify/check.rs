@@ -599,6 +599,18 @@ impl Checker {
         }
         false
     }
+
+    /// Type of an `if` or `match` with compatible branches. A `u64` branch converts to `i64`
+    /// but not back, so their join is `i64` in either order.
+    pub(super) fn join_branch_types(&self, first: TypeExpr, next: TypeExpr) -> TypeExpr {
+        let is = |ty, int| self.resolve_alias(ty) == int;
+        if is(&first, &TypeExpr::U64) && is(&next, &TypeExpr::I64) {
+            next
+        } else {
+            first
+        }
+    }
+
     fn is_linear_type(&self, ty: &TypeExpr) -> bool {
         match ty {
             TypeExpr::Typestate(name, _) => self

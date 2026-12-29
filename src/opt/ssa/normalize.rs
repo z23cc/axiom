@@ -13,18 +13,13 @@ enum Binding {
 type Env = BTreeMap<String, Binding>;
 
 struct Normalize<'a> {
-    module: &'a Module,
-    sigs: &'a mut BTreeMap<String, FnSigInfo>,
+    module: &'a SsaLowering<'a>,
 }
 
-pub(super) fn prepare(
-    f: &FnDef,
-    m: &Module,
-    sigs: &mut BTreeMap<String, FnSigInfo>,
-) -> Option<FnDef> {
+pub(super) fn prepare(f: &FnDef, module: &SsaLowering) -> Option<FnDef> {
     let mut f = f.clone();
     let mut env = Env::new();
-    let mut ctx = Normalize { module: m, sigs };
+    let mut ctx = Normalize { module };
     for p in std::mem::take(&mut f.params) {
         if p.mode != ParamMode::Read {
             return None;
@@ -80,40 +75,36 @@ pub(super) fn is_map(n: &str) -> bool {
     matches!(n, "Map" | "Map<u64,u64>")
 }
 
+pub(super) fn runtime_ret_ty(symbol: &str) -> SsaType {
+    match symbol {
+        "axiom_map_new" => SsaType::Ptr("Map".into()),
+        "axiom_map_set" | "axiom_map_drop" => SsaType::Unit,
+        "axiom_map_has" | "axiom_map_remove" => SsaType::Bool,
+        _ => SsaType::U64,
+    }
+}
+
 impl Normalize<'_> {
     fn fields(&self, n: &str) -> Option<Vec<(String, TypeExpr)>> {
-        self.module.items.iter().find_map(|item| match item {
-            Item::Struct(s)
-                if s.name == n
-                    && (1..=4).contains(&s.fields.len())
-                    && s.fields.iter().all(|f| {
-                        matches!(
-                            f.ty,
-                            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::F64
-                        )
-                    }) =>
-            {
-                Some(
-                    s.fields
-                        .iter()
-                        .map(|f| (f.name.clone(), f.ty.clone()))
-                        .collect(),
-                )
-            }
-            _ => None,
+        let s = self.module.structs.get(n)?;
+        let scalar = |ty: &TypeExpr| {
+            matches!(
+                ty,
+                TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::F64
+            )
+        };
+        ((1..=4).contains(&s.fields.len()) && s.fields.iter().all(|f| scalar(&f.ty))).then(|| {
+            s.fields
+                .iter()
+                .map(|f| (f.name.clone(), f.ty.clone()))
+                .collect()
         })
     }
     fn enumeration(&self, n: &str) -> Option<&TypestateDef> {
-        self.module.items.iter().find_map(|item| match item {
-            Item::Typestate(t)
-                if t.name == n
-                    && t.variants.iter().all(|v| {
-                        v.fields.len() <= 1 && v.fields.iter().all(|f| f.ty == TypeExpr::U64)
-                    }) =>
-            {
-                Some(t)
-            }
-            _ => None,
+        self.module.typestates.get(n).copied().filter(|t| {
+            t.variants
+                .iter()
+                .all(|v| v.fields.len() <= 1 && v.fields.iter().all(|f| f.ty == TypeExpr::U64))
         })
     }
     fn block(&mut self, b: &mut Block, mut env: Env) -> Option<()> {
@@ -420,7 +411,7 @@ impl Normalize<'_> {
                 }
                 // A result returned in multiple registers cannot be treated as
                 // a scalar, even if the consuming expression discards it.
-                if let Some(sig) = self.sigs.get(callee) {
+                if let Some(sig) = self.module.sigs.get(callee) {
                     if matches!(&sig.ret_ty,SsaType::Ptr(n) if n!="Vec" && n!="Vec<f64>") {
                         return None;
                     }
@@ -436,16 +427,16 @@ impl Normalize<'_> {
                     self.expr(&mut a.expr, env)?
                 }
                 let instance = matches!(env.get(receiver), Some(Binding::Map));
-                let (symbol, ret_ty) = match (receiver.as_str(), method.as_str(), args.len()) {
-                    ("Time", "now_ms", 0) => ("axiom_time_now_ms", SsaType::U64),
-                    ("Time", "now_ns", 0) => ("axiom_time_now_ns", SsaType::U64),
-                    (n, "new", 0) if is_map(n) => ("axiom_map_new", SsaType::Ptr("Map".into())),
-                    (_, "get", 1) if instance => ("axiom_map_get", SsaType::U64),
-                    (_, "set", 2) if instance => ("axiom_map_set", SsaType::Unit),
-                    (_, "len", 0) if instance => ("axiom_map_len", SsaType::U64),
-                    (_, "has", 1) if instance => ("axiom_map_has", SsaType::Bool),
-                    (_, "remove", 1) if instance => ("axiom_map_remove", SsaType::Bool),
-                    (_, "__drop", 0) if instance => ("axiom_map_drop", SsaType::Unit),
+                let symbol = match (receiver.as_str(), method.as_str(), args.len()) {
+                    ("Time", "now_ms", 0) => "axiom_time_now_ms",
+                    ("Time", "now_ns", 0) => "axiom_time_now_ns",
+                    (n, "new", 0) if is_map(n) => "axiom_map_new",
+                    (_, "get", 1) if instance => "axiom_map_get",
+                    (_, "set", 2) if instance => "axiom_map_set",
+                    (_, "len", 0) if instance => "axiom_map_len",
+                    (_, "has", 1) if instance => "axiom_map_has",
+                    (_, "remove", 1) if instance => "axiom_map_remove",
+                    (_, "__drop", 0) if instance => "axiom_map_drop",
                     _ if env.contains_key(receiver) => return None,
                     _ => return Some(()),
                 };
@@ -459,16 +450,8 @@ impl Normalize<'_> {
                         },
                     );
                 }
-                let callee = format!("runtime.{symbol}");
-                self.sigs.insert(
-                    callee.clone(),
-                    FnSigInfo {
-                        ret_ty,
-                        is_pure: false,
-                    },
-                );
                 *e = Expr::Call {
-                    callee,
+                    callee: format!("runtime.{symbol}"),
                     args: std::mem::take(args),
                     span: *span,
                 };

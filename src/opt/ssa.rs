@@ -22,7 +22,7 @@
 //!      dominance of every use and phi incoming operand before structured De-SSA writeback!
 
 use crate::ast::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod inline;
 mod lower;
@@ -94,11 +94,7 @@ impl SsaType {
         }
     }
 
-    pub fn from_type_expr_full(
-        ty: &TypeExpr,
-        structs: &BTreeSet<String>,
-        typestates: &BTreeSet<String>,
-    ) -> Self {
+    pub(crate) fn from_type_expr_full(ty: &TypeExpr, module: &SsaLowering) -> Self {
         match ty {
             TypeExpr::U64 => SsaType::U64,
             TypeExpr::I64 => SsaType::I64,
@@ -110,14 +106,14 @@ impl SsaType {
                 SsaType::Agg(ty.clone())
             }
             TypeExpr::Named(n) => {
-                if structs.contains(n) || typestates.contains(n) {
+                if module.is_aggregate(n) {
                     SsaType::Agg(TypeExpr::Named(n.clone()))
                 } else {
                     SsaType::Ptr(n.clone())
                 }
             }
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
-                Self::from_type_expr_full(inner, structs, typestates)
+                Self::from_type_expr_full(inner, module)
             }
         }
     }
@@ -801,27 +797,76 @@ pub fn optimize_module_ssa(m: &mut Module) -> SsaOptStats {
     total
 }
 
+/// Lookup tables over one module. Building them costs O(module), so build one value per
+/// compile and share it between all functions (and threads).
 pub(crate) struct SsaLowering<'a> {
-    module: &'a Module,
+    structs: HashMap<&'a str, &'a StructDef>,
+    typestates: HashMap<&'a str, &'a TypestateDef>,
+    tables: HashMap<&'a str, &'a TableDef>,
+    fns: HashMap<&'a str, &'a FnDef>,
+    extern_fns: HashMap<&'a str, &'a ExternFnDef>,
     sigs: BTreeMap<String, FnSigInfo>,
 }
 impl<'a> SsaLowering<'a> {
     pub(crate) fn new(module: &'a Module) -> Self {
-        Self {
-            module,
+        let mut index = Self {
+            structs: HashMap::new(),
+            typestates: HashMap::new(),
+            tables: HashMap::new(),
+            fns: HashMap::new(),
+            extern_fns: HashMap::new(),
             sigs: collect_fn_sigs(module),
+        };
+        for item in &module.items {
+            match item {
+                Item::Struct(s) => {
+                    index.structs.insert(&s.name, s);
+                }
+                Item::Typestate(t) => {
+                    index.typestates.insert(&t.name, t);
+                }
+                Item::Table(t) => {
+                    index.tables.insert(&t.name, t);
+                }
+                Item::Fn(f) => {
+                    index.fns.insert(&f.name, f);
+                }
+                Item::ExternFn(f) => {
+                    index.extern_fns.insert(&f.name, f);
+                }
+                _ => {}
+            }
         }
+        index
+    }
+
+    pub(crate) fn is_pure(&self, callee: &str) -> bool {
+        self.sigs.get(callee).is_some_and(|s| s.is_pure)
+    }
+
+    fn is_aggregate(&self, name: &str) -> bool {
+        self.structs.contains_key(name) || self.typestates.contains_key(name)
     }
 
     /// Verified CFG with variables promoted, before target-specific speculation.
-    pub(crate) fn promoted(&mut self, f: &FnDef) -> Option<SsaFn> {
+    pub(crate) fn promoted(&self, f: &FnDef) -> Option<SsaFn> {
         if !f.type_params.is_empty() || f.tier == Tier::Gpu || f.memo {
             return None;
         }
-        let f = normalize::prepare(f, self.module, &mut self.sigs)?;
+        let f = normalize::prepare(f, self)?;
         let ssa = build_ssa_fn(&f, &self.sigs)?;
         ssa.verify_ssa().ok()?;
         Some(ssa)
+    }
+
+    /// `promoted` plus the optimization pipeline both native emitters expect.
+    pub(crate) fn for_codegen(&self, f: &FnDef) -> Option<SsaFn> {
+        let mut ssa_fn = self.promoted(f)?;
+        ssa_fn.run_pipeline();
+        ssa_fn.if_convert_diamonds();
+        ssa_fn.recognize_crc32_idioms();
+        ssa_fn.merge_linear_blocks();
+        ssa_fn.verify_ssa().is_ok().then_some(ssa_fn)
     }
 
     /// Complete AST -> SSA IR lowering covering 100% of Axiom constructs (structs, enums,
@@ -832,21 +877,14 @@ impl<'a> SsaLowering<'a> {
         proven_fn: bool,
         par_counter: &mut usize,
     ) -> Result<(SsaFn, Vec<SsaFn>), String> {
-        lower::lower_fn_to_full_ssa(f, self.module, proven_fn, par_counter)
+        lower::lower_fn_to_full_ssa(f, self, proven_fn, par_counter)
     }
 }
 
+/// Lowers one function. It indexes the whole module, so a loop over functions must share
+/// one `SsaLowering` instead.
 pub fn build_verified_ssa_fn_for_codegen(f: &FnDef, m: &Module) -> Option<SsaFn> {
-    let mut ssa_fn = SsaLowering::new(m).promoted(f)?;
-    ssa_fn.run_pipeline();
-    ssa_fn.if_convert_diamonds();
-    ssa_fn.recognize_crc32_idioms();
-    ssa_fn.merge_linear_blocks();
-    if ssa_fn.verify_ssa().is_ok() {
-        Some(ssa_fn)
-    } else {
-        None
-    }
+    SsaLowering::new(m).for_codegen(f)
 }
 
 /// Lexically alpha-rename shadowed or sibling block-scoped `let` bindings so functions
@@ -1177,7 +1215,7 @@ pub fn lower_and_optimize_module(m: &Module) -> SsaModule {
     let mut m_copy = m.clone();
     let inlined = inline_small_pure_fns(&mut m_copy);
 
-    let mut lowering = SsaLowering::new(&m_copy);
+    let lowering = SsaLowering::new(&m_copy);
     let mut functions = Vec::new();
     let mut stats = SsaOptStats {
         fns_inlined: inlined,
@@ -1396,7 +1434,10 @@ struct FnSigInfo {
     is_pure: bool,
 }
 
-fn expr_is_pure_for_dce(e: &Expr, pure_fns: &BTreeSet<String>) -> bool {
+/// Whether calls to the named function are pure.
+type PureFns<'p, 'a> = &'p mut dyn FnMut(&'a str) -> bool;
+
+fn expr_is_pure_for_dce<'a>(e: &'a Expr, pure_fns: PureFns<'_, 'a>) -> bool {
     match e {
         Expr::IntLit(_, _)
         | Expr::FloatLit(_, _)
@@ -1419,7 +1460,7 @@ fn expr_is_pure_for_dce(e: &Expr, pure_fns: &BTreeSet<String>) -> bool {
             .iter()
             .all(|(_, v)| expr_is_pure_for_dce(v, pure_fns)),
         Expr::Call { callee, args, .. } => {
-            pure_fns.contains(callee)
+            pure_fns(callee)
                 && args
                     .iter()
                     .all(|a| a.mode == ParamMode::Read && expr_is_pure_for_dce(&a.expr, pure_fns))
@@ -1455,7 +1496,7 @@ fn expr_is_pure_for_dce(e: &Expr, pure_fns: &BTreeSet<String>) -> bool {
     }
 }
 
-fn block_is_pure_for_dce(blk: &Block, pure_fns: &BTreeSet<String>) -> bool {
+fn block_is_pure_for_dce<'a>(blk: &'a Block, pure_fns: PureFns<'_, 'a>) -> bool {
     for s in &blk.stmts {
         let ok = match s {
             Stmt::Let { value, .. } => expr_is_pure_for_dce(value, pure_fns),
@@ -1500,19 +1541,19 @@ fn block_is_pure_for_dce(blk: &Block, pure_fns: &BTreeSet<String>) -> bool {
         .is_none_or(|t| expr_is_pure_for_dce(t, pure_fns))
 }
 
-/// Fixed-point computation of functions that are genuinely side-effect-free for SSA DCE:
+/// Functions that are genuinely side-effect-free for SSA DCE:
 /// excludes destructors, drop glue, extern calls, runtime/handle calls, and mut/take params.
-pub(crate) fn compute_pure_fns(m: &Module) -> BTreeSet<String> {
-    let fns: Vec<&FnDef> = m
+///
+/// Every body is checked once against the candidate set. A candidate that fails then makes
+/// its callers impure through a worklist, so a long call chain stays linear.
+fn compute_pure_fns(m: &Module) -> HashSet<&str> {
+    let candidates: HashMap<&str, &FnDef> = m
         .items
         .iter()
         .filter_map(|it| match it {
             Item::Fn(f) if f.type_params.is_empty() => Some(f),
             _ => None,
         })
-        .collect();
-    let mut pure: BTreeSet<String> = fns
-        .iter()
         .filter(|f| {
             let is_drop = f.name.ends_with("__drop") || f.name.starts_with("__ax_drop_glue_");
             let has_mut_take_or_handle = f.params.iter().any(|p| {
@@ -1527,18 +1568,28 @@ pub(crate) fn compute_pure_fns(m: &Module) -> BTreeSet<String> {
             });
             !is_drop && f.uses.is_empty() && f.fails.is_empty() && !has_mut_take_or_handle
         })
-        .map(|f| f.name.clone())
+        .map(|f| (f.name.as_str(), f))
         .collect();
-    loop {
-        let mut changed = false;
-        for f in &fns {
-            if pure.contains(&f.name) && !block_is_pure_for_dce(&f.body, &pure) {
-                pure.remove(&f.name);
-                changed = true;
-            }
+    let mut pure: HashSet<&str> = candidates.keys().copied().collect();
+    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut impure: Vec<&str> = Vec::new();
+    for (&name, f) in &candidates {
+        let mut callees = Vec::new();
+        let body_ok = block_is_pure_for_dce(&f.body, &mut |callee| {
+            callees.push(callee);
+            candidates.contains_key(callee)
+        });
+        if !body_ok {
+            impure.push(name);
+            continue;
         }
-        if !changed {
-            break;
+        for callee in callees {
+            callers.entry(callee).or_default().push(name);
+        }
+    }
+    while let Some(name) = impure.pop() {
+        if pure.remove(name) {
+            impure.extend(callers.get(name).into_iter().flatten());
         }
     }
     pure
@@ -1554,7 +1605,7 @@ fn collect_fn_sigs(m: &Module) -> BTreeMap<String, FnSigInfo> {
                     f.name.clone(),
                     FnSigInfo {
                         ret_ty: SsaType::from_type_expr(&f.ret_ty),
-                        is_pure: pure_fns.contains(&f.name),
+                        is_pure: pure_fns.contains(f.name.as_str()),
                     },
                 );
             }
@@ -1826,6 +1877,9 @@ impl<'a> CfgBuilder<'a> {
                     let (rhs, rhs_ty) = self.lower_expr(value);
                     if (vty == SsaType::F64) != (rhs_ty == SsaType::F64)
                         || (vty == SsaType::U64 && rhs_ty == SsaType::I64)
+                        || (*op == AssignOp::Assign
+                            && vty == SsaType::I64
+                            && rhs_ty == SsaType::U64)
                     {
                         self.ok = false;
                     }
@@ -2126,15 +2180,19 @@ impl<'a> CfgBuilder<'a> {
                     .iter()
                     .map(|a| (a.mode, self.lower_expr(&a.expr).0))
                     .collect();
-                let (ret_ty, pure) = self
-                    .fn_sigs
-                    .get(callee)
-                    .map(|s| (s.ret_ty.clone(), s.is_pure))
-                    .unwrap_or((SsaType::U64, false));
+                let runtime = callee.strip_prefix("runtime.");
+                let (ret_ty, pure) = match runtime {
+                    Some(sym) => (normalize::runtime_ret_ty(sym), false),
+                    None => self
+                        .fn_sigs
+                        .get(callee)
+                        .map(|s| (s.ret_ty.clone(), s.is_pure))
+                        .unwrap_or((SsaType::U64, false)),
+                };
                 (
                     self.emit(
                         ret_ty.clone(),
-                        if let Some(sym) = callee.strip_prefix("runtime.") {
+                        if let Some(sym) = runtime {
                             SsaOp::RuntimeCall {
                                 callee: sym.into(),
                                 args: lowered_args,

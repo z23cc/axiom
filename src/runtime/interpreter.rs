@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{c_void, CStr, CString};
 use std::sync::Arc;
 
+mod int_ty;
+use int_ty::{eval_bitwise, keep_int_ty, same_int_ty, Container, DeclaredTypes};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     U64(u64),
@@ -104,6 +107,9 @@ pub enum RuntimeFault {
     DeclaredFail(String, Option<String>),
     RuntimeError(String),
     StepLimitExceeded,
+    /// Not a failure: a `return` inside an expression, on its way to the enclosing block.
+    /// The interpreter never hands it to a caller.
+    ReturnFromExpr(Box<Value>),
 }
 
 impl RuntimeFault {
@@ -121,6 +127,7 @@ impl RuntimeFault {
             },
             RuntimeFault::RuntimeError(s) => format!("runtime error: {}", s),
             RuntimeFault::StepLimitExceeded => "deterministic step fuel exhausted".into(),
+            RuntimeFault::ReturnFromExpr(v) => format!("return {}", v.display()),
         }
     }
 }
@@ -159,6 +166,7 @@ pub struct VirtualWorld {
     pub maps: Vec<BTreeMap<u64, Value>>,
     pub smaps: Vec<BTreeMap<String, Value>>,
     pub chans: Vec<VecDeque<Value>>,
+    i64_containers: BTreeSet<Container>,
     pub audit_log: Vec<String>,
     pub console_out: Vec<String>,
     pub out_buf: String,
@@ -187,6 +195,7 @@ impl VirtualWorld {
             maps: Vec::new(),
             smaps: Vec::new(),
             chans: Vec::new(),
+            i64_containers: BTreeSet::new(),
             audit_log: Vec::new(),
             console_out: Vec::new(),
             out_buf: String::new(),
@@ -242,8 +251,7 @@ pub struct Interpreter<'a> {
     module: &'a Module,
     tables_def: BTreeMap<String, &'a TableDef>,
     fns: BTreeMap<String, Arc<FnDef>>,
-    extern_fns: BTreeSet<String>,
-    trusted_extern_fns: BTreeSet<String>,
+    types: DeclaredTypes,
     tests: BTreeMap<String, Block>,
     handlers: Vec<(String, Vec<HandlerArm>)>,
     memo_cache: BTreeMap<(String, i128), Value>,
@@ -269,19 +277,12 @@ impl<'a> Interpreter<'a> {
         }
         crate::opt::drop_pass::lower_drops(&mut lowered, true);
         let mut fns = BTreeMap::new();
-        let mut extern_fns = BTreeSet::new();
-        let mut trusted_extern_fns = BTreeSet::new();
+        let mut types = DeclaredTypes::default();
         let mut tests = BTreeMap::new();
         for item in lowered.items {
             match item {
                 Item::Fn(f) => {
                     fns.insert(f.name.clone(), Arc::new(f));
-                }
-                Item::ExternFn(ef) => {
-                    if ef.trusted_stdlib {
-                        trusted_extern_fns.insert(ef.name.clone());
-                    }
-                    extern_fns.insert(ef.name);
                 }
                 Item::Test(t) => {
                     tests.insert(t.name, t.body);
@@ -295,7 +296,7 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-                _ => {}
+                other => types.record(other),
             }
         }
         Interpreter {
@@ -303,8 +304,7 @@ impl<'a> Interpreter<'a> {
             tables_def,
             tests,
             fns,
-            extern_fns,
-            trusted_extern_fns,
+            types,
             handlers: Vec::new(),
             memo_cache: BTreeMap::new(),
             resources: crate::stdlib::Resources::default(),
@@ -347,7 +347,7 @@ impl<'a> Interpreter<'a> {
 
         let mut env: BTreeMap<String, Value> = BTreeMap::new();
         for (p, val) in f.params.iter().zip(args.iter()) {
-            env.insert(p.name.clone(), val.clone());
+            env.insert(p.name.clone(), self.conform(val.clone(), &p.ty));
         }
         if self.world.trace_enabled {
             self.world
@@ -364,7 +364,7 @@ impl<'a> Interpreter<'a> {
 
         // Check `requires`
         for req in &f.requires {
-            let rv = self.eval_expr(req, &mut env, old_env.as_ref(), old_tables.as_ref())?;
+            let rv = self.eval_own_body(req, &mut env, old_env.as_ref(), old_tables.as_ref())?;
             if rv.as_bool() != Some(true) {
                 let rs = fmt::format_expr(req);
                 self.world.record_trace(
@@ -378,7 +378,7 @@ impl<'a> Interpreter<'a> {
         }
 
         let ret_val = match self.exec_block(&f.body, &mut env) {
-            Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => v,
+            Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => self.conform(v, &f.ret_ty),
             Err(fault) => {
                 self.world
                     .record_trace(f.span.line, "fault", fault.display(), &env);
@@ -394,7 +394,7 @@ impl<'a> Interpreter<'a> {
             }
             for ens in &f.ensures {
                 let ev =
-                    self.eval_expr(ens, &mut ens_env, old_env.as_ref(), old_tables.as_ref())?;
+                    self.eval_own_body(ens, &mut ens_env, old_env.as_ref(), old_tables.as_ref())?;
                 if ev.as_bool() != Some(true) {
                     let es = fmt::format_expr(ens);
                     self.world.record_trace(
@@ -463,6 +463,32 @@ impl<'a> Interpreter<'a> {
         blk: &Block,
         env: &mut BTreeMap<String, Value>,
     ) -> Result<ControlFlow, RuntimeFault> {
+        match self.exec_stmts(blk, env) {
+            Err(RuntimeFault::ReturnFromExpr(v)) => Ok(ControlFlow::Return(*v)),
+            flow => flow,
+        }
+    }
+
+    /// Evaluates a body that native code compiles as its own function (a closure, a handler
+    /// arm, a contract, `comptime`). A `return` there leaves that body only.
+    fn eval_own_body(
+        &mut self,
+        body: &Expr,
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        match self.eval_expr(body, env, old_env, old_tables) {
+            Err(RuntimeFault::ReturnFromExpr(v)) => Ok(*v),
+            res => res,
+        }
+    }
+
+    fn exec_stmts(
+        &mut self,
+        blk: &Block,
+        env: &mut BTreeMap<String, Value>,
+    ) -> Result<ControlFlow, RuntimeFault> {
         for stmt in &blk.stmts {
             self.tick()?;
             match stmt {
@@ -485,6 +511,9 @@ impl<'a> Interpreter<'a> {
                             self.world.vec_structs.push(Vec::new());
                             v = Value::VecStructHandle(sid);
                         }
+                    }
+                    if let Some(ty) = ty {
+                        v = self.conform(v, ty);
                     }
                     let v_disp = if self.world.trace_enabled {
                         v.display()
@@ -591,7 +620,9 @@ impl<'a> Interpreter<'a> {
                     for i in s..e {
                         self.tick()?;
                         env.insert(var.clone(), Value::U64(i));
-                        if let ControlFlow::Return(v) = self.exec_block(body, env)? {
+                        let flow = self.exec_block(body, env)?;
+                        // `par_for` runs its body in worker functions, so `return` stays there.
+                        if let (ControlFlow::Return(v), Stmt::ForRange { .. }) = (flow, stmt) {
                             return Ok(ControlFlow::Return(v));
                         }
                     }
@@ -603,11 +634,15 @@ impl<'a> Interpreter<'a> {
                         return Ok(ControlFlow::Return(v));
                     }
                 }
-                Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } => {
-                    // Deterministic sequential execution preserves Tier 2 replay & exact semantics!
+                // Tasks run sequentially, in order, so a Tier 2 run can be replayed exactly.
+                Stmt::Parallel { body, .. } => {
                     if let ControlFlow::Return(v) = self.exec_block(body, env)? {
                         return Ok(ControlFlow::Return(v));
                     }
+                }
+                Stmt::Spawn { body, .. } => {
+                    // A `return` ends the task, not the function that started it.
+                    let _ = self.exec_block(body, env)?;
                 }
                 Stmt::Arena { body, .. } => {
                     unsafe { crate::backend::jit_rt::axiom_arena_enter() };
@@ -707,6 +742,7 @@ impl<'a> Interpreter<'a> {
                     })?;
                     apply_assign_op(&old, op, &rhs, vname)?
                 };
+                let new_v = self.world.reassign(env.get(vname), new_v);
                 let v_disp = if self.world.trace_enabled {
                     new_v.display()
                 } else {
@@ -736,6 +772,7 @@ impl<'a> Interpreter<'a> {
                 } else {
                     apply_assign_op(&old_val, op, &rhs, &label)?
                 };
+                let new_v = self.world.reassign(Some(&old_val), new_v);
                 if let Some(Value::Struct(_, fs)) | Some(Value::Variant(_, _, fs)) =
                     env.get_mut(base)
                 {
@@ -746,10 +783,7 @@ impl<'a> Interpreter<'a> {
                 table, key, field, ..
             } => {
                 let kval = self.eval_expr(key, env, None, None)?;
-                let idx = match kval {
-                    Value::Key(_, id) | Value::U64(id) => id as usize,
-                    _ => return Err(RuntimeFault::RuntimeError("invalid table key".into())),
-                };
+                let idx = kval.row_index()?;
                 let label = format!("{}[{}].{}", table, idx, field);
                 let rows = self.world.tables.get_mut(table).ok_or_else(|| {
                     RuntimeFault::RuntimeError(format!("table '{}' empty", table))
@@ -768,6 +802,7 @@ impl<'a> Interpreter<'a> {
                 } else {
                     apply_assign_op(&old_val, op, &rhs, &label)?
                 };
+                let new_v = keep_int_ty(Some(&old_val), new_v);
                 let v_disp = if self.world.trace_enabled {
                     new_v.display()
                 } else {
@@ -856,24 +891,34 @@ impl<'a> Interpreter<'a> {
                     }
                     Value::MapHandle(mid) => {
                         let k = iv.as_i128().unwrap_or(0) as u64;
-                        let m = self.world.maps.get_mut(mid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Map handle".into())
-                        })?;
-                        let old = m.get(&k).cloned().unwrap_or(Value::U64(0));
+                        let stored = self
+                            .world
+                            .maps
+                            .get(mid)
+                            .ok_or_else(|| RuntimeFault::RuntimeError("invalid Map handle".into()))?
+                            .get(&k)
+                            .cloned();
+                        let old = self.world.element(Container::Map(mid), stored);
                         let nv = apply_assign_op(&old, op, &rhs, base)?;
-                        m.insert(k, nv);
+                        self.world.maps[mid].insert(k, nv);
                     }
                     Value::StrMapHandle(mid) => {
                         let k = match iv {
                             Value::Str(s) => s,
                             o => o.display(),
                         };
-                        let m = self.world.smaps.get_mut(mid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Map<str,V> handle".into())
-                        })?;
-                        let old = m.get(&k).cloned().unwrap_or(Value::U64(0));
+                        let stored = self
+                            .world
+                            .smaps
+                            .get(mid)
+                            .ok_or_else(|| {
+                                RuntimeFault::RuntimeError("invalid Map<str,V> handle".into())
+                            })?
+                            .get(&k)
+                            .cloned();
+                        let old = self.world.element(Container::StrMap(mid), stored);
                         let nv = apply_assign_op(&old, op, &rhs, base)?;
-                        m.insert(k, nv);
+                        self.world.smaps[mid].insert(k, nv);
                     }
                     _ => {
                         return Err(RuntimeFault::RuntimeError(format!(
@@ -967,7 +1012,9 @@ impl<'a> Interpreter<'a> {
             Expr::StructLit { name, fields, .. } => {
                 let mut map = BTreeMap::new();
                 for (k, v) in fields {
-                    map.insert(k.clone(), self.eval_expr(v, env, old_env, old_tables)?);
+                    let v = self.eval_expr(v, env, old_env, old_tables)?;
+                    let ty = self.types.field(name, k).cloned();
+                    map.insert(k.clone(), self.conform_opt(v, ty.as_ref()));
                 }
                 Ok(Value::Struct(name.clone(), map))
             }
@@ -979,7 +1026,9 @@ impl<'a> Interpreter<'a> {
             } => {
                 let mut map = BTreeMap::new();
                 for (k, v) in fields {
-                    map.insert(k.clone(), self.eval_expr(v, env, old_env, old_tables)?);
+                    let v = self.eval_expr(v, env, old_env, old_tables)?;
+                    let ty = self.types.variant_field(typestate, variant, k).cloned();
+                    map.insert(k.clone(), self.conform_opt(v, ty.as_ref()));
                 }
                 Ok(Value::Variant(typestate.clone(), variant.clone(), map))
             }
@@ -1008,13 +1057,14 @@ impl<'a> Interpreter<'a> {
                 ..
             } => {
                 let c = self.eval_expr(cond, env, old_env, old_tables)?;
-                let blk = if c.as_bool() == Some(true) {
-                    then_blk
+                let (blk, other) = if c.as_bool() == Some(true) {
+                    (then_blk, else_blk)
                 } else {
-                    else_blk
+                    (else_blk, then_blk)
                 };
                 match self.exec_block(blk, env)? {
-                    ControlFlow::Normal(v) | ControlFlow::Return(v) => Ok(v),
+                    ControlFlow::Normal(v) => Ok(self.join_if(v, other, env)),
+                    ControlFlow::Return(v) => Err(RuntimeFault::ReturnFromExpr(Box::new(v))),
                 }
             }
             Expr::Handle {
@@ -1028,9 +1078,10 @@ impl<'a> Interpreter<'a> {
             Expr::Closure { params, body, .. } => {
                 Ok(Value::ClosureVal(params.clone(), body.clone(), env.clone()))
             }
-            Expr::Comptime { expr: inner, .. } | Expr::Try { expr: inner, .. } => {
-                self.eval_expr(inner, env, old_env, old_tables)
+            Expr::Comptime { expr: inner, .. } => {
+                self.eval_own_body(inner, env, old_env, old_tables)
             }
+            Expr::Try { expr: inner, .. } => self.eval_expr(inner, env, old_env, old_tables),
             Expr::FormatStr { parts, .. } => self.eval_format_str(parts, env, old_env, old_tables),
             Expr::VecLit { elems, .. } => self.eval_vec_lit(elems, env, old_env, old_tables),
         }
@@ -1111,7 +1162,7 @@ impl<'a> Interpreter<'a> {
                         self.world.maps.get(mid).ok_or_else(|| {
                             RuntimeFault::RuntimeError("invalid Map handle".into())
                         })?;
-                    Ok(m.get(&k).cloned().unwrap_or(Value::U64(0)))
+                    Ok(self.world.element(Container::Map(mid), m.get(&k).cloned()))
                 }
                 Value::StrMapHandle(mid) => {
                     let k = match kv {
@@ -1121,7 +1172,9 @@ impl<'a> Interpreter<'a> {
                     let m = self.world.smaps.get(mid).ok_or_else(|| {
                         RuntimeFault::RuntimeError("invalid Map<str,V> handle".into())
                     })?;
-                    Ok(m.get(&k).cloned().unwrap_or(Value::U64(0)))
+                    Ok(self
+                        .world
+                        .element(Container::StrMap(mid), m.get(&k).cloned()))
                 }
                 other => Err(RuntimeFault::RuntimeError(format!(
                     "cannot index {}",
@@ -1129,10 +1182,7 @@ impl<'a> Interpreter<'a> {
                 ))),
             };
         }
-        let idx = match kv {
-            Value::Key(_, id) | Value::U64(id) => id as usize,
-            _ => return Err(RuntimeFault::RuntimeError("invalid table key".into())),
-        };
+        let idx = kv.row_index()?;
         let row = self
             .world
             .tables
@@ -1198,15 +1248,15 @@ impl<'a> Interpreter<'a> {
                     }
                 };
                 if let Some(ref g) = arm.guard {
-                    let gv = self.eval_expr(g, &mut arm_env, old_env, old_tables)?;
+                    let gv = self.eval_expr(g, &mut arm_env, old_env, old_tables);
                     sync_outer(env, &arm_env, &bound_name);
-                    if gv.as_bool() != Some(true) {
+                    if gv?.as_bool() != Some(true) {
                         continue;
                     }
                 }
                 let res = self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
                 sync_outer(env, &arm_env, &bound_name);
-                return res;
+                return res.map(|v| self.join_match(v, scrutinee, arms, env));
             }
         }
         Err(RuntimeFault::RuntimeError("non-exhaustive match".into()))
@@ -1338,6 +1388,7 @@ impl<'a> Interpreter<'a> {
                 ))),
             };
         }
+        let (l, r) = same_int_ty(l, r);
         match op {
             BinOp::Eq => Ok(Value::Bool(values_eq(&l, &r))),
             BinOp::Ne => Ok(Value::Bool(!values_eq(&l, &r))),
@@ -1392,32 +1443,10 @@ impl<'a> Interpreter<'a> {
             }
             BinOp::Div => eval_arith_div(&l, &r, &fmt::format_expr(expr)),
             BinOp::Mod => eval_arith_mod(&l, &r, &fmt::format_expr(expr)),
-            BinOp::BitAnd => {
-                let a = l.as_i128().unwrap_or(0) as u64;
-                let b = r.as_i128().unwrap_or(0) as u64;
-                Ok(Value::U64(a & b))
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                Ok(eval_bitwise(op, &l, &r))
             }
-            BinOp::BitOr => {
-                let a = l.as_i128().unwrap_or(0) as u64;
-                let b = r.as_i128().unwrap_or(0) as u64;
-                Ok(Value::U64(a | b))
-            }
-            BinOp::BitXor => {
-                let a = l.as_i128().unwrap_or(0) as u64;
-                let b = r.as_i128().unwrap_or(0) as u64;
-                Ok(Value::U64(a ^ b))
-            }
-            BinOp::Shl => {
-                let a = l.as_i128().unwrap_or(0) as u64;
-                let b = (r.as_i128().unwrap_or(0) as u32) & 63;
-                Ok(Value::U64(a.wrapping_shl(b)))
-            }
-            BinOp::Shr => {
-                let a = l.as_i128().unwrap_or(0) as u64;
-                let b = (r.as_i128().unwrap_or(0) as u32) & 63;
-                Ok(Value::U64(a.wrapping_shr(b)))
-            }
-            _ => unreachable!(),
+            BinOp::And | BinOp::Or => unreachable!(),
         }
     }
 
@@ -1442,7 +1471,7 @@ impl<'a> Interpreter<'a> {
             for (p, v) in cparams.into_iter().zip(eval_args) {
                 cenv.insert(p, v);
             }
-            return self.eval_expr(&cbody, &mut cenv, old_env, old_tables);
+            return self.eval_own_body(&cbody, &mut cenv, old_env, old_tables);
         }
         if callee == "assert" && args.len() == 1 {
             let v = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
@@ -1475,9 +1504,12 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        if self.trusted_extern_fns.contains(callee)
-            || (!self.fns.contains_key(callee) && self.extern_fns.contains(callee))
-        {
+        let extern_ret_ty = self
+            .types
+            .extern_fn(callee)
+            .filter(|ef| ef.trusted_stdlib || !self.fns.contains_key(callee))
+            .map(|ef| ef.ret_ty.clone());
+        if let Some(ret_ty) = extern_ret_ty {
             if let Some(res) = crate::stdlib::call_extern_runtime(
                 callee,
                 &evaluated,
@@ -1485,7 +1517,7 @@ impl<'a> Interpreter<'a> {
                 &mut self.world,
                 &mut self.resources,
             ) {
-                return res;
+                return res.map(|v| self.conform(v, &ret_ty));
             }
         }
         if !self.fns.contains_key(callee) && (callee == "labs" || callee == "abs") {
@@ -1495,7 +1527,8 @@ impl<'a> Interpreter<'a> {
         let res = self.call_fn(callee, &mut evaluated)?;
         for (idx, vopt) in mut_targets {
             if let Some(vname) = vopt {
-                env.insert(vname, evaluated[idx].clone());
+                let updated = keep_int_ty(env.get(&vname), evaluated[idx].clone());
+                env.insert(vname, updated);
             }
         }
         Ok(res)
@@ -1529,7 +1562,7 @@ impl<'a> Interpreter<'a> {
                         for val in items {
                             let mut cenv = env.clone();
                             cenv.insert(p.clone(), Value::U64(val));
-                            let res = self.eval_expr(body, &mut cenv, old_env, old_tables)?;
+                            let res = self.eval_own_body(body, &mut cenv, old_env, old_tables)?;
                             out_vec.push(res.as_i128().unwrap_or(0) as u64);
                         }
                         let new_id = self.world.vecs.len();
@@ -1550,7 +1583,7 @@ impl<'a> Interpreter<'a> {
                             let mut cenv = env.clone();
                             cenv.insert(p.clone(), Value::U64(val));
                             let keep = matches!(
-                                self.eval_expr(body, &mut cenv, old_env, old_tables)?,
+                                self.eval_own_body(body, &mut cenv, old_env, old_tables)?,
                                 Value::Bool(true)
                             );
                             if keep {
@@ -1583,7 +1616,7 @@ impl<'a> Interpreter<'a> {
                             cenv.insert(ap.clone(), Value::U64(acc));
                             cenv.insert(xp.clone(), Value::U64(val));
                             acc = self
-                                .eval_expr(body, &mut cenv, old_env, old_tables)?
+                                .eval_own_body(body, &mut cenv, old_env, old_tables)?
                                 .as_i128()
                                 .unwrap_or(0) as u64;
                         }
@@ -1622,8 +1655,8 @@ impl<'a> Interpreter<'a> {
                         .unwrap_or(0) as u64;
                     if let Some(rows) = self.world.tables.get_mut(receiver) {
                         for r in rows {
-                            if let Some(Value::U64(v)) = r.get_mut(&col_name) {
-                                *v = v.wrapping_add(delta);
+                            if let Some(v) = r.get_mut(&col_name) {
+                                v.update_bits(|n| n.wrapping_add(delta));
                             }
                         }
                     }
@@ -1640,8 +1673,8 @@ impl<'a> Interpreter<'a> {
                         .unwrap_or(0) as u64;
                     if let Some(rows) = self.world.tables.get_mut(receiver) {
                         for r in rows {
-                            if let Some(Value::U64(v)) = r.get_mut(&col_name) {
-                                *v = v.wrapping_mul(mul).wrapping_add(add);
+                            if let Some(v) = r.get_mut(&col_name) {
+                                v.update_bits(|n| n.wrapping_mul(mul).wrapping_add(add));
                             }
                         }
                     }
@@ -1659,9 +1692,9 @@ impl<'a> Interpreter<'a> {
                     let mut total: u64 = 0;
                     if let Some(rows) = self.world.tables.get_mut(receiver) {
                         for r in rows {
-                            if let Some(Value::U64(v)) = r.get_mut(&col_name) {
-                                *v = v.wrapping_mul(mul).wrapping_add(add);
-                                total = total.wrapping_add(*v);
+                            if let Some(v) = r.get_mut(&col_name) {
+                                let n = v.update_bits(|n| n.wrapping_mul(mul).wrapping_add(add));
+                                total = total.wrapping_add(n);
                             }
                         }
                     }
@@ -1698,6 +1731,7 @@ impl<'a> Interpreter<'a> {
                         };
                         let new_val = self.call_fn(&gpu_fn, &mut cargs)?;
                         if let Some(rows) = self.world.tables.get_mut(receiver) {
+                            let new_val = keep_int_ty(rows[idx].get(&col_name), new_val);
                             rows[idx].insert(col_name.clone(), new_val);
                         }
                     }
@@ -1746,6 +1780,7 @@ impl<'a> Interpreter<'a> {
                         };
                         let new_val = self.call_fn(&gpu_fn, &mut cargs)?;
                         if let Some(rows) = self.world.tables.get_mut(receiver) {
+                            let new_val = keep_int_ty(rows[idx].get(&col_name), new_val);
                             rows[idx].insert(col_name.clone(), new_val);
                         }
                     }
@@ -2135,6 +2170,13 @@ impl<'a> Interpreter<'a> {
                     }
                     m
                 };
+                let mut row = row;
+                for col in &tdef.fields {
+                    if let Some(v) = row.remove(&col.name) {
+                        let v = self.conform(v, &col.ty);
+                        row.insert(col.name.clone(), v);
+                    }
+                }
                 let rows = self.world.tables.entry(tbl.to_string()).or_default();
                 let id = rows.len() as u64;
                 rows.push(row);
@@ -2157,20 +2199,21 @@ impl<'a> Interpreter<'a> {
                 let n = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
                 let start = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
                 let tdef = self.tables_def[tbl];
-                let rows = self.world.tables.entry(tbl.to_string()).or_default();
-                rows.reserve(n as usize);
+                let mut filled = Vec::with_capacity(n as usize);
                 for i in 0..n {
                     let mut row = BTreeMap::new();
                     for col in &tdef.fields {
                         let v = match col.ty {
                             TypeExpr::Str => Value::Str(String::new()),
                             TypeExpr::Bool => Value::Bool(false),
-                            _ => Value::U64(start + i),
+                            _ => self.conform(Value::U64(start + i), &col.ty),
                         };
                         row.insert(col.name.clone(), v);
                     }
-                    rows.push(row);
+                    filled.push(row);
                 }
+                let rows = self.world.tables.entry(tbl.to_string()).or_default();
+                rows.append(&mut filled);
                 Ok(Value::Unit)
             }
             ("Gpu", "matmul_f32") | ("Gpu", "matmul_f16") => {
@@ -2396,15 +2439,16 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::StrMapHandle(id))
             }
             (recv, "new") if recv.starts_with("Map<") && recv.ends_with('>') => {
-                if recv.starts_with("Map<str,") {
+                let map = if recv.starts_with("Map<str,") {
                     let id = self.world.smaps.len();
                     self.world.smaps.push(BTreeMap::new());
-                    Ok(Value::StrMapHandle(id))
+                    Value::StrMapHandle(id)
                 } else {
                     let id = self.world.maps.len();
                     self.world.maps.push(BTreeMap::new());
-                    Ok(Value::MapHandle(id))
-                }
+                    Value::MapHandle(id)
+                };
+                Ok(self.conform(map, &TypeExpr::Named(recv.to_string())))
             }
             ("Channel", "new") => {
                 let id = self.world.chans.len();
@@ -2414,7 +2458,7 @@ impl<'a> Interpreter<'a> {
             (recv, "new") if recv.starts_with("Channel<") && recv.ends_with('>') => {
                 let id = self.world.chans.len();
                 self.world.chans.push(VecDeque::new());
-                Ok(Value::ChanHandle(id))
+                Ok(self.conform(Value::ChanHandle(id), &TypeExpr::Named(recv.to_string())))
             }
             ("Task", "join_all") => Ok(Value::Unit),
             ("Tensor", "zeros") => {
@@ -2524,7 +2568,8 @@ impl<'a> Interpreter<'a> {
                         }
                         "get" => {
                             let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            Ok(map.get(&k).cloned().unwrap_or(Value::U64(0)))
+                            let stored = map.get(&k).cloned();
+                            Ok(self.world.element(Container::Map(mid), stored))
                         }
                         "has" => {
                             let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
@@ -2663,7 +2708,8 @@ impl<'a> Interpreter<'a> {
                                 Some(Value::Str(s)) => s.as_str(),
                                 _ => "",
                             };
-                            Ok(map.get(k).cloned().unwrap_or(Value::U64(0)))
+                            let stored = map.get(k).cloned();
+                            Ok(self.world.element(Container::StrMap(mid), stored))
                         }
                         "has" => {
                             let k = match eval_args.first() {
@@ -2696,7 +2742,10 @@ impl<'a> Interpreter<'a> {
                             q.push_back(v);
                             Ok(Value::Unit)
                         }
-                        "recv" => Ok(q.pop_front().unwrap_or(Value::U64(0))),
+                        "recv" => {
+                            let sent = q.pop_front();
+                            Ok(self.world.element(Container::Chan(cid), sent))
+                        }
                         "len" => Ok(Value::U64(q.len() as u64)),
                         "__retain" => Ok(Value::Unit),
                         _ => Err(RuntimeFault::RuntimeError(format!(
@@ -2880,7 +2929,8 @@ impl<'a> Interpreter<'a> {
                                     env.insert(receiver.to_string(), cargs[0].clone());
                                 }
                                 for (idx, vn) in mut_targets {
-                                    env.insert(vn, cargs[idx].clone());
+                                    let updated = keep_int_ty(env.get(&vn), cargs[idx].clone());
+                                    env.insert(vn, updated);
                                 }
                                 return Ok(res);
                             }
@@ -2903,7 +2953,8 @@ impl<'a> Interpreter<'a> {
                     }
                     let res = self.call_fn(&static_key, &mut eval_args)?;
                     for (idx, vn) in mut_targets {
-                        env.insert(vn, eval_args[idx].clone());
+                        let updated = keep_int_ty(env.get(&vn), eval_args[idx].clone());
+                        env.insert(vn, updated);
                     }
                     return Ok(res);
                 }
@@ -2917,10 +2968,19 @@ impl<'a> Interpreter<'a> {
                 });
                 if let Some(arm) = matched_arm {
                     let mut arm_env = env.clone();
-                    for (pname, val) in arm.params.iter().zip(eval_args) {
+                    let (param_tys, ret_ty) = match self.types.effect_op(receiver, method) {
+                        Some(op) => (
+                            op.params.iter().map(|p| p.ty.clone()).collect(),
+                            Some(op.ret_ty.clone()),
+                        ),
+                        None => (Vec::new(), None),
+                    };
+                    for (i, (pname, val)) in arm.params.iter().zip(eval_args).enumerate() {
+                        let val = self.conform_opt(val, param_tys.get(i));
                         arm_env.insert(pname.clone(), val);
                     }
-                    return self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
+                    let v = self.eval_own_body(&arm.body, &mut arm_env, old_env, old_tables)?;
+                    return Ok(self.conform_opt(v, ret_ty.as_ref()));
                 }
                 Err(RuntimeFault::RuntimeError(format!(
                     "unsupported method call '{}.{}'",
@@ -3028,9 +3088,10 @@ fn apply_assign_op(
     rhs: &Value,
     ctx: &str,
 ) -> Result<Value, RuntimeFault> {
+    let (old, rhs) = same_int_ty(old.clone(), rhs.clone());
     match op {
-        AssignOp::Assign => Ok(rhs.clone()),
-        AssignOp::AddAssign => eval_arith_add(old, rhs, ctx),
-        AssignOp::SubAssign => eval_arith_sub(old, rhs, ctx),
+        AssignOp::Assign => Ok(rhs),
+        AssignOp::AddAssign => eval_arith_add(&old, &rhs, ctx),
+        AssignOp::SubAssign => eval_arith_sub(&old, &rhs, ctx),
     }
 }

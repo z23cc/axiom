@@ -1,0 +1,510 @@
+use axiom::ast::Module;
+use axiom::inc_jit::{AxiomDaemonEngine, IncrementalJitEngine};
+use axiom::incremental::{IncrementalCheckReport, IncrementalDb};
+use axiom::parser::parse_module;
+use axiom::smt::VerifyStatus;
+use std::fmt::Write;
+use std::fs;
+use std::path::PathBuf;
+
+fn test_dir(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("axiom-{name}-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    root
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn cli(root: &std::path::Path, cache: &std::path::Path, args: &[&str]) -> String {
+    use std::process::{Command, Stdio};
+
+    // A concurrent Z3 worker can inherit a pipe writer on macOS and prevent EOF.
+    let stdout = root.join("stdout");
+    let stderr = root.join("stderr");
+    let status = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .current_dir(root)
+        .env("TMPDIR", cache)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .status()
+        .unwrap();
+    let stdout = fs::read_to_string(stdout).unwrap();
+    let stderr = fs::read_to_string(stderr).unwrap();
+    assert!(
+        status.success(),
+        "{args:?}: {status}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    stdout
+}
+
+fn module(source: &str) -> Module {
+    let m = parse_module(source).unwrap();
+    let check = axiom::check::check_module(&m);
+    assert!(!check.has_errors(), "{source}: {:?}", check.diagnostics);
+    m
+}
+
+fn compare_edit(name: &str, before: &Module, after: &Module, expected: (usize, usize)) {
+    macro_rules! compare {
+        ($compile:ident) => {{
+            let label = format!("{name} {}", stringify!($compile));
+            let mut engine = IncrementalJitEngine::new();
+            let old = engine.$compile(before).unwrap().expect(&label);
+            let warm = engine.$compile(after).unwrap().expect(&label);
+            let cold = IncrementalJitEngine::new()
+                .$compile(after)
+                .unwrap()
+                .expect(&label);
+            assert_ne!(old.0, cold.0, "edit did not change code: {label}");
+            assert_eq!(warm.0, cold.0, "{label}");
+            assert_eq!((warm.3, warm.4), expected, "hits and recompiles: {label}");
+        }};
+    }
+    compare!(compile_arm64_incremental);
+    compare!(compile_x86_64_incremental);
+}
+
+const PROOF: &str = "module m
+fn h(x: u64) -> u64 { x + 1 }
+fn g(x: u64) -> u64 { h(x) }
+fn f(x: u64) -> u64 requires { x <= 100 } ensures |r| { r == x + 1 } { g(x) }
+fn main() -> u64 { f(1) }";
+
+fn assert_proof(report: IncrementalCheckReport, status: VerifyStatus) {
+    assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
+    let f = report
+        .verifications
+        .iter()
+        .find(|v| v.fn_name == "f")
+        .unwrap();
+    assert_eq!(f.status, status, "{f:?}");
+}
+
+#[test]
+fn changed_dependencies_match_a_fresh_compile() {
+    for (name, source, from, to, counts) in [
+        (
+            "field type",
+            "module m
+         struct P { a: u64 }
+         fn f(p: P) -> u64 { if p.a > 3 { 1 } else { 0 } }
+         fn main() -> u64 { 0 }",
+            "a: u64",
+            "a: i64",
+            (1, 1),
+        ),
+        (
+            "field order",
+            "module m
+         struct P { a: u64, b: u64 }
+         fn f(p: P) -> u64 { p.a }
+         fn main() -> u64 { let p = P { a: 4, b: 7 }; f(p) }",
+            "a: u64, b: u64",
+            "b: u64, a: u64",
+            (0, 2),
+        ),
+        (
+            "return type",
+            "module m
+         fn g() -> u64 { 0 }
+         fn main() -> u64 { if g() > 3 { 1 } else { 0 } }",
+            "g() -> u64",
+            "g() -> i64",
+            (0, 2),
+        ),
+        (
+            "purity",
+            "module m
+         fn g() -> u64 { 0 }
+         fn main() -> u64 { let unused = g(); 7 }",
+            "{ 0 }",
+            "{ if false { let v = Vec.new(); } 0 }",
+            (0, 2),
+        ),
+        (
+            "variant order",
+            "module m
+         enum E { A, B }
+         fn f(e: E) -> u64 { match e { E.A => 1, E.B => 2, } }
+         fn main() -> u64 { let e = E.A; f(e) }",
+            "A, B",
+            "B, A",
+            (0, 2),
+        ),
+        (
+            "constant",
+            "module m
+         fn n() -> u64 { 11 }
+         fn main() -> u64 { comptime(n()) }",
+            "11",
+            "12",
+            (0, 2),
+        ),
+        (
+            "alias",
+            "module m
+         type S = u64 where self >= 0;
+         fn f(x: S) -> u64 { if x -% 1 > 3 { 1 } else { 0 } }
+         fn main() -> u64 { f(0) }",
+            "S = u64",
+            "S = i64",
+            (0, 2),
+        ),
+    ] {
+        let prepare = |s: &str| {
+            let mut m = module(s);
+            axiom::mono::specialize_module(&mut m);
+            m
+        };
+        compare_edit(
+            name,
+            &prepare(source),
+            &prepare(&source.replace(from, to)),
+            counts,
+        );
+    }
+}
+
+#[test]
+fn unrelated_functions_stay_cached() {
+    let source = "module m
+        fn bump(x: u64) -> u64 { x + 1 }
+        fn main() -> u64 { bump(10) }";
+    let before = module(source);
+    compare_edit(
+        "add",
+        &before,
+        &module(&format!("{source}\nfn other() -> u64 {{ 8 }}")),
+        (2, 1),
+    );
+    compare_edit(
+        "body",
+        &before,
+        &module(&source.replace("+ 1", "+ 2")),
+        (1, 1),
+    );
+}
+
+#[test]
+fn inlining_invalidates_only_affected_callers() {
+    let source = "module m
+        fn bump(x: u64) -> u64 { let y = x + 1; y ^ x }
+        fn early(x: u64) -> u64 { bump(x) }
+        fn late(x: u64) -> u64 { bump(x) }
+        fn main() -> u64 { early(1) + late(2) }";
+    let inline = |s: &str| {
+        let mut m = module(s);
+        assert!(axiom::ssa::optimize_module_ssa(&mut m).fns_inlined >= 2);
+        m
+    };
+    let before = inline(source);
+    compare_edit(
+        "inlined body",
+        &before,
+        &inline(&source.replace("+ 1", "+ 2")),
+        (1, 3),
+    );
+    compare_edit(
+        "extra inline",
+        &before,
+        &inline(&source.replacen("{ bump(x) }", "{ bump(bump(x)) }", 1)),
+        (3, 1),
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn daemon_observes_signedness_edits() {
+    use axiom::codegen_arm64::JitValue;
+    for source in [
+        "module m
+         struct P { a: u64 }
+         fn f() -> u64 { let p = P { a: 0 -% 1 }; if p.a > 3 { 1 } else { 0 } }
+         fn main() -> u64 { f() }",
+        "module m
+         struct P { a: u64 }
+         fn big(p: P) -> u64 { if p.a > 3 { 1 } else { 0 } }
+         fn main() -> u64 { big(P { a: 0 -% 1 }) }",
+        "module m
+         fn g(x: u64) -> u64 { x -% 1 }
+         fn f() -> u64 { if g(0) > 3 { 1 } else { 0 } }
+         fn main() -> u64 { f() }",
+    ] {
+        let signed = source
+            .replace("a: u64", "a: i64")
+            .replace("x: u64) -> u64", "x: i64) -> i64");
+        let mut daemon = AxiomDaemonEngine::new();
+        assert_eq!(
+            daemon.run_source(source).unwrap().value,
+            JitValue::U64(1),
+            "{source}"
+        );
+        assert_eq!(
+            daemon.run_source(&signed).unwrap().value,
+            JitValue::U64(0),
+            "{signed}"
+        );
+    }
+}
+
+#[test]
+fn changed_transitive_helper_invalidates_proof() {
+    let mut db = IncrementalDb::new();
+    let mut daemon = AxiomDaemonEngine::new();
+    let changed = PROOF.replacen("x + 1", "x + 2", 1);
+    for (source, status) in [
+        (PROOF, VerifyStatus::Proven),
+        (&changed, VerifyStatus::ProofFailed),
+    ] {
+        assert_proof(
+            daemon.check_source_incremental(source).unwrap(),
+            status.clone(),
+        );
+        assert_proof(db.check_incremental(&module(source)), status);
+    }
+}
+
+#[test]
+fn generic_signed_field_proofs_agree_across_checkers() {
+    let mut db = IncrementalDb::new();
+    let mut daemon = AxiomDaemonEngine::new();
+    for (claim, status) in [
+        ("r == 2", VerifyStatus::Proven),
+        ("r == 1", VerifyStatus::ProofFailed),
+    ] {
+        let source = format!(
+            "module m
+            struct Box<T> {{ v: T }}
+            fn f() -> u64 ensures |r| {{ {claim} }} {{
+                let b: Box<i64> = Box<i64> {{ v: 0 }};
+                if b.v -% 1 > 3 {{ return 1; }}
+                return 2;
+            }}
+            fn main() -> u64 {{ f() }}"
+        );
+        let m = module(&source);
+        let f = axiom::smt::verify_module(&m)
+            .into_iter()
+            .find(|v| v.fn_name == "f")
+            .unwrap();
+        assert_eq!(f.status, status, "{claim}: {f:?}");
+        assert_proof(db.check_incremental(&m), status.clone());
+        assert_proof(daemon.check_source_incremental(&source).unwrap(), status);
+    }
+}
+
+#[test]
+fn reordering_duplicate_definitions_invalidates_the_callers_proof() {
+    let mut daemon = AxiomDaemonEngine::new();
+    for (first, last, expected) in [
+        (2, 1, VerifyStatus::Proven),
+        (1, 2, VerifyStatus::ProofFailed),
+    ] {
+        let source = format!(
+            "module m
+            fn helper() -> u64 {{ {first} }}
+            fn helper() -> u64 {{ {last} }}
+            fn main() -> u64 ensures |r| {{ r == 1 }} {{ helper() }}"
+        );
+        let report = daemon.check_source_incremental(&source).unwrap();
+        assert!(!report.tier0.has_errors(), "{:?}", report.tier0.diagnostics);
+        let main = report
+            .verifications
+            .iter()
+            .find(|v| v.fn_name == "main")
+            .unwrap();
+        assert_eq!(main.status, expected, "{source}\n{main:?}");
+    }
+}
+
+#[test]
+fn proof_cache_bounds_history_and_retains_the_current_module() {
+    const FUNCTIONS: usize = 100;
+    let version = |value: usize| {
+        let mut source = String::from("module m\n");
+        for i in 0..FUNCTIONS {
+            writeln!(source, "fn f{i}() -> u64 {{ {value} }}").unwrap();
+        }
+        module(&source)
+    };
+    let mut db = IncrementalDb::new();
+    for i in 0..20 {
+        let report = db.check_incremental(&version(i));
+        assert_eq!(report.cache_hits, 0, "version {i}");
+    }
+    let root = test_dir("proof-history");
+    db.save_to_dir(&root).unwrap();
+    let saved = fs::read_to_string(root.join(".axiom/proof_cache.tsv")).unwrap();
+    let entries = saved.lines().skip(1).count();
+    let current = version(19);
+    let restored = IncrementalDb::load_from_dir(&root).check_incremental(&current);
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        entries < 2 * FUNCTIONS + 1024 + FUNCTIONS,
+        "{entries} entries"
+    );
+    assert_eq!(db.check_incremental(&current).cache_hits, FUNCTIONS);
+    assert_eq!(restored.cache_hits, FUNCTIONS);
+}
+
+#[test]
+fn fallback_simulation_is_never_cached() {
+    let m = module("module m\nfn f(x: i64) -> i64 ensures |r| { r == x } { x | 1 }");
+    let mut db = IncrementalDb::new();
+    assert_proof(db.check_incremental(&m), VerifyStatus::FallbackSim);
+    let root = test_dir("proof-fallback");
+    db.save_to_dir(&root).unwrap();
+    let saved = fs::read_to_string(root.join(".axiom/proof_cache.tsv")).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        !saved.lines().any(|line| line.starts_with("f\t")),
+        "{saved}"
+    );
+    let next = db.check_incremental(&m);
+    assert_eq!(next.cache_hits, 0);
+    assert_proof(next, VerifyStatus::FallbackSim);
+}
+
+#[test]
+fn proof_cache_is_bound_to_the_compiler_build() {
+    let root = test_dir("proof-build");
+    let m = module(PROOF);
+    let mut db = IncrementalDb::new();
+    assert_proof(db.check_incremental(&m), VerifyStatus::Proven);
+    db.save_to_dir(&root).unwrap();
+    let same = IncrementalDb::load_from_dir(&root).check_incremental(&m);
+    let path = root.join(".axiom/proof_cache.tsv");
+    let saved = fs::read_to_string(&path).unwrap();
+    let (_, entries) = saved.split_once('\n').unwrap();
+    fs::write(path, format!("axiom-proof-cache\tother-build\n{entries}")).unwrap();
+    let other = IncrementalDb::load_from_dir(&root).check_incremental(&m);
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(same.cache_hits, 4);
+    assert_eq!(other.cache_hits, 0);
+    assert_proof(other, VerifyStatus::Proven);
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn fast_output_is_independent_of_a_warm_jit_cache() {
+    let root = test_dir("fast-after-jit");
+    fs::write(
+        root.join("main.ax"),
+        "module demo
+        fn empty(v: Vec) -> u64 { 9 }
+        fn read(v: Vec) -> u64 { v.len() }
+        fn main() -> u64 { 5 }",
+    )
+    .unwrap();
+    let cold = root.join("cold");
+    let warm = root.join("warm");
+    fs::create_dir(&cold).unwrap();
+    fs::create_dir(&warm).unwrap();
+    let build = ["build", "main.ax", "--fast", "-o", "./program"];
+    let program = root.join("program");
+    cli(&root, &cold, &build);
+    let before = fs::read(&program).unwrap();
+    fs::remove_file(&program).unwrap();
+    cli(&root, &warm, &["run", "main.ax", "--jit"]);
+    cli(&root, &warm, &build);
+    let after = fs::read(&program).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        before == after,
+        "--fast output changed after JIT compilation"
+    );
+}
+
+#[test]
+fn register_pressure_has_deterministic_codegen() {
+    let (_, source) = axiom::diff_fuzz::generate_stress_program(0, 42);
+    let m = module(&source);
+    let compile = || {
+        let mut engine = IncrementalJitEngine::new();
+        let arm = engine.compile_arm64_incremental(&m).unwrap().unwrap();
+        let x86 = engine.compile_x86_64_incremental(&m).unwrap().unwrap();
+        let ir = axiom::codegen_llvm::emit_llvm_ir(&m, &Default::default())
+            .unwrap()
+            .0;
+        (arm.0, x86.0, ir)
+    };
+    assert_eq!(compile(), compile());
+}
+
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn cold_jits_compile_four_thousand_functions_within_ten_seconds() {
+    use std::time::{Duration, Instant};
+
+    // An absolute limit separates linear debug builds (~2s) from quadratic release builds (~14s).
+    const LIMIT: Duration = Duration::from_secs(10);
+    const EXPECTED: u64 = 274_387_934_219;
+    let mut source = String::from("module bench\n");
+    for i in 0..4000 {
+        let tail = if i % 80 == 0 {
+            format!("f{}(s, y)", i + 1)
+        } else {
+            "s".to_owned()
+        };
+        writeln!(
+            source,
+            "fn f{i}(x: u64, y: u64) -> u64 {{
+    let a = x *% {} +% y;
+    let b = a ^ (x >> 7);
+    let mut s: u64 = b;
+    if a > b {{ s = s +% {i}; }} else {{ s = s ^ y; }}
+    {tail}
+}}",
+            2 * i + 3
+        )
+        .unwrap();
+    }
+    source.push_str("fn main() -> u64 {\n    let mut t: u64 = 1;\n");
+    for i in (0..4000).step_by(80) {
+        writeln!(source, "    t = t ^ f{i}({i}, 7);").unwrap();
+    }
+    source.push_str("    t\n}\n");
+
+    let root = test_dir("cold-jit");
+    fs::write(root.join("main.ax"), &source).unwrap();
+    let start = Instant::now();
+    let stdout = cli(&root, &root, &["run", "main.ax", "--jit"]);
+    let full = start.elapsed();
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        stdout.contains("JIT") && stdout.trim_end().ends_with(&format!("=> {EXPECTED}")),
+        "{stdout}"
+    );
+
+    let start = Instant::now();
+    let result = IncrementalJitEngine::new()
+        .run_incremental(&module(&source))
+        .unwrap();
+    let incremental = start.elapsed();
+    assert_eq!(result.recompiled_fns, 4001);
+    assert_eq!(result.value, axiom::codegen_arm64::JitValue::U64(EXPECTED));
+    eprintln!("Cold JITs: full {full:?}, incremental {incremental:?}");
+    assert!(full < LIMIT, "full JIT took {full:?}");
+    assert!(incremental < LIMIT, "incremental JIT took {incremental:?}");
+}
+
+#[test]
+fn impurity_propagates_to_the_entire_call_chain() {
+    let mut source = String::from("module chain\nfn main() -> u64 { let unused = f0(); 7 }\n");
+    for i in 0..128 {
+        writeln!(source, "fn f{i}() -> u64 {{ f{}() }}", i + 1).unwrap();
+    }
+    source.push_str("fn f128() -> u64 { 0 }");
+    // Only the purity analysis sees the allocation. SSA removes the unreachable branch.
+    let impure = module(&source.replace("{ 0 }", "{ if false { let v = Vec.new(); } 0 }"));
+    compare_edit("purity chain", &module(&source), &impure, (0, 130));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    assert_eq!(
+        IncrementalJitEngine::new()
+            .run_incremental(&impure)
+            .unwrap()
+            .value,
+        axiom::codegen_arm64::JitValue::U64(7)
+    );
+}

@@ -15,10 +15,10 @@
 
 use crate::ast::*;
 use crate::backend::codegen_arm64::JitValue;
-use crate::backend::codegen_ssa_arm64::{emit_ssa_fn_arm64, SsaArm64Code};
-use crate::backend::codegen_ssa_x86_64::{emit_ssa_fn_x86_64, SsaX86Code};
-use crate::opt::ssa::build_verified_ssa_fn_for_codegen;
-use crate::util::sha256::sha256_bytes;
+use crate::backend::codegen_ssa_arm64::emit_ssa_fn_arm64;
+use crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64;
+use crate::frontend::fn_key::{codegen_keys, Digest};
+use crate::opt::ssa::{SsaFn, SsaLowering};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -37,206 +37,111 @@ pub struct IncrementalRunResult {
     pub total_us: u128,
 }
 
-#[derive(Clone)]
-struct CachedArm64Fn {
-    hash: [u8; 32],
-    words: Vec<u32>,
-    call_patches: Vec<(usize, String)>,
-    loops_unrolled: usize,
-}
-
-#[derive(Clone)]
-struct CachedX86Fn {
-    hash: [u8; 32],
-    bytes: Vec<u8>,
+/// Code of one function: ARM64 words or x86_64 bytes.
+struct CachedFn<T> {
+    key: Digest,
+    code: Vec<T>,
     call_patches: Vec<(usize, String)>,
     loops_unrolled: usize,
 }
 
 #[derive(Default)]
 pub struct IncrementalJitEngine {
-    arm64_cache: HashMap<String, CachedArm64Fn>,
-    x86_cache: HashMap<String, CachedX86Fn>,
+    arm64_cache: HashMap<String, CachedFn<u32>>,
+    x86_cache: HashMap<String, CachedFn<u8>>,
     pub total_runs: usize,
     pub cumulative_cache_hits: usize,
     pub cumulative_recompiles: usize,
 }
 
-fn hash_ty(ty: &TypeExpr, out: &mut Vec<u8>) {
-    match ty {
-        TypeExpr::U64 => out.push(1),
-        TypeExpr::I64 => out.push(2),
-        TypeExpr::F64 => out.push(3),
-        TypeExpr::Bool => out.push(4),
-        TypeExpr::Str => out.push(5),
-        TypeExpr::Unit => out.push(6),
-        TypeExpr::Named(s) => {
-            out.push(7);
-            out.extend_from_slice(s.as_bytes());
-            out.push(0);
-        }
-        other => {
-            out.push(8);
-            out.extend_from_slice(other.display().as_bytes());
-            out.push(0);
-        }
-    }
+struct Refreshed<'m> {
+    fns: Vec<&'m FnDef>,
+    main_tag: u8,
+    cache_hits: usize,
+    recompiled: usize,
+    parallel_threads: usize,
 }
 
-fn hash_expr(e: &Expr, out: &mut Vec<u8>) {
-    match e {
-        Expr::IntLit(v, _) => {
-            out.push(10);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Expr::FloatLit(bits, _) => {
-            out.push(11);
-            out.extend_from_slice(&bits.to_le_bytes());
-        }
-        Expr::BoolLit(b, _) => {
-            out.push(12);
-            out.push(u8::from(*b));
-        }
-        Expr::StrLit(s, _) => {
-            out.push(13);
-            out.extend_from_slice(s.as_bytes());
-            out.push(0);
-        }
-        Expr::Var(s, _) => {
-            out.push(14);
-            out.extend_from_slice(s.as_bytes());
-            out.push(0);
-        }
-        Expr::Unary { op, expr, .. } => {
-            out.push(15);
-            out.push(match op {
-                UnaryOp::Neg => 1,
-                UnaryOp::Not => 2,
-            });
-            hash_expr(expr, out);
-        }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            out.push(16);
-            out.push(*op as u8);
-            hash_expr(lhs, out);
-            hash_expr(rhs, out);
-        }
-        Expr::Call { callee, args, .. } => {
-            out.push(17);
-            out.extend_from_slice(callee.as_bytes());
-            out.push(args.len() as u8);
-            for a in args {
-                out.push(a.mode as u8);
-                hash_expr(&a.expr, out);
-            }
-        }
-        other => {
-            out.push(19);
-            out.extend_from_slice(crate::fmt::format_expr(other).as_bytes());
-            out.push(0);
-        }
+/// Bring `cache` up to date for every function of `module`, compiling only those whose key
+/// changed. `None` means a function needs the full JIT compiler.
+fn refresh<'m, T: Send>(
+    cache: &mut HashMap<String, CachedFn<T>>,
+    module: &'m Module,
+    emit: impl Fn(&SsaFn, Digest) -> Option<CachedFn<T>> + Sync,
+) -> Result<Option<Refreshed<'m>>, String> {
+    let fns: Vec<&FnDef> = module
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) if f.type_params.is_empty() => Some(f),
+            _ => None,
+        })
+        .collect();
+    if fns.is_empty() {
+        return Ok(None);
     }
-}
+    let main_fn = fns
+        .iter()
+        .find(|f| f.name == "main")
+        .ok_or("incremental JIT requires `fn main()`")?;
+    let main_tag = main_kind_tag_of(&main_fn.ret_ty);
 
-fn hash_block(b: &Block, out: &mut Vec<u8>) {
-    out.push(20);
-    out.extend_from_slice(&(b.stmts.len() as u32).to_le_bytes());
-    for s in &b.stmts {
-        match s {
-            Stmt::Let {
-                mutable,
-                name,
-                ty,
-                value,
-                ..
-            } => {
-                out.push(21);
-                out.push(u8::from(*mutable));
-                out.extend_from_slice(name.as_bytes());
-                out.push(0);
-                if let Some(t) = ty {
-                    hash_ty(t, out);
-                }
-                hash_expr(value, out);
+    let lowering = SsaLowering::new(module);
+    // `cache` is by name. As in the linked code, the last function with a name wins.
+    let keys: HashMap<&str, Digest> = codegen_keys(module, |name| lowering.is_pure(name))
+        .into_iter()
+        .map(|k| (k.name, k.key))
+        .collect();
+    let key_of = |f: &FnDef| keys[f.name.as_str()];
+    let dirty: Vec<&FnDef> = fns
+        .iter()
+        .copied()
+        .filter(|f| cache.get(&f.name).is_none_or(|hit| hit.key != key_of(f)))
+        .collect();
+    let compile = |f: &&FnDef| emit(&lowering.for_codegen(f)?, key_of(f));
+
+    let mut parallel_threads = 1;
+    let compiled: Vec<Option<CachedFn<T>>> = if dirty.len() < 8 {
+        dirty.iter().map(compile).collect()
+    } else {
+        parallel_threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(dirty.len())
+            .min(16);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = dirty
+                .chunks(dirty.len().div_ceil(parallel_threads))
+                .map(|chunk| s.spawn(|| chunk.iter().map(compile).collect::<Vec<_>>()))
+                .collect();
+            // The scope itself panics if a worker panicked and was not joined, so join them all
+            // before failing.
+            let chunks: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+            // Dropping a chunk here would leave old code in the cache for its functions.
+            let chunks: Result<Vec<_>, _> = chunks.into_iter().collect();
+            chunks.map_err(|_| "incremental JIT worker panicked")
+        })?
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+
+    let mut complete = true;
+    for (f, code) in dirty.iter().zip(compiled) {
+        match code {
+            Some(code) => {
+                cache.insert(f.name.clone(), code);
             }
-            Stmt::Assign {
-                target: LValue::Var(name, _),
-                op,
-                value,
-                ..
-            } => {
-                out.push(22);
-                out.push(*op as u8);
-                out.extend_from_slice(name.as_bytes());
-                out.push(0);
-                hash_expr(value, out);
-            }
-            Stmt::Return { value, .. } => {
-                out.push(23);
-                if let Some(v) = value {
-                    hash_expr(v, out);
-                }
-            }
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                out.push(24);
-                hash_expr(cond, out);
-                hash_block(then_blk, out);
-                if let Some(eb) = else_blk {
-                    hash_block(eb, out);
-                }
-            }
-            Stmt::ForRange {
-                var,
-                start,
-                end,
-                body,
-                ..
-            } => {
-                out.push(25);
-                out.extend_from_slice(var.as_bytes());
-                out.push(0);
-                hash_expr(start, out);
-                hash_expr(end, out);
-                hash_block(body, out);
-            }
-            Stmt::While { cond, body, .. } => {
-                out.push(26);
-                hash_expr(cond, out);
-                hash_block(body, out);
-            }
-            other => {
-                out.push(29);
-                out.extend_from_slice(crate::fmt::format_stmt(other, 0).as_bytes());
-                out.push(0);
-            }
+            None => complete = false,
         }
     }
-    if let Some(ref t) = b.tail {
-        out.push(30);
-        hash_expr(t, out);
-    }
-}
-
-fn fn_semantic_hash(f: &FnDef) -> [u8; 32] {
-    // Zero-allocation canonical AST semantic hash (100% span-, comment-, and whitespace-independent!)
-    let mut buf = Vec::with_capacity(128);
-    buf.extend_from_slice(f.name.as_bytes());
-    buf.push(0);
-    buf.push(f.params.len() as u8);
-    for p in &f.params {
-        buf.push(p.mode as u8);
-        buf.extend_from_slice(p.name.as_bytes());
-        buf.push(0);
-        hash_ty(&p.ty, &mut buf);
-    }
-    hash_ty(&f.ret_ty, &mut buf);
-    hash_block(&f.body, &mut buf);
-    sha256_bytes(&buf)
+    let recompiled = dirty.len();
+    Ok(complete.then(|| Refreshed {
+        cache_hits: fns.len() - recompiled,
+        fns,
+        main_tag,
+        recompiled,
+        parallel_threads,
+    }))
 }
 
 fn main_kind_tag_of(ty: &TypeExpr) -> u8 {
@@ -249,8 +154,6 @@ fn main_kind_tag_of(ty: &TypeExpr) -> u8 {
 }
 
 type IncCompiledOutput<T> = (Vec<T>, u8, usize, usize, usize, usize, usize);
-type Arm64ChunkEntry = (String, [u8; 32], Option<SsaArm64Code>);
-type X86ChunkEntry = (String, [u8; 32], Option<SsaX86Code>);
 
 impl IncrementalJitEngine {
     pub fn new() -> Self {
@@ -264,109 +167,29 @@ impl IncrementalJitEngine {
         &mut self,
         module: &Module,
     ) -> Result<Option<IncCompiledOutput<u32>>, String> {
-        let fns: Vec<&FnDef> = module
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                Item::Fn(f) if f.type_params.is_empty() => Some(f),
-                _ => None,
+        let Some(Refreshed {
+            fns,
+            main_tag,
+            cache_hits,
+            recompiled,
+            parallel_threads,
+        }) = refresh(&mut self.arm64_cache, module, |ssa, key| {
+            let c = emit_ssa_fn_arm64(ssa)?;
+            Some(CachedFn {
+                key,
+                code: c.words,
+                call_patches: c.call_patches,
+                loops_unrolled: c.loops_unrolled,
             })
-            .collect();
-        if fns.is_empty() {
+        })?
+        else {
             return Ok(None);
-        }
-        let main_fn = match fns.iter().find(|f| f.name == "main") {
-            Some(mf) => *mf,
-            None => return Err("incremental JIT requires `fn main()`".into()),
         };
-        let main_tag = main_kind_tag_of(&main_fn.ret_ty);
 
-        // 1. Identify cached hits vs dirty functions via semantic SHA-256 hash!
-        let mut dirty_indices: Vec<(usize, [u8; 32])> = Vec::new();
-        let mut cache_hits = 0usize;
-        for (idx, f) in fns.iter().enumerate() {
-            let h = fn_semantic_hash(f);
-            if let Some(hit) = self.arm64_cache.get(&f.name) {
-                if hit.hash == h {
-                    cache_hits += 1;
-                    continue;
-                }
-            }
-            dirty_indices.push((idx, h));
-        }
-
-        // 2. Compile ONLY dirty functions — in parallel across CPU cores when >= 8 dirty!
-        let recompiled = dirty_indices.len();
-        let mut parallel_threads = 1usize;
-        if recompiled >= 8 {
-            let avail = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(recompiled)
-                .min(16);
-            parallel_threads = avail;
-            let chunk_sz = recompiled.div_ceil(avail);
-            let compiled_chunks: Vec<Vec<Arm64ChunkEntry>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(avail);
-                for chunk in dirty_indices.chunks(chunk_sz) {
-                    let fns_ref = &fns;
-                    handles.push(s.spawn(move || {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        for &(idx, h) in chunk {
-                            let f = fns_ref[idx];
-                            let code = build_verified_ssa_fn_for_codegen(f, module)
-                                .and_then(|ssa| emit_ssa_fn_arm64(&ssa));
-                            out.push((f.name.clone(), h, code));
-                        }
-                        out
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
-            for chunk in compiled_chunks {
-                for (name, h, code_opt) in chunk {
-                    let Some(c) = code_opt else {
-                        return Ok(None);
-                    };
-                    self.arm64_cache.insert(
-                        name,
-                        CachedArm64Fn {
-                            hash: h,
-                            words: c.words,
-                            call_patches: c.call_patches,
-                            loops_unrolled: c.loops_unrolled,
-                        },
-                    );
-                }
-            }
-        } else {
-            for &(idx, h) in &dirty_indices {
-                let f = fns[idx];
-                let Some(ssa) = build_verified_ssa_fn_for_codegen(f, module) else {
-                    return Ok(None);
-                };
-                let Some(c) = emit_ssa_fn_arm64(&ssa) else {
-                    return Ok(None);
-                };
-                self.arm64_cache.insert(
-                    f.name.clone(),
-                    CachedArm64Fn {
-                        hash: h,
-                        words: c.words,
-                        call_patches: c.call_patches,
-                        loops_unrolled: c.loops_unrolled,
-                    },
-                );
-            }
-        }
-
-        // 3. Assemble final machine-code buffer via O(N) memcpy + O(K) BL relocation patching!
+        // Assemble final machine-code buffer via O(N) memcpy + O(K) BL relocation patching!
         let total_words: usize = 4 + fns
             .iter()
-            .map(|f| self.arm64_cache[&f.name].words.len())
+            .map(|f| self.arm64_cache[&f.name].code.len())
             .sum::<usize>();
         let mut words = Vec::with_capacity(total_words);
         let mut fn_offsets: HashMap<&str, usize> = HashMap::with_capacity(fns.len());
@@ -384,7 +207,7 @@ impl IncrementalJitEngine {
             let entry = &self.arm64_cache[&f.name];
             let base = words.len();
             fn_offsets.insert(f.name.as_str(), base);
-            words.extend_from_slice(&entry.words);
+            words.extend_from_slice(&entry.code);
             for (rel, callee) in &entry.call_patches {
                 all_patches.push((base + *rel, callee.as_str()));
             }
@@ -425,107 +248,29 @@ impl IncrementalJitEngine {
         &mut self,
         module: &Module,
     ) -> Result<Option<IncCompiledOutput<u8>>, String> {
-        let fns: Vec<&FnDef> = module
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                Item::Fn(f) if f.type_params.is_empty() => Some(f),
-                _ => None,
+        let Some(Refreshed {
+            fns,
+            main_tag,
+            cache_hits,
+            recompiled,
+            parallel_threads,
+        }) = refresh(&mut self.x86_cache, module, |ssa, key| {
+            let c = emit_ssa_fn_x86_64(ssa)?;
+            Some(CachedFn {
+                key,
+                code: c.bytes,
+                call_patches: c.call_patches,
+                loops_unrolled: c.loops_unrolled,
             })
-            .collect();
-        if fns.is_empty() {
+        })?
+        else {
             return Ok(None);
-        }
-        let main_fn = match fns.iter().find(|f| f.name == "main") {
-            Some(mf) => *mf,
-            None => return Err("incremental JIT requires `fn main()`".into()),
         };
-        let main_tag = main_kind_tag_of(&main_fn.ret_ty);
-
-        let mut dirty_indices: Vec<(usize, [u8; 32])> = Vec::new();
-        let mut cache_hits = 0usize;
-        for (idx, f) in fns.iter().enumerate() {
-            let h = fn_semantic_hash(f);
-            if let Some(hit) = self.x86_cache.get(&f.name) {
-                if hit.hash == h {
-                    cache_hits += 1;
-                    continue;
-                }
-            }
-            dirty_indices.push((idx, h));
-        }
-
-        let recompiled = dirty_indices.len();
-        let mut parallel_threads = 1usize;
-        if recompiled >= 8 {
-            let avail = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(recompiled)
-                .min(16);
-            parallel_threads = avail;
-            let chunk_sz = recompiled.div_ceil(avail);
-            let compiled_chunks: Vec<Vec<X86ChunkEntry>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(avail);
-                for chunk in dirty_indices.chunks(chunk_sz) {
-                    let fns_ref = &fns;
-                    handles.push(s.spawn(move || {
-                        let mut out = Vec::with_capacity(chunk.len());
-                        for &(idx, h) in chunk {
-                            let f = fns_ref[idx];
-                            let code = build_verified_ssa_fn_for_codegen(f, module)
-                                .and_then(|ssa| emit_ssa_fn_x86_64(&ssa));
-                            out.push((f.name.clone(), h, code));
-                        }
-                        out
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
-            for chunk in compiled_chunks {
-                for (name, h, code_opt) in chunk {
-                    let Some(c) = code_opt else {
-                        return Ok(None);
-                    };
-                    self.x86_cache.insert(
-                        name,
-                        CachedX86Fn {
-                            hash: h,
-                            bytes: c.bytes,
-                            call_patches: c.call_patches,
-                            loops_unrolled: c.loops_unrolled,
-                        },
-                    );
-                }
-            }
-        } else {
-            for &(idx, h) in &dirty_indices {
-                let f = fns[idx];
-                let Some(ssa) = build_verified_ssa_fn_for_codegen(f, module) else {
-                    return Ok(None);
-                };
-                let Some(c) = emit_ssa_fn_x86_64(&ssa) else {
-                    return Ok(None);
-                };
-                self.x86_cache.insert(
-                    f.name.clone(),
-                    CachedX86Fn {
-                        hash: h,
-                        bytes: c.bytes,
-                        call_patches: c.call_patches,
-                        loops_unrolled: c.loops_unrolled,
-                    },
-                );
-            }
-        }
 
         let total_bytes: usize = 16
             + fns
                 .iter()
-                .map(|f| self.x86_cache[&f.name].bytes.len())
+                .map(|f| self.x86_cache[&f.name].code.len())
                 .sum::<usize>();
         let mut bytes = Vec::with_capacity(total_bytes);
         let mut fn_offsets: HashMap<&str, usize> = HashMap::with_capacity(fns.len());
@@ -542,7 +287,7 @@ impl IncrementalJitEngine {
             let entry = &self.x86_cache[&f.name];
             let base = bytes.len();
             fn_offsets.insert(f.name.as_str(), base);
-            bytes.extend_from_slice(&entry.bytes);
+            bytes.extend_from_slice(&entry.code);
             for (rel, callee) in &entry.call_patches {
                 all_patches.push((base + *rel, callee.as_str()));
             }

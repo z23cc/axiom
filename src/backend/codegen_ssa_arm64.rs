@@ -639,8 +639,9 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
             sorted_gpr.push((vid, s, e));
         }
     }
-    sorted_gpr.sort_by_key(|&(_, s, e)| (s, e));
-    sorted_fpr.sort_by_key(|&(_, s, e)| (s, e));
+    // `intervals` iterates in random order; the id breaks ties so equal input gives equal code.
+    sorted_gpr.sort_by_key(|&(vid, s, e)| (s, e, vid));
+    sorted_fpr.sort_by_key(|&(vid, s, e)| (s, e, vid));
 
     // Allocate GPRs with longest-end eviction spilling!
     {

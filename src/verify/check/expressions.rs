@@ -128,23 +128,25 @@ impl Checker {
                         continue;
                     }
                 }
-                if let Some(ref first) = arm_ty {
-                    if !self.types_branch_compatible(first, &t) {
-                        self.error(
-                            "TYPE_MISMATCH",
-                            &f.name,
-                            arm.body.span(),
-                            format!(
-                                "match arm returns {}, incompatible with earlier arm type {}",
-                                t.display(),
-                                first.display()
-                            ),
-                            vec![],
-                        );
+                arm_ty = Some(match arm_ty {
+                    Some(first) => {
+                        if !self.types_branch_compatible(&first, &t) {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                arm.body.span(),
+                                format!(
+                                    "match arm returns {}, incompatible with earlier arm type {}",
+                                    t.display(),
+                                    first.display()
+                                ),
+                                vec![],
+                            );
+                        }
+                        self.join_branch_types(first, t)
                     }
-                } else {
-                    arm_ty = Some(t);
-                }
+                    None => t,
+                });
             }
         }
         self.moved_bindings = merged_moved;
@@ -2602,10 +2604,10 @@ impl Checker {
                         v.moved = true;
                     }
                 }
-                if then_term && !else_term {
-                    t2
-                } else {
-                    t1
+                match (then_term, else_term) {
+                    (true, false) => t2,
+                    (false, false) => self.join_branch_types(t1, t2),
+                    _ => t1,
                 }
             }
             Expr::Handle {

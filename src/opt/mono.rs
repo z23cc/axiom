@@ -1441,10 +1441,23 @@ fn rewrite_trait_calls_expr(
 
 #[derive(Clone)]
 enum ComptimeCachedLit {
-    Int(i128),
+    U64(u64),
+    I64(i64),
     Float(u64),
     Bool(bool),
     Str(String),
+}
+
+impl ComptimeCachedLit {
+    fn into_expr(self, span: Span) -> Expr {
+        match self {
+            ComptimeCachedLit::U64(n) => Expr::IntLit(n as i128, span),
+            ComptimeCachedLit::I64(n) => Expr::i64_const(n, span),
+            ComptimeCachedLit::Float(bits) => Expr::FloatLit(bits, span),
+            ComptimeCachedLit::Bool(b) => Expr::BoolLit(b, span),
+            ComptimeCachedLit::Str(st) => Expr::StrLit(st, span),
+        }
+    }
 }
 
 fn comptime_cache(
@@ -1620,12 +1633,7 @@ fn fold_comptime_expr(expr: &mut Expr, snapshot: &Module, mod_sig: &str, stats: 
         let cache_key = crate::sha256::sha256_bytes(key_in.as_bytes());
         if let Ok(guard) = comptime_cache().lock() {
             if let Some(hit) = guard.get(&cache_key) {
-                *expr = match hit {
-                    ComptimeCachedLit::Int(i) => Expr::IntLit(*i, s),
-                    ComptimeCachedLit::Float(bits) => Expr::FloatLit(*bits, s),
-                    ComptimeCachedLit::Bool(b) => Expr::BoolLit(*b, s),
-                    ComptimeCachedLit::Str(st) => Expr::StrLit(st.clone(), s),
-                };
+                *expr = hit.clone().into_expr(s);
                 stats.comptime_exprs_folded += 1;
                 return;
             }
@@ -1642,7 +1650,9 @@ fn fold_comptime_expr(expr: &mut Expr, snapshot: &Module, mod_sig: &str, stats: 
             type_params: Vec::new(),
             type_bounds: Vec::new(),
             params: Vec::new(),
-            ret_ty: TypeExpr::U64,
+            // The expression's type is not known here. `unit` converts nothing, so the value
+            // comes back with its own type.
+            ret_ty: TypeExpr::Unit,
             uses: Vec::new(),
             fails: Vec::new(),
             requires: Vec::new(),
@@ -1659,8 +1669,8 @@ fn fold_comptime_expr(expr: &mut Expr, snapshot: &Module, mod_sig: &str, stats: 
         let mut interp = crate::runtime::Interpreter::new(&eval_mod, 0xC0DE_0001);
         if let Ok(val) = interp.call_fn("__ax_comptime_eval", &mut []) {
             let cached = match val {
-                crate::runtime::Value::U64(u) => Some(ComptimeCachedLit::Int(u as i128)),
-                crate::runtime::Value::I64(i) => Some(ComptimeCachedLit::Int(i as i128)),
+                crate::runtime::Value::U64(u) => Some(ComptimeCachedLit::U64(u)),
+                crate::runtime::Value::I64(i) => Some(ComptimeCachedLit::I64(i)),
                 crate::runtime::Value::F64(f) => Some(ComptimeCachedLit::Float(f.to_bits())),
                 crate::runtime::Value::Bool(b) => Some(ComptimeCachedLit::Bool(b)),
                 crate::runtime::Value::Str(st) => Some(ComptimeCachedLit::Str(st)),
@@ -1672,12 +1682,7 @@ fn fold_comptime_expr(expr: &mut Expr, snapshot: &Module, mod_sig: &str, stats: 
                         guard.insert(cache_key, c.clone());
                     }
                 }
-                *expr = match c {
-                    ComptimeCachedLit::Int(i) => Expr::IntLit(i, s),
-                    ComptimeCachedLit::Float(bits) => Expr::FloatLit(bits, s),
-                    ComptimeCachedLit::Bool(b) => Expr::BoolLit(b, s),
-                    ComptimeCachedLit::Str(st) => Expr::StrLit(st, s),
-                };
+                *expr = c.into_expr(s);
                 stats.comptime_exprs_folded += 1;
                 return;
             }

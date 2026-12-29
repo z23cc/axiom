@@ -9,6 +9,9 @@ use crate::ast::*;
 use crate::z3_pool;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod u64_scope;
+use u64_scope::{u64_fns, U64Scope};
+
 #[derive(Debug, Clone, Default)]
 pub struct OptStats {
     pub exprs_optimized: usize,
@@ -57,15 +60,18 @@ struct EGraph {
     classes: BTreeMap<EId, Vec<ENode>>,
     memo: HashMap<ENode, EId>,
     worklist: Vec<EId>,
+    /// Every variable is `u64`, so shifts and masks may replace `*`, `/` and `%`.
+    unsigned: bool,
 }
 
 impl EGraph {
-    fn new() -> Self {
+    fn new(unsigned: bool) -> Self {
         EGraph {
             parent: Vec::new(),
             classes: BTreeMap::new(),
             memo: HashMap::new(),
             worklist: Vec::new(),
+            unsigned,
         }
     }
 
@@ -272,7 +278,7 @@ impl EGraph {
                             }
                             merges.push((*cid, ENode::Mul(b, a)));
                             // Strength reduction: x * 2^k => x << k (6 cycles -> 1 cycle!)
-                            if let Some(c) = self.const_val(b) {
+                            if let Some(c) = self.const_val(b).filter(|_| self.unsigned) {
                                 if c > 1 && (c & (c - 1)) == 0 {
                                     let shift = c.trailing_zeros() as i128;
                                     if shift <= 60 {
@@ -312,7 +318,7 @@ impl EGraph {
                                 merges.push((*cid, ENode::Const(0)));
                             }
                             // Strength reduction: x / 2^k => x >> k (24 cycles -> 1 cycle!)
-                            if let Some(c) = self.const_val(b) {
+                            if let Some(c) = self.const_val(b).filter(|_| self.unsigned) {
                                 if c > 1 && (c & (c - 1)) == 0 {
                                     let shift = c.trailing_zeros() as i128;
                                     if shift <= 60 {
@@ -332,7 +338,7 @@ impl EGraph {
                                 merges.push((*cid, ENode::Const(0)));
                             }
                             // Strength reduction: x % 2^k => x & (2^k - 1) (24 cycles -> 1 cycle!)
-                            if let Some(c) = self.const_val(b) {
+                            if let Some(c) = self.const_val(b).filter(|_| self.unsigned) {
                                 if c > 1 && (c & (c - 1)) == 0 && c <= (1i128 << 60) {
                                     let mask = self.add(ENode::Const(c - 1));
                                     merges.push((*cid, ENode::BitAnd(a, mask)));
@@ -556,27 +562,30 @@ fn expr_node_count(e: &Expr) -> usize {
     }
 }
 
-/// Optimize a pure arithmetic expression using E-Graph equality saturation,
+/// Optimize a pure arithmetic expression over `u64` variables using E-Graph equality saturation,
 /// validated for mathematical equivalence via Z3 Translation Validation.
 pub fn optimize_expr_egraph(expr: &Expr) -> Option<(Expr, usize, usize)> {
+    optimize_int_expr(expr, true)
+}
+
+fn optimize_int_expr(expr: &Expr, unsigned: bool) -> Option<(Expr, usize, usize)> {
     // Only run on compound arithmetic expressions within combinatorial saturation budget
     if !matches!(expr, Expr::Binary { .. }) || expr_node_count(expr) > 24 {
         return None;
     }
     let before = expr_cost(expr);
-    let mut eg = EGraph::new();
+    let mut eg = EGraph::new(unsigned);
     let root = lower_to_egraph(expr, &mut eg)?;
     eg.saturate();
     let (best_expr, after) = eg.extract(root, expr.span());
-    if after < before && verify_expr_equiv_z3(expr, &best_expr) {
-        Some((best_expr, before, after))
-    } else {
-        None
-    }
+    let better = after < before
+        && (unsigned || keeps_int_type(expr, &best_expr))
+        && verify_expr_equiv_z3(expr, &best_expr, unsigned);
+    better.then_some((best_expr, before, after))
 }
 
 /// Self-Verifying Compiler: Z3 Translation Validation proving `orig == opt` for all inputs!
-pub fn verify_expr_equiv_z3(orig: &Expr, opt: &Expr) -> bool {
+fn verify_expr_equiv_z3(orig: &Expr, opt: &Expr, unsigned: bool) -> bool {
     let mut vars = BTreeSet::new();
     collect_expr_vars(orig, &mut vars);
     collect_expr_vars(opt, &mut vars);
@@ -589,7 +598,9 @@ pub fn verify_expr_equiv_z3(orig: &Expr, opt: &Expr) -> bool {
     let mut script = String::from("(set-option :rlimit 1000000)\n");
     for v in &vars {
         script.push_str(&format!("(declare-const {} Int)\n", v));
-        script.push_str(&format!("(assert (>= {} 0))\n", v));
+        if unsigned {
+            script.push_str(&format!("(assert (>= {} 0))\n", v));
+        }
     }
     let mut divisors = Vec::new();
     collect_divisors(orig, &mut divisors);
@@ -770,48 +781,15 @@ pub fn optimize_module(m: &mut Module) -> OptStats {
     stats.dead_lets_eliminated += ssa_stats.dce_removed;
 
     // Phase 3: E-Graph Equality Saturation, O(1) Closed-Form Loops, Copy/Const Prop & GPU Fusion
+    let u64_fns = u64_fns(m);
     for item in &mut m.items {
         if let Item::Fn(f) = item {
-            let allow_unsigned_sr = !fn_has_signed_i64(f);
             propagate_copies_and_constants(f, &mut stats);
-            optimize_block(&mut f.body, &table_names, allow_unsigned_sr, &mut stats);
+            let mut scope = U64Scope::new(f, &u64_fns);
+            optimize_block(&mut f.body, &table_names, &mut scope, &mut stats);
         }
     }
     stats
-}
-
-fn fn_has_signed_i64(f: &FnDef) -> bool {
-    if f.ret_ty == TypeExpr::I64 || f.params.iter().any(|p| p.ty == TypeExpr::I64) {
-        return true;
-    }
-    fn block_has_i64(b: &Block) -> bool {
-        b.stmts.iter().any(|s| match s {
-            Stmt::Let {
-                ty: Some(TypeExpr::I64),
-                ..
-            } => true,
-            Stmt::If {
-                then_blk, else_blk, ..
-            } => block_has_i64(then_blk) || else_blk.as_ref().is_some_and(block_has_i64),
-            Stmt::While { body, .. } | Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
-                block_has_i64(body)
-            }
-            _ => false,
-        })
-    }
-    block_has_i64(&f.body)
-}
-
-fn expr_uses_bitwise_shift_mask(e: &Expr) -> bool {
-    match e {
-        Expr::Binary { op, lhs, rhs, .. } => {
-            matches!(op, BinOp::Shl | BinOp::Shr | BinOp::BitAnd)
-                || expr_uses_bitwise_shift_mask(lhs)
-                || expr_uses_bitwise_shift_mask(rhs)
-        }
-        Expr::Unary { expr, .. } => expr_uses_bitwise_shift_mask(expr),
-        _ => false,
-    }
 }
 
 // ============================================================================
@@ -982,6 +960,12 @@ fn is_propagatable_rhs(
         ) {
             return false;
         }
+    }
+    // Replacing the variable drops its declaration, so the value alone must have its type.
+    // A literal >= 0 reads as `u64`, and the type of a copied variable is not known here.
+    let keeps_i64 = matches!(value, Expr::IntLit(n, _) if *n < 0);
+    if ty == Some(&TypeExpr::I64) && !keeps_i64 {
+        return false;
     }
     match value {
         Expr::IntLit(_, _) => ty != Some(&TypeExpr::F64),
@@ -1457,49 +1441,60 @@ fn count_self_calls_in_block(blk: &Block, fn_name: &str) -> usize {
 fn optimize_block(
     blk: &mut Block,
     table_names: &BTreeSet<String>,
-    allow_unsigned_sr: bool,
+    scope: &mut U64Scope<'_>,
     stats: &mut OptStats,
 ) {
     // 1. Optimize expressions in each statement
+    let mark = scope.enter();
     for stmt in &mut blk.stmts {
         match stmt {
-            Stmt::Let { value, .. }
-            | Stmt::Assign { value, .. }
-            | Stmt::ExprStmt { expr: value, .. } => {
-                opt_expr_recursive(value, table_names, allow_unsigned_sr, stats)
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                opt_expr_recursive(value, table_names, scope, stats);
+                scope.bind_let(name, ty.as_ref(), value);
             }
-            Stmt::Return { value: Some(v), .. } => {
-                opt_expr_recursive(v, table_names, allow_unsigned_sr, stats)
+            Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                opt_expr_recursive(value, table_names, scope, stats)
             }
+            Stmt::Return { value: Some(v), .. } => opt_expr_recursive(v, table_names, scope, stats),
             Stmt::If {
                 cond,
                 then_blk,
                 else_blk,
                 ..
             } => {
-                opt_expr_recursive(cond, table_names, allow_unsigned_sr, stats);
-                optimize_block(then_blk, table_names, allow_unsigned_sr, stats);
+                opt_expr_recursive(cond, table_names, scope, stats);
+                optimize_block(then_blk, table_names, scope, stats);
                 if let Some(eb) = else_blk {
-                    optimize_block(eb, table_names, allow_unsigned_sr, stats);
+                    optimize_block(eb, table_names, scope, stats);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                opt_expr_recursive(cond, table_names, allow_unsigned_sr, stats);
-                optimize_block(body, table_names, allow_unsigned_sr, stats);
+                opt_expr_recursive(cond, table_names, scope, stats);
+                optimize_block(body, table_names, scope, stats);
             }
             Stmt::ForRange {
-                start, end, body, ..
+                var,
+                start,
+                end,
+                body,
+                ..
             } => {
-                opt_expr_recursive(start, table_names, allow_unsigned_sr, stats);
-                opt_expr_recursive(end, table_names, allow_unsigned_sr, stats);
-                optimize_block(body, table_names, allow_unsigned_sr, stats);
+                opt_expr_recursive(start, table_names, scope, stats);
+                opt_expr_recursive(end, table_names, scope, stats);
+                let outer = scope.enter();
+                scope.bind_range_var(var);
+                optimize_block(body, table_names, scope, stats);
+                scope.leave(outer);
             }
             _ => {}
         }
     }
     if let Some(ref mut tail) = blk.tail {
-        opt_expr_recursive(tail, table_names, allow_unsigned_sr, stats);
+        opt_expr_recursive(tail, table_names, scope, stats);
     }
+    scope.leave(mark);
 
     // 1b. Auto-offload plain table `for i in 0..T.len()` loops into GPU primitives before fusion!
     for stmt in &mut blk.stmts {
@@ -1630,39 +1625,48 @@ fn optimize_block(
     blk.stmts = fused_stmts;
 }
 
+/// An expression is `i64` if any leaf is, so a rewrite that drops a leaf (`x - x` to `0`) can
+/// turn it into `u64`.
+fn keeps_int_type(before: &Expr, after: &Expr) -> bool {
+    fn has_negative_literal(e: &Expr) -> bool {
+        match e {
+            Expr::IntLit(n, _) => *n < 0,
+            Expr::Binary { lhs, rhs, .. } => has_negative_literal(lhs) || has_negative_literal(rhs),
+            _ => false,
+        }
+    }
+    let (mut vars_before, mut vars_after) = (BTreeSet::new(), BTreeSet::new());
+    collect_expr_vars(before, &mut vars_before);
+    collect_expr_vars(after, &mut vars_after);
+    vars_before == vars_after && (!has_negative_literal(before) || has_negative_literal(after))
+}
+
 fn opt_expr_recursive(
     expr: &mut Expr,
     table_names: &BTreeSet<String>,
-    allow_unsigned_sr: bool,
+    scope: &mut U64Scope<'_>,
     stats: &mut OptStats,
 ) {
-    if let Some((better, before, after)) = optimize_expr_egraph(expr) {
-        if allow_unsigned_sr
-            || !expr_uses_bitwise_shift_mask(&better)
-            || expr_uses_bitwise_shift_mask(expr)
-        {
-            *expr = better;
-            stats.exprs_optimized += 1;
-            stats.cost_before += before;
-            stats.cost_after += after;
-            stats.translation_validations_proven += 1;
-            return;
-        }
+    if let Some((better, before, after)) = optimize_int_expr(expr, scope.is_u64(expr)) {
+        *expr = better;
+        stats.exprs_optimized += 1;
+        stats.cost_before += before;
+        stats.cost_after += after;
+        stats.translation_validations_proven += 1;
+        return;
     }
     match expr {
         Expr::Binary { lhs, rhs, .. } => {
-            opt_expr_recursive(lhs, table_names, allow_unsigned_sr, stats);
-            opt_expr_recursive(rhs, table_names, allow_unsigned_sr, stats);
+            opt_expr_recursive(lhs, table_names, scope, stats);
+            opt_expr_recursive(rhs, table_names, scope, stats);
         }
         Expr::Unary { expr: x, .. }
         | Expr::FieldAccess { expr: x, .. }
         | Expr::Declassify { expr: x, .. }
-        | Expr::Sanitize { expr: x, .. } => {
-            opt_expr_recursive(x, table_names, allow_unsigned_sr, stats)
-        }
+        | Expr::Sanitize { expr: x, .. } => opt_expr_recursive(x, table_names, scope, stats),
         Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
             for a in args {
-                opt_expr_recursive(&mut a.expr, table_names, allow_unsigned_sr, stats);
+                opt_expr_recursive(&mut a.expr, table_names, scope, stats);
             }
         }
         Expr::IfExpr {
@@ -1671,9 +1675,9 @@ fn opt_expr_recursive(
             else_blk,
             ..
         } => {
-            opt_expr_recursive(cond, table_names, allow_unsigned_sr, stats);
-            optimize_block(then_blk, table_names, allow_unsigned_sr, stats);
-            optimize_block(else_blk, table_names, allow_unsigned_sr, stats);
+            opt_expr_recursive(cond, table_names, scope, stats);
+            optimize_block(then_blk, table_names, scope, stats);
+            optimize_block(else_blk, table_names, scope, stats);
         }
         _ => {}
     }

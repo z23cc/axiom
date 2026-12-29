@@ -571,7 +571,7 @@ impl X86Emitter {
     // Unified SSA Function Emission (Fast-Path 3-Op SSA + General Full-SSA)
     // ========================================================================
 
-    fn emit_function(&mut self, f: &FnDef, module: &Module) -> Result<(), String> {
+    fn emit_function(&mut self, f: &FnDef, lowering: &SsaLowering) -> Result<(), String> {
         let param_slots: usize = f
             .params
             .iter()
@@ -593,13 +593,12 @@ impl X86Emitter {
         let off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), off);
 
-        let lowering = SsaLowering::new(module);
         let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut self.par_counter)?;
         let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode).is_empty();
 
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
         if !f.memo && !ssa_is_self_recursive(&full_ssa) && !has_simd && extra_workers.is_empty() {
-            if let Some(ssa_fn) = crate::opt::ssa::build_verified_ssa_fn_for_codegen(f, module) {
+            if let Some(ssa_fn) = lowering.for_codegen(f) {
                 if let Some(ssa_code) =
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
                         &ssa_fn,
@@ -2115,12 +2114,13 @@ pub fn compile_to_x86_64_fast(
     let main_kind = ValKind::from_type(&main_fn.ret_ty);
 
     emitter.emit_start_stub(main_kind);
+    let lowering = SsaLowering::new(&m);
     for item in &m.items {
         if let Item::Fn(f) = item {
             if !f.type_params.is_empty() {
                 continue;
             }
-            emitter.emit_function(f, &m)?;
+            emitter.emit_function(f, &lowering)?;
         }
     }
 
@@ -2174,12 +2174,13 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
     };
 
     emitter.emit_jit_entry_stub();
+    let lowering = SsaLowering::new(&m);
     for item in &m.items {
         if let Item::Fn(f) = item {
             if !f.type_params.is_empty() {
                 continue;
             }
-            emitter.emit_function(f, &m)?;
+            emitter.emit_function(f, &lowering)?;
         }
     }
     emitter.finalize()?;

@@ -1,6 +1,29 @@
 use super::*;
 
+/// The value `n` has once it is held in a register of type `ty`.
+fn wrap_int(ty: &SsaType, n: i128) -> i128 {
+    match ty {
+        SsaType::U64 => n as u64 as i128,
+        SsaType::I64 => n as i64 as i128,
+        _ => n,
+    }
+}
+
 impl SsaFn {
+    /// Values of type `i64`. Comparisons, division and shifts pick signed or unsigned from
+    /// their operands' types, so a pass may only replace a value by one of the same type.
+    pub(super) fn i64_values(&self) -> HashSet<ValueId> {
+        let params = self.params.iter().map(|(_, ty, id)| (ty, *id));
+        let phis = self.blocks.iter().flat_map(|bb| &bb.phis);
+        let insts = self.blocks.iter().flat_map(|bb| &bb.insts);
+        params
+            .chain(phis.map(|p| (&p.ty, p.id)))
+            .chain(insts.map(|i| (&i.ty, i.id)))
+            .filter(|(ty, _)| **ty == SsaType::I64)
+            .map(|(_, id)| id)
+            .collect()
+    }
+
     // ========================================================================
     // UNIFIED SSA OPTIMIZATION PIPELINE
     // ========================================================================
@@ -89,12 +112,15 @@ impl SsaFn {
         let eval_inst = |inst: &SsaInst, lat: &HashMap<ValueId, Lat>| -> Lat {
             let get = |v: ValueId| lat.get(&v).cloned().unwrap_or(Lat::Top);
             match &inst.op {
-                SsaOp::ConstInt(c) => Lat::Int(*c),
+                SsaOp::ConstInt(c) => Lat::Int(wrap_int(&inst.ty, *c)),
                 SsaOp::ConstFloat(f) => Lat::Float(*f),
                 SsaOp::ConstBool(b) => Lat::Bool(*b),
-                SsaOp::Copy(v) => get(*v),
+                SsaOp::Copy(v) => match get(*v) {
+                    Lat::Int(x) => Lat::Int(wrap_int(&inst.ty, x)),
+                    other => other,
+                },
                 SsaOp::UnaryOp { op, val } => match (op, get(*val)) {
-                    (UnaryOp::Neg, Lat::Int(x)) => Lat::Int(x.wrapping_neg()),
+                    (UnaryOp::Neg, Lat::Int(x)) => Lat::Int(wrap_int(&inst.ty, x.wrapping_neg())),
                     (UnaryOp::Neg, Lat::Float(x)) => Lat::Float(-x),
                     (UnaryOp::Not, Lat::Bool(b)) => Lat::Bool(!b),
                     (_, Lat::Top) => Lat::Top,
@@ -107,55 +133,29 @@ impl SsaFn {
                     }
                     match (a, b) {
                         (Lat::Int(x), Lat::Int(y)) => {
-                            let is_u64 = inst.ty == SsaType::U64;
+                            // Operands may have another integer type than the result.
+                            let wrap = |n: i128| wrap_int(&inst.ty, n);
+                            let (x, y) = (wrap(x), wrap(y));
+                            let exact = |r: Option<i128>| match r {
+                                Some(r) if wrap(r) == r => Lat::Int(r),
+                                _ => Lat::Overdefined,
+                            };
                             match op {
-                                BinOp::Add => x
-                                    .checked_add(y)
-                                    .filter(|r| !is_u64 || (*r >= 0 && *r <= u64::MAX as i128))
-                                    .map(Lat::Int)
-                                    .unwrap_or(Lat::Overdefined),
-                                BinOp::Sub => x
-                                    .checked_sub(y)
-                                    .filter(|r| !is_u64 || (*r >= 0 && *r <= u64::MAX as i128))
-                                    .map(Lat::Int)
-                                    .unwrap_or(Lat::Overdefined),
-                                BinOp::Mul => x
-                                    .checked_mul(y)
-                                    .filter(|r| !is_u64 || (*r >= 0 && *r <= u64::MAX as i128))
-                                    .map(Lat::Int)
-                                    .unwrap_or(Lat::Overdefined),
-                                BinOp::WrapAdd => {
-                                    if is_u64 {
-                                        Lat::Int((x as u64).wrapping_add(y as u64) as i128)
-                                    } else {
-                                        Lat::Int((x as i64).wrapping_add(y as i64) as i128)
-                                    }
-                                }
-                                BinOp::WrapSub => {
-                                    if is_u64 {
-                                        Lat::Int((x as u64).wrapping_sub(y as u64) as i128)
-                                    } else {
-                                        Lat::Int((x as i64).wrapping_sub(y as i64) as i128)
-                                    }
-                                }
-                                BinOp::WrapMul => {
-                                    if is_u64 {
-                                        Lat::Int((x as u64).wrapping_mul(y as u64) as i128)
-                                    } else {
-                                        Lat::Int((x as i64).wrapping_mul(y as i64) as i128)
-                                    }
-                                }
-                                BinOp::Div if y != 0 => Lat::Int(x / y),
+                                BinOp::Add => exact(x.checked_add(y)),
+                                BinOp::Sub => exact(x.checked_sub(y)),
+                                BinOp::Mul => exact(x.checked_mul(y)),
+                                BinOp::WrapAdd => Lat::Int(wrap(x.wrapping_add(y))),
+                                BinOp::WrapSub => Lat::Int(wrap(x.wrapping_sub(y))),
+                                BinOp::WrapMul => Lat::Int(wrap(x.wrapping_mul(y))),
+                                BinOp::Div if y != 0 => exact(Some(x / y)),
                                 BinOp::Mod if y != 0 => Lat::Int(x % y),
                                 BinOp::BitAnd => Lat::Int(x & y),
                                 BinOp::BitOr => Lat::Int(x | y),
                                 BinOp::BitXor => Lat::Int(x ^ y),
                                 BinOp::Shl if (0..64).contains(&y) => {
-                                    Lat::Int(((x as u64).wrapping_shl(y as u32)) as i128)
+                                    Lat::Int(wrap(x.wrapping_shl(y as u32)))
                                 }
-                                BinOp::Shr if (0..64).contains(&y) => {
-                                    Lat::Int(((x as u64).wrapping_shr(y as u32)) as i128)
-                                }
+                                BinOp::Shr if (0..64).contains(&y) => Lat::Int(x >> y),
                                 BinOp::Eq => Lat::Bool(x == y),
                                 BinOp::Ne => Lat::Bool(x != y),
                                 BinOp::Lt => Lat::Bool(x < y),
@@ -362,6 +362,7 @@ impl SsaFn {
             }
         }
 
+        let i64_vals = self.i64_values();
         let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
         let mut gvn_hits = 0usize;
 
@@ -370,10 +371,12 @@ impl SsaFn {
             bb: BlockId,
             table: &mut HashMap<GvnKey, ValueId>,
             const_ints: &HashMap<ValueId, i128>,
+            i64_vals: &HashSet<ValueId>,
             remap: &mut HashMap<ValueId, ValueId>,
             gvn_hits: &mut usize,
         ) {
             let mut inserted_keys: Vec<GvnKey> = Vec::new();
+            let same_int_ty = |a, b| i64_vals.contains(&a) == i64_vals.contains(&b);
 
             // Simplify single-incoming or identical-operand phis
             let mut phi_keep = Vec::with_capacity(ssa.blocks[bb].phis.len());
@@ -384,13 +387,16 @@ impl SsaFn {
                 }
                 if phi.incoming.len() == 1 {
                     let only = phi.incoming[0].1;
-                    if only != phi.id {
+                    if only != phi.id && same_int_ty(phi.id, only) {
                         remap.insert(phi.id, only);
                         continue;
                     }
                 } else if !phi.incoming.is_empty() {
                     let first = phi.incoming[0].1;
-                    if phi.incoming.iter().all(|(_, v)| *v == first) && first != phi.id {
+                    if phi.incoming.iter().all(|(_, v)| *v == first)
+                        && first != phi.id
+                        && same_int_ty(phi.id, first)
+                    {
                         remap.insert(phi.id, first);
                         continue;
                     }
@@ -430,7 +436,9 @@ impl SsaFn {
                 }
 
                 if let SsaOp::Copy(src) = inst.op {
-                    remap.insert(inst.id, resolve_remap(src, remap));
+                    if same_int_ty(inst.id, src) {
+                        remap.insert(inst.id, resolve_remap(src, remap));
+                    }
                     continue;
                 }
 
@@ -487,7 +495,7 @@ impl SsaFn {
 
             let children = ssa.dom_children[bb].clone();
             for c in children {
-                dfs_gvn(ssa, c, table, const_ints, remap, gvn_hits);
+                dfs_gvn(ssa, c, table, const_ints, i64_vals, remap, gvn_hits);
             }
 
             for k in inserted_keys {
@@ -501,6 +509,7 @@ impl SsaFn {
             self.entry,
             &mut table,
             &const_ints,
+            &i64_vals,
             &mut remap,
             &mut gvn_hits,
         );
@@ -759,11 +768,14 @@ impl SsaFn {
 
     fn run_copy_prop_and_dce(&mut self) {
         // 1. Copy propagation
+        let i64_vals = self.i64_values();
         let mut copies: HashMap<ValueId, ValueId> = HashMap::new();
         for bb in &self.blocks {
             for inst in &bb.insts {
                 if let SsaOp::Copy(src) = inst.op {
-                    copies.insert(inst.id, src);
+                    if i64_vals.contains(&inst.id) == i64_vals.contains(&src) {
+                        copies.insert(inst.id, src);
+                    }
                 }
             }
         }

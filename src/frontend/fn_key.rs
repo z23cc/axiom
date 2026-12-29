@@ -1,0 +1,349 @@
+//! Cache keys for per-function results: machine code and proofs.
+//!
+//! A cached result may be reused only while everything it was computed from is unchanged.
+//! Picking those inputs by hand is how a changed struct field or helper body slips through
+//! and an old result comes back. Here nothing is picked by hand:
+//!
+//! - `Hash` is derived on the AST, so a key covers every field of a node.
+//! - Every string hashed on the way is looked up in the module's symbol table. The compiler
+//!   and the checker reach other items only by name, so each item a function can reach is in
+//!   its key. A string that only looks like a symbol costs at most a needless recompile.
+//! - A mentioned item counts with all the items it mentions in turn.
+//! - Which of two items with one name a mention means depends on their order, so an item's
+//!   rank among them is part of its digest.
+//!
+//! What a function contributes to its *callers* is a summary, so editing a body leaves the
+//! callers cached whenever they cannot see that body.
+
+use crate::ast::*;
+use crate::util::sha256::sha256_bytes;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+pub(crate) type Digest = [u8; 32];
+
+pub(crate) struct FnKey<'a> {
+    pub name: &'a str,
+    /// Changes when the result of compiling or checking this function can change.
+    pub key: Digest,
+    /// Changes when the results of its callers can change.
+    pub summary: Digest,
+    /// Other functions named directly in the signature, contract or body.
+    pub callees: Vec<&'a str>,
+}
+
+/// Keys for machine code, one per function in module order. A caller's code depends on a
+/// callee's signature and purity.
+pub(crate) fn codegen_keys(m: &Module, is_pure: impl Fn(&str) -> bool) -> Vec<FnKey<'_>> {
+    fn_keys(m, |f, h| {
+        hash_without_body(f, h);
+        is_pure(&f.name).hash(h);
+    })
+}
+
+/// Keys for proofs, one per function in module order. The checker uses a callee's contract, or
+/// inlines its body if it has none.
+pub(crate) fn proof_keys(m: &Module) -> Vec<FnKey<'_>> {
+    fn_keys(m, |f, h| {
+        if f.requires.is_empty() && f.ensures.is_empty() {
+            f.hash(h);
+        } else {
+            hash_without_body(f, h);
+        }
+    })
+}
+
+/// Destructured so that a new `FnDef` field cannot be left out by accident.
+fn hash_without_body(f: &FnDef, h: &mut KeyHasher) {
+    let FnDef {
+        tier,
+        reactive,
+        memo,
+        is_priv,
+        origin_module,
+        name,
+        type_params,
+        type_bounds,
+        params,
+        ret_ty,
+        uses,
+        fails,
+        requires,
+        ensures_bind,
+        ensures,
+        decreases,
+        body: _,
+        span: _,
+    } = f;
+    (tier, reactive, memo, is_priv, origin_module, name).hash(h);
+    (type_params, type_bounds, params, ret_ty, uses, fails).hash(h);
+    (requires, ensures_bind, ensures, decreases).hash(h);
+}
+
+fn fn_keys(m: &Module, summarize: impl Fn(&FnDef, &mut KeyHasher)) -> Vec<FnKey<'_>> {
+    let symbols = Symbols::new(m);
+    let mut summaries = Vec::with_capacity(m.items.len());
+    for (idx, item) in m.items.iter().enumerate() {
+        let mut h = KeyHasher::new(&symbols);
+        symbols.ranks[idx].hash(&mut h);
+        match item {
+            Item::Fn(f) => summarize(f, &mut h),
+            other => other.hash(&mut h),
+        }
+        summaries.push(h.into_parts());
+    }
+    let reachable = reachable_digests(&summaries);
+
+    let mut keys = Vec::with_capacity(m.items.len());
+    for (idx, item) in m.items.iter().enumerate() {
+        let Item::Fn(f) = item else { continue };
+        let mut h = KeyHasher::new(&symbols);
+        f.hash(&mut h);
+        let (own, mentions) = h.into_parts();
+        let callees = mentions
+            .iter()
+            .filter_map(|&i| match &m.items[i] {
+                Item::Fn(g) if i != idx => Some(g.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        keys.push(FnKey {
+            name: &f.name,
+            key: combine([own], mentions.iter().map(|&i| reachable[i])),
+            summary: reachable[idx],
+            callees,
+        });
+    }
+    keys
+}
+
+/// Order-independent digest of two groups. The count keeps the groups apart.
+fn combine(own: impl IntoIterator<Item = Digest>, deps: impl Iterator<Item = Digest>) -> Digest {
+    let mut own: Vec<Digest> = own.into_iter().collect();
+    let mut deps: Vec<Digest> = deps.collect();
+    own.sort_unstable();
+    deps.sort_unstable();
+    deps.dedup();
+    let mut bytes = Vec::with_capacity(8 + 32 * (own.len() + deps.len()));
+    bytes.extend_from_slice(&(own.len() as u64).to_le_bytes());
+    own.iter()
+        .chain(&deps)
+        .for_each(|d| bytes.extend_from_slice(d));
+    sha256_bytes(&bytes)
+}
+
+/// For each node, a digest of everything reachable from it. Nodes on a cycle share one.
+///
+/// Tarjan's algorithm finishes a cycle after all its successors. It keeps its own stack,
+/// because a long call chain would overflow the native one.
+fn reachable_digests(nodes: &[(Digest, Vec<usize>)]) -> Vec<Digest> {
+    const UNSEEN: usize = usize::MAX;
+    let mut order = vec![UNSEEN; nodes.len()];
+    let mut low = vec![0; nodes.len()];
+    let mut result: Vec<Option<Digest>> = vec![None; nodes.len()];
+    let mut open = Vec::new();
+    let mut calls: Vec<(usize, usize)> = Vec::new();
+    let mut next = 0;
+    for root in 0..nodes.len() {
+        if order[root] != UNSEEN {
+            continue;
+        }
+        calls.push((root, 0));
+        while let Some(&mut (v, ref mut edge)) = calls.last_mut() {
+            if *edge == 0 {
+                order[v] = next;
+                low[v] = next;
+                next += 1;
+                open.push(v);
+            }
+            if let Some(&w) = nodes[v].1.get(*edge) {
+                *edge += 1;
+                if order[w] == UNSEEN {
+                    calls.push((w, 0));
+                } else if result[w].is_none() {
+                    low[v] = low[v].min(order[w]);
+                }
+                continue;
+            }
+            calls.pop();
+            if let Some(&(parent, _)) = calls.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if low[v] == order[v] {
+                let start = open.iter().rposition(|&w| w == v).expect("v is open");
+                let cycle = open.split_off(start);
+                let deps = cycle
+                    .iter()
+                    .flat_map(|&w| &nodes[w].1)
+                    .filter_map(|&w| result[w]);
+                let digest = combine(cycle.iter().map(|&w| nodes[w].0), deps);
+                for w in cycle {
+                    result[w] = Some(digest);
+                }
+            }
+        }
+    }
+    result
+        .into_iter()
+        .map(|d| d.expect("every node is visited"))
+        .collect()
+}
+
+/// The names under which other code can reach each item.
+struct Symbols<'a> {
+    by_name: HashMap<&'a str, Vec<usize>>,
+    /// For each item and each of its names, how many earlier items have that name.
+    ranks: Vec<Vec<usize>>,
+    /// Items whose name does not split into plain tokens. Everything depends on them.
+    ambient: Vec<usize>,
+}
+
+impl<'a> Symbols<'a> {
+    fn new(m: &'a Module) -> Self {
+        let mut symbols = Self {
+            by_name: HashMap::new(),
+            ranks: vec![Vec::new(); m.items.len()],
+            ambient: Vec::new(),
+        };
+        for (idx, item) in m.items.iter().enumerate() {
+            match item {
+                Item::Struct(s) => symbols.add(&s.name, idx),
+                Item::Table(t) => symbols.add(&t.name, idx),
+                Item::Typestate(t) => symbols.add(&t.name, idx),
+                Item::Effect(e) => {
+                    symbols.add(&e.name, idx);
+                    e.ops.iter().for_each(|op| symbols.add(&op.name, idx));
+                }
+                Item::Fn(f) => symbols.add(&f.name, idx),
+                Item::ExternFn(f) => symbols.add(&f.name, idx),
+                Item::TypeAlias(t) => symbols.add(&t.name, idx),
+                Item::Trait(t) => {
+                    symbols.add(&t.name, idx);
+                    t.methods.iter().for_each(|f| symbols.add(&f.name, idx));
+                }
+                Item::Impl(i) => {
+                    symbols.add(&i.trait_name, idx);
+                    symbols.add(&i.target_ty, idx);
+                    i.methods.iter().for_each(|f| symbols.add(&f.name, idx));
+                }
+                Item::Test(_) => {}
+            }
+        }
+        symbols
+    }
+
+    fn add(&mut self, name: &'a str, idx: usize) {
+        let namesakes = self.by_name.entry(name).or_default();
+        self.ranks[idx].push(namesakes.len());
+        namesakes.push(idx);
+        if !name.chars().all(is_path_char) {
+            self.ambient.push(idx);
+        }
+    }
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn is_path_char(c: char) -> bool {
+    is_name_char(c) || c == ':' || c == '.'
+}
+
+/// Collects an injective encoding of what is hashed, plus the items its strings mention.
+struct KeyHasher<'s> {
+    symbols: &'s Symbols<'s>,
+    bytes: Vec<u8>,
+    mentions: Vec<usize>,
+}
+
+impl<'s> KeyHasher<'s> {
+    fn new(symbols: &'s Symbols<'s>) -> Self {
+        Self {
+            symbols,
+            bytes: Vec::with_capacity(512),
+            mentions: symbols.ambient.clone(),
+        }
+    }
+
+    fn into_parts(mut self) -> (Digest, Vec<usize>) {
+        self.mentions.sort_unstable();
+        self.mentions.dedup();
+        (sha256_bytes(&self.bytes), self.mentions)
+    }
+
+    fn mention(&mut self, name: &str) {
+        if let Some(items) = self.symbols.by_name.get(name) {
+            self.mentions.extend_from_slice(items);
+        }
+    }
+
+    /// One byte for small values, else a marker and all sixteen.
+    fn int(&mut self, v: u128) {
+        if v < 0xff {
+            self.bytes.push(v as u8);
+        } else {
+            self.bytes.push(0xff);
+            self.bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+impl Hasher for KeyHasher<'_> {
+    fn finish(&self) -> u64 {
+        unreachable!("the key is a digest of the collected bytes")
+    }
+
+    /// Only strings arrive here, because every integer method is overridden below.
+    /// `str` ends itself with the byte 0xff, which UTF-8 never contains.
+    fn write(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        self.mention(text);
+        // `Vec<geo::Point>` names `geo::Point`, `geo` and `Point`.
+        if !text.chars().all(is_name_char) {
+            text.split(|c| !is_path_char(c))
+                .chain(text.split(|c| !is_name_char(c)))
+                .for_each(|token| self.mention(token));
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.bytes.push(v);
+    }
+    fn write_u16(&mut self, v: u16) {
+        self.int(v.into());
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.int(v.into());
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.int(v.into());
+    }
+    fn write_u128(&mut self, v: u128) {
+        self.int(v);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.int(v as u128);
+    }
+    fn write_i8(&mut self, v: i8) {
+        self.int(v as u128);
+    }
+    fn write_i16(&mut self, v: i16) {
+        self.int(v as u128);
+    }
+    fn write_i32(&mut self, v: i32) {
+        self.int(v as u128);
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.int(v as u128);
+    }
+    fn write_i128(&mut self, v: i128) {
+        self.int(v as u128);
+    }
+    fn write_isize(&mut self, v: isize) {
+        self.int(v as u128);
+    }
+}

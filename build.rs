@@ -1,8 +1,39 @@
+use std::collections::hash_map::DefaultHasher;
 use std::env;
+use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Identifies the compiler by its sources. Caches on disk carry it, so results from an older
+/// compiler are never reused and nobody has to remember to bump a version.
+fn build_id() -> String {
+    let mut files = Vec::new();
+    let mut dirs = vec![PathBuf::from("src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).expect("failed to list src") {
+            let path = entry.expect("failed to list src").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut hasher = DefaultHasher::new();
+    for file in files {
+        // Editors leave dangling links in the tree, such as Emacs lock files.
+        let Ok(text) = fs::read(&file) else { continue };
+        text.hash(&mut hasher);
+        file.hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
 fn main() {
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rustc-env=AXIOM_BUILD_ID={}", build_id());
     println!("cargo:rerun-if-changed=runtime/axiom_core.c");
     println!("cargo:rerun-if-changed=runtime/axiom_core.h");
     println!("cargo:rerun-if-changed=runtime/axiom_events.h");

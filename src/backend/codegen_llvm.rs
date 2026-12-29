@@ -138,13 +138,13 @@ pub fn emit_llvm_ir_full(
         })
         .collect();
 
-    let mut lowering = crate::ssa::SsaLowering::new(&m);
+    let lowering = crate::ssa::SsaLowering::new(&m);
     let mut has_main = false;
     for f in &fn_list {
         if f.name == "main" {
             has_main = true;
         }
-        body_ir.push_str(&cg.emit_fn(f, &mut lowering)?);
+        body_ir.push_str(&cg.emit_fn(f, &lowering)?);
         body_ir.push('\n');
     }
     if !cg.extra_fn_ir.is_empty() {
@@ -159,8 +159,15 @@ pub fn emit_llvm_ir_full(
         body_ir.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
         body_ir.push_str("  call void @axiom_io_set_args(i32 %argc, ptr %argv)\n");
         if ret_ty == "i64" {
+            let fmt = if cg.is_i64(&main_f.ret_ty) {
+                "i64"
+            } else {
+                "u64"
+            };
             body_ir.push_str("  %res = call i64 @axiom_fn_main()\n");
-            body_ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_ret_u64, i64 %res)\n");
+            body_ir.push_str(&format!(
+                "  call i32 (ptr, ...) @printf(ptr @.fmt_ret_{fmt}, i64 %res)\n"
+            ));
         } else if ret_ty == "double" {
             body_ir.push_str("  %res = call double @axiom_fn_main()\n");
             body_ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_ret_f64, double %res)\n");
@@ -345,17 +352,23 @@ pub fn emit_llvm_ir_full(
     header.push_str("@__axiom_audit_seq = internal global i64 0\n");
     header.push_str("@__axiom_rng = internal global i64 11400714819323198485\n");
     header.push_str("@.fmt_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
+    header.push_str("@.fmt_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n");
     header.push_str("@.fmt_f64 = private unnamed_addr constant [5 x i8] c\"%.6g\\00\"\n");
     header.push_str("@.fmt_str = private unnamed_addr constant [3 x i8] c\"%s\\00\"\n");
     header.push_str("@.fmt_sp = private unnamed_addr constant [2 x i8] c\" \\00\"\n");
     header.push_str("@.fmt_nl = private unnamed_addr constant [2 x i8] c\"\\0A\\00\"\n");
     let (ret_esc, ret_len) = llvm_escape_cstr("[Axiom Native] %llu\n");
+    let (ret_i64_esc, ret_i64_len) = llvm_escape_cstr("[Axiom Native] %lld\n");
     let (ret_f64_esc, ret_f64_len) = llvm_escape_cstr("[Axiom Native] %.6g\n");
     let (panic_esc, panic_len) = llvm_escape_cstr("[Axiom Panic] arithmetic overflow!\n");
     let (oob_esc, oob_len) = llvm_escape_cstr("[Axiom Panic] Vec index out of bounds!\n");
     header.push_str(&format!(
         "@.fmt_ret_u64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
         ret_len, ret_esc
+    ));
+    header.push_str(&format!(
+        "@.fmt_ret_i64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
+        ret_i64_len, ret_i64_esc
     ));
     header.push_str(&format!(
         "@.fmt_ret_f64 = private unnamed_addr constant [{} x i8] c\"{}\"\n",
@@ -603,6 +616,14 @@ impl LlvmCodegen {
         }
     }
 
+    /// `llvm_ty` maps both integer types to `i64`; printing needs the signedness.
+    fn is_i64(&self, ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.is_i64(inner),
+            ty => *ty == TypeExpr::I64,
+        }
+    }
+
     fn emit_soa_table(&mut self, t: &TableDef) -> String {
         let mut out = format!("; === True SoA Columnar Table `{}` ===\n", t.name);
         out.push_str(&format!("@tbl_{}_len = internal global i64 0\n", t.name));
@@ -721,7 +742,7 @@ impl LlvmCodegen {
     fn emit_fn(
         &mut self,
         f: &FnDef,
-        lowering: &mut crate::ssa::SsaLowering<'_>,
+        lowering: &crate::ssa::SsaLowering<'_>,
     ) -> Result<String, String> {
         self.current_fn_proven = self.proven_fns.contains(&f.name);
 
