@@ -60,7 +60,8 @@ typedef struct {
 } AxMemScope;
 
 void* ax_arena_alloc_aligned(size_t bytes, size_t align);
-char* ax_alloc_str_buf(size_t n);
+// Room for a string of `len` characters: the terminator is added here, never by the caller.
+char* ax_alloc_str_buf(size_t len);
 char* ax_strdup(const char* s);
 AxMemScope* ax_cur_mem_scope(void);
 void ax_mem_track_alloc(void);

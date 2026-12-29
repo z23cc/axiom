@@ -64,6 +64,31 @@ fn a_range_can_start_or_end_below_zero() {
             "-5",
         ),
         ("times(1.5, -2) + times(1, lo)", "10"),
+        (
+            "let mut s: i64 = 10; par_for i in -300..500 reduce(+: s) { s = s + i; } s",
+            "79610",
+        ),
+        (
+            "let mut s: i64 = 0;
+             for i in -5..5 { if i == lo { continue; } if i == 3 { break; } s = s + i * 10 + 1; }
+             s",
+            "-93",
+        ),
+        (
+            "let mut s: i64 = 0;
+             for i in -7..9 {
+                 for j in -7..0 { if j == i { continue; } if j > i { break; } s = s + j - i * 100; }
+             }
+             s",
+            "-19964",
+        ),
+        // The size of the vector is known before the loop.
+        (
+            "let mut v = Vec.with_capacity(9);
+             for i in 0..lo { v.push(1); } for i in lo..three { v.push(1); }
+             let n: i64 = v.len(); n",
+            "5",
+        ),
     ] {
         runs(
             &format!(
@@ -106,6 +131,65 @@ fn a_signed_range_does_not_give_a_u64() {
     };
     engines::refused(&range("-1"), "TYPE_MISMATCH");
     cli(&range("1"), &["check"], 0);
+}
+
+/// A call can be made once before the loop, unless a round changes what the function reads.
+#[test]
+fn a_call_in_a_loop_sees_what_the_loop_changes() {
+    for (body, value) in [
+        ("p.v.push(i); s = s * 10 + size(p.v);", "234"),
+        ("grow(mut p.v, i); s = s * 10 + size(p.v);", "234"),
+        (
+            "let w = [p.v.pop(), 1]; s = s * 10 + size(p.v) + w.len() - 2; p.v.push(i); p.v.push(i);",
+            "12",
+        ),
+        // A channel changes without `mut`.
+        ("let x = pull(c); s = s * 10 + pending(c);", "210"),
+    ] {
+        runs(
+            &format!(
+                "struct P {{ v: Vec<u64> }}
+                 fn size(v: Vec<u64>) -> u64 {{ v.len() }}
+                 fn grow(mut v: Vec<u64>, x: u64) -> unit {{ v.push(x); }}
+                 fn pull(c: Channel<u64>) -> u64 {{ c.recv() }}
+                 fn pending(c: Channel<u64>) -> u64 {{ c.len() }}
+                 fn main() -> u64 {{
+                     let mut p = P {{ v: [7] }};
+                     let c: Channel<u64> = Channel.new(); for i in 0..3 {{ c.send(i); }}
+                     let mut s: u64 = 0;
+                     for i in 0..3 {{ {body} }}
+                     s
+                 }}"
+            ),
+            value,
+        );
+    }
+}
+
+/// `at(v, k)` is out of bounds.
+#[test]
+fn a_call_that_a_loop_does_not_reach_is_not_made() {
+    for (body, value) in [
+        (
+            "let ok = k < v.len() && at(v, k) > 0; if ok { s = 100; } s = s + i;",
+            "8",
+        ),
+        (
+            "let a = if i == v[0] { return 55; } else { i }; s = s + a + at(v, k);",
+            "55",
+        ),
+    ] {
+        runs(
+            &format!(
+                "fn at(v: Vec<u64>, k: u64) -> u64 {{ v[k] }}
+                 fn f(v: Vec<u64>, k: u64) -> u64 {{
+                     let mut s: u64 = 5; for i in 0..v.len() {{ {body} }} s
+                 }}
+                 fn main() -> u64 {{ f([0, 3, 9], 7) }}"
+            ),
+            value,
+        );
+    }
 }
 
 /// `p` can only have the register of the next `p` when nothing reads it any more.

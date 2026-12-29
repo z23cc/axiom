@@ -17,6 +17,7 @@
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
+#include <sys/mman.h>
 #endif
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -330,7 +331,7 @@ uint64_t axiom_str_contains(const char* haystack, const char* needle) {
 const char* axiom_str_concat(const char* a, const char* b) {
     size_t la = a ? strlen(a) : 0;
     size_t lb = b ? strlen(b) : 0;
-    char* out = ax_alloc_str_buf(la + lb + 1);
+    char* out = ax_alloc_str_buf(la + lb);
     if (!out) return "";
     if (la > 0) memcpy(out, a, la);
     if (lb > 0) memcpy(out + la, b, lb);
@@ -2758,18 +2759,22 @@ static void ax_ws_exec_task(AxWsTask* t) {
     if (t->scope != NULL) {
         g_ax_mem_scope = t->scope;
     }
+    // The thread may be waiting inside an arena, which can end before what the task allocates.
+    AxArenaFrame* prev_arena = tl_arena;
+    tl_arena = NULL;
     void* task_ctx = t->use_inline ? (void*)t->inline_ctx : t->ctx;
     if (t->chunk_fn != NULL) {
         t->chunk_fn(t->lo, t->hi, task_ctx);
     } else if (t->task_fn != NULL) {
         t->task_fn(task_ctx);
     }
+    tl_arena = prev_arena;
     g_ax_mem_scope = prev_scope;
     atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
+    // A part of a loop is not in `active_spawns`: its loop waits for it.
     if (t->group_remaining != NULL) {
         atomic_fetch_sub_explicit(t->group_remaining, 1, memory_order_release);
-    }
-    if (t->scope != NULL) {
+    } else if (t->scope != NULL) {
         int64_t rem = __atomic_sub_fetch(&t->scope->active_spawns, 1, __ATOMIC_SEQ_CST);
         if (rem <= 0 && __atomic_load_n(&t->scope->join_waiters, __ATOMIC_SEQ_CST) > 0) {
             pthread_mutex_lock(&t->scope->spawn_mu);
@@ -2904,7 +2909,55 @@ static inline void ax_ws_wake_all(void) {
     pthread_mutex_unlock(&g_ws_pool.wake_mu);
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(__aarch64__)
+#define AX_USE_GCD 1
+#endif
+
+#ifdef AX_USE_GCD
+// GCD starts small tasks much faster than the pool, but its threads have a stack of 512 KB, and
+// there is no way to ask for more. So each of them keeps a second stack, where the tasks run.
+static pthread_key_t g_task_stack_key;
+static pthread_once_t g_task_stack_once = PTHREAD_ONCE_INIT;
+
+static void ax_task_stack_free(void* stack) {
+    munmap(stack, AX_WS_STACK_SIZE);
+}
+
+static void ax_task_stack_init(void) {
+    pthread_key_create(&g_task_stack_key, ax_task_stack_free);
+}
+
+// Calls fn(arg) with the stack that ends at `top`.
+void ax_call_on_stack(void* arg, void (*fn)(void*), void* top);
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".private_extern _ax_call_on_stack\n"
+    "_ax_call_on_stack:\n"
+    "    stp x29, x30, [sp, #-16]!\n"
+    "    mov x29, sp\n"
+    "    mov sp, x2\n"
+    "    blr x1\n"
+    "    mov sp, x29\n"
+    "    ldp x29, x30, [sp], #16\n"
+    "    ret\n");
+
+static void ax_on_task_stack(void (*fn)(void*), void* arg) {
+    pthread_once(&g_task_stack_once, ax_task_stack_init);
+    char* stack = (char*)pthread_getspecific(g_task_stack_key);
+    if (stack == NULL) {
+        void* fresh = mmap(NULL, AX_WS_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (fresh == MAP_FAILED) {
+            fn(arg);
+            return;
+        }
+        mprotect(fresh, (size_t)getpagesize(), PROT_NONE);
+        pthread_setspecific(g_task_stack_key, fresh);
+        stack = (char*)fresh;
+    }
+    ax_call_on_stack(arg, fn, stack + AX_WS_STACK_SIZE);
+}
+
 typedef struct {
     axiom_par_chunk_fn fn;
     void* ctx;
@@ -2912,13 +2965,20 @@ typedef struct {
     uint64_t start;
     uint64_t end;
     uint64_t chunk_sz;
+    pthread_t caller;
 } AxGcdParForCtx;
 
-static void ax_gcd_parfor_cb(void* raw, size_t idx) {
-    AxGcdParForCtx* p = (AxGcdParForCtx*)raw;
+typedef struct {
+    AxGcdParForCtx* loop;
+    size_t idx;
+} AxGcdChunk;
+
+static void ax_gcd_run_chunk(void* raw) {
+    AxGcdChunk* c = (AxGcdChunk*)raw;
+    AxGcdParForCtx* p = c->loop;
     AxMemScope* prev = g_ax_mem_scope;
     g_ax_mem_scope = p->scope;
-    uint64_t lo = p->start + (uint64_t)idx * p->chunk_sz;
+    uint64_t lo = p->start + (uint64_t)c->idx * p->chunk_sz;
     uint64_t hi = lo + p->chunk_sz;
     if (hi > p->end) hi = p->end;
     if (lo < hi) {
@@ -2926,6 +2986,16 @@ static void ax_gcd_parfor_cb(void* raw, size_t idx) {
         atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
     }
     g_ax_mem_scope = prev;
+}
+
+static void ax_gcd_parfor_cb(void* raw, size_t idx) {
+    AxGcdChunk c = { (AxGcdParForCtx*)raw, idx };
+    // The thread that started the loop may be on its second stack already.
+    if (pthread_equal(c.loop->caller, pthread_self())) {
+        ax_gcd_run_chunk(&c);
+    } else {
+        ax_on_task_stack(ax_gcd_run_chunk, &c);
+    }
 }
 #endif
 
@@ -2936,7 +3006,7 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
         fn(start, end, ctx);
         return;
     }
-#ifdef __APPLE__
+#ifdef AX_USE_GCD
     static int s_gcd_ncpu = 0;
     int w = s_gcd_ncpu;
     if (w == 0) {
@@ -2955,7 +3025,7 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
         fn(start, end, ctx);
         return;
     }
-    AxGcdParForCtx pctx = { fn, ctx, g_ax_mem_scope, start, end, chunk_sz };
+    AxGcdParForCtx pctx = { fn, ctx, g_ax_mem_scope, start, end, chunk_sz, pthread_self() };
     dispatch_apply_f((size_t)actual, DISPATCH_APPLY_AUTO, &pctx, ax_gcd_parfor_cb);
     return;
 #else
@@ -3041,7 +3111,7 @@ void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs
     }
 }
 
-#ifdef __APPLE__
+#ifdef AX_USE_GCD
 typedef struct {
     axiom_par_task_fn fn;
     void* ctx;
@@ -3050,7 +3120,7 @@ typedef struct {
     int use_inline;
 } AxGcdSpawnCtx;
 
-static void ax_gcd_spawn_cb(void* raw) {
+static void ax_gcd_run_spawn(void* raw) {
     AxGcdSpawnCtx* g = (AxGcdSpawnCtx*)raw;
     AxMemScope* prev = g_ax_mem_scope;
     g_ax_mem_scope = g->scope;
@@ -3075,6 +3145,10 @@ static void ax_gcd_spawn_cb(void* raw) {
         }
     }
 }
+
+static void ax_gcd_spawn_cb(void* raw) {
+    ax_on_task_stack(ax_gcd_run_spawn, raw);
+}
 #endif
 
 void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
@@ -3083,7 +3157,7 @@ void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
     if (scope) {
         __atomic_add_fetch(&scope->active_spawns, 1, __ATOMIC_SEQ_CST);
     }
-#ifdef __APPLE__
+#ifdef AX_USE_GCD
     AxGcdSpawnCtx* g = (AxGcdSpawnCtx*)malloc(sizeof(AxGcdSpawnCtx));
     if (g) {
         g->fn = fn;
@@ -3111,7 +3185,7 @@ void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uin
     if (scope) {
         __atomic_add_fetch(&scope->active_spawns, 1, __ATOMIC_SEQ_CST);
     }
-#ifdef __APPLE__
+#ifdef AX_USE_GCD
     AxGcdSpawnCtx* g = (AxGcdSpawnCtx*)malloc(sizeof(AxGcdSpawnCtx));
     if (g) {
         g->fn = fn;
@@ -3140,7 +3214,7 @@ void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uin
 void axiom_spawn_wait_all(void) {
     AxMemScope* scope = ax_cur_mem_scope();
     if (!scope) return;
-#ifdef __APPLE__
+#ifdef AX_USE_GCD
     for (;;) {
         if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) break;
         int done = 0;
@@ -3241,27 +3315,27 @@ uint64_t axiom_ws_pool_steals(void) {
 }
 
 
-char* ax_alloc_str_buf(size_t n) {
-    char* p = (char*)ax_arena_alloc_aligned(n, 8);
-    return p ? p : (char*)malloc(n);
+char* ax_alloc_str_buf(size_t len) {
+    char* p = (char*)ax_arena_alloc_aligned(len + 1, 8);
+    return p ? p : (char*)malloc(len + 1);
 }
 
 const char* axiom_u64_to_str(uint64_t v) {
-    char* buf = ax_alloc_str_buf(32);
+    char* buf = ax_alloc_str_buf(31);
     if (!buf) return "";
     snprintf(buf, 32, "%llu", (unsigned long long)v);
     return buf;
 }
 
 const char* axiom_i64_to_str(int64_t v) {
-    char* buf = ax_alloc_str_buf(32);
+    char* buf = ax_alloc_str_buf(31);
     if (!buf) return "";
     snprintf(buf, 32, "%lld", (long long)v);
     return buf;
 }
 
 const char* axiom_f64_to_str(double v) {
-    char* buf = ax_alloc_str_buf(48);
+    char* buf = ax_alloc_str_buf(47);
     if (!buf) return "";
     snprintf(buf, 48, "%.6g", v);
     return buf;
@@ -3279,7 +3353,7 @@ const char* axiom_str_slice(const char* s, uint64_t start, uint64_t end) {
     if (start >= len || end <= start) return "";
     size_t clamped_end = end > len ? len : (size_t)end;
     size_t n = clamped_end - (size_t)start;
-    char* out = ax_alloc_str_buf(n + 1);
+    char* out = ax_alloc_str_buf(n);
     if (!out) return "";
     memcpy(out, s + start, n);
     out[n] = '\0';
@@ -3294,7 +3368,7 @@ const char* axiom_str_trim(const char* s) {
     while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r' || p[len - 1] == '\n')) {
         len--;
     }
-    char* out = ax_alloc_str_buf(len + 1);
+    char* out = ax_alloc_str_buf(len);
     if (!out) return "";
     memcpy(out, p, len);
     out[len] = '\0';
@@ -3329,7 +3403,7 @@ const char* axiom_str_replace(const char* s, const char* from, const char* to) {
     }
     size_t slen = strlen(s);
     size_t out_len = slen + count * rlen - count * flen;
-    char* out = ax_alloc_str_buf(out_len + 1);
+    char* out = ax_alloc_str_buf(out_len);
     if (!out) return "";
     char* dst = out;
     cur = s;

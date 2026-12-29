@@ -262,6 +262,130 @@ fn a_message_can_be_a_literal() {
     }
 }
 
+/// A function that is called in a loop, and a round of a loop that makes a string, can have an
+/// arena, which is freed at their end. What `put` gives away is read after that.
+#[test]
+fn a_message_outlives_the_function_that_sends_it() {
+    for (elem, items, read) in [
+        (
+            "Vec",
+            "fn put(c: Channel<Vec>, gate: Channel, i: u64) -> u64 { c.send([i, i + 1]); i }",
+            "x.sum()",
+        ),
+        (
+            "Vec",
+            "fn give(c: Channel<Vec>, i: u64) -> u64 { let v = [i, i + 1]; c.send(take v); i }
+             fn put(c: Channel<Vec>, gate: Channel, i: u64) -> u64 { let w = [i, 1]; give(c, i) + w.len() }",
+            "x.sum()",
+        ),
+        (
+            "str",
+            "fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 { let w = [i, i + 1]; c.send(f\"{w.sum()}\"); i }",
+            "Str.to_u64(x)",
+        ),
+        (
+            "str",
+            "fn start(c: Channel<str>, gate: Channel, t: str) -> u64 { spawn { let go = gate.recv(); c.send(t); } 1 }
+             fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 { let w = [i, i + 1]; start(c, gate, f\"{w.sum()}\") }",
+            "Str.to_u64(x)",
+        ),
+        (
+            "str",
+            "struct Office { id: u64 }
+             impl Office { fn deliver(self, c: Channel<str>) -> u64 { c.send(f\"{self.id}\"); 1 } }
+             fn put(c: Channel<str>, gate: Channel, i: u64) -> u64 { let o = Office { id: i + i + 1 }; o.deliver(c) }",
+            "Str.to_u64(x)",
+        ),
+    ] {
+        runs(
+            &format!(
+                "{items}
+                 fn main() -> u64 {{
+                     let c: Channel<{elem}> = Channel.new(); let gate: Channel = Channel.new();
+                     let mut n = 0; for i in 0..4 {{ n = n + put(c, gate, Str.to_u64(f\"{{i * 10}}\")); }}
+                     for i in 0..4 {{ gate.send(i); }}
+                     let mut s = 0; for i in 0..4 {{ let x: {elem} = c.recv(); s = s + {read}; }}
+                     s
+                 }}"
+            ),
+            "124",
+        );
+    }
+    // The JIT has no tables.
+    engines::runs(
+        "module m
+         table Names { id: u64, name: str }
+         fn put(i: u64) -> u64 uses { Names } { let w = [i, i + 1]; let k = Names.insert(i, f\"{w.sum()}\"); w.len() }
+         fn main() -> u64 uses { Names } {
+             let mut n = 0; for i in 0..4 { n = n + put(i); }
+             let mut s = 0; for i in 0..4 { s = s * 10 + Str.to_u64(Names[i].name); }
+             s
+         }",
+        &[
+            &["run"],
+            &["build", "--target", "native", "-o", "./prog", "--run"],
+        ],
+        "1357",
+    );
+}
+
+#[test]
+fn a_field_keeps_what_a_round_of_a_loop_gives_it() {
+    for (give, read) in [
+        ("p.names.push(f\"{i}\");", "let x: str = p.names.get(i);"),
+        ("p.m.set(i, f\"{i}\");", "let x: str = p.m.get(i);"),
+        ("p.c.send(f\"{i}\");", "let x: str = p.c.recv();"),
+        // The vector grows, and its new memory has to stay.
+        (
+            "p.v.push(Str.to_u64(f\"{i}\"));",
+            "let x = f\"{p.v.get(i)}\";",
+        ),
+    ] {
+        runs(
+            &format!(
+                "struct Room {{ names: Vec<str>, m: Map<u64, str>, c: Channel<str>, v: Vec }}
+                 fn main() -> u64 {{
+                     let names: Vec<str> = Vec.new_str();
+                     let mut p = Room {{ names: names, m: Map<u64, str>.new(), c: Channel.new(), v: Vec.new() }};
+                     for i in 0..400 {{ {give} }}
+                     let mut s = 0; for i in 0..400 {{ {read} s = s + Str.to_u64(x); }}
+                     s
+                 }}"
+            ),
+            "79800",
+        );
+    }
+}
+
+/// Strings lie side by side in an arena, and each of them ends with a zero byte.
+#[test]
+fn a_string_does_not_run_into_the_next_one() {
+    for made in [
+        "Str.slice(text, 0, i)",
+        "Str.concat(Str.slice(text, 0, i - 1), Str.slice(text, i - 1, i))",
+        "Str.trim(padded)",
+        "Str.replace(part, \"a\", \"a\")",
+        "f\"{Str.slice(text, 0, i - 1)}{Str.slice(text, i - 1, i)}\"",
+    ] {
+        runs(
+            &format!(
+                "fn main() -> u64 {{
+                     let text = \"abcdefghijklmnopqrstuvwxyz\"; let mut good = 0;
+                     for i in 1..27 {{
+                         let part = Str.slice(text, 0, i); let padded = f\" {{part}} \";
+                         arena {{
+                             let a = {made}; let b = Str.concat(\"1234567\", \"8\");
+                             if Str.eq(a, part) && Str.eq(b, \"12345678\") {{ good = good + 1; }}
+                         }}
+                     }}
+                     good
+                 }}"
+            ),
+            "26",
+        );
+    }
+}
+
 #[test]
 fn a_method_of_a_field_takes_every_kind_of_argument() {
     for (body, value) in [

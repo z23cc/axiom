@@ -143,19 +143,94 @@ fn a_deep_recursion_does_not_need_a_deep_stack() {
 
 #[test]
 fn a_task_recurses_as_deep_as_the_main_program() {
-    // With so many tasks, some of them run in a thread of the pool.
-    let source = format!(
-        "{REC}
-         fn main() -> u64 {{
-             let b = Channel<u64>.new();
-             for i in 0..40 {{ spawn {{ b.send(rec(9000 + i)); }} }}
+    // With so many tasks, some of them run in another thread.
+    for (body, value) in [
+        (
+            "for i in 0..40 { spawn { b.send(rec(20000 + i)); } }
              Task.join_all();
-             let mut s: u64 = 0; for _i in 0..40 {{ s = s + b.recv(); }}
-             s
-         }}"
+             let mut s: u64 = 0; for _i in 0..40 { s = s + b.recv(); }
+             s",
+            "800780",
+        ),
+        (
+            "par_for i in 0..4096 { b.send(rec(20000 + i)); }
+             let mut s: u64 = 0; for _i in 0..4096 { s = s + b.recv(); }
+             s",
+            "90306560",
+        ),
+        // The thread of a task takes part in the loop that the task starts.
+        (
+            "let c = Channel<u64>.new();
+             for k in 0..12 { spawn { c.send(spread(b, k)); } }
+             Task.join_all();
+             let mut s: u64 = 0; for _i in 0..12 { s = s + c.recv(); }
+             s * 100000 + b.len()",
+            "481523449152",
+        ),
+    ] {
+        // The interpreter stops before that, because the steps of a program are limited.
+        runs(
+            &format!(
+                "{REC}
+                 fn spread(b: Channel<u64>, k: u64) -> u64 {{
+                     let v = [k, k + 1, k + 2]; let x = k * 7 + 1; let y = k * 11 + 2;
+                     par_for i in 0..4096 {{ b.send(rec(50)); }}
+                     x * 10000 + y * 100 + v.sum()
+                 }}
+                 fn main() -> u64 {{ let b = Channel<u64>.new(); {body} }}"
+            ),
+            &ENGINES[1..],
+            value,
+        );
+    }
+}
+
+#[test]
+fn join_all_waits_for_the_tasks_after_a_parallel_loop() {
+    runs(
+        "module m
+         fn work(n: u64) -> u64 { let mut s: u64 = 0; for i in 0..n { s = (s * 31 + i) % 1000003; } s }
+         fn main() -> u64 {
+             let b = Channel<u64>.new(); let c = Channel<u64>.new();
+             for k in 0..8 { spawn { c.send(work(3000000 + k)); } }
+             par_for i in 0..4096 { b.send(i); }
+             Task.join_all();
+             c.len() * 10000 + b.len()
+         }",
+        // The interpreter stops before that, because the steps of a program are limited.
+        &ENGINES[1..],
+        "84096",
     );
-    // The interpreter stops before that, because the steps of a program are limited.
-    runs(&source, &ENGINES[1..], "360780");
+}
+
+/// On Linux, a thread that waits for the tasks runs some of them itself.
+#[test]
+fn a_task_does_not_use_the_arena_of_the_thread_that_waits() {
+    for (wait, junk) in [
+        // The functions can make their containers in an arena, because they are called in a loop.
+        ("n = n + finish();", "n = n + fill();"),
+        ("arena { Task.join_all(); }", "arena { n = n + fill(); }"),
+    ] {
+        runs(
+            &format!(
+                "module m
+                 fn wait() -> u64 {{ Task.join_all(); 0 }}
+                 fn finish() -> u64 {{ let v = [1, 2]; wait() + v.len() }}
+                 fn fill() -> u64 {{ let v = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]; v.len() }}
+                 fn main() -> u64 {{
+                     let c: Channel<Vec> = Channel.new(); let mut n = 0;
+                     for r in 0..5 {{
+                         for i in 0..100 {{ spawn {{ c.send([i, i + 1, i + 2]); }} }}
+                         {wait} {junk}
+                     }}
+                     let mut s = 0; for i in 0..500 {{ let v: Vec = c.recv(); s = s + v.sum(); }}
+                     s
+                 }}"
+            ),
+            ENGINES,
+            "75750",
+        );
+    }
 }
 
 #[test]
