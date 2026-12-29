@@ -2729,99 +2729,7 @@ void* axiom_gguf_open(const char* path) {
     return g;
 }
 
-// === v2.0 BPE / Longest-Match Vocab `Tokenizer` ===
-typedef struct {
-    char** vocab;
-    uint64_t count;
-    uint64_t cap;
-} AxTokenizer;
-
-void* axiom_tokenizer_new(void) {
-    AxTokenizer* tk = (AxTokenizer*)calloc(1, sizeof(AxTokenizer));
-    if (!tk) return NULL;
-    tk->cap = 64;
-    tk->vocab = (char**)calloc(tk->cap, sizeof(char*));
-    ax_mem_track_alloc();
-    return tk;
-}
-
-void axiom_tokenizer_drop(void* tp) {
-    AxTokenizer* tk = (AxTokenizer*)tp;
-    if (!tk) return;
-    for (uint64_t i = 0; i < tk->count; i++) free(tk->vocab[i]);
-    free(tk->vocab);
-    free(tk);
-    ax_mem_track_free();
-}
-
-uint64_t axiom_tokenizer_add_token(void* tp, const char* piece) {
-    AxTokenizer* tk = (AxTokenizer*)tp;
-    if (!tk || !piece) return 0;
-    if (tk->count == tk->cap) {
-        tk->cap *= 2;
-        tk->vocab = (char**)realloc(tk->vocab, tk->cap * sizeof(char*));
-    }
-    uint64_t id = tk->count++;
-    tk->vocab[id] = ax_strdup(piece);
-    return id;
-}
-
-uint64_t axiom_tokenizer_vocab_size(void* tp) {
-    AxTokenizer* tk = (AxTokenizer*)tp;
-    return tk ? tk->count : 0;
-}
-
-void* axiom_tokenizer_encode(void* tp, const char* text) {
-    AxTokenizer* tk = (AxTokenizer*)tp;
-    void* ids = axiom_vec_new();
-    if (!tk || !text) return ids;
-    size_t len = strlen(text);
-    size_t pos = 0;
-    while (pos < len) {
-        size_t best_len = 0;
-        uint64_t best_id = 0;
-        for (uint64_t i = 0; i < tk->count; i++) {
-            const char* p = tk->vocab[i];
-            if (!p) continue;
-            size_t pl = strlen(p);
-            if (pl > best_len && pos + pl <= len && memcmp(text + pos, p, pl) == 0) {
-                best_len = pl;
-                best_id = i;
-            }
-        }
-        if (best_len > 0) {
-            axiom_vec_push(ids, best_id);
-            pos += best_len;
-        } else {
-            pos++;
-        }
-    }
-    return ids;
-}
-
-const char* axiom_tokenizer_decode(void* tp, void* ids_vp) {
-    AxTokenizer* tk = (AxTokenizer*)tp;
-    AxVec* ids = (AxVec*)ids_vp;
-    if (!tk || !ids || ids->len == 0) return "";
-    size_t total = 0;
-    for (uint64_t i = 0; i < ids->len; i++) {
-        uint64_t id = ids->data[i];
-        if (id < tk->count && tk->vocab[id]) total += strlen(tk->vocab[id]);
-    }
-    char* out = (char*)malloc(total + 1);
-    if (!out) return "";
-    size_t off = 0;
-    for (uint64_t i = 0; i < ids->len; i++) {
-        uint64_t id = ids->data[i];
-        if (id < tk->count && tk->vocab[id]) {
-            size_t pl = strlen(tk->vocab[id]);
-            memcpy(out + off, tk->vocab[id], pl);
-            off += pl;
-        }
-    }
-    out[off] = '\0';
-    return out;
-}
+// Tokenizer is now implemented in 100% pure Axiom (`src/stdlib/std_tokenizer.ax`).
 
 // === v1.8 Native GGUF v3 Binary Model Save/Load & Autoregressive KvCache ===
 uint64_t axiom_tensor_save_gguf(void* tp, const char* path) {
@@ -3600,12 +3508,164 @@ const char* axiom_str_replace(const char* s, const char* from, const char* to) {
     return out;
 }
 
-uint64_t axiom_time_now_ns(void) {
+// ============================================================================
+// Virtualizable OS Hardware Abstraction Layer (HAL) — Real OS + Deterministic DST
+// ============================================================================
+
+static pthread_mutex_t g_ax_hal_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_ax_real_clock = 1700000001ULL;
+static uint64_t g_ax_real_rng = 0x9E3779B97F4A7C15ULL;
+
+static uint64_t ax_xorshift64star_step(uint64_t* state) {
+    uint64_t x = *state;
+    if (x == 0) x = 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+static uint64_t ax_real_now_us(void* ctx) {
+    (void)ctx;
+    return ax_platform_timer_us();
+}
+
+static uint64_t ax_real_now_ns(void* ctx) {
+    (void)ctx;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static uint64_t ax_real_clock_now(void* ctx) {
+    (void)ctx;
+    return __atomic_add_fetch(&g_ax_real_clock, 1ULL, __ATOMIC_RELAXED);
+}
+
+static uint64_t ax_real_rand_u64(void* ctx) {
+    (void)ctx;
+    pthread_mutex_lock(&g_ax_hal_mu);
+    uint64_t out = ax_xorshift64star_step(&g_ax_real_rng);
+    pthread_mutex_unlock(&g_ax_hal_mu);
+    return out;
+}
+
+typedef struct {
+    uint64_t rng;
+    uint64_t clock;
+    uint64_t time_ns;
+} AxVirtualHalState;
+
+static AxVirtualHalState g_ax_virt_state = {
+    0x9E3779B97F4A7C15ULL,
+    1700000000ULL,
+    1700000000000000000ULL,
+};
+
+static uint64_t ax_virt_now_ns(void* ctx) {
+    AxVirtualHalState* st = (AxVirtualHalState*)ctx;
+    pthread_mutex_lock(&g_ax_hal_mu);
+    st->time_ns += 1000ULL;
+    uint64_t out = st->time_ns;
+    pthread_mutex_unlock(&g_ax_hal_mu);
+    return out;
+}
+
+static uint64_t ax_virt_now_us(void* ctx) {
+    return ax_virt_now_ns(ctx) / 1000ULL;
+}
+
+static uint64_t ax_virt_clock_now(void* ctx) {
+    AxVirtualHalState* st = (AxVirtualHalState*)ctx;
+    pthread_mutex_lock(&g_ax_hal_mu);
+    st->clock += 1ULL;
+    uint64_t out = st->clock;
+    pthread_mutex_unlock(&g_ax_hal_mu);
+    return out;
+}
+
+static uint64_t ax_virt_rand_u64(void* ctx) {
+    AxVirtualHalState* st = (AxVirtualHalState*)ctx;
+    pthread_mutex_lock(&g_ax_hal_mu);
+    uint64_t out = ax_xorshift64star_step(&st->rng);
+    pthread_mutex_unlock(&g_ax_hal_mu);
+    return out;
+}
+
+static const AxHal g_ax_real_hal = {
+    ax_real_now_us,
+    ax_real_now_ns,
+    ax_real_clock_now,
+    ax_real_rand_u64,
+    NULL,
+};
+
+static const AxHal g_ax_virt_hal = {
+    ax_virt_now_us,
+    ax_virt_now_ns,
+    ax_virt_clock_now,
+    ax_virt_rand_u64,
+    &g_ax_virt_state,
+};
+
+static const AxHal* g_ax_hal = &g_ax_real_hal;
+
+void axiom_hal_set_virtual(uint64_t seed) {
+    pthread_mutex_lock(&g_ax_hal_mu);
+    g_ax_virt_state.rng = (seed == 0) ? 0x9E3779B97F4A7C15ULL : seed;
+    uint64_t base_sec = 1700000000ULL + (seed % 100000ULL);
+    g_ax_virt_state.clock = base_sec;
+    g_ax_virt_state.time_ns = base_sec * 1000000000ULL;
+    __atomic_store_n(&g_ax_hal, &g_ax_virt_hal, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_ax_hal_mu);
+}
+
+void axiom_hal_advance_us(uint64_t delta_us) {
+    pthread_mutex_lock(&g_ax_hal_mu);
+    g_ax_virt_state.time_ns += delta_us * 1000ULL;
+    pthread_mutex_unlock(&g_ax_hal_mu);
+}
+
+void axiom_hal_reset_real(void) {
+    pthread_mutex_lock(&g_ax_hal_mu);
+    __atomic_store_n(&g_ax_hal, &g_ax_real_hal, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_ax_hal_mu);
+}
+
+uint64_t axiom_hal_is_virtual(void) {
+    return (__atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE) == &g_ax_virt_hal) ? 1ULL : 0ULL;
+}
+
+__attribute__((constructor))
+static void ax_hal_init_from_env(void) {
+    const char* s = getenv("AXIOM_SEED");
+    if (s && s[0] != '\0') {
+        uint64_t seed = (uint64_t)strtoull(s, NULL, 0);
+        axiom_hal_set_virtual(seed);
+    }
+}
+
+uint64_t axiom_timer_us(void) {
+    const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
+    return hal->now_us(hal->ctx);
+}
+
+uint64_t axiom_time_now_ns(void) {
+    const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
+    return hal->now_ns(hal->ctx);
+}
+
 uint64_t axiom_time_now_ms(void) {
     return axiom_time_now_ns() / 1000000ULL;
+}
+
+uint64_t axiom_clock_now(void) {
+    const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
+    return hal->clock_now(hal->ctx);
+}
+
+uint64_t axiom_rand_next_u64(void) {
+    const AxHal* hal = __atomic_load_n(&g_ax_hal, __ATOMIC_ACQUIRE);
+    return hal->rand_u64(hal->ctx);
 }

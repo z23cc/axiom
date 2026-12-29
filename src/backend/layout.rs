@@ -234,6 +234,94 @@ pub(crate) struct FullSsaSlotStats {
     pub dead_slots_elided: usize,
 }
 
+/// Callee-saved intra-block write-through register cache shared by ARM64 (`X19..X24`)
+/// and x86_64 (`RBX, R12..R15`) Full-SSA code generators.
+///
+/// Because every store writes through to the frame slot AND invalidates any cached entry
+/// sharing the same colored `neg_off`, coherence across slot coloring, calls, and block
+/// boundaries is preserved while eliminating intra-block reload traffic.
+#[derive(Debug, Clone)]
+pub(crate) struct FullSsaRegCache {
+    regs: Vec<u32>,
+    slots: Vec<Option<(crate::opt::ssa::ValueId, usize, usize, u64)>>,
+    tick: u64,
+    pub hits: usize,
+}
+
+impl FullSsaRegCache {
+    pub(crate) fn new(regs: &[u32]) -> Self {
+        Self {
+            regs: regs.to_vec(),
+            slots: vec![None; regs.len()],
+            tick: 0,
+            hits: 0,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.slots.fill(None);
+    }
+
+    pub(crate) fn invalidate_off(&mut self, neg_off: usize) {
+        for s in &mut self.slots {
+            if let Some((_, _, off, _)) = *s {
+                if off == neg_off {
+                    *s = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn lookup(&mut self, vid: crate::opt::ssa::ValueId, word: usize) -> Option<u32> {
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if let Some((v, w, _, lru)) = s {
+                if *v == vid && *w == word {
+                    self.tick += 1;
+                    *lru = self.tick;
+                    self.hits += 1;
+                    return Some(self.regs[i]);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        vid: crate::opt::ssa::ValueId,
+        word: usize,
+        neg_off: usize,
+    ) -> Option<u32> {
+        if self.regs.is_empty() {
+            return None;
+        }
+        self.tick += 1;
+        let mut reuse_idx = None;
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if let Some((v, w, off, _)) = *s {
+                if (v == vid && w == word) || off == neg_off {
+                    *s = None;
+                    if reuse_idx.is_none() {
+                        reuse_idx = Some(i);
+                    }
+                }
+            }
+        }
+        let target = reuse_idx
+            .or_else(|| self.slots.iter().position(|s| s.is_none()))
+            .unwrap_or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.map(|e| e.3).unwrap_or(0))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            });
+        self.slots[target] = Some((vid, word, neg_off, self.tick));
+        Some(self.regs[target])
+    }
+}
+
 /// Assign stack offsets for all remaining 1-word non-dedicated `SsaInst` values using exact
 /// backward CFG liveness:
 ///   1. Dead 1-word values get no stack slot (`dead_slots_elided`).
@@ -491,6 +579,7 @@ fn compute(x: u64, y: u64) -> u64 {
     let t8 = t7 * 9;
     t8 + 1
 }
+fn main() -> u64 { compute(10, 20) }
 "#;
         let m = parse_module(src).unwrap();
         let lowering = SsaLowering::new(&m);
@@ -545,6 +634,28 @@ fn compute(x: u64, y: u64) -> u64 {
             frame_bytes <= 128,
             "expected compact frame <= 128 bytes after slot coloring, got {} bytes",
             frame_bytes
+        );
+
+        // Verify FullSsaRegCache LRU hit tracking & colored-slot offset invalidation.
+        let mut rc = FullSsaRegCache::new(&[19, 20]);
+        let r0 = rc.insert(1, 0, 64).unwrap();
+        let r1 = rc.insert(2, 0, 72).unwrap();
+        assert_ne!(r0, r1);
+        assert_eq!(rc.lookup(1, 0), Some(r0));
+        // Writing a new ValueId to the SAME colored offset (64) must invalidate (1, 0)!
+        let _ = rc.insert(3, 0, 64);
+        assert_eq!(rc.lookup(1, 0), None);
+        assert!(rc.lookup(3, 0).is_some());
+        assert_eq!(rc.hits, 2);
+
+        // Verify live ARM64 & x86_64 Full-SSA register cache eliminates loads on struct code.
+        let a64 = crate::codegen_arm64::compile_to_arm64_jit_words(&m).unwrap();
+        let x64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).unwrap();
+        assert!(
+            a64.regalloc_reused_regs >= 5 && x64.regalloc_reused_regs >= 5,
+            "expected intra-block Full-SSA register cache hits: arm64={} x86_64={}",
+            a64.regalloc_reused_regs,
+            x64.regalloc_reused_regs
         );
     }
 }

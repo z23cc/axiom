@@ -6,7 +6,9 @@ use crate::cluster_sim::{
     render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
 };
 use crate::codegen_arm64::compile_to_arm64_fast;
-use crate::codegen_llvm::{compile_to_native, link_llvm_ir_with_runtime};
+use crate::codegen_llvm::{
+    compile_to_native, compile_to_native_with_debug, link_llvm_ir_with_runtime,
+};
 use crate::codegen_wasm::emit_wasm_module;
 use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native};
 use crate::compare_bench;
@@ -721,11 +723,11 @@ pub fn run() {
                 match compile_to_x86_64_fast(&ws.merged, &out_bin) {
                     Ok(res) => {
                         if embed_debug {
-                            let dmap = crate::ai::debug_map::build_debug_map(
+                            let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
                                 &ws.merged,
                                 &path.display().to_string(),
                                 "x86_64",
-                                res.code_bytes,
+                                &res.fn_pc_ranges,
                             );
                             let _ = crate::ai::debug_map::embed_debug_map_in_binary(
                                 &res.bin_path,
@@ -771,11 +773,11 @@ pub fn run() {
                 match compile_to_arm64_fast(&ws.merged, &out_bin) {
                     Ok(res) => {
                         if embed_debug {
-                            let dmap = crate::ai::debug_map::build_debug_map(
+                            let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
                                 &ws.merged,
                                 &path.display().to_string(),
                                 "arm64",
-                                res.insn_count * 4,
+                                &res.fn_pc_ranges,
                             );
                             let _ = crate::ai::debug_map::embed_debug_map_in_binary(
                                 &res.bin_path,
@@ -860,14 +862,22 @@ pub fn run() {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
             let emit_ll = args.iter().any(|a| a == "--emit-llvm");
+            let embed_debug = args.iter().any(|a| a == "--debug");
             let run_after = args.iter().any(|a| a == "--run");
 
-            match compile_to_native(&ws.merged, &proven, &out_bin, emit_ll) {
+            match compile_to_native_with_debug(
+                &ws.merged,
+                &proven,
+                &out_bin,
+                emit_ll,
+                embed_debug.then_some(path),
+            ) {
                 Ok(res) => {
                     println!(
-                        "✓ Built native ARM64 binary `{}` in {} ms",
+                        "✓ Built native ARM64 binary `{}` in {} ms{}",
                         res.bin_path.display(),
-                        res.compile_ms
+                        res.compile_ms,
+                        if embed_debug { " (DWARF -g)" } else { "" }
                     );
                     println!(
                         "  SoA Columnar Tables: [{}] | Proof-Guided Opt: {} overflow checks ELIDED (`nuw`), {} runtime-guarded",
@@ -1129,9 +1139,8 @@ pub fn run() {
         "run" => {
             let jit_flag = args.iter().any(|a| a == "--jit");
             let fn_name = flag_val(&args, "--fn").unwrap_or_else(|| "main".into());
-            let seed = flag_val(&args, "--seed")
-                .map(|s| parse_seed(&s))
-                .unwrap_or(0xA10_0000_0001);
+            let explicit_seed = flag_val(&args, "--seed").map(|s| parse_seed(&s));
+            let seed = explicit_seed.unwrap_or(0xA10_0000_0001);
             let db_opt = flag_val(&args, "--db").map(PathBuf::from);
             let ws = load_workspace(path).unwrap_or_else(|e| {
                 eprintln!("error: {}", e);
@@ -1156,16 +1165,22 @@ pub fn run() {
                 process::exit(1);
             }
             if jit_flag {
+                let _virtual_hal =
+                    explicit_seed.map(crate::backend::jit_rt::VirtualHalGuard::enter);
                 match jit_run_native(&ws.merged) {
                     Ok(res) => {
+                        let seed_tag = explicit_seed
+                            .map(|s| format!(" | virtual-hal=0x{s:016x}"))
+                            .unwrap_or_default();
                         println!(
-                            "⚡ [Axiom Native Zero-Disk JIT | compile={:.3} ms | exec={:.3} µs | total={:.3} ms | insns={} | simd-loops={} | fn-cache hits={}] => {}",
+                            "⚡ [Axiom Native Zero-Disk JIT | compile={:.3} ms | exec={:.3} µs | total={:.3} ms | insns={} | simd-loops={} | fn-cache hits={}{}] => {}",
                             res.compile_us as f64 / 1000.0,
                             res.exec_ns as f64 / 1000.0,
                             res.total_us as f64 / 1000.0,
                             res.insn_count,
                             res.simd_loops_vectorized,
                             res.fn_cache_hits,
+                            seed_tag,
                             res.value.display()
                         );
                     }

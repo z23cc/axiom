@@ -1,0 +1,128 @@
+module std_bytes
+
+// Pure-Axiom owned byte buffer (zero C FFI, automatic recursive drop glue!).
+pub struct Bytes {
+    priv data: Vec,
+}
+
+fn __bytes_push(mut v: Vec, b: u64) -> unit {
+    v.push(b & 255);
+}
+
+fn __bytes_get(v: Vec, i: u64) -> u64 {
+    v.get(i)
+}
+
+fn __bytes_set(mut v: Vec, i: u64, b: u64) -> unit {
+    v.set(i, b & 255);
+}
+
+fn __bytes_len(v: Vec) -> u64 {
+    v.len()
+}
+
+fn __bytes_slice(v: Vec, start: u64, end: u64) -> Vec {
+    let n: u64 = v.len();
+    let hi: u64 = if end < n { end } else { n };
+    let mut out = Vec.new();
+    let mut i: u64 = start;
+    while i < hi {
+        out.push(v.get(i));
+        i = i + 1;
+    }
+    out
+}
+
+fn __bytes_eq(a: Vec, b: Vec) -> bool {
+    let n: u64 = a.len();
+    if n != b.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < n {
+        if a.get(i) != b.get(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn __bytes_starts_with(a: Vec, p: Vec) -> bool {
+    let pn: u64 = p.len();
+    if pn > a.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < pn {
+        if a.get(i) != p.get(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn __bytes_find_byte(v: Vec, target: u64, from: u64) -> i64 {
+    let n: u64 = v.len();
+    let want: u64 = target & 255;
+    let mut i: u64 = from;
+    while i < n {
+        if v.get(i) == want {
+            return i;
+        }
+        i = i + 1;
+    }
+    -1
+}
+
+impl Bytes {
+    pub fn new() -> Bytes {
+        Bytes { data: Vec.new() }
+    }
+
+    pub fn from_str(s: str) -> Bytes {
+        let mut out = Vec.new();
+        let n: u64 = Str.len(s);
+        let mut i: u64 = 0;
+        while i < n {
+            out.push(Str.byte_at(s, i));
+            i = i + 1;
+        }
+        Bytes { data: out }
+    }
+
+    pub fn push(mut self, b: u64) -> unit {
+        __bytes_push(mut self.data, b);
+    }
+
+    pub fn get(self, i: u64) -> u64 {
+        __bytes_get(self.data, i)
+    }
+
+    pub fn set(mut self, i: u64, b: u64) -> unit {
+        __bytes_set(mut self.data, i, b);
+    }
+
+    pub fn len(self) -> u64 {
+        __bytes_len(self.data)
+    }
+
+    pub fn slice(self, start: u64, end: u64) -> Bytes {
+        Bytes {
+            data: __bytes_slice(self.data, start, end),
+        }
+    }
+
+    pub fn eq(self, other: Bytes) -> bool {
+        __bytes_eq(self.data, other.data)
+    }
+
+    pub fn starts_with(self, prefix: Bytes) -> bool {
+        __bytes_starts_with(self.data, prefix.data)
+    }
+
+    pub fn find_byte(self, target: u64, from: u64) -> i64 {
+        __bytes_find_byte(self.data, target, from)
+    }
+}

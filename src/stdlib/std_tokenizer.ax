@@ -1,36 +1,85 @@
 module std_tokenizer
 
-priv extern fn axiom_tokenizer_new() -> Ptr uses {};
-priv extern fn axiom_tokenizer_drop(tk: Ptr) -> unit uses {};
-priv extern fn axiom_tokenizer_add_token(tk: Ptr, piece: str) -> u64 uses {};
-priv extern fn axiom_tokenizer_vocab_size(tk: Ptr) -> u64 uses {};
-priv extern fn axiom_tokenizer_encode(tk: Ptr, text: str) -> Vec uses {};
-priv extern fn axiom_tokenizer_decode(tk: Ptr, ids: Vec) -> str uses {};
-
+// Pure-Axiom longest-match vocabulary tokenizer (zero C FFI, automatic recursive drop glue!).
 pub struct Tokenizer {
-    priv raw: Ptr,
+    priv vocab: Vec<str>,
 }
 
-impl Drop for Tokenizer {
-    fn drop(self) {
-        axiom_tokenizer_drop(self.raw);
+fn __tok_len(v: Vec<str>) -> u64 {
+    v.len()
+}
+
+fn __tok_push(mut v: Vec<str>, piece: str) -> u64 {
+    let id: u64 = v.len();
+    v.push(piece);
+    id
+}
+
+fn __tok_encode(v: Vec<str>, text: str) -> Vec {
+    let vlen: u64 = v.len();
+    let tlen: u64 = Str.len(text);
+    let mut ids = Vec.new();
+    let mut pos: u64 = 0;
+    while pos < tlen {
+        let mut best_len: u64 = 0;
+        let mut best_id: u64 = 0;
+        let mut i: u64 = 0;
+        while i < vlen {
+            let piece: str = v.get(i);
+            let plen: u64 = Str.len(piece);
+            if plen > best_len && pos + plen <= tlen {
+                let seg: str = Str.slice(text, pos, pos + plen);
+                if Str.eq(seg, piece) {
+                    best_len = plen;
+                    best_id = i;
+                }
+            }
+            i = i + 1;
+        }
+        if best_len > 0 {
+            ids.push(best_id);
+            pos = pos + best_len;
+        } else {
+            pos = pos + 1;
+        }
     }
+    ids
+}
+
+fn __tok_decode(v: Vec<str>, ids: Vec) -> str {
+    let vlen: u64 = v.len();
+    let n: u64 = ids.len();
+    let mut out: str = "";
+    let mut i: u64 = 0;
+    while i < n {
+        let id: u64 = ids.get(i);
+        if id < vlen {
+            let piece: str = v.get(id);
+            out = Str.concat(out, piece);
+        }
+        i = i + 1;
+    }
+    out
 }
 
 impl Tokenizer {
     pub fn new() -> Tokenizer {
-        Tokenizer { raw: sanitize(axiom_tokenizer_new()) }
+        Tokenizer { vocab: Vec.new_str() }
     }
-    pub fn add_token(self, piece: str) -> u64 {
-        sanitize(axiom_tokenizer_add_token(self.raw, piece))
+
+    pub fn add_token(mut self, piece: str) -> u64 {
+        __tok_push(mut self.vocab, piece)
     }
+
     pub fn vocab_size(self) -> u64 {
-        sanitize(axiom_tokenizer_vocab_size(self.raw))
+        __tok_len(self.vocab)
     }
+
     pub fn encode(self, text: str) -> Vec {
-        sanitize(axiom_tokenizer_encode(self.raw, text))
+        __tok_encode(self.vocab, text)
     }
+
     pub fn decode(self, ids: Vec) -> str {
-        sanitize(axiom_tokenizer_decode(self.raw, ids))
+        __tok_decode(self.vocab, ids)
     }
 }

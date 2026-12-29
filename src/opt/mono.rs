@@ -837,16 +837,20 @@ fn lower_ergo_block(
 // ============================================================================
 
 fn monomorphize_traits_and_impls(m: &mut Module, stats: &mut MonoStats) {
-    let mut impl_methods: BTreeMap<(String, String), (String, bool)> = BTreeMap::new(); // (target_ty, method) -> (mangled fn, has_self)
+    let mut impl_methods: BTreeMap<(String, String), (String, Option<ParamMode>)> = BTreeMap::new(); // (target_ty, method) -> (mangled fn, self mode)
     let mut generated_fns: Vec<FnDef> = Vec::new();
     for item in &m.items {
         if let Item::Impl(im) = item {
             for mf in &im.methods {
                 let mangled = format!("{}__{}", im.target_ty, mf.name);
-                let has_self = mf.params.first().is_some_and(|p| p.name == "self");
+                let self_mode = mf
+                    .params
+                    .first()
+                    .filter(|p| p.name == "self")
+                    .map(|p| p.mode);
                 impl_methods.insert(
                     (im.target_ty.clone(), mf.name.clone()),
-                    (mangled.clone(), has_self),
+                    (mangled.clone(), self_mode),
                 );
                 let mut cloned = mf.clone();
                 cloned.name = mangled;
@@ -948,7 +952,7 @@ fn unwrap_named_ty(ty: &TypeExpr) -> Option<String> {
 fn infer_named_ty(
     e: &Expr,
     var_tys: &BTreeMap<String, String>,
-    impl_methods: &BTreeMap<(String, String), (String, bool)>,
+    impl_methods: &BTreeMap<(String, String), (String, Option<ParamMode>)>,
     fn_ret_types: &BTreeMap<String, TypeExpr>,
     struct_fields: &BTreeMap<String, BTreeMap<String, TypeExpr>>,
 ) -> Option<String> {
@@ -999,7 +1003,7 @@ fn infer_named_ty(
                     }
                 }
             }
-            if let Some((mangled, false)) = impl_methods.get(&(receiver.clone(), method.clone())) {
+            if let Some((mangled, None)) = impl_methods.get(&(receiver.clone(), method.clone())) {
                 if let Some(rt) = fn_ret_types.get(mangled).and_then(unwrap_named_ty) {
                     return Some(rt);
                 }
@@ -1068,7 +1072,7 @@ fn infer_named_ty(
 fn rewrite_trait_calls_block(
     blk: &mut Block,
     var_tys: &mut BTreeMap<String, String>,
-    impl_methods: &BTreeMap<(String, String), (String, bool)>,
+    impl_methods: &BTreeMap<(String, String), (String, Option<ParamMode>)>,
     fn_ret_types: &BTreeMap<String, TypeExpr>,
     struct_fields: &BTreeMap<String, BTreeMap<String, TypeExpr>>,
 ) {
@@ -1211,7 +1215,7 @@ fn rewrite_trait_calls_block(
 fn rewrite_trait_calls_expr(
     expr: &mut Expr,
     var_tys: &BTreeMap<String, String>,
-    impl_methods: &BTreeMap<(String, String), (String, bool)>,
+    impl_methods: &BTreeMap<(String, String), (String, Option<ParamMode>)>,
     fn_ret_types: &BTreeMap<String, TypeExpr>,
     struct_fields: &BTreeMap<String, BTreeMap<String, TypeExpr>>,
 ) {
@@ -1232,14 +1236,15 @@ fn rewrite_trait_calls_expr(
                 );
             }
             if let Some(tname) = var_tys.get(receiver) {
-                if let Some((mangled, has_self)) =
+                if let Some((mangled, self_mode)) =
                     impl_methods.get(&(tname.clone(), method.clone()))
                 {
                     let s = *span;
-                    let mut new_args = Vec::with_capacity(args.len() + usize::from(*has_self));
-                    if *has_self {
+                    let mut new_args =
+                        Vec::with_capacity(args.len() + usize::from(self_mode.is_some()));
+                    if let Some(mode) = *self_mode {
                         new_args.push(CallArg {
-                            mode: ParamMode::Read,
+                            mode,
                             expr: Expr::Var(receiver.clone(), s),
                             span: s,
                         });
@@ -1253,7 +1258,7 @@ fn rewrite_trait_calls_expr(
                     return;
                 }
             }
-            if let Some((mangled, false)) = impl_methods.get(&(receiver.clone(), method.clone())) {
+            if let Some((mangled, None)) = impl_methods.get(&(receiver.clone(), method.clone())) {
                 let s = *span;
                 *expr = Expr::Call {
                     callee: mangled.clone(),

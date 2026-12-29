@@ -17,6 +17,26 @@ typedef void (*axiom_par_task_fn)(void* ctx);
 typedef uint64_t (*axiom_gpu_cpu_fallback_fn)(uint64_t, uint64_t);
 typedef uint64_t (*axiom_gpu_cpu_fallback2_fn)(uint64_t, uint64_t, uint64_t);
 
+// Virtualizable OS Hardware Abstraction Layer (HAL) for native Deterministic Simulation Testing (DST).
+typedef struct {
+    uint64_t (*now_us)(void* ctx);
+    uint64_t (*now_ns)(void* ctx);
+    uint64_t (*clock_now)(void* ctx);
+    uint64_t (*rand_u64)(void* ctx);
+    void* ctx;
+} AxHal;
+
+uint64_t ax_platform_timer_us(void);
+uint64_t axiom_timer_us(void);
+uint64_t axiom_time_now_ns(void);
+uint64_t axiom_time_now_ms(void);
+uint64_t axiom_clock_now(void);
+uint64_t axiom_rand_next_u64(void);
+void axiom_hal_set_virtual(uint64_t seed);
+void axiom_hal_advance_us(uint64_t delta_us);
+void axiom_hal_reset_real(void);
+uint64_t axiom_hal_is_virtual(void);
+
 uint64_t axiom_parallel_sum_u64(const uint64_t* col, uint64_t len);
 const char* axiom_str_slice(const char* s, uint64_t start, uint64_t end);
 const char* ax_json_doc_borrow_str(void* dp, const char* key);

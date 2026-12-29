@@ -122,14 +122,6 @@ extern "C" {
     pub fn axiom_gguf_count(g: *mut c_void) -> u64;
     pub fn axiom_gguf_get_tensor(g: *mut c_void, name: *const i8) -> *mut c_void;
 
-    // BPE / Vocab Tokenizer (v2.0)
-    pub fn axiom_tokenizer_new() -> *mut c_void;
-    pub fn axiom_tokenizer_drop(tk: *mut c_void);
-    pub fn axiom_tokenizer_add_token(tk: *mut c_void, piece: *const i8) -> u64;
-    pub fn axiom_tokenizer_vocab_size(tk: *mut c_void) -> u64;
-    pub fn axiom_tokenizer_encode(tk: *mut c_void, text: *const i8) -> *mut c_void;
-    pub fn axiom_tokenizer_decode(tk: *mut c_void, ids: *mut c_void) -> *const i8;
-
     // Autoregressive KvCache
     pub fn axiom_kv_new(max_seq: u64, head_dim: u64) -> *mut c_void;
     pub fn axiom_kv_append(kv: *mut c_void, k: *mut c_void, v: *mut c_void);
@@ -170,12 +162,20 @@ extern "C" {
     pub fn axiom_str_concat(a: *const i8, b: *const i8) -> *const i8;
     pub fn axiom_str_to_u64(s: *const i8) -> u64;
     pub fn axiom_str_slice(s: *const i8, start: u64, end: u64) -> *const i8;
+    pub fn axiom_str_byte_at(s: *const i8, idx: u64) -> u64;
     pub fn axiom_str_trim(s: *const i8) -> *const i8;
     pub fn axiom_str_starts_with(s: *const i8, pfx: *const i8) -> u64;
     pub fn axiom_str_ends_with(s: *const i8, sfx: *const i8) -> u64;
     pub fn axiom_str_replace(s: *const i8, from: *const i8, to: *const i8) -> *const i8;
+    pub fn axiom_timer_us() -> u64;
     pub fn axiom_time_now_ms() -> u64;
     pub fn axiom_time_now_ns() -> u64;
+    pub fn axiom_clock_now() -> u64;
+    pub fn axiom_rand_next_u64() -> u64;
+    pub fn axiom_hal_set_virtual(seed: u64);
+    pub fn axiom_hal_advance_us(delta_us: u64);
+    pub fn axiom_hal_reset_real();
+    pub fn axiom_hal_is_virtual() -> u64;
     pub fn axiom_fs_read_text(path: *const i8) -> *const i8;
     pub fn axiom_fs_write_text(path: *const i8, content: *const i8) -> u64;
     pub fn axiom_json_get_u64(json: *const i8, key: *const i8) -> u64;
@@ -304,18 +304,6 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_gguf_open" => (axiom_gguf_open as *const () as usize as u64, false),
         "axiom_gguf_count" => (axiom_gguf_count as *const () as usize as u64, false),
         "axiom_gguf_get_tensor" => (axiom_gguf_get_tensor as *const () as usize as u64, false),
-        "axiom_tokenizer_new" => (axiom_tokenizer_new as *const () as usize as u64, false),
-        "axiom_tokenizer_drop" => (axiom_tokenizer_drop as *const () as usize as u64, false),
-        "axiom_tokenizer_add_token" => (
-            axiom_tokenizer_add_token as *const () as usize as u64,
-            false,
-        ),
-        "axiom_tokenizer_vocab_size" => (
-            axiom_tokenizer_vocab_size as *const () as usize as u64,
-            false,
-        ),
-        "axiom_tokenizer_encode" => (axiom_tokenizer_encode as *const () as usize as u64, false),
-        "axiom_tokenizer_decode" => (axiom_tokenizer_decode as *const () as usize as u64, false),
         "axiom_kv_new" => (axiom_kv_new as *const () as usize as u64, false),
         "axiom_kv_append" => (axiom_kv_append as *const () as usize as u64, false),
         "axiom_kv_len" => (axiom_kv_len as *const () as usize as u64, false),
@@ -348,12 +336,16 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_str_concat" => (axiom_str_concat as *const () as usize as u64, false),
         "axiom_str_to_u64" => (axiom_str_to_u64 as *const () as usize as u64, false),
         "axiom_str_slice" => (axiom_str_slice as *const () as usize as u64, false),
+        "axiom_str_byte_at" => (axiom_str_byte_at as *const () as usize as u64, false),
         "axiom_str_trim" => (axiom_str_trim as *const () as usize as u64, false),
         "axiom_str_starts_with" => (axiom_str_starts_with as *const () as usize as u64, false),
         "axiom_str_ends_with" => (axiom_str_ends_with as *const () as usize as u64, false),
         "axiom_str_replace" => (axiom_str_replace as *const () as usize as u64, false),
+        "axiom_timer_us" => (axiom_timer_us as *const () as usize as u64, false),
         "axiom_time_now_ms" => (axiom_time_now_ms as *const () as usize as u64, false),
         "axiom_time_now_ns" => (axiom_time_now_ns as *const () as usize as u64, false),
+        "axiom_clock_now" => (axiom_clock_now as *const () as usize as u64, false),
+        "axiom_rand_next_u64" => (axiom_rand_next_u64 as *const () as usize as u64, false),
         "axiom_fs_read_text" => (axiom_fs_read_text as *const () as usize as u64, false),
         "axiom_fs_write_text" => (axiom_fs_write_text as *const () as usize as u64, false),
         "axiom_json_get_u64" => (axiom_json_get_u64 as *const () as usize as u64, false),
@@ -371,4 +363,63 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         _ => return None,
     };
     Some(pair)
+}
+
+static VIRTUAL_HAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII guard enabling Axiom's deterministic virtual OS HAL (`AxHal`) for native JIT DST.
+/// Serializes process-global HAL reconfiguration and always restores the real OS HAL on drop.
+pub struct VirtualHalGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl VirtualHalGuard {
+    pub fn enter(seed: u64) -> Self {
+        let lock = VIRTUAL_HAL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe { axiom_hal_set_virtual(seed) };
+        Self { _lock: lock }
+    }
+
+    pub fn advance_us(&self, delta_us: u64) {
+        unsafe { axiom_hal_advance_us(delta_us) };
+    }
+}
+
+impl Drop for VirtualHalGuard {
+    fn drop(&mut self) {
+        unsafe { axiom_hal_reset_real() };
+    }
+}
+
+#[cfg(test)]
+mod hal_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_hal_deterministic_clock_time_and_rng_and_restores_real_on_drop() {
+        assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
+        let sample = |seed: u64| {
+            let guard = VirtualHalGuard::enter(seed);
+            assert_eq!(unsafe { axiom_hal_is_virtual() }, 1);
+            let t0 = unsafe { axiom_time_now_ns() };
+            guard.advance_us(500);
+            let t1 = unsafe { axiom_time_now_ns() };
+            assert_eq!(t1 - t0, 501_000);
+            let us = unsafe { axiom_timer_us() };
+            let c0 = unsafe { axiom_clock_now() };
+            let c1 = unsafe { axiom_clock_now() };
+            let r0 = unsafe { axiom_rand_next_u64() };
+            let r1 = unsafe { axiom_rand_next_u64() };
+            (t0, t1, us, c0, c1, r0, r1)
+        };
+        let a = sample(0x1234);
+        assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
+        let b = sample(0x1234);
+        let c = sample(0x5678);
+        assert_eq!(a, b);
+        assert_ne!(a.5, c.5);
+        assert_eq!(unsafe { axiom_hal_is_virtual() }, 0);
+    }
 }

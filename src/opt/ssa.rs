@@ -748,6 +748,10 @@ pub struct SsaModule {
 // PUBLIC ENTRY POINTS
 // ============================================================================
 
+pub(crate) fn inline_small_pure_fns_for_codegen(m: &mut Module) -> usize {
+    inline_small_pure_fns(m)
+}
+
 /// Lower a module to true SSA IR, run cross-function inlining + unified optimization pipeline
 /// (Inline -> Dominators -> Minimal SSA -> SCCP -> GVN -> LICM -> SSA Bounds Elision -> DCE -> Verify),
 /// and write back optimized functions cleanly so LLVM, ARM64 JIT, and x86_64 JIT all benefit!
@@ -857,6 +861,14 @@ impl<'a> SsaLowering<'a> {
         let ssa = build_ssa_fn(&f, &self.sigs)?;
         ssa.verify_ssa().ok()?;
         Some(ssa)
+    }
+
+    /// `promoted` plus the unified SSA middle-end optimization pipeline (SCCP, GVN, LICM,
+    /// SSA bounds elision, DCE) without target-specific if-conversion or CRC32 lowering.
+    pub(crate) fn promoted_optimized(&self, f: &FnDef) -> Option<SsaFn> {
+        let mut ssa_fn = self.promoted(f)?;
+        ssa_fn.run_pipeline();
+        ssa_fn.verify_ssa().is_ok().then_some(ssa_fn)
     }
 
     /// `promoted` plus the optimization pipeline both native emitters expect.

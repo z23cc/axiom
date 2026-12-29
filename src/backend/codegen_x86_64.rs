@@ -7,7 +7,7 @@
 use crate::ast::*;
 use crate::backend::layout::NativeTypeLayout;
 use crate::codegen_arm64::Arm64JitResult;
-use crate::egraph::{optimize_module, OptStats};
+use crate::egraph::{optimize_module_for_codegen, OptStats};
 use crate::mono::specialize_module;
 use crate::opt::ssa::{
     detect_ssa_simd_loops, BasicBlock, BlockId, SsaFn, SsaInst, SsaLowering, SsaOp, SsaSimdKind,
@@ -32,6 +32,8 @@ pub struct X86FastBuildResult {
     pub ssa_loops_unrolled: usize,
     pub ssa_spills_used: usize,
     pub ssa_f64_ops: usize,
+    /// Exact ELF64 virtual PC spans `(fn_name, pc_start, pc_end)` for `AXDBG01` debug maps.
+    pub fn_pc_ranges: Vec<(String, u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -117,6 +119,8 @@ struct X86Emitter {
     ssa_spills_used: usize,
     ssa_f64_ops: usize,
     par_counter: usize,
+    reg_cache: crate::backend::layout::FullSsaRegCache,
+    ssa_opt_stats: OptStats,
 }
 
 impl X86Emitter {
@@ -152,6 +156,8 @@ impl X86Emitter {
             ssa_spills_used: 0,
             ssa_f64_ops: 0,
             par_counter: 0,
+            reg_cache: crate::backend::layout::FullSsaRegCache::new(&[3, 12, 13, 14, 15]),
+            ssa_opt_stats: OptStats::default(),
         })
     }
 
@@ -276,7 +282,7 @@ impl X86Emitter {
         let mut val_offs: HashMap<ValueId, usize> = HashMap::new();
         let mut alloca_offs: HashMap<ValueId, usize> = HashMap::new();
         let mut const_strs: HashMap<ValueId, String> = HashMap::new();
-        let mut frame_bytes = 0usize;
+        let mut frame_bytes = 40usize; // RBX, R12..R15 saved at [RBP - 8..-40]
 
         let memo_key_off = if has_memo {
             frame_bytes += 8;
@@ -405,7 +411,35 @@ impl X86Emitter {
         self.emit_rbp_disp(rex, 0x8b, modrm, neg_off);
     }
 
+    /// Emit 64-bit register-to-register `MOV dst, src` (`reg_id` in `0..16`).
+    #[inline]
+    fn emit_mov_rr(&mut self, dst: u32, src: u32) {
+        if dst == src {
+            return;
+        }
+        let rex = 0x48 | (((dst >= 8) as u8) << 2) | ((src >= 8) as u8);
+        let modrm = 0xc0 | (((dst & 7) as u8) << 3) | ((src & 7) as u8);
+        self.emit(&[rex, 0x8b, modrm]);
+    }
+
+    fn emit_save_x86_callee_regs(&mut self) {
+        self.emit(&[0x48, 0x89, 0x5d, 0xf8]); // MOV [RBP - 8], RBX
+        self.emit(&[0x4c, 0x89, 0x65, 0xf0]); // MOV [RBP - 16], R12
+        self.emit(&[0x4c, 0x89, 0x6d, 0xe8]); // MOV [RBP - 24], R13
+        self.emit(&[0x4c, 0x89, 0x75, 0xe0]); // MOV [RBP - 32], R14
+        self.emit(&[0x4c, 0x89, 0x7d, 0xd8]); // MOV [RBP - 40], R15
+    }
+
+    fn emit_restore_x86_callee_regs(&mut self) {
+        self.emit(&[0x48, 0x8b, 0x5d, 0xf8]); // MOV RBX, [RBP - 8]
+        self.emit(&[0x4c, 0x8b, 0x65, 0xf0]); // MOV R12, [RBP - 16]
+        self.emit(&[0x4c, 0x8b, 0x6d, 0xe8]); // MOV R13, [RBP - 24]
+        self.emit(&[0x4c, 0x8b, 0x75, 0xe0]); // MOV R14, [RBP - 32]
+        self.emit(&[0x4c, 0x8b, 0x7d, 0xd8]); // MOV R15, [RBP - 40]
+    }
+
     fn emit_store_rbp_neg_argreg(&mut self, neg_off: usize, idx: usize) {
+        self.reg_cache.invalidate_off(neg_off);
         let (rex, modrm) = match idx {
             0 => (0x48, 0xbd),
             1 => (0x48, 0xb5),
@@ -431,6 +465,7 @@ impl X86Emitter {
     }
 
     fn emit_store_rbp_neg_retreg(&mut self, neg_off: usize, idx: usize) {
+        self.reg_cache.invalidate_off(neg_off);
         let (rex, modrm) = match idx {
             0 => (0x48, 0x85),
             1 => (0x48, 0x95),
@@ -443,7 +478,15 @@ impl X86Emitter {
 
     fn emit_load_val_word_rax(&mut self, layout: &X86FullSsaLayout, vid: ValueId, word: usize) {
         if let Some(&base) = layout.val_offs.get(&vid) {
-            self.emit_load_rbp_neg_rax(base - word * 8);
+            if let Some(cached) = self.reg_cache.lookup(vid, word) {
+                self.emit_mov_rr(0, cached);
+                return;
+            }
+            let neg_off = base - word * 8;
+            self.emit_load_rbp_neg_rax(neg_off);
+            if let Some(cache_reg) = self.reg_cache.insert(vid, word, neg_off) {
+                self.emit_mov_rr(cache_reg, 0);
+            }
         } else {
             self.emit_imm64_rax(0);
         }
@@ -451,7 +494,15 @@ impl X86Emitter {
 
     fn emit_load_val_word_rcx(&mut self, layout: &X86FullSsaLayout, vid: ValueId, word: usize) {
         if let Some(&base) = layout.val_offs.get(&vid) {
-            self.emit_load_rbp_neg_rcx(base - word * 8);
+            if let Some(cached) = self.reg_cache.lookup(vid, word) {
+                self.emit_mov_rr(1, cached);
+                return;
+            }
+            let neg_off = base - word * 8;
+            self.emit_load_rbp_neg_rcx(neg_off);
+            if let Some(cache_reg) = self.reg_cache.insert(vid, word, neg_off) {
+                self.emit_mov_rr(cache_reg, 1);
+            }
         } else {
             self.emit(&[0x31, 0xc9]); // XOR ECX, ECX
         }
@@ -459,7 +510,15 @@ impl X86Emitter {
 
     fn emit_load_val_word_r11(&mut self, layout: &X86FullSsaLayout, vid: ValueId, word: usize) {
         if let Some(&base) = layout.val_offs.get(&vid) {
-            self.emit_load_rbp_neg_r11(base - word * 8);
+            if let Some(cached) = self.reg_cache.lookup(vid, word) {
+                self.emit_mov_rr(11, cached);
+                return;
+            }
+            let neg_off = base - word * 8;
+            self.emit_load_rbp_neg_r11(neg_off);
+            if let Some(cache_reg) = self.reg_cache.insert(vid, word, neg_off) {
+                self.emit_mov_rr(cache_reg, 11);
+            }
         } else {
             self.emit(&[0x45, 0x31, 0xdb]); // XOR R11D, R11D
         }
@@ -467,11 +526,16 @@ impl X86Emitter {
 
     fn emit_store_val_word_rax(&mut self, layout: &X86FullSsaLayout, vid: ValueId, word: usize) {
         if let Some(&base) = layout.val_offs.get(&vid) {
-            self.emit_store_rbp_neg_rax(base - word * 8);
+            let neg_off = base - word * 8;
+            self.emit_store_rbp_neg_rax(neg_off);
+            if let Some(cache_reg) = self.reg_cache.insert(vid, word, neg_off) {
+                self.emit_mov_rr(cache_reg, 0);
+            }
         }
     }
 
     fn emit_epilogue(&mut self) {
+        self.emit_restore_x86_callee_regs();
         self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]); // MOV RSP, RBP; POP RBP; RET
     }
 
@@ -619,6 +683,7 @@ impl X86Emitter {
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
         if !f.memo && !ssa_is_self_recursive(&full_ssa) && !has_simd && extra_workers.is_empty() {
             if let Some(ssa_fn) = lowering.for_codegen(f) {
+                self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
                 if let Some(ssa_code) =
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_with_rt(
                         &ssa_fn,
@@ -680,15 +745,19 @@ impl X86Emitter {
         let skip_blocks: BTreeSet<BlockId> = simd_loops.values().map(|s| s.body_bb).collect();
         let layout = self.build_full_ssa_layout(ssa, memo_ptr.is_some(), !simd_loops.is_empty());
 
-        // Prologue: PUSH RBP; MOV RBP, RSP; SUB RSP, frame_bytes (16-byte aligned)
+        // Prologue: PUSH RBP; MOV RBP, RSP; SUB RSP, frame_bytes (16-byte aligned); save RBX, R12..R15
         self.emit(&[0x55, 0x48, 0x89, 0xe5]);
         if layout.frame_bytes > 0 {
             self.emit(&[0x48, 0x81, 0xec]);
             self.emit_u32(layout.frame_bytes as u32);
         }
+        self.emit_save_x86_callee_regs();
+        self.reg_cache.clear();
+        let hits_before = self.reg_cache.hits;
 
         // Store flattened parameter registers (RDI, RSI, RDX, RCX, R8, R9) into parameter slots
         let param_store_start = self.code.len();
+        self.reg_cache.clear();
         let mut arg_idx = 0usize;
         for (idx, (_, pty, pid)) in ssa.params.iter().enumerate() {
             let is_mut = ssa.param_modes.get(idx) == Some(&ParamMode::Mut);
@@ -742,6 +811,7 @@ impl X86Emitter {
 
         for bb in &ssa.blocks {
             block_starts[bb.id] = self.code.len();
+            self.reg_cache.clear();
             if skip_blocks.contains(&bb.id) {
                 continue;
             }
@@ -807,6 +877,7 @@ impl X86Emitter {
             self.patch_rel32(rel_pos, tgt);
         }
 
+        self.regalloc_reused_regs += self.reg_cache.hits.saturating_sub(hits_before);
         self.ssa_direct_fns += 1;
         Ok(())
     }
@@ -859,11 +930,13 @@ impl X86Emitter {
                     branch_patches.push((j_then, then_bb));
                 } else {
                     let j_to_else = self.emit_je_zero_placeholder();
+                    let saved_cache = self.reg_cache.clone();
                     self.emit_phi_moves(bb.id, then_bb, ssa, layout);
                     let j_then = self.emit_jmp_placeholder();
                     branch_patches.push((j_then, then_bb));
                     let else_tramp = self.code.len();
                     self.patch_rel32(j_to_else, else_tramp);
+                    self.reg_cache = saved_cache;
                     self.emit_phi_moves(bb.id, else_bb, ssa, layout);
                     let j_else = self.emit_jmp_placeholder();
                     branch_patches.push((j_else, else_bb));
@@ -1654,9 +1727,21 @@ impl X86Emitter {
                     self.emit(&[0x41, 0xff, 0xd3]);
                 }
             }
+            SsaOp::GlobalClockNow => {
+                self.emit_x86_c_runtime_call("axiom_clock_now", &[], layout, false, Some(false))?;
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
+            SsaOp::GlobalRandNext => {
+                self.emit_x86_c_runtime_call(
+                    "axiom_rand_next_u64",
+                    &[],
+                    layout,
+                    false,
+                    Some(false),
+                )?;
+                self.emit_store_val_word_rax(layout, inst.id, 0);
+            }
             SsaOp::TableOp(_)
-            | SsaOp::GlobalClockNow
-            | SsaOp::GlobalRandNext
             | SsaOp::GlobalAuditRecord
             | SsaOp::MethodCall { .. }
             | SsaOp::LoadVar(_)
@@ -2127,7 +2212,7 @@ pub fn compile_to_x86_64_fast(
     let t0 = Instant::now();
     let mut m = module.clone();
     let _mono = specialize_module(&mut m);
-    let opt_stats = optimize_module(&mut m);
+    let mut opt_stats = optimize_module_for_codegen(&mut m);
 
     let mut emitter = X86Emitter::new(&m)?;
     let main_fn = m
@@ -2150,8 +2235,11 @@ pub fn compile_to_x86_64_fast(
             emitter.emit_function(f, &lowering)?;
         }
     }
+    opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
+    let code_end_bytes = emitter.code.len();
     let elf = emitter.package_elf64()?;
+    let fn_pc_ranges = compute_x86_elf64_pc_ranges(&emitter.fn_offsets, code_end_bytes);
     fs::write(out_bin, &elf)
         .map_err(|e| format!("failed writing ELF64 `{}`: {}", out_bin.display(), e))?;
     #[cfg(unix)]
@@ -2173,7 +2261,34 @@ pub fn compile_to_x86_64_fast(
         ssa_loops_unrolled: emitter.ssa_loops_unrolled,
         ssa_spills_used: emitter.ssa_spills_used,
         ssa_f64_ops: emitter.ssa_f64_ops,
+        fn_pc_ranges,
     })
+}
+
+fn compute_x86_elf64_pc_ranges(
+    fn_offsets: &HashMap<String, usize>,
+    code_end_bytes: usize,
+) -> Vec<(String, u64, u64)> {
+    // Matches `package_elf64`: base_vaddr = 0x40_0000, code_off = 64 + 56 = 0x78.
+    const TEXT_BASE: u64 = 0x40_0078;
+    let mut ordered: Vec<(&String, usize)> = fn_offsets.iter().map(|(k, &v)| (k, v)).collect();
+    ordered.sort_by_key(|(_, off)| *off);
+    let mut out = Vec::with_capacity(ordered.len());
+    for (idx, (name, start_b)) in ordered.iter().enumerate() {
+        let end_b = ordered
+            .get(idx + 1)
+            .map(|(_, next_b)| *next_b)
+            .unwrap_or(code_end_bytes)
+            .max(*start_b + 1);
+        if !name.starts_with("__axiom_print_") {
+            out.push((
+                (*name).clone(),
+                TEXT_BASE + (*start_b as u64),
+                TEXT_BASE + (end_b as u64),
+            ));
+        }
+    }
+    out
 }
 
 /// Compile an Axiom module into raw System V AMD64 machine bytes ready for zero-disk `mmap` JIT.
@@ -2181,7 +2296,7 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
     let t0 = Instant::now();
     let mut m = module.clone();
     let _mono = specialize_module(&mut m);
-    let opt_stats = optimize_module(&mut m);
+    let mut opt_stats = optimize_module_for_codegen(&mut m);
 
     let mut emitter = X86Emitter::new(&m)?;
     emitter.jit_mode = true;
@@ -2211,6 +2326,7 @@ pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, St
         }
     }
     emitter.finalize()?;
+    opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
     Ok(X86JitCompiled {
         bytes: emitter.code,

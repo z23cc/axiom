@@ -1009,12 +1009,12 @@ impl LlvmCodegen {
             }
             SsaOp::GlobalClockNow => {
                 let out = self.tmp();
-                ir.push_str(&format!("  {out} = call i64 @__axiom_clock_now()\n"));
+                ir.push_str(&format!("  {out} = call i64 @axiom_clock_now()\n"));
                 Ok(out)
             }
             SsaOp::GlobalRandNext => {
                 let out = self.tmp();
-                ir.push_str(&format!("  {out} = call i64 @__axiom_rng_next()\n"));
+                ir.push_str(&format!("  {out} = call i64 @axiom_rand_next_u64()\n"));
                 Ok(out)
             }
             SsaOp::GlobalAuditRecord => {

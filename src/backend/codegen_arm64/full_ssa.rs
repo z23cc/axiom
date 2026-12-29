@@ -21,6 +21,20 @@ enum BranchPatchKind {
     Cbz(u32),
 }
 
+const ARM64_CALLEE_SAVE_BYTES: usize = 48; // X19..X24 saved at [X29 - 16/-32/-48]
+
+#[inline]
+fn enc_stp_fp_neg(rt1: u32, rt2: u32, neg_off: usize) -> u32 {
+    let imm7 = (-(neg_off as i32 / 8) as u32) & 0x7f;
+    0xa900_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | (29 << 5) | (rt1 & 31)
+}
+
+#[inline]
+fn enc_ldp_fp_neg(rt1: u32, rt2: u32, neg_off: usize) -> u32 {
+    let imm7 = (-(neg_off as i32 / 8) as u32) & 0x7f;
+    0xa940_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | (29 << 5) | (rt1 & 31)
+}
+
 struct FullSsaLayout {
     val_types: HashMap<ValueId, SsaType>,
     val_words: HashMap<ValueId, usize>,
@@ -96,7 +110,7 @@ impl Arm64Emitter {
         let mut val_offs: HashMap<ValueId, usize> = HashMap::new();
         let mut alloca_offs: HashMap<ValueId, usize> = HashMap::new();
         let mut const_strs: HashMap<ValueId, String> = HashMap::new();
-        let mut frame_bytes = 0usize;
+        let mut frame_bytes = ARM64_CALLEE_SAVE_BYTES;
 
         let memo_key_off = if has_memo {
             frame_bytes += 8;
@@ -207,8 +221,17 @@ impl Arm64Emitter {
 
     fn emit_load_val_word(&mut self, layout: &FullSsaLayout, vid: ValueId, word: usize, rd: u32) {
         if let Some(&base) = layout.val_offs.get(&vid) {
+            if let Some(cached) = self.reg_cache.lookup(vid, word) {
+                if cached != rd {
+                    self.emit(enc_mov_reg(rd, cached));
+                }
+                return;
+            }
             let neg_off = base - word * 8;
             self.emit_load_fp_neg(rd, neg_off);
+            if let Some(cache_reg) = self.reg_cache.insert(vid, word, neg_off) {
+                self.emit(enc_mov_reg(cache_reg, rd));
+            }
         } else {
             self.emit_imm64_reg(rd, 0);
         }
@@ -218,10 +241,16 @@ impl Arm64Emitter {
         if let Some(&base) = layout.val_offs.get(&vid) {
             let neg_off = base - word * 8;
             self.emit_store_fp_neg(rs, neg_off);
+            if let Some(cache_reg) = self.reg_cache.insert(vid, word, neg_off) {
+                self.emit(enc_mov_reg(cache_reg, rs));
+            }
         }
     }
 
     fn emit_full_ssa_raw_epilogue(&mut self) {
+        self.emit(enc_ldp_fp_neg(23, 24, 48));
+        self.emit(enc_ldp_fp_neg(21, 22, 32));
+        self.emit(enc_ldp_fp_neg(19, 20, 16));
         self.emit(0x9100_03bf); // MOV SP, X29
         self.emit(0xa8c1_7bfd); // LDP X29, X30, [SP], #16
         self.emit(0xd65f_03c0); // RET
@@ -256,14 +285,20 @@ impl Arm64Emitter {
         let skip_blocks: BTreeSet<BlockId> = simd_loops.values().map(|s| s.body_bb).collect();
         let layout = self.build_full_ssa_layout(ssa, memo_idx.is_some());
 
-        // Prologue: STP X29, X30, [SP, #-16]!; MOV X29, SP; SUB SP, SP, #frame_bytes
+        // Prologue: STP X29, X30, [SP, #-16]!; MOV X29, SP; SUB SP, SP, #frame_bytes; save X19..X24
         self.emit(0xa9bf_7bfd);
         self.emit(0x9100_03fd);
         self.emit_sub_sp_imm(layout.frame_bytes);
+        self.emit(enc_stp_fp_neg(19, 20, 16));
+        self.emit(enc_stp_fp_neg(21, 22, 32));
+        self.emit(enc_stp_fp_neg(23, 24, 48));
+        self.reg_cache.clear();
+        let hits_before = self.reg_cache.hits;
 
         // Store flattened parameter registers X0..X7 into parameter value slots
         // (TCO tail-recursive jumps branch directly back here with fresh X0..X7!)
         let param_store_start = self.words.len();
+        self.reg_cache.clear();
         let mut arg_reg = 0u32;
         for (idx, (_, pty, pid)) in ssa.params.iter().enumerate() {
             let is_mut = ssa.param_modes.get(idx) == Some(&ParamMode::Mut);
@@ -310,6 +345,7 @@ impl Arm64Emitter {
 
         for bb in &ssa.blocks {
             block_starts[bb.id] = self.words.len();
+            self.reg_cache.clear();
             if skip_blocks.contains(&bb.id) {
                 continue;
             }
@@ -376,6 +412,7 @@ impl Arm64Emitter {
             };
         }
 
+        self.regalloc_reused_regs += self.reg_cache.hits.saturating_sub(hits_before);
         self.ssa_direct_fns += 1;
         Ok(())
     }
@@ -428,11 +465,13 @@ impl Arm64Emitter {
                     branch_patches.push((j_then, then_bb, BranchPatchKind::Uncond));
                 } else {
                     let j_to_else = self.emit(0);
+                    let saved_cache = self.reg_cache.clone();
                     self.emit_phi_moves(bb.id, then_bb, ssa, layout);
                     let j_then = self.emit(0);
                     branch_patches.push((j_then, then_bb, BranchPatchKind::Uncond));
                     let else_tramp = self.words.len();
                     self.words[j_to_else] = checked_enc_cbz(0, j_to_else, else_tramp)?;
+                    self.reg_cache = saved_cache;
                     self.emit_phi_moves(bb.id, else_bb, ssa, layout);
                     let j_else = self.emit(0);
                     branch_patches.push((j_else, else_bb, BranchPatchKind::Uncond));
@@ -1178,9 +1217,21 @@ impl Arm64Emitter {
                     self.emit(0xd63f_0200);
                 }
             }
+            SsaOp::GlobalClockNow => {
+                self.emit_arm64_c_runtime_call("axiom_clock_now", &[], layout, false, Some(false))?;
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::GlobalRandNext => {
+                self.emit_arm64_c_runtime_call(
+                    "axiom_rand_next_u64",
+                    &[],
+                    layout,
+                    false,
+                    Some(false),
+                )?;
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
             SsaOp::TableOp(_)
-            | SsaOp::GlobalClockNow
-            | SsaOp::GlobalRandNext
             | SsaOp::GlobalAuditRecord
             | SsaOp::MethodCall { .. }
             | SsaOp::LoadVar(_)

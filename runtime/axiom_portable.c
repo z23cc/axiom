@@ -11,7 +11,7 @@
 #include <arm_neon.h>
 #endif
 
-uint64_t axiom_timer_us(void) {
+uint64_t ax_platform_timer_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;

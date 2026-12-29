@@ -343,65 +343,6 @@ pub(crate) fn call_extern_runtime(
         "axiom_kv_attend" => Ok(Value::TensorPtr(unsafe {
             jit_rt::axiom_kv_attend(ptr_arg(0), tensor_arg(1)) as usize
         })),
-
-        // ---- std_tokenizer ----
-        "axiom_tokenizer_new" => {
-            let p = unsafe { jit_rt::axiom_tokenizer_new() };
-            Ok(Value::Ptr(ForeignPtr::from_opaque(
-                p,
-                jit_rt::axiom_tokenizer_drop,
-            )))
-        }
-        "axiom_tokenizer_drop" => {
-            if let Some(Value::Ptr(fp)) = args.first() {
-                let p = fp.take_raw();
-                if !p.is_null() {
-                    unsafe { jit_rt::axiom_tokenizer_drop(p) };
-                }
-            }
-            Ok(Value::Unit)
-        }
-        "axiom_tokenizer_add_token" => {
-            let piece = cstr_arg(1);
-            Ok(Value::U64(unsafe {
-                jit_rt::axiom_tokenizer_add_token(ptr_arg(0), piece.as_ptr())
-            }))
-        }
-        "axiom_tokenizer_vocab_size" => Ok(Value::U64(unsafe {
-            jit_rt::axiom_tokenizer_vocab_size(ptr_arg(0))
-        })),
-        "axiom_tokenizer_encode" => {
-            let text = cstr_arg(1);
-            let cv = unsafe { jit_rt::axiom_tokenizer_encode(ptr_arg(0), text.as_ptr()) };
-            let n = unsafe { jit_rt::axiom_vec_len(cv) };
-            let mut out_v = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                out_v.push(unsafe { jit_rt::axiom_vec_get_unchecked(cv, i) });
-            }
-            unsafe { jit_rt::axiom_vec_drop(cv) };
-            let vid = world.vecs.len();
-            world.vecs.push(out_v);
-            Ok(Value::VecHandle(vid))
-        }
-        "axiom_tokenizer_decode" => {
-            let vid = match args.get(1) {
-                Some(Value::VecHandle(id)) => *id,
-                _ => usize::MAX,
-            };
-            let items = world.vecs.get(vid).cloned().unwrap_or_default();
-            let cv = unsafe { jit_rt::axiom_vec_new() };
-            for x in items {
-                unsafe { jit_rt::axiom_vec_push(cv, x) };
-            }
-            let ptr = unsafe { jit_rt::axiom_tokenizer_decode(ptr_arg(0), cv) };
-            unsafe { jit_rt::axiom_vec_drop(cv) };
-            let s = if ptr.is_null() {
-                String::new()
-            } else {
-                unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
-            };
-            Ok(Value::Str(s))
-        }
         _ => return None,
     };
     Some(res)

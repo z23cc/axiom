@@ -17,6 +17,7 @@ use std::{
 pub(crate) fn module_source(name: &str) -> Option<&'static str> {
     match name {
         "std_ffi" => Some(include_str!("std_ffi.ax")),
+        "std_bytes" => Some(include_str!("std_bytes.ax")),
         "std_json" => Some(include_str!("std_json.ax")),
         "std_http" => Some(include_str!("std_http.ax")),
         "std_gguf" => Some(include_str!("std_gguf.ax")),
@@ -78,6 +79,7 @@ pub fn link_referenced_stdlib(m: &mut Module) {
         ("std_http", refs.contains("HttpRouter"), "HttpRouter"),
         ("std_gguf", refs.contains("Gguf"), "Gguf"),
         ("std_kv", refs.contains("KvCache"), "KvCache"),
+        ("std_bytes", refs.contains("Bytes"), "Bytes"),
         ("std_tokenizer", refs.contains("Tokenizer"), "Tokenizer"),
     ];
 

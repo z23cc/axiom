@@ -8,8 +8,9 @@
 //!   - `axiom build <file.ax> --fast --debug -o <bin>` embeds `AXDBG01`.
 //!   - `axiom inspect-debug <bin> [--pc 0x...] [--json]` inspects symbols & resolves native PCs!
 
-use crate::ast::{Item, Module};
+use crate::ast::{Block, Expr, Item, Module, Stmt};
 use crate::json;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -32,7 +33,201 @@ pub struct BinaryDebugMap {
     pub functions: Vec<DebugFnEntry>,
 }
 
-/// Build a `BinaryDebugMap` from a parsed Axiom module and compiled function PC spans.
+fn expr_max_line(e: &Expr, acc: &mut usize) {
+    *acc = (*acc).max(e.span().line);
+    match e {
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::TableIndex { key: expr, .. }
+        | Expr::Comptime { expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Old(expr, _) => expr_max_line(expr, acc),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_max_line(lhs, acc);
+            expr_max_line(rhs, acc);
+        }
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+            for a in args {
+                expr_max_line(&a.expr, acc);
+            }
+        }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            for (_, fe) in fields {
+                expr_max_line(fe, acc);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            expr_max_line(cond, acc);
+            block_max_line(then_blk, acc);
+            block_max_line(else_blk, acc);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_max_line(scrutinee, acc);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    expr_max_line(g, acc);
+                }
+                expr_max_line(&arm.body, acc);
+            }
+        }
+        Expr::Handle { body, arms, .. } => {
+            expr_max_line(body, acc);
+            for arm in arms {
+                expr_max_line(&arm.body, acc);
+            }
+        }
+        Expr::Closure { body, .. } => expr_max_line(body, acc),
+        _ => {}
+    }
+}
+
+fn block_max_line(b: &Block, acc: &mut usize) {
+    *acc = (*acc).max(b.span.line);
+    for st in &b.stmts {
+        match st {
+            Stmt::Let { value, span, .. }
+            | Stmt::Assign { value, span, .. }
+            | Stmt::ExprStmt {
+                expr: value, span, ..
+            } => {
+                *acc = (*acc).max(span.line);
+                expr_max_line(value, acc);
+            }
+            Stmt::Return { value, span } => {
+                *acc = (*acc).max(span.line);
+                if let Some(v) = value {
+                    expr_max_line(v, acc);
+                }
+            }
+            Stmt::Fail { message, span, .. } => {
+                *acc = (*acc).max(span.line);
+                if let Some(m) = message {
+                    expr_max_line(m, acc);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                span,
+            } => {
+                *acc = (*acc).max(span.line);
+                expr_max_line(cond, acc);
+                block_max_line(then_blk, acc);
+                if let Some(eb) = else_blk {
+                    block_max_line(eb, acc);
+                }
+            }
+            Stmt::While {
+                cond, body, span, ..
+            } => {
+                *acc = (*acc).max(span.line);
+                expr_max_line(cond, acc);
+                block_max_line(body, acc);
+            }
+            Stmt::ForRange {
+                start,
+                end,
+                body,
+                span,
+                ..
+            }
+            | Stmt::ParFor {
+                start,
+                end,
+                body,
+                span,
+                ..
+            } => {
+                *acc = (*acc).max(span.line);
+                expr_max_line(start, acc);
+                expr_max_line(end, acc);
+                block_max_line(body, acc);
+            }
+            Stmt::ForIn {
+                iter, body, span, ..
+            } => {
+                *acc = (*acc).max(span.line);
+                expr_max_line(iter, acc);
+                block_max_line(body, acc);
+            }
+            Stmt::Parallel { body, span }
+            | Stmt::Spawn { body, span }
+            | Stmt::Arena { body, span } => {
+                *acc = (*acc).max(span.line);
+                block_max_line(body, acc);
+            }
+        }
+    }
+    if let Some(tail) = &b.tail {
+        expr_max_line(tail, acc);
+    }
+}
+
+fn collect_fn_line_spans(module: &Module) -> BTreeMap<String, (usize, usize)> {
+    let mut map = BTreeMap::new();
+    for item in &module.items {
+        match item {
+            Item::Fn(f) if f.type_params.is_empty() => {
+                let start_line = f.span.line.max(1);
+                let mut end_line = start_line;
+                block_max_line(&f.body, &mut end_line);
+                map.insert(f.name.clone(), (start_line, end_line.max(start_line)));
+            }
+            Item::Impl(im) => {
+                for mf in &im.methods {
+                    let mangled = format!("{}__{}", im.target_ty, mf.name);
+                    let start_line = mf.span.line.max(1);
+                    let mut end_line = start_line;
+                    block_max_line(&mf.body, &mut end_line);
+                    map.insert(mangled, (start_line, end_line.max(start_line)));
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+/// Build a `BinaryDebugMap` using exact compiled native PC ranges `(fn_name, pc_start, pc_end)`
+/// emitted by the ARM64 Mach-O or x86_64 ELF64 backend.
+pub fn build_debug_map_with_pcs(
+    module: &Module,
+    source_file: &str,
+    arch: &str,
+    fn_pc_ranges: &[(String, u64, u64)],
+) -> BinaryDebugMap {
+    let line_spans = collect_fn_line_spans(module);
+    let mut entries = Vec::with_capacity(fn_pc_ranges.len());
+    for (name, pc_start, pc_end) in fn_pc_ranges {
+        let (start_line, end_line) = line_spans.get(name).copied().unwrap_or((1, 1));
+        entries.push(DebugFnEntry {
+            fn_name: name.clone(),
+            start_line,
+            end_line,
+            pc_start: *pc_start,
+            pc_end: (*pc_end).max(*pc_start + 4),
+        });
+    }
+    BinaryDebugMap {
+        module_name: module.name.clone(),
+        source_file: source_file.to_string(),
+        arch: arch.to_string(),
+        functions: entries,
+    }
+}
+
+/// Build a `BinaryDebugMap` from a parsed Axiom module and approximate total code size.
+/// Prefer `build_debug_map_with_pcs` when exact compiled function PC spans are available.
 pub fn build_debug_map(
     module: &Module,
     source_file: &str,
@@ -53,11 +248,12 @@ pub fn build_debug_map(
     let mut pc = 0x1000u64;
     for f in fns {
         let start_line = f.span.line.max(1);
-        let end_line = f.body.span.line.max(start_line + f.body.stmts.len());
+        let mut end_line = start_line;
+        block_max_line(&f.body, &mut end_line);
         entries.push(DebugFnEntry {
             fn_name: f.name.clone(),
             start_line,
-            end_line,
+            end_line: end_line.max(start_line),
             pc_start: pc,
             pc_end: pc + stride,
         });

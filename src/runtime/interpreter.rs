@@ -1503,12 +1503,12 @@ impl<'a> Interpreter<'a> {
             return Ok(Value::Unit);
         }
         let mut evaluated = Vec::with_capacity(args.len());
-        let mut mut_targets: Vec<(usize, Option<String>)> = Vec::new();
+        let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
         for (idx, a) in args.iter().enumerate() {
             evaluated.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
             if a.mode == ParamMode::Mut {
-                if let Expr::Var(vname, _) = &a.expr {
-                    mut_targets.push((idx, Some(vname.clone())));
+                if let Some((root, fields)) = extract_mut_target(&a.expr) {
+                    mut_targets.push((idx, root, fields));
                 }
             }
         }
@@ -1533,11 +1533,8 @@ impl<'a> Interpreter<'a> {
             return Ok(Value::I64(v.unsigned_abs() as i64));
         }
         let res = self.call_fn(callee, &mut evaluated)?;
-        for (idx, vopt) in mut_targets {
-            if let Some(vname) = vopt {
-                let updated = keep_int_ty(env.get(&vname), evaluated[idx].clone());
-                env.insert(vname, updated);
-            }
+        for (idx, root, fields) in mut_targets {
+            write_back_mut_target(env, &root, &fields, evaluated[idx].clone());
         }
         Ok(res)
     }
@@ -2922,11 +2919,11 @@ impl<'a> Interpreter<'a> {
                                 let mut cargs = Vec::with_capacity(1 + eval_args.len());
                                 cargs.push(recv_val);
                                 cargs.extend(eval_args);
-                                let mut mut_targets: Vec<(usize, String)> = Vec::new();
+                                let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
                                 for (idx, a) in args.iter().enumerate() {
                                     if a.mode == ParamMode::Mut {
-                                        if let Expr::Var(vn, _) = &a.expr {
-                                            mut_targets.push((idx + 1, vn.clone()));
+                                        if let Some((root, fields)) = extract_mut_target(&a.expr) {
+                                            mut_targets.push((idx + 1, root, fields));
                                         }
                                     }
                                 }
@@ -2936,9 +2933,8 @@ impl<'a> Interpreter<'a> {
                                 }) {
                                     env.insert(receiver.to_string(), cargs[0].clone());
                                 }
-                                for (idx, vn) in mut_targets {
-                                    let updated = keep_int_ty(env.get(&vn), cargs[idx].clone());
-                                    env.insert(vn, updated);
+                                for (idx, root, fields) in mut_targets {
+                                    write_back_mut_target(env, &root, &fields, cargs[idx].clone());
                                 }
                                 return Ok(res);
                             }
@@ -2951,18 +2947,17 @@ impl<'a> Interpreter<'a> {
                     .get(&static_key)
                     .is_some_and(|fd| fd.params.first().is_none_or(|p| p.name != "self"))
                 {
-                    let mut mut_targets: Vec<(usize, String)> = Vec::new();
+                    let mut mut_targets: Vec<(usize, String, Vec<String>)> = Vec::new();
                     for (idx, a) in args.iter().enumerate() {
                         if a.mode == ParamMode::Mut {
-                            if let Expr::Var(vn, _) = &a.expr {
-                                mut_targets.push((idx, vn.clone()));
+                            if let Some((root, fields)) = extract_mut_target(&a.expr) {
+                                mut_targets.push((idx, root, fields));
                             }
                         }
                     }
                     let res = self.call_fn(&static_key, &mut eval_args)?;
-                    for (idx, vn) in mut_targets {
-                        let updated = keep_int_ty(env.get(&vn), eval_args[idx].clone());
-                        env.insert(vn, updated);
+                    for (idx, root, fields) in mut_targets {
+                        write_back_mut_target(env, &root, &fields, eval_args[idx].clone());
                     }
                     return Ok(res);
                 }
@@ -3101,5 +3096,49 @@ fn apply_assign_op(
         AssignOp::Assign => Ok(rhs),
         AssignOp::AddAssign => eval_arith_add(&old, &rhs, ctx),
         AssignOp::SubAssign => eval_arith_sub(&old, &rhs, ctx),
+    }
+}
+
+fn extract_mut_target(expr: &Expr) -> Option<(String, Vec<String>)> {
+    match expr {
+        Expr::Var(v, _) => Some((v.clone(), Vec::new())),
+        Expr::FieldAccess {
+            expr: inner, field, ..
+        } => {
+            let (root, mut fields) = extract_mut_target(inner)?;
+            fields.push(field.clone());
+            Some((root, fields))
+        }
+        _ => None,
+    }
+}
+
+fn write_back_mut_target(
+    env: &mut BTreeMap<String, Value>,
+    root: &str,
+    fields: &[String],
+    new_val: Value,
+) {
+    if fields.is_empty() {
+        let updated = keep_int_ty(env.get(root), new_val);
+        env.insert(root.to_string(), updated);
+        return;
+    }
+    let Some(mut cur) = env.get_mut(root) else {
+        return;
+    };
+    for f in &fields[..fields.len() - 1] {
+        cur = match cur {
+            Value::Struct(_, fs) | Value::Variant(_, _, fs) => match fs.get_mut(f) {
+                Some(next) => next,
+                None => return,
+            },
+            _ => return,
+        };
+    }
+    let last = &fields[fields.len() - 1];
+    if let Value::Struct(_, fs) | Value::Variant(_, _, fs) = cur {
+        let updated = keep_int_ty(fs.get(last), new_val);
+        fs.insert(last.clone(), updated);
     }
 }

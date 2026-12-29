@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <math.h>
 
-uint64_t axiom_timer_us(void) {
+uint64_t ax_platform_timer_us(void) {
     static mach_timebase_info_data_t tb = {0, 0};
     if (tb.denom == 0) mach_timebase_info(&tb);
     uint64_t t = mach_absolute_time();

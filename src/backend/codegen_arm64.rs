@@ -15,7 +15,7 @@ use crate::backend::codegen_ssa_arm64::{
     emit_ssa_fn_arm64_with_rt, is_ssa_direct_arm64_eligible_with_rt as is_direct_eligible,
 };
 use crate::backend::layout::NativeTypeLayout;
-use crate::egraph::{optimize_module, OptStats};
+use crate::egraph::{optimize_module_for_codegen, OptStats};
 use crate::frontend::fn_key::{codegen_keys, Digest};
 use crate::mono::specialize_module;
 use crate::opt::ssa::{detect_ssa_simd_loops, SsaFn, SsaLowering, SsaOp};
@@ -43,6 +43,8 @@ pub struct Arm64FastBuildResult {
     pub ssa_loops_unrolled: usize,
     pub ssa_spills_used: usize,
     pub ssa_f64_ops: usize,
+    /// Exact Mach-O virtual PC spans `(fn_name, pc_start, pc_end)` for `AXDBG01` debug maps.
+    pub fn_pc_ranges: Vec<(String, u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -425,6 +427,8 @@ struct Arm64Emitter {
     jit_mode: bool,
     cur_fn_used_abs_addr: bool,
     pinned_strings: Vec<std::ffi::CString>,
+    reg_cache: crate::backend::layout::FullSsaRegCache,
+    ssa_opt_stats: OptStats,
 }
 
 impl Arm64Emitter {
@@ -464,6 +468,8 @@ impl Arm64Emitter {
             jit_mode: false,
             cur_fn_used_abs_addr: false,
             pinned_strings: Vec::new(),
+            reg_cache: crate::backend::layout::FullSsaRegCache::new(&[19, 20, 21, 22, 23, 24]),
+            ssa_opt_stats: OptStats::default(),
         })
     }
 
@@ -798,40 +804,41 @@ impl Arm64Emitter {
         } else {
             Mode::Shared
         };
-        if let Some(ssa_code) =
-            direct_ssa.and_then(|ssa_fn| emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode))
-        {
-            let used_jit_rt = ssa_code.uses_jit_rt;
-            self.words.extend_from_slice(&ssa_code.words);
-            for (rel, callee) in &ssa_code.call_patches {
-                self.call_patches.push((f_off + *rel, callee.clone()));
+        if let Some(ssa_fn) = direct_ssa {
+            self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
+            if let Some(ssa_code) = emit_ssa_fn_arm64_with_rt(&ssa_fn, self.jit_mode) {
+                let used_jit_rt = ssa_code.uses_jit_rt;
+                self.words.extend_from_slice(&ssa_code.words);
+                for (rel, callee) in &ssa_code.call_patches {
+                    self.call_patches.push((f_off + *rel, callee.clone()));
+                }
+                self.ssa_direct_fns += 1;
+                self.ssa_loops_unrolled += ssa_code.loops_unrolled;
+                self.ssa_spills_used += ssa_code.spills_used;
+                self.ssa_f64_ops += ssa_code.f64_ops;
+                self.regalloc_reused_regs += ssa_code.reused_regs;
+                self.stack_spills_avoided += ssa_code.spills_avoided;
+                if use_fn_cache && !used_jit_rt {
+                    let entry = CachedFnCode {
+                        words: ssa_code.words,
+                        call_patches: ssa_code.call_patches,
+                        adrp_patches: Vec::new(),
+                        str_patches: Vec::new(),
+                        needs_print_u64: false,
+                        needs_print_i64: false,
+                        needs_print_f64: false,
+                        simd_loops: 0,
+                        regalloc_reused: ssa_code.reused_regs as u32,
+                        spills_avoided: ssa_code.spills_avoided as u32,
+                        ssa_direct: true,
+                        ssa_loops_unrolled: ssa_code.loops_unrolled as u32,
+                        ssa_spills_used: ssa_code.spills_used as u32,
+                        ssa_f64_ops: ssa_code.f64_ops as u32,
+                    };
+                    self.new_cache_entries.push((*key, cache_mode, entry));
+                }
+                return Ok(());
             }
-            self.ssa_direct_fns += 1;
-            self.ssa_loops_unrolled += ssa_code.loops_unrolled;
-            self.ssa_spills_used += ssa_code.spills_used;
-            self.ssa_f64_ops += ssa_code.f64_ops;
-            self.regalloc_reused_regs += ssa_code.reused_regs;
-            self.stack_spills_avoided += ssa_code.spills_avoided;
-            if use_fn_cache && !used_jit_rt {
-                let entry = CachedFnCode {
-                    words: ssa_code.words,
-                    call_patches: ssa_code.call_patches,
-                    adrp_patches: Vec::new(),
-                    str_patches: Vec::new(),
-                    needs_print_u64: false,
-                    needs_print_i64: false,
-                    needs_print_f64: false,
-                    simd_loops: 0,
-                    regalloc_reused: ssa_code.reused_regs as u32,
-                    spills_avoided: ssa_code.spills_avoided as u32,
-                    ssa_direct: true,
-                    ssa_loops_unrolled: ssa_code.loops_unrolled as u32,
-                    ssa_spills_used: ssa_code.spills_used as u32,
-                    ssa_f64_ops: ssa_code.f64_ops as u32,
-                };
-                self.new_cache_entries.push((*key, cache_mode, entry));
-            }
-            return Ok(());
         }
 
         // General Full-SSA ARM64 Emitter (handles 100% of remaining functions — ZERO AST fallback!)
@@ -990,7 +997,7 @@ pub fn compile_to_arm64_fast(
 
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
-    let opt_stats = optimize_module(&mut m);
+    let mut opt_stats = optimize_module_for_codegen(&mut m);
     let inlined_calls = opt_stats.ssa_fns_inlined;
 
     let mut emitter = Arm64Emitter::new(&m)?;
@@ -1007,8 +1014,11 @@ pub fn compile_to_arm64_fast(
 
     emitter.emit_start_stub(main_kind);
     emitter.emit_functions(&m)?;
+    opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
+    let code_end_words = emitter.words.len();
     let macho = emitter.package_macho()?;
+    let fn_pc_ranges = compute_arm64_macho_pc_ranges(&emitter.fn_offsets, code_end_words);
     // Unlink any existing Mach-O before writing so macOS AMFI never serves a stale vnode csblob.
     let _ = fs::remove_file(out_bin);
     fs::write(out_bin, &macho).map_err(|e| {
@@ -1042,7 +1052,34 @@ pub fn compile_to_arm64_fast(
         ssa_loops_unrolled: emitter.ssa_loops_unrolled,
         ssa_spills_used: emitter.ssa_spills_used,
         ssa_f64_ops: emitter.ssa_f64_ops,
+        fn_pc_ranges,
     })
+}
+
+fn compute_arm64_macho_pc_ranges(
+    fn_offsets: &HashMap<String, usize>,
+    code_end_words: usize,
+) -> Vec<(String, u64, u64)> {
+    // Matches `macho.rs`: text_vmaddr = 0x1_0000_0000, code_off = 1024 (0x400).
+    const TEXT_BASE: u64 = 0x1_0000_0400;
+    let mut ordered: Vec<(&String, usize)> = fn_offsets.iter().map(|(k, &v)| (k, v)).collect();
+    ordered.sort_by_key(|(_, off)| *off);
+    let mut out = Vec::with_capacity(ordered.len());
+    for (idx, (name, start_w)) in ordered.iter().enumerate() {
+        let end_w = ordered
+            .get(idx + 1)
+            .map(|(_, next_w)| *next_w)
+            .unwrap_or(code_end_words)
+            .max(*start_w + 1);
+        if !name.starts_with("__axiom_print_") {
+            out.push((
+                (*name).clone(),
+                TEXT_BASE + (*start_w as u64) * 4,
+                TEXT_BASE + (end_w as u64) * 4,
+            ));
+        }
+    }
+    out
 }
 
 /// Platform-independent compiled ARM64 JIT artifact (AArch64 machine words + relocation metadata).
@@ -1072,7 +1109,7 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
     let t0 = Instant::now();
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
-    let opt_stats = optimize_module(&mut m);
+    let mut opt_stats = optimize_module_for_codegen(&mut m);
     let inlined_calls = opt_stats.ssa_fns_inlined;
 
     let mut emitter = Arm64Emitter::new(&m)?;
@@ -1095,6 +1132,7 @@ pub fn compile_to_arm64_jit_words(module: &Module) -> Result<Arm64JitCompiled, S
     emitter.emit_jit_entry_stub();
     emitter.emit_functions(&m)?;
     emitter.finalize_code()?;
+    opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
     Ok(Arm64JitCompiled {
         words: emitter.words,

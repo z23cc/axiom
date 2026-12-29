@@ -37,6 +37,34 @@ pub struct OptStats {
     pub ssa_dce_removed: usize,
 }
 
+impl OptStats {
+    pub(crate) fn record_ssa_fn_stats(&mut self, ssa: &crate::opt::ssa::SsaFn) {
+        self.ssa_functions_lowered += 1;
+        self.ssa_phis_inserted += ssa.stats.phis_inserted;
+        self.ssa_constants_folded += ssa.stats.constants_folded;
+        self.ssa_branches_pruned += ssa.stats.branches_pruned;
+        self.ssa_gvn_eliminated += ssa.stats.gvn_eliminated;
+        self.ssa_licm_hoisted += ssa.stats.licm_hoisted;
+        self.ssa_bounds_elided += ssa.stats.bounds_elided;
+        self.ssa_dce_removed += ssa.stats.dce_removed;
+        self.copies_propagated += ssa.stats.constants_folded + ssa.stats.gvn_eliminated;
+        self.dead_lets_eliminated += ssa.stats.dce_removed;
+    }
+
+    pub(crate) fn merge_ssa_stats(&mut self, other: &OptStats) {
+        self.ssa_functions_lowered += other.ssa_functions_lowered;
+        self.ssa_phis_inserted += other.ssa_phis_inserted;
+        self.ssa_constants_folded += other.ssa_constants_folded;
+        self.ssa_branches_pruned += other.ssa_branches_pruned;
+        self.ssa_gvn_eliminated += other.ssa_gvn_eliminated;
+        self.ssa_licm_hoisted += other.ssa_licm_hoisted;
+        self.ssa_bounds_elided += other.ssa_bounds_elided;
+        self.ssa_dce_removed += other.ssa_dce_removed;
+        self.copies_propagated += other.copies_propagated;
+        self.dead_lets_eliminated += other.dead_lets_eliminated;
+    }
+}
+
 type EId = usize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -733,6 +761,19 @@ fn run_z3_unsat(script: &str) -> bool {
 ///   4. Z3-Proven O(n) & O(n^2) -> O(1) Closed-Form Loop Synthesis (linear, quadratic, nested triangular/rectangular)
 ///   5. Automatic pure exponential-recursion memoization (`uses {}` + >=2 self-calls -> hardware L1 `@memo`)
 pub fn optimize_module(m: &mut Module) -> OptStats {
+    optimize_module_inner(m, true)
+}
+
+/// Optimize a module prior to SSA-direct codegen (LLVM, ARM64, x86_64).
+/// Runs AST-level Phase 1 (matrix fast-pow, auto-`@memo`), cross-function pure inlining,
+/// and Phase 3 (E-Graph saturation, closed-form O(1) loops, GPU fusion), while skipping
+/// the redundant `AST -> SSA -> run_pipeline -> reconstruct_ast_from_ssa` round-trip
+/// because every codegen backend immediately lowers and optimizes `SsaFn` directly.
+pub fn optimize_module_for_codegen(m: &mut Module) -> OptStats {
+    optimize_module_inner(m, false)
+}
+
+fn optimize_module_inner(m: &mut Module, run_ssa_ast_roundtrip: bool) -> OptStats {
     let mut stats = OptStats::default();
     let table_names: BTreeSet<String> = m
         .items
@@ -766,19 +807,23 @@ pub fn optimize_module(m: &mut Module) -> OptStats {
         }
     }
 
-    // Phase 2: True SSA Middle-End IR Unified Optimizer (Dominators -> Minimal Phi -> SCCP -> GVN -> LICM -> SSA Bounds Elision -> DCE -> Verify)
-    let ssa_stats = crate::opt::ssa::optimize_module_ssa(m);
-    stats.ssa_fns_inlined = ssa_stats.fns_inlined;
-    stats.ssa_functions_lowered = ssa_stats.functions_lowered;
-    stats.ssa_phis_inserted = ssa_stats.phis_inserted;
-    stats.ssa_constants_folded = ssa_stats.constants_folded;
-    stats.ssa_branches_pruned = ssa_stats.branches_pruned;
-    stats.ssa_gvn_eliminated = ssa_stats.gvn_eliminated;
-    stats.ssa_licm_hoisted = ssa_stats.licm_hoisted;
-    stats.ssa_bounds_elided = ssa_stats.bounds_elided;
-    stats.ssa_dce_removed = ssa_stats.dce_removed;
-    stats.copies_propagated += ssa_stats.constants_folded + ssa_stats.gvn_eliminated;
-    stats.dead_lets_eliminated += ssa_stats.dce_removed;
+    // Phase 2: Cross-function pure inlining (+ optional SSA->AST round-trip for AST consumers)
+    if run_ssa_ast_roundtrip {
+        let ssa_stats = crate::opt::ssa::optimize_module_ssa(m);
+        stats.ssa_fns_inlined = ssa_stats.fns_inlined;
+        stats.ssa_functions_lowered = ssa_stats.functions_lowered;
+        stats.ssa_phis_inserted = ssa_stats.phis_inserted;
+        stats.ssa_constants_folded = ssa_stats.constants_folded;
+        stats.ssa_branches_pruned = ssa_stats.branches_pruned;
+        stats.ssa_gvn_eliminated = ssa_stats.gvn_eliminated;
+        stats.ssa_licm_hoisted = ssa_stats.licm_hoisted;
+        stats.ssa_bounds_elided = ssa_stats.bounds_elided;
+        stats.ssa_dce_removed = ssa_stats.dce_removed;
+        stats.copies_propagated += ssa_stats.constants_folded + ssa_stats.gvn_eliminated;
+        stats.dead_lets_eliminated += ssa_stats.dce_removed;
+    } else {
+        stats.ssa_fns_inlined = crate::opt::ssa::inline_small_pure_fns_for_codegen(m);
+    }
 
     // Phase 3: E-Graph Equality Saturation, O(1) Closed-Form Loops, Copy/Const Prop & GPU Fusion
     let u64_fns = u64_fns(m);

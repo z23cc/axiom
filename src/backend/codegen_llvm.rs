@@ -3,7 +3,7 @@ mod ssa;
 
 use crate::ast::*;
 use crate::backend::codegen_metal::compile_gpu_fn_to_msl;
-use crate::opt::egraph::{optimize_module, OptStats};
+use crate::opt::egraph::{optimize_module_for_codegen, OptStats};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,11 +42,20 @@ pub fn emit_llvm_ir_full(
     m_in: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
+    emit_llvm_ir_with_debug(m_in, proven_fns, None)
+}
+
+#[allow(clippy::type_complexity)]
+pub fn emit_llvm_ir_with_debug(
+    m_in: &Module,
+    proven_fns: &BTreeSet<String>,
+    debug_source: Option<&Path>,
+) -> Result<(String, usize, usize, Vec<String>, OptStats, Vec<String>), String> {
     // 1. Run Zero-Cost Specialization (monomorphize generic fns & statically inline effect handlers!)
     // 2. Run E-Graph Equality Saturation + SoA/Metal GPU Kernel Fusion pass!
     let mut m = m_in.clone();
     let _mono_stats = crate::mono::specialize_module(&mut m);
-    let opt_stats = optimize_module(&mut m);
+    let mut opt_stats = optimize_module_for_codegen(&mut m);
 
     let mut structs = BTreeMap::new();
     let mut tables = BTreeMap::new();
@@ -99,6 +108,10 @@ pub fn emit_llvm_ir_full(
         elided_checks: 0,
         guarded_checks: 0,
         current_fn_proven: false,
+        ssa_opt_stats: OptStats::default(),
+        debug_info: debug_source.is_some(),
+        dbg_next_md: 6,
+        dbg_metadata: String::new(),
     };
 
     let mut body_ir = String::new();
@@ -287,6 +300,8 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare ptr @axiom_str_replace(ptr, ptr, ptr)\n");
     header.push_str("declare i64 @axiom_time_now_ms()\n");
     header.push_str("declare i64 @axiom_time_now_ns()\n");
+    header.push_str("declare i64 @axiom_clock_now()\n");
+    header.push_str("declare i64 @axiom_rand_next_u64()\n");
     header.push_str("declare ptr @axiom_fs_read_text(ptr)\n");
     header.push_str("declare i64 @axiom_fs_write_text(ptr, ptr)\n");
     header.push_str("declare ptr @axiom_vec_new()\n");
@@ -348,9 +363,7 @@ pub fn emit_llvm_ir_full(
     header.push_str("declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64)\n");
     header.push_str("declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n\n");
 
-    header.push_str("@__axiom_clock = internal global i64 1700000001\n");
     header.push_str("@__axiom_audit_seq = internal global i64 0\n");
-    header.push_str("@__axiom_rng = internal global i64 11400714819323198485\n");
     header.push_str("@.fmt_u64 = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n");
     header.push_str("@.fmt_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n");
     header.push_str("@.fmt_f64 = private unnamed_addr constant [5 x i8] c\"%.6g\\00\"\n");
@@ -405,36 +418,48 @@ pub fn emit_llvm_ir_full(
            call void @exit(i32 102)\n\
            unreachable\n\
          }\n\n\
-         define internal i64 @__axiom_clock_now() {\n\
-         entry:\n\
-           %c = load i64, ptr @__axiom_clock\n\
-           %n = add i64 %c, 1\n\
-           store i64 %n, ptr @__axiom_clock\n\
-           ret i64 %n\n\
-         }\n\n\
          define internal i64 @__axiom_audit_next() {\n\
          entry:\n\
            %c = load i64, ptr @__axiom_audit_seq\n\
            %n = add i64 %c, 1\n\
            store i64 %n, ptr @__axiom_audit_seq\n\
            ret i64 %n\n\
-         }\n\n\
-         define internal i64 @__axiom_rng_next() {\n\
-         entry:\n\
-           %x0 = load i64, ptr @__axiom_rng\n\
-           %s1 = lshr i64 %x0, 12\n\
-           %x1 = xor i64 %x0, %s1\n\
-           %s2 = shl i64 %x1, 25\n\
-           %x2 = xor i64 %x1, %s2\n\
-           %s3 = lshr i64 %x2, 27\n\
-           %x3 = xor i64 %x2, %s3\n\
-           store i64 %x3, ptr @__axiom_rng\n\
-           %out = mul i64 %x3, 2685821657736338717\n\
-           ret i64 %out\n\
          }\n\n",
     );
 
+    opt_stats.merge_ssa_stats(&cg.ssa_opt_stats);
     header.push_str(&body_ir);
+    if let Some(src_path) = debug_source {
+        let filename = src_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("main.ax");
+        let dir = src_path
+            .parent()
+            .and_then(|p| {
+                if p.as_os_str().is_empty() {
+                    None
+                } else {
+                    p.to_str()
+                }
+            })
+            .unwrap_or(".");
+        header.push_str("\n!llvm.dbg.cu = !{!0}\n");
+        header.push_str("!llvm.module.flags = !{!1, !2}\n");
+        header.push_str(
+            "!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: \"Axiom Compiler v3.2\", isOptimized: true, runtimeVersion: 0, emissionKind: LineTablesOnly)\n",
+        );
+        header.push_str("!1 = !{i32 2, !\"Dwarf Version\", i32 4}\n");
+        header.push_str("!2 = !{i32 2, !\"Debug Info Version\", i32 3}\n");
+        header.push_str(&format!(
+            "!3 = !DIFile(filename: \"{}\", directory: \"{}\")\n",
+            llvm_escape_dbg_str(filename),
+            llvm_escape_dbg_str(dir)
+        ));
+        header.push_str("!4 = !DISubroutineType(types: !5)\n");
+        header.push_str("!5 = !{}\n");
+        header.push_str(&cg.dbg_metadata);
+    }
     Ok((
         header,
         cg.elided_checks,
@@ -446,6 +471,14 @@ pub fn emit_llvm_ir_full(
 }
 
 pub fn link_llvm_ir_with_runtime(ll_path: &Path, out_bin: &Path) -> Result<(), String> {
+    link_llvm_ir_with_runtime_opts(ll_path, out_bin, false)
+}
+
+pub fn link_llvm_ir_with_runtime_opts(
+    ll_path: &Path,
+    out_bin: &Path,
+    debug_info: bool,
+) -> Result<(), String> {
     if let Some(parent) = out_bin.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
@@ -472,7 +505,11 @@ pub fn link_llvm_ir_with_runtime(ll_path: &Path, out_bin: &Path) -> Result<(), S
         return Err(format!("writing runtime archive failed: {e}"));
     }
     let mut cmd = Command::new(clang_bin);
-    cmd.args(["-O3"]);
+    if debug_info {
+        cmd.args(["-O2", "-g"]);
+    } else {
+        cmd.args(["-O3"]);
+    }
     if cfg!(target_os = "macos") {
         cmd.arg("-mcpu=native");
     }
@@ -502,9 +539,19 @@ pub fn compile_to_native(
     out_bin: &Path,
     keep_ll: bool,
 ) -> Result<NativeBuildResult, String> {
+    compile_to_native_with_debug(m, proven_fns, out_bin, keep_ll, None)
+}
+
+pub fn compile_to_native_with_debug(
+    m: &Module,
+    proven_fns: &BTreeSet<String>,
+    out_bin: &Path,
+    keep_ll: bool,
+    debug_source: Option<&Path>,
+) -> Result<NativeBuildResult, String> {
     let t0 = Instant::now();
     let (llvm_ir, elided, guarded, soa_tables, opt_stats, metal_kernels) =
-        emit_llvm_ir_full(m, proven_fns)?;
+        emit_llvm_ir_with_debug(m, proven_fns, debug_source)?;
     let ll_path = out_bin.with_extension("ll");
     if let Some(parent) = out_bin.parent() {
         if !parent.as_os_str().is_empty() {
@@ -513,7 +560,7 @@ pub fn compile_to_native(
     }
     fs::write(&ll_path, &llvm_ir).map_err(|e| format!("failed writing LLVM IR: {}", e))?;
 
-    link_llvm_ir_with_runtime(&ll_path, out_bin)?;
+    link_llvm_ir_with_runtime_opts(&ll_path, out_bin, debug_source.is_some())?;
 
     if !keep_ll {
         let _ = fs::remove_file(&ll_path);
@@ -549,6 +596,35 @@ struct LlvmCodegen {
     elided_checks: usize,
     guarded_checks: usize,
     current_fn_proven: bool,
+    ssa_opt_stats: OptStats,
+    debug_info: bool,
+    dbg_next_md: usize,
+    dbg_metadata: String,
+}
+
+fn llvm_escape_dbg_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn attach_dbg_locations(body: &str, loc_md: usize) -> String {
+    let mut out = String::with_capacity(body.len() + 256);
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        let is_dbg_inst = !trimmed.is_empty()
+            && !trimmed.starts_with(';')
+            && !trimmed.ends_with(':')
+            && !trimmed.contains(" = phi ")
+            && (trimmed.starts_with("ret ")
+                || trimmed.starts_with("br ")
+                || trimmed.starts_with("call ")
+                || trimmed.contains(" = call "));
+        out.push_str(line);
+        if is_dbg_inst {
+            out.push_str(&format!(", !dbg !{loc_md}"));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 impl LlvmCodegen {
@@ -800,7 +876,11 @@ impl LlvmCodegen {
                 n = f.name
             ));
         }
-        let inline_attr = if self.current_fn_proven && f.body.stmts.len() <= 8 && !is_memo_u64 {
+        let inline_attr = if !self.debug_info
+            && self.current_fn_proven
+            && f.body.stmts.len() <= 8
+            && !is_memo_u64
+        {
             " alwaysinline"
         } else {
             ""
@@ -810,18 +890,41 @@ impl LlvmCodegen {
         } else {
             format!("axiom_fn_{}", f.name)
         };
-        ir.push_str(&format!(
-            "define {} @{}({}){} {{\nentry:\n",
-            ret_ty,
-            fn_sym,
-            param_sigs.join(", "),
-            inline_attr
-        ));
+        let dbg_loc = if self.debug_info {
+            let sp_id = self.dbg_next_md;
+            let loc_id = sp_id + 1;
+            self.dbg_next_md += 2;
+            let line = f.span.line.max(1);
+            let col = f.span.col.max(1);
+            self.dbg_metadata.push_str(&format!(
+                "!{sp_id} = distinct !DISubprogram(name: \"{}\", linkageName: \"{fn_sym}\", scope: !3, file: !3, line: {line}, type: !4, scopeLine: {line}, spFlags: DISPFlagDefinition, unit: !0)\n\
+                 !{loc_id} = !DILocation(line: {line}, column: {col}, scope: !{sp_id})\n",
+                llvm_escape_dbg_str(&f.name)
+            ));
+            ir.push_str(&format!(
+                "define {} @{}({}){} !dbg !{} {{\nentry:\n",
+                ret_ty,
+                fn_sym,
+                param_sigs.join(", "),
+                inline_attr,
+                sp_id
+            ));
+            Some(loc_id)
+        } else {
+            ir.push_str(&format!(
+                "define {} @{}({}){} {{\nentry:\n",
+                ret_ty,
+                fn_sym,
+                param_sigs.join(", "),
+                inline_attr
+            ));
+            None
+        };
 
         // Emit 100% of functions directly from Middle-End SSA IR (ZERO AST fallback!):
         // 1. Promoted scalar/vector fast path (`; SSA direct`).
         // 2. Complete full-SSA lowering (`; SSA full`) covering all aggregates, tables, mut params, etc.
-        if let Some(ssa) = lowering.promoted(f) {
+        if let Some(ssa) = lowering.promoted_optimized(f) {
             let saved = (
                 self.tmp_counter,
                 self.lbl_counter,
@@ -829,7 +932,12 @@ impl LlvmCodegen {
                 self.guarded_checks,
             );
             if let Some(body) = self.emit_ssa_body(f, &ssa) {
-                ir.push_str(&body);
+                self.ssa_opt_stats.record_ssa_fn_stats(&ssa);
+                if let Some(loc_id) = dbg_loc {
+                    ir.push_str(&attach_dbg_locations(&body, loc_id));
+                } else {
+                    ir.push_str(&body);
+                }
                 ir.push_str("}\n");
                 return Ok(ir);
             }
@@ -847,7 +955,11 @@ impl LlvmCodegen {
             self.extra_fn_ir.push_str(&wir);
         }
         let body = self.emit_full_ssa_body(f, &full_ssa)?;
-        ir.push_str(&body);
+        if let Some(loc_id) = dbg_loc {
+            ir.push_str(&attach_dbg_locations(&body, loc_id));
+        } else {
+            ir.push_str(&body);
+        }
         ir.push_str("}\n");
         Ok(ir)
     }

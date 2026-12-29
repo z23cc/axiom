@@ -395,6 +395,58 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         }
     }
 
+    fn lower_mut_arg_ptr(
+        &mut self,
+        expr: &Expr,
+        env: &BTreeMap<String, VarSlot>,
+        span: Span,
+    ) -> Result<(ValueId, TypeExpr), String> {
+        match expr {
+            Expr::Var(vname, _) => {
+                self.strictly_lt_max.remove(vname);
+                let slot = env
+                    .get(vname)
+                    .ok_or_else(|| format!("ssa lower: unknown mut var '{vname}'"))?;
+                Ok((slot.ptr, slot.ty.clone()))
+            }
+            Expr::FieldAccess {
+                expr: inner, field, ..
+            } => {
+                let (base_ptr, base_ty) = self.lower_mut_arg_ptr(inner, env, span)?;
+                let TypeExpr::Named(sname) = base_ty else {
+                    return Err(format!(
+                        "ssa lower: mut field access '.{field}' requires struct base"
+                    ));
+                };
+                let sdef = self
+                    .module
+                    .structs
+                    .get(sname.as_str())
+                    .cloned()
+                    .ok_or_else(|| format!("ssa lower: unknown struct '{sname}'"))?;
+                let fidx = sdef
+                    .fields
+                    .iter()
+                    .position(|f| &f.name == field)
+                    .ok_or_else(|| format!("ssa lower: missing field {sname}.{field}"))?;
+                let fty = unwrap_ty(&sdef.fields[fidx].ty);
+                let fptr = self.emit(
+                    SsaType::Ptr("__slot".into()),
+                    TypeExpr::Named("__slot".into()),
+                    SsaOp::FieldAddr {
+                        ptr: base_ptr,
+                        struct_name: sname,
+                        field_idx: fidx,
+                        field_ty: fty.clone(),
+                    },
+                    span,
+                );
+                Ok((fptr, fty))
+            }
+            _ => Err("ssa lower: mut arg must be a variable or struct field".into()),
+        }
+    }
+
     fn coerce(&mut self, val: ValueId, target: &TypeExpr, span: Span) -> ValueId {
         let from = self.val_ty(val);
         let to = unwrap_ty(target);
@@ -428,7 +480,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
                 for a in args {
                     if a.mode == ParamMode::Mut {
-                        if let Expr::Var(v, _) = &a.expr {
+                        let mut cur = &a.expr;
+                        while let Expr::FieldAccess { expr, .. } = cur {
+                            cur = expr;
+                        }
+                        if let Expr::Var(v, _) = cur {
                             self.strictly_lt_max.remove(v);
                         }
                     }
@@ -1739,14 +1795,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let mut cargs = Vec::with_capacity(args.len());
                 for (arg, param) in args.iter().zip(target.params.iter()) {
                     if param.mode == ParamMode::Mut {
-                        let Expr::Var(vname, _) = &arg.expr else {
-                            return Err("ssa lower: mut arg must be a variable".into());
-                        };
-                        self.strictly_lt_max.remove(vname);
-                        let slot = env
-                            .get(vname)
-                            .ok_or_else(|| format!("ssa lower: unknown mut var '{vname}'"))?;
-                        cargs.push((ParamMode::Mut, slot.ptr));
+                        let (mptr, _) = self.lower_mut_arg_ptr(&arg.expr, env, *span)?;
+                        cargs.push((ParamMode::Mut, mptr));
                     } else {
                         let v = self.lower_expr(&arg.expr, env)?;
                         let cv = self.coerce(v, &param.ty, *span);
