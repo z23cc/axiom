@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::opt::generic_types::unlabelled;
 use crate::verify::expr_ty::{builtin_method_ty, table_method_ty};
 
 impl Checker {
@@ -398,7 +399,19 @@ impl Checker {
                                         Some(&kty),
                                         in_contract,
                                     );
-                                    if !self.type_assignable(&kt, &kty) {
+                                    let key = unlabelled(self.resolve_alias(&kty));
+                                    if matches!(key, TypeExpr::Union(_)) {
+                                        self.error(
+                                            "TYPE_MISMATCH",
+                                            &f.name,
+                                            ka.span,
+                                            format!(
+                                                "the keys of a Map cannot have the union type {}",
+                                                kty.display()
+                                            ),
+                                            vec![],
+                                        );
+                                    } else if !self.type_assignable(&kt, &kty) {
                                         self.error(
                                             "TYPE_MISMATCH",
                                             &f.name,

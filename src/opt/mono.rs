@@ -6,7 +6,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
-use crate::opt::generic_types::{subst_block_types, Aliases};
+use crate::opt::generic_types::{map_module_types, Aliases};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default)]
@@ -35,6 +35,7 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
     };
     // 2. Monomorphize generic ADTs (`Pair<A,B>`, `Option<T>`, `Result<T,E>`) & generic `impl<T>` blocks!
     stats.generic_types_monomorphized = crate::opt::generic_types::monomorphize_generic_types(m);
+    crate::opt::generic_types::erase_labels(m);
     // 3. Lower SoA `Vec<MyStruct>` (including nested structs, cross-fn params/returns, and concrete generic structs!)
     stats.soa_vecs_lowered = crate::opt::soa_vec::lower_soa_struct_vecs(m);
     lower_refinement_types(m, &mut stats);

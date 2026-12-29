@@ -1,4 +1,5 @@
 use super::*;
+use crate::verify::expr_ty::{container_elem_ty, vec_elem_ty};
 
 impl Checker {
     pub(super) fn check_stmt(
@@ -244,19 +245,7 @@ impl Checker {
                                     vec![format!("declare `let mut {} = ...;`", base)],
                                 );
                             }
-                            match vinfo.ty {
-                                TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
-                                TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
-                                TypeExpr::Named(ref n) if parse_map_kv_tys(n).is_some() => {
-                                    parse_map_kv_tys(n).unwrap().1
-                                }
-                                TypeExpr::Named(ref n)
-                                    if n.starts_with("Vec<") && n.ends_with('>') =>
-                                {
-                                    TypeExpr::Named(n[4..n.len() - 1].to_string())
-                                }
-                                _ => TypeExpr::U64,
-                            }
+                            container_elem_ty(&vinfo.ty).unwrap_or(TypeExpr::U64)
                         } else {
                             self.error(
                                 "UNDEFINED_VAR",
@@ -543,28 +532,24 @@ impl Checker {
                 span,
             } => {
                 let ity = self.check_expr(iter, f, active_tier, env, None, false);
-                let elem_ty = match ity {
-                    TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
-                    TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
-                    TypeExpr::Named(ref n) if n == "Vec" => TypeExpr::U64,
-                    TypeExpr::Named(ref n) if n.starts_with("Vec<") && n.ends_with('>') => {
-                        TypeExpr::Named(n[4..n.len() - 1].to_string())
-                    }
-                    _ => {
-                        self.error(
-                            "TYPE_MISMATCH",
-                            &f.name,
-                            iter.span(),
-                            format!(
-                                "`for {} in ...` requires Vec/Vec<T>, found {}",
-                                var,
-                                ity.display()
-                            ),
-                            vec![],
-                        );
-                        TypeExpr::U64
-                    }
+                let elem_ty = match &ity {
+                    TypeExpr::Named(n) => vec_elem_ty(n),
+                    _ => None,
                 };
+                let elem_ty = elem_ty.unwrap_or_else(|| {
+                    self.error(
+                        "TYPE_MISMATCH",
+                        &f.name,
+                        iter.span(),
+                        format!(
+                            "`for {} in ...` requires Vec/Vec<T>, found {}",
+                            var,
+                            ity.display()
+                        ),
+                        vec![],
+                    );
+                    TypeExpr::U64
+                });
                 let before_loop_moved = self.moved_bindings.clone();
                 let mut body_env = env.clone();
                 let vi = self.new_var(elem_ty, false, false, true);

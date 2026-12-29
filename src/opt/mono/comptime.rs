@@ -288,46 +288,7 @@ pub(super) fn lower_refinement_types(m: &mut Module, stats: &mut MonoStats) {
         return;
     }
     stats.refinement_types_lowered = aliases.len();
-    let lowered = |ty: &TypeExpr| aliases.expand(ty);
-    let lower = |ty: &mut TypeExpr| *ty = lowered(ty);
-    let lower_params = |params: &mut Vec<Param>| params.iter_mut().for_each(|p| lower(&mut p.ty));
-    let lower_fields = |fs: &mut Vec<FieldDef>| fs.iter_mut().for_each(|f| lower(&mut f.ty));
-    let lower_fn = |f: &mut FnDef| {
-        lower_params(&mut f.params);
-        lower(&mut f.ret_ty);
-        subst_block_types(&mut f.body, &lowered);
-    };
-    for item in &mut m.items {
-        match item {
-            Item::Fn(f) => lower_fn(f),
-            Item::Impl(im) => im.methods.iter_mut().for_each(lower_fn),
-            Item::Test(t) => subst_block_types(&mut t.body, &lowered),
-            Item::Struct(s) => lower_fields(&mut s.fields),
-            Item::Table(t) => lower_fields(&mut t.fields),
-            Item::Typestate(ts) => {
-                for v in &mut ts.variants {
-                    lower_fields(&mut v.fields);
-                }
-            }
-            Item::ExternFn(f) => {
-                lower_params(&mut f.params);
-                lower(&mut f.ret_ty);
-            }
-            Item::Effect(e) => {
-                for op in &mut e.ops {
-                    lower_params(&mut op.params);
-                    lower(&mut op.ret_ty);
-                }
-            }
-            Item::Trait(t) => {
-                for method in &mut t.methods {
-                    lower_params(&mut method.params);
-                    lower(&mut method.ret_ty);
-                }
-            }
-            Item::TypeAlias(_) => {}
-        }
-    }
+    map_module_types(m, &|ty| aliases.expand(ty));
 }
 
 // ============================================================================

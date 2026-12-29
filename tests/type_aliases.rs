@@ -1,3 +1,4 @@
+mod support;
 use axiom::check::{check_module, CheckResult};
 use axiom::incremental::IncrementalDb;
 use axiom::mono::specialize_module;
@@ -5,6 +6,7 @@ use axiom::parser::parse_module;
 use axiom::synth::{diff_verify_modules, synth_from_spec};
 use axiom::workspace::load_workspace;
 use std::{fs, sync::mpsc, thread, time::Duration};
+use support::cli;
 
 const SELF_ALIAS: &str = "type A = A;\nfn f(x: A) -> A { x }";
 const BOX_ALIAS: &str = "struct Box<T> { v: T }\ntype A = Box<A>;\nfn f(x: A) -> u64 { 1 }";
@@ -173,13 +175,7 @@ fn aliases_in_nested_type_arguments_resolve_without_loading_imports() {
 
 #[test]
 fn check_and_run_reject_aliases_that_expand_to_their_own_name() {
-    use std::process::{Command, Stdio};
-    use std::time::Instant;
-
     within_minute(|| {
-        let root = std::env::temp_dir().join(format!("axiom-alias-cli-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let log = root.join("output");
         for items in [
             "type I = u64;
              type Vec = Vec<I>;
@@ -200,37 +196,14 @@ fn check_and_run_reject_aliases_that_expand_to_their_own_name() {
             "struct Box<T> { v: T }
              type Box__u64 = Box<u64>; fn f(x: Box__u64) -> u64 { x.v }",
         ] {
-            fs::write(root.join("main.ax"), program(items)).unwrap();
             for command in ["check", "run"] {
-                let output = fs::File::create(&log).unwrap();
-                let mut child = Command::new(env!("CARGO_BIN_EXE_axiom"))
-                    .current_dir(&root)
-                    .args([command, "main.ax"])
-                    .stdin(Stdio::null())
-                    .stdout(output.try_clone().unwrap())
-                    .stderr(output)
-                    .spawn()
-                    .unwrap();
-                let start = Instant::now();
-                let status = loop {
-                    if let Some(status) = child.try_wait().unwrap() {
-                        break status;
-                    }
-                    if start.elapsed() > Duration::from_secs(30) {
-                        child.kill().unwrap();
-                        child.wait().unwrap();
-                        panic!("{command} timed out: {items}");
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                };
-                let text = fs::read_to_string(&log).unwrap();
+                let (out, err) = cli(&program(items), &[command], 2);
                 assert!(
-                    status.code() == Some(2) && text.contains("[RECURSIVE_TYPE_ALIAS]"),
-                    "{command}: {items}\n{status}\n{text}"
+                    format!("{out}{err}").contains("[RECURSIVE_TYPE_ALIAS]"),
+                    "{command}: {items}\n{out}\n{err}"
                 );
             }
         }
-        fs::remove_dir_all(root).unwrap();
     });
 }
 
@@ -302,4 +275,102 @@ fn workspace_reports_an_alias_cycle_across_imports() {
         fs::remove_dir_all(root).unwrap();
         assert_cycles(&check_module(&ws.merged), &[(5, "B -> A -> B")]);
     });
+}
+
+#[test]
+fn bracketed_types_round_trip_with_their_structure() {
+    use axiom::ast::TypeExpr::*;
+    use axiom::opt::generic_types::parse_generic_inst_str;
+
+    for (text, ty) in [
+        ("u64", U64),
+        ("Vec<u64>", Named("Vec<u64>".into())),
+        ("Map<str, Vec<u64>>", Named("Map<str, Vec<u64>>".into())),
+        ("P<u64 | str>", Named("P<u64 | str>".into())),
+        ("Secret<o, u64>", Secret("o".into(), Box::new(U64))),
+        ("Tainted<str>", Tainted(Box::new(Str))),
+        ("Key<Users>", Key("Users".into())),
+        ("u64 | str", Union(vec![U64, Str])),
+        ("Vec<Secret<o, u64>>", Named("Vec<Secret<o, u64>>".into())),
+    ] {
+        let (_, args) = parse_generic_inst_str(&format!("Outer<{text}>")).unwrap();
+        assert_eq!(args, [ty], "{text}");
+        assert_eq!(args[0].display(), text);
+    }
+}
+
+#[test]
+fn type_arguments_preserve_union_aliases_and_secret_elements() {
+    let source = "module m
+        type Id = u64;
+        struct P<T> { v: T }
+        fn f(x: P<Id | str>) -> u64 | str { x.v }
+        fn g(x: P<u64 | str>) -> u64 | str { f(x) }
+        fn use(v: u64 | str) -> u64 { 7 }
+        fn main() -> u64 { use(g(P<u64 | str> { v: 3 })) }";
+    cli(source, &["check"], 0);
+    let (out, _) = cli(source, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 7"), "{out}");
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let (out, _) = cli(source, &["run", "--jit"], 0);
+        assert!(
+            out.contains("JIT") && out.trim_end().ends_with("=> 7"),
+            "{out}"
+        );
+    }
+    let secret = r#"module m
+        fn main() -> u64 uses { Console } {
+            let mut v: Vec<Secret<owner, u64>> = Vec<Secret<owner, u64>>.new();
+            v.push(secret(3)); let x = v.get(0); Console.print("x", x); v.len()
+        }"#;
+    let (out, _) = cli(secret, &["check"], 2);
+    assert!(out.contains("[INFO_FLOW_SECRET_LEAK]"), "{out}");
+}
+
+#[test]
+fn every_container_holds_the_types_behind_its_aliases() {
+    let source = "module m
+        type Id = u64;
+        struct P<T> { v: T, w: u64 }
+        type J = P<Id>;
+        type U = P<Id> | str;
+        fn f(c: Channel<J>) -> u64 { let a = c.recv(); a.v * 10 + a.w }
+        fn g(x: Vec<Channel<U>>) -> u64 { 0 }
+        fn main() -> u64 {
+            let c = Channel<P<u64>>.new(4); c.send(P<u64> { v: 5, w: 6 });
+            let v: Vec<Channel<P<u64> | str>> = Vec.new();
+            f(c) + g(v)
+        }";
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    let engines = [&["run"][..], &["run", "--jit"]];
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    let engines = [&["run"][..]];
+    for args in engines {
+        let (out, _) = cli(source, args, 0);
+        assert!(out.trim_end().ends_with("=> 56"), "{out}");
+    }
+}
+
+#[test]
+fn an_alias_named_like_a_state_does_not_change_an_enum_that_is_not_loaded() {
+    let source = "module m
+        import absent
+        struct P<T> { v: T }
+        type I = Other<Closed> | bool;
+        type Closed = Conn<Closed>;
+        fn f(x: P<I>) -> u64 { 1 }
+        fn g(x: P<Other<Closed> | bool>) -> u64 { f(x) }
+        fn main() -> u64 { 1 }";
+    let check = check_module(&parse_module(source).unwrap());
+    assert!(check.diagnostics.is_empty(), "{check:?}");
 }

@@ -130,8 +130,9 @@ pub fn merge_namespaced_modules_with_aliases(
         let local_map = per_mod_local_map.get(mname).cloned().unwrap_or_default();
         rewrite_module_items(&mut cloned.items, &local_map, &caller_qual_map);
         for it in cloned.items {
-            let iname = crate::frontend::workspace::item_name(&it);
-            if seen_names.insert(iname) {
+            // A type can have any number of impls.
+            let is_impl = matches!(it, Item::Impl(_));
+            if is_impl || seen_names.insert(crate::frontend::workspace::item_name(&it)) {
                 items.push(it);
             }
         }
@@ -382,9 +383,13 @@ fn resolve_name(
             let base = &raw[..lt];
             let inner = &raw[lt + 1..raw.len() - 1];
             let new_base = resolve_plain_name(base, local_map, qual_map, shadowed);
-            let args: Vec<String> = split_top_level_commas(inner)
+            let args: Vec<String> = split_top_level(inner, ',')
                 .into_iter()
-                .map(|a| resolve_name(a.trim(), local_map, qual_map, shadowed))
+                .map(|a| {
+                    let mut ty = TypeExpr::parse(a);
+                    rewrite_type(&mut ty, local_map, qual_map);
+                    ty.display()
+                })
                 .collect();
             return format!("{}<{}>", new_base, args.join(","));
         }
@@ -411,27 +416,6 @@ fn resolve_plain_name(
         .get(raw)
         .cloned()
         .unwrap_or_else(|| raw.to_string())
-}
-
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (i, ch) in s.char_indices() {
-        match ch {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if start <= s.len() {
-        parts.push(&s[start..]);
-    }
-    parts
 }
 
 fn rewrite_type(

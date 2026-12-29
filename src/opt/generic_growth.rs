@@ -7,8 +7,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_types::{
-    copied_impls, map_fn_types, parse_generic_inst_str, parse_type_from_str, subst_type_expr,
-    Brackets,
+    generic_impls, map_fn_types, parse_generic_inst_str, subst_type_expr, Brackets,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -193,7 +192,7 @@ impl<'m> Mentions<'m> {
                 _ => {}
             }
         }
-        for im in copied_impls(m) {
+        for im in generic_impls(m) {
             mentions.record_impl(im);
         }
         mentions
@@ -232,7 +231,7 @@ impl<'m> Mentions<'m> {
                 Some(instance) => instance,
                 None => return,
             },
-            TypeExpr::Typestate(to, arg) => (to.clone(), vec![parse_type_from_str(arg)]),
+            TypeExpr::Typestate(to, arg) => (to.clone(), vec![TypeExpr::parse(arg)]),
             TypeExpr::Union(alts) => {
                 for alt in alts {
                     self.record(alt, from, params, place, span);
@@ -244,8 +243,8 @@ impl<'m> Mentions<'m> {
             }
             _ => return,
         };
-        for (i, arg) in args.iter().enumerate() {
-            if self.brackets.holds_type(&to, i) {
+        if self.brackets.hold_types(&to) {
+            for arg in &args {
                 self.record(arg, from, params, place, span);
             }
         }

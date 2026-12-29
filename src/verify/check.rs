@@ -1,10 +1,12 @@
 mod concurrency;
+mod conditions;
 mod expressions;
+mod impls;
 mod statements;
 
 use crate::ast::*;
 use crate::fmt;
-use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
+use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns, OnUnknownType};
 use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
 use crate::opt::generic_types::alias_cycles;
 use crate::verify::expr_ty::builtin_method_ty;
@@ -51,9 +53,19 @@ pub struct TypedHoleInfo {
 pub struct CheckResult {
     pub diagnostics: Vec<Diagnostic>,
     pub holes: Vec<TypedHoleInfo>,
+    /// The types of the module have no end, so no function was checked and `holes` is empty.
+    pub stopped: bool,
 }
 
 impl CheckResult {
+    fn stopped(diagnostics: Vec<Diagnostic>) -> Self {
+        CheckResult {
+            diagnostics,
+            holes: Vec::new(),
+            stopped: true,
+        }
+    }
+
     pub fn has_errors(&self) -> bool {
         self.diagnostics.iter().any(|d| d.severity == "ERROR")
     }
@@ -73,7 +85,10 @@ struct VarInfo {
 pub fn check_module(m: &Module) -> CheckResult {
     let mut linked = m.clone();
     crate::stdlib::link_referenced_stdlib(&mut linked);
-    check_module_linked(&linked)
+    let mut res = check_module_linked(&linked);
+    res.diagnostics.extend(impls::duplicate_impls(&linked));
+    res.diagnostics.extend(conditions::circular_conditions(m));
+    res
 }
 
 fn endless_generic_type(growth: &EndlessGrowth) -> Diagnostic {
@@ -90,6 +105,22 @@ fn endless_generic_type(growth: &EndlessGrowth) -> Diagnostic {
         suggestions: vec![
             "pass the type parameters on unchanged there, or name a concrete type".into(),
         ],
+        auto_patches: Vec::new(),
+    }
+}
+
+fn endless_generic_fn(call: &EndlessCall) -> Diagnostic {
+    Diagnostic {
+        code: "ENDLESS_GENERIC_FN".into(),
+        severity: "ERROR".into(),
+        symbol: call.caller.clone(),
+        line: call.span.line,
+        col: call.span.col,
+        message: format!(
+            "the call of '{}' in generic function '{}' needs a larger copy every time: {} -> ...",
+            call.callee, call.caller, call.path
+        ),
+        suggestions: vec!["call it with values of the same types there".into()],
         auto_patches: Vec::new(),
     }
 }
@@ -121,15 +152,19 @@ fn check_module_linked(m: &Module) -> CheckResult {
     let mut diagnostics: Vec<_> = cycles.iter().map(|c| recursive_type_alias(c)).collect();
     diagnostics.extend(endless_growth(m).iter().map(endless_generic_type));
     if !diagnostics.is_empty() {
-        return CheckResult {
-            diagnostics,
-            holes: Vec::new(),
-        };
+        return CheckResult::stopped(diagnostics);
     }
     if crate::opt::generic_types::has_generic_adts(m) {
         let mut mono_mod = m.clone();
-        let bound_obligations =
-            monomorphize_generic_fns(&mut mono_mod, OnUnknownType::AssumeU64).bounds;
+        let GenericFns {
+            bounds: bound_obligations,
+            endless,
+            ..
+        } = monomorphize_generic_fns(&mut mono_mod, OnUnknownType::AssumeU64);
+        // No error in a module without generic types: the interpreter needs no copies there.
+        if !endless.is_empty() {
+            return CheckResult::stopped(endless.iter().map(endless_generic_fn).collect());
+        }
         crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
         let mut res = check_module_linked(&mono_mod);
         // Verify all trait-bound obligations recorded before monomorphization against concrete impls!
@@ -284,7 +319,6 @@ fn check_items(m: &Module) -> CheckResult {
         }
     }
 
-    let mut drop_targets = BTreeSet::new();
     let mut seen_trait_impls: BTreeSet<(String, String)> = BTreeSet::new();
     let mut checker = Checker {
         structs,
@@ -408,10 +442,7 @@ fn check_items(m: &Module) -> CheckResult {
                         if method.name == "drop" && method.ret_ty == TypeExpr::Unit &&
                         matches!(method.params.as_slice(), [p] if p.name == "self" &&
                           p.mode == ParamMode::Read && p.ty == TypeExpr::Named(im.target_ty.clone())));
-                    if !valid
-                        || !checker.structs.contains_key(&im.target_ty)
-                        || !drop_targets.insert(im.target_ty.clone())
-                    {
+                    if !valid || !checker.structs.contains_key(&im.target_ty) {
                         checker.error(
                             "INVALID_DROP_IMPL",
                             &im.target_ty,
@@ -436,15 +467,13 @@ fn check_items(m: &Module) -> CheckResult {
                         );
                     }
                     if let Some(tr) = checker.traits.get(tname).cloned() {
-                        let self_ty = crate::opt::generic_types::parse_type_from_str(&im.target_ty);
+                        let self_ty = TypeExpr::parse(&im.target_ty);
                         let self_subst = BTreeMap::from([("Self".to_string(), self_ty)]);
                         let norm_ty = |checker: &Checker, ty: &TypeExpr| -> TypeExpr {
                             let sub = crate::opt::generic_types::subst_type_expr(ty, &self_subst);
                             let res = checker.resolve_alias(&sub).clone();
                             match res {
-                                TypeExpr::Named(ref n) => {
-                                    crate::opt::generic_types::parse_type_from_str(n)
-                                }
+                                TypeExpr::Named(ref n) => TypeExpr::parse(n),
                                 other => other,
                             }
                         };
@@ -645,6 +674,7 @@ fn check_items(m: &Module) -> CheckResult {
     CheckResult {
         diagnostics: checker.diagnostics,
         holes: checker.holes,
+        stopped: false,
     }
 }
 
@@ -1438,26 +1468,12 @@ impl Checker {
     }
 }
 
-fn parse_type_str_simple(s: &str) -> TypeExpr {
-    match s.trim() {
-        "u64" => TypeExpr::U64,
-        "i64" => TypeExpr::I64,
-        "f64" => TypeExpr::F64,
-        "bool" => TypeExpr::Bool,
-        "str" => TypeExpr::Str,
-        "unit" => TypeExpr::Unit,
-        other => TypeExpr::Named(other.to_string()),
-    }
-}
-
 pub(crate) fn parse_channel_elem_ty(name: &str) -> Option<TypeExpr> {
     if name == "Channel" {
         return Some(TypeExpr::U64);
     }
-    if name.starts_with("Channel<") && name.ends_with('>') {
-        return Some(parse_type_str_simple(&name[8..name.len() - 1]));
-    }
-    None
+    let elem = name.strip_prefix("Channel<")?.strip_suffix('>')?;
+    Some(TypeExpr::parse(elem))
 }
 
 pub(crate) fn parse_map_kv_tys(name: &str) -> Option<(TypeExpr, TypeExpr)> {
@@ -1467,28 +1483,11 @@ pub(crate) fn parse_map_kv_tys(name: &str) -> Option<(TypeExpr, TypeExpr)> {
     if name == "StrMap" {
         return Some((TypeExpr::Str, TypeExpr::U64));
     }
-    if name.starts_with("Map<") && name.ends_with('>') {
-        let inner = &name[4..name.len() - 1];
-        let mut depth = 0usize;
-        let mut split_at = None;
-        for (i, ch) in inner.char_indices() {
-            match ch {
-                '<' => depth += 1,
-                '>' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    split_at = Some(i);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if let Some(pos) = split_at {
-            let k = parse_type_str_simple(&inner[..pos]);
-            let v = parse_type_str_simple(&inner[pos + 1..]);
-            return Some((k, v));
-        }
+    let args = name.strip_prefix("Map<")?.strip_suffix('>')?;
+    match split_top_level(args, ',')[..] {
+        [key, value] => Some((TypeExpr::parse(key), TypeExpr::parse(value))),
+        _ => None,
     }
-    None
 }
 
 impl Checker {

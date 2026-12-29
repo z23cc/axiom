@@ -2,7 +2,7 @@ use super::*;
 
 mod calls;
 mod methods;
-use crate::verify::expr_ty::container_method_ty;
+use crate::verify::expr_ty::{container_elem_ty, container_method_ty};
 
 impl Checker {
     pub(super) fn container_method_ty(
@@ -309,27 +309,16 @@ impl Checker {
                         );
                     }
                     let _kty = self.check_expr(key, f, active_tier, env, None, in_contract);
-                    match vinfo.ty {
-                        TypeExpr::Named(ref n) if n == "Vec<f64>" => TypeExpr::F64,
-                        TypeExpr::Named(ref n) if n == "Vec<str>" => TypeExpr::Str,
-                        TypeExpr::Named(ref n) if n == "Vec" => TypeExpr::U64,
-                        TypeExpr::Named(ref n) if parse_map_kv_tys(n).is_some() => {
-                            parse_map_kv_tys(n).unwrap().1
-                        }
-                        TypeExpr::Named(ref n) if n.starts_with("Vec<") && n.ends_with('>') => {
-                            TypeExpr::Named(n[4..n.len() - 1].to_string())
-                        }
-                        other => {
-                            self.error(
-                                "TYPE_MISMATCH",
-                                &f.name,
-                                *span,
-                                format!("cannot index value of type {}", other.display()),
-                                vec![],
-                            );
-                            TypeExpr::U64
-                        }
-                    }
+                    container_elem_ty(&vinfo.ty).unwrap_or_else(|| {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            *span,
+                            format!("cannot index value of type {}", vinfo.ty.display()),
+                            vec![],
+                        );
+                        TypeExpr::U64
+                    })
                 } else {
                     if !in_contract {
                         self.check_effect_and_tier_for_table(table, f, active_tier, *span);
@@ -715,7 +704,7 @@ impl Checker {
                             .strip_prefix("__Closure<")
                             .and_then(|s| s.strip_suffix('>'))
                         {
-                            if let Some((arity_s, ret_s)) = inner.split_once('|') {
+                            if let Some((arity_s, ret_s)) = inner.split_once(',') {
                                 let expected_arity: usize = arity_s.parse().unwrap_or(0);
                                 if args.len() != expected_arity {
                                     self.error(
@@ -741,13 +730,9 @@ impl Checker {
                                         in_contract,
                                     );
                                 }
-                                return match ret_s {
-                                    "i64" => TypeExpr::I64,
-                                    "f64" => TypeExpr::F64,
-                                    "bool" => TypeExpr::Bool,
-                                    "str" => TypeExpr::Str,
-                                    "unit" => TypeExpr::Unit,
-                                    _ => TypeExpr::U64,
+                                return match TypeExpr::parse(ret_s) {
+                                    TypeExpr::Named(_) => TypeExpr::U64,
+                                    ty => ty,
                                 };
                             }
                         }
@@ -803,20 +788,12 @@ impl Checker {
                 expected,
                 in_contract,
             ),
-            Expr::Declassify { expr: inner, .. } => {
-                let ity = self.check_expr(inner, f, active_tier, env, None, in_contract);
-                match ity {
-                    TypeExpr::Secret(_, t) => *t,
-                    other => other,
-                }
-            }
-            Expr::Sanitize { expr: inner, .. } => {
-                let ity = self.check_expr(inner, f, active_tier, env, None, in_contract);
-                match ity {
-                    TypeExpr::Tainted(t) => *t,
-                    other => other,
-                }
-            }
+            Expr::Declassify { expr: inner, .. } => self
+                .check_expr(inner, f, active_tier, env, None, in_contract)
+                .declassified(),
+            Expr::Sanitize { expr: inner, .. } => self
+                .check_expr(inner, f, active_tier, env, None, in_contract)
+                .sanitized(),
             Expr::TierRpc { tier, body, span } => {
                 let rty = self.check_block(body, f, *tier, &mut env.clone(), expected);
                 if active_tier == Tier::Client && *tier == Tier::Server && rty.is_secret() {
@@ -1088,7 +1065,7 @@ impl Checker {
                     self.bind(&mut cenv, p, vi, f, *span);
                 }
                 let ret_ty = self.check_expr(body, f, active_tier, &mut cenv, None, in_contract);
-                TypeExpr::Named(format!("__Closure<{}|{}>", params.len(), ret_ty.display()))
+                TypeExpr::Named(format!("__Closure<{},{}>", params.len(), ret_ty.display()))
             }
             Expr::Comptime { expr: inner, .. } => {
                 let pure_fn = FnDef {
