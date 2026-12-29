@@ -281,6 +281,22 @@ fn growing_calls_in_generic_struct_modules_are_rejected() {
 }
 
 #[test]
+fn other_copies_of_a_function_with_an_endless_call_are_still_checked() {
+    let source = "module m
+        struct S { v: Vec<u64> }
+        fn f<T>(x: T, n: u64) -> u64 {
+            let y = x;
+            if n == 0 { 0 } else {
+                let v: Vec<T> = Vec<T>.new();
+                f(v, n - 1) + f(S { v: Vec.new() }, n - 1)
+            }
+        }
+        fn main() -> u64 { f(1, 2) }";
+    let (out, _) = cli(source, &["check"], 2);
+    assert!(out.contains("[DROP_ALIAS]"), "{out}");
+}
+
+#[test]
 fn growing_calls_can_run_without_native_specialization() {
     for source in [
         "module m
