@@ -1,6 +1,7 @@
 //! Shadowed-binding alpha renaming and short-circuit boolean desugaring for deterministic drops.
 
 use super::*;
+use crate::opt::mono::merged_stage;
 
 // ============================================================================
 // PRE-PASS 1: Alpha-rename shadowed bindings so every local has a unique name.
@@ -284,6 +285,47 @@ pub(super) fn alpha_rename_expr(
     }
 }
 
+/// Gives a place to the temporaries that a loop needs before it runs its body. What a `for` reads
+/// goes into variables before the loop, and the condition of a `while` into a block of its own.
+pub(super) fn bind_loop_inputs(
+    stmts: Vec<Stmt>,
+    ip: &InterprocInfo,
+    counter: &mut usize,
+) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    let mut bind = |e: &mut Expr, out: &mut Vec<Stmt>| {
+        *counter += 1;
+        let name = format!("__ax_loop_{}", *counter);
+        let span = e.span();
+        out.push(Stmt::Let {
+            mutable: false,
+            name: name.clone(),
+            ty: None,
+            value: std::mem::replace(e, Expr::Var(name, span)),
+            span,
+        });
+    };
+    for mut stmt in stmts {
+        match &mut stmt {
+            Stmt::ForIn { iter, .. } if !matches!(iter, Expr::Var(_, _)) => bind(iter, &mut out),
+            Stmt::ForRange { start, end, .. } | Stmt::ParFor { start, end, .. }
+                if expr_may_produce_owned_temp(start, ip)
+                    || expr_may_produce_owned_temp(end, ip) =>
+            {
+                bind(start, &mut out);
+                bind(end, &mut out);
+            }
+            Stmt::While { cond, .. } if expr_may_produce_owned_temp(cond, ip) => {
+                let unit = Expr::UnitLit(cond.span());
+                *cond = std::mem::replace(cond, unit).in_block(Vec::new());
+            }
+            _ => {}
+        }
+        out.push(stmt);
+    }
+    out
+}
+
 // ============================================================================
 // PRE-PASS 2: Lower short-circuit `&&` / `||` whose RHS moves an owner into
 // explicit `if` branches so drop flags only clear when the RHS actually runs.
@@ -368,9 +410,14 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
                     .iter()
                     .any(|(_, v)| expr_may_produce_owned_temp(v, ip))
         }
-        Expr::VariantLit { fields, .. } => fields
-            .iter()
-            .any(|(_, v)| expr_may_produce_owned_temp(v, ip)),
+        Expr::VariantLit {
+            typestate, fields, ..
+        } => {
+            ip.custom_kind(typestate).is_some()
+                || fields
+                    .iter()
+                    .any(|(_, v)| expr_may_produce_owned_temp(v, ip))
+        }
         Expr::Call { callee, args, .. } => {
             if callee.starts_with("__ax_vec_map_")
                 || callee.starts_with("__ax_vec_filter_")
@@ -396,6 +443,7 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
                 .iter()
                 .any(|((_, m), rt)| m == method && ip.kind_from_type(rt).is_some());
             owned_ret
+                || matches!(merged_stage(method).0, "map" | "filter")
                 || expr_may_produce_owned_temp(receiver, ip)
                 || args
                     .iter()
@@ -428,8 +476,10 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
                         | ("Tensor", "zeros" | "fill" | "arange" | "load_gguf")
                 )
                 || matches!(
-                    method.as_str(),
-                    "add"
+                    merged_stage(method).0,
+                    "map"
+                        | "filter"
+                        | "add"
                         | "matmul"
                         | "gelu"
                         | "softmax"
@@ -465,7 +515,7 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
         | Expr::Comptime { expr: x, .. }
         | Expr::Try { expr: x, .. }
         | Expr::Old(x, _) => expr_may_produce_owned_temp(x, ip),
-        Expr::VecLit { elems, .. } => elems.iter().any(|el| expr_may_produce_owned_temp(el, ip)),
+        Expr::VecLit { .. } => true,
         Expr::FormatStr { parts, .. } => parts.iter().any(|p| match p {
             FormatPart::Expr(ex) => expr_may_produce_owned_temp(ex, ip),
             FormatPart::Lit(_) => false,

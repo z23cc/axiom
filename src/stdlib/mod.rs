@@ -534,7 +534,7 @@ fn collect_block_refs(blk: &Block, out: &mut BTreeSet<String>) {
 fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
     match e {
         Expr::MethodCall { receiver, args, .. } => {
-            out.insert(receiver.clone());
+            collect_named_ref(receiver, out);
             for a in args {
                 collect_expr_refs(&a.expr, out);
             }

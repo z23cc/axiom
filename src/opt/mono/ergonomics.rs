@@ -544,6 +544,32 @@ fn block_resizes_vec(blk: &Block, vname: &str) -> bool {
     false
 }
 
+/// `lower_ergo_expr` for an `e` that runs several times, or not at all, while the statement around
+/// it runs once. So the literals in `e` are made in `e`, and not before the statement.
+fn lower_ergo_in_place(
+    e: &mut Expr,
+    table_names: &BTreeSet<String>,
+    vec_kinds: &mut BTreeMap<String, String>,
+    safe_bounds: &BTreeMap<String, String>,
+    counter: &mut usize,
+    stats: &mut MonoStats,
+) {
+    let mut literals = Vec::new();
+    lower_ergo_expr(
+        e,
+        table_names,
+        vec_kinds,
+        safe_bounds,
+        &mut literals,
+        counter,
+        stats,
+    );
+    if !literals.is_empty() {
+        let unit = Expr::UnitLit(e.span());
+        *e = std::mem::replace(e, unit).in_block(literals);
+    }
+}
+
 fn lower_ergo_expr(
     e: &mut Expr,
     table_names: &BTreeSet<String>,
@@ -637,7 +663,7 @@ fn lower_ergo_expr(
                 span: s,
             };
         }
-        Expr::Binary { lhs, rhs, .. } => {
+        Expr::Binary { op, lhs, rhs, .. } => {
             lower_ergo_expr(
                 lhs,
                 table_names,
@@ -647,6 +673,10 @@ fn lower_ergo_expr(
                 counter,
                 stats,
             );
+            if matches!(op, BinOp::And | BinOp::Or) {
+                lower_ergo_in_place(rhs, table_names, vec_kinds, safe_bounds, counter, stats);
+                return;
+            }
             lower_ergo_expr(
                 rhs,
                 table_names,
@@ -747,26 +777,9 @@ fn lower_ergo_expr(
                 stats,
             );
             for a in arms {
-                if let Some(g) = &mut a.guard {
-                    lower_ergo_expr(
-                        g,
-                        table_names,
-                        vec_kinds,
-                        safe_bounds,
-                        hoist,
-                        counter,
-                        stats,
-                    );
+                for e in a.guard.iter_mut().chain([&mut a.body]) {
+                    lower_ergo_in_place(e, table_names, vec_kinds, safe_bounds, counter, stats);
                 }
-                lower_ergo_expr(
-                    &mut a.body,
-                    table_names,
-                    vec_kinds,
-                    safe_bounds,
-                    hoist,
-                    counter,
-                    stats,
-                );
             }
         }
         _ => {}
@@ -1140,18 +1153,9 @@ fn lower_ergo_block(
                 out.push(stmt);
             }
             Stmt::While { cond, body, .. } => {
-                lower_ergo_expr(
-                    cond,
-                    table_names,
-                    vec_kinds,
-                    safe_bounds,
-                    &mut hoist,
-                    counter,
-                    stats,
-                );
+                lower_ergo_in_place(cond, table_names, vec_kinds, safe_bounds, counter, stats);
                 let mut sb = safe_bounds.clone();
                 lower_ergo_block(body, table_names, vec_kinds, &mut sb, counter, stats);
-                out.extend(hoist);
                 out.push(stmt);
             }
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {

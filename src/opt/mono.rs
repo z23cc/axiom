@@ -6,7 +6,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
-use crate::opt::generic_types::{map_module_types, Aliases};
+use crate::opt::generic_types::{map_module_types, Aliases, Rewrite};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default)]
@@ -62,6 +62,7 @@ mod ergonomics;
 mod traits;
 
 use closures::defunctionalize_vec_closures;
+pub(crate) use closures::{mark_merged_stages, merged_stage};
 use comptime::{eval_comptime_exprs, lower_refinement_types};
 use effects::specialize_effects;
 use ergonomics::lower_ergonomics_and_bounds;

@@ -265,7 +265,7 @@ pub(super) fn expr_will_hoist_temp(
             args,
             ..
         } => {
-            if matches!(method.as_str(), "__drop" | "__retain" | "send") {
+            if matches!(method.as_str(), "__drop" | "__retain") {
                 return false;
             }
             let takes = ip.method_take_params(receiver, method, var_types);
@@ -490,6 +490,9 @@ pub(super) fn hoist_single_owned_temp(
     *counter += 1;
     let tmp = format!("__ax_tmp_{}", *counter);
     let mut val = std::mem::replace(slot, Expr::Var(tmp.clone(), sp));
+    // Only the interpreter has literals here. For the native backends `lower_ergonomics_and_bounds`
+    // has put them in variables, which live until the end of the block.
+    let is_literal = matches!(peel_transparent(&val), Expr::VecLit { .. });
     if prov == Provenance::Mixed {
         *counter += 1;
         let flag = format!("__ax_live_{}_{}", tmp, *counter);
@@ -546,7 +549,8 @@ pub(super) fn hoist_single_owned_temp(
     });
     var_kinds.insert(tmp.clone(), kind);
     var_types.insert(tmp.clone(), ty);
-    stmt_temps.push((tmp, sp));
+    let owned_by = if is_literal { local_owned } else { stmt_temps };
+    owned_by.push((tmp, sp));
 }
 
 /// Hoist fresh owned temporaries passed as non-`take` call arguments or projected through
@@ -801,7 +805,7 @@ pub(super) fn hoist_owned_temps_in_expr(
             args,
             ..
         } => {
-            if matches!(method.as_str(), "__drop" | "__retain" | "send") {
+            if matches!(method.as_str(), "__drop" | "__retain") {
                 return;
             }
             let takes = ip.method_take_params(receiver, method, var_types).cloned();

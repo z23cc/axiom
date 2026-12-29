@@ -24,6 +24,7 @@ fn program(body: &str) -> String {
 fn a_key_that_an_engine_cannot_compare_is_refused() {
     for key in [
         "f64",
+        "f32",
         "F",
         "K",
         "C",
@@ -115,6 +116,11 @@ fn every_engine_finds_the_same_keys() {
             "let mut v = Map<str, u64>.new(); v.set(\"a\", 7);
              let k = taint(\"a\"); if v.has(k) { v.get(k) } else { 1 }",
             "7",
+        ),
+        (
+            "let mut v: Map<u8, u64> = Map.new(); let mut w = Map<i32, u64>.new();
+             v.set(200, 7); w.set(-2, 9); if w.has(2) { 1 } else { v.get(200) * 10 + w[-2] }",
+            "79",
         ),
         (
             "let mut b = Box<str> { m: Map<str, u64>.new() };

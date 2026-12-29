@@ -19,6 +19,7 @@ pub(super) fn process_block(
     inserted: &mut usize,
     moves_tracked: &mut usize,
 ) {
+    blk.stmts = bind_loop_inputs(std::mem::take(&mut blk.stmts), ip, counter);
     let mut cond_moved = BTreeSet::new();
     collect_cond_moved_in_block(blk, ip, var_types, false, false, &mut cond_moved);
 

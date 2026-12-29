@@ -34,9 +34,14 @@ impl Value {
     }
 }
 
-/// The number of owners of each container. The runtime counts the containers in here as live.
 #[derive(Debug, Default)]
-pub(super) struct Owners(BTreeMap<Container, usize>);
+pub(super) struct Owners {
+    /// The number of owners of each container. The runtime counts the containers in here as live.
+    count: BTreeMap<Container, usize>,
+    /// The vector that a place holds instead of one it was given, see `retype_vec`. Whoever gave
+    /// the old one may still have to drop it.
+    retyped: BTreeMap<Container, Container>,
+}
 
 impl Clone for Owners {
     /// The runtime counts a container once, so the copy of a world owns nothing.
@@ -48,7 +53,7 @@ impl Clone for Owners {
 impl Drop for Owners {
     /// A program that ends with a fault, or returns a container, does not free all of them.
     fn drop(&mut self) {
-        for _ in self.0.keys() {
+        for _ in self.count.keys() {
             unsafe { ax_mem_track_free() };
         }
     }
@@ -57,6 +62,16 @@ impl Drop for Owners {
 impl VirtualWorld {
     pub(super) fn new_vec(&mut self, ty: &str) -> Value {
         let vec = self.empty_vec(ty);
+        self.own(vec)
+    }
+
+    /// What a `map` or `filter` returns. Nobody owns the vector of a `merged` one.
+    pub(super) fn stage_vec(&mut self, items: Vec<u64>, merged: bool) -> Value {
+        self.vecs.push(items);
+        let vec = Value::VecHandle(self.vecs.len() - 1);
+        if merged {
+            return vec;
+        }
         self.own(vec)
     }
 
@@ -121,9 +136,11 @@ impl VirtualWorld {
             }
             _ => {}
         }
-        let owners = untyped.container().and_then(|c| self.owners.0.remove(&c));
-        if let (Some(owners), Some(vec)) = (owners, vec.container()) {
-            self.owners.0.insert(vec, owners);
+        if let (Some(old), Some(new)) = (untyped.container(), vec.container()) {
+            if let Some(owners) = self.owners.count.remove(&old) {
+                self.owners.count.insert(new, owners);
+                self.owners.retyped.insert(old, new);
+            }
         }
         vec
     }
@@ -140,7 +157,7 @@ impl VirtualWorld {
                 | Value::VecStructHandle(_)
         ) && tasks::in_arena();
         if let Some(container) = v.container().filter(|_| !in_arena) {
-            self.owners.0.insert(container, 1);
+            self.owners.count.insert(container, 1);
             unsafe { ax_mem_track_alloc() };
         }
         v
@@ -148,7 +165,7 @@ impl VirtualWorld {
 
     /// One more task owns the channel `v`.
     pub(super) fn retain(&mut self, v: &Value) {
-        if let Some(owners) = v.container().and_then(|c| self.owners.0.get_mut(&c)) {
+        if let Some(owners) = v.container().and_then(|c| self.owners.count.get_mut(&c)) {
             *owners += 1;
         }
     }
@@ -158,13 +175,16 @@ impl VirtualWorld {
         if let Value::TensorPtr(p) = v {
             unsafe { axiom_tensor_drop(*p as *mut c_void) };
         }
-        let Some(container) = v.container() else {
+        let Some(mut container) = v.container() else {
             return;
         };
-        if let Some(owners) = self.owners.0.get_mut(&container) {
+        while let Some(new) = self.owners.retyped.get(&container) {
+            container = *new;
+        }
+        if let Some(owners) = self.owners.count.get_mut(&container) {
             *owners -= 1;
             if *owners == 0 {
-                self.owners.0.remove(&container);
+                self.owners.count.remove(&container);
                 unsafe { ax_mem_track_free() };
             }
         }

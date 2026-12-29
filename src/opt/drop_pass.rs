@@ -197,6 +197,8 @@ pub(super) fn infer_expr_type(
         Some(TypeExpr::Typestate(ts, _)) if matches!(peeled, Expr::VariantLit { .. }) => {
             Some(TypeExpr::Named(ts))
         }
+        // As in `infer_veclit_ctor`, where the type of the elements is not known.
+        None if matches!(peeled, Expr::VecLit { .. }) => Some(TypeExpr::Named("Vec".into())),
         other => other,
     }
 }

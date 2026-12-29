@@ -1,5 +1,6 @@
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
+use crate::opt::mono::merged_stage;
 use crate::verify::expr_ty::vec_elem_ty;
 
 impl<'a> Interpreter<'a> {
@@ -13,6 +14,7 @@ impl<'a> Interpreter<'a> {
         old_env: Option<&BTreeMap<String, Value>>,
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
+        let (method, merged) = merged_stage(method);
         // Zero-cost higher-order Vec combinators (`v.map(|x| ...)`, `v.filter(|x| ...)`, `v.fold(init, |a, x| ...)`)
         if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
             if matches!(method, "map" | "filter" | "fold") {
@@ -34,9 +36,7 @@ impl<'a> Interpreter<'a> {
                             let res = self.eval_own_body(body, &mut cenv, old_env, old_tables)?;
                             out_vec.push(res.as_i128().unwrap_or(0) as u64);
                         }
-                        let new_id = self.world.vecs.len();
-                        self.world.vecs.push(out_vec);
-                        Ok(self.world.own(Value::VecHandle(new_id)))
+                        Ok(self.world.stage_vec(out_vec, merged))
                     }
                     "filter" => {
                         let Some(Expr::Closure { params, body, .. }) =
@@ -59,9 +59,7 @@ impl<'a> Interpreter<'a> {
                                 out_vec.push(val);
                             }
                         }
-                        let new_id = self.world.vecs.len();
-                        self.world.vecs.push(out_vec);
-                        Ok(self.world.own(Value::VecHandle(new_id)))
+                        Ok(self.world.stage_vec(out_vec, merged))
                     }
                     "fold" => {
                         let init = if let Some(a0) = args.first() {

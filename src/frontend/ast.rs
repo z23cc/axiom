@@ -812,6 +812,18 @@ impl Expr {
         }
     }
 
+    /// `self` in a block of its own, after `stmts`.
+    pub(crate) fn in_block(self, stmts: Vec<Stmt>) -> Expr {
+        let span = self.span();
+        let block = |stmts, tail| Block { stmts, tail, span };
+        Expr::IfExpr {
+            cond: Box::new(Expr::BoolLit(true, span)),
+            then_blk: block(stmts, Some(Box::new(self))),
+            else_blk: block(Vec::new(), None),
+            span,
+        }
+    }
+
     /// A constant of type `i64`. A bare non-negative `IntLit` means `u64`; a negation is
     /// always `i64`, so it carries the type of a non-negative one.
     pub fn i64_const(n: i64, span: Span) -> Expr {
