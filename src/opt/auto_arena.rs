@@ -7,10 +7,15 @@
 //! callees). Wraps qualifying functions automatically in an implicit `arena { ... }`
 //! scope so repeated scratch allocations run in O(1) bump-pointer time with ZERO `malloc`/`free`
 //! churn and ZERO user annotations.
+//!
+//! The scans here find the places where an arena pays off. They do not see that two names can stand
+//! for one container, so whether an arena is safe is decided by the check that also judges those in
+//! the source (`verify::check::arenas`).
 
 mod scratch;
 
 use crate::ast::*;
+use crate::verify::check::unsafe_arenas;
 use crate::verify::effects::{collect_block_calls, root_var, CallGraph};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,30 +47,61 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
         })
         .collect();
     let sharing = graph.calls_that_share_memory();
+    let promote_loops = |f: &mut FnDef| {
+        if f.tier == Tier::Gpu
+            || !f.type_params.is_empty()
+            || f.memo
+            || !f.fails.is_empty()
+            || has_tables
+        {
+            return 0;
+        }
+        let params = f.params.iter();
+        let mut outer_tys = params
+            .map(|p| (p.name.clone(), Some(p.ty.clone())))
+            .collect();
+        promote_loop_arenas_in_block(&mut f.body, &mut outer_tys, &sharing, false)
+    };
     let mut promoted = 0usize;
+    // The functions with one arena for everything, as they were without it.
+    let mut bodies: BTreeMap<String, Block> = BTreeMap::new();
+    let mut changed = BTreeSet::new();
     for item in &mut m.items {
-        if let Item::Fn(f) = item {
-            // `uses` names the tables of the called functions, too.
-            if should_auto_arena(f, &called_in_loop)
-                && !f.uses.iter().any(|u| tables.contains(u))
-                && !shares_memory(&f.body, &sharing)
-            {
-                wrap_fn_in_auto_arena(f);
-                promoted += 1;
-            } else if f.tier != Tier::Gpu
-                && f.type_params.is_empty()
-                && !f.memo
-                && f.fails.is_empty()
-                && !has_tables
-            {
-                let mut outer_tys: BTreeMap<String, Option<TypeExpr>> = BTreeMap::new();
-                for p in &f.params {
-                    outer_tys.insert(p.name.clone(), Some(p.ty.clone()));
-                }
-                promoted +=
-                    promote_loop_arenas_in_block(&mut f.body, &mut outer_tys, &sharing, false);
+        let Item::Fn(f) = item else { continue };
+        // `uses` names the tables of the called functions, too.
+        let added = if should_auto_arena(f, &called_in_loop)
+            && !f.uses.iter().any(|u| tables.contains(u))
+            && !shares_memory(&f.body, &sharing)
+        {
+            bodies.insert(f.name.clone(), f.body.clone());
+            wrap_fn_in_auto_arena(f);
+            1
+        } else {
+            promote_loops(f)
+        };
+        if added > 0 {
+            changed.insert(f.name.clone());
+        }
+        promoted += added;
+    }
+    while promoted > 0 {
+        let found = unsafe_arenas(m, &changed);
+        let mut removed = 0;
+        for item in &mut m.items {
+            let Item::Fn(f) = item else { continue };
+            let is_unsafe = |span: Span| found.contains(&(f.name.clone(), span.line, span.col));
+            if bodies.contains_key(&f.name) && is_unsafe(f.body.span) {
+                f.body = bodies.remove(&f.name).expect("just found");
+                removed += 1;
+                promoted += promote_loops(f);
+            } else {
+                removed += remove_loop_arenas(&mut f.body, &is_unsafe);
             }
         }
+        if removed == 0 {
+            break;
+        }
+        promoted -= removed;
     }
     promoted
 }
@@ -875,4 +911,39 @@ fn promote_loop_arenas_in_block(
         }
     }
     promoted
+}
+
+/// Takes away what `promote_loop_arenas_in_block` added to the loops at the places that `is_unsafe`.
+/// Returns how many these were.
+fn remove_loop_arenas(blk: &mut Block, is_unsafe: &impl Fn(Span) -> bool) -> usize {
+    let mut removed = 0usize;
+    for stmt in &mut blk.stmts {
+        match stmt {
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                removed += remove_loop_arenas(then_blk, is_unsafe);
+                if let Some(eb) = else_blk {
+                    removed += remove_loop_arenas(eb, is_unsafe);
+                }
+            }
+            Stmt::ForRange { body, span, .. } | Stmt::While { body, span, .. } => {
+                removed += remove_loop_arenas(body, is_unsafe);
+                // One in the source has a place of its own.
+                match &mut body.stmts[..] {
+                    [Stmt::Arena {
+                        body: inner,
+                        span: at,
+                    }] if at == span && is_unsafe(*span) => {
+                        body.stmts = std::mem::take(&mut inner.stmts);
+                        removed += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Stmt::Arena { body, .. } => removed += remove_loop_arenas(body, is_unsafe),
+            _ => {}
+        }
+    }
+    removed
 }

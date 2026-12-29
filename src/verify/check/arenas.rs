@@ -157,6 +157,7 @@ struct Known<'m> {
     /// What assignments add to a variable, by function, declaration and name.
     assigned: BTreeMap<(usize, usize, usize, &'m str), Memory>,
     to_walk: BTreeSet<usize>,
+    walked: BTreeSet<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -204,9 +205,10 @@ struct Var<'m> {
 struct Frame<'m> {
     callee: Callee<'m>,
     vars: Vec<Var<'m>>,
-    /// The innermost arena of the function itself, or `CALL`.
-    arena: Region,
-    /// Where new values are: in `arena`, or `STATIC` in a task.
+    /// The arenas around the code here, from the outside in. The first is `CALL + 1`. One without a
+    /// span is of a function that runs this closure in it.
+    arenas: Vec<Option<Span>>,
+    /// Where new values are: in the innermost arena, or `STATIC` in a task.
     alloc: Region,
     /// The variables up to here are not of the task that runs the code.
     outside_task: usize,
@@ -234,28 +236,60 @@ struct Walk<'a, 'm> {
     frame: Frame<'m>,
     /// The function that runs the code here in an arena or a task of its own.
     runner: Option<&'a str>,
+    found: Found,
+}
+
+#[derive(Clone, Default)]
+struct Found {
     escapes: Vec<Diagnostic>,
+    /// The arenas that a value in `escapes` was made in, and those that run what a caller gave.
+    unsafe_arenas: Vec<Span>,
 }
 
 /// One error for each value that can be used after its `arena` block ended. `m` has no generic
 /// functions: what a value of type `T` points into is only known in a copy.
 pub(super) fn escapes(m: &Module, has_errors: bool) -> Vec<Diagnostic> {
+    let mut reported = BTreeSet::new();
     let program = Program::of(m, has_errors);
+    let found = walk(&program, (0..program.functions.len()).collect());
+    let mut found: Vec<_> = found.into_iter().flat_map(|f| f.escapes).collect();
+    found.retain(|d| reported.insert((d.line, d.col)));
+    found
+}
+
+/// The function, line and column of each `arena` block in `functions` that may free something too
+/// early. If it is in another one, that can be unsafe as well, and only shows without the inner one.
+pub(crate) fn unsafe_arenas(
+    m: &Module,
+    functions: &BTreeSet<String>,
+) -> BTreeSet<(String, usize, usize)> {
+    let program = Program::of(m, false);
+    let functions = functions.iter().map(|name| program.fns[name.as_str()]);
+    let found = walk(&program, functions.collect());
+    let by_function = program.functions.iter().zip(found);
+    by_function
+        .flat_map(|(f, found)| {
+            let arenas = found.unsafe_arenas.into_iter();
+            arenas.map(|span| (f.name.clone(), span.line, span.col))
+        })
+        .collect()
+}
+
+/// What is wrong in each of the functions `to_walk`, and in those that they call.
+fn walk(program: &Program, to_walk: BTreeSet<usize>) -> Vec<Found> {
     let mut known = Known {
-        to_walk: (0..program.functions.len()).collect(),
+        to_walk,
         ..Known::default()
     };
-    let mut found: Vec<Vec<Diagnostic>> = vec![Vec::new(); program.functions.len()];
+    let mut found = vec![Found::default(); program.functions.len()];
     // In rounds, or a caller of many functions would be walked again after each of them.
     while !known.to_walk.is_empty() {
         for function in std::mem::take(&mut known.to_walk) {
             known.to_walk.remove(&function);
-            found[function] = Walk::new(&program, &mut known, function).run();
+            known.walked.insert(function);
+            found[function] = Walk::new(program, &mut known, function).run();
         }
     }
-    let mut reported = BTreeSet::new();
-    let mut found: Vec<_> = found.into_iter().flatten().collect();
-    found.retain(|d| reported.insert((d.line, d.col)));
     found
 }
 
@@ -376,11 +410,11 @@ impl<'a, 'm> Walk<'a, 'm> {
             function,
             frame: Frame::new(Callee::Function(function)),
             runner: None,
-            escapes: Vec::new(),
+            found: Found::default(),
         }
     }
 
-    fn run(mut self) -> Vec<Diagnostic> {
+    fn run(mut self) -> Found {
         let f = &self.program.functions[self.function];
         for (i, p) in f.params.iter().enumerate() {
             self.bind_param(i, &p.name, &p.ty, p.span);
@@ -395,7 +429,7 @@ impl<'a, 'm> Walk<'a, 'm> {
                 self.drop_value(var.name, var.value, var.ty.as_ref(), true, var.declared);
             }
         }
-        self.escapes
+        self.found
     }
 
     fn find(&self, name: &str) -> Option<usize> {
@@ -540,7 +574,7 @@ impl<'a, 'm> Walk<'a, 'm> {
             return;
         }
         if value.newest > CALL {
-            self.report(ty, span, keeper);
+            self.report(value.newest, ty, span, keeper);
         } else if place.params == 0 {
             self.add(value, |summary| &mut summary.shares);
         } else {
@@ -556,7 +590,7 @@ impl<'a, 'm> Walk<'a, 'm> {
             return;
         }
         if value.newest > CALL {
-            self.report(ty, span, Keeper::Caller);
+            self.report(value.newest, ty, span, Keeper::Caller);
         } else {
             self.add(value, |summary| &mut summary.returns);
         }
@@ -581,7 +615,16 @@ impl<'a, 'm> Walk<'a, 'm> {
         }
     }
 
-    fn report(&mut self, ty: Option<&TypeExpr>, span: Span, keeper: Keeper) {
+    /// `region` is an arena.
+    fn mark_unsafe(&mut self, region: Region) {
+        let arena = self.frame.arenas.get(region - CALL - 1);
+        let span = arena.copied().flatten();
+        self.found.unsafe_arenas.extend(span);
+    }
+
+    /// Something of type `ty` that can point into arena `region` is kept for too long.
+    fn report(&mut self, region: Region, ty: Option<&TypeExpr>, span: Span, keeper: Keeper) {
+        self.mark_unsafe(region);
         let ty = ty.map_or("unknown type".into(), TypeExpr::display);
         let mut message = match keeper {
             Keeper::Variable(name) => format!(
@@ -612,7 +655,7 @@ impl<'a, 'm> Walk<'a, 'm> {
         if let Some(name) = self.runner {
             message += &format!(" ('{name}' runs this closure in an arena or a task of its own)");
         }
-        self.escapes.push(Diagnostic {
+        self.found.escapes.push(Diagnostic {
             code: "ARENA_ESCAPE_VIOLATION".into(),
             severity: "ERROR".into(),
             symbol: self.program.functions[self.function].name.clone(),
@@ -770,7 +813,7 @@ impl<'a, 'm> Walk<'a, 'm> {
             Stmt::Spawn { body, .. } => self.in_task(|walk| {
                 walk.block(body);
             }),
-            Stmt::Arena { body, .. } => self.in_arena(|walk| {
+            Stmt::Arena { body, span } => self.in_arena(Some(*span), |walk| {
                 walk.block(body);
             }),
             Stmt::ExprStmt { expr, .. } => {
@@ -788,13 +831,13 @@ impl<'a, 'm> Walk<'a, 'm> {
         (self.frame.alloc, self.frame.outside_task) = outer;
     }
 
-    fn in_arena(&mut self, run: impl FnOnce(&mut Self)) {
-        let frame = &mut self.frame;
-        let outer = (frame.alloc, frame.arena);
-        frame.arena += 1;
-        frame.alloc = frame.arena;
+    fn in_arena(&mut self, arena: Option<Span>, run: impl FnOnce(&mut Self)) {
+        let outer = self.frame.alloc;
+        self.frame.arenas.push(arena);
+        self.frame.alloc = CALL + self.frame.arenas.len();
         run(self);
-        (self.frame.alloc, self.frame.arena) = outer;
+        self.frame.arenas.pop();
+        self.frame.alloc = outer;
     }
 
     fn let_stmt(&mut self, name: &'m str, ty: Option<&TypeExpr>, value: &'m Expr, span: Span) {
@@ -1040,6 +1083,9 @@ impl<'a, 'm> Walk<'a, 'm> {
             in_arena: self.frame.alloc > CALL,
         };
         self.learn(|summary| summary.calls.insert(call));
+        if call.in_arena {
+            self.mark_unsafe(self.frame.alloc);
+        }
         let value = args.iter().fold(self.fresh(), |all, arg| all.or(arg.value));
         let program = self.program;
         let given = &program.callee(self.frame.callee).1[param];
@@ -1119,7 +1165,16 @@ impl<'a, 'm> Walk<'a, 'm> {
     /// A call of `callee` with these arguments.
     fn apply(&mut self, callee: Callee<'m>, args: &[Arg<'m>], span: Span) -> Memory {
         let callers = self.known.callers.entry(callee).or_default();
-        callers.insert(self.function);
+        if callers.insert(self.function) {
+            let all = 0..self.program.functions.len();
+            let code = match callee {
+                Callee::Function(f) => f..f + 1,
+                // The handlers can be anywhere.
+                Callee::Operation(..) => all,
+            };
+            let new = code.filter(|f| !self.known.walked.contains(f));
+            self.known.to_walk.extend(new);
+        }
         let summary = self.known.summaries.get(&callee);
         let summary = summary.cloned().unwrap_or_default();
         let program = self.program;
@@ -1142,7 +1197,7 @@ impl<'a, 'm> Walk<'a, 'm> {
                 walk.run_code(code, &tys, &given, span);
             };
             let run = |walk: &mut Self| match call.in_arena {
-                true => walk.in_arena(run),
+                true => walk.in_arena(None, run),
                 false => run(walk),
             };
             let runner = self.runner;
@@ -1299,7 +1354,7 @@ impl<'m> Frame<'m> {
         Frame {
             callee,
             vars: Vec::new(),
-            arena: CALL,
+            arenas: Vec::new(),
             alloc: CALL,
             outside_task: 0,
         }

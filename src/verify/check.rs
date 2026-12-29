@@ -14,6 +14,7 @@ use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns,
 use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
 use crate::opt::generic_types::alias_cycles;
 use crate::verify::expr_ty::builtin_method_ty;
+pub(crate) use arenas::unsafe_arenas;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 

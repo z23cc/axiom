@@ -424,6 +424,92 @@ fn a_closure_can_run_in_an_arena() {
     runs(&source, &[&["run"]], "12");
 }
 
+/// The arenas that the compiler puts around the rounds of loops and in functions.
+fn automatic(source: &str) -> usize {
+    let mut module = axiom::parser::parse_module(source).unwrap();
+    axiom::opt::mono::specialize_module(&mut module).auto_arenas_promoted
+}
+
+#[test]
+fn an_automatic_arena_does_not_free_what_an_older_value_keeps() {
+    let fns = "fn put(v: Vec<str>, i: u64) { let mut w = v; w.push(f\"{i + 40}\"); }
+         fn put_all(v: Vec<str>, i: u64) -> u64 { let mut m = Map<u64, u64>.new(); m.set(i, 40); let mut w = v; w.push(f\"{m.get(i) + i}\"); w.len() }
+         fn add(mut v: Vec<str>, s: str) -> u64 { v.push(s); 1 }
+         fn call(f: fn(u64) -> u64, n: u64) -> u64 { f(n) }
+         fn each(n: u64, f: fn(u64) -> u64) -> u64 { let mut t = 0; for i in 0..n { let s = f\"{i}\"; t = t + f(Str.to_u64(s)); } t }\n";
+    let cases = [
+        // `w` is another name for the container.
+        ("let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w[0] = f\"{i + 40}\"; } junk(); Str.to_u64(v.get(0))", 42),
+        ("let mut v = [\"12\", \"13\"]; for i in 0..3 { let mut w = v; w.push(f\"{i + 40}\"); } junk(); Str.to_u64(v.get(2))", 40),
+        ("let mut m = Map<u64, str>.new(); for i in 0..3 { let mut w = m; w.set(1, f\"{i + 40}\"); } junk(); Str.to_u64(m.get(1))", 42),
+        ("let mut m = Map<u64, Vec<str>>.new(); m.set(1, [\"1\"]); for i in 0..3 { let mut w = m.get(1); w.push(f\"{i + 40}\"); } junk(); Str.to_u64(m.get(1).get(3))", 42),
+        // A function keeps it, in the arena of the loop or in its own.
+        ("let mut v = [\"12\", \"13\"]; for i in 0..3 { put(v, i); let k = f\"{i}\"; } junk(); Str.to_u64(v.get(2))", 40),
+        ("let mut v = [\"12\", \"13\"]; let mut n = 0; for i in 0..3 { n = n + put_all(v, i); } junk(); n * 100 + Str.to_u64(v.get(2))", 1240),
+        // A closure keeps it.
+        ("let mut v = Vec<str>.new(); let mut t = 0; for i in 0..4 { let s = f\"{i}\"; t = t + call(|x| add(mut v, f\"{x + 40}\"), i); } junk(); t * 100 + Str.to_u64(v.get(0))", 440),
+        ("let mut v = Vec<str>.new(); let n = each(4, |x| add(mut v, f\"{x + 40}\")); junk(); n * 100 + Str.to_u64(v.get(0))", 440),
+    ];
+    for (body, value) in cases {
+        let source = program(&format!("{JUNK}{fns}"), body);
+        assert_eq!(automatic(&source), 0, "{source}");
+        // In `main`, as another function can have one arena for everything.
+        runs(&source, ENGINES, &value.to_string());
+        runs(&source, &[LLVM], &value.to_string());
+    }
+}
+
+#[test]
+fn a_loop_that_only_keeps_numbers_has_an_automatic_arena() {
+    let fns = "struct P { s: str, n: u64 }
+         fn twice(s: str) -> str { Str.concat(s, s) }
+         fn total(v: Vec<u64>) -> u64 { let mut t = 0; for x in v { t = t + x; } t }\n";
+    let cases = [
+        ("let s = f\"{i}\"; n = n + Str.len(s);", 5),
+        (
+            "let a = f\"{i}\"; let b = a; n = n + Str.len(Str.concat(b, a));",
+            10,
+        ),
+        (
+            "let s = Str.concat(words.get(i % 2), \"x\"); n = n + Str.to_u64(Str.slice(s, 0, 1));",
+            7,
+        ),
+        (
+            "let w = words; let s = Str.trim(w.get(1)); n = n + Str.to_u64(s);",
+            10,
+        ),
+        (
+            "let mut v: Vec<str> = Vec.new(); v.push(f\"{i}\"); let mut w = v; w.push(\"5\"); n = n + v.len();",
+            10,
+        ),
+        (
+            "let p = P { s: f\"{i}\", n: i }; n = n + Str.to_u64(p.s) + p.n;",
+            20,
+        ),
+        (
+            "for j in 0..3 { let s = f\"{i}{j}\"; n = n + Str.len(s); }",
+            30,
+        ),
+        ("n = n + Str.len(twice(\"ab\")); let v = [i, 1]; n = n + total(v);", 35),
+    ];
+    let bodies: Vec<_> = (cases.iter())
+        .map(|(round, value)| {
+            let body = format!(
+                "let words = [\"1\", \"2\"]; let mut n = 0; for i in 0..5 {{ {round} }} n + words.len() - 2"
+            );
+            (body, *value)
+        })
+        .collect();
+    for (body, _) in &bodies {
+        let source = program(fns, body);
+        assert_eq!(automatic(&source), 1, "{source}");
+    }
+    let bodies: Vec<_> = (bodies.iter())
+        .map(|(body, value)| (body.as_str(), *value))
+        .collect();
+    all_give(fns, &bodies);
+}
+
 /// The archive has a copy of the tensor, which must not be in the arena of the caller.
 #[test]
 fn an_archive_keeps_its_tensors() {
