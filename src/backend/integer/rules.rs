@@ -146,3 +146,69 @@ fn division_guards_and_strength_reductions() {
         "sat",
     );
 }
+
+/// axiom_checked_reduce splits each u64 into two 32-bit limbs. Combining
+/// partial sums is exact and the final range test catches precisely the
+/// scalar faults. This depends on unsigned inputs.
+#[test]
+fn checked_simd_reduction_preserves_carries_and_faults() {
+    // Even after folding all lanes, a chunk has at most UINT32_MAX limbs.
+    let limit = u128::from(u32::MAX).pow(2);
+    assert!(limit < (1 << 64));
+    assert!((limit << 32) + limit < (1 << 96));
+    check(
+        "(define-fun lo ((v (_ BitVec 64))) (_ BitVec 64) (bvand v #x00000000ffffffff))
+         (define-fun hi ((v (_ BitVec 64))) (_ BitVec 64) (bvlshr v (_ bv32 64)))
+         (define-fun wide ((v (_ BitVec 64))) (_ BitVec 128) ((_ zero_extend 64) v))
+         (define-fun sum () (_ BitVec 128)
+            (bvadd (bvshl (wide (bvadd (hi x) (hi y))) (_ bv32 128))
+                   (wide (bvadd (lo x) (lo y)))))
+         (assert (distinct sum (bvadd (wide x) (wide y))))",
+        "unsat",
+    );
+    for (op, fault, bound) in [
+        (
+            "bvadd",
+            "(or (bvult t acc) (bvult (bvadd t y) t))",
+            "(bvnot acc)",
+        ),
+        ("bvsub", "(or (bvult acc x) (bvult t y))", "acc"),
+    ] {
+        check(
+            &format!(
+                "(declare-const acc (_ BitVec 64))
+                 (define-fun t () (_ BitVec 64) ({op} acc x))
+                 (define-fun sum () (_ BitVec 65)
+                    (bvadd ((_ zero_extend 1) x) ((_ zero_extend 1) y)))
+                 (define-fun vector_fault () Bool (bvugt sum ((_ zero_extend 1) {bound})))
+                 (assert (or (distinct {fault} vector_fault)
+                    (distinct ({op} t y) ({op} acc ((_ extract 63 0) sum)))))"
+            ),
+            "unsat",
+        );
+    }
+    // Negative control: discarding the carry hides an overflow.
+    check("(assert (bvult (bvadd x y) x))", "sat");
+}
+
+#[test]
+fn runtime_reduction_matches_scalar_for_unaligned_pairs_and_all_tails() {
+    extern "C" {
+        fn axiom_checked_reduce(data: *const u64, count: u64, initial: u64, sub: u64) -> u64;
+    }
+    let values: Vec<u64> = (0..=513u64)
+        .map(|i| ((i * 1031) << 32) | (u32::MAX as u64 - i))
+        .collect();
+    for start in 0..=1 {
+        for n in (0..=33).chain([127, 255, 512, 513]) {
+            let slice = &values[start..start + n];
+            let sum: u64 = slice.iter().sum();
+            for (initial, sub, expected) in [(u64::MAX - sum, 0, u64::MAX), (sum, 1, 0)] {
+                // The slice covers all n elements. Neither case can trap.
+                let result =
+                    unsafe { axiom_checked_reduce(slice.as_ptr(), n as u64, initial, sub) };
+                assert_eq!(result, expected, "offset {start}, len {n}, subtract {sub}");
+            }
+        }
+    }
+}

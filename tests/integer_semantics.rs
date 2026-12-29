@@ -178,3 +178,18 @@ fn main() -> u64 {
     check(&body.replace("acc + v", "acc +% v"), Ok("13"));
     check(&body.replace("sum(v, 4)", "sum(v, 0)"), Ok("1"));
 }
+
+#[test]
+fn unused_transitive_calls_keep_their_arithmetic_faults() {
+    let body = r#"
+fn divide(x: u64) -> u64 { 21 / x }
+fn wrapper(x: u64) -> u64 { divide(x) }
+fn discard(x: u64) -> u64 {
+    let unused = wrapper(x);
+    9
+}
+fn main() -> u64 { discard(0) }
+"#;
+    check(body, Err("div"));
+    check(&body.replace("discard(0)", "discard(3)"), Ok("9"));
+}

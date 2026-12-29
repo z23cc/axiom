@@ -8,6 +8,8 @@
 //! scope so repeated scratch allocations run in O(1) bump-pointer time with ZERO `malloc`/`free`
 //! churn and ZERO user annotations.
 
+mod scratch;
+
 use crate::ast::*;
 use crate::verify::effects::{collect_block_calls, root_var, CallGraph};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,9 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// iterations (temporary `Str.concat`/`slice`/`trim`/`replace`/`FormatStr` or local scratch
 /// containers) to scoped `arena { ... }`. Returns the number of scopes promoted.
 pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
-    // Preserve exact heap `malloc`/`free` observability when the module explicitly inspects
-    // `Mem.live_allocs()` / `Mem.freed_allocs()`.
-    if module_observes_mem_counters(m) {
+    // An extra scope can change both the allocation counters and the point
+    // at which Arena.freed_bytes() increases, even when called indirectly.
+    let graph = CallGraph::build(m);
+    if module_observes_mem_counters(m, &graph) {
         return 0;
     }
 
@@ -38,7 +41,7 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
             _ => None,
         })
         .collect();
-    let sharing = CallGraph::build(m).calls_that_share_memory();
+    let sharing = graph.calls_that_share_memory();
     let mut promoted = 0usize;
     for item in &mut m.items {
         if let Item::Fn(f) = item {
@@ -59,7 +62,8 @@ pub fn promote_non_escaping_arenas(m: &mut Module) -> usize {
                 for p in &f.params {
                     outer_tys.insert(p.name.clone(), Some(p.ty.clone()));
                 }
-                promoted += promote_loop_arenas_in_block(&mut f.body, &mut outer_tys, &sharing);
+                promoted +=
+                    promote_loop_arenas_in_block(&mut f.body, &mut outer_tys, &sharing, false);
             }
         }
     }
@@ -74,68 +78,18 @@ fn shares_memory(blk: &Block, sharing: &BTreeSet<String>) -> bool {
     !calls.is_disjoint(sharing)
 }
 
-fn module_observes_mem_counters(m: &Module) -> bool {
-    fn expr_obs(e: &Expr) -> bool {
-        match e {
-            Expr::MethodCall { receiver, args, .. } => {
-                receiver == "Mem" || args.iter().any(|a| expr_obs(&a.expr))
-            }
-            Expr::MethodCallExpr { receiver, args, .. } => {
-                expr_obs(receiver) || args.iter().any(|a| expr_obs(&a.expr))
-            }
-            Expr::Call { args, .. } => args.iter().any(|a| expr_obs(&a.expr)),
-            Expr::Binary { lhs, rhs, .. } => expr_obs(lhs) || expr_obs(rhs),
-            Expr::Unary { expr, .. }
-            | Expr::FieldAccess { expr, .. }
-            | Expr::Try { expr, .. }
-            | Expr::Declassify { expr, .. }
-            | Expr::Sanitize { expr, .. } => expr_obs(expr),
-            Expr::IfExpr {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => expr_obs(cond) || block_obs(then_blk) || block_obs(else_blk),
-            Expr::Match {
-                scrutinee, arms, ..
-            } => expr_obs(scrutinee) || arms.iter().any(|a| expr_obs(&a.body)),
-            _ => false,
+fn module_observes_mem_counters(m: &Module, graph: &CallGraph) -> bool {
+    // Test bodies are not call graph nodes. Use the same complete visitor
+    // for them, including match guards, index expressions and format strings.
+    let mut test_calls = BTreeSet::new();
+    for item in &m.items {
+        if let Item::Test(t) = item {
+            collect_block_calls(&t.body, &mut test_calls);
         }
     }
-    fn block_obs(blk: &Block) -> bool {
-        blk.stmts.iter().any(|s| match s {
-            Stmt::Let { value, .. }
-            | Stmt::Assign { value, .. }
-            | Stmt::ExprStmt { expr: value, .. } => expr_obs(value),
-            Stmt::Return { value: Some(v), .. }
-            | Stmt::Fail {
-                message: Some(v), ..
-            } => expr_obs(v),
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => expr_obs(cond) || block_obs(then_blk) || else_blk.as_ref().is_some_and(block_obs),
-            Stmt::While { cond, body, .. } => expr_obs(cond) || block_obs(body),
-            Stmt::ForRange {
-                start, end, body, ..
-            }
-            | Stmt::ParFor {
-                start, end, body, ..
-            } => expr_obs(start) || expr_obs(end) || block_obs(body),
-            Stmt::ForIn { iter, body, .. } => expr_obs(iter) || block_obs(body),
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-                block_obs(body)
-            }
-            _ => false,
-        }) || blk.tail.as_deref().is_some_and(expr_obs)
-    }
-    m.items.iter().any(|it| match it {
-        Item::Fn(f) => block_obs(&f.body),
-        Item::Test(t) => block_obs(&t.body),
-        _ => false,
-    })
+    ["live_allocs", "freed_allocs", "freed_bytes"]
+        .iter()
+        .any(|name| graph.calls_method(name) || test_calls.contains(&format!("method:{name}")))
 }
 
 fn collect_calls_in_loops(blk: &Block, in_loop: bool, out: &mut BTreeSet<String>) {
@@ -843,80 +797,81 @@ fn promote_loop_arenas_in_block(
     blk: &mut Block,
     outer_tys: &mut BTreeMap<String, Option<TypeExpr>>,
     sharing: &BTreeSet<String>,
+    in_arena: bool,
 ) -> usize {
+    // Straight-line code needs no local type map. Declarations after the
+    // last potential loop are also out of scope for every candidate.
+    let Some(last) = blk.stmts.iter().rposition(|s| {
+        matches!(
+            s,
+            Stmt::While { .. } | Stmt::ForRange { .. } | Stmt::If { .. } | Stmt::Arena { .. }
+        )
+    }) else {
+        return 0;
+    };
     let mut promoted = 0usize;
-    for stmt in &mut blk.stmts {
-        match stmt {
+    for stmt in &mut blk.stmts[..=last] {
+        let (body, span, index) = match stmt {
             Stmt::Let {
                 name, ty, value, ..
             } => {
                 let inferred = infer_quick_var_ty(ty.as_ref(), value);
                 outer_tys.insert(name.clone(), inferred);
+                continue;
             }
             Stmt::If {
                 then_blk, else_blk, ..
             } => {
-                let mut t_tys = outer_tys.clone();
-                promoted += promote_loop_arenas_in_block(then_blk, &mut t_tys, sharing);
-                if let Some(eb) = else_blk {
-                    let mut e_tys = outer_tys.clone();
-                    promoted += promote_loop_arenas_in_block(eb, &mut e_tys, sharing);
+                for branch in std::iter::once(then_blk).chain(else_blk) {
+                    promoted += promote_loop_arenas_in_block(
+                        branch,
+                        &mut outer_tys.clone(),
+                        sharing,
+                        in_arena,
+                    );
                 }
+                continue;
+            }
+            Stmt::Arena { body, .. } => {
+                promoted +=
+                    promote_loop_arenas_in_block(body, &mut outer_tys.clone(), sharing, true);
+                continue;
             }
             Stmt::ForRange {
                 var, body, span, ..
-            } => {
-                let mut inner_tys = outer_tys.clone();
-                inner_tys.insert(var.clone(), Some(TypeExpr::U64));
-                promoted += promote_loop_arenas_in_block(body, &mut inner_tys, sharing);
-                let mut locals = BTreeSet::new();
-                locals.insert(var.clone());
-                let mut scan = LoopIterScan::default();
-                scan_loop_iter_block(body, &inner_tys, &mut locals, &mut scan);
-                if !scan.disqualified
-                    && scan.has_heap_alloc
-                    && body.tail.is_none()
-                    && !shares_memory(body, sharing)
-                {
-                    let orig = std::mem::take(&mut body.stmts);
-                    let sp = *span;
-                    body.stmts.push(Stmt::Arena {
-                        body: Block {
-                            stmts: orig,
-                            tail: None,
-                            span: sp,
-                        },
-                        span: sp,
-                    });
-                    promoted += 1;
-                }
-            }
-            Stmt::While { body, span, .. } => {
-                let mut inner_tys = outer_tys.clone();
-                promoted += promote_loop_arenas_in_block(body, &mut inner_tys, sharing);
-                let mut locals = BTreeSet::new();
-                let mut scan = LoopIterScan::default();
-                scan_loop_iter_block(body, &inner_tys, &mut locals, &mut scan);
-                if !scan.disqualified
-                    && scan.has_heap_alloc
-                    && body.tail.is_none()
-                    && !shares_memory(body, sharing)
-                {
-                    let orig = std::mem::take(&mut body.stmts);
-                    let sp = *span;
-                    body.stmts.push(Stmt::Arena {
-                        body: Block {
-                            stmts: orig,
-                            tail: None,
-                            span: sp,
-                        },
-                        span: sp,
-                    });
-                    promoted += 1;
-                }
-            }
-            Stmt::Arena { .. } => {}
-            _ => {}
+            } => (body, *span, Some(var.as_str())),
+            Stmt::While { body, span, .. } => (body, *span, None),
+            _ => continue,
+        };
+
+        // Declarations inside the loop do not belong to its outer scope.
+        let mut inner = outer_tys.clone();
+        if let Some(var) = index {
+            inner.insert(var.into(), Some(TypeExpr::U64));
+        }
+        promoted += promote_loop_arenas_in_block(body, &mut inner, sharing, in_arena);
+        if body.tail.is_some() {
+            continue;
+        }
+        let promote = if in_arena {
+            scratch::is_scratch_iteration(body, outer_tys, index)
+        } else {
+            let mut scan = LoopIterScan::default();
+            let mut locals = index.into_iter().map(String::from).collect();
+            scan_loop_iter_block(body, outer_tys, &mut locals, &mut scan);
+            !scan.disqualified && scan.has_heap_alloc && !shares_memory(body, sharing)
+        };
+        if promote {
+            let stmts = std::mem::take(&mut body.stmts);
+            body.stmts.push(Stmt::Arena {
+                body: Block {
+                    stmts,
+                    tail: None,
+                    span,
+                },
+                span,
+            });
+            promoted += 1;
         }
     }
     promoted

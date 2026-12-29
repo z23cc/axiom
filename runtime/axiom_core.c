@@ -1211,13 +1211,29 @@ uint64_t axiom_parallel_sum_u64(const uint64_t* col, uint64_t len) {
 typedef uint64_t AxU64x2 __attribute__((vector_size(16)));
 
 uint64_t axiom_checked_reduce(const uint64_t *src, uint64_t n, uint64_t acc, uint64_t sub) {
-    // Each lane sums at most 2^31 32-bit limbs. Recombine in 128 bits so
-    // neither a carry within one lane nor a horizontal carry is discarded.
+    // At most UINT32_MAX limbs of either kind per chunk, so even a horizontal
+    // sum of all the low (or high) limbs fits in 64 bits. Recombine in 128.
     const AxU64x2 mask = { UINT32_MAX, UINT32_MAX };
     while (n) {
         uint64_t count = n > UINT32_MAX ? UINT32_MAX : n;
         AxU64x2 lo = {0, 0}, hi = {0, 0};
         uint64_t i = 0;
+        // Keep independent dependency chains for four consecutive pairs.
+        if (count >= 8) {
+            AxU64x2 lows[4] = {0}, highs[4] = {0};
+            for (; i + 8 <= count; i += 8) {
+                for (unsigned j = 0; j < 4; ++j) {
+                    AxU64x2 v;
+                    memcpy(&v, src + i + j * 2, sizeof(v));
+                    lows[j] += v & mask;
+                    highs[j] += v >> 32;
+                }
+            }
+            for (unsigned j = 0; j < 4; ++j) {
+                lo += lows[j];
+                hi += highs[j];
+            }
+        }
         for (; i + 1 < count; i += 2) {
             AxU64x2 v;
             memcpy(&v, src + i, sizeof(v));

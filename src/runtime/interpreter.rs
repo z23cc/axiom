@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 mod expr;
 mod int_ty;
+pub(crate) mod live;
 mod memory;
 mod methods;
 mod stmt;
@@ -311,6 +312,7 @@ pub struct Interpreter<'a> {
     /// The number of calls that it is in.
     depth: usize,
     stack: Stack,
+    probe: Option<Box<live::Probe<'a>>>,
 }
 
 impl<'a> Interpreter<'a> {
@@ -371,6 +373,7 @@ impl<'a> Interpreter<'a> {
             task: 0,
             depth: 0,
             stack: Stack::default(),
+            probe: None,
         }
     }
 
@@ -381,7 +384,14 @@ impl<'a> Interpreter<'a> {
     }
 
     pub fn call_fn(&mut self, name: &str, args: &mut [Value]) -> Result<Value, RuntimeFault> {
-        self.deeper(|this| this.run_fn(name, args))
+        if let Some(probe) = &mut self.probe {
+            probe.enter(name)?;
+        }
+        let result = self.deeper(|this| this.run_fn(name, args));
+        if let Some(probe) = &mut self.probe {
+            probe.leave();
+        }
+        result
     }
 
     fn run_fn(&mut self, name: &str, args: &mut [Value]) -> Result<Value, RuntimeFault> {
@@ -430,6 +440,7 @@ impl<'a> Interpreter<'a> {
         // Check `requires`
         for req in &f.requires {
             let rv = self.eval_own_body(req, &mut env, old_env.as_ref(), old_tables.as_ref())?;
+            self.observe_condition(req, rv.as_bool() == Some(true));
             if rv.as_bool() != Some(true) {
                 let rs = fmt::format_expr(req);
                 self.world.record_trace(
@@ -514,6 +525,12 @@ impl<'a> Interpreter<'a> {
             }
             Value::Variant(_, _, fields) => fields.values().any(|fv| self.value_needs_drop(fv)),
             _ => false,
+        }
+    }
+
+    fn observe_condition(&mut self, expr: &Expr, taken: bool) {
+        if let Some(probe) = &mut self.probe {
+            probe.decision(expr.span(), fmt::format_expr(expr), taken);
         }
     }
 

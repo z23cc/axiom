@@ -1058,15 +1058,13 @@ fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
     let Some((last, before)) = stmts.split_last_mut() else {
         return;
     };
-    let (init, push, count) = match last {
+    let (prefix, pushes, start, end) = match last {
         Stmt::ForRange {
-            start: Expr::IntLit(0, _),
-            end: Expr::IntLit(n, _),
+            start: Expr::IntLit(first, _),
+            end,
             body,
             ..
-        } if body.tail.is_none() && body.stmts.len() == 1 => {
-            (before.last_mut(), &body.stmts[0], *n)
-        }
+        } if body.tail.is_none() => (before, body.stmts.as_slice(), *first, &*end),
         Stmt::While {
             cond:
                 Expr::Binary {
@@ -1077,14 +1075,14 @@ fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
                 },
             body,
             ..
-        } if body.tail.is_none() && body.stmts.len() == 2 => {
-            let (Expr::Var(i, _), Expr::IntLit(n, _)) = (&**lhs, &**rhs) else {
+        } if body.tail.is_none() => {
+            let Expr::Var(i, _) = &**lhs else {
                 return;
             };
             let Some((
                 Stmt::Let {
                     name,
-                    value: Expr::IntLit(0, _),
+                    value: Expr::IntLit(first, _),
                     ..
                 },
                 prefix,
@@ -1092,16 +1090,19 @@ fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
             else {
                 return;
             };
-            let Stmt::Assign {
-                target: LValue::Var(dest, _),
-                op,
-                value,
-                ..
-            } = &body.stmts[1]
+            let Some((
+                Stmt::Assign {
+                    target: LValue::Var(dest, _),
+                    op,
+                    value,
+                    ..
+                },
+                pushes,
+            )) = body.stmts.split_last()
             else {
                 return;
             };
-            if name != i || dest != i {
+            if name != i || dest != i || matches!(&**rhs, Expr::Var(n, _) if n == i) {
                 return;
             }
             match (op, value) {
@@ -1118,53 +1119,108 @@ fn presize_fill(stmts: &mut [Stmt], stats: &mut MonoStats) {
                     && matches!(&**rhs, Expr::IntLit(1, _)) => {}
                 _ => return,
             }
-            (prefix.last_mut(), &body.stmts[0], *n)
+            (prefix, pushes, *first, &**rhs)
         }
         _ => return,
     };
-    // Skip fills that already fit the initial capacity. Bound speculative
-    // allocation to 8 MiB even if evaluation of a push argument traps.
-    if !(17..=1_048_576).contains(&count) {
+    if pushes.is_empty() || start < 0 {
         return;
     }
-    let Some(Stmt::Let {
-        name,
-        value:
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-                span,
-            },
-        ..
-    }) = init
-    else {
+
+    // Each straight-line push executes exactly once per iteration. Count
+    // repeated pushes separately and reject the whole loop on a side exit,
+    // call or conditional. No pointer or length assumptions are needed.
+    let mut per_iter = BTreeMap::<&str, i128>::new();
+    for stmt in pushes {
+        let Stmt::ExprStmt {
+            expr:
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                },
+            ..
+        } = stmt
+        else {
+            return;
+        };
+        if method != "push"
+            || args.len() != 1
+            || args[0].mode != ParamMode::Read
+            || !scalar(&args[0].expr)
+        {
+            return;
+        }
+        *per_iter.entry(receiver).or_default() += 1;
+    }
+
+    // Only scan adjacent fresh constructors, once per distinct destination.
+    // A named bound may be the immutable literal immediately before them.
+    let Some(first) = prefix.len().checked_sub(per_iter.len()) else {
         return;
     };
-    if receiver != "Vec" || method != "new" || !args.is_empty() {
-        return;
-    }
-    let Stmt::ExprStmt {
-        expr:
-            Expr::MethodCall {
-                receiver: dst,
-                method: op,
-                args: values,
+    let limit = match end {
+        Expr::IntLit(n, _) => *n,
+        Expr::Var(bound, _) => match prefix[..first].last() {
+            Some(Stmt::Let {
+                name,
+                mutable: false,
+                value: Expr::IntLit(n, _),
                 ..
-            },
-        ..
-    } = push
-    else {
-        return;
+            }) if name == bound && !per_iter.contains_key(bound.as_str()) => *n,
+            _ => return,
+        },
+        _ => return,
     };
-    if dst == name && op == "push" && values.len() == 1 && scalar(&values[0].expr) {
-        stats.vector_fills_presized += 1;
-        *method = "with_capacity".into();
-        args.push(CallArg {
-            mode: ParamMode::Read,
-            expr: Expr::IntLit(count, *span),
-            span: *span,
-        });
+    if limit <= start || limit > u64::MAX as i128 {
+        return;
+    }
+    // Up to 8 MiB in total across every vector in a loop, including when
+    // evaluation of the first push argument traps.
+    let mut remaining = 8 << 20;
+    let mut planned = Vec::new();
+    for stmt in &mut prefix[first..] {
+        let Stmt::Let {
+            name,
+            value:
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    span,
+                },
+            ..
+        } = stmt
+        else {
+            return;
+        };
+        if receiver != "Vec" || !args.is_empty() {
+            return;
+        }
+        let Some(times) = per_iter.remove(name.as_str()) else {
+            return;
+        };
+        let (ctor, bytes) = match method.as_str() {
+            "new" => ("with_capacity", 8),
+            "new_u8" => ("with_capacity_u8", 1),
+            "new_f32" => ("with_capacity_f32", 4),
+            "new_f64" => ("with_capacity_f64", 8),
+            _ => return,
+        };
+        let count = (limit - start) * times;
+        if count > remaining / bytes {
+            return;
+        }
+        if count > 16 {
+            remaining -= count * bytes;
+            planned.push((method, ctor, args, count, *span));
+        }
+    }
+    stats.vector_fills_presized += usize::from(!planned.is_empty());
+    for (method, ctor, args, count, span) in planned {
+        *method = ctor.into();
+        args.push(CallArg::read(Expr::IntLit(count, span)));
     }
 }
 

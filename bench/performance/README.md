@@ -4,7 +4,7 @@ Run from the repository root on a native JIT host with Python 3, Rust, Clang and
 
 ```sh
 baseline=$(mktemp -d)
-git archive 7dbd769 | tar -x -C "$baseline"
+git archive f40f856 | tar -x -C "$baseline"
 (cd "$baseline" && cargo build --locked --release)
 cargo build --locked --release
 python3 bench/performance/compare.py "$baseline/target/release/axiom" \
@@ -28,6 +28,8 @@ The last four CSV columns are wall time in milliseconds, peak resident memory in
 - `many` calls 500 functions in one long basic block. `chain` exercises purity analysis along a 1,000-call chain. These synthetic cases expose repeated work in compiler passes.
 - `v32`, `ledger` and `self` run the systems example, the million-row SoA ledger and the bootstrap compiler from this checkout.
 - `arena` creates 32 vectors of 250,000 entries each. The compiler can reserve once for simple fixed-count fills. `reserve` grows one vector in 157 steps. Arena tail growth only works in place while no other allocation intervenes and the slab has enough room.
+- `multi_fill` fills two vectors together over a range with a nonzero starting index. The two allocations alternate during growth unless the compiler reserves their final capacities.
+- `reduction` adds 256 different vector prefixes into a checksum. Each checked unsigned reduction starts at 7. The lengths include all tails of the eight-element SIMD kernel.
 - `sparse` reserves four million Map entries and inserts 128. Skipping writes to unused pages reduces RSS but does not reduce the virtual address reservation. `threshold` updates an existing key at the 7/8 load limit. `dense` writes 750,000 keys with capacity reserved.
 
 Allocation counters can change with storage reuse. Map iteration order can change when the table rehashes at different times. Native Vec and Map capacity overflow and allocation failures now report a panic with exit code 102.

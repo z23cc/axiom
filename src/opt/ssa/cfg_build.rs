@@ -17,8 +17,7 @@ fn expr_is_pure_for_dce<'a>(e: &'a Expr, pure_fns: PureFns<'_, 'a>) -> bool {
         | Expr::BoolLit(_, _)
         | Expr::StrLit(_, _)
         | Expr::UnitLit(_)
-        | Expr::Var(_, _)
-        | Expr::Hole { .. } => true,
+        | Expr::Var(_, _) => true,
         Expr::Unary { expr, .. }
         | Expr::FieldAccess { expr, .. }
         | Expr::Sanitize { expr, .. }
@@ -26,8 +25,13 @@ fn expr_is_pure_for_dce<'a>(e: &'a Expr, pure_fns: PureFns<'_, 'a>) -> bool {
         | Expr::Old(expr, _)
         | Expr::Comptime { expr, .. }
         | Expr::Try { expr, .. } => expr_is_pure_for_dce(expr, pure_fns),
-        Expr::Binary { lhs, rhs, .. } => {
-            expr_is_pure_for_dce(lhs, pure_fns) && expr_is_pure_for_dce(rhs, pure_fns)
+        Expr::Binary { op, lhs, rhs, .. } => {
+            // The effect list alone cannot tell us whether a call can trap.
+            !matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+            ) && expr_is_pure_for_dce(lhs, pure_fns)
+                && expr_is_pure_for_dce(rhs, pure_fns)
         }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => fields
             .iter()
@@ -73,7 +77,12 @@ fn block_is_pure_for_dce<'a>(blk: &'a Block, pure_fns: PureFns<'_, 'a>) -> bool 
     for s in &blk.stmts {
         let ok = match s {
             Stmt::Let { value, .. } => expr_is_pure_for_dce(value, pure_fns),
-            Stmt::Assign { target, value, .. } => {
+            Stmt::Assign {
+                target,
+                value,
+                op: AssignOp::Assign,
+                ..
+            } => {
                 matches!(target, LValue::Var(_, _) | LValue::Field { .. })
                     && expr_is_pure_for_dce(value, pure_fns)
             }
@@ -93,9 +102,6 @@ fn block_is_pure_for_dce<'a>(blk: &'a Block, pure_fns: PureFns<'_, 'a>) -> bool 
                         .as_ref()
                         .is_none_or(|eb| block_is_pure_for_dce(eb, pure_fns))
             }
-            Stmt::While { cond, body, .. } => {
-                expr_is_pure_for_dce(cond, pure_fns) && block_is_pure_for_dce(body, pure_fns)
-            }
             Stmt::ForRange {
                 start, end, body, ..
             } => {
@@ -114,11 +120,9 @@ fn block_is_pure_for_dce<'a>(blk: &'a Block, pure_fns: PureFns<'_, 'a>) -> bool 
         .is_none_or(|t| expr_is_pure_for_dce(t, pure_fns))
 }
 
-/// Functions that are genuinely side-effect-free for SSA DCE:
-/// excludes destructors, drop glue, extern calls, runtime/handle calls, and mut/take params.
-///
-/// Every body is checked once against the candidate set. A candidate that fails then makes
-/// its callers impure through a worklist, so a long call chain stays linear.
+/// Calls whose results may be discarded. Start from trap-free leaves and
+/// release a caller only after every callee qualifies. This leaves cycles,
+/// unbounded loops and callers of fallible functions live in linear time.
 pub(super) fn compute_pure_fns(m: &Module) -> HashSet<&str> {
     let candidates: HashMap<&str, &FnDef> = m
         .items
@@ -139,13 +143,19 @@ pub(super) fn compute_pure_fns(m: &Module) -> HashSet<&str> {
                                 || n.starts_with("Channel")
                     )
             });
-            !is_drop && f.uses.is_empty() && f.fails.is_empty() && !has_mut_take_or_handle
+            !is_drop
+                && f.uses.is_empty()
+                && f.fails.is_empty()
+                && f.requires.is_empty()
+                && f.ensures.is_empty()
+                && !has_mut_take_or_handle
         })
         .map(|f| (f.name.as_str(), f))
         .collect();
-    let mut pure: HashSet<&str> = candidates.keys().copied().collect();
+    let mut pure = HashSet::new();
     let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut impure: Vec<&str> = Vec::new();
+    let mut pending = HashMap::new();
+    let mut ready = Vec::new();
     for (&name, f) in &candidates {
         let mut callees = Vec::new();
         let body_ok = block_is_pure_for_dce(&f.body, &mut |callee| {
@@ -153,16 +163,25 @@ pub(super) fn compute_pure_fns(m: &Module) -> HashSet<&str> {
             candidates.contains_key(callee)
         });
         if !body_ok {
-            impure.push(name);
             continue;
+        }
+        if callees.is_empty() {
+            ready.push(name);
+        } else {
+            pending.insert(name, callees.len());
         }
         for callee in callees {
             callers.entry(callee).or_default().push(name);
         }
     }
-    while let Some(name) = impure.pop() {
-        if pure.remove(name) {
-            impure.extend(callers.get(name).into_iter().flatten());
+    while let Some(name) = ready.pop() {
+        pure.insert(name);
+        for &caller in callers.get(name).into_iter().flatten() {
+            let count = pending.get_mut(caller).expect("caller has pending calls");
+            *count -= 1;
+            if *count == 0 {
+                ready.push(caller);
+            }
         }
     }
     pure

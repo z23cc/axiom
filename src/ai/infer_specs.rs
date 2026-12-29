@@ -11,14 +11,15 @@
 //!   4. **Inductive Loop Invariants (`invariant`)**: loop counter bounds (`i <= n`) & accumulator
 //!      sign/monotonicity invariants.
 //!
-//! Every single emitted clause is checked by Z3 (`verify_module`) and kept **if and only if**
-//! Z3 returns `VerifyStatus::Proven` (zero unverified hallucinations).
+//! Check candidate clauses with Tier 1. Discard scalar postconditions that
+//! can be proved for an independent result under the same input constraints.
 
 use crate::ast::*;
 use crate::fmt;
 use crate::json;
 use crate::parser::{parse_expr_str, parse_module};
 use crate::smt::{verify_module, verify_single_fn, with_concrete_types, VerifyStatus};
+use crate::synth::strength;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -32,6 +33,7 @@ pub struct InferredClause {
 
 #[derive(Debug, Clone)]
 pub struct InferSpecsReport {
+    pub contract_strength: Option<Vec<strength::Assessment>>,
     pub annotated_source: String,
     pub inferred: Vec<InferredClause>,
     pub proven_before: usize,
@@ -755,18 +757,32 @@ fn infer_while_invariants(
 /// Automatically infer and Z3-prove missing `requires`, `ensures`, `decreases`, and `invariant`
 /// clauses across every function in `src` in bottom-up topological call order (leaves first).
 pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
+    infer_source_with_strength(src, false)
+}
+
+pub fn infer_source_with_strength(
+    src: &str,
+    check_strength: bool,
+) -> Result<InferSpecsReport, String> {
     let mut m = parse_module(src).map_err(|e| {
         format!(
             "parse error at {}:{}: {}",
             e.span.line, e.span.col, e.message
         )
     })?;
-    Ok(infer_specs_module(&mut m).0)
+    Ok(infer_module(&mut m, check_strength).0)
 }
 
 /// Infer and Z3-prove missing contracts across a multi-file workspace (single file or directory)
 /// in bottom-up topological call order so leaf contracts propagate cleanly to cross-file callers.
 pub fn infer_specs_workspace(root: &Path) -> Result<WorkspaceInferSpecsReport, String> {
+    infer_workspace_with_strength(root, false)
+}
+
+pub fn infer_workspace_with_strength(
+    root: &Path,
+    check_strength: bool,
+) -> Result<WorkspaceInferSpecsReport, String> {
     let mut ws = crate::workspace::load_workspace(root)?;
     let files: Vec<String> = ws
         .files
@@ -785,7 +801,7 @@ pub fn infer_specs_workspace(root: &Path) -> Result<WorkspaceInferSpecsReport, S
             }
         }
     }
-    let (report, topo_order) = infer_specs_module(&mut ws.merged);
+    let (report, topo_order) = infer_module(&mut ws.merged, check_strength);
     let updated_files = project_inferred_specs_to_files(&ws.files, &ws.merged, &report.inferred);
     Ok(WorkspaceInferSpecsReport {
         files,
@@ -937,6 +953,10 @@ pub fn write_workspace_infer_specs(rep: &WorkspaceInferSpecsReport) -> Result<Ve
 /// Core bottom-up topological Z3 specification inference engine operating on a parsed/merged `Module`.
 /// Returns `(InferSpecsReport, topo_order_fn_names)`.
 pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
+    infer_module(m, false)
+}
+
+fn infer_module(m: &mut Module, check_strength: bool) -> (InferSpecsReport, Vec<String>) {
     let before_verifs = verify_module(m);
     let proven_before = before_verifs
         .iter()
@@ -1185,6 +1205,11 @@ pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
                 pf.ensures.push(e_expr.clone());
             }
             if fn_status(&probe, &fn_name) == VerifyStatus::Proven {
+                if let Item::Fn(pf) = &probe.items[idx] {
+                    if strength::vacuous(pf, std::slice::from_ref(&e_expr)) == Some(true) {
+                        continue;
+                    }
+                }
                 if let Item::Fn(f) = &mut m.items[idx] {
                     if f.ensures_bind.is_none() {
                         f.ensures_bind = Some("res".into());
@@ -1213,6 +1238,7 @@ pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
 
     (
         InferSpecsReport {
+            contract_strength: check_strength.then(|| strength::assess(m, &after_verifs)),
             annotated_source,
             inferred,
             proven_before,
@@ -1245,7 +1271,7 @@ pub fn render_workspace_infer_specs_json(rep: &WorkspaceInferSpecsReport) -> Str
         })
         .collect();
     let updated_paths: Vec<String> = rep.updated_files.keys().cloned().collect();
-    format!(
+    let report = format!(
         "{{\"files\":{},\"updated_files\":{},\"topo_order\":{},\"inferred_count\":{},\"proven_before\":{},\"proven_after\":{},\"total_fns\":{},\"inferred\":[{}],\"annotated_source\":{}}}",
         json::str_array(&rep.files),
         json::str_array(&updated_paths),
@@ -1256,7 +1282,8 @@ pub fn render_workspace_infer_specs_json(rep: &WorkspaceInferSpecsReport) -> Str
         rep.report.total_fns,
         items.join(","),
         json::esc(&rep.report.annotated_source)
-    )
+    );
+    strength::append_json(report, rep.report.contract_strength.as_deref())
 }
 
 pub fn render_infer_specs_json(rep: &InferSpecsReport) -> String {
@@ -1273,7 +1300,7 @@ pub fn render_infer_specs_json(rep: &InferSpecsReport) -> String {
             )
         })
         .collect();
-    format!(
+    let report = format!(
         "{{\"inferred_count\":{},\"proven_before\":{},\"proven_after\":{},\"total_fns\":{},\"inferred\":[{}],\"annotated_source\":{}}}",
         rep.inferred.len(),
         rep.proven_before,
@@ -1281,5 +1308,6 @@ pub fn render_infer_specs_json(rep: &InferSpecsReport) -> String {
         rep.total_fns,
         items.join(","),
         json::esc(&rep.annotated_source)
-    )
+    );
+    strength::append_json(report, rep.contract_strength.as_deref())
 }
