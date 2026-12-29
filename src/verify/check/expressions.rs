@@ -762,6 +762,47 @@ impl Checker {
                         TypeExpr::Tainted(Box::new(ef.ret_ty))
                     }
                 } else if let Some(cinfo) = env.get(callee).cloned() {
+                    if let Some((fparams, fret)) = cinfo.ty.parse_fn_type() {
+                        if args.len() != fparams.len() {
+                            self.error(
+                                "ARG_COUNT_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "function parameter '{}' expects {} argument(s), got {}",
+                                    callee,
+                                    fparams.len(),
+                                    args.len()
+                                ),
+                                vec![],
+                            );
+                        }
+                        for (a, pty) in args.iter().zip(fparams.iter()) {
+                            let aty = self.check_expr(
+                                &a.expr,
+                                f,
+                                active_tier,
+                                env,
+                                Some(pty),
+                                in_contract,
+                            );
+                            if !self.type_assignable(&aty, pty) {
+                                self.error(
+                                    "TYPE_MISMATCH",
+                                    &f.name,
+                                    a.span,
+                                    format!(
+                                        "argument to '{}' expects {}, found {}",
+                                        callee,
+                                        pty.display(),
+                                        aty.display()
+                                    ),
+                                    vec![],
+                                );
+                            }
+                        }
+                        return fret;
+                    }
                     if let TypeExpr::Named(ref cname) = cinfo.ty {
                         if let Some(inner) = cname
                             .strip_prefix("__Closure<")

@@ -438,6 +438,74 @@ fn emit_ssa_fn_arm64_inner(
         Some(())
     };
 
+    // Helper: emit a fused compare (`CMP`, `TST #1`, or `FCMP`) and return its branch/select condition code.
+    let emit_fused_cmp = |words: &mut Vec<u32>, cond: ValueId| -> Option<u32> {
+        let Some(SsaInst {
+            op: SsaOp::BinOp { op, lhs, rhs },
+            ..
+        }) = inst_by_id.get(&cond)
+        else {
+            return None;
+        };
+        if val_types.get(lhs) == Some(&SsaType::F64) || val_types.get(rhs) == Some(&SsaType::F64) {
+            let dn = mat_fpr(words, *lhs, 5, 15)?;
+            let dm = mat_fpr(words, *rhs, 6, 16)?;
+            words.push(enc_fcmp(dn, dm));
+            return cond_for_fcmp(*op);
+        }
+        // Peephole: `Eq/Ne(BitAnd(x, 1), 0)` -> single-instruction `TST X_x, #1`!
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let maybe_mask = if const_ints.get(rhs) == Some(&0) {
+                Some(*lhs)
+            } else if const_ints.get(lhs) == Some(&0) {
+                Some(*rhs)
+            } else {
+                None
+            };
+            if let Some(m) = maybe_mask {
+                if fused_cmps.contains(&m) {
+                    if let Some(SsaInst {
+                        op:
+                            SsaOp::BinOp {
+                                op: BinOp::BitAnd,
+                                lhs: ml,
+                                rhs: mr,
+                            },
+                        ..
+                    }) = inst_by_id.get(&m)
+                    {
+                        let x_val = if const_ints.get(mr) == Some(&1) {
+                            Some(*ml)
+                        } else if const_ints.get(ml) == Some(&1) {
+                            Some(*mr)
+                        } else {
+                            None
+                        };
+                        if let Some(xv) = x_val {
+                            let rx = mat_gpr(words, xv, 15)?;
+                            words.push(enc_tst_imm1(rx));
+                            return Some(if *op == BinOp::Eq { COND_EQ } else { COND_NE });
+                        }
+                    }
+                }
+            }
+        }
+        let is_signed =
+            val_types.get(lhs) == Some(&SsaType::I64) || val_types.get(rhs) == Some(&SsaType::I64);
+        let cc = cond_for_cmp(*op, is_signed)?;
+        if let Some(&c) = const_ints.get(rhs) {
+            if (0..4096).contains(&c) {
+                let rn = mat_gpr(words, *lhs, 15)?;
+                words.push(enc_cmp_imm(rn, c as u32));
+                return Some(cc);
+            }
+        }
+        let rn = mat_gpr(words, *lhs, 15)?;
+        let rm = mat_gpr(words, *rhs, 16)?;
+        words.push(enc_cmp_reg(rn, rm));
+        Some(cc)
+    };
+
     // Emit a single SSA instruction (GPR or FPR, register or spilled!)
     // Cold OOB traps `(bhs_site, trap_sym, rv, ri, opt_rval)` are deferred out-of-line after `RET`
     // so hot Vec loops stay 100% straight-line with zero cold code polluting I-cache!
@@ -737,6 +805,163 @@ fn emit_ssa_fn_arm64_inner(
                 }
             }
             SsaOp::RuntimeCall { callee, args }
+                if callee == "axiom_str_find_byte" && args.len() == 3 =>
+            {
+                // Inline 16-byte scan before falling back to NEON C runtime (X0..X17 are all
+                // free caller-saved scratch here since `has_calls == true` -> pool is X19..X28).
+                let rs = mat_gpr(words, args[0].1, 15)?;
+                if rs != 15 {
+                    words.push(enc_mov_reg(15, rs));
+                }
+                let rb = mat_gpr(words, args[1].1, 16)?;
+                if rb != 16 {
+                    words.push(enc_mov_reg(16, rb));
+                }
+                let rf = mat_gpr(words, args[2].1, 17)?;
+                if rf != 17 {
+                    words.push(enc_mov_reg(17, rf));
+                }
+                words.push(0x9280_0000); // MOVN X0, #0 (-1)
+                let j_null = words.len();
+                words.push(0); // CBZ X15, .done
+                words.push(0x1200_1e10); // AND W16, W16, #0xFF
+                words.push(enc_add_reg(14, 15, 17)); // X14 = p = s + from
+                words.push(enc_add_imm(13, 14, 16)); // X13 = limit = p + 16
+                let loop_top = words.len();
+                words.push(0x3940_01cc); // LDRB W12, [X14]
+                words.push(0x6b10_019f); // CMP W12, W16
+                let j_found = words.len();
+                words.push(0); // B.EQ .found
+                let j_nul = words.len();
+                words.push(0); // CBZ W12, .done (-1)
+                words.push(enc_add_imm(14, 14, 1));
+                words.push(enc_cmp_reg(14, 13));
+                let back = words.len();
+                words.push(enc_b_cond(back, loop_top, COND_CC));
+                // Slow path: axiom_str_find_byte(s, byte, from + 16)
+                words.push(enc_mov_reg(0, 15));
+                words.push(enc_mov_reg(1, 16));
+                words.push(enc_add_imm(2, 17, 16));
+                emit_rt_call(words, ext_call_patches, "axiom_str_find_byte")?;
+                let j_after_slow = words.len();
+                words.push(0);
+                let found_pos = words.len();
+                words.push(enc_sub_reg(0, 14, 15)); // X0 = p - s
+                let done = words.len();
+                words[j_null] = enc_cbz(15, j_null, done);
+                words[j_found] = enc_b_cond(j_found, found_pos, COND_EQ);
+                words[j_nul] = enc_cbz_w(12, j_nul, done);
+                words[j_after_slow] = enc_b(j_after_slow, done);
+                if let Some(dst) = dst_opt {
+                    store_gpr(words, dst, 0);
+                }
+            }
+            SsaOp::RuntimeCall { callee, args }
+                if callee == "axiom_strbuf_push_str" && args.len() == 2 =>
+            {
+                let rsb = mat_gpr(words, args[0].1, 15)?;
+                if rsb != 15 {
+                    words.push(enc_mov_reg(15, rsb));
+                }
+                let rs = mat_gpr(words, args[1].1, 16)?;
+                if rs != 16 {
+                    words.push(enc_mov_reg(16, rs));
+                }
+                let j_null1 = words.len();
+                words.push(0);
+                let j_null2 = words.len();
+                words.push(0);
+                words.push(enc_ldr_x_uoff(14, 15, 1)); // X14 = len
+                words.push(enc_ldr_x_uoff(13, 15, 2)); // X13 = cap
+                words.push(enc_sub_reg(12, 13, 14)); // X12 = avail
+                words.push(enc_cmp_imm(12, 32));
+                let j_slow1 = words.len();
+                words.push(0); // B.LO .slow
+                words.push(enc_ldr_x_uoff(11, 15, 0)); // X11 = data
+                words.push(enc_add_reg(10, 11, 14)); // X10 = dst
+                words.push(enc_mov_reg(9, 16)); // X9 = src
+                words.push(0xd280_03ec); // MOVZ X12, #31
+                let cpy_top = words.len();
+                words.push(0x3840_1528); // LDRB W8, [X9], #1
+                words.push(0x3800_1548); // STRB W8, [X10], #1
+                let j_fit = words.len();
+                words.push(0); // CBZ W8, .fit
+                words.push(0xf100_058c); // SUBS X12, X12, #1
+                let back = words.len();
+                words.push(enc_b_cond(back, cpy_top, COND_NE));
+                let slow_pos = words.len();
+                words.push(enc_mov_reg(0, 15));
+                words.push(enc_mov_reg(1, 16));
+                emit_rt_call(words, ext_call_patches, "axiom_strbuf_push_str")?;
+                let j_after_slow = words.len();
+                words.push(0);
+                let fit_pos = words.len();
+                words.push(enc_sub_imm(10, 10, 1));
+                words.push(enc_sub_reg(14, 10, 11));
+                words.push(enc_str_x_uoff(14, 15, 1));
+                let done = words.len();
+                words[j_null1] = enc_cbz(15, j_null1, done);
+                words[j_null2] = enc_cbz(16, j_null2, done);
+                words[j_slow1] = enc_b_cond(j_slow1, slow_pos, COND_CC);
+                words[j_fit] = enc_cbz_w(8, j_fit, fit_pos);
+                words[j_after_slow] = enc_b(j_after_slow, done);
+            }
+            SsaOp::RuntimeCall { callee, args }
+                if callee == "axiom_strbuf_push_u64" && args.len() == 2 =>
+            {
+                let rsb = mat_gpr(words, args[0].1, 15)?;
+                if rsb != 15 {
+                    words.push(enc_mov_reg(15, rsb));
+                }
+                let rv = mat_gpr(words, args[1].1, 16)?;
+                if rv != 16 {
+                    words.push(enc_mov_reg(16, rv));
+                }
+                let j_null = words.len();
+                words.push(0);
+                words.push(enc_ldr_x_uoff(14, 15, 1)); // X14 = len
+                words.push(enc_ldr_x_uoff(13, 15, 2)); // X13 = cap
+                words.push(enc_sub_reg(12, 13, 14)); // avail
+                words.push(enc_cmp_imm(12, 24));
+                let j_slow = words.len();
+                words.push(0); // B.LO .slow
+                words.push(0xd100_83ff); // SUB SP, SP, #32
+                words.push(0x9100_63eb); // ADD X11, SP, #24 (pos)
+                words.push(enc_mov_reg(10, 11)); // X10 = end
+                words.push(enc_mov_reg(9, 16)); // X9 = cur
+                words.push(0xd280_0148); // MOVZ X8, #10
+                let dig_top = words.len();
+                words.push(enc_udiv(7, 9, 8)); // X7 = q
+                words.push(enc_msub(6, 7, 8, 9)); // X6 = r
+                words.push(enc_add_imm(6, 6, 48));
+                words.push(0x381f_fd66); // STRB W6, [X11, #-1]!
+                words.push(enc_mov_reg(9, 7));
+                let back_dig = words.len();
+                words.push(enc_cbnz(9, back_dig, dig_top));
+                words.push(enc_ldr_x_uoff(7, 15, 0)); // X7 = data
+                words.push(enc_add_reg(6, 7, 14)); // X6 = dst
+                let cp_top = words.len();
+                words.push(0x3840_1565); // LDRB W5, [X11], #1
+                words.push(0x3800_14c5); // STRB W5, [X6], #1
+                words.push(enc_cmp_reg(11, 10));
+                let back_cp = words.len();
+                words.push(enc_b_cond(back_cp, cp_top, COND_CC));
+                words.push(0x3900_00df); // STRB WZR, [X6]
+                words.push(enc_sub_reg(14, 6, 7));
+                words.push(enc_str_x_uoff(14, 15, 1));
+                words.push(0x9100_83ff); // ADD SP, SP, #32
+                let j_done = words.len();
+                words.push(0);
+                let slow_pos = words.len();
+                words.push(enc_mov_reg(0, 15));
+                words.push(enc_mov_reg(1, 16));
+                emit_rt_call(words, ext_call_patches, "axiom_strbuf_push_u64")?;
+                let done = words.len();
+                words[j_null] = enc_cbz(15, j_null, done);
+                words[j_slow] = enc_b_cond(j_slow, slow_pos, COND_CC);
+                words[j_done] = enc_b(j_done, done);
+            }
+            SsaOp::RuntimeCall { callee, args }
                 if callee == "axiom_strbuf_push_byte" && args.len() == 2 =>
             {
                 let rsb = mat_gpr(words, args[0].1, 15)?;
@@ -817,7 +1042,15 @@ fn emit_ssa_fn_arm64_inner(
                 else_val,
             } => {
                 if let Some(dst) = dst_opt {
-                    let rc = mat_gpr(words, *cond, 17)?;
+                    // Emit comparison FIRST: `emit_fused_cmp` uses scratch regs `X15`/`X16`/`D5`/`D6`,
+                    // while `mat_gpr`/`mat_fpr` never modify NZCV flags!
+                    let cc = if fused_cmps.contains(cond) {
+                        emit_fused_cmp(words, *cond)?
+                    } else {
+                        let rc = mat_gpr(words, *cond, 17)?;
+                        words.push(enc_cmp_imm(rc, 0));
+                        COND_NE
+                    };
                     if inst.ty == SsaType::F64 {
                         f64_ops += 1;
                         let dt = mat_fpr(words, *then_val, 5, 15)?;
@@ -826,18 +1059,24 @@ fn emit_ssa_fn_arm64_inner(
                             PhysLoc::Fpr(d) => d,
                             _ => 7,
                         };
-                        words.push(enc_cmp_imm(rc, 0));
-                        words.push(enc_fcsel(dd, dt, de, COND_NE));
+                        words.push(enc_fcsel(dd, dt, de, cc));
                         store_fpr(words, dst, dd);
                     } else {
-                        let rt = mat_gpr(words, *then_val, 15)?;
-                        let re = mat_gpr(words, *else_val, 16)?;
+                        let rt = if const_ints.get(then_val) == Some(&0) {
+                            31
+                        } else {
+                            mat_gpr(words, *then_val, 15)?
+                        };
+                        let re = if const_ints.get(else_val) == Some(&0) {
+                            31
+                        } else {
+                            mat_gpr(words, *else_val, 16)?
+                        };
                         let rd = match dst {
                             PhysLoc::Gpr(r) => r,
                             _ => 15,
                         };
-                        words.push(enc_cmp_imm(rc, 0));
-                        words.push(enc_csel(rd, rt, re, COND_NE));
+                        words.push(enc_csel(rd, rt, re, cc));
                         store_gpr(words, dst, rd);
                     }
                 }
@@ -1064,37 +1303,6 @@ fn emit_ssa_fn_arm64_inner(
         Some(())
     };
 
-    // Helper: emit a fused compare (`CMP` or `FCMP`) and return its branch condition code
-    let emit_fused_cmp = |words: &mut Vec<u32>, cond: ValueId| -> Option<u32> {
-        let Some(SsaInst {
-            op: SsaOp::BinOp { op, lhs, rhs },
-            ..
-        }) = inst_by_id.get(&cond)
-        else {
-            return None;
-        };
-        if val_types.get(lhs) == Some(&SsaType::F64) || val_types.get(rhs) == Some(&SsaType::F64) {
-            let dn = mat_fpr(words, *lhs, 5, 15)?;
-            let dm = mat_fpr(words, *rhs, 6, 16)?;
-            words.push(enc_fcmp(dn, dm));
-            return cond_for_fcmp(*op);
-        }
-        let is_signed =
-            val_types.get(lhs) == Some(&SsaType::I64) || val_types.get(rhs) == Some(&SsaType::I64);
-        let cc = cond_for_cmp(*op, is_signed)?;
-        if let Some(&c) = const_ints.get(rhs) {
-            if (0..4096).contains(&c) {
-                let rn = mat_gpr(words, *lhs, 15)?;
-                words.push(enc_cmp_imm(rn, c as u32));
-                return Some(cc);
-            }
-        }
-        let rn = mat_gpr(words, *lhs, 15)?;
-        let rm = mat_gpr(words, *rhs, 16)?;
-        words.push(enc_cmp_reg(rn, rm));
-        Some(cc)
-    };
-
     // Emit basic blocks in RPO, intercepting 4×-unrollable counting loops!
     let mut bb_offsets: HashMap<BlockId, usize> = HashMap::new();
     let mut b_patches: Vec<(usize, BlockId)> = Vec::new();
@@ -1117,6 +1325,119 @@ fn emit_ssa_fn_arm64_inner(
                         None => lim_reg_opt.is_some(),
                     };
                     if can_unroll {
+                        // Detect 4-way split-accumulator + `LDP` hoisted-pointer Vec reduction loop:
+                        // single body block, 2 header phis (iv + integer Add/WrapAdd/BitXor acc),
+                        // single `VecGet(unchecked, inv_vec, iv_phi)` whose element drives an
+                        // independent delta accumulated into `acc`. Uses always-free scratch `X0..X7`!
+                        #[allow(clippy::type_complexity)]
+                        let split_red: Option<(
+                            u32,
+                            u32,
+                            ValueId,
+                            u32,
+                            ValueId,
+                            ValueId,
+                            ValueId,
+                            bool,
+                        )> = (|| {
+                            if plan.body_chain.len() != 1 {
+                                return None;
+                            }
+                            let hdr_phis = &ssa.blocks[plan.header].phis;
+                            if hdr_phis.len() != 2 {
+                                return None;
+                            }
+                            let acc_phi = hdr_phis.iter().find(|p| p.id != plan.iv_phi)?;
+                            if !matches!(acc_phi.ty, SsaType::U64 | SsaType::I64) {
+                                return None;
+                            }
+                            let &PhysLoc::Gpr(acc_reg) = loc_of.get(&acc_phi.id)? else {
+                                return None;
+                            };
+                            let acc_next =
+                                acc_phi.incoming.iter().find(|(p, _)| *p == plan.latch)?.1;
+                            let iv_next = hdr_phis
+                                .iter()
+                                .find(|p| p.id == plan.iv_phi)?
+                                .incoming
+                                .iter()
+                                .find(|(p, _)| *p == plan.latch)?
+                                .1;
+                            let body_insts = &ssa.blocks[plan.body_chain[0]].insts;
+                            let mut vget_info: Option<(ValueId, u32, u32)> = None;
+                            let mut acc_op_info: Option<(ValueId, bool)> = None;
+                            for inst in body_insts {
+                                if matches!(inst.op, SsaOp::VecSet { .. }) {
+                                    return None;
+                                }
+                                if let SsaOp::VecGet {
+                                    vec_val,
+                                    idx,
+                                    unchecked: true,
+                                    ..
+                                } = inst.op
+                                {
+                                    if idx == plan.iv_phi
+                                        && matches!(inst.ty, SsaType::U64 | SsaType::I64)
+                                        && vget_info.is_none()
+                                    {
+                                        let &PhysLoc::Gpr(vec_reg) = loc_of.get(&vec_val)? else {
+                                            return None;
+                                        };
+                                        let &PhysLoc::Gpr(vget_reg) = loc_of.get(&inst.id)? else {
+                                            return None;
+                                        };
+                                        // vec_val must be loop-invariant
+                                        if body_insts.iter().any(|bi| bi.id == vec_val) {
+                                            return None;
+                                        }
+                                        vget_info = Some((inst.id, vec_reg, vget_reg));
+                                        continue;
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                if inst.id == acc_next {
+                                    if let SsaOp::BinOp { op, lhs, rhs } = inst.op {
+                                        let is_xor = match op {
+                                            BinOp::Add | BinOp::WrapAdd => false,
+                                            BinOp::BitXor => true,
+                                            _ => return None,
+                                        };
+                                        let delta = if lhs == acc_phi.id {
+                                            rhs
+                                        } else if rhs == acc_phi.id {
+                                            lhs
+                                        } else {
+                                            return None;
+                                        };
+                                        if delta == acc_phi.id {
+                                            return None;
+                                        }
+                                        acc_op_info = Some((delta, is_xor));
+                                        continue;
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                if inst.id == iv_next {
+                                    continue;
+                                }
+                                // Body ops must not reference iv_phi, acc_phi, or acc_next
+                                for opv in inst.op.operands() {
+                                    if opv == plan.iv_phi || opv == acc_phi.id || opv == acc_next {
+                                        return None;
+                                    }
+                                }
+                            }
+                            let (vget_id, vec_reg, vget_reg) = vget_info?;
+                            let (delta_val, is_xor) = acc_op_info?;
+                            Some((
+                                vec_reg, vget_reg, vget_id, acc_reg, acc_next, iv_next, delta_val,
+                                is_xor,
+                            ))
+                        })();
+
                         let mut j_skip1 = None;
                         if let Some(c) = const_lim {
                             emit_imm64_reg(&mut words, 17, (c - 4) as u64);
@@ -1131,10 +1452,40 @@ fn emit_ssa_fn_arm64_inner(
                         let j_skip2 = words.len();
                         words.push(0); // B.HI .scalar_hdr
 
-                        let unroll_top = words.len();
-                        for _copy in 0..4 {
-                            for &lb in &plan.body_chain {
-                                for inst in &ssa.blocks[lb].insts {
+                        if let Some((
+                            vec_reg,
+                            vget_reg,
+                            vget_id,
+                            acc_reg,
+                            acc_next,
+                            iv_next,
+                            delta_val,
+                            is_xor,
+                        )) = split_red
+                        {
+                            // Hoist `X3 = vec->data + (iv << 3)` + zero split accumulators `X0, X1, X2`
+                            words.push(enc_ldr_x_uoff(3, vec_reg, 0));
+                            words.push(enc_add_reg_lsl(3, 3, iv_reg, 3));
+                            words.push(0xd280_0000); // MOVZ X0, #0
+                            words.push(0xd280_0001); // MOVZ X1, #0
+                            words.push(0xd280_0002); // MOVZ X2, #0
+
+                            let unroll_top = words.len();
+                            // Load 4 elements with 2 post-increment `LDP`s into X4, X5, X6, X7
+                            words.push(enc_ldp_post16(4, 5, 3));
+                            words.push(enc_ldp_post16(6, 7, 3));
+                            let body_insts = &ssa.blocks[plan.body_chain[0]].insts;
+                            let lane_elem_regs = [4u32, 5, 6, 7];
+                            let lane_acc_regs = [acc_reg, 0, 1, 2];
+                            for lane in 0..4 {
+                                words.push(enc_mov_reg(vget_reg, lane_elem_regs[lane]));
+                                for inst in body_insts {
+                                    if inst.id == vget_id
+                                        || inst.id == acc_next
+                                        || inst.id == iv_next
+                                    {
+                                        continue;
+                                    }
                                     emit_inst(
                                         &mut words,
                                         &mut call_patches,
@@ -1143,20 +1494,65 @@ fn emit_ssa_fn_arm64_inner(
                                         inst,
                                     )?;
                                 }
+                                let rd = mat_gpr(&mut words, delta_val, 15)?;
+                                let la = lane_acc_regs[lane];
+                                if is_xor {
+                                    words.push(enc_eor_reg(la, la, rd));
+                                } else {
+                                    words.push(enc_add_reg(la, la, rd));
+                                }
                             }
-                            emit_phi_moves(&mut words, plan.latch, plan.header)?;
-                        }
-                        if plan.uses_mod || spill_frame > 0 {
-                            if let Some(c) = const_lim {
-                                emit_imm64_reg(&mut words, 17, (c - 4) as u64);
+                            words.push(enc_add_imm(iv_reg, iv_reg, 4));
+                            if plan.uses_mod || spill_frame > 0 {
+                                if let Some(c) = const_lim {
+                                    emit_imm64_reg(&mut words, 17, (c - 4) as u64);
+                                } else {
+                                    let lim_reg = lim_reg_opt.unwrap();
+                                    words.push(enc_sub_imm(17, lim_reg, 4));
+                                }
+                            }
+                            words.push(enc_cmp_reg(iv_reg, 17));
+                            let back_pos = words.len();
+                            words.push(enc_b_cond(back_pos, unroll_top, COND_LS));
+
+                            // Merge split accumulators X0, X1, X2 into acc_reg!
+                            if is_xor {
+                                words.push(enc_eor_reg(0, 0, 1));
+                                words.push(enc_eor_reg(acc_reg, acc_reg, 2));
+                                words.push(enc_eor_reg(acc_reg, acc_reg, 0));
                             } else {
-                                let lim_reg = lim_reg_opt.unwrap();
-                                words.push(enc_sub_imm(17, lim_reg, 4));
+                                words.push(enc_add_reg(0, 0, 1));
+                                words.push(enc_add_reg(acc_reg, acc_reg, 2));
+                                words.push(enc_add_reg(acc_reg, acc_reg, 0));
                             }
+                        } else {
+                            let unroll_top = words.len();
+                            for _copy in 0..4 {
+                                for &lb in &plan.body_chain {
+                                    for inst in &ssa.blocks[lb].insts {
+                                        emit_inst(
+                                            &mut words,
+                                            &mut call_patches,
+                                            &mut ext_call_patches,
+                                            &mut cold_oobs,
+                                            inst,
+                                        )?;
+                                    }
+                                }
+                                emit_phi_moves(&mut words, plan.latch, plan.header)?;
+                            }
+                            if plan.uses_mod || spill_frame > 0 {
+                                if let Some(c) = const_lim {
+                                    emit_imm64_reg(&mut words, 17, (c - 4) as u64);
+                                } else {
+                                    let lim_reg = lim_reg_opt.unwrap();
+                                    words.push(enc_sub_imm(17, lim_reg, 4));
+                                }
+                            }
+                            words.push(enc_cmp_reg(iv_reg, 17));
+                            let back_pos = words.len();
+                            words.push(enc_b_cond(back_pos, unroll_top, COND_LS));
                         }
-                        words.push(enc_cmp_reg(iv_reg, 17));
-                        let back_pos = words.len();
-                        words.push(enc_b_cond(back_pos, unroll_top, COND_LS));
 
                         let scalar_hdr = words.len();
                         if let Some(s1) = j_skip1 {

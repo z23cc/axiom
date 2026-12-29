@@ -11,6 +11,24 @@ pub fn format_module(m: &Module) -> String {
     }
     for item in &m.items {
         out.push('\n');
+        let sym_name = match item {
+            Item::Fn(f) => Some(f.name.as_str()),
+            Item::Struct(s) => Some(s.name.as_str()),
+            Item::Table(t) => Some(t.name.as_str()),
+            Item::Typestate(ts) => Some(ts.name.as_str()),
+            Item::Effect(e) => Some(e.name.as_str()),
+            Item::ExternFn(ef) => Some(ef.name.as_str()),
+            Item::TypeAlias(ta) => Some(ta.name.as_str()),
+            Item::Trait(tr) => Some(tr.name.as_str()),
+            _ => None,
+        };
+        if let Some(sn) = sym_name {
+            if m.public_symbols.contains(sn) {
+                out.push_str("pub ");
+            } else if m.private_symbols.contains(sn) {
+                out.push_str("priv ");
+            }
+        }
         out.push_str(&format_item(item));
         out.push('\n');
     }
@@ -572,11 +590,26 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
         Pattern::Wildcard => "_".into(),
         Pattern::Bind(n) => n.clone(),
         Pattern::Int(v) => v.to_string(),
+        Pattern::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            if *inclusive {
+                format!("{start}..={end}")
+            } else {
+                format!("{start}..{end}")
+            }
+        }
         Pattern::Bool(b) => b.to_string(),
         Pattern::Str(s) => format!("{:?}", s),
         Pattern::Tuple(ps) => {
             let parts: Vec<String> = ps.iter().map(format_pattern).collect();
             format!("({})", parts.join(", "))
+        }
+        Pattern::Or(ps) => {
+            let parts: Vec<String> = ps.iter().map(format_pattern).collect();
+            parts.join(" | ")
         }
         Pattern::Variant {
             typestate,

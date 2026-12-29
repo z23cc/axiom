@@ -101,18 +101,78 @@ pub(super) fn allocate_arm64_regs<'a>(
             || const_bools.contains_key(&vid)
     };
 
-    // Identify fused comparisons (`cond = Cmp(a, b)` used ONLY by its own block's `Branch`)
+    // Identify fused comparisons (`cond = Cmp(a, b)` used ONLY by its own block's `Branch`
+    // or a same-block `Select`!), plus single-use `BitAnd(x, 1)` feeding `Eq/Ne(_, 0)` so
+    // ARM64 emits a single `TST Xn, #1` + `CSEL`/`B.EQ` instead of `AND + CMP + CSET + CMP`!
     let mut fused_cmps: BTreeSet<ValueId> = BTreeSet::new();
+    let mark_fused_bitand1 = |cmp_inst: &SsaInst,
+                              bb_insts: &[SsaInst],
+                              fused: &mut BTreeSet<ValueId>| {
+        if let SsaOp::BinOp {
+            op: BinOp::Eq | BinOp::Ne,
+            lhs,
+            rhs,
+        } = cmp_inst.op
+        {
+            let other = if const_ints.get(&rhs) == Some(&0) {
+                Some(lhs)
+            } else if const_ints.get(&lhs) == Some(&0) {
+                Some(rhs)
+            } else {
+                None
+            };
+            if let Some(m) = other {
+                if use_count.get(&m).copied().unwrap_or(0) == 1 {
+                    if let Some(mi) = bb_insts.iter().find(|i| i.id == m) {
+                        if let SsaOp::BinOp {
+                            op: BinOp::BitAnd,
+                            lhs: ml,
+                            rhs: mr,
+                        } = mi.op
+                        {
+                            if const_ints.get(&mr) == Some(&1) || const_ints.get(&ml) == Some(&1) {
+                                fused.insert(m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
     for &bid in rpo {
+        let bb_insts = &ssa.blocks[bid].insts;
         if let Terminator::Branch { cond, .. } = ssa.blocks[bid].term {
             if use_count.get(&cond).copied().unwrap_or(0) == 1 {
-                if let Some(inst) = ssa.blocks[bid].insts.iter().find(|i| i.id == cond) {
+                if let Some(inst) = bb_insts.iter().find(|i| i.id == cond) {
                     if let SsaOp::BinOp { op, .. } = inst.op {
                         if matches!(
                             op,
                             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
                         ) {
                             fused_cmps.insert(cond);
+                            mark_fused_bitand1(inst, bb_insts, &mut fused_cmps);
+                        }
+                    }
+                }
+            }
+        }
+        for inst in bb_insts {
+            if let SsaOp::Select { cond, .. } = inst.op {
+                if use_count.get(&cond).copied().unwrap_or(0) == 1 {
+                    if let Some(cinst) = bb_insts.iter().find(|i| i.id == cond) {
+                        if let SsaOp::BinOp { op, .. } = cinst.op {
+                            if matches!(
+                                op,
+                                BinOp::Eq
+                                    | BinOp::Ne
+                                    | BinOp::Lt
+                                    | BinOp::Le
+                                    | BinOp::Gt
+                                    | BinOp::Ge
+                            ) {
+                                fused_cmps.insert(cond);
+                                mark_fused_bitand1(cinst, bb_insts, &mut fused_cmps);
+                            }
                         }
                     }
                 }
@@ -133,12 +193,32 @@ pub(super) fn allocate_arm64_regs<'a>(
             intervals.insert(phi.id, (pos, pos));
         }
         pos += 1;
+        let extend_fused_uses =
+            |v: ValueId, cur_pos: usize, intervals: &mut HashMap<ValueId, (usize, usize)>| {
+                if let Some(ci) = inst_by_id.get(&v) {
+                    for op in ci.op.operands() {
+                        if fused_cmps.contains(&op) {
+                            if let Some(mi) = inst_by_id.get(&op) {
+                                for mop in mi.op.operands() {
+                                    if let Some(iv) = intervals.get_mut(&mop) {
+                                        iv.1 = iv.1.max(cur_pos);
+                                    }
+                                }
+                            }
+                        } else if let Some(iv) = intervals.get_mut(&op) {
+                            iv.1 = iv.1.max(cur_pos);
+                        }
+                    }
+                }
+            };
         for inst in &bb.insts {
             if !is_const(inst.id) && !fused_cmps.contains(&inst.id) && inst.ty != SsaType::Unit {
                 intervals.insert(inst.id, (pos, pos));
             }
             for op in inst.op.operands() {
-                if let Some(iv) = intervals.get_mut(&op) {
+                if fused_cmps.contains(&op) {
+                    extend_fused_uses(op, pos, &mut intervals);
+                } else if let Some(iv) = intervals.get_mut(&op) {
                     iv.1 = iv.1.max(pos);
                 }
             }
@@ -147,13 +227,7 @@ pub(super) fn allocate_arm64_regs<'a>(
         match bb.term {
             Terminator::Branch { cond, .. } => {
                 if fused_cmps.contains(&cond) {
-                    if let Some(ci) = inst_by_id.get(&cond) {
-                        for op in ci.op.operands() {
-                            if let Some(iv) = intervals.get_mut(&op) {
-                                iv.1 = iv.1.max(pos);
-                            }
-                        }
-                    }
+                    extend_fused_uses(cond, pos, &mut intervals);
                 } else if let Some(iv) = intervals.get_mut(&cond) {
                     iv.1 = iv.1.max(pos);
                 }

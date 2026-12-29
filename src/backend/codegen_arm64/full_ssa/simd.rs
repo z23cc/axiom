@@ -149,6 +149,218 @@ impl Arm64Emitter {
         self.emit_store_fp_neg(0, off);
     }
 
+    /// Register-resident 4-way split-accumulator fast path for integer `PureCompute` loops
+    /// (zero stack loads/stores inside the loop; keeps `iv` in `X10`, `vec_end` in `X13`,
+    /// 4 independent accumulators in `X2..X5`, hoisted constants in `X6..X9`, temps in `X0,X1,X11,X12,X14..X17`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_reg_pure_compute(
+        &mut self,
+        body_insts: &[SsaInst],
+        lane_insts: &[usize],
+        rhs_val: ValueId,
+        sl: &SsaSimdLoop,
+        layout: &FullSsaLayout,
+        iv_off: usize,
+        false_cond: u32,
+    ) -> bool {
+        if sl.rop > 2 {
+            return false;
+        }
+        let mut consts: HashMap<ValueId, i128> = HashMap::new();
+        let mut val_map: HashMap<ValueId, u32> = HashMap::new();
+        let mut const_regs: Vec<(ValueId, u64, u32)> = Vec::new();
+        let mut const_pool: &[u32] = &[6, 7, 8, 9];
+        let temp_pool: &[u32] = &[0, 1, 11, 12, 14, 15, 16, 17];
+        let mut next_temp = 0usize;
+
+        // Pass 1: validate every instruction fits in pure register integer ops and allocate regs.
+        for &ii in lane_insts {
+            let inst = &body_insts[ii];
+            if !matches!(inst.ty, SsaType::U64 | SsaType::I64) {
+                return false;
+            }
+            match &inst.op {
+                SsaOp::Load { ptr, .. } if *ptr == sl.iv_slot => {
+                    val_map.insert(inst.id, 10); // X10 = live iv
+                }
+                SsaOp::ConstInt(c) => {
+                    consts.insert(inst.id, *c);
+                }
+                SsaOp::Copy(src) | SsaOp::Coerce { val: src, .. } => {
+                    if let Some(&r) = val_map.get(src) {
+                        val_map.insert(inst.id, r);
+                    } else if let Some(&c) = consts.get(src) {
+                        consts.insert(inst.id, c);
+                    } else {
+                        return false;
+                    }
+                }
+                SsaOp::BinOp { op, lhs, rhs } => {
+                    let supported = matches!(
+                        op,
+                        BinOp::Add
+                            | BinOp::WrapAdd
+                            | BinOp::Sub
+                            | BinOp::WrapSub
+                            | BinOp::Mul
+                            | BinOp::WrapMul
+                            | BinOp::BitAnd
+                            | BinOp::BitOr
+                            | BinOp::BitXor
+                            | BinOp::Shl
+                            | BinOp::Shr
+                    );
+                    if !supported {
+                        return false;
+                    }
+                    // Ensure lhs is available (register or hoistable constant)
+                    if !val_map.contains_key(lhs) {
+                        let Some(&c) = consts.get(lhs) else {
+                            return false;
+                        };
+                        if const_pool.is_empty() {
+                            return false;
+                        }
+                        let r = const_pool[0];
+                        const_pool = &const_pool[1..];
+                        const_regs.push((*lhs, c as u64, r));
+                        val_map.insert(*lhs, r);
+                    }
+                    // Check if rhs can be an immediate, else hoist into const_pool
+                    let rhs_is_imm = if let Some(&c) = consts.get(rhs) {
+                        match op {
+                            BinOp::Add | BinOp::WrapAdd | BinOp::Sub | BinOp::WrapSub => {
+                                (0..4096).contains(&c)
+                            }
+                            BinOp::Shl | BinOp::Shr => (1..64).contains(&c),
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !rhs_is_imm && !val_map.contains_key(rhs) {
+                        let Some(&c) = consts.get(rhs) else {
+                            return false;
+                        };
+                        if const_pool.is_empty() {
+                            return false;
+                        }
+                        let r = const_pool[0];
+                        const_pool = &const_pool[1..];
+                        const_regs.push((*rhs, c as u64, r));
+                        val_map.insert(*rhs, r);
+                    }
+                    if next_temp >= temp_pool.len() {
+                        return false;
+                    }
+                    val_map.insert(inst.id, temp_pool[next_temp]);
+                    next_temp += 1;
+                }
+                _ => return false,
+            }
+        }
+        let Some(&res_reg) = val_map.get(&rhs_val) else {
+            return false;
+        };
+
+        // Pass 2: emit hoisted constants + 4-way split-accumulator loop (ZERO stack traffic!)
+        for &(_, bits, r) in &const_regs {
+            self.emit_imm64_reg(r, bits);
+        }
+        // X2 = X3 = X4 = X5 = 0
+        self.emit(0xd280_0002); // MOVZ X2, #0
+        self.emit(0xd280_0003); // MOVZ X3, #0
+        self.emit(0xd280_0004); // MOVZ X4, #0
+        self.emit(0xd280_0005); // MOVZ X5, #0
+
+        let vec_top = self.words.len();
+        self.emit(enc_cmp_reg(10, 13));
+        let j_vec_exit = self.emit(0);
+
+        for lane in 0..4u32 {
+            for &ii in lane_insts {
+                let inst = &body_insts[ii];
+                if let SsaOp::BinOp { op, lhs, rhs } = &inst.op {
+                    let rd = val_map[&inst.id];
+                    let rn = val_map[lhs];
+                    let rc = consts.get(rhs).copied();
+                    match (op, rc) {
+                        (BinOp::Add | BinOp::WrapAdd, Some(c)) if (0..4096).contains(&c) => {
+                            self.emit(0x9100_0000 | ((c as u32) << 10) | (rn << 5) | rd);
+                        }
+                        (BinOp::Sub | BinOp::WrapSub, Some(c)) if (0..4096).contains(&c) => {
+                            self.emit(0xd100_0000 | ((c as u32) << 10) | (rn << 5) | rd);
+                        }
+                        (BinOp::Shl, Some(c)) if (1..64).contains(&c) => {
+                            let sh = c as u32;
+                            let immr = (64 - sh) & 63;
+                            let imms = 63 - sh;
+                            self.emit(0xd340_0000 | (immr << 16) | (imms << 10) | (rn << 5) | rd);
+                        }
+                        (BinOp::Shr, Some(c)) if (1..64).contains(&c) => {
+                            let sh = c as u32;
+                            if inst.ty == SsaType::I64 {
+                                // ASR Xd, Xn, #sh
+                                self.emit(0x9340_fc00 | (sh << 16) | (rn << 5) | rd);
+                            } else {
+                                // LSR Xd, Xn, #sh
+                                self.emit(0xd340_fc00 | (sh << 16) | (rn << 5) | rd);
+                            }
+                        }
+                        _ => {
+                            let rm = val_map[rhs];
+                            let w = match op {
+                                BinOp::Add | BinOp::WrapAdd => enc_add_reg(rd, rn, rm),
+                                BinOp::Sub | BinOp::WrapSub => enc_sub_reg(rd, rn, rm),
+                                BinOp::Mul | BinOp::WrapMul => enc_mul(rd, rn, rm),
+                                BinOp::BitAnd => 0x8a00_0000 | (rm << 16) | (rn << 5) | rd,
+                                BinOp::BitOr => 0xaa00_0000 | (rm << 16) | (rn << 5) | rd,
+                                BinOp::BitXor => enc_eor_reg(rd, rn, rm),
+                                BinOp::Shl => 0x9ac0_2000 | (rm << 16) | (rn << 5) | rd,
+                                BinOp::Shr => {
+                                    if inst.ty == SsaType::I64 {
+                                        0x9ac0_2800 | (rm << 16) | (rn << 5) | rd
+                                    } else {
+                                        0x9ac0_2400 | (rm << 16) | (rn << 5) | rd
+                                    }
+                                }
+                                _ => unreachable!(),
+                            };
+                            self.emit(w);
+                        }
+                    }
+                }
+            }
+            let acc_r = 2 + lane;
+            if sl.rop == 2 {
+                self.emit(enc_eor_reg(acc_r, acc_r, res_reg));
+            } else {
+                self.emit(enc_add_reg(acc_r, acc_r, res_reg));
+            }
+            self.emit(0x9100_054a); // ADD X10, X10, #1
+        }
+
+        let vback = self.words.len();
+        self.emit(enc_b(vback, vec_top));
+
+        let vec_done = self.words.len();
+        self.words[j_vec_exit] = enc_b_cond(j_vec_exit, vec_done, false_cond);
+
+        // Merge X2..X5 -> X0, combine into *acc_slot, and store updated X10 back to *iv_slot
+        if sl.rop == 2 {
+            self.emit(enc_eor_reg(2, 2, 3));
+            self.emit(enc_eor_reg(4, 4, 5));
+            self.emit(enc_eor_reg(0, 2, 4));
+        } else {
+            self.emit(enc_add_reg(2, 2, 3));
+            self.emit(enc_add_reg(4, 4, 5));
+            self.emit(enc_add_reg(0, 2, 4));
+        }
+        self.emit_neon_combine_x0_into_alloca(layout, sl.acc_slot, sl.rop);
+        self.emit_store_fp_neg(10, iv_off);
+        true
+    }
+
     pub(super) fn emit_ssa_neon_simd_loop(
         &mut self,
         ssa: &SsaFn,
@@ -267,34 +479,38 @@ impl Arm64Emitter {
                 self.emit(0x9240_058c); // AND X12, X12, #3
                 self.emit(enc_sub_reg(13, 11, 12));
 
-                self.emit(0x6f00_e404); // MOVI V4.2D, #0
-                self.emit(0x6f00_e405); // MOVI V5.2D, #0
+                if !self.try_emit_reg_pure_compute(
+                    body_insts, lane_insts, *rhs_val, sl, layout, iv_off, false_cond,
+                ) {
+                    self.emit(0x6f00_e404); // MOVI V4.2D, #0
+                    self.emit(0x6f00_e405); // MOVI V5.2D, #0
 
-                let vec_top = self.words.len();
-                self.emit_load_fp_neg(0, iv_off);
-                self.emit(enc_cmp_reg(0, 13));
-                let j_vec_exit = self.emit(0);
+                    let vec_top = self.words.len();
+                    self.emit_load_fp_neg(0, iv_off);
+                    self.emit(enc_cmp_reg(0, 13));
+                    let j_vec_exit = self.emit(0);
 
-                // 4x unrolled SSA lane evaluations -> V2.2D & V3.2D
-                let ins_opcodes = [0x4e08_1c02u32, 0x4e18_1c02, 0x4e08_1c03, 0x4e18_1c03];
-                for ins_op in ins_opcodes {
-                    for &ii in lane_insts {
-                        self.emit_full_ssa_inst(&body_insts[ii], layout)?;
+                    // 4x unrolled SSA lane evaluations -> V2.2D & V3.2D
+                    let ins_opcodes = [0x4e08_1c02u32, 0x4e18_1c02, 0x4e08_1c03, 0x4e18_1c03];
+                    for ins_op in ins_opcodes {
+                        for &ii in lane_insts {
+                            self.emit_full_ssa_inst(&body_insts[ii], layout)?;
+                        }
+                        self.emit_load_val_word(layout, *rhs_val, 0, 0);
+                        self.emit(ins_op);
+                        self.emit_inc_alloca_by_1(layout, sl.iv_slot);
                     }
-                    self.emit_load_val_word(layout, *rhs_val, 0, 0);
-                    self.emit(ins_op);
-                    self.emit_inc_alloca_by_1(layout, sl.iv_slot);
+
+                    self.emit_neon_vec_accum_v4_v5(sl.rop);
+                    let vback = self.words.len();
+                    self.emit(enc_b(vback, vec_top));
+
+                    let vec_done = self.words.len();
+                    self.words[j_vec_exit] = enc_b_cond(j_vec_exit, vec_done, false_cond);
+
+                    self.emit_neon_hreduce_v4_v5_to_x0(sl.rop);
+                    self.emit_neon_combine_x0_into_alloca(layout, sl.acc_slot, sl.rop);
                 }
-
-                self.emit_neon_vec_accum_v4_v5(sl.rop);
-                let vback = self.words.len();
-                self.emit(enc_b(vback, vec_top));
-
-                let vec_done = self.words.len();
-                self.words[j_vec_exit] = enc_b_cond(j_vec_exit, vec_done, false_cond);
-
-                self.emit_neon_hreduce_v4_v5_to_x0(sl.rop);
-                self.emit_neon_combine_x0_into_alloca(layout, sl.acc_slot, sl.rop);
 
                 // Scalar remainder loop (0..3 iterations)
                 let rem_top = self.words.len();

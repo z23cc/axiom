@@ -1015,22 +1015,37 @@ pub(super) fn emit_wasm_runtime_call(
             if is_wasi
                 && matches!(
                     callee.as_str(),
-                    "axiom_io_argc" | "axiom_io_arg" | "axiom_time_now_ns" | "axiom_time_now_ms"
+                    "axiom_io_argc"
+                        | "axiom_io_arg"
+                        | "axiom_io_env"
+                        | "axiom_io_exit"
+                        | "axiom_io_read_file"
+                        | "axiom_fs_read_text"
+                        | "axiom_fs_write_text"
+                        | "axiom_time_now_ns"
+                        | "axiom_time_now_ms"
                 ) =>
         {
             for (_, av) in args {
                 get(av, code)?;
             }
-            let helper = match callee.as_str() {
-                "axiom_io_argc" => RtHelper::WasiArgc,
-                "axiom_io_arg" => RtHelper::WasiArg,
-                "axiom_time_now_ns" => RtHelper::WasiClockNs,
-                "axiom_time_now_ms" => RtHelper::WasiClockMs,
+            let (helper, void_ret) = match callee.as_str() {
+                "axiom_io_argc" => (RtHelper::WasiArgc, false),
+                "axiom_io_arg" => (RtHelper::WasiArg, false),
+                "axiom_io_env" => (RtHelper::WasiEnv, false),
+                "axiom_io_exit" => (RtHelper::WasiExit, true),
+                "axiom_io_read_file" | "axiom_fs_read_text" => (RtHelper::WasiFsRead, false),
+                "axiom_fs_write_text" => (RtHelper::WasiFsWrite, false),
+                "axiom_time_now_ns" => (RtHelper::WasiClockNs, false),
+                "axiom_time_now_ms" => (RtHelper::WasiClockMs, false),
                 _ => unreachable!(),
             };
             let helper_idx = rt_helpers.require(helper, mem_pool);
             code.push(0x10);
             write_u32_leb(code, helper_idx);
+            if void_ret {
+                has_result = false;
+            }
         }
         SsaOp::RuntimeCall { callee, args }
             if matches!(
@@ -1049,6 +1064,7 @@ pub(super) fn emit_wasm_runtime_call(
                     | "axiom_vec_sort_f64"
                     | "axiom_vec_sort_str"
                     | "axiom_vec_reverse"
+                    | "axiom_vec_slice"
                     | "axiom_vec_contains"
                     | "axiom_vec_contains_f64"
                     | "axiom_vec_contains_str"
@@ -1059,11 +1075,13 @@ pub(super) fn emit_wasm_runtime_call(
                     | "axiom_map_get"
                     | "axiom_map_has"
                     | "axiom_map_remove"
+                    | "axiom_map_clear"
                     | "axiom_map_keys"
                     | "axiom_map_values"
                     | "axiom_smap_get"
                     | "axiom_smap_has"
                     | "axiom_smap_remove"
+                    | "axiom_smap_clear"
                     | "axiom_smap_keys"
                     | "axiom_smap_values"
             ) =>
@@ -1091,6 +1109,7 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_vec_sort_f64" => (RtHelper::VecSortF64, true),
                 "axiom_vec_sort_str" => (RtHelper::VecSortStr, true),
                 "axiom_vec_reverse" => (RtHelper::VecReverse, true),
+                "axiom_vec_slice" => (RtHelper::VecSlice, false),
                 "axiom_vec_contains" => (RtHelper::VecContains, false),
                 "axiom_vec_contains_f64" => (RtHelper::VecContainsF64, false),
                 "axiom_vec_contains_str" => (RtHelper::VecContainsStr, false),
@@ -1100,6 +1119,7 @@ pub(super) fn emit_wasm_runtime_call(
                 "axiom_map_get" => (RtHelper::MapGet, false),
                 "axiom_map_has" => (RtHelper::MapHas, false),
                 "axiom_map_remove" => (RtHelper::MapRemove, false),
+                "axiom_map_clear" | "axiom_smap_clear" => (RtHelper::MapClear, true),
                 "axiom_map_keys" | "axiom_smap_keys" => (RtHelper::MapKeys, false),
                 "axiom_map_values" | "axiom_smap_values" => (RtHelper::MapValues, false),
                 "axiom_smap_get" => (RtHelper::SMapGet, false),

@@ -287,7 +287,20 @@ impl Checker {
                                 );
                     }
                     if vinfo.ty == TypeExpr::Named("Vec".into()) {
-                        for a in args {
+                        let is_vec_hof = matches!(
+                            method.as_str(),
+                            "map" | "filter" | "fold" | "any" | "all" | "find"
+                        );
+                        for (ai, a) in args.iter().enumerate() {
+                            let is_fn_slot = is_vec_hof
+                                && ((method == "fold" && ai == 1) || (method != "fold" && ai == 0));
+                            if is_fn_slot {
+                                if let Expr::Var(vn, _) = &a.expr {
+                                    if !env.contains_key(vn) && self.fns.contains_key(vn) {
+                                        continue;
+                                    }
+                                }
+                            }
                             self.check_expr(
                                 &a.expr,
                                 f,
@@ -444,7 +457,7 @@ impl Checker {
                                 env,
                                 in_contract,
                             );
-                            if matches!(method.as_str(), "set" | "remove" | "reserve")
+                            if matches!(method.as_str(), "set" | "remove" | "reserve" | "clear")
                                 && !vinfo.mutable
                             {
                                 self.error(
@@ -1055,7 +1068,7 @@ impl Checker {
             }
             if let Some((kty, vty)) = parse_map_kv_tys(n) {
                 self.check_map_args(method, args, (&kty, &vty), f, active_tier, env, in_contract);
-                if matches!(method.as_str(), "set" | "remove" | "reserve") && !root_mut {
+                if matches!(method.as_str(), "set" | "remove" | "reserve" | "clear") && !root_mut {
                     self.error(
                         "IMMUTABLE_MUTATION",
                         &f.name,

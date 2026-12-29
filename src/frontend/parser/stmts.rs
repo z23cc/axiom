@@ -439,6 +439,93 @@ impl Parser {
             let iter_expr = self.parse_expr()?;
             let mut body = self.parse_block()?;
 
+            // Indexed iteration sugar: `for (i, x) in v.enumerate() { ... }`
+            let enum_target: Option<(Option<String>, Option<Expr>)> = match &iter_expr {
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } if method == "enumerate" && args.is_empty() => {
+                    Some((Some(receiver.clone()), None))
+                }
+                Expr::MethodCallExpr {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } if method == "enumerate" && args.is_empty() => {
+                    Some((None, Some((**receiver).clone())))
+                }
+                _ => None,
+            };
+            if let Some((direct_recv, expr_recv)) = enum_target {
+                let id = span.start;
+                let idx_var = k_bind
+                    .map(|(k, _)| k)
+                    .unwrap_or_else(|| format!("__ei_{id}"));
+                let mut scope_stmts = Vec::new();
+                let vec_var = if let Some(rv) = direct_recv {
+                    rv
+                } else {
+                    let vv = format!("__ev_{id}");
+                    scope_stmts.push(Stmt::Let {
+                        mutable: false,
+                        name: vv.clone(),
+                        ty: None,
+                        value: expr_recv.unwrap(),
+                        span,
+                    });
+                    vv
+                };
+                if let Some((vname, vsp)) = v_bind {
+                    let mut prefix = vec![Stmt::Let {
+                        mutable: false,
+                        name: vname,
+                        ty: None,
+                        value: Expr::MethodCall {
+                            receiver: vec_var.clone(),
+                            method: "get_unchecked".into(),
+                            args: vec![CallArg {
+                                mode: ParamMode::Read,
+                                expr: Expr::Var(idx_var.clone(), vsp),
+                                span: vsp,
+                            }],
+                            span: vsp,
+                        },
+                        span: vsp,
+                    }];
+                    prefix.extend(body.stmts);
+                    body.stmts = prefix;
+                }
+                let loop_stmt = Stmt::ForRange {
+                    var: idx_var,
+                    start: Expr::IntLit(0, span),
+                    end: Expr::MethodCall {
+                        receiver: vec_var,
+                        method: "len".into(),
+                        args: Vec::new(),
+                        span,
+                    },
+                    body,
+                    span,
+                };
+                if scope_stmts.is_empty() {
+                    return Ok(loop_stmt);
+                }
+                scope_stmts.push(loop_stmt);
+                return Ok(Stmt::If {
+                    cond: Expr::BoolLit(true, span),
+                    then_blk: Block {
+                        stmts: scope_stmts,
+                        tail: None,
+                        span,
+                    },
+                    else_blk: None,
+                    span,
+                });
+            }
+
             let id = span.start;
             let mut scope_stmts = Vec::new();
             let map_var = if let Expr::Var(ref vname, _) = iter_expr {

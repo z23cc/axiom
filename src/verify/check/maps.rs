@@ -138,6 +138,7 @@ impl Checker {
         }
         let key_use = match method {
             "set" => KeyUse::Stored,
+            "get_or" => KeyUse::LookedUp,
             _ => KeyUse::LookedUp,
         };
         if let Some(a) = args.first() {
@@ -146,7 +147,9 @@ impl Checker {
         }
         for a in args.iter().skip(1) {
             let found = self.check_expr(&a.expr, f, active_tier, env, Some(value_ty), in_contract);
-            if key_use == KeyUse::Stored && !self.type_assignable(&found, value_ty) {
+            if (key_use == KeyUse::Stored || method == "get_or")
+                && !self.type_assignable(&found, value_ty)
+            {
                 self.error(
                     "TYPE_MISMATCH",
                     &f.name,

@@ -696,6 +696,11 @@ impl<'e> Typer<'_, 'e> {
             _ => {}
         }
         let var = self.var(callee);
+        if let Some(Some(ref vty)) = var {
+            if let Some((_, ret)) = vty.parse_fn_type() {
+                return Some(ret);
+            }
+        }
         if hides_fn(&var) {
             let closure = var??.display();
             let (_, ret) = closure.strip_suffix('>')?.split_once(',')?;
@@ -823,9 +828,11 @@ impl<'e> Typer<'_, 'e> {
             Pattern::Variant { bind: None, .. }
             | Pattern::Wildcard
             | Pattern::Int(_)
+            | Pattern::Range { .. }
             | Pattern::Bool(_)
             | Pattern::Str(_)
-            | Pattern::Tuple(_) => None,
+            | Pattern::Tuple(_)
+            | Pattern::Or(_) => None,
         }
     }
 
@@ -878,7 +885,7 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
         ("Fs", "write_text") => TypeExpr::Bool,
         ("Fs", _) => TypeExpr::Unit,
         ("Io", "argc" | "check_z3_buf") => TypeExpr::U64,
-        ("Io", "arg" | "read_file" | "read_sibling") => TypeExpr::Str,
+        ("Io", "arg" | "env" | "read_file" | "read_sibling") => TypeExpr::Str,
         ("Io", _) => TypeExpr::Unit,
         ("Out", "len") => TypeExpr::U64,
         ("Out", "snapshot") => TypeExpr::Str,
@@ -944,6 +951,7 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
             (_, "len") => TypeExpr::U64,
             ("Vec<str>", "sort" | "reverse" | "clear") => TypeExpr::Unit,
             ("Vec<str>", "contains") => TypeExpr::Bool,
+            ("Vec<str>", "slice") => named("Vec<str>"),
             ("Vec<str>", "get_unchecked") => elem,
             ("Vec<str>", "set_unchecked") => TypeExpr::Unit,
             ("Vec<str>", _) => return None,
@@ -952,11 +960,14 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
             ("Vec" | "Vec<f64>" | "Vec<u8>" | "Vec<f32>", "bytes") => TypeExpr::U64,
             ("Vec" | "Vec<f64>", "sort" | "reverse" | "clear") => TypeExpr::Unit,
             ("Vec" | "Vec<f64>", "contains") => TypeExpr::Bool,
+            ("Vec<f64>", "slice") => named("Vec<f64>"),
             ("Vec<f64>", "sum") => TypeExpr::F64,
             ("Vec<f32>", "pop" | "sum") => TypeExpr::F64,
             ("Vec<u8>", "pop" | "sum") => TypeExpr::U64,
             ("Vec", "pop" | "sum" | "fold" | "count") => TypeExpr::U64,
-            ("Vec", "map" | "filter" | "collect") => named("Vec"),
+            ("Vec", "any" | "all") => TypeExpr::Bool,
+            ("Vec", "find") => TypeExpr::I64,
+            ("Vec", "map" | "filter" | "collect" | "slice") => named("Vec"),
             ("Vec" | "Vec<f64>" | "Vec<u8>" | "Vec<f32>", _) => return None,
             (_, "__drop") => TypeExpr::Unit,
             _ => return None,
@@ -964,8 +975,8 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
     }
     if let Some((key, value)) = parse_map_kv_tys(container) {
         return Some(match method {
-            "set" | "reserve" => TypeExpr::Unit,
-            "get" => value,
+            "set" | "reserve" | "clear" => TypeExpr::Unit,
+            "get" | "get_or" => value,
             "len" => TypeExpr::U64,
             "has" | "remove" => TypeExpr::Bool,
             "keys" => map_elem_vec_ty(&key),

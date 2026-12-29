@@ -64,6 +64,7 @@ pub enum TokenKind {
     Semi,
     Dot,
     DotDot,   // ..
+    DotDotEq, // ..=
     Arrow,    // ->
     FatArrow, // =>
     Pipe,     // |
@@ -458,12 +459,26 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             continue;
         }
 
-        // Three-character operator (`+%=`)
+        // Three-character operators (`+%=`, `..=`)
         if ch == '+' && i + 2 < len && bytes[i + 1] == b'%' && bytes[i + 2] == b'=' {
             i += 3;
             col += 3;
             tokens.push(Token {
                 kind: TokenKind::PlusPctEq,
+                span: Span {
+                    line: start_line,
+                    col: start_col,
+                    start,
+                    end: i,
+                },
+            });
+            continue;
+        }
+        if ch == '.' && i + 2 < len && bytes[i + 1] == b'.' && bytes[i + 2] == b'=' {
+            i += 3;
+            col += 3;
+            tokens.push(Token {
+                kind: TokenKind::DotDotEq,
                 span: Span {
                     line: start_line,
                     col: start_col,

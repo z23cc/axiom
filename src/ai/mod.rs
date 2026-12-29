@@ -6,6 +6,7 @@ pub mod cert;
 pub mod debug_map;
 pub mod diff_fuzz;
 pub mod fuzzer;
+pub mod heal;
 pub mod infer_specs;
 pub mod lsp;
 pub mod mem_profile;

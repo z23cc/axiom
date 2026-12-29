@@ -4788,3 +4788,450 @@ fn main() -> u64 { if sum_x(10) > 9.5 { 1 } else { 0 } }
         "unexpected MCP axiom_audit_diff(check_mem) reply: {mem_mcp_resp}"
     );
 }
+
+#[test]
+fn wave17_arm64_jit_sweep_match_ranges_or_hof_wasi2_fs_env_inlay_heal() {
+    let tmp = std::env::temp_dir().join(format!("axiom_wave17_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1 & 2. Pillar 1 (ARM64 JIT PureCompute + Inline Str/StrBuf + Fused Select LDP) +
+    //        Pillar 2 (match ranges/or-patterns + Z3, enumerate, Vec.slice/any/all/find,
+    //                  Map.get_or/clear, zero-cost HOF fn(...) -> ...) across all engines!
+    let lang_src = r#"
+module wave17_lang;
+
+fn classify(x: i64) -> u64
+    ensures |res| { res >= 1 && res <= 4 }
+{
+    match x {
+        -10..=0 => 1,
+        1..=9 => 2,
+        10..20 => 3,
+        20 | 30 | 40 => 4,
+        _ => 4,
+    }
+}
+
+fn classify_verb(v: str) -> u64 {
+    match v {
+        "get" | "head" => 10,
+        "post" | "put" => 20,
+        _ => 0,
+    }
+}
+
+fn double_u64(x: u64) -> u64 {
+    return x * 2;
+}
+
+fn apply_twice(x: u64, f: fn(u64) -> u64) -> u64 {
+    return f(f(x));
+}
+
+fn pure_compute_kernel(n: u64) -> u64 {
+    let mut acc: u64 = 0;
+    for i in 0..n {
+        acc = acc +% ((i *% 2654435761) ^ (i >> 3));
+    }
+    return acc & 65535;
+}
+
+fn strbuf_pipeline_kernel() -> u64 {
+    let mut sb = StrBuf.with_capacity(256);
+    for i in 0..12 {
+        sb.push_str("{\"v\":");
+        sb.push_u64(i * 5 + 3);
+        sb.push_str("}\n");
+    }
+    let s = sb.as_str();
+    let mut pos: i64 = 0;
+    let mut total: u64 = 0;
+    while pos >= 0 {
+        let c = Str.find_byte(s, 58, pos);
+        if c < 0 {
+            break;
+        }
+        total = total +% Str.parse_u64_at(s, c + 1);
+        let nl = Str.find_byte(s, 10, c + 1);
+        if nl < 0 {
+            break;
+        }
+        pos = nl + 1;
+    }
+    return total;
+}
+
+fn fused_select_kernel(n: u64) -> u64 {
+    let mut v = Vec.with_capacity(n);
+    for i in 0..n {
+        v.push(i + 1);
+    }
+    return v.filter(|x| (x & 1) == 0).map(|x| x *% 3 +% 1).fold(0, |acc, x| acc +% x);
+}
+
+fn run_lang_suite() -> u64 {
+    let mut score: u64 = 0;
+    score = score + classify(-5) + classify(0) + classify(7) + classify(15) + classify(30);
+    // 1 + 1 + 2 + 3 + 4 = 11
+    score = score + classify_verb("head") + classify_verb("put") + classify_verb("del");
+    // + 30 => 41
+
+    let k: u64 = 3;
+    score = score + apply_twice(5, double_u64); // 20 => 61
+    score = score + apply_twice(5, |x| x + 2);  // 9 => 70
+    score = score + apply_twice(5, |x| x + k);  // 11 => 81
+
+    let mut v = Vec.with_capacity(6);
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    v.push(40);
+    v.push(50);
+    let doubled = v.map(double_u64);
+    let mut enum_sum: u64 = 0;
+    for (i, x) in doubled.enumerate() {
+        enum_sum = enum_sum + i + x;
+    }
+    // indices 0+1+2+3+4=10, doubled 20+40+60+80+100=300 => 310
+    let sub = v.slice(1, 4); // [20, 30, 40] -> sum 90
+    let has_big: u64 = if sub.any(|x| x >= 40) { 10 } else { 0 };
+    let all_pos: u64 = if sub.all(|x| x >= 20) { 10 } else { 0 };
+    let idx30 = sub.find(|x| x == 30); // 1
+    let idx99 = sub.find(|x| x == 99); // -1
+    let find_ok: u64 = if idx30 == 1 && idx99 == -1 { 10 } else { 0 };
+
+    let mut mp = Map.new();
+    mp.set(1, 77);
+    let g1 = mp.get_or(1, 5); // 77
+    let g2 = mp.get_or(2, 5); // 5
+    mp.clear();
+    let g3 = mp.get_or(1, 9); // 9
+    let mut sm = Map<str, u64>.new();
+    sm.set("k", 12);
+    let sg1 = sm.get_or("k", 1); // 12
+    sm.clear();
+    let sg2 = sm.get_or("k", 3); // 3
+
+    return score + enum_sum + sub.sum() + has_big + all_pos + find_ok + g1 + g2 + g3 + sg1 + sg2
+        + pure_compute_kernel(128) + strbuf_pipeline_kernel() + fused_select_kernel(65);
+}
+
+fn main() -> u64 {
+    let base = Mem.live_allocs();
+    let ans = run_lang_suite();
+    let after = Mem.live_allocs();
+    let leaked = if after > base { after - base } else { 0 };
+    return ans + leaked * 1000000000;
+}
+"#;
+    let lang_mod = parse_module(lang_src).expect("parse wave17_lang");
+    let chk = axiom::check::check_module(&lang_mod);
+    assert!(
+        !chk.has_errors(),
+        "wave17_lang Tier-0 errors: {:?}",
+        chk.diagnostics
+    );
+
+    // Z3 proves `classify` with match ranges & or-patterns!
+    let verifs = axiom::smt::verify_module(&lang_mod);
+    assert!(
+        verifs
+            .iter()
+            .any(|v| v.fn_name == "classify" && v.status == axiom::smt::VerifyStatus::Proven),
+        "expected Z3 Proven on `classify` (match ranges + or-patterns): {:?}",
+        verifs
+    );
+
+    // Engine 1: Interpreter baseline
+    let mut interp = Interpreter::new(&lang_mod, 0);
+    let Value::U64(expected) = interp.call_fn("main", &mut []).expect("interp wave17_lang") else {
+        panic!("expected U64");
+    };
+    assert!(
+        expected > 600 && expected < 1_000_000_000,
+        "unexpected wave17_lang result (or leak): {expected}"
+    );
+
+    // Engine 2: Native ARM64 JIT + Direct `--fast` Mach-O AOT (macOS ARM64)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let jit =
+            axiom::backend::codegen_arm64::jit_run_arm64_with_proofs(&lang_mod, &BTreeSet::new())
+                .expect("ARM64 JIT wave17_lang");
+        assert_eq!(
+            jit.value,
+            axiom::codegen_arm64::JitValue::U64(expected),
+            "ARM64 JIT wave17_lang mismatch (or leak!)"
+        );
+
+        let fast_bin = tmp.join("wave17_fast");
+        let fast_res = axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(
+            &lang_mod,
+            &BTreeSet::new(),
+            &fast_bin,
+        )
+        .expect("ARM64 --fast wave17_lang");
+        let fout = Command::new(&fast_res.bin_path)
+            .output()
+            .expect("run fast wave17_lang");
+        assert!(fout.status.success());
+        let fast_val = String::from_utf8_lossy(&fout.stdout)
+            .split_whitespace()
+            .last()
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("parse fast stdout");
+        assert_eq!(fast_val, expected, "ARM64 --fast wave17_lang mismatch");
+    }
+
+    // Engine 3: LLVM Native `-O3`
+    let llvm_bin = tmp.join("wave17_llvm");
+    let _ = compile_to_native(&lang_mod, &BTreeSet::new(), &llvm_bin, false)
+        .expect("llvm compile wave17_lang");
+    let lout = Command::new(&llvm_bin).output().expect("run llvm wave17");
+    assert!(lout.status.success());
+    let llvm_val = String::from_utf8_lossy(&lout.stdout)
+        .split_whitespace()
+        .last()
+        .and_then(|s| s.parse::<u64>().ok())
+        .expect("parse llvm stdout");
+    assert_eq!(llvm_val, expected, "LLVM wave17_lang mismatch");
+
+    // Engine 4: WASM + SIMD128 `v128.bitselect` (native `Mem.live_allocs` telemetry stripped for WASM)
+    let wasm_lang_src = lang_src.replace(
+        "let base = Mem.live_allocs();\n    let ans = run_lang_suite();\n    let after = Mem.live_allocs();\n    let leaked = if after > base { after - base } else { 0 };\n    return ans + leaked * 1000000000;",
+        "return run_lang_suite();",
+    );
+    let wasm_lang_mod = parse_module(&wasm_lang_src).expect("parse wasm wave17");
+    let wasm_res = axiom::codegen_wasm::emit_wasm_module(&wasm_lang_mod, &BTreeMap::new())
+        .expect("wasm wave17");
+    assert!(
+        wasm_res.simd_loops_vectorized >= 1 && wasm_res.bytes.windows(2).any(|w| w == [0xFD, 0x52]),
+        "expected WASM SIMD128 v128.bitselect in wave17_lang (simd_loops={})",
+        wasm_res.simd_loops_vectorized
+    );
+    let wasm_path = tmp.join("wave17_lang.wasm");
+    std::fs::write(&wasm_path, &wasm_res.bytes).unwrap();
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
+        if node_ok.status.success() {
+            let run = std::process::Command::new("node")
+                .args([
+                    "-e",
+                    &format!(
+                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n,console_i64:()=>{{}}}}}}).then(r=>console.log(r.instance.exports.run_lang_suite().toString()))",
+                        wasm_path
+                    ),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success()
+                    && String::from_utf8_lossy(&run.stdout).trim() == expected.to_string(),
+                "WASM wave17_lang mismatch: stdout={} stderr={} expected={}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr),
+                expected
+            );
+        }
+    }
+
+    // Immutable `Map.clear()` must be rejected by Tier 0
+    let immut_map =
+        parse_module("module m\nfn f() -> u64 { let mp = Map.new(); mp.clear(); 0 }\n").unwrap();
+    let im_chk = axiom::check::check_module(&immut_map);
+    assert!(
+        im_chk
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "IMMUTABLE_MUTATION"),
+        "expected IMMUTABLE_MUTATION on immutable mp.clear(): {:?}",
+        im_chk.diagnostics
+    );
+
+    // 3. Pillar 3: WASI 2.0 (`Io.env`, `Fs.write_text`, `Fs.read_text`, `Io.read_file`, `Io.exit`) +
+    //    WASM SIMD128 `v128.bitselect` live in Node.js `node:wasi`!
+    let wasi_src = r#"
+module wave17_wasi2;
+
+fn simd_filter_map_fold(n: u64) -> u64 {
+    let mut v = Vec.with_capacity(n);
+    for i in 0..n {
+        v.push(i + 1);
+    }
+    return v.filter(|x| (x & 1) == 0).map(|x| x *% 3 +% 1).fold(0, |acc, x| acc +% x);
+}
+
+fn main() -> u64 uses { Io, Fs } {
+    let env_v = Io.env("AXIOM_W17_ENV");
+    let miss_v = Io.env("AXIOM_W17_MISSING");
+    let ok_env: u64 = if Str.eq(env_v, "ok-wasi") && Str.len(miss_v) == 0 { 100 } else { 0 };
+    let wrote = Fs.write_text("w17.txt", "wasi2-live-io");
+    let r1 = Fs.read_text("w17.txt");
+    let r2 = Io.read_file("w17.txt");
+    let ok_fs: u64 = if wrote && Str.eq(r1, "wasi2-live-io") && Str.eq(r2, r1) { 27 } else { 0 };
+    return simd_filter_map_fold(100) + simd_filter_map_fold(101) + ok_env + ok_fs;
+}
+"#;
+    let wasi_mod = parse_module(wasi_src).expect("parse wave17_wasi2");
+    let wasi_res = axiom::codegen_wasm::emit_wasi_module(&wasi_mod).expect("emit wave17_wasi2");
+    assert!(
+        wasi_res.simd_loops_vectorized >= 1 && wasi_res.bytes.windows(2).any(|w| w == [0xFD, 0x52]),
+        "expected WASM SIMD128 v128.bitselect in WASI binary (simd_loops={})",
+        wasi_res.simd_loops_vectorized
+    );
+    let wasi_wasm = tmp.join("wave17_wasi2.wasm");
+    let wasi_dir = tmp.join("wasi_preopen");
+    std::fs::create_dir_all(&wasi_dir).unwrap();
+    std::fs::write(&wasi_wasm, &wasi_res.bytes).unwrap();
+
+    let exit_mod =
+        parse_module("module m;\nfn main() -> u64 uses { Io } { Io.exit(42); 0 }\n").unwrap();
+    let exit_res = axiom::codegen_wasm::emit_wasi_module(&exit_mod).expect("emit wasi exit");
+    let exit_wasm = tmp.join("wave17_exit.wasm");
+    std::fs::write(&exit_wasm, &exit_res.bytes).unwrap();
+
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
+        if node_ok.status.success() {
+            let run = std::process::Command::new("node")
+                .args([
+                    "-e",
+                    &format!(
+                        "const fs=require('fs'),{{WASI}}=require('node:wasi'); const w=new WASI({{version:'preview1',args:['prog'],env:{{AXIOM_W17_ENV:'ok-wasi'}},preopens:{{'.':{:?}}},returnOnExit:true}}); const inst=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync({:?})), w.getImportObject()); const ec=w.start(inst); console.log('EC='+ec);",
+                        wasi_dir, wasi_wasm
+                    ),
+                ])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && stdout.contains("15527") && stdout.contains("EC=0"),
+                "WASI 2.0 I/O + SIMD128 Select failed: stdout={stdout} stderr={}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(wasi_dir.join("w17.txt")).unwrap(),
+                "wasi2-live-io"
+            );
+
+            let erun = std::process::Command::new("node")
+                .args([
+                    "-e",
+                    &format!(
+                        "const fs=require('fs'),{{WASI}}=require('node:wasi'); const w=new WASI({{version:'preview1',returnOnExit:true}}); const inst=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync({:?})), w.getImportObject()); console.log(w.start(inst));",
+                        exit_wasm
+                    ),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                erun.status.success() && String::from_utf8_lossy(&erun.stdout).trim() == "42",
+                "WASI Io.exit(42) failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&erun.stdout),
+                String::from_utf8_lossy(&erun.stderr)
+            );
+        }
+    }
+
+    // 4A. Pillar 4: LSP `textDocument/inlayHint` with Z3 Proven + Auto-SoA dead cols + Auto-Arena badges
+    let lsp_src = r#"module lsp_w17;
+struct Particle { x: f64, y: f64, z: f64 }
+fn proven_add(a: u64, b: u64) -> u64
+    requires { a <= 100, b <= 100 }
+    ensures |r| { r == a + b }
+{
+    let sum = a + b;
+    sum
+}
+fn soa_worker(n: u64) -> f64 {
+    let mut ps = Vec<Particle>.with_capacity(n);
+    for i in 0..n { ps.push(Particle { x: 1.0, y: 2.0, z: 3.0 }); }
+    let mut acc: f64 = 0.0;
+    for i in 0..n {
+        let p = ps.get_unchecked(i);
+        acc = acc + p.x;
+    }
+    acc
+}
+fn main() -> u64 {
+    let mut t: f64 = 0.0;
+    for i in 0..3 { t = t + soa_worker(4); }
+    proven_add(1, 2)
+}
+"#;
+    let mut lsp_state = axiom::lsp::LspState::default();
+    let uri = "file:///wave17_inlay.ax";
+    let _ = axiom::lsp::handle_lsp_message(
+        &mut lsp_state,
+        &format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"text\":{}}}}}}}",
+            axiom::util::json::esc(uri),
+            axiom::util::json::esc(lsp_src)
+        ),
+    );
+    let hints_resp = axiom::lsp::handle_lsp_message(
+        &mut lsp_state,
+        &format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"textDocument/inlayHint\",\"params\":{{\"textDocument\":{{\"uri\":{}}},\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":30,\"character\":0}}}}}}}}",
+            axiom::util::json::esc(uri)
+        ),
+    );
+    let hints_joined = hints_resp.join("\n");
+    assert!(
+        hints_joined.contains("Z3 Proven") && hints_joined.contains("Auto-SoA"),
+        "expected Z3 Proven & Auto-SoA badges in LSP inlayHint: {hints_joined}"
+    );
+
+    // 4B. Pillar 4: Workspace `infer-specs --write` + `axiom heal --write --mem` + MCP `axiom_heal_workspace`
+    let heal_dir = tmp.join("ws_heal");
+    std::fs::create_dir_all(&heal_dir).unwrap();
+    std::fs::write(
+        heal_dir.join("math.ax"),
+        "module math;\npub fn safe_div(a: u64, b: u64) -> u64 { a / b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        heal_dir.join("main.ax"),
+        "module main;\nimport math;\nfn ratio(x: u64, y: u64) -> u64 { safe_div(x, y) }\nfn main() -> u64 { ratio(20, 4) }\n",
+    )
+    .unwrap();
+
+    // First verify MCP `axiom_heal_workspace` in dry-run mode
+    let mut mcp = axiom::ai::acp::McpState::default();
+    let heal_mcp_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/call\",\"params\":{{\"name\":\"axiom_heal_workspace\",\"arguments\":{{\"root\":{},\"write\":false,\"check_mem\":true}}}}}}",
+        axiom::util::json::esc(&heal_dir.display().to_string())
+    );
+    let heal_mcp_resp =
+        axiom::ai::acp::handle_mcp_message(&mut mcp, &heal_mcp_req).expect("mcp heal workspace");
+    assert!(
+        heal_mcp_resp.contains("audit_gate_passed\\\":true")
+            && heal_mcp_resp.contains("b != 0")
+            && heal_mcp_resp.contains("y != 0"),
+        "unexpected MCP axiom_heal_workspace reply: {heal_mcp_resp}"
+    );
+
+    // Now persist healed specs to disk and verify `pub fn` preserved + workspace Z3 Proven!
+    let hrep = axiom::heal::heal_workspace(&heal_dir, true, true).expect("heal_workspace write");
+    assert!(hrep.audit_gate_passed);
+    assert!(hrep.proven_after >= 2 && hrep.written_files.len() == 2);
+    let healed_math = std::fs::read_to_string(heal_dir.join("math.ax")).unwrap();
+    assert!(
+        healed_math.contains("pub fn safe_div") && healed_math.contains("requires"),
+        "expected `pub fn safe_div` + inferred requires preserved on disk:\n{healed_math}"
+    );
+    let ws_after = axiom::workspace::load_workspace(&heal_dir).expect("reload healed workspace");
+    let check_after = axiom::acp::analyze_module(&ws_after.merged);
+    assert!(!check_after.tier0.has_errors());
+    assert!(
+        check_after
+            .tier1
+            .iter()
+            .filter(|v| v.status == axiom::smt::VerifyStatus::Proven)
+            .count()
+            >= 2,
+        "expected >= 2 Z3 Proven fns after workspace heal writeback: {:?}",
+        check_after.tier1
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

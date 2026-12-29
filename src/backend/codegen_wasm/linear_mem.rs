@@ -22,7 +22,10 @@ use helpers::*;
 pub(super) use helpers::{
     collect_reachable_internal_helpers, full_ssa_wasm_val_ty, wasm_param_val_ty,
 };
-use simd::{emit_wasm_simd_loop, wasm_simd_loop_supported, SimdLocals, VAL_V128};
+use simd::{
+    detect_wasm_select_vec_loops, emit_wasm_select_vec_loop, emit_wasm_simd_loop,
+    wasm_simd_loop_supported, SelectVecLocals, SimdLocals, VAL_V128,
+};
 
 /// Compile a Full-SSA `SsaFn` using WebAssembly Linear Memory (static UTF-8 strings +
 /// `$heap_ptr` auto-growing bump allocator for structs, payload enums, `Str.*`, and `Vec.*`).
@@ -211,7 +214,15 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                         if args.len() == 2 => {}
                     "axiom_io_argc" | "axiom_time_now_ns" | "axiom_time_now_ms"
                         if is_wasi && args.is_empty() => {}
-                    "axiom_io_arg" if is_wasi && args.len() == 1 => {
+                    "axiom_io_arg" | "axiom_io_env" | "axiom_io_read_file"
+                    | "axiom_fs_read_text"
+                        if is_wasi && args.len() == 1 =>
+                    {
+                        needs_heap = true;
+                    }
+                    "axiom_io_exit" if is_wasi && args.len() == 1 => {}
+                    "axiom_fs_write_text" if is_wasi && args.len() == 2 => {}
+                    "axiom_vec_slice" if args.len() == 3 => {
                         needs_heap = true;
                     }
                     "axiom_vec_pop"
@@ -228,6 +239,8 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     | "axiom_smap_len"
                     | "axiom_map_drop"
                     | "axiom_smap_drop"
+                    | "axiom_map_clear"
+                    | "axiom_smap_clear"
                     | "axiom_strbuf_len"
                     | "axiom_strbuf_clear"
                     | "axiom_strbuf_as_str"
@@ -299,7 +312,15 @@ pub(super) fn emit_wasm_body_from_full_ssa(
         BTreeMap::new()
     };
     let simd_skip_blocks: BTreeSet<usize> = simd_loops.values().map(|sl| sl.body_bb).collect();
-    let simd_locals = if !simd_loops.is_empty() {
+    let select_simd_loops = if pc_local.is_some() {
+        detect_wasm_select_vec_loops(ssa, &val_tys)
+            .into_iter()
+            .filter(|(hdr, _)| !simd_loops.contains_key(hdr))
+            .collect::<BTreeMap<_, _>>()
+    } else {
+        BTreeMap::new()
+    };
+    let simd_locals = if !simd_loops.is_empty() || !select_simd_loops.is_empty() {
         Some(SimdLocals {
             ptr_b: alloc_local(VAL_I32, &mut next_local, &mut extra_local_types),
             ptr_c: alloc_local(VAL_I32, &mut next_local, &mut extra_local_types),
@@ -311,6 +332,27 @@ pub(super) fn emit_wasm_body_from_full_ssa(
     } else {
         None
     };
+    let mut select_simd_locals: BTreeMap<usize, SelectVecLocals> = BTreeMap::new();
+    for (&hdr, svl) in &select_simd_loops {
+        let mut vec_ptrs = Vec::with_capacity(svl.vec_gets.len());
+        for _ in &svl.vec_gets {
+            vec_ptrs.push(alloc_local(
+                VAL_I32,
+                &mut next_local,
+                &mut extra_local_types,
+            ));
+        }
+        let mut v_vals = BTreeMap::new();
+        let body = &ssa.blocks[svl.body_bb];
+        for &idx in &svl.ops {
+            let vid = body.insts[idx].id;
+            v_vals.insert(
+                vid,
+                alloc_local(VAL_V128, &mut next_local, &mut extra_local_types),
+            );
+        }
+        select_simd_locals.insert(hdr, SelectVecLocals { vec_ptrs, v_vals });
+    }
 
     for &bid in &rpo {
         let bb = &ssa.blocks[bid];
@@ -378,6 +420,23 @@ pub(super) fn emit_wasm_body_from_full_ssa(
             code.push(0x0B); // end if (pc == bb.id)
             *simd_loops_vectorized += 1;
             continue;
+        }
+        if let (Some(svl), Some(ref simdl), Some(svl_locs)) = (
+            select_simd_loops.get(&bid),
+            &simd_locals,
+            select_simd_locals.get(&bid),
+        ) {
+            emit_wasm_select_vec_loop(
+                svl,
+                ssa,
+                &sc,
+                simdl,
+                svl_locs,
+                &val_locals,
+                &val_tys,
+                &mut code,
+            )?;
+            *simd_loops_vectorized += 1;
         }
 
         for inst in &bb.insts {

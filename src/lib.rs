@@ -13,7 +13,7 @@ pub mod verify;
 
 // Ergonomic flat re-exports so internal modules and tests stay concise.
 pub use ai::{
-    acp, autofix, bindgen, cert, debug_map, diff_fuzz, fuzzer, infer_specs, lsp, mem_profile,
+    acp, autofix, bindgen, cert, debug_map, diff_fuzz, fuzzer, heal, infer_specs, lsp, mem_profile,
     migrate, oracle, patch, ship, studio, superopt, synth,
 };
 pub use backend::{

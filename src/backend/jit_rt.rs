@@ -27,6 +27,7 @@ extern "C" {
     pub fn axiom_vec_sort_str(v: *mut c_void);
     pub fn axiom_vec_reverse(v: *mut c_void);
     pub fn axiom_vec_clear(v: *mut c_void);
+    pub fn axiom_vec_slice(v: *mut c_void, start: u64, end: u64) -> *mut c_void;
     pub fn axiom_vec_contains(v: *mut c_void, needle: u64) -> u64;
     pub fn axiom_vec_contains_f64(v: *mut c_void, needle: f64) -> u64;
     pub fn axiom_vec_contains_str(v: *mut c_void, needle: *const i8) -> u64;
@@ -69,6 +70,8 @@ extern "C" {
     pub fn axiom_map_has(m: *mut c_void, key: u64) -> u64;
     pub fn axiom_map_len(m: *mut c_void) -> u64;
     pub fn axiom_map_remove(m: *mut c_void, key: u64) -> u64;
+    pub fn axiom_map_clear(m: *mut c_void);
+    pub fn axiom_smap_clear(m: *mut c_void);
     pub fn axiom_map_keys(m: *mut c_void) -> *mut c_void;
     pub fn axiom_map_values(m: *mut c_void) -> *mut c_void;
 
@@ -257,6 +260,11 @@ extern "C" {
     pub fn axiom_hal_is_virtual() -> u64;
     pub fn axiom_fs_read_text(path: *const i8) -> *const i8;
     pub fn axiom_fs_write_text(path: *const i8, content: *const i8) -> u64;
+    pub fn axiom_io_argc() -> u64;
+    pub fn axiom_io_arg(idx: u64) -> *const i8;
+    pub fn axiom_io_read_file(path: *const i8) -> *const i8;
+    pub fn axiom_io_env(name: *const i8) -> *const i8;
+    pub fn axiom_io_exit(code: u64);
     pub fn axiom_json_get_u64(json: *const i8, key: *const i8) -> u64;
     pub fn axiom_json_get_str(json: *const i8, key: *const i8) -> *const i8;
     pub fn axiom_json_parse(json: *const i8) -> *mut c_void;
@@ -288,6 +296,7 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_sort_str" => (axiom_vec_sort_str as *const () as usize as u64, false),
         "axiom_vec_reverse" => (axiom_vec_reverse as *const () as usize as u64, false),
         "axiom_vec_clear" => (axiom_vec_clear as *const () as usize as u64, false),
+        "axiom_vec_slice" => (axiom_vec_slice as *const () as usize as u64, false),
         "axiom_vec_contains" => (axiom_vec_contains as *const () as usize as u64, false),
         "axiom_vec_contains_f64" => (axiom_vec_contains_f64 as *const () as usize as u64, false),
         "axiom_vec_contains_str" => (axiom_vec_contains_str as *const () as usize as u64, false),
@@ -345,6 +354,8 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_map_has" => (axiom_map_has as *const () as usize as u64, false),
         "axiom_map_len" => (axiom_map_len as *const () as usize as u64, false),
         "axiom_map_remove" => (axiom_map_remove as *const () as usize as u64, false),
+        "axiom_map_clear" => (axiom_map_clear as *const () as usize as u64, false),
+        "axiom_smap_clear" => (axiom_smap_clear as *const () as usize as u64, false),
         "axiom_map_keys" => (axiom_map_keys as *const () as usize as u64, false),
         "axiom_map_values" => (axiom_map_values as *const () as usize as u64, false),
         "axiom_gpu_matmul_f32" => (axiom_gpu_matmul_f32 as *const () as usize as u64, true),
@@ -521,6 +532,11 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_rand_next_u64" => (axiom_rand_next_u64 as *const () as usize as u64, false),
         "axiom_fs_read_text" => (axiom_fs_read_text as *const () as usize as u64, false),
         "axiom_fs_write_text" => (axiom_fs_write_text as *const () as usize as u64, false),
+        "axiom_io_argc" => (axiom_io_argc as *const () as usize as u64, false),
+        "axiom_io_arg" => (axiom_io_arg as *const () as usize as u64, false),
+        "axiom_io_read_file" => (axiom_io_read_file as *const () as usize as u64, false),
+        "axiom_io_env" => (axiom_io_env as *const () as usize as u64, false),
+        "axiom_io_exit" => (axiom_io_exit as *const () as usize as u64, false),
         "axiom_json_get_u64" => (axiom_json_get_u64 as *const () as usize as u64, false),
         "axiom_json_get_str" => (axiom_json_get_str as *const () as usize as u64, false),
         "axiom_json_parse" => (axiom_json_parse as *const () as usize as u64, false),

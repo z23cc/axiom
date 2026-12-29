@@ -220,6 +220,32 @@ impl TypeExpr {
         }
     }
 
+    pub fn fn_type(params: &[TypeExpr], ret: &TypeExpr) -> TypeExpr {
+        let ps = params
+            .iter()
+            .map(|t| t.display())
+            .collect::<Vec<_>>()
+            .join(",");
+        TypeExpr::Named(format!("Fn<({})->{}>", ps, ret.display()))
+    }
+
+    pub fn parse_fn_type(&self) -> Option<(Vec<TypeExpr>, TypeExpr)> {
+        let TypeExpr::Named(n) = self else {
+            return None;
+        };
+        let inner = n.strip_prefix("Fn<(")?.strip_suffix('>')?;
+        let (pstr, rstr) = inner.split_once(")->")?;
+        let params = if pstr.trim().is_empty() {
+            Vec::new()
+        } else {
+            split_top_level(pstr, ',')
+                .into_iter()
+                .map(TypeExpr::parse)
+                .collect()
+        };
+        Some((params, TypeExpr::parse(rstr)))
+    }
+
     /// The type that `display` writes as `text`. A type in brackets is kept as this text.
     pub(crate) fn parse(text: &str) -> TypeExpr {
         let text = text.trim();
@@ -675,9 +701,15 @@ pub enum Pattern {
     Bind(String),
     Wildcard,
     Int(i128),
+    Range {
+        start: i128,
+        end: i128,
+        inclusive: bool,
+    },
     Bool(bool),
     Str(String),
     Tuple(Vec<Pattern>),
+    Or(Vec<Pattern>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

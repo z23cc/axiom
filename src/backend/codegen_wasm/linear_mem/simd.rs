@@ -978,3 +978,715 @@ pub(super) fn emit_wasm_simd_loop(
     code.push(0x0B); // end if (start < end)
     Some(())
 }
+
+/// Phi-form SSA loop computing a branchless `Select` / map-filter-reduce over contiguous
+/// 64-bit integer `Vec` element(s) using WASM SIMD128 (`i64x2` + `v128.bitselect`).
+pub(super) struct WasmSelectVecLoop {
+    pub(super) body_bb: usize,
+    pub(super) iv_phi: ValueId,
+    pub(super) acc_phi: ValueId,
+    pub(super) end_val: ValueId,
+    pub(super) end_const: Option<i64>,
+    pub(super) signed_iv: bool,
+    pub(super) is_xor: bool,
+    /// `(vec_get_result_id, invariant_vec_val_id, unchecked)`
+    pub(super) vec_gets: Vec<(ValueId, ValueId, bool)>,
+    /// Ordered indices into `ssa.blocks[body_bb].insts` to evaluate as `v128` lanes.
+    pub(super) ops: Vec<usize>,
+    pub(super) delta_mode: SelectDeltaMode,
+}
+
+pub(super) enum SelectDeltaMode {
+    /// `acc_next = acc_phi op delta_val`
+    Direct(ValueId),
+    /// `acc_next = select(cond, acc_phi op mapped_val, acc_phi)`
+    SelectThen { cond: ValueId, mapped: ValueId },
+    /// `acc_next = select(cond, acc_phi, acc_phi op mapped_val)`
+    SelectElse { cond: ValueId, mapped: ValueId },
+}
+
+pub(super) struct SelectVecLocals {
+    pub(super) vec_ptrs: Vec<u32>, // i32 data pointer per VecGet
+    pub(super) v_vals: BTreeMap<ValueId, u32>, // v128 local per vectorized body inst
+}
+
+/// Detect Phi-form single-block `VecGet` integer reduction loops (especially `if`-converted
+/// `filter().map().fold()` loops using `SsaOp::Select`) for WASM SIMD128 vectorization.
+pub(super) fn detect_wasm_select_vec_loops(
+    ssa: &SsaFn,
+    val_tys: &BTreeMap<ValueId, SsaType>,
+) -> BTreeMap<usize, WasmSelectVecLoop> {
+    let mut const_ints: BTreeMap<ValueId, i64> = BTreeMap::new();
+    for bb in &ssa.blocks {
+        for inst in &bb.insts {
+            if let SsaOp::ConstInt(c) = inst.op {
+                const_ints.insert(inst.id, c as i64);
+            }
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for hdr in &ssa.blocks {
+        if let Some(svl) = match_wasm_select_vec_loop(ssa, hdr.id, val_tys, &const_ints) {
+            out.insert(hdr.id, svl);
+        }
+    }
+    out
+}
+
+fn match_wasm_select_vec_loop(
+    ssa: &SsaFn,
+    hdr_id: usize,
+    val_tys: &BTreeMap<ValueId, SsaType>,
+    const_ints: &BTreeMap<ValueId, i64>,
+) -> Option<WasmSelectVecLoop> {
+    let hdr = ssa.blocks.get(hdr_id)?;
+    if hdr.phis.len() != 2 {
+        return None;
+    }
+    let Terminator::Branch {
+        cond,
+        then_bb: body_bb,
+        else_bb: exit_bb,
+    } = hdr.term
+    else {
+        return None;
+    };
+    if body_bb == hdr_id || exit_bb == hdr_id || body_bb == exit_bb {
+        return None;
+    }
+    let cmp_inst = hdr.insts.iter().find(|i| i.id == cond)?;
+    let SsaOp::BinOp {
+        op: BinOp::Lt,
+        lhs: iv_phi,
+        rhs: end_val,
+    } = cmp_inst.op
+    else {
+        return None;
+    };
+
+    let iv_phi_node = hdr.phis.iter().find(|p| p.id == iv_phi)?;
+    let acc_phi_node = hdr.phis.iter().find(|p| p.id != iv_phi)?;
+    if !matches!(iv_phi_node.ty, SsaType::U64 | SsaType::I64)
+        || !matches!(acc_phi_node.ty, SsaType::U64 | SsaType::I64)
+    {
+        return None;
+    }
+    let signed_iv = iv_phi_node.ty == SsaType::I64;
+
+    let body = ssa.blocks.get(body_bb)?;
+    if !body.phis.is_empty() || body.term != Terminator::Jump(hdr_id) || body.insts.len() < 3 {
+        return None;
+    }
+
+    // `end_val` must be loop-invariant (not defined in `body`, and if in `hdr` must be a `ConstInt`).
+    if body.insts.iter().any(|i| i.id == end_val) {
+        return None;
+    }
+    let end_const = if hdr.insts.iter().any(|i| i.id == end_val) {
+        Some(*const_ints.get(&end_val)?)
+    } else {
+        const_ints.get(&end_val).copied()
+    };
+
+    let iv_next = iv_phi_node.incoming.iter().find(|(p, _)| *p == body_bb)?.1;
+    let acc_next = acc_phi_node.incoming.iter().find(|(p, _)| *p == body_bb)?.1;
+
+    // Verify `iv_next == iv_phi + 1` in `body`.
+    let iv_next_idx = body.insts.iter().position(|i| i.id == iv_next)?;
+    let iv_one_id = match body.insts[iv_next_idx].op {
+        SsaOp::BinOp {
+            op: BinOp::Add | BinOp::WrapAdd,
+            lhs,
+            rhs,
+        } if lhs == iv_phi && const_ints.get(&rhs) == Some(&1) => rhs,
+        SsaOp::BinOp {
+            op: BinOp::Add | BinOp::WrapAdd,
+            lhs,
+            rhs,
+        } if rhs == iv_phi && const_ints.get(&lhs) == Some(&1) => lhs,
+        _ => return None,
+    };
+
+    // Verify `acc_next` is an associative Add/WrapAdd/BitXor reduction into `acc_phi`
+    // (either directly or wrapped in a top-level `Select(cond, acc op mapped, acc)`).
+    let acc_next_idx = body.insts.iter().position(|i| i.id == acc_next)?;
+    let mut skip_indices: BTreeSet<usize> = BTreeSet::new();
+    skip_indices.insert(iv_next_idx);
+    skip_indices.insert(acc_next_idx);
+
+    let match_acc_binop = |v: ValueId| -> Option<(usize, ValueId, bool)> {
+        let idx = body.insts.iter().position(|i| i.id == v)?;
+        let SsaOp::BinOp { op, lhs, rhs } = body.insts[idx].op else {
+            return None;
+        };
+        let is_xor = match op {
+            BinOp::Add | BinOp::WrapAdd => false,
+            BinOp::BitXor => true,
+            _ => return None,
+        };
+        let other = if lhs == acc_phi_node.id {
+            rhs
+        } else if rhs == acc_phi_node.id {
+            lhs
+        } else {
+            return None;
+        };
+        if other == acc_phi_node.id {
+            return None;
+        }
+        Some((idx, other, is_xor))
+    };
+
+    let (delta_mode, is_xor) = match body.insts[acc_next_idx].op {
+        SsaOp::BinOp { .. } => {
+            let (_, delta, is_xor) = match_acc_binop(acc_next)?;
+            (SelectDeltaMode::Direct(delta), is_xor)
+        }
+        SsaOp::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            if else_val == acc_phi_node.id {
+                let (bidx, mapped, is_xor) = match_acc_binop(then_val)?;
+                skip_indices.insert(bidx);
+                (SelectDeltaMode::SelectThen { cond, mapped }, is_xor)
+            } else if then_val == acc_phi_node.id {
+                let (bidx, mapped, is_xor) = match_acc_binop(else_val)?;
+                skip_indices.insert(bidx);
+                (SelectDeltaMode::SelectElse { cond, mapped }, is_xor)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    // Ensure no body instruction other than `iv_next` and `acc_next` escapes `body_bb`.
+    let body_defs: BTreeSet<ValueId> = body.insts.iter().map(|i| i.id).collect();
+    for bb in &ssa.blocks {
+        if bb.id == body_bb {
+            continue;
+        }
+        for phi in &bb.phis {
+            for (_, v) in &phi.incoming {
+                if body_defs.contains(v) && *v != iv_next && *v != acc_next {
+                    return None;
+                }
+            }
+        }
+        for inst in &bb.insts {
+            for opv in inst.op.operands() {
+                if body_defs.contains(&opv) {
+                    return None;
+                }
+            }
+        }
+        match bb.term {
+            Terminator::Branch { cond: c, .. } if body_defs.contains(&c) => return None,
+            Terminator::Return(Some(v)) if body_defs.contains(&v) => return None,
+            _ => {}
+        }
+    }
+
+    // Validate every remaining instruction in `body` is pure & 100% vectorizable in `i64x2`.
+    let hdr_defs: BTreeSet<ValueId> = hdr.insts.iter().map(|i| i.id).collect();
+    let mut vec_gets: Vec<(ValueId, ValueId, bool)> = Vec::new();
+    let mut ops: Vec<usize> = Vec::new();
+    let mut has_select = !matches!(delta_mode, SelectDeltaMode::Direct(_));
+
+    for (idx, inst) in body.insts.iter().enumerate() {
+        if skip_indices.contains(&idx) {
+            continue;
+        }
+        // Skip dead constant `1` used solely by `iv_next`.
+        if inst.id == iv_one_id
+            && !body.insts.iter().enumerate().any(|(j, other)| {
+                !skip_indices.contains(&j) && other.op.operands().contains(&inst.id)
+            })
+        {
+            continue;
+        }
+        if !matches!(inst.ty, SsaType::U64 | SsaType::I64 | SsaType::Bool) {
+            return None;
+        }
+        match &inst.op {
+            SsaOp::VecGet {
+                vec_val,
+                idx: elem_idx,
+                unchecked,
+                ..
+            } => {
+                if *elem_idx != iv_phi
+                    || !matches!(inst.ty, SsaType::U64 | SsaType::I64)
+                    || body_defs.contains(vec_val)
+                    || hdr_defs.contains(vec_val)
+                {
+                    return None;
+                }
+                vec_gets.push((inst.id, *vec_val, *unchecked));
+            }
+            SsaOp::ConstInt(_) | SsaOp::ConstBool(_) => {}
+            SsaOp::Copy(v) | SsaOp::Coerce { val: v, .. } | SsaOp::IntToBool(v) => {
+                if *v == iv_phi || *v == acc_phi_node.id || *v == acc_next {
+                    return None;
+                }
+                if !matches!(
+                    val_tys.get(v),
+                    Some(SsaType::U64 | SsaType::I64 | SsaType::Bool)
+                ) {
+                    return None;
+                }
+            }
+            SsaOp::UnaryOp { op, val } => {
+                if *val == iv_phi || *val == acc_phi_node.id || *val == acc_next {
+                    return None;
+                }
+                match op {
+                    UnaryOp::Not if val_tys.get(val) == Some(&SsaType::Bool) => {}
+                    UnaryOp::Neg
+                        if matches!(val_tys.get(val), Some(SsaType::I64 | SsaType::U64)) => {}
+                    _ => return None,
+                }
+            }
+            SsaOp::BinOp { op, lhs, rhs } => {
+                if *lhs == iv_phi
+                    || *rhs == iv_phi
+                    || *lhs == acc_phi_node.id
+                    || *rhs == acc_phi_node.id
+                    || *lhs == acc_next
+                    || *rhs == acc_next
+                {
+                    return None;
+                }
+                let lty = val_tys.get(lhs)?;
+                let rty = val_tys.get(rhs)?;
+                if !matches!(lty, SsaType::U64 | SsaType::I64 | SsaType::Bool)
+                    || !matches!(rty, SsaType::U64 | SsaType::I64 | SsaType::Bool)
+                {
+                    return None;
+                }
+                match op {
+                    BinOp::Add
+                    | BinOp::WrapAdd
+                    | BinOp::Sub
+                    | BinOp::WrapSub
+                    | BinOp::Mul
+                    | BinOp::WrapMul
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Gt
+                    | BinOp::Le
+                    | BinOp::Ge => {}
+                    BinOp::Shl | BinOp::Shr => {
+                        // WASM `i64x2.shl/shr_*` takes a uniform scalar shift count (`i32`),
+                        // so `rhs` must be loop-invariant or a constant.
+                        if body_defs.contains(rhs) && !const_ints.contains_key(rhs) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            SsaOp::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                if [*cond, *then_val, *else_val]
+                    .iter()
+                    .any(|v| *v == iv_phi || *v == acc_phi_node.id || *v == acc_next)
+                {
+                    return None;
+                }
+                if val_tys.get(cond) != Some(&SsaType::Bool) {
+                    return None;
+                }
+                has_select = true;
+            }
+            _ => return None,
+        }
+        ops.push(idx);
+    }
+
+    if vec_gets.is_empty() || !has_select {
+        return None;
+    }
+
+    Some(WasmSelectVecLoop {
+        body_bb,
+        iv_phi,
+        acc_phi: acc_phi_node.id,
+        end_val,
+        end_const,
+        signed_iv,
+        is_xor,
+        vec_gets,
+        ops,
+        delta_mode,
+    })
+}
+
+/// Push a `v128` value onto the WASM stack for operand `v` (either a vectorized body local
+/// in `v_vals`, or a loop-invariant scalar splatted via `i64x2.splat`).
+fn emit_v128_operand(
+    v: ValueId,
+    v_vals: &BTreeMap<ValueId, u32>,
+    val_locals: &BTreeMap<ValueId, u32>,
+    val_tys: &BTreeMap<ValueId, SsaType>,
+    code: &mut Vec<u8>,
+) -> Option<()> {
+    if let Some(&vloc) = v_vals.get(&v) {
+        code.push(0x20);
+        write_u32_leb(code, vloc);
+        return Some(());
+    }
+    let sloc = *val_locals.get(&v)?;
+    if val_tys.get(&v) == Some(&SsaType::Bool) {
+        // Convert scalar i32 bool (0/1) -> i64 mask (0 / -1) -> i64x2.splat
+        code.push(0x42);
+        write_i64_sleb(code, 0);
+        code.push(0x20);
+        write_u32_leb(code, sloc);
+        code.push(0xAD); // i64.extend_i32_u
+        code.push(0x7D); // i64.sub (0 -> 0, 1 -> -1)
+        code.extend_from_slice(&[0xFD, 0x12]); // i64x2.splat
+    } else {
+        code.push(0x20);
+        write_u32_leb(code, sloc);
+        code.extend_from_slice(&[0xFD, 0x12]); // i64x2.splat
+    }
+    Some(())
+}
+
+/// Emit a 2-lane WASM SIMD128 (`i64x2` + `v128.bitselect`) fast-path loop at the top of
+/// `svl.header_bb`, updating `iv_phi` and `acc_phi` in-place so the normal scalar `header_bb`
+/// + `body_bb` handles 0 or 1 trailing odd element with zero code duplication!
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_wasm_select_vec_loop(
+    svl: &WasmSelectVecLoop,
+    ssa: &SsaFn,
+    sc: &ScratchLocals,
+    simdl: &SimdLocals,
+    svl_locs: &SelectVecLocals,
+    val_locals: &BTreeMap<ValueId, u32>,
+    val_tys: &BTreeMap<ValueId, SsaType>,
+    code: &mut Vec<u8>,
+) -> Option<()> {
+    let iv_loc = *val_locals.get(&svl.iv_phi)?;
+    let acc_loc = *val_locals.get(&svl.acc_phi)?;
+
+    // simdl.end64 = end
+    if let Some(c) = svl.end_const {
+        code.push(0x42);
+        write_i64_sleb(code, c);
+    } else {
+        let end_loc = *val_locals.get(&svl.end_val)?;
+        code.push(0x20);
+        write_u32_leb(code, end_loc);
+    }
+    code.push(0x21);
+    write_u32_leb(code, simdl.end64);
+
+    // if (iv < end)
+    code.push(0x20);
+    write_u32_leb(code, iv_loc);
+    code.push(0x20);
+    write_u32_leb(code, simdl.end64);
+    code.push(if svl.signed_iv { 0x53 } else { 0x54 }); // i64.lt_s / i64.lt_u
+    code.push(0x04);
+    code.push(0x40);
+
+    // sc.i64a = count = end - iv; if (count >= 2 && count <= 0x7FFF_FFFE)
+    code.push(0x20);
+    write_u32_leb(code, simdl.end64);
+    code.push(0x20);
+    write_u32_leb(code, iv_loc);
+    code.push(0x7D); // i64.sub
+    code.push(0x22); // local.tee sc.i64a
+    write_u32_leb(code, sc.i64a);
+    code.push(0x42);
+    write_i64_sleb(code, 2);
+    code.push(0x5A); // i64.ge_u
+    code.push(0x20);
+    write_u32_leb(code, sc.i64a);
+    code.push(0x42);
+    write_i64_sleb(code, 0x7FFF_FFFE);
+    code.push(0x58); // i64.le_u
+    code.push(0x71); // i32.and
+    code.push(0x04);
+    code.push(0x40);
+
+    // sc.end = (count as i32) & -2 (even >= 2); simdl.end64 = iv + (sc.end as u64) for range checks
+    code.push(0x20);
+    write_u32_leb(code, sc.i64a);
+    code.push(0xA7); // i32.wrap_i64
+    code.push(0x41);
+    write_i64_sleb(code, -2);
+    code.push(0x71); // i32.and
+    code.push(0x22);
+    write_u32_leb(code, sc.end);
+    code.push(0xAD); // i64.extend_i32_u
+    code.push(0x20);
+    write_u32_leb(code, iv_loc);
+    code.push(0x7C); // i64.add
+    code.push(0x21);
+    write_u32_leb(code, simdl.end64);
+
+    // Hoist & bounds-check each Vec data pointer
+    let mut vg_ptr_map: BTreeMap<ValueId, u32> = BTreeMap::new();
+    for (k, &(vg_id, vec_val, unchecked)) in svl.vec_gets.iter().enumerate() {
+        let vptr_loc = svl_locs.vec_ptrs[k];
+        emit_load_vec_ptr_i32(vec_val, None, val_locals, code)?;
+        code.push(0x21);
+        write_u32_leb(code, sc.aux);
+        if !unchecked {
+            emit_vec_range_check(sc.aux, iv_loc, simdl.end64, code);
+        }
+        emit_vec_data_at_start(sc.aux, iv_loc, vptr_loc, code);
+        vg_ptr_map.insert(vg_id, vptr_loc);
+    }
+
+    // simdl.v_acc = v128.const 0; sc.idx = 0
+    code.extend_from_slice(&[0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    code.push(0x21);
+    write_u32_leb(code, simdl.v_acc);
+    code.push(0x41);
+    write_i64_sleb(code, 0);
+    code.push(0x21);
+    write_u32_leb(code, sc.idx);
+
+    // 2-lane SIMD128 loop
+    code.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block; loop
+    code.push(0x20);
+    write_u32_leb(code, sc.idx);
+    code.push(0x20);
+    write_u32_leb(code, sc.end);
+    code.push(0x4F); // i32.ge_u
+    code.push(0x0D); // br_if 1
+    write_u32_leb(code, 1);
+
+    // sc.sz = sc.idx << 3 (byte offset)
+    code.push(0x20);
+    write_u32_leb(code, sc.idx);
+    code.push(0x41);
+    write_i64_sleb(code, 3);
+    code.push(0x74); // i32.shl
+    code.push(0x21);
+    write_u32_leb(code, sc.sz);
+
+    let body = &ssa.blocks[svl.body_bb];
+    let mut const_ints: BTreeMap<ValueId, i64> = BTreeMap::new();
+    for bb in &ssa.blocks {
+        for inst in &bb.insts {
+            if let SsaOp::ConstInt(c) = inst.op {
+                const_ints.insert(inst.id, c as i64);
+            }
+        }
+    }
+
+    for &idx in &svl.ops {
+        let inst = &body.insts[idx];
+        let dst_v = *svl_locs.v_vals.get(&inst.id)?;
+        match &inst.op {
+            SsaOp::VecGet { .. } => {
+                let dptr = *vg_ptr_map.get(&inst.id)?;
+                code.push(0x20);
+                write_u32_leb(code, dptr);
+                code.push(0x20);
+                write_u32_leb(code, sc.sz);
+                code.push(0x6A); // i32.add
+                code.extend_from_slice(&[0xFD, 0x00, 0x03, 0x00]); // v128.load align=3 offset=0
+            }
+            SsaOp::ConstInt(c) => {
+                code.push(0x42);
+                write_i64_sleb(code, *c as i64);
+                code.extend_from_slice(&[0xFD, 0x12]); // i64x2.splat
+            }
+            SsaOp::ConstBool(b) => {
+                code.push(0x42);
+                write_i64_sleb(code, if *b { -1 } else { 0 });
+                code.extend_from_slice(&[0xFD, 0x12]); // i64x2.splat
+            }
+            SsaOp::Copy(v) | SsaOp::Coerce { val: v, .. } => {
+                emit_v128_operand(*v, &svl_locs.v_vals, val_locals, val_tys, code)?;
+            }
+            SsaOp::IntToBool(v) => {
+                emit_v128_operand(*v, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                code.extend_from_slice(&[
+                    0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ]);
+                code.extend_from_slice(&[0xFD, 0xD7, 0x01]); // i64x2.ne
+            }
+            SsaOp::UnaryOp { op, val } => match op {
+                UnaryOp::Not => {
+                    emit_v128_operand(*val, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                    code.extend_from_slice(&[0xFD, 0x4D]); // v128.not
+                }
+                UnaryOp::Neg => {
+                    code.extend_from_slice(&[
+                        0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    ]);
+                    emit_v128_operand(*val, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                    code.extend_from_slice(&[0xFD, 0xD1, 0x01]); // i64x2.sub
+                }
+            },
+            SsaOp::BinOp { op, lhs, rhs } => {
+                let is_signed = val_tys.get(lhs) == Some(&SsaType::I64);
+                match op {
+                    BinOp::Shl | BinOp::Shr => {
+                        emit_v128_operand(*lhs, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                        if let Some(&c) = const_ints.get(rhs) {
+                            code.push(0x41);
+                            write_i64_sleb(code, (c as u32 & 63) as i64);
+                        } else {
+                            let rloc = *val_locals.get(rhs)?;
+                            code.push(0x20);
+                            write_u32_leb(code, rloc);
+                            code.push(0xA7); // i32.wrap_i64
+                        }
+                        match op {
+                            BinOp::Shl => code.extend_from_slice(&[0xFD, 0xCB, 0x01]),
+                            BinOp::Shr if is_signed => code.extend_from_slice(&[0xFD, 0xCC, 0x01]),
+                            BinOp::Shr => code.extend_from_slice(&[0xFD, 0xCD, 0x01]),
+                            _ => unreachable!(),
+                        }
+                    }
+                    BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge if !is_signed => {
+                        // Unsigned 64-bit comparison via sign-bit flip (`x ^ i64::MIN`) + signed cmp
+                        emit_v128_operand(*lhs, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                        code.push(0x42);
+                        write_i64_sleb(code, i64::MIN);
+                        code.extend_from_slice(&[0xFD, 0x12]); // i64x2.splat
+                        code.extend_from_slice(&[0xFD, 0x51]); // v128.xor
+                        emit_v128_operand(*rhs, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                        code.push(0x42);
+                        write_i64_sleb(code, i64::MIN);
+                        code.extend_from_slice(&[0xFD, 0x12]);
+                        code.extend_from_slice(&[0xFD, 0x51]);
+                        match op {
+                            BinOp::Lt => code.extend_from_slice(&[0xFD, 0xD8, 0x01]),
+                            BinOp::Gt => code.extend_from_slice(&[0xFD, 0xD9, 0x01]),
+                            BinOp::Le => code.extend_from_slice(&[0xFD, 0xDA, 0x01]),
+                            BinOp::Ge => code.extend_from_slice(&[0xFD, 0xDB, 0x01]),
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => {
+                        emit_v128_operand(*lhs, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                        emit_v128_operand(*rhs, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                        match op {
+                            BinOp::Add | BinOp::WrapAdd => {
+                                code.extend_from_slice(&[0xFD, 0xCE, 0x01])
+                            }
+                            BinOp::Sub | BinOp::WrapSub => {
+                                code.extend_from_slice(&[0xFD, 0xD1, 0x01])
+                            }
+                            BinOp::Mul | BinOp::WrapMul => {
+                                code.extend_from_slice(&[0xFD, 0xD5, 0x01])
+                            }
+                            BinOp::BitAnd => code.extend_from_slice(&[0xFD, 0x4E]),
+                            BinOp::BitOr => code.extend_from_slice(&[0xFD, 0x50]),
+                            BinOp::BitXor => code.extend_from_slice(&[0xFD, 0x51]),
+                            BinOp::Eq => code.extend_from_slice(&[0xFD, 0xD6, 0x01]),
+                            BinOp::Ne => code.extend_from_slice(&[0xFD, 0xD7, 0x01]),
+                            BinOp::Lt => code.extend_from_slice(&[0xFD, 0xD8, 0x01]),
+                            BinOp::Gt => code.extend_from_slice(&[0xFD, 0xD9, 0x01]),
+                            BinOp::Le => code.extend_from_slice(&[0xFD, 0xDA, 0x01]),
+                            BinOp::Ge => code.extend_from_slice(&[0xFD, 0xDB, 0x01]),
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            SsaOp::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                // v128.bitselect(then_v, else_v, cond_mask)
+                emit_v128_operand(*then_val, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                emit_v128_operand(*else_val, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                emit_v128_operand(*cond, &svl_locs.v_vals, val_locals, val_tys, code)?;
+                code.extend_from_slice(&[0xFD, 0x52]); // v128.bitselect
+            }
+            _ => return None,
+        }
+        code.push(0x21);
+        write_u32_leb(code, dst_v);
+    }
+
+    // Accumulate lane delta into `simdl.v_acc`
+    code.push(0x20);
+    write_u32_leb(code, simdl.v_acc);
+    match svl.delta_mode {
+        SelectDeltaMode::Direct(delta) => {
+            emit_v128_operand(delta, &svl_locs.v_vals, val_locals, val_tys, code)?;
+        }
+        SelectDeltaMode::SelectThen { cond, mapped } => {
+            emit_v128_operand(mapped, &svl_locs.v_vals, val_locals, val_tys, code)?;
+            code.extend_from_slice(&[0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            emit_v128_operand(cond, &svl_locs.v_vals, val_locals, val_tys, code)?;
+            code.extend_from_slice(&[0xFD, 0x52]); // v128.bitselect
+        }
+        SelectDeltaMode::SelectElse { cond, mapped } => {
+            code.extend_from_slice(&[0xFD, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            emit_v128_operand(mapped, &svl_locs.v_vals, val_locals, val_tys, code)?;
+            emit_v128_operand(cond, &svl_locs.v_vals, val_locals, val_tys, code)?;
+            code.extend_from_slice(&[0xFD, 0x52]); // v128.bitselect
+        }
+    }
+    if svl.is_xor {
+        code.extend_from_slice(&[0xFD, 0x51]); // v128.xor
+    } else {
+        code.extend_from_slice(&[0xFD, 0xCE, 0x01]); // i64x2.add
+    }
+    code.push(0x21);
+    write_u32_leb(code, simdl.v_acc);
+
+    // sc.idx += 2; br 0
+    code.push(0x20);
+    write_u32_leb(code, sc.idx);
+    code.push(0x41);
+    write_i64_sleb(code, 2);
+    code.push(0x6A);
+    code.push(0x21);
+    write_u32_leb(code, sc.idx);
+    code.push(0x0C);
+    write_u32_leb(code, 0);
+    code.extend_from_slice(&[0x0B, 0x0B]); // end loop; end block
+
+    // Horizontal reduce `simdl.v_acc` into `acc_phi`
+    let red_op = if svl.is_xor { 0x85 } else { 0x7C }; // i64.xor / i64.add
+    code.push(0x20);
+    write_u32_leb(code, acc_loc);
+    code.push(0x20);
+    write_u32_leb(code, simdl.v_acc);
+    code.extend_from_slice(&[0xFD, 0x1D, 0]); // i64x2.extract_lane 0
+    code.push(red_op);
+    code.push(0x20);
+    write_u32_leb(code, simdl.v_acc);
+    code.extend_from_slice(&[0xFD, 0x1D, 1]); // i64x2.extract_lane 1
+    code.push(red_op);
+    code.push(0x21);
+    write_u32_leb(code, acc_loc);
+
+    // Advance `iv_phi += sc.end as u64`
+    code.push(0x20);
+    write_u32_leb(code, iv_loc);
+    code.push(0x20);
+    write_u32_leb(code, sc.end);
+    code.push(0xAD); // i64.extend_i32_u
+    code.push(0x7C); // i64.add
+    code.push(0x21);
+    write_u32_leb(code, iv_loc);
+
+    code.push(0x0B); // end if (count >= 2)
+    code.push(0x0B); // end if (iv < end)
+    Some(())
+}

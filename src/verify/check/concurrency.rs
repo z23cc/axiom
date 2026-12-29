@@ -554,7 +554,7 @@ impl Checker {
                             Pattern::Bind(b) | Pattern::Variant { bind: Some(b), .. } => {
                                 arm_inner.insert(b.clone());
                             }
-                            Pattern::Tuple(ps) => {
+                            Pattern::Tuple(ps) | Pattern::Or(ps) => {
                                 for p in ps {
                                     add_arm_binds(p, arm_inner);
                                 }

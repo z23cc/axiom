@@ -19,6 +19,24 @@ impl Parser {
     }
 
     pub(super) fn parse_single_type(&mut self) -> Result<TypeExpr, ParseError> {
+        // Function type `fn(T1, T2) -> Ret` (zero-cost monomorphized higher-order params)
+        if self.eat(&TokenKind::Fn) {
+            self.expect(&TokenKind::LParen, "'('")?;
+            let mut params = Vec::new();
+            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                params.push(self.parse_type()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen, "')'")?;
+            let ret = if self.eat(&TokenKind::Arrow) {
+                self.parse_type()?
+            } else {
+                TypeExpr::Unit
+            };
+            return Ok(TypeExpr::fn_type(&params, &ret));
+        }
         // Unit `()` or tuple types `(T0, T1)` .. `(T0, T1, T2, T3)`
         if self.eat(&TokenKind::LParen) {
             if self.eat(&TokenKind::RParen) {

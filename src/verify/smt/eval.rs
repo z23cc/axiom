@@ -549,6 +549,72 @@ impl<'a> SmtBuilder<'a> {
         check_safety: bool,
     ) -> Option<SymVal> {
         let (arm, rest) = arms.split_first()?;
+        fn smt_int_lit(n: i128) -> String {
+            if n < 0 {
+                format!("(- {})", -n)
+            } else {
+                n.to_string()
+            }
+        }
+        fn smt_simple_pat_cond(pat: &Pattern, val: &SymVal) -> Option<String> {
+            match (pat, val) {
+                (Pattern::Wildcard, _) => Some("true".into()),
+                (Pattern::Int(n), SymVal::Int(s, _)) => {
+                    Some(format!("(= {s} {})", smt_int_lit(*n)))
+                }
+                (
+                    Pattern::Range {
+                        start,
+                        end,
+                        inclusive,
+                    },
+                    SymVal::Int(s, _),
+                ) => {
+                    let lo = smt_int_lit(*start);
+                    let hi = smt_int_lit(*end);
+                    let upper = if *inclusive {
+                        format!("(<= {s} {hi})")
+                    } else {
+                        format!("(< {s} {hi})")
+                    };
+                    Some(format!("(and (>= {s} {lo}) {upper})"))
+                }
+                (Pattern::Bool(want), SymVal::Bool(b)) => Some(if *want {
+                    b.clone()
+                } else {
+                    format!("(not {b})")
+                }),
+                (Pattern::Or(alts), v) => {
+                    let mut cs = Vec::with_capacity(alts.len());
+                    for a in alts {
+                        cs.push(smt_simple_pat_cond(a, v)?);
+                    }
+                    if cs.iter().any(|c| c == "true") {
+                        Some("true".into())
+                    } else if cs.len() == 1 {
+                        Some(cs.remove(0))
+                    } else {
+                        Some(format!("(or {})", cs.join(" ")))
+                    }
+                }
+                (Pattern::Tuple(sub), SymVal::Struct(_, sfields)) if sub.len() == sfields.len() => {
+                    let mut cs = Vec::new();
+                    for (i, sp) in sub.iter().enumerate() {
+                        let fv = sfields.get(&format!("_{i}"))?;
+                        let c = smt_simple_pat_cond(sp, fv)?;
+                        if c != "true" {
+                            cs.push(c);
+                        }
+                    }
+                    match cs.len() {
+                        0 => Some("true".into()),
+                        1 => Some(cs.remove(0)),
+                        _ => Some(format!("(and {})", cs.join(" "))),
+                    }
+                }
+                _ => None,
+            }
+        }
         let (pattern_cond, bound) = match (&arm.pattern, scrutinee) {
             (Pattern::Wildcard, _) => (None, None),
             (Pattern::Bind(name), _) => (None, Some(name)),
@@ -560,7 +626,17 @@ impl<'a> SmtBuilder<'a> {
                 };
                 (Some(cond), None)
             }
-            (Pattern::Int(n), SymVal::Int(s, _)) => (Some(format!("(= {s} {n})")), None),
+            (Pattern::Int(n), SymVal::Int(s, _)) => {
+                (Some(format!("(= {s} {})", smt_int_lit(*n))), None)
+            }
+            (Pattern::Range { .. }, SymVal::Int(_, _)) | (Pattern::Or(_), _) => {
+                let c = smt_simple_pat_cond(&arm.pattern, scrutinee)?;
+                if c == "true" {
+                    (None, None)
+                } else {
+                    (Some(c), None)
+                }
+            }
             (
                 Pattern::Variant {
                     typestate,
@@ -586,7 +662,15 @@ impl<'a> SmtBuilder<'a> {
                     match (p, fv) {
                         (Pattern::Wildcard, _) => {}
                         (Pattern::Bind(n), v) => binds.push((n.as_str(), v.clone())),
-                        (Pattern::Int(n), SymVal::Int(s, _)) => conds.push(format!("(= {s} {n})")),
+                        (Pattern::Int(n), SymVal::Int(s, _)) => {
+                            conds.push(format!("(= {s} {})", smt_int_lit(*n)))
+                        }
+                        (Pattern::Range { .. }, SymVal::Int(_, _)) | (Pattern::Or(_), _) => {
+                            let c = smt_simple_pat_cond(p, fv)?;
+                            if c != "true" {
+                                conds.push(c);
+                            }
+                        }
                         (Pattern::Bool(want), SymVal::Bool(b)) => {
                             conds.push(if *want {
                                 b.clone()

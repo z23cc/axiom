@@ -834,15 +834,58 @@ impl Parser {
     }
 
     pub(super) fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
+        let first = self.parse_single_pattern()?;
+        if self.check(&TokenKind::Pipe) {
+            let mut alts = vec![first];
+            while self.eat(&TokenKind::Pipe) {
+                alts.push(self.parse_single_pattern()?);
+            }
+            Ok(Pattern::Or(alts))
+        } else {
+            Ok(first)
+        }
+    }
+
+    fn parse_signed_int_pat(&mut self) -> Result<i128, ParseError> {
+        let neg = self.eat(&TokenKind::Minus);
+        let tok = self.peek().clone();
+        if let TokenKind::Int(v) = tok.kind {
+            self.bump();
+            Ok(if neg { -v } else { v })
+        } else {
+            Err(ParseError {
+                message: format!("expected integer literal in pattern, found {:?}", tok.kind),
+                span: tok.span,
+            })
+        }
+    }
+
+    fn parse_single_pattern(&mut self) -> Result<Pattern, ParseError> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::Underscore => {
                 self.bump();
                 Ok(Pattern::Wildcard)
             }
-            TokenKind::Int(v) => {
-                self.bump();
-                Ok(Pattern::Int(v))
+            TokenKind::Int(_) | TokenKind::Minus => {
+                let start = self.parse_signed_int_pat()?;
+                if self.eat(&TokenKind::DotDotEq) {
+                    let end = self.parse_signed_int_pat()?;
+                    Ok(Pattern::Range {
+                        start,
+                        end,
+                        inclusive: true,
+                    })
+                } else if self.eat(&TokenKind::DotDot) {
+                    let end = self.parse_signed_int_pat()?;
+                    Ok(Pattern::Range {
+                        start,
+                        end,
+                        inclusive: false,
+                    })
+                } else {
+                    Ok(Pattern::Int(start))
+                }
             }
             TokenKind::True => {
                 self.bump();
@@ -887,6 +930,7 @@ impl Parser {
                     || self.check(&TokenKind::FatArrow)
                     || self.check(&TokenKind::Comma)
                     || self.check(&TokenKind::RParen)
+                    || self.check(&TokenKind::Pipe)
                 {
                     return Ok(Pattern::Bind(ts));
                 }

@@ -135,6 +135,26 @@ pub(super) fn enc_cbz(rt: u32, from: usize, to: usize) -> u32 {
     let off = (to as isize - from as isize) as i32;
     0xb400_0000 | (((off as u32) & 0x7ffff) << 5) | (rt & 31)
 }
+#[inline]
+pub(super) fn enc_cbnz(rt: u32, from: usize, to: usize) -> u32 {
+    let off = (to as isize - from as isize) as i32;
+    0xb500_0000 | (((off as u32) & 0x7ffff) << 5) | (rt & 31)
+}
+#[inline]
+pub(super) fn enc_cbz_w(rt: u32, from: usize, to: usize) -> u32 {
+    let off = (to as isize - from as isize) as i32;
+    0x3400_0000 | (((off as u32) & 0x7ffff) << 5) | (rt & 31)
+}
+#[inline]
+pub(super) fn enc_tst_imm1(rn: u32) -> u32 {
+    // ANDS XZR, Xn, #1
+    0xf240_001f | ((rn & 31) << 5)
+}
+#[inline]
+pub(super) fn enc_ldp_post16(rt1: u32, rt2: u32, rn: u32) -> u32 {
+    // LDP Xt1, Xt2, [Xn], #16
+    0xa8c1_0000 | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
+}
 
 // Frame-pointer [X29, #slot*8] spill loads/stores (GPR & FPR)
 #[inline]

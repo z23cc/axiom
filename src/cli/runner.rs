@@ -2,7 +2,7 @@
 
 use crate::acp;
 use crate::ast::Item;
-use crate::codegen_llvm::{compile_to_native, link_llvm_ir_with_runtime};
+use crate::codegen_llvm::{compile_to_native_with_opt_level, link_llvm_ir_with_runtime_level};
 use crate::inc_jit::IncrementalJitEngine;
 use crate::incremental::IncrementalDb;
 use crate::runtime::Interpreter;
@@ -47,7 +47,7 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> 
     let stage2_bin = tmp.join("axiom_cli_stage2");
     let stage3_ll = tmp.join("axiom_cli_stage3.ll");
 
-    let built = compile_to_native(&ws.merged, &proven, &stage1_bin, false)?;
+    let built = compile_to_native_with_opt_level(&ws.merged, &proven, &stage1_bin, false, "-O0")?;
     println!(
         "  [Stage-0 -> Stage-1] Built native compiler ({} SoA tables) in {} ms",
         built.soa_tables.len(),
@@ -74,7 +74,7 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> 
     println!("  [Stage-1 -> Stage-2 IR] {} ({} ms)", s1_summary, s1_ms);
 
     let t_link = Instant::now();
-    link_llvm_ir_with_runtime(&stage2_ll, &stage2_bin)?;
+    link_llvm_ir_with_runtime_level(&stage2_ll, &stage2_bin, "-O0", false)?;
     println!(
         "  [Stage-2 Link] Linked native axiomc_stage2 in {} ms",
         t_link.elapsed().as_millis()

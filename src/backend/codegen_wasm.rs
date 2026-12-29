@@ -151,7 +151,13 @@ fn emit_wasm_module_impl(
     //   2: args_get(i32, i32) -> i32
     //   3: clock_time_get(i32, i64, i32) -> i32
     //   4: random_get(i32, i32) -> i32
-    let import_count: u32 = if is_wasi { 5 } else { 3 };
+    //   5: environ_sizes_get(i32, i32) -> i32
+    //   6: environ_get(i32, i32) -> i32
+    //   7: proc_exit(i32) -> ()
+    //   8: path_open(i32, i32, i32, i32, i32, i64, i64, i32, i32) -> i32
+    //   9: fd_read(i32, i32, i32, i32) -> i32
+    //  10: fd_close(i32) -> i32
+    let import_count: u32 = if is_wasi { 11 } else { 3 };
 
     // Reachable non-scalar helpers (e.g. `str`/`Vec`/struct/enum/`mut` internal helpers) are
     // compiled as internal (non-exported) WASM functions when Full-SSA accepts them.
@@ -192,14 +198,26 @@ fn emit_wasm_module_impl(
             //   Type 1: () -> (i64)                    [env.clock_now]
             //   Type 2: (i64) -> ()                    [env.console_i64]
             // WASI mode:
-            //   Type 0: (i32, i32, i32, i32) -> (i32)  [wasi_snapshot_preview1.fd_write]
-            //   Type 1: (i32, i32) -> (i32)            [args_sizes_get, args_get, random_get]
+            //   Type 0: (i32, i32, i32, i32) -> (i32)  [fd_write, fd_read]
+            //   Type 1: (i32, i32) -> (i32)            [args_sizes_get, args_get, random_get, environ_*]
             //   Type 2: (i32, i64, i32) -> (i32)       [clock_time_get]
+            //   Type 3: (i32) -> ()                    [proc_exit]
+            //   Type 4: (i32,i32,i32,i32,i32,i64,i64,i32,i32) -> (i32) [path_open]
+            //   Type 5: (i32) -> (i32)                 [fd_close]
             let mut types: Vec<(Vec<u8>, Vec<u8>)> = if is_wasi {
                 vec![
                     (vec![VAL_I32, VAL_I32, VAL_I32, VAL_I32], vec![VAL_I32]),
                     (vec![VAL_I32, VAL_I32], vec![VAL_I32]),
                     (vec![VAL_I32, VAL_I64, VAL_I32], vec![VAL_I32]),
+                    (vec![VAL_I32], vec![]),
+                    (
+                        vec![
+                            VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64, VAL_I64, VAL_I32,
+                            VAL_I32,
+                        ],
+                        vec![VAL_I32],
+                    ),
+                    (vec![VAL_I32], vec![VAL_I32]),
                 ]
             } else {
                 vec![
@@ -453,15 +471,21 @@ fn emit_wasm_module_impl(
     }
     write_section(&mut wasm, 1, &sec1);
 
-    // Section 2: Import (5 WASI preview1 syscalls in WASI mode, or 3 host fns in "env")
+    // Section 2: Import (11 WASI preview1 syscalls in WASI mode, or 3 host fns in "env")
     let mut sec2 = Vec::new();
     if is_wasi {
-        write_u32_leb(&mut sec2, 5);
+        write_u32_leb(&mut sec2, 11);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_write", 0);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "args_sizes_get", 1);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "args_get", 1);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "clock_time_get", 2);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "random_get", 1);
+        write_import_func(&mut sec2, "wasi_snapshot_preview1", "environ_sizes_get", 1);
+        write_import_func(&mut sec2, "wasi_snapshot_preview1", "environ_get", 1);
+        write_import_func(&mut sec2, "wasi_snapshot_preview1", "proc_exit", 3);
+        write_import_func(&mut sec2, "wasi_snapshot_preview1", "path_open", 4);
+        write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_read", 0);
+        write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_close", 5);
     } else {
         write_u32_leb(&mut sec2, 3);
         write_import_func(&mut sec2, "env", "rpc_call", 0);

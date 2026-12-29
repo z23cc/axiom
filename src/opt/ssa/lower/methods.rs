@@ -540,6 +540,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             }
             ("Io", "argc") => Some(self.emit_rt("axiom_io_argc", &[], TypeExpr::U64, span)),
             ("Io", "arg") => Some(self.emit_rt("axiom_io_arg", &eval_args, TypeExpr::Str, span)),
+            ("Io", "env") => Some(self.emit_rt("axiom_io_env", &eval_args, TypeExpr::Str, span)),
+            ("Io", "exit") => Some(self.emit_rt("axiom_io_exit", &eval_args, TypeExpr::Unit, span)),
             ("Io", "read_file") => {
                 Some(self.emit_rt("axiom_io_read_file", &eval_args, TypeExpr::Str, span))
             }
@@ -925,6 +927,16 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             };
                             Ok(self.emit_rt_bool_i64("axiom_vec_contains", &[h, val], span))
                         }
+                        "slice" => {
+                            let s = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let e = self.coerce(eval_args[1], &TypeExpr::U64, span);
+                            Ok(self.emit_rt(
+                                "axiom_vec_slice",
+                                &[h, s, e],
+                                TypeExpr::Named("Vec".into()),
+                                span,
+                            ))
+                        }
                         "sum" => Ok(self.emit_rt("axiom_vec_sum", &[h], TypeExpr::U64, span)),
                         "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
                         "reserve" => {
@@ -1007,6 +1019,16 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "contains" => {
                             let val = self.coerce(eval_args[0], &TypeExpr::F64, span);
                             Ok(self.emit_rt_bool_i64("axiom_vec_contains_f64", &[h, val], span))
+                        }
+                        "slice" => {
+                            let s = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let e = self.coerce(eval_args[1], &TypeExpr::U64, span);
+                            Ok(self.emit_rt(
+                                "axiom_vec_slice",
+                                &[h, s, e],
+                                TypeExpr::Named("Vec<f64>".into()),
+                                span,
+                            ))
                         }
                         "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
                         "reserve" => {
@@ -1180,6 +1202,16 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             &[h, eval_args[0]],
                             span,
                         )),
+                        "slice" => {
+                            let s = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            let e = self.coerce(eval_args[1], &TypeExpr::U64, span);
+                            Ok(self.emit_rt(
+                                "axiom_vec_slice",
+                                &[h, s, e],
+                                TypeExpr::Named("Vec<str>".into()),
+                                span,
+                            ))
+                        }
                         _ => Err(format!("ssa lower: unknown Vec<str> method '{method}'")),
                     };
                 }
@@ -1197,6 +1229,27 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             TypeExpr::U64,
                             span,
                         )),
+                        "get_or" => {
+                            let has =
+                                self.emit_rt_bool_i8("axiom_map_has", &[h, eval_args[0]], span);
+                            let got = self.emit_rt(
+                                "axiom_map_get",
+                                &[h, eval_args[0]],
+                                TypeExpr::U64,
+                                span,
+                            );
+                            let def = self.coerce(eval_args[1], &TypeExpr::U64, span);
+                            Ok(self.emit_ty(
+                                TypeExpr::U64,
+                                SsaOp::Select {
+                                    cond: has,
+                                    then_val: got,
+                                    else_val: def,
+                                },
+                                span,
+                            ))
+                        }
+                        "clear" => Ok(self.emit_rt("axiom_map_clear", &[h], TypeExpr::Unit, span)),
                         "has" => {
                             Ok(self.emit_rt_bool_i8("axiom_map_has", &[h, eval_args[0]], span))
                         }
@@ -1412,6 +1465,45 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             },
                             span,
                         ))
+                    }
+                    "get_or" => {
+                        let has = if is_str_key {
+                            self.emit_rt_bool_i64("axiom_smap_has", &[h, eval_args[0]], span)
+                        } else {
+                            self.emit_rt_bool_i8("axiom_map_has", &[h, eval_args[0]], span)
+                        };
+                        let sym = if is_str_key {
+                            "axiom_smap_get"
+                        } else {
+                            "axiom_map_get"
+                        };
+                        let raw = self.emit_rt(sym, &[h, eval_args[0]], TypeExpr::U64, span);
+                        let got = self.emit_ty(
+                            vty.clone(),
+                            SsaOp::UnboxI64 {
+                                val: raw,
+                                to_ty: vty.clone(),
+                            },
+                            span,
+                        );
+                        let def = self.coerce(eval_args[1], &vty, span);
+                        Ok(self.emit_ty(
+                            vty,
+                            SsaOp::Select {
+                                cond: has,
+                                then_val: got,
+                                else_val: def,
+                            },
+                            span,
+                        ))
+                    }
+                    "clear" => {
+                        let sym = if is_str_key {
+                            "axiom_smap_clear"
+                        } else {
+                            "axiom_map_clear"
+                        };
+                        Ok(self.emit_rt(sym, &[h], TypeExpr::Unit, span))
                     }
                     "has" => {
                         if is_str_key {

@@ -44,6 +44,7 @@ pub struct WorkspaceInferSpecsReport {
     pub files: Vec<String>,
     pub topo_order: Vec<String>,
     pub clause_files: BTreeMap<String, String>,
+    pub updated_files: BTreeMap<String, String>,
     pub report: InferSpecsReport,
 }
 
@@ -791,12 +792,152 @@ pub fn infer_specs_workspace(root: &Path) -> Result<WorkspaceInferSpecsReport, S
         }
     }
     let (report, topo_order) = infer_specs_module(&mut ws.merged);
+    let updated_files = project_inferred_specs_to_files(&ws.files, &ws.merged, &report.inferred);
     Ok(WorkspaceInferSpecsReport {
         files,
         topo_order,
         clause_files,
+        updated_files,
         report,
     })
+}
+
+/// Project newly inferred Z3-proven clauses from a merged workspace module back onto each
+/// constituent `.ax` file's AST and format valid updated file sources.
+pub(crate) fn project_inferred_specs_to_files(
+    files: &BTreeMap<String, (std::path::PathBuf, String, Module)>,
+    merged: &Module,
+    inferred: &[InferredClause],
+) -> BTreeMap<String, String> {
+    let mut updated_files = BTreeMap::new();
+    if inferred.is_empty() {
+        return updated_files;
+    }
+    let changed_fns: BTreeSet<&str> = inferred.iter().map(|c| c.fn_name.as_str()).collect();
+    let inv_fns: BTreeSet<&str> = inferred
+        .iter()
+        .filter(|c| c.kind == "invariant")
+        .map(|c| c.fn_name.as_str())
+        .collect();
+
+    let mut merged_fns: BTreeMap<(&str, &str), &FnDef> = BTreeMap::new();
+    for it in &merged.items {
+        if let Item::Fn(mf) = it {
+            if let Some(om) = mf.origin_module.as_deref() {
+                merged_fns.insert((om, mf.name.as_str()), mf);
+            }
+        }
+    }
+
+    for (mname, (fpath, orig_src, orig_mod)) in files {
+        if mname.starts_with("<stdlib>/") || !fpath.is_file() {
+            continue;
+        }
+        let mut file_mod = orig_mod.clone();
+        let mut file_changed = false;
+        let mangled_prefix = format!("{mname}__");
+        for it in &mut file_mod.items {
+            let Item::Fn(ff) = it else { continue };
+            let mangled_name = format!("{mangled_prefix}{}", ff.name);
+            let mf_opt = merged_fns
+                .get(&(mname.as_str(), ff.name.as_str()))
+                .or_else(|| merged_fns.get(&(mname.as_str(), mangled_name.as_str())))
+                .copied();
+            let Some(mf) = mf_opt else { continue };
+            if !changed_fns.contains(mf.name.as_str()) {
+                continue;
+            }
+            for req in &mf.requires {
+                let rs = fmt::format_expr(req);
+                if !ff.requires.iter().any(|e| fmt::format_expr(e) == rs) {
+                    ff.requires.push(req.clone());
+                    file_changed = true;
+                }
+            }
+            if !mf.ensures.is_empty() {
+                if ff.ensures_bind.is_none() {
+                    ff.ensures_bind = mf.ensures_bind.clone();
+                }
+                for ens in &mf.ensures {
+                    let es = fmt::format_expr(ens);
+                    if !ff.ensures.iter().any(|e| fmt::format_expr(e) == es) {
+                        ff.ensures.push(ens.clone());
+                        file_changed = true;
+                    }
+                }
+            }
+            if ff.decreases.is_none() && mf.decreases.is_some() {
+                ff.decreases = mf.decreases.clone();
+                file_changed = true;
+            }
+            if inv_fns.contains(mf.name.as_str()) {
+                sync_while_invariants(&mut ff.body, &mf.body);
+                file_changed = true;
+            }
+        }
+        if file_changed {
+            let new_src = fmt::format_module(&file_mod);
+            if new_src != *orig_src && parse_module(&new_src).is_ok() {
+                updated_files.insert(fpath.display().to_string(), new_src);
+            }
+        }
+    }
+    updated_files
+}
+
+fn sync_while_invariants(dst: &mut Block, src: &Block) {
+    for (ds, ss) in dst.stmts.iter_mut().zip(src.stmts.iter()) {
+        match (ds, ss) {
+            (
+                Stmt::While {
+                    invariants: di,
+                    body: db,
+                    ..
+                },
+                Stmt::While {
+                    invariants: si,
+                    body: sb,
+                    ..
+                },
+            ) => {
+                for inv in si {
+                    let is = fmt::format_expr(inv);
+                    if !di.iter().any(|e| fmt::format_expr(e) == is) {
+                        di.push(inv.clone());
+                    }
+                }
+                sync_while_invariants(db, sb);
+            }
+            (
+                Stmt::If {
+                    then_blk: dt,
+                    else_blk: de,
+                    ..
+                },
+                Stmt::If {
+                    then_blk: st,
+                    else_blk: se,
+                    ..
+                },
+            ) => {
+                sync_while_invariants(dt, st);
+                if let (Some(deb), Some(seb)) = (de, se) {
+                    sync_while_invariants(deb, seb);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Write every updated `.ax` file from `WorkspaceInferSpecsReport` cleanly to disk.
+pub fn write_workspace_infer_specs(rep: &WorkspaceInferSpecsReport) -> Result<Vec<String>, String> {
+    let mut written = Vec::new();
+    for (path, content) in &rep.updated_files {
+        std::fs::write(path, content).map_err(|e| format!("failed writing '{}': {}", path, e))?;
+        written.push(path.clone());
+    }
+    Ok(written)
 }
 
 /// Core bottom-up topological Z3 specification inference engine operating on a parsed/merged `Module`.
@@ -1107,9 +1248,11 @@ pub fn render_workspace_infer_specs_json(rep: &WorkspaceInferSpecsReport) -> Str
             )
         })
         .collect();
+    let updated_paths: Vec<String> = rep.updated_files.keys().cloned().collect();
     format!(
-        "{{\"files\":{},\"topo_order\":{},\"inferred_count\":{},\"proven_before\":{},\"proven_after\":{},\"total_fns\":{},\"inferred\":[{}],\"annotated_source\":{}}}",
+        "{{\"files\":{},\"updated_files\":{},\"topo_order\":{},\"inferred_count\":{},\"proven_before\":{},\"proven_after\":{},\"total_fns\":{},\"inferred\":[{}],\"annotated_source\":{}}}",
         json::str_array(&rep.files),
+        json::str_array(&updated_paths),
         json::str_array(&rep.topo_order),
         rep.report.inferred.len(),
         rep.report.proven_before,

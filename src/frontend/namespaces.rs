@@ -785,7 +785,7 @@ fn rewrite_expr(
                         Pattern::Bind(b) => {
                             arm_sh.insert(b.clone());
                         }
-                        Pattern::Tuple(ps) => {
+                        Pattern::Tuple(ps) | Pattern::Or(ps) => {
                             for p in ps {
                                 rewrite_pat(p, local_map, qual_map, empty, arm_sh);
                             }

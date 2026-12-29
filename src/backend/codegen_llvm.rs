@@ -369,6 +369,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @axiom_vec_sort_str(ptr)\n");
     header.push_str("declare void @axiom_vec_reverse(ptr)\n");
     header.push_str("declare void @axiom_vec_clear(ptr)\n");
+    header.push_str("declare ptr @axiom_vec_slice(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_vec_contains(ptr, i64) readonly nounwind willreturn\n");
     header.push_str(
         "declare i64 @axiom_vec_contains_f64(ptr, double) readonly nounwind willreturn\n",
@@ -410,9 +411,13 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i8 @axiom_map_has(ptr, i64) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_map_len(ptr) readonly nounwind willreturn\n");
     header.push_str("declare i8 @axiom_map_remove(ptr, i64)\n");
+    header.push_str("declare void @axiom_map_clear(ptr)\n");
+    header.push_str("declare void @axiom_smap_clear(ptr)\n");
     header.push_str("declare void @axiom_io_set_args(i32, ptr)\n");
     header.push_str("declare i64 @axiom_io_argc()\n");
     header.push_str("declare ptr @axiom_io_arg(i64)\n");
+    header.push_str("declare ptr @axiom_io_env(ptr)\n");
+    header.push_str("declare void @axiom_io_exit(i64)\n");
     header.push_str("declare ptr @axiom_io_read_file(ptr)\n");
     header.push_str("declare ptr @axiom_io_read_sibling(ptr, ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_io_check_z3_buf()\n");
@@ -788,6 +793,16 @@ pub fn link_llvm_ir_with_runtime_opts(
     out_bin: &Path,
     debug_info: bool,
 ) -> Result<(), String> {
+    let opt_level = if debug_info { "-O2" } else { "-O3" };
+    link_llvm_ir_with_runtime_level(ll_path, out_bin, opt_level, debug_info)
+}
+
+pub fn link_llvm_ir_with_runtime_level(
+    ll_path: &Path,
+    out_bin: &Path,
+    opt_level: &str,
+    debug_info: bool,
+) -> Result<(), String> {
     if let Some(parent) = out_bin.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
@@ -802,12 +817,11 @@ pub fn link_llvm_ir_with_runtime_opts(
 
     let archive = cached_runtime_archive_path()?;
     let mut cmd = Command::new(clang_bin);
+    cmd.arg(opt_level);
     if debug_info {
-        cmd.args(["-O2", "-g"]);
-    } else {
-        cmd.args(["-O3"]);
+        cmd.arg("-g");
     }
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && opt_level != "-O0" {
         cmd.arg("-mcpu=native");
     }
     cmd.arg("-Wno-override-module").arg(ll_path);
@@ -850,6 +864,43 @@ pub fn compile_to_native(
     keep_ll: bool,
 ) -> Result<NativeBuildResult, String> {
     compile_to_native_with_debug(m, proven_fns, out_bin, keep_ll, None)
+}
+
+pub fn compile_to_native_with_opt_level(
+    m: &Module,
+    proven_fns: &BTreeSet<String>,
+    out_bin: &Path,
+    keep_ll: bool,
+    opt_level: &str,
+) -> Result<NativeBuildResult, String> {
+    let t0 = Instant::now();
+    let (llvm_ir, elided, guarded, soa_tables, opt_stats, metal_kernels) =
+        emit_llvm_ir_with_debug(m, proven_fns, None)?;
+    let ll_path = out_bin.with_extension("ll");
+    if let Some(parent) = out_bin.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
+        }
+    }
+    fs::write(&ll_path, &llvm_ir).map_err(|e| format!("failed writing LLVM IR: {}", e))?;
+
+    link_llvm_ir_with_runtime_level(&ll_path, out_bin, opt_level, false)?;
+
+    if !keep_ll {
+        let _ = fs::remove_file(&ll_path);
+    }
+
+    Ok(NativeBuildResult {
+        ll_path,
+        bin_path: out_bin.to_path_buf(),
+        llvm_ir,
+        elided_overflow_checks: elided,
+        guarded_overflow_checks: guarded,
+        soa_tables,
+        opt_stats,
+        metal_kernels,
+        compile_ms: t0.elapsed().as_millis(),
+    })
 }
 
 pub fn compile_to_native_with_debug(

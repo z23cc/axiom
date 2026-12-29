@@ -388,10 +388,41 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 }
             }
         }
+        "heal" => {
+            let write_disk = args.iter().any(|a| a == "--write");
+            let check_mem = args.iter().any(|a| a == "--mem");
+            match crate::heal::heal_workspace(path, write_disk, check_mem) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::heal::render_heal_json(&rep));
+                    } else {
+                        print!("{}", crate::heal::render_heal_human(&rep));
+                    }
+                    if !rep.audit_gate_passed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("heal error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
         "infer-specs" => {
+            let write_disk = args.iter().any(|a| a == "--write");
             if path.is_dir() {
                 match crate::infer_specs::infer_specs_workspace(path) {
                     Ok(wrep) => {
+                        let mut written = Vec::new();
+                        if write_disk && !wrep.updated_files.is_empty() {
+                            match crate::infer_specs::write_workspace_infer_specs(&wrep) {
+                                Ok(w) => written = w,
+                                Err(e) => {
+                                    eprintln!("failed writing workspace specs: {}", e);
+                                    process::exit(1);
+                                }
+                            }
+                        }
                         if json_flag {
                             println!(
                                 "{}",
@@ -424,6 +455,14 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                                     c.fn_name, loc, c.kind, c.clause
                                 );
                             }
+                            if !written.is_empty() {
+                                println!("  ✓ Written updated specs to: {}", written.join(", "));
+                            } else if !write_disk && !wrep.updated_files.is_empty() {
+                                println!(
+                                    "  (pass `--write` to update {} workspace file(s) on disk)",
+                                    wrep.updated_files.len()
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -436,7 +475,6 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                     eprintln!("error reading '{}': {}", path.display(), e);
                     process::exit(1);
                 });
-                let write_disk = args.iter().any(|a| a == "--write");
                 match crate::infer_specs::infer_specs_source(&src) {
                     Ok(rep) => {
                         if write_disk && !rep.inferred.is_empty() {

@@ -321,8 +321,14 @@ pub(super) fn infer_inlay_expr_ty(m: &Module, e: &crate::ast::Expr) -> Option<St
             ("Clock", "now" | "elapsed_us")
             | ("Time", "now_ms" | "now_ns")
             | ("Rand", "next_u64") => Some("u64".into()),
-            ("Fs", "read_text") => Some("Tainted<str>".into()),
+            ("Fs", "read_text") | ("Io", "read_file") => Some("Tainted<str>".into()),
             ("Fs", "write_text") => Some("bool".into()),
+            ("Io", "env" | "arg") => Some("str".into()),
+            ("Io", "argc") => Some("u64".into()),
+            (_, "slice") => Some("Vec".into()),
+            (_, "any" | "all" | "contains" | "has") => Some("bool".into()),
+            (_, "find") => Some("i64".into()),
+            (_, "get_or" | "len") => Some("u64".into()),
             _ => m.items.iter().find_map(|it| match it {
                 Item::Impl(im) if im.target_ty == *receiver => im
                     .methods
@@ -332,6 +338,19 @@ pub(super) fn infer_inlay_expr_ty(m: &Module, e: &crate::ast::Expr) -> Option<St
                 _ => None,
             }),
         },
+        Expr::Binary {
+            op:
+                crate::ast::BinOp::Eq
+                | crate::ast::BinOp::Ne
+                | crate::ast::BinOp::Lt
+                | crate::ast::BinOp::Le
+                | crate::ast::BinOp::Gt
+                | crate::ast::BinOp::Ge
+                | crate::ast::BinOp::And
+                | crate::ast::BinOp::Or,
+            ..
+        } => Some("bool".into()),
+        Expr::Closure { params, .. } => Some(format!("fn({})", vec!["_"; params.len()].join(", "))),
         _ => None,
     }
 }
@@ -399,9 +418,63 @@ pub(super) fn build_inlay_hints(src: &str, start_line0: usize, end_line0: usize)
     let lo = start_line0.saturating_add(1);
     let hi = end_line0.saturating_add(1);
     let mut hints = Vec::new();
+
+    // AI-Native 6.0 inline verification & memory optimization badges on fn declarations
+    let rep = acp::analyze_module(&m);
+    let z3_map: BTreeMap<&str, &VerifyStatus> = rep
+        .tier1
+        .iter()
+        .map(|v| (v.fn_name.as_str(), &v.status))
+        .collect();
+    let mem_rep = crate::mem_profile::profile_memory_module(&m, false).ok();
+    let mem_fn_map: BTreeMap<&str, &crate::mem_profile::FnMemProfile> = mem_rep
+        .as_ref()
+        .map(|mr| {
+            mr.functions
+                .iter()
+                .map(|fm| (fm.fn_name.as_str(), fm))
+                .collect()
+        })
+        .unwrap_or_default();
+    let soa_dead_cols = mem_rep
+        .as_ref()
+        .map(|mr| mr.soa_dead_cols_eliminated)
+        .unwrap_or(0);
+
     for item in &m.items {
         match item {
-            Item::Fn(f) => collect_inlay_hints_block(&m, &lines, &f.body, lo, hi, &mut hints),
+            Item::Fn(f) => {
+                if f.span.line >= lo && f.span.line <= hi {
+                    let mut badges: Vec<String> = Vec::new();
+                    if let Some(&status) = z3_map.get(f.name.as_str()) {
+                        match status {
+                            VerifyStatus::Proven => badges.push("✓ Z3 Proven".into()),
+                            VerifyStatus::ProofFailed => badges.push("✗ Z3 Failed".into()),
+                            _ => {}
+                        }
+                    }
+                    if let Some(fm) = mem_fn_map.get(f.name.as_str()) {
+                        if fm.fn_arena_promoted || fm.loop_arenas_promoted > 0 {
+                            badges.push("⚡ Auto-Arena".into());
+                        }
+                        if soa_dead_cols > 0 && fm.alloc_sites.iter().any(|s| s.starts_with("Vec"))
+                        {
+                            badges.push(format!("⚡ Auto-SoA (-{} dead col)", soa_dead_cols));
+                        }
+                    }
+                    if !badges.is_empty() {
+                        if let Some(line_txt) = lines.get(f.span.line.saturating_sub(1)) {
+                            hints.push(format!(
+                                "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":{},\"kind\":1,\"paddingLeft\":true,\"paddingRight\":false}}",
+                                f.span.line.saturating_sub(1),
+                                line_txt.len(),
+                                esc(&format!("/* {} */", badges.join(" · ")))
+                            ));
+                        }
+                    }
+                }
+                collect_inlay_hints_block(&m, &lines, &f.body, lo, hi, &mut hints);
+            }
             Item::Impl(im) => {
                 for mf in &im.methods {
                     collect_inlay_hints_block(&m, &lines, &mf.body, lo, hi, &mut hints);

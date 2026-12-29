@@ -1278,7 +1278,7 @@ fn collect_free_vars_expr(e: &Expr, bound: &BTreeSet<String>, free: &mut BTreeSe
                         Pattern::Bind(n) | Pattern::Variant { bind: Some(n), .. } => {
                             ab.insert(n.clone());
                         }
-                        Pattern::Tuple(ps) => {
+                        Pattern::Tuple(ps) | Pattern::Or(ps) => {
                             for p in ps {
                                 add_pat_binds(p, ab);
                             }

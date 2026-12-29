@@ -868,6 +868,21 @@ void axiom_vec_clear(void* vp) {
     v->len = 0;
 }
 
+void* axiom_vec_slice(void* vp, uint64_t start, uint64_t end) {
+    AxVec* src = (AxVec*)vp;
+    if (!src || !src->data || start >= src->len || start >= end) {
+        return axiom_vec_new();
+    }
+    uint64_t hi = end > src->len ? src->len : end;
+    uint64_t count = hi - start;
+    AxVec* out = (AxVec*)axiom_vec_with_capacity(count);
+    if (out && out->data && count > 0) {
+        memcpy(out->data, src->data + start, count * sizeof(uint64_t));
+        out->len = count;
+    }
+    return out;
+}
+
 uint64_t axiom_vec_contains(void* vp, uint64_t needle) {
     AxVec* v = (AxVec*)vp;
     if (!v || !v->data) return 0;
@@ -1569,6 +1584,14 @@ int8_t axiom_map_remove(void* mp, uint64_t key) {
     }
 }
 
+void axiom_map_clear(void* mp) {
+    AxMap* m = (AxMap*)mp;
+    if (!m || m->cap == 0) return;
+    memset(m->ctrl, AX_CTRL_EMPTY, (size_t)(m->cap + 16));
+    m->len = 0;
+    m->growth_left = (m->cap * 7) / 8;
+}
+
 static int g_axiom_argc = 0;
 static char** g_axiom_argv = NULL;
 
@@ -1596,6 +1619,16 @@ uint64_t axiom_io_argc(void) {
 const char* axiom_io_arg(uint64_t idx) {
     if (g_axiom_argv == NULL || idx >= (uint64_t)g_axiom_argc) return "";
     return g_axiom_argv[idx];
+}
+
+const char* axiom_io_env(const char* name) {
+    if (!name) return "";
+    const char* v = getenv(name);
+    return v ? v : "";
+}
+
+void axiom_io_exit(uint64_t code) {
+    exit((int)code);
 }
 
 // O(1) cached strlen for immutable Axiom source/snapshot strings (eliminates O(N^2) byte scanning!)
@@ -2571,6 +2604,21 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
         if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
         pos = (pos + step + 16) & mask;
     }
+}
+
+void axiom_smap_clear(void* mp) {
+    AxStrMap* m = (AxStrMap*)mp;
+    if (!m || m->cap == 0) return;
+    for (uint64_t i = 0; i < m->cap; i++) {
+        if ((m->ctrl[i] & 0x80u) == 0 && m->keys[i]) {
+            if (!m->is_arena) free(m->keys[i]);
+            m->keys[i] = NULL;
+            m->vals[i] = 0;
+        }
+    }
+    memset(m->ctrl, AX_CTRL_EMPTY, (size_t)(m->cap + 16));
+    m->len = 0;
+    m->growth_left = (m->cap * 7) / 8;
 }
 
 #include <sched.h>

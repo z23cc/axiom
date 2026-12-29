@@ -50,6 +50,43 @@ impl Checker {
                 .unwrap_or(TypeExpr::U64);
             match sub {
                 Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) => {}
+                Pattern::Range {
+                    start,
+                    end,
+                    inclusive,
+                } => {
+                    let resolved = self.resolve_alias(&fty);
+                    if !matches!(resolved, TypeExpr::U64 | TypeExpr::I64) {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            span,
+                            format!(
+                                "range pattern cannot match tuple element of type {}",
+                                fty.display()
+                            ),
+                            vec![],
+                        );
+                    } else if (*inclusive && start > end) || (!*inclusive && start >= end) {
+                        self.error(
+                            "EMPTY_RANGE_PATTERN",
+                            &f.name,
+                            span,
+                            format!(
+                                "empty range pattern {}..{}{}",
+                                start,
+                                if *inclusive { "=" } else { "" },
+                                end
+                            ),
+                            vec![],
+                        );
+                    }
+                }
+                Pattern::Or(alts) => {
+                    for alt in alts {
+                        self.check_sub_pattern(alt, &fty, arm_env, f, span);
+                    }
+                }
                 Pattern::Str(_) => {
                     if !matches!(self.resolve_alias(&fty), TypeExpr::Str) {
                         self.error(
@@ -87,6 +124,89 @@ impl Checker {
                 }
                 Pattern::Variant { bind: None, .. } => {}
             }
+        }
+    }
+
+    fn check_sub_pattern(
+        &mut self,
+        pat: &Pattern,
+        fty: &TypeExpr,
+        arm_env: &mut BTreeMap<String, VarInfo>,
+        f: &FnDef,
+        span: Span,
+    ) {
+        match pat {
+            Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) => {}
+            Pattern::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let resolved = self.resolve_alias(fty);
+                if !matches!(resolved, TypeExpr::U64 | TypeExpr::I64) {
+                    self.error(
+                        "TYPE_MISMATCH",
+                        &f.name,
+                        span,
+                        format!("range pattern cannot match value of type {}", fty.display()),
+                        vec![],
+                    );
+                } else if (*inclusive && start > end) || (!*inclusive && start >= end) {
+                    self.error(
+                        "EMPTY_RANGE_PATTERN",
+                        &f.name,
+                        span,
+                        format!(
+                            "empty range pattern {}..{}{}",
+                            start,
+                            if *inclusive { "=" } else { "" },
+                            end
+                        ),
+                        vec![],
+                    );
+                }
+            }
+            Pattern::Str(_) => {
+                if !matches!(self.resolve_alias(fty), TypeExpr::Str) {
+                    self.error(
+                        "TYPE_MISMATCH",
+                        &f.name,
+                        span,
+                        format!(
+                            "string pattern cannot match value of type {}",
+                            fty.display()
+                        ),
+                        vec![],
+                    );
+                }
+            }
+            Pattern::Bind(bname) => {
+                let owned = !self.is_owned_heap_handle_ty(fty);
+                let vi = self.new_var(fty.clone(), false, false, owned);
+                self.bind(arm_env, bname, vi, f, span);
+            }
+            Pattern::Tuple(nested) => {
+                self.bind_tuple_pattern(nested, fty, arm_env, f, span);
+            }
+            Pattern::Or(alts) => {
+                for alt in alts {
+                    self.check_sub_pattern(alt, fty, arm_env, f, span);
+                }
+            }
+            Pattern::Variant {
+                typestate,
+                variant,
+                bind: Some(bname),
+            } => {
+                let vi = self.new_var(
+                    TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                    false,
+                    false,
+                    true,
+                );
+                self.bind(arm_env, bname, vi, f, span);
+            }
+            Pattern::Variant { bind: None, .. } => {}
         }
     }
 
@@ -161,11 +281,65 @@ impl Checker {
                         );
                     }
                 }
+                Pattern::Range {
+                    start,
+                    end,
+                    inclusive,
+                } => {
+                    let resolved = self.resolve_alias(&sty);
+                    if !matches!(resolved, TypeExpr::U64 | TypeExpr::I64) {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            arm.span,
+                            format!(
+                                "range pattern cannot match scrutinee of type {}",
+                                sty.display()
+                            ),
+                            vec![],
+                        );
+                    } else if (*inclusive && start > end) || (!*inclusive && start >= end) {
+                        self.error(
+                            "EMPTY_RANGE_PATTERN",
+                            &f.name,
+                            arm.span,
+                            format!(
+                                "empty range pattern {}..{}{}",
+                                start,
+                                if *inclusive { "=" } else { "" },
+                                end
+                            ),
+                            vec![],
+                        );
+                    }
+                }
+                Pattern::Or(alts) => {
+                    fn or_is_irrefutable(p: &Pattern) -> bool {
+                        match p {
+                            Pattern::Wildcard | Pattern::Bind(_) => true,
+                            Pattern::Tuple(ps) => ps.iter().all(or_is_irrefutable),
+                            Pattern::Or(ps) => ps.iter().any(or_is_irrefutable),
+                            _ => false,
+                        }
+                    }
+                    if arm.guard.is_none() && alts.iter().any(or_is_irrefutable) {
+                        has_wildcard = true;
+                    }
+                    for alt in alts {
+                        if let Pattern::Variant { variant, .. } = alt {
+                            if arm.guard.is_none() {
+                                covered_variants.insert(variant.clone());
+                            }
+                        }
+                        self.check_sub_pattern(alt, &sty, &mut arm_env, f, arm.span);
+                    }
+                }
                 Pattern::Tuple(pats) => {
                     fn pattern_is_irrefutable(p: &Pattern) -> bool {
                         match p {
                             Pattern::Wildcard | Pattern::Bind(_) => true,
                             Pattern::Tuple(ps) => ps.iter().all(pattern_is_irrefutable),
+                            Pattern::Or(ps) => ps.iter().any(pattern_is_irrefutable),
                             _ => false,
                         }
                     }
@@ -498,6 +672,136 @@ impl Checker {
         for (arg, param) in args.iter().zip(params_slice.iter()) {
             if param.ty == TypeExpr::Named("HttpHandler".into()) {
                 self.check_http_handler_arg(arg, f, env);
+                continue;
+            }
+            if let Some((fparams, fret)) = param.ty.parse_fn_type() {
+                match &arg.expr {
+                    Expr::Closure {
+                        params,
+                        body,
+                        span: cspan,
+                    } => {
+                        if params.len() != fparams.len() {
+                            self.error(
+                                "ARG_COUNT_MISMATCH",
+                                &f.name,
+                                *cspan,
+                                format!(
+                                    "closure passed to '{}' expects {} parameter(s), found {}",
+                                    call_name,
+                                    fparams.len(),
+                                    params.len()
+                                ),
+                                vec![],
+                            );
+                        }
+                        let mut cenv = env.clone();
+                        for (pn, pty) in params.iter().zip(fparams.iter()) {
+                            let vi = self.new_var(pty.clone(), false, false, false);
+                            self.bind(&mut cenv, pn, vi, f, *cspan);
+                        }
+                        let bty = self.check_expr(
+                            body,
+                            f,
+                            active_tier,
+                            &mut cenv,
+                            Some(&fret),
+                            in_contract,
+                        );
+                        if !self.type_assignable(&bty, &fret) {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                *cspan,
+                                format!(
+                                    "closure passed to '{}' must return {}, found {}",
+                                    call_name,
+                                    fret.display(),
+                                    bty.display()
+                                ),
+                                vec![],
+                            );
+                        }
+                    }
+                    Expr::Var(vn, vspan) => {
+                        if let Some(vinfo) = env.get(vn).cloned() {
+                            if let Some((vp, vr)) = vinfo.ty.parse_fn_type() {
+                                if vp.len() != fparams.len() || !self.type_assignable(&vr, &fret) {
+                                    self.error(
+                                        "TYPE_MISMATCH",
+                                        &f.name,
+                                        *vspan,
+                                        format!(
+                                            "function value '{}' has type {}, expected {}",
+                                            vn,
+                                            vinfo.ty.display(),
+                                            param.ty.display()
+                                        ),
+                                        vec![],
+                                    );
+                                }
+                            } else if !matches!(&vinfo.ty, TypeExpr::Named(n) if n.starts_with("__Closure<"))
+                            {
+                                self.error(
+                                    "TYPE_MISMATCH",
+                                    &f.name,
+                                    *vspan,
+                                    format!(
+                                        "expected function argument of type {}, found {}",
+                                        param.ty.display(),
+                                        vinfo.ty.display()
+                                    ),
+                                    vec![],
+                                );
+                            }
+                        } else if let Some(fn_arg) = self.fns.get(vn).cloned() {
+                            if fn_arg.params.len() != fparams.len()
+                                || !self.type_assignable(&fn_arg.ret_ty, &fret)
+                            {
+                                self.error(
+                                    "TYPE_MISMATCH",
+                                    &f.name,
+                                    *vspan,
+                                    format!(
+                                        "function '{}' has signature ({}) -> {}, expected {}",
+                                        vn,
+                                        fn_arg
+                                            .params
+                                            .iter()
+                                            .map(|p| p.ty.display())
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                        fn_arg.ret_ty.display(),
+                                        param.ty.display()
+                                    ),
+                                    vec![],
+                                );
+                            }
+                        } else {
+                            self.error(
+                                "UNKNOWN_VAR",
+                                &f.name,
+                                *vspan,
+                                format!("undefined function or closure '{}'", vn),
+                                vec![],
+                            );
+                        }
+                    }
+                    _ => {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            arg.span,
+                            format!(
+                                "parameter '{}' of '{}' expects a closure or function of type {}",
+                                param.name,
+                                call_name,
+                                param.ty.display()
+                            ),
+                            vec![],
+                        );
+                    }
+                }
                 continue;
             }
             if param.mode == ParamMode::Mut && arg.mode != ParamMode::Mut {

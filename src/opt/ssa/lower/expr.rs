@@ -3,6 +3,242 @@
 use super::*;
 
 impl<'m, 'c> FullLowerCtx<'m, 'c> {
+    fn lower_single_pattern_test(
+        &mut self,
+        pat: &Pattern,
+        val: ValueId,
+        val_ty: &TypeExpr,
+        fail_bb: BlockId,
+        span: Span,
+        arm_env: &mut BTreeMap<String, VarSlot>,
+    ) -> Result<(), String> {
+        match pat {
+            Pattern::Wildcard => Ok(()),
+            Pattern::Bind(bname) => {
+                let bslot = self.emit_alloca(val_ty, span);
+                self.emit_store(bslot, val, span);
+                arm_env.insert(
+                    bname.clone(),
+                    VarSlot {
+                        ptr: bslot,
+                        ty: val_ty.clone(),
+                    },
+                );
+                Ok(())
+            }
+            Pattern::Int(n) => {
+                let cmp_ty = if *val_ty == TypeExpr::I64 {
+                    TypeExpr::I64
+                } else {
+                    TypeExpr::U64
+                };
+                let lhs = if *val_ty == cmp_ty {
+                    val
+                } else {
+                    self.coerce(val, &cmp_ty, span)
+                };
+                let c_lit = self.emit_ty(cmp_ty, SsaOp::ConstInt(*n), span);
+                let cmp = self.emit_ty(
+                    TypeExpr::Bool,
+                    SsaOp::BinOp {
+                        op: BinOp::Eq,
+                        lhs,
+                        rhs: c_lit,
+                    },
+                    span,
+                );
+                let cont_bb = self.new_block("pat_ok");
+                self.set_term(
+                    self.cur_bb,
+                    Terminator::Branch {
+                        cond: cmp,
+                        then_bb: cont_bb,
+                        else_bb: fail_bb,
+                    },
+                );
+                self.cur_bb = cont_bb;
+                Ok(())
+            }
+            Pattern::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let cmp_ty = if *val_ty == TypeExpr::I64 {
+                    TypeExpr::I64
+                } else {
+                    TypeExpr::U64
+                };
+                let lhs = if *val_ty == cmp_ty {
+                    val
+                } else {
+                    self.coerce(val, &cmp_ty, span)
+                };
+                let c_lo = self.emit_ty(cmp_ty.clone(), SsaOp::ConstInt(*start), span);
+                let ge_lo = self.emit_ty(
+                    TypeExpr::Bool,
+                    SsaOp::BinOp {
+                        op: BinOp::Ge,
+                        lhs,
+                        rhs: c_lo,
+                    },
+                    span,
+                );
+                let chk_hi_bb = self.new_block("pat_rng_hi");
+                self.set_term(
+                    self.cur_bb,
+                    Terminator::Branch {
+                        cond: ge_lo,
+                        then_bb: chk_hi_bb,
+                        else_bb: fail_bb,
+                    },
+                );
+                self.cur_bb = chk_hi_bb;
+                let c_hi = self.emit_ty(cmp_ty, SsaOp::ConstInt(*end), span);
+                let hi_op = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                let cmp_hi = self.emit_ty(
+                    TypeExpr::Bool,
+                    SsaOp::BinOp {
+                        op: hi_op,
+                        lhs,
+                        rhs: c_hi,
+                    },
+                    span,
+                );
+                let cont_bb = self.new_block("pat_ok");
+                self.set_term(
+                    self.cur_bb,
+                    Terminator::Branch {
+                        cond: cmp_hi,
+                        then_bb: cont_bb,
+                        else_bb: fail_bb,
+                    },
+                );
+                self.cur_bb = cont_bb;
+                Ok(())
+            }
+            Pattern::Bool(b) => {
+                let b_u64 = self.coerce(val, &TypeExpr::U64, span);
+                let c_lit =
+                    self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(if *b { 1 } else { 0 }), span);
+                let cmp = self.emit_ty(
+                    TypeExpr::Bool,
+                    SsaOp::BinOp {
+                        op: BinOp::Eq,
+                        lhs: b_u64,
+                        rhs: c_lit,
+                    },
+                    span,
+                );
+                let cont_bb = self.new_block("pat_ok");
+                self.set_term(
+                    self.cur_bb,
+                    Terminator::Branch {
+                        cond: cmp,
+                        then_bb: cont_bb,
+                        else_bb: fail_bb,
+                    },
+                );
+                self.cur_bb = cont_bb;
+                Ok(())
+            }
+            Pattern::Str(lit) => {
+                let c_str = self.emit_ty(TypeExpr::Str, SsaOp::ConstStr(lit.clone()), span);
+                let cmp = self.emit_rt_bool_i64("axiom_str_eq", &[val, c_str], span);
+                let cont_bb = self.new_block("pat_ok");
+                self.set_term(
+                    self.cur_bb,
+                    Terminator::Branch {
+                        cond: cmp,
+                        then_bb: cont_bb,
+                        else_bb: fail_bb,
+                    },
+                );
+                self.cur_bb = cont_bb;
+                Ok(())
+            }
+            Pattern::Tuple(nested) => {
+                self.lower_tuple_pattern_tests(nested, val, val_ty, fail_bb, span, arm_env)
+            }
+            Pattern::Or(alts) => {
+                let ok_bb = self.new_block("pat_or_ok");
+                for (ai, alt) in alts.iter().enumerate() {
+                    let is_last = ai + 1 == alts.len();
+                    let next_try = if is_last {
+                        fail_bb
+                    } else {
+                        self.new_block("pat_or_next")
+                    };
+                    let mut alt_env = arm_env.clone();
+                    self.lower_single_pattern_test(alt, val, val_ty, next_try, span, &mut alt_env)?;
+                    self.set_term(self.cur_bb, Terminator::Jump(ok_bb));
+                    if !is_last {
+                        self.cur_bb = next_try;
+                    }
+                }
+                self.cur_bb = ok_bb;
+                Ok(())
+            }
+            Pattern::Variant {
+                typestate,
+                variant,
+                bind,
+            } => {
+                let ts = *self
+                    .module
+                    .typestates
+                    .get(typestate.as_str())
+                    .ok_or_else(|| format!("ssa lower: unknown enum {typestate}"))?;
+                let vidx = ts
+                    .variants
+                    .iter()
+                    .position(|v| &v.name == variant)
+                    .ok_or_else(|| format!("ssa lower: unknown variant {typestate}.{variant}"))?;
+                let tag = self.emit_ty(
+                    TypeExpr::U64,
+                    SsaOp::VariantTag {
+                        base: val,
+                        typestate: typestate.clone(),
+                    },
+                    span,
+                );
+                let c_lit = self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(vidx as i128), span);
+                let cmp = self.emit_ty(
+                    TypeExpr::Bool,
+                    SsaOp::BinOp {
+                        op: BinOp::Eq,
+                        lhs: tag,
+                        rhs: c_lit,
+                    },
+                    span,
+                );
+                let cont_bb = self.new_block("pat_ok");
+                self.set_term(
+                    self.cur_bb,
+                    Terminator::Branch {
+                        cond: cmp,
+                        then_bb: cont_bb,
+                        else_bb: fail_bb,
+                    },
+                );
+                self.cur_bb = cont_bb;
+                if let Some(bname) = bind {
+                    let bty = TypeExpr::Typestate(typestate.clone(), variant.clone());
+                    let bslot = self.emit_alloca(&bty, span);
+                    self.emit_store(bslot, val, span);
+                    arm_env.insert(
+                        bname.clone(),
+                        VarSlot {
+                            ptr: bslot,
+                            ty: bty,
+                        },
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn lower_tuple_pattern_tests(
         &mut self,
         pats: &[Pattern],
@@ -41,146 +277,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 },
                 span,
             );
-            match sub {
-                Pattern::Wildcard => {}
-                Pattern::Bind(bname) => {
-                    let bslot = self.emit_alloca(&fty, span);
-                    self.emit_store(bslot, fval, span);
-                    arm_env.insert(
-                        bname.clone(),
-                        VarSlot {
-                            ptr: bslot,
-                            ty: fty,
-                        },
-                    );
-                }
-                Pattern::Int(n) => {
-                    let cmp_ty = if fty == TypeExpr::I64 {
-                        TypeExpr::I64
-                    } else {
-                        TypeExpr::U64
-                    };
-                    let c_lit = self.emit_ty(cmp_ty, SsaOp::ConstInt(*n), span);
-                    let cmp = self.emit_ty(
-                        TypeExpr::Bool,
-                        SsaOp::BinOp {
-                            op: BinOp::Eq,
-                            lhs: fval,
-                            rhs: c_lit,
-                        },
-                        span,
-                    );
-                    let cont_bb = self.new_block("tup_pat_ok");
-                    self.set_term(
-                        self.cur_bb,
-                        Terminator::Branch {
-                            cond: cmp,
-                            then_bb: cont_bb,
-                            else_bb: fail_bb,
-                        },
-                    );
-                    self.cur_bb = cont_bb;
-                }
-                Pattern::Bool(b) => {
-                    let b_u64 = self.coerce(fval, &TypeExpr::U64, span);
-                    let c_lit =
-                        self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(if *b { 1 } else { 0 }), span);
-                    let cmp = self.emit_ty(
-                        TypeExpr::Bool,
-                        SsaOp::BinOp {
-                            op: BinOp::Eq,
-                            lhs: b_u64,
-                            rhs: c_lit,
-                        },
-                        span,
-                    );
-                    let cont_bb = self.new_block("tup_pat_ok");
-                    self.set_term(
-                        self.cur_bb,
-                        Terminator::Branch {
-                            cond: cmp,
-                            then_bb: cont_bb,
-                            else_bb: fail_bb,
-                        },
-                    );
-                    self.cur_bb = cont_bb;
-                }
-                Pattern::Str(lit) => {
-                    let c_str = self.emit_ty(TypeExpr::Str, SsaOp::ConstStr(lit.clone()), span);
-                    let cmp = self.emit_rt_bool_i64("axiom_str_eq", &[fval, c_str], span);
-                    let cont_bb = self.new_block("tup_pat_ok");
-                    self.set_term(
-                        self.cur_bb,
-                        Terminator::Branch {
-                            cond: cmp,
-                            then_bb: cont_bb,
-                            else_bb: fail_bb,
-                        },
-                    );
-                    self.cur_bb = cont_bb;
-                }
-                Pattern::Tuple(nested) => {
-                    self.lower_tuple_pattern_tests(nested, fval, &fty, fail_bb, span, arm_env)?;
-                }
-                Pattern::Variant {
-                    typestate,
-                    variant,
-                    bind,
-                } => {
-                    let ts = *self
-                        .module
-                        .typestates
-                        .get(typestate.as_str())
-                        .ok_or_else(|| format!("ssa lower: unknown enum {typestate}"))?;
-                    let vidx = ts
-                        .variants
-                        .iter()
-                        .position(|v| &v.name == variant)
-                        .ok_or_else(|| {
-                            format!("ssa lower: unknown variant {typestate}.{variant}")
-                        })?;
-                    let tag = self.emit_ty(
-                        TypeExpr::U64,
-                        SsaOp::VariantTag {
-                            base: fval,
-                            typestate: typestate.clone(),
-                        },
-                        span,
-                    );
-                    let c_lit = self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(vidx as i128), span);
-                    let cmp = self.emit_ty(
-                        TypeExpr::Bool,
-                        SsaOp::BinOp {
-                            op: BinOp::Eq,
-                            lhs: tag,
-                            rhs: c_lit,
-                        },
-                        span,
-                    );
-                    let cont_bb = self.new_block("tup_pat_ok");
-                    self.set_term(
-                        self.cur_bb,
-                        Terminator::Branch {
-                            cond: cmp,
-                            then_bb: cont_bb,
-                            else_bb: fail_bb,
-                        },
-                    );
-                    self.cur_bb = cont_bb;
-                    if let Some(bname) = bind {
-                        let bty = TypeExpr::Typestate(typestate.clone(), variant.clone());
-                        let bslot = self.emit_alloca(&bty, span);
-                        self.emit_store(bslot, fval, span);
-                        arm_env.insert(
-                            bname.clone(),
-                            VarSlot {
-                                ptr: bslot,
-                                ty: bty,
-                            },
-                        );
-                    }
-                }
-            }
+            self.lower_single_pattern_test(sub, fval, &fty, fail_bb, span, arm_env)?;
         }
         Ok(())
     }
@@ -804,6 +901,18 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                     else_bb: next_bb,
                                 },
                             );
+                            self.cur_bb = body_bb;
+                        }
+                        Pattern::Range { .. } | Pattern::Or(_) => {
+                            self.lower_single_pattern_test(
+                                &arm.pattern,
+                                sv,
+                                &sv_ty,
+                                next_bb,
+                                arm.span,
+                                &mut arm_env,
+                            )?;
+                            self.set_term(self.cur_bb, Terminator::Jump(body_bb));
                             self.cur_bb = body_bb;
                         }
                         Pattern::Tuple(pats) => {

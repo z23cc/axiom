@@ -366,7 +366,33 @@ impl<'a> Interpreter<'a> {
                 }
                 (Pattern::Bool(b), Value::Bool(vb)) => b == vb,
                 (Pattern::Int(n), _) => val.as_i128() == Some(*n),
+                (
+                    Pattern::Range {
+                        start,
+                        end,
+                        inclusive,
+                    },
+                    _,
+                ) => val.as_i128().is_some_and(|n| {
+                    if *inclusive {
+                        n >= *start && n <= *end
+                    } else {
+                        n >= *start && n < *end
+                    }
+                }),
                 (Pattern::Str(s), Value::Str(vs)) => s == vs,
+                (Pattern::Or(alts), _) => {
+                    for alt in alts {
+                        let snap_env = arm_env.clone();
+                        let snap_len = bound_names.len();
+                        if match_pattern(alt, val, arm_env, bound_names) {
+                            return true;
+                        }
+                        *arm_env = snap_env;
+                        bound_names.truncate(snap_len);
+                    }
+                    false
+                }
                 (Pattern::Tuple(pats), Value::Struct(_, fields)) if pats.len() == fields.len() => {
                     for (i, sub) in pats.iter().enumerate() {
                         let Some(fv) = fields.get(&format!("_{i}")) else {
@@ -632,6 +658,9 @@ impl<'a> Interpreter<'a> {
         old_env: Option<&BTreeMap<String, Value>>,
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
+        if let Some(Value::FnRef(target_name)) = env.get(callee).cloned() {
+            return self.eval_call(&target_name, args, env, old_env, old_tables);
+        }
         if let Some(Value::ClosureVal(cparams, cbody, captured)) = env.get(callee).cloned() {
             let mut eval_args = Vec::with_capacity(args.len());
             for a in args {

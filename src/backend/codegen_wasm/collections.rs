@@ -17,6 +17,7 @@ pub(super) enum RtHelper {
     VecSortF64,
     VecSortStr,
     VecReverse,
+    VecSlice,
     VecContains,
     VecContainsF64,
     VecContainsStr,
@@ -30,6 +31,10 @@ pub(super) enum RtHelper {
     WasiClockNs,
     WasiClockMs,
     WasiRandU64,
+    WasiEnv,
+    WasiExit,
+    WasiFsRead,
+    WasiFsWrite,
     StrAlloc,
     StrPtr,
     StrByteLen,
@@ -58,6 +63,7 @@ pub(super) enum RtHelper {
     MapGet,
     MapHas,
     MapRemove,
+    MapClear,
     MapKeys,
     MapValues,
     SMapSet,
@@ -74,7 +80,9 @@ impl RtHelper {
             RtHelper::VecSort
             | RtHelper::VecSortF64
             | RtHelper::VecSortStr
-            | RtHelper::VecReverse => (vec![VAL_I64], vec![]),
+            | RtHelper::VecReverse
+            | RtHelper::MapClear => (vec![VAL_I64], vec![]),
+            RtHelper::VecSlice => (vec![VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64]),
             RtHelper::VecContains | RtHelper::VecContainsF64 | RtHelper::VecContainsStr => {
                 (vec![VAL_I64, VAL_I64], vec![VAL_I64])
             }
@@ -87,7 +95,11 @@ impl RtHelper {
             | RtHelper::WasiClockNs
             | RtHelper::WasiClockMs
             | RtHelper::WasiRandU64 => (vec![], vec![VAL_I64]),
-            RtHelper::WasiArg => (vec![VAL_I64], vec![VAL_I64]),
+            RtHelper::WasiArg | RtHelper::WasiEnv | RtHelper::WasiFsRead => {
+                (vec![VAL_I64], vec![VAL_I64])
+            }
+            RtHelper::WasiExit => (vec![VAL_I64], vec![]),
+            RtHelper::WasiFsWrite => (vec![VAL_I64, VAL_I64], vec![VAL_I64]),
             RtHelper::StrAlloc => (vec![VAL_I32], vec![VAL_I64]),
             RtHelper::StrPtr | RtHelper::StrByteLen => (vec![VAL_I64], vec![VAL_I32]),
             RtHelper::StrEqI32 | RtHelper::StrGtI32 => (vec![VAL_I64, VAL_I64], vec![VAL_I32]),
@@ -148,6 +160,7 @@ impl WasmRtHelpers {
                 mem_pool.uses_heap = true;
             }
             RtHelper::VecPush
+            | RtHelper::VecSlice
             | RtHelper::StrAlloc
             | RtHelper::StrTrim
             | RtHelper::StrReplace
@@ -192,10 +205,17 @@ impl WasmRtHelpers {
                 self.require(RtHelper::StrHashI32, mem_pool);
                 self.require(RtHelper::StrEqI32, mem_pool);
             }
-            RtHelper::WasiArg => {
+            RtHelper::WasiArg | RtHelper::WasiEnv => {
                 self.require(RtHelper::BumpAlloc, mem_pool);
                 self.require(RtHelper::StrAlloc, mem_pool);
             }
+            RtHelper::WasiFsRead => {
+                self.require(RtHelper::BumpAlloc, mem_pool);
+                self.require(RtHelper::StrAlloc, mem_pool);
+                self.require(RtHelper::StrBufWithCap, mem_pool);
+                self.require(RtHelper::StrBufReserve, mem_pool);
+            }
+            RtHelper::WasiExit | RtHelper::WasiFsWrite => {}
             RtHelper::VecSort
             | RtHelper::VecSortF64
             | RtHelper::VecReverse
@@ -221,7 +241,8 @@ impl WasmRtHelpers {
             | RtHelper::StrSliceEq
             | RtHelper::MapGet
             | RtHelper::MapHas
-            | RtHelper::MapRemove => {}
+            | RtHelper::MapRemove
+            | RtHelper::MapClear => {}
         }
         let idx = self.base_fn_idx + self.order.len() as u32;
         self.indices.insert(helper, idx);
@@ -262,6 +283,7 @@ impl WasmRtHelpers {
             RtHelper::VecSortF64 => emit_vec_sort(VecSortKind::F64, 0),
             RtHelper::VecSortStr => emit_vec_sort(VecSortKind::Str, self.idx(RtHelper::StrGtI32)),
             RtHelper::VecReverse => emit_vec_reverse(),
+            RtHelper::VecSlice => emit_vec_slice(self.idx(RtHelper::BumpAlloc)),
             RtHelper::VecContains => emit_vec_contains(false, 0),
             RtHelper::VecContainsF64 => emit_vec_contains(true, 0),
             RtHelper::VecContainsStr => emit_vec_contains_str(self.idx(RtHelper::StrEqI32)),
@@ -277,6 +299,17 @@ impl WasmRtHelpers {
             RtHelper::WasiClockNs => emit_wasi_clock_ns(),
             RtHelper::WasiClockMs => emit_wasi_clock_ms(),
             RtHelper::WasiRandU64 => emit_wasi_rand_u64(),
+            RtHelper::WasiEnv => {
+                emit_wasi_env(self.idx(RtHelper::BumpAlloc), self.idx(RtHelper::StrAlloc))
+            }
+            RtHelper::WasiExit => emit_wasi_exit(),
+            RtHelper::WasiFsRead => emit_wasi_fs_read(
+                self.idx(RtHelper::BumpAlloc),
+                self.idx(RtHelper::StrAlloc),
+                self.idx(RtHelper::StrBufWithCap),
+                self.idx(RtHelper::StrBufReserve),
+            ),
+            RtHelper::WasiFsWrite => emit_wasi_fs_write(),
             RtHelper::StrAlloc => emit_str_alloc(self.idx(RtHelper::BumpAlloc)),
             RtHelper::StrPtr => emit_str_ptr(),
             RtHelper::StrByteLen => emit_str_byte_len(),
@@ -320,6 +353,7 @@ impl WasmRtHelpers {
             RtHelper::MapGet => emit_map_lookup(false, MapLookupOp::Get, VAL_I64, 0, 0),
             RtHelper::MapHas => emit_map_lookup(false, MapLookupOp::Has, VAL_I32, 0, 0),
             RtHelper::MapRemove => emit_map_lookup(false, MapLookupOp::Remove, VAL_I32, 0, 0),
+            RtHelper::MapClear => emit_map_clear(),
             RtHelper::SMapGet => emit_map_lookup(
                 true,
                 MapLookupOp::Get,
@@ -3944,6 +3978,178 @@ fn emit_wasi_clock_ns() -> Vec<u8> {
     a.finish(&[])
 }
 
+/// `(vec: i64, start: i64, end: i64) -> new_vec (i64)`: slices `[start..end)` into a fresh AxVec.
+fn emit_vec_slice(bump_alloc_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=vec, 1=start, 2=end
+    // locals: 3=vp(i32), 4=vlen(i32), 5=s(i32), 6=e(i32), 7=cnt(i32), 8=nv(i32), 9=ndata(i32), 10=sdata(i32), 11=i(i32)
+    a.i32_const(12);
+    a.call(bump_alloc_idx);
+    a.local_set(8); // nv
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(3);
+    a.i32_eqz();
+    a.if_void();
+    a.local_get(8);
+    a.i32_const(0);
+    a.i32_store(0);
+    a.local_get(8);
+    a.i32_const(0);
+    a.i32_store(4);
+    a.local_get(8);
+    a.i32_const(0);
+    a.i32_store(8);
+    a.local_get(8);
+    a.i64_extend_i32_u();
+    a.ret();
+    a.end();
+
+    a.local_get(3);
+    a.i32_load(4);
+    a.local_set(4); // vlen
+    a.local_get(1);
+    a.local_get(4);
+    a.i64_extend_i32_u();
+    a.i64_ge_u();
+    a.local_get(1);
+    a.local_get(2);
+    a.i64_ge_u();
+    a.i32_or();
+    a.if_void();
+    a.local_get(8);
+    a.i32_const(0);
+    a.i32_store(0);
+    a.local_get(8);
+    a.i32_const(0);
+    a.i32_store(4);
+    a.local_get(8);
+    a.i32_const(0);
+    a.i32_store(8);
+    a.local_get(8);
+    a.i64_extend_i32_u();
+    a.ret();
+    a.end();
+
+    a.local_get(1);
+    a.i32_wrap_i64();
+    a.local_set(5); // s
+    a.local_get(2);
+    a.local_get(4);
+    a.i64_extend_i32_u();
+    a.i64_gt_u();
+    a.if_void();
+    a.local_get(4);
+    a.local_set(6);
+    a.else_();
+    a.local_get(2);
+    a.i32_wrap_i64();
+    a.local_set(6);
+    a.end();
+
+    a.local_get(6);
+    a.local_get(5);
+    a.i32_sub();
+    a.local_tee(7); // cnt
+    a.i32_const(3);
+    a.i32_shl();
+    a.call(bump_alloc_idx);
+    a.local_set(9); // ndata
+    a.local_get(3);
+    a.i32_load(0);
+    a.local_set(10); // sdata
+
+    a.i32_const(0);
+    a.local_set(11);
+    a.block();
+    a.loop_();
+    a.local_get(11);
+    a.local_get(7);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(9);
+    a.local_get(11);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.local_get(10);
+    a.local_get(5);
+    a.local_get(11);
+    a.i32_add();
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.i64_load(0);
+    a.i64_store(0);
+    a.local_get(11);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(11);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(8);
+    a.local_get(9);
+    a.i32_store(0);
+    a.local_get(8);
+    a.local_get(7);
+    a.i32_store(4);
+    a.local_get(8);
+    a.local_get(7);
+    a.i32_store(8);
+    a.local_get(8);
+    a.i64_extend_i32_u();
+    a.finish(&[
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
+    ])
+}
+
+/// `(map: i64) -> ()`: clears len and all entry states in a WASM linear-memory Map/SMap.
+fn emit_map_clear() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // param: 0=m; locals: 1=mp(i32), 2=entries(i32), 3=cap(i32), 4=i(i32)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.i32_eqz();
+    a.if_void();
+    a.ret();
+    a.end();
+    a.local_get(1);
+    a.i32_load(0);
+    a.local_set(2); // entries
+    a.local_get(1);
+    a.i32_load(8);
+    a.local_set(3); // cap
+    a.local_get(1);
+    a.i32_const(0);
+    a.i32_store(4); // len = 0
+    a.i32_const(0);
+    a.local_set(4);
+    a.block();
+    a.loop_();
+    a.local_get(4);
+    a.local_get(3);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(2);
+    a.local_get(4);
+    a.i32_const(24);
+    a.i32_mul();
+    a.i32_add();
+    a.i32_const(0);
+    a.i32_store(0); // state = EMPTY (0)
+    a.local_get(4);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(4);
+    a.br(0);
+    a.end();
+    a.end();
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32])
+}
+
 /// WASI preview1 (`clock_time_get` = func 3): monotonic clock milliseconds `() -> i64`.
 fn emit_wasi_clock_ms() -> Vec<u8> {
     let mut a = WasmAsm::new();
@@ -3969,4 +4175,450 @@ fn emit_wasi_rand_u64() -> Vec<u8> {
     a.i32_const(0);
     a.i64_load(0);
     a.finish(&[])
+}
+
+/// WASI preview1 (`environ_sizes_get` = func 5, `environ_get` = func 6): `(name: i64) -> str (i64)`.
+fn emit_wasi_env(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // param: 0=name(i64)
+    // locals: 1=kp(i32), 2=klen(i32), 3=cnt(i32), 4=buf_sz(i32), 5=ptrs(i32), 6=buf(i32),
+    //         7=i(i32), 8=cstr(i32), 9=j(i32), 10=ok(i32), 11=vlen(i32), 12=out_p(i32), 13=out64(i64)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.i32_eqz();
+    a.if_void();
+    a.i32_const(0);
+    a.call(str_alloc_idx);
+    a.ret();
+    a.end();
+    a.local_get(1);
+    a.i32_load(0);
+    a.local_set(2); // klen
+
+    a.i32_const(0);
+    a.i32_const(4);
+    a.call(5); // environ_sizes_get(0, 4)
+    a.drop_();
+    a.i32_const(0);
+    a.i32_load(0);
+    a.local_tee(3); // cnt
+    a.i32_eqz();
+    a.if_void();
+    a.i32_const(0);
+    a.call(str_alloc_idx);
+    a.ret();
+    a.end();
+    a.i32_const(4);
+    a.i32_load(0);
+    a.local_set(4); // buf_sz
+
+    a.local_get(3);
+    a.i32_const(2);
+    a.i32_shl();
+    a.call(bump_alloc_idx);
+    a.local_set(5); // ptrs
+    a.local_get(4);
+    a.call(bump_alloc_idx);
+    a.local_set(6); // buf
+    a.local_get(5);
+    a.local_get(6);
+    a.call(6); // environ_get(ptrs, buf)
+    a.drop_();
+
+    a.i32_const(0);
+    a.local_set(7); // i = 0
+    a.block();
+    a.loop_();
+    a.local_get(7);
+    a.local_get(3);
+    a.i32_ge_u();
+    a.br_if(1);
+
+    a.local_get(5);
+    a.local_get(7);
+    a.i32_const(2);
+    a.i32_shl();
+    a.i32_add();
+    a.i32_load(0);
+    a.local_set(8); // cstr
+
+    a.i32_const(1);
+    a.local_set(10); // ok = 1
+    a.i32_const(0);
+    a.local_set(9); // j = 0
+    a.block();
+    a.loop_();
+    a.local_get(9);
+    a.local_get(2);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(8);
+    a.local_get(9);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.local_get(1);
+    a.local_get(9);
+    a.i32_add();
+    a.i32_load8_u(4);
+    a.i32_ne();
+    a.if_void();
+    a.i32_const(0);
+    a.local_set(10);
+    a.br(2);
+    a.end();
+    a.local_get(9);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(9);
+    a.br(0);
+    a.end();
+    a.end();
+
+    // Verify cstr[klen] == '=' (61)
+    a.local_get(10);
+    a.local_get(8);
+    a.local_get(2);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.i32_const(61);
+    a.i32_eq();
+    a.i32_and();
+    a.if_void();
+    // cstr += klen + 1
+    a.local_get(8);
+    a.local_get(2);
+    a.i32_add();
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(8);
+    // vlen = strlen(cstr)
+    a.i32_const(0);
+    a.local_set(11);
+    a.block();
+    a.loop_();
+    a.local_get(8);
+    a.local_get(11);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.i32_eqz();
+    a.br_if(1);
+    a.local_get(11);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(11);
+    a.br(0);
+    a.end();
+    a.end();
+    a.local_get(11);
+    a.call(str_alloc_idx);
+    a.local_tee(13);
+    a.i32_wrap_i64();
+    a.local_set(12);
+    a.i32_const(0);
+    a.local_set(9);
+    a.block();
+    a.loop_();
+    a.local_get(9);
+    a.local_get(11);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(12);
+    a.local_get(9);
+    a.i32_add();
+    a.local_get(8);
+    a.local_get(9);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.i32_store8(4);
+    a.local_get(9);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(9);
+    a.br(0);
+    a.end();
+    a.end();
+    a.local_get(13);
+    a.ret();
+    a.end();
+
+    a.local_get(7);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(7);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.i32_const(0);
+    a.call(str_alloc_idx);
+    a.finish(&[
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
+        VAL_I32, VAL_I32, VAL_I64,
+    ])
+}
+
+/// WASI preview1 (`proc_exit` = func 7): `(code: i64) -> ()`.
+fn emit_wasi_exit() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.call(7);
+    a.finish(&[])
+}
+
+/// WASI preview1 (`path_open`=8, `fd_read`=9, `fd_close`=10): read file from preopen fd 3 -> `str`.
+fn emit_wasi_fs_read(
+    bump_alloc_idx: u32,
+    str_alloc_idx: u32,
+    strbuf_with_cap_idx: u32,
+    strbuf_reserve_idx: u32,
+) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // param: 0=path(i64)
+    // locals: 1=pp(i32), 2=plen(i32), 3=fd(i32), 4=sb(i32), 5=chunk(i32), 6=nread(i32),
+    //         7=cur_len(i32), 8=sb_data(i32), 9=i(i32)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.i32_eqz();
+    a.if_void();
+    a.i32_const(0);
+    a.call(str_alloc_idx);
+    a.ret();
+    a.end();
+    a.local_get(1);
+    a.i32_load(0);
+    a.local_set(2); // plen
+
+    // path_open(dirfd=3, dirflags=0, path=pp+4, plen, oflags=0, rights_base=0x02(FD_READ), rights_inh=0, fdflags=0, out_fd_ptr=12)
+    a.i32_const(3);
+    a.i32_const(0);
+    a.local_get(1);
+    a.i32_const(4);
+    a.i32_add();
+    a.local_get(2);
+    a.i32_const(0);
+    a.i64_const(2); // RIGHT_FD_READ
+    a.i64_const(0);
+    a.i32_const(0);
+    a.i32_const(12);
+    a.call(8);
+    a.if_void(); // errno != 0 -> ""
+    a.i32_const(0);
+    a.call(str_alloc_idx);
+    a.ret();
+    a.end();
+
+    a.i32_const(12);
+    a.i32_load(0);
+    a.local_set(3); // fd
+
+    a.i64_const(4096);
+    a.call(strbuf_with_cap_idx);
+    a.i32_wrap_i64();
+    a.local_set(4); // sb (header: [data: i32, len: i32, cap: i32]; data is Axiom str [str_len, bytes..., 0])
+
+    a.i32_const(4096);
+    a.call(bump_alloc_idx);
+    a.local_set(5); // chunk
+
+    a.block();
+    a.loop_();
+    // iovec[0] at 0..8 = { chunk, 4096 }
+    a.i32_const(0);
+    a.local_get(5);
+    a.i32_store(0);
+    a.i32_const(4);
+    a.i32_const(4096);
+    a.i32_store(0);
+    // fd_read(fd, 0, 1, 16)
+    a.local_get(3);
+    a.i32_const(0);
+    a.i32_const(1);
+    a.i32_const(16);
+    a.call(9);
+    a.br_if(1); // errno != 0 -> stop
+    a.i32_const(16);
+    a.i32_load(0);
+    a.local_tee(6); // nread
+    a.i32_eqz();
+    a.br_if(1);
+
+    // Reserve space in sb: cur_len + nread
+    a.local_get(4);
+    a.local_get(4);
+    a.i32_load(4);
+    a.local_tee(7); // cur_len
+    a.local_get(6);
+    a.i32_add();
+    a.call(strbuf_reserve_idx);
+    a.local_get(4);
+    a.i32_load(0);
+    a.local_set(8); // sb_data ([str_len, bytes...])
+
+    a.i32_const(0);
+    a.local_set(9);
+    a.block();
+    a.loop_();
+    a.local_get(9);
+    a.local_get(6);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(8);
+    a.local_get(7);
+    a.i32_add();
+    a.local_get(9);
+    a.i32_add();
+    a.local_get(5);
+    a.local_get(9);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.i32_store8(4);
+    a.local_get(9);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(9);
+    a.br(0);
+    a.end();
+    a.end();
+
+    // Update len & NUL
+    a.local_get(7);
+    a.local_get(6);
+    a.i32_add();
+    a.local_set(7);
+    a.local_get(4);
+    a.local_get(7);
+    a.i32_store(4);
+    a.local_get(8);
+    a.local_get(7);
+    a.i32_store(0);
+    a.local_get(8);
+    a.local_get(7);
+    a.i32_add();
+    a.i32_const(0);
+    a.i32_store8(4);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(3);
+    a.call(10); // fd_close(fd)
+    a.drop_();
+
+    a.local_get(4);
+    a.i32_load(0); // sb.data IS an Axiom str handle!
+    a.i64_extend_i32_u();
+    a.finish(&[
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
+    ])
+}
+
+/// WASI preview1 (`path_open`=8, `fd_write`=0, `fd_close`=10): write `content` to `path` under fd 3 -> `1/0`.
+fn emit_wasi_fs_write() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=path(i64), 1=content(i64)
+    // locals: 2=pp(i32), 3=plen(i32), 4=cp(i32), 5=clen(i32), 6=fd(i32), 7=off(i32), 8=nw(i32), 9=ok(i32)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(2);
+    a.i32_eqz();
+    a.if_void();
+    a.i64_const(0);
+    a.ret();
+    a.end();
+    a.local_get(2);
+    a.i32_load(0);
+    a.local_set(3); // plen
+
+    a.local_get(1);
+    a.i32_wrap_i64();
+    a.local_tee(4);
+    a.i32_eqz();
+    a.if_void();
+    a.i32_const(0);
+    a.local_set(5);
+    a.else_();
+    a.local_get(4);
+    a.i32_load(0);
+    a.local_set(5);
+    a.end();
+
+    // path_open(dirfd=3, dirflags=0, path=pp+4, plen, oflags=9 (CREAT|TRUNC), rights_base=0x40(FD_WRITE), rights_inh=0, fdflags=0, out_fd_ptr=12)
+    a.i32_const(3);
+    a.i32_const(0);
+    a.local_get(2);
+    a.i32_const(4);
+    a.i32_add();
+    a.local_get(3);
+    a.i32_const(9); // OFLAGS_CREAT(1) | OFLAGS_TRUNC(8)
+    a.i64_const(64); // RIGHT_FD_WRITE (1 << 6)
+    a.i64_const(0);
+    a.i32_const(0);
+    a.i32_const(12);
+    a.call(8);
+    a.if_void();
+    a.i64_const(0);
+    a.ret();
+    a.end();
+
+    a.i32_const(12);
+    a.i32_load(0);
+    a.local_set(6); // fd
+    a.i32_const(1);
+    a.local_set(9); // ok = 1
+    a.i32_const(0);
+    a.local_set(7); // off = 0
+
+    a.block();
+    a.loop_();
+    a.local_get(7);
+    a.local_get(5);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.i32_const(0);
+    a.local_get(4);
+    a.i32_const(4);
+    a.i32_add();
+    a.local_get(7);
+    a.i32_add();
+    a.i32_store(0);
+    a.i32_const(4);
+    a.local_get(5);
+    a.local_get(7);
+    a.i32_sub();
+    a.i32_store(0);
+    a.local_get(6);
+    a.i32_const(0);
+    a.i32_const(1);
+    a.i32_const(16);
+    a.call(0); // fd_write
+    a.if_void();
+    a.i32_const(0);
+    a.local_set(9);
+    a.br(2);
+    a.end();
+    a.i32_const(16);
+    a.i32_load(0);
+    a.local_tee(8);
+    a.i32_eqz();
+    a.br_if(1);
+    a.local_get(7);
+    a.local_get(8);
+    a.i32_add();
+    a.local_set(7);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(6);
+    a.call(10); // fd_close
+    a.drop_();
+
+    a.local_get(9);
+    a.i64_extend_i32_u();
+    a.finish(&[
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
+    ])
 }
