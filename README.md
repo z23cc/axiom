@@ -30,6 +30,33 @@ To inspect proof coverage, run `axiom check main.ax --json` and read each entry 
 
 `run --db` requires the interpreter and reports database initialization and write errors before printing a successful result.
 
+### Inspect contract strength
+
+```sh
+axiom check main.ax --strength --json
+axiom infer-specs main.ax --strength --json
+axiom audit-diff before.ax after.ax --strength --json
+```
+
+A proven postcondition can leave the result unconstrained. For example, `r >= 0` holds for every `u64`. The optional `contract_strength` report replaces the return value with an independent input of the declared type and checks all postconditions together under the original preconditions. During inference, individual scalar clauses proved true for an arbitrary result are discarded even without the flag.
+
+The report tests one change at a time, including a tenfold change in a positive constant divisor and replacing the body with zero, false or a matching input. For example, under `1 <= x <= 10`, both `x + 1` and `x - 1` meet `r <= 11`. A survivor needs both a Z3 witness of different behavior on a permitted input and a fresh proof of the changed body. The report distinguishes equivalent changes, rejections by postconditions, arithmetic faults and inconclusive results. A surviving change or an unrestricted result triggers `WEAK_OR_VACUOUS_ENSURES`.
+
+- `check` and `infer-specs` report warnings. The original Tier 1 results and code generation policy stay intact. `audit-diff --strength` fails on warnings in the proposed module, including pre-existing ones.
+- The analysis considers proven postconditions on read-only `u64`, `i64` and `bool` functions with simple contracts. Mutations cover scalar additions, subtractions, comparisons and boolean operators in supported straight-line and conditional code. The budget allows eight mutations per function and 64 probes per module including independent-result checks. See `truncated`, `vacuous` (null for unknown) and individual outcomes. Finding no survivor does not prove specification completeness.
+- MCP accepts `check_strength: true` on `axiom_check`, `axiom_infer_specs` and `axiom_audit_diff`. Incremental cache statistics describe the original verification. Optional probes run separately.
+
+### Observe an unfinished expression
+
+```sh
+axiom holes examples/ai_typed_holes.ax --fn checkout --inputs '[{"cart":{"subtotal":100,"discount":15}}]' --json
+axiom holes main.ax --live --json
+```
+
+By default `holes` returns static information only. Supply named input objects or use `--live` to run the module's test blocks. MCP `axiom_holes` accepts `source` with optional `fn` and `inputs`, or `live: true`. Each sample stops at the first hole and returns its location, visible values, call stack and observed branch decisions. Join the hit with `typed_holes` by function and location. A sample can also finish without reaching a hole or report a fault. Ordinary execution still stops on unfinished code.
+
+A batch accepts up to 16 samples. Each uses an independent deterministic world with a 10,000-step limit, 64 call frames and the last 64 branch decisions. Arguments support scalars and simple records. Probes reject unsupported operations such as methods, external calls, spawned tasks and arena blocks. Snapshots hide values outside the supported plain types.
+
 ### Integer behavior and proof scope
 
 For `u64` and `i64`, binary `+`, `-` and `*` check overflow. Use `+%`, `-%` and `*%` to keep the low 64 bits. Division and remainder by zero fault. Signed division truncates toward zero, with `i64::MIN / -1` returning `i64::MIN` and remainder zero. Shifts use the low six bits of the shift count. Signed right shift extends the sign bit.
@@ -51,6 +78,12 @@ Pass the complete `replay_seed` back to `axiom sim file.ax --seed <URI>` or `axi
 Run `cargo test --test backend_matrix` with Clang and Node.js installed. Each shared case has an expected value and separate tests for the interpreter, native JIT (macOS ARM64 or Linux x86_64), LLVM executable and WebAssembly in V8. For a compiler regression, add the smallest reproducing program and its expected result to [the matrix](tests/backend_matrix.rs). Use [entry tests](tests/jit_entry.rs) or [verification tests](tests/verification_policy.rs) for CLI diagnostics and rejection cases.
 
 For a release-to-release comparison, see [compiler and runtime benchmarks](bench/performance/README.md). The script checks program outputs and records cold and warm JIT times, incremental workspace checks, native build times and peak resident memory in separate columns.
+
+### SSA and allocation optimizations
+
+The SSA optimizer reuses dominating values and recognizes small associative trees of wrapping and bitwise operations. It preserves checked arithmetic order, floating-point order and potentially faulting calls. The checked unsigned SIMD reduction accumulates four independent pairs of 32-bit limbs before widening the result. Tests check carry and fault equivalence with Z3 and compare the runtime kernel to scalar results across alignment offsets and tails.
+
+Inside explicit arenas, eligible loops with local numeric vectors can reclaim scratch storage after each iteration. Aliases, early exits, external references or observed memory counters inhibit this optimization. Adjacent vector constructors followed by a fixed-count fill can reserve for several destinations and pushes, up to 8 MiB of speculative capacity per fill. See the [comparison harness](bench/performance/README.md) to measure these workloads.
 
 ## Ownership and native execution
 

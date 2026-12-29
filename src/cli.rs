@@ -26,7 +26,7 @@ USAGE:
   axiom daemon       [--socket /tmp/axiomd.sock]   (start zero-cold-start resident axiomd CSG incremental JIT daemon)
   axiom ship         <spec.ax> [-o out] [--iters 50000] [--fast] [--write] [--json] (Spec -> Synth -> Z3 -> Fuzz-Heal -> Certified Binary)
   axiom impact       <file.ax|dir> <symbol> [--json] (whole-repo semantic blast-radius, affected Z3 theorems, tests & token savings)
-  axiom check        <file.ax|dir> [--json] [--incremental]
+  axiom check        <file.ax|dir> [--strength] [--json] [--incremental]
   axiom verify-loop  <file.ax> [--iters 50000] [--write] [--json] (single-call Autonomous AI Verification Loop)
   axiom verify-bin   <binary> (--trusted-key public.bin | --integrity-only) [--json]
   axiom test         <file.ax|dir>                 (run Tier 0 + Tier 1 Z3 proofs + all `test` blocks)
@@ -34,7 +34,7 @@ USAGE:
   axiom bindgen      <header.h> [--module c_ffi] [-o out.ax] [--json]  (zero-trust C header -> Tainted extern fn bindgen)
   axiom fix          <file.ax> [--write] [--json]  (AI syntax normalize + Z3 CEGIS branched synthesis + auto-guards)
   axiom heal         <file.ax|dir> [--write] [--mem] [--json] (AI-Native 6.0 autonomous workspace heal: AutoFix + Z3 infer-specs + mem gate)
-  axiom infer-specs  <file.ax|dir> [--write] [--json] (AI-Native 6.0 bottom-up Z3-proven workspace contract inference + multi-file writeback)
+  axiom infer-specs  <file.ax|dir> [--write] [--strength] [--json] (AI-Native 6.0 bottom-up Z3-proven workspace contract inference + multi-file writeback)
   axiom migrate      <file> [--from auto|python|go|rust|blood] [--json] (translate to verified, optimized Axiom)
   axiom pkg          <dir> [--json]                (audit axiom.toml capability sandbox & CSG dependency hashes)
   axiom init         <dir> [--name <pkg>]          (scaffold an axiom.toml multi-file package with src/main.ax + tests)
@@ -54,9 +54,9 @@ USAGE:
   axiom sim         <file.ax|dir> [--seeds 300] [--seed 0x1234|sim://...] [--jit] [--json]
   axiom cluster-sim <file.ax|dir> [--nodes 3] [--seeds 150] [--drop-pct 15] [--dup-pct 20] [--seed 0x...|sim://cluster:...] [--json]
   axiom slice       <file.ax|dir> <symbol> [--budget 500] [--json]
-  axiom holes     <file.ax|dir> [--json]
+  axiom holes     <file.ax|dir> [--live | --fn NAME --inputs '[{{\"x\":8}}]'] [--json]
   axiom audit       <file.ax|dir> [--json]
-  axiom audit-diff  <old.ax> <new.ax> [--mem] [--perf] [--json] (Axiom Lock + memory/perf regression gate)
+  axiom audit-diff  <old.ax> <new.ax> [--mem] [--perf] [--strength] [--json] (Axiom Lock + memory/perf regression gate)
   axiom diff-verify <old.ax> <new.ax> [--json]
   axiom synth       <spec.ax> [--write] [--json]
   axiom fmt         <file.ax>

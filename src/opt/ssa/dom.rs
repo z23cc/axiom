@@ -359,25 +359,30 @@ impl SsaFn {
     // ========================================================================
 
     pub fn verify_ssa(&self) -> Result<(), String> {
-        let mut def_loc: HashMap<ValueId, (BlockId, usize)> = HashMap::new(); // (bb, order: 0=phi, 1+i=inst)
-        let reachable: BTreeSet<BlockId> = self.compute_rpo().into_iter().collect();
-
-        for &bid in &reachable {
+        let mut def_loc = vec![None; self.next_val];
+        let order = self.compute_rpo();
+        let mut reachable = vec![false; self.blocks.len()];
+        for &bid in &order {
+            reachable[bid] = true;
             let bb = &self.blocks[bid];
-            for phi in &bb.phis {
-                if def_loc.insert(phi.id, (bid, 0)).is_some() {
-                    return Err(format!("SSA violation: duplicate def of %v{}", phi.id));
-                }
-            }
-            for (idx, inst) in bb.insts.iter().enumerate() {
-                if def_loc.insert(inst.id, (bid, idx + 1)).is_some() {
-                    return Err(format!("SSA violation: duplicate def of %v{}", inst.id));
+            let phis = bb.phis.iter().map(|p| (p.id, 0));
+            let insts = bb
+                .insts
+                .iter()
+                .enumerate()
+                .map(|(i, inst)| (inst.id, i + 1));
+            for (id, pos) in phis.chain(insts) {
+                let Some(slot) = def_loc.get_mut(id) else {
+                    return Err(format!("SSA violation: invalid def of %v{id}"));
+                };
+                if slot.replace((bid, pos)).is_some() {
+                    return Err(format!("SSA violation: duplicate def of %v{id}"));
                 }
             }
         }
 
         let check_dom = |use_bb: BlockId, use_pos: usize, val: ValueId| -> Result<(), String> {
-            let Some(&(def_bb, def_pos)) = def_loc.get(&val) else {
+            let Some(&Some((def_bb, def_pos))) = def_loc.get(val) else {
                 return Err(format!(
                     "SSA violation in `{}` bb{}: use of undefined %v{}",
                     self.name, use_bb, val
@@ -401,11 +406,11 @@ impl SsaFn {
             Ok(())
         };
 
-        for &bid in &reachable {
+        for &bid in &order {
             let bb = &self.blocks[bid];
             for phi in &bb.phis {
                 for &(pred, v) in &phi.incoming {
-                    if !reachable.contains(&pred) {
+                    if !reachable.get(pred).copied().unwrap_or(false) {
                         continue;
                     }
                     if !bb.preds.contains(&pred) {
@@ -419,9 +424,13 @@ impl SsaFn {
                 }
             }
             for (idx, inst) in bb.insts.iter().enumerate() {
-                for op in inst.op.operands() {
-                    check_dom(bid, idx + 1, op)?;
-                }
+                let mut result = Ok(());
+                inst.op.visit_operands(|op| {
+                    if result.is_ok() {
+                        result = check_dom(bid, idx + 1, op);
+                    }
+                });
+                result?;
             }
             match bb.term {
                 Terminator::Branch { cond, .. } => check_dom(bid, usize::MAX, cond)?,
@@ -477,16 +486,12 @@ pub(super) fn remap_region_vals(r: &mut Region, map: &HashMap<ValueId, ValueId>)
     }
 }
 
-pub(super) fn collect_region_roots(
-    r: &Region,
-    live: &mut BTreeSet<ValueId>,
-    wl: &mut VecDeque<ValueId>,
-) {
+pub(super) fn collect_region_roots(r: &Region, mark: &mut impl FnMut(ValueId)) {
     match r {
         Region::Block(_) => {}
         Region::Seq(rs) => {
             for sub in rs {
-                collect_region_roots(sub, live, wl);
+                collect_region_roots(sub, mark);
             }
         }
         Region::If {
@@ -494,10 +499,10 @@ pub(super) fn collect_region_roots(
             else_region,
             ..
         } => {
-            collect_region_roots(then_region, live, wl);
-            collect_region_roots(else_region, live, wl);
+            collect_region_roots(then_region, mark);
+            collect_region_roots(else_region, mark);
         }
-        Region::While { body_region, .. } => collect_region_roots(body_region, live, wl),
+        Region::While { body_region, .. } => collect_region_roots(body_region, mark),
         Region::ForRange {
             start_val,
             end_val,
@@ -506,11 +511,9 @@ pub(super) fn collect_region_roots(
             ..
         } => {
             for &v in &[*start_val, *end_val, *iv_phi_id] {
-                if live.insert(v) {
-                    wl.push_back(v);
-                }
+                mark(v);
             }
-            collect_region_roots(body_region, live, wl);
+            collect_region_roots(body_region, mark);
         }
     }
 }

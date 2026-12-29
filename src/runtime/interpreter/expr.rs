@@ -22,10 +22,15 @@ impl<'a> Interpreter<'a> {
             Expr::BoolLit(b, _) => Ok(Value::Bool(*b)),
             Expr::StrLit(s, _) => Ok(Value::Str(s.clone())),
             Expr::UnitLit(_) => Ok(Value::Unit),
-            Expr::Hole { name, .. } => Err(RuntimeFault::RuntimeError(format!(
-                "cannot execute incomplete typed hole `?{}`",
-                name.as_deref().unwrap_or("")
-            ))),
+            Expr::Hole { name, span } => {
+                if let Some(probe) = &mut self.probe {
+                    probe.capture(self.module.module(), *span, env)?;
+                }
+                Err(RuntimeFault::RuntimeError(format!(
+                    "cannot execute incomplete typed hole `?{}`",
+                    name.as_deref().unwrap_or("")
+                )))
+            }
             Expr::Var(n, _) => env
                 .get(n)
                 .cloned()
@@ -151,6 +156,7 @@ impl<'a> Interpreter<'a> {
                 ..
             } => {
                 let c = self.eval_expr(cond, env, old_env, old_tables)?;
+                self.observe_condition(cond, c.as_bool() == Some(true));
                 let (blk, other) = if c.as_bool() == Some(true) {
                     (then_blk, else_blk)
                 } else {
@@ -169,6 +175,9 @@ impl<'a> Interpreter<'a> {
                 let res = self.eval_expr(body, env, old_env, old_tables);
                 self.handlers.pop();
                 res
+            }
+            Expr::Closure { .. } | Expr::FormatStr { .. } if self.probe.is_some() => {
+                Err(live::unsupported("closures or string interpolation"))
             }
             Expr::Closure { params, body, .. } => {
                 Ok(Value::ClosureVal(params.clone(), body.clone(), env.clone()))
@@ -427,6 +436,17 @@ impl<'a> Interpreter<'a> {
             let mut arm_env = env.clone();
             let mut bound_names: Vec<String> = Vec::new();
             let matched = match_pattern(&arm.pattern, &sv, &mut arm_env, &mut bound_names);
+            if let Some(probe) = &mut self.probe {
+                probe.decision(
+                    scrutinee.span(),
+                    format!(
+                        "{} matches {}",
+                        fmt::format_expr(scrutinee),
+                        fmt::format_pattern(&arm.pattern)
+                    ),
+                    matched,
+                );
+            }
             if matched {
                 let sync_outer = |env: &mut BTreeMap<String, Value>,
                                   arm_env: &BTreeMap<String, Value>,
@@ -442,7 +462,9 @@ impl<'a> Interpreter<'a> {
                 if let Some(ref g) = arm.guard {
                     let gv = self.eval_expr(g, &mut arm_env, old_env, old_tables);
                     sync_outer(env, &arm_env, &bound_names);
-                    if gv?.as_bool() != Some(true) {
+                    let taken = gv?.as_bool() == Some(true);
+                    self.observe_condition(g, taken);
+                    if !taken {
                         continue;
                     }
                 }
@@ -551,6 +573,7 @@ impl<'a> Interpreter<'a> {
     ) -> Result<Value, RuntimeFault> {
         if op == BinOp::And {
             let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+            self.observe_condition(lhs, l.as_bool() == Some(true));
             if l.as_bool() == Some(false) {
                 return Ok(Value::Bool(false));
             }
@@ -558,6 +581,7 @@ impl<'a> Interpreter<'a> {
         }
         if op == BinOp::Or {
             let l = self.eval_expr(lhs, env, old_env, old_tables)?;
+            self.observe_condition(lhs, l.as_bool() == Some(true));
             if l.as_bool() == Some(true) {
                 return Ok(Value::Bool(true));
             }
@@ -659,6 +683,9 @@ impl<'a> Interpreter<'a> {
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
         if let Some(Value::FnRef(target_name)) = env.get(callee).cloned() {
+            if self.probe.is_some() {
+                return Err(live::unsupported("indirect calls"));
+            }
             return self.eval_call(&target_name, args, env, old_env, old_tables);
         }
         if let Some(Value::ClosureVal(cparams, cbody, captured)) = env.get(callee).cloned() {
@@ -709,6 +736,9 @@ impl<'a> Interpreter<'a> {
             .filter(|ef| ef.trusted_stdlib || !self.fns.contains_key(callee))
             .map(|ef| ef.ret_ty.clone());
         if let Some(ret_ty) = extern_ret_ty {
+            if self.probe.is_some() {
+                return Err(live::unsupported("extern calls"));
+            }
             if let Some(res) = crate::stdlib::call_extern_runtime(
                 callee,
                 &evaluated,

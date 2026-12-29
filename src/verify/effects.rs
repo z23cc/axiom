@@ -379,6 +379,11 @@ impl CallGraph {
         graph
     }
 
+    pub(crate) fn calls_method(&self, name: &str) -> bool {
+        let method = format!("method:{name}");
+        self.edges.values().any(|callees| callees.contains(&method))
+    }
+
     pub(super) fn fn_can_reach(&self, from_fn: &str, target_fn: &str) -> bool {
         self.can_reach(&format!("fn:{from_fn}"), &format!("fn:{target_fn}"))
     }

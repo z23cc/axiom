@@ -10,9 +10,8 @@
 //!      `Phi` placement and dominator-tree variable renaming.
 //!   4. **SCCP (Sparse Conditional Constant Propagation — Wegman & Zadeck)**: folds constants
 //!      through `Phi` nodes and conditional branches, pruning dead branches & unreachable blocks.
-//!   5. **GVN (Dominator-Scoped Global Value Numbering / Cross-Block CSE)**: normalizes
-//!      commutative binary ops (`a + b == b + a`), applies algebraic identities, and eliminates
-//!      redundant computations across dominated blocks.
+//!   5. **GVN**: interns pure expressions and bounded associative alternatives in dominance
+//!      order, folding identities and reusing available values without moving computations.
 //!   6. **LICM (Natural Loop Detection & Loop-Invariant Code Motion)**: detects dominator
 //!      back-edges and hoists pure loop-invariant computations into loop preheaders.
 //!   7. **SSA Induction-Variable Bounds-Check Elimination**: proves `0 <= iv < vec.len()` on
@@ -27,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 mod cfg_build;
 mod desugar;
 mod dom;
+mod gvn;
 mod inline;
 mod lower;
 mod normalize;
@@ -447,35 +447,58 @@ impl SsaOp {
     }
 
     pub fn operands(&self) -> Vec<ValueId> {
+        let mut out = Vec::new();
+        self.visit_operands(|v| out.push(v));
+        out
+    }
+
+    /// Walk uses in evaluation order without allocating an operand list.
+    fn visit_operands(&self, mut use_val: impl FnMut(ValueId)) {
         match self {
             SsaOp::Copy(v)
             | SsaOp::UnaryOp { val: v, .. }
             | SsaOp::StoreVar(_, v)
-            | SsaOp::Crc32Byte { val: v } => vec![*v],
-            SsaOp::BinOp { lhs, rhs, .. } => vec![*lhs, *rhs],
+            | SsaOp::Crc32Byte { val: v } => use_val(*v),
+            SsaOp::BinOp { lhs, rhs, .. } => {
+                use_val(*lhs);
+                use_val(*rhs);
+            }
             SsaOp::Select {
                 cond,
                 then_val,
                 else_val,
-            } => vec![*cond, *then_val, *else_val],
+            } => {
+                use_val(*cond);
+                use_val(*then_val);
+                use_val(*else_val);
+            }
             SsaOp::RuntimeCall { args, .. } | SsaOp::Call { args, .. } => {
-                args.iter().map(|(_, v)| *v).collect()
+                for &(_, v) in args {
+                    use_val(v);
+                }
             }
             SsaOp::MethodCall {
                 receiver_val, args, ..
             } => {
-                let mut out = Vec::with_capacity(args.len() + 1);
                 if let Some(rv) = receiver_val {
-                    out.push(*rv);
+                    use_val(*rv);
                 }
-                out.extend(args.iter().map(|(_, v)| *v));
-                out
+                for &(_, v) in args {
+                    use_val(v);
+                }
             }
-            SsaOp::VecGet { vec_val, idx, .. } => vec![*vec_val, *idx],
+            SsaOp::VecGet { vec_val, idx, .. } => {
+                use_val(*vec_val);
+                use_val(*idx);
+            }
             SsaOp::VecSet {
                 vec_val, idx, val, ..
-            } => vec![*vec_val, *idx, *val],
-            SsaOp::VecLen { vec_val, .. } => vec![*vec_val],
+            } => {
+                use_val(*vec_val);
+                use_val(*idx);
+                use_val(*val);
+            }
+            SsaOp::VecLen { vec_val, .. } => use_val(*vec_val),
             SsaOp::Load { ptr, .. }
             | SsaOp::FieldAddr { ptr, .. }
             | SsaOp::FieldGet { base: ptr, .. }
@@ -487,8 +510,11 @@ impl SsaOp {
             | SsaOp::UnboxI64 { val: ptr, .. }
             | SsaOp::Coerce { val: ptr, .. }
             | SsaOp::Assert { cond: ptr }
-            | SsaOp::CtxLoad { ctx_ptr: ptr, .. } => vec![*ptr],
-            SsaOp::Store { ptr, val } => vec![*ptr, *val],
+            | SsaOp::CtxLoad { ctx_ptr: ptr, .. } => use_val(*ptr),
+            SsaOp::Store { ptr, val } => {
+                use_val(*ptr);
+                use_val(*val);
+            }
             SsaOp::StructInit { fields, .. }
             | SsaOp::VariantInit { fields, .. }
             | SsaOp::ExternCall { args: fields, .. }
@@ -498,34 +524,45 @@ impl SsaOp {
             }
             | SsaOp::SpawnCall {
                 captures: fields, ..
-            } => fields.clone(),
+            } => {
+                fields.iter().copied().for_each(use_val);
+            }
             SsaOp::ParForCall {
                 start,
                 end,
                 captures,
                 ..
             } => {
-                let mut out = vec![*start, *end];
-                out.extend(captures.iter().copied());
-                out
+                use_val(*start);
+                use_val(*end);
+                captures.iter().copied().for_each(use_val);
             }
             SsaOp::TableOp(top) => match top {
-                SsaTableOp::Load { key, .. } => vec![*key],
-                SsaTableOp::Store { key, val, .. } => vec![*key, *val],
-                SsaTableOp::Insert { args, .. } => args.clone(),
-                SsaTableOp::Reserve { cap, .. } => vec![*cap],
-                SsaTableOp::FillSeq { n, start, .. } => vec![*n, *start],
-                SsaTableOp::AddAll { delta, .. } => vec![*delta],
+                SsaTableOp::Load { key, .. } => use_val(*key),
+                SsaTableOp::Store { key, val, .. } => {
+                    use_val(*key);
+                    use_val(*val);
+                }
+                SsaTableOp::Insert { args, .. } => args.iter().copied().for_each(use_val),
+                SsaTableOp::Reserve { cap, .. } => use_val(*cap),
+                SsaTableOp::FillSeq { n, start, .. } => {
+                    use_val(*n);
+                    use_val(*start);
+                }
+                SsaTableOp::AddAll { delta, .. } => use_val(*delta),
                 SsaTableOp::MapGpu { mul, add, .. }
-                | SsaTableOp::MapReduceSumGpu { mul, add, .. } => vec![*mul, *add],
+                | SsaTableOp::MapReduceSumGpu { mul, add, .. } => {
+                    use_val(*mul);
+                    use_val(*add);
+                }
                 SsaTableOp::GpuApply { extra, .. } | SsaTableOp::GpuApply2 { extra, .. } => {
-                    extra.iter().copied().collect()
+                    if let Some(v) = extra {
+                        use_val(*v);
+                    }
                 }
-                SsaTableOp::Len { .. } | SsaTableOp::Clear { .. } | SsaTableOp::Sum { .. } => {
-                    Vec::new()
-                }
+                SsaTableOp::Len { .. } | SsaTableOp::Clear { .. } | SsaTableOp::Sum { .. } => {}
             },
-            _ => Vec::new(),
+            _ => {}
         }
     }
 

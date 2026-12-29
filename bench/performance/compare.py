@@ -132,6 +132,8 @@ def compare(root, versions, runs):
         "self": ROOT / "bootstrap/axiomc_self.ax",
         "arena": HERE / "arena.ax",
         "reserve": HERE / "reserve.ax",
+        "multi_fill": HERE / "multi_fill.ax",
+        "reduction": HERE / "reduction.ax",
     }
     for folder in dirs:
         folder.mkdir()
@@ -159,10 +161,14 @@ def compare(root, versions, runs):
         ("project", None, ("check",)),
         ("ledger", 500014500000, ("aot",)),
         ("self", None, ("build",)),
+        # A different prefix on every iteration keeps the checked reduction
+        # inside the timed loop. Cover every possible remainder after unrolling.
+        ("reduction", sum(n * (n - 1) // 2 + 7 for n in range(65539 - 255, 65540)), ("warm",)),
     ]
     for name, expected in [
         ("arena", 8001600),
         ("reserve", 321791),
+        ("multi_fill", 1000015),
         ("sparse", 183),
         ("threshold", 917559),
         ("dense", 750055),

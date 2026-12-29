@@ -18,6 +18,7 @@ use crate::z3_pool;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod equivalence;
+pub mod strength;
 
 // ============================================================================
 // 1. Z3 Semantic Equivalence Diff Verifier (`axiom diff-verify`)

@@ -216,6 +216,9 @@ impl<'a> Interpreter<'a> {
         body: &Block,
         env: &BTreeMap<String, Value>,
     ) -> Result<(), RuntimeFault> {
+        if self.probe.is_some() {
+            return Err(live::unsupported("spawn"));
+        }
         let mut task = Interpreter {
             module: self.module.share(),
             tables_def: self.tables_def.clone(),
@@ -230,6 +233,7 @@ impl<'a> Interpreter<'a> {
             task: self.tasks.threads.len() + 1,
             depth: 1,
             stack: Stack::default(),
+            probe: None,
         };
         let (body, mut env) = (body.clone(), env.clone());
         let work = ThreadWork::of_this_thread().without_arena();

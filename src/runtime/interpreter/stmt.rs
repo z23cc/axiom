@@ -116,6 +116,7 @@ impl<'a> Interpreter<'a> {
                 } => {
                     let c = self.eval_expr(cond, env, None, None)?;
                     let taken = c.as_bool() == Some(true);
+                    self.observe_condition(cond, taken);
                     if self.world.trace_enabled {
                         self.world.record_trace(
                             span.line,
@@ -138,24 +139,27 @@ impl<'a> Interpreter<'a> {
                 }
                 Stmt::While {
                     cond, body, span, ..
-                } => {
-                    while self.eval_expr(cond, env, None, None)?.as_bool() == Some(true) {
-                        self.tick()?;
-                        if self.world.trace_enabled {
-                            self.world.record_trace(
-                                span.line,
-                                "while",
-                                format!("loop ({}) => true", fmt::format_expr(cond)),
-                                env,
-                            );
-                        }
-                        match self.exec_block(body, env)? {
-                            ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
-                            ControlFlow::Break => break,
-                            ControlFlow::Continue | ControlFlow::Normal(_) => {}
-                        }
+                } => loop {
+                    let taken = self.eval_expr(cond, env, None, None)?.as_bool() == Some(true);
+                    self.observe_condition(cond, taken);
+                    if !taken {
+                        break;
                     }
-                }
+                    self.tick()?;
+                    if self.world.trace_enabled {
+                        self.world.record_trace(
+                            span.line,
+                            "while",
+                            format!("loop ({}) => true", fmt::format_expr(cond)),
+                            env,
+                        );
+                    }
+                    match self.exec_block(body, env)? {
+                        ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+                        ControlFlow::Break => break,
+                        ControlFlow::Continue | ControlFlow::Normal(_) => {}
+                    }
+                },
                 Stmt::ForRange {
                     var,
                     start,
@@ -177,6 +181,9 @@ impl<'a> Interpreter<'a> {
                     let e = self.eval_expr(end, env, None, None)?.as_i128().unwrap_or(0) as u64;
                     for i in s..e {
                         self.tick()?;
+                        if let Some(probe) = &mut self.probe {
+                            probe.decision(start.span(), format!("{var} = {i} in {s}..{e}"), true);
+                        }
                         env.insert(var.clone(), Value::U64(i));
                         let flow = self.exec_block(body, env)?;
                         match flow {
@@ -205,6 +212,9 @@ impl<'a> Interpreter<'a> {
                 }
                 Stmt::Spawn { body, .. } => self.spawn(body, env)?,
                 Stmt::Arena { body, .. } => {
+                    if self.probe.is_some() {
+                        return Err(live::unsupported("arena blocks"));
+                    }
                     unsafe { crate::backend::jit_rt::axiom_arena_enter() };
                     let res = self.exec_block(body, env);
                     unsafe { crate::backend::jit_rt::axiom_arena_exit() };
@@ -293,8 +303,15 @@ impl<'a> Interpreter<'a> {
                 )));
             }
         };
-        for item in items {
+        for (index, item) in items.into_iter().enumerate() {
             self.tick()?;
+            if let Some(probe) = &mut self.probe {
+                probe.decision(
+                    iter.span(),
+                    format!("{var} in {} at index {index}", fmt::format_expr(iter)),
+                    true,
+                );
+            }
             env.insert(var.to_string(), item);
             match self.exec_block(body, env)? {
                 ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),

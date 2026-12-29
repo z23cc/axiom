@@ -85,8 +85,11 @@ fn verify_jit_call(module: &Module, entry: &FnDef) -> Result<(), String> {
 pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
     match cmd {
         "check" => {
+            use crate::synth::strength;
+            let check_strength = args.iter().any(|a| a == "--strength");
+            // The daemon only speaks the ordinary proof protocol.
             #[cfg(unix)]
-            if let Some(sock) = flag_val(args, "--daemon") {
+            if let Some(sock) = flag_val(args, "--daemon").filter(|_| !check_strength) {
                 let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
                 let req = format!(
                     "{{\"cmd\":\"check\",\"path\":{}}}",
@@ -117,8 +120,9 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .filter(|v| v.status.blocks_codegen())
                     .count();
                 let failed = rep.tier0.has_errors() || failed_cnt > 0;
+                let rows = check_strength.then(|| strength::assess(&ws.merged, &rep.verifications));
                 if json_flag {
-                    println!(
+                    let base = format!(
                         "{{\"ok\":{},\"module\":{},\"files\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
                         !failed,
                         crate::util::json::esc(&rep.module_name),
@@ -131,6 +135,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         rep.early_cutoffs,
                         rep.elapsed_us
                     );
+                    println!("{}", strength::append_json(base, rows.as_deref()));
                     if failed {
                         process::exit(2);
                     }
@@ -163,6 +168,9 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         v.note.as_deref().unwrap_or("")
                     );
                 }
+                if let Some(rows) = rows {
+                    print!("{}", strength::human(&rows));
+                }
                 if failed {
                     process::exit(2);
                 }
@@ -175,13 +183,20 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             } else {
                 acp::analyze_module_with_disk_cache(&ws.merged, &ws.root_dir).0
             };
+            let rows = check_strength.then(|| strength::assess(&ws.merged, &report.tier1));
             if json_flag {
-                println!("{}", acp::render_check_json(&report));
+                println!(
+                    "{}",
+                    strength::append_json(acp::render_check_json(&report), rows.as_deref())
+                );
             } else {
                 if ws.file_count > 1 {
                     println!("Loaded multi-file workspace ({} modules)", ws.file_count);
                 }
                 print!("{}", acp::render_check_human(&report));
+                if let Some(rows) = rows {
+                    print!("{}", strength::human(&rows));
+                }
             }
             let failed = !report.allows_codegen();
             if failed {

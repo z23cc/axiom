@@ -1,0 +1,178 @@
+//! A fresh vector in every iteration of an explicit arena may reuse memory
+//! only if no value referring to it can survive the end of the iteration.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+
+use axiom::{fmt::format_module, mono::specialize_module, parser::parse_module};
+
+fn promotions(source: &str) -> usize {
+    let mut m = parse_module(source).unwrap();
+    specialize_module(&mut m).auto_arenas_promoted
+}
+
+#[test]
+fn scratch_is_reclaimed_after_the_last_read_each_iteration() {
+    let source = include_str!("../bench/performance/arena.ax");
+    assert_eq!(promotions(source), 1);
+    let source = "module scratch
+       fn main() -> u64 {
+           let mut total = 0;
+           arena {
+               for k in 0..4 {
+                   let mut v = Vec.with_capacity(k);
+                   for i in 0..k { v.push(k + i); }
+                   if k > 0 { total += v.get(k - 1); }
+                   total += v.len();
+               }
+           }
+           total
+       }";
+    assert_eq!(promotions(source), 1);
+    engines::runs(source, engines::ENGINES, "15");
+}
+
+#[test]
+fn an_empty_loop_never_evaluates_its_capacity() {
+    let source = "module empty
+        fn main() -> u64 {
+            let mut i = 0;
+            arena {
+                while i > 0 {
+                    let mut v = Vec.with_capacity(18446744073709551615);
+                    v.push(i);
+                    i += 1;
+                }
+            }
+            i
+        }";
+    assert_eq!(promotions(source), 1);
+    engines::runs(source, engines::ENGINES, "0");
+}
+
+#[test]
+fn a_vector_used_in_the_following_iteration_keeps_its_storage() {
+    let source = "module carry
+        fn main() -> u64 {
+            let mut total = 0;
+            arena {
+                let mut prev = Vec.new();
+                prev.push(9);
+                for k in 0..4 {
+                    let mut v = Vec.new();
+                    v.push(k);
+                    total = total * 10 + prev.get(0);
+                    prev = v;
+                }
+                total = total * 10 + prev.get(0);
+            }
+            total
+        }";
+    assert_eq!(promotions(source), 0);
+    engines::runs(source, engines::ENGINES, "90123");
+}
+
+#[test]
+fn external_references_and_control_flow_keep_the_original_scope() {
+    for last in [
+        "let alias = v;",
+        "if k > 0 { break; }",
+        "other.push(v.get(0));",
+        "total += read(v);",
+        "let mut second = Vec.new(); second = v;",
+    ] {
+        let source = format!(
+            "module scratch
+            fn read(v: Vec) -> u64 {{ v.get(0) }}
+            fn main() -> u64 {{
+                let mut total = 0;
+                arena {{
+                    let mut other = Vec.new();
+                    for k in 0..4 {{
+                        let mut v = Vec.new();
+                        v.push(k);
+                        {last}
+                    }}
+                }}
+                total
+            }}"
+        );
+        assert_eq!(promotions(&source), 0, "{last}");
+    }
+}
+
+#[test]
+fn instrumentation_observes_the_original_scope() {
+    for read in [
+        "let n = Arena.freed_bytes();",
+        "let n = Mem.live_allocs();",
+        "let n = f\"{Mem.freed_allocs()}\";",
+    ] {
+        let source = format!(
+            "module scratch
+            fn observer() -> u64 {{ {read} 0 }}
+            fn main() -> u64 {{
+                arena {{
+                    for k in 0..3 {{ let mut v = Vec.new(); v.push(k); }}
+                }}
+                observer()
+            }}"
+        );
+        assert_eq!(promotions(&source), 0, "{read}");
+    }
+}
+
+fn specialized(body: &str) -> (usize, String) {
+    let mut module =
+        parse_module(&format!("module scratch\nfn main() -> u64 {{ {body} 0 }}")).unwrap();
+    let stats = specialize_module(&mut module);
+    (stats.vector_fills_presized, format_module(&module))
+}
+
+#[test]
+fn reserve_each_destination_once_for_the_exact_number_of_pushes() {
+    let source = "let n = 37;
+        let mut a = Vec.new();
+        let mut b = Vec<u8>.new();
+        for i in 5..n { a.push(i); b.push(i); a.push(i + 1); }";
+    let (presized, text) = specialized(source);
+    assert_eq!(presized, 1, "{text}");
+    assert!(text.contains("Vec.with_capacity(64)"), "{text}");
+    assert!(text.contains("Vec.with_capacity_u8(32)"), "{text}");
+    let source = format!(
+        "module scratch\nfn main() -> u64 {{ {source}
+                         a.len() + b.len() + a.get(63) + b.get(0) }}"
+    );
+    engines::runs(&source, engines::ENGINES, "138");
+
+    for (kind, suffix) in [("u8", "_u8"), ("f32", "_f32"), ("f64", "_f64")] {
+        let elem = if kind == "u8" { "i" } else { "1.0" };
+        let (presized, text) = specialized(&format!(
+            "let mut v = Vec<{kind}>.new(); let mut i = 7;
+             while i < 32 {{ v.push({elem}); i = i + 1; }}"
+        ));
+        assert_eq!(presized, 1, "{text}");
+        assert!(
+            text.contains(&format!("Vec.with_capacity{suffix}(25)")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn avoid_speculation_when_the_fill_or_size_is_unknown_or_excessive() {
+    for body in [
+        "let mut v = Vec.new(); for i in 2..18 { v.push(i); }",
+        "let mut v = Vec.new(); for i in 30..20 { v.push(i); }",
+        "let mut v = Vec.new(); for i in 0..1048577 { v.push(i); }",
+        "let mut v = Vec.new(); for i in 0..524289 { v.push(i); v.push(i); }",
+        "let mut v = Vec.new(); let mut w = Vec.new(); for i in 0..524289 { v.push(i); w.push(i); }",
+        "let mut v = Vec.new(); v.push(1); let mut w = Vec.new(); for i in 0..20 { v.push(i); w.push(i); }",
+        "let mut v = Vec.new(); for i in 0..20 { if i > 5 { break; } v.push(i); }",
+        "let mut n = 50; let mut v = Vec.new(); for i in 0..n { v.push(i); }",
+        "let mut v = Vec.new(); let mut i = 0; while i < 30 { v.push(i); i += 2; }",
+        "let mut v = Vec.new(); let mut i = 0; while i < 30 { v.push(i); i += 1; v.push(i); }",
+    ] {
+        assert_eq!(specialized(body).0, 0, "{body}");
+    }
+}

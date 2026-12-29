@@ -156,7 +156,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
         }
         "audit-diff" => {
             if args.len() < 4 {
-                eprintln!("usage: axiom audit-diff <old.ax> <new.ax> [--mem] [--perf] [--json]");
+                eprintln!("usage: axiom audit-diff <old.ax> <new.ax> [--mem] [--perf] [--strength] [--json]");
                 process::exit(1);
             }
             let old_src = fs::read_to_string(&args[2]).unwrap_or_else(|e| {
@@ -169,7 +169,14 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             });
             let check_mem = args.iter().any(|a| a == "--mem");
             let check_perf = args.iter().any(|a| a == "--perf");
-            match acp::audit_diff_modules_with_opts(&old_src, &new_src, check_mem, check_perf) {
+            let check_strength = args.iter().any(|a| a == "--strength");
+            match acp::audit_diff_with_strength(
+                &old_src,
+                &new_src,
+                check_mem,
+                check_perf,
+                check_strength,
+            ) {
                 Ok(rep) => {
                     if json_flag {
                         println!("{}", acp::render_audit_diff_json(&rep));
@@ -409,9 +416,10 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             }
         }
         "infer-specs" => {
+            let check_strength = args.iter().any(|a| a == "--strength");
             let write_disk = args.iter().any(|a| a == "--write");
             if path.is_dir() {
-                match crate::infer_specs::infer_specs_workspace(path) {
+                match crate::infer_specs::infer_workspace_with_strength(path, check_strength) {
                     Ok(wrep) => {
                         let mut written = Vec::new();
                         if write_disk && !wrep.updated_files.is_empty() {
@@ -444,6 +452,9 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                                     wrep.topo_order.join(" -> ")
                                 );
                             }
+                            if let Some(rows) = &wrep.report.contract_strength {
+                                print!("{}", crate::synth::strength::human(rows));
+                            }
                             for c in &wrep.report.inferred {
                                 let loc = wrep
                                     .clause_files
@@ -475,7 +486,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                     eprintln!("error reading '{}': {}", path.display(), e);
                     process::exit(1);
                 });
-                match crate::infer_specs::infer_specs_source(&src) {
+                match crate::infer_specs::infer_source_with_strength(&src, check_strength) {
                     Ok(rep) => {
                         if write_disk && !rep.inferred.is_empty() {
                             if let Err(e) = fs::write(path, &rep.annotated_source) {
@@ -494,6 +505,9 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                                 rep.proven_after,
                                 rep.total_fns
                             );
+                            if let Some(rows) = &rep.contract_strength {
+                                print!("{}", crate::synth::strength::human(rows));
+                            }
                             for c in &rep.inferred {
                                 println!("  ✓ [fn {}] {} {{ {} }}", c.fn_name, c.kind, c.clause);
                             }
@@ -641,10 +655,10 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 eprintln!("error: {}", e);
                 process::exit(1);
             });
-            let report = acp::analyze_module(&ws.merged);
-            if report.tier0.stopped {
+            let check = crate::check::check_module(&ws.merged);
+            if check.stopped {
                 eprintln!("error: typed holes are not known until these errors are fixed:");
-                for d in &report.tier0.diagnostics {
+                for d in &check.diagnostics {
                     eprintln!(
                         "  [{}] {}:{}: {} — {}",
                         d.code, d.line, d.col, d.symbol, d.message
@@ -652,12 +666,32 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 }
                 process::exit(2);
             }
+            let live = args.iter().any(|a| a == "--live");
+            let name = flag_val(args, "--fn");
+            let inputs = args.iter().any(|a| a == "--inputs").then(|| {
+                flag_val(args, "--inputs")
+                    .and_then(|s| crate::json::parse(&s))
+                    .unwrap_or_else(|| {
+                        eprintln!("error: --inputs expects a JSON array of named argument objects");
+                        process::exit(2);
+                    })
+            });
+            if name.is_none() && args.iter().any(|a| a == "--fn") {
+                eprintln!("error: --fn expects a function name");
+                process::exit(2);
+            }
+            let runs =
+                acp::holes::samples(&ws.merged, &check, live, name.as_deref(), inputs.as_ref())
+                    .unwrap_or_else(|e| {
+                        eprintln!("error: {e}");
+                        process::exit(2);
+                    });
             if json_flag {
-                println!("{}", acp::render_holes_json(&report.tier0.holes));
-            } else if report.tier0.holes.is_empty() {
+                println!("{}", acp::holes::render(&check.holes, runs.as_deref()));
+            } else if check.holes.is_empty() {
                 println!("No typed holes found.");
             } else {
-                for h in &report.tier0.holes {
+                for h in &check.holes {
                     println!(
                         "?{} in `{}` ({}:{}) expects `{}` | uses: [{}]",
                         h.id,
@@ -673,6 +707,11 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                     for c in &h.ensures_clauses {
                         println!("  must satisfy: {}", c);
                     }
+                }
+            }
+            if !json_flag {
+                if let Some(runs) = runs {
+                    acp::holes::print_samples(&runs);
                 }
             }
         }

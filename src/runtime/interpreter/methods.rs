@@ -27,6 +27,11 @@ impl<'a> Interpreter<'a> {
         old_env: Option<&BTreeMap<String, Value>>,
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
+        // This dispatch also serves host I/O and native builtins. Live holes
+        // only evaluate the pure prefix up to the first such operation.
+        if self.probe.is_some() {
+            return Err(live::unsupported("method calls"));
+        }
         let (method, merged) = merged_stage(method);
         if let ("Range", "new", [lo, hi]) = (receiver, method, args) {
             let lo = stage_item(&self.eval_expr(&lo.expr, env, old_env, old_tables)?)?;
