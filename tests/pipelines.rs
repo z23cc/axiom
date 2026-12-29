@@ -1,0 +1,281 @@
+//! The values of `map`, `filter`, `fold`, `sum` and `count` have the type that the range and the
+//! closures give them, on every engine.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+use engines::{refused, runs, ENGINES};
+use support::cli;
+
+const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
+
+/// In one program, checks that a function with each type and body returns the value.
+fn all_give(cases: &[(&str, &str, &str)]) {
+    all_give_with("", cases);
+}
+
+/// `all_give`, in a program that also has the functions `fns`.
+fn all_give_with(fns: &str, cases: &[(&str, &str, &str)]) {
+    let bodies: String = (cases.iter().enumerate())
+        .map(|(nth, (ty, body, _))| format!("fn case_{nth}() -> {ty} {{ {body} }}\n"))
+        .collect();
+    let checks: String = (cases.iter().enumerate())
+        .map(|(nth, (_, _, value))| {
+            format!("if case_{nth}() == {value} {{ ok = ok + 1; }} else {{ return {nth}000; }}\n")
+        })
+        .collect();
+    let main = format!("fn main() -> u64 {{ let mut ok = 0; {checks} ok }}");
+    let source = format!("module m\n{fns}{bodies}{main}");
+    let ok = cases.len().to_string();
+    runs(&source, ENGINES, &ok);
+    runs(&source, &[LLVM], &ok);
+}
+
+#[test]
+fn a_pipeline_over_numbers_below_zero_is_signed() {
+    all_give(&[
+        ("i64", "(-2..7).map(|x| x * 2).sum()", "36"),
+        ("i64", "(-9..0).filter(|x| x % 2 == 0).sum()", "-20"),
+        ("i64", "(-3..0).sum()", "-6"),
+        ("i64", "(3..-2).map(|x| x).sum()", "0"),
+        ("u64", "(-2..3).count()", "5"),
+        ("u64", "(-2..3).filter(|x| x < 0).count()", "2"),
+        ("i64", "(-2..3).fold(0, |acc, x| acc * 10 + x)", "-20988"),
+        ("i64", "let n: i64 = 4; (0..n).map(|x| x - 7).sum()", "-22"),
+        (
+            "i64",
+            "(-4..-1).map(|x| x + 1).filter(|x| x < -1).map(|x| x * x).sum()",
+            "13",
+        ),
+        // The range is not signed, but the closure is.
+        (
+            "i64",
+            "let v = [1, 2, 3]; let k: i64 = -3; v.map(|x| x * k).sum()",
+            "-18",
+        ),
+        (
+            "i64",
+            "(1..4).map(|x| if x > 1 { -1 } else { 5 }).sum()",
+            "3",
+        ),
+        (
+            "i64",
+            "(-2..3).map(|x| (x..3).map(|y| x * 10 + y).sum()).sum()",
+            "-90",
+        ),
+        (
+            "i64",
+            "let mut s: i64 = 0; for y in (-2..3).filter(|x| x != 0) { s = s * 10 + y; } s",
+            "-2088",
+        ),
+        (
+            "i64",
+            "let mut s: i64 = 0; for y in (-2..3) { s = s * 10 + y; } s",
+            "-20988",
+        ),
+        (
+            "i64",
+            "if (-2..3).sum() == 0 { (-3..0).sum() } else { (0..3).map(|x| x * 1).sum() }",
+            "-6",
+        ),
+    ]);
+}
+
+#[test]
+fn a_pipeline_gives_fractions_and_bools() {
+    all_give(&[
+        ("f64", "(0..4).map(|x| 1.5).sum()", "6.0"),
+        (
+            "f64",
+            "(-2..3).map(|x| if x < 0 { 0.5 } else { 2.0 }).fold(1.0, |a, x| a * x)",
+            "2.0",
+        ),
+        ("f64", "let v = [1, 2]; v.fold(0.5, |a, x| a + 0.25)", "1.0"),
+        ("bool", "(-2..3).fold(true, |a, x| a && x < 3)", "true"),
+        (
+            "bool",
+            "(-2..3).map(|x| x > 1).fold(false, |a, x| a || x)",
+            "true",
+        ),
+        ("u64", "(-2..3).map(|x| x > 0).filter(|x| x).count()", "2"),
+    ]);
+}
+
+#[test]
+fn a_closure_does_not_change_the_variables_around_a_pipeline() {
+    all_give(&[
+        (
+            "i64",
+            "let x: i64 = 100; let s = (-2..3).map(|x| x * x).sum(); s * 1000 + x",
+            "10100",
+        ),
+        (
+            "i64",
+            "let mut acc: i64 = 7; let s = (-2..3).fold(0, |acc, x| acc + x * x);
+             acc = acc + 1; s * 1000 + acc",
+            "10008",
+        ),
+        (
+            "i64",
+            "let k: i64 = 2; (-2..3).map(|x| x * k).filter(|k| k > 0).map(|x| x + k).sum()",
+            "10",
+        ),
+    ]);
+}
+
+#[test]
+fn a_pipeline_calls_a_closure_in_a_variable() {
+    all_give(&[
+        (
+            "i64",
+            "let k: i64 = -3; let f = |x| x * k; (1..4).map(f).sum()",
+            "-18",
+        ),
+        (
+            "i64",
+            "let k: i64 = -3; let f = |x| x * k; let g = |x| x > 1; let v = [1, 2, 3];
+             v.filter(g).map(f).sum()",
+            "-15",
+        ),
+        ("f64", "let half = |x| 0.5; (0..4).map(half).sum()", "2.0"),
+    ]);
+}
+
+#[test]
+fn a_search_compares_signed_numbers() {
+    all_give(&[
+        ("bool", "(-2..3).any(|x| x == -1)", "true"),
+        ("bool", "(-2..3).any(|x| x == 3)", "false"),
+        ("bool", "(-5..0).all(|x| x < 0)", "true"),
+        ("bool", "(-5..1).all(|x| x < 0)", "false"),
+        ("i64", "(-5..5).find(|x| x * x == 9)", "-3"),
+        ("i64", "(-5..5).find(|x| x * x == 7)", "-1"),
+        (
+            "bool",
+            "let k: i64 = -2; let v = [1, 2]; v.map(|x| x * k).any(|x| x == -4)",
+            "true",
+        ),
+        ("bool", "(0..3).map(|x| x > 1).any(|x| x)", "true"),
+        // It gives an `i64`, whatever it searches.
+        ("i64", "(3..8).map(|x| x * x).find(|x| x > 20) - 30", "-5"),
+        ("i64", "let v = [4, 7]; v.find(|x| x > 4) - 10", "-3"),
+        ("i64", "[4, 7].filter(|x| x > 4).find(|x| x > 7)", "-1"),
+    ]);
+}
+
+#[test]
+fn a_pipeline_calls_a_function() {
+    let fns = "fn neg(x: i64) -> i64 { 0 - x }
+         fn half(x: u64) -> f64 { 0.5 }
+         fn even(x: u64) -> bool { x % 2 == 0 }
+         fn small(x: i64) -> bool { x - 10 < -5 }
+         fn add(a: i64, b: i64) -> i64 { a + b }
+         fn double(x: u64) -> u64 { x * 2 }
+         fn over(from: i64, f: fn(i64) -> i64) -> i64 { (from..3).map(f).sum() }
+         fn at(x: i64, f: fn(i64) -> i64) -> i64 { f(x) }
+         ";
+    all_give_with(
+        fns,
+        &[
+            ("i64", "(-4..1).map(neg).sum()", "10"),
+            ("i64", "(-4..1).fold(1, add)", "-9"),
+            ("f64", "let v = [1, 2]; v.map(half).sum()", "1.0"),
+            ("u64", "let v = [3, 6]; v.filter(small).count()", "1"),
+            ("u64", "(0..5).filter(even).map(double).sum()", "12"),
+            ("i64", "over(-4, |x| x * 2)", "-14"),
+            ("i64", "over(-4, neg)", "7"),
+            // The parameter of this closure is an `i64`.
+            ("i64", "at(-4, |x| (x..3).sum())", "-7"),
+        ],
+    );
+    let wrong = "module m
+         fn len(s: str) -> u64 { Str.len(s) }
+         fn main() -> u64 { [1, 2].map(len).sum() }";
+    refused(wrong, "TYPE_MISMATCH");
+}
+
+#[test]
+fn a_vector_keeps_the_numbers_of_a_pipeline() {
+    // Each call frees what it made.
+    let source = "module m
+         fn go() -> u64 {
+             let k: i64 = -2;
+             let w = (-2..3).map(|x| if x < 0 { 7 } else { 1 });
+             let v = (-2..3).filter(|x| x > 0).map(|x| 5).collect();
+             if [1, 2, 3].map(|x| x * k).sum() == -12 { w.sum() * 10 + v.len() } else { 0 }
+         }
+         fn main() -> u64 {
+             let before = Mem.live_allocs();
+             let mut s = 0; for i in 0..100 { s = s + go(); }
+             (Mem.live_allocs() - before) * 1000000 + s
+         }";
+    runs(source, ENGINES, "17200");
+    runs(source, &[LLVM], "17200");
+    // It keeps a key as a number. The JIT has no tables.
+    let source = "module m
+         table T { n: u64 }
+         fn note(x: u64) { let seen = x; }
+         fn main() -> u64 uses { T } {
+             let v = [5, 6, 7];
+             let keys = v.map(|x| T.insert(x));
+             v.map(|x| note(x));
+             let mut s = 0; for k in keys { s = s * 10 + k; }
+             (keys.len() * 10 + v.map(|x| note(x)).count()) * 1000 + s
+         }";
+    runs(source, &[&["run"], LLVM], "33012");
+}
+
+#[test]
+fn a_contract_can_have_a_signed_pipeline() {
+    let program = |n: &str| {
+        format!(
+            "module m
+             fn f(n: i64) -> i64
+                 requires {{ (-2..3).map(|x| x + n).sum() == 5 * n && (n..8).count() == 1 }}
+                 ensures |r| {{ r == (-3..0).map(|x| x * n).sum() }}
+             {{ -6 * n }}
+             fn main() -> i64 {{ f({n}) }}"
+        )
+    };
+    runs(&program("7"), &[&["run"]], "-42");
+    let (_, err) = cli(&program("6"), &["run"], 2);
+    assert!(err.contains("requires violated"), "{err}");
+}
+
+#[test]
+fn a_pipeline_with_the_wrong_types_is_refused() {
+    let messages = [
+        ("let v = (-2..3).collect(); v.len()", "holds u64"),
+        ("let v = (-2..3).map(|x| x * 2); v.len()", "holds u64"),
+        ("[1, 2].map(|x| 1.5).len()", "holds u64"),
+        ("(0.5..4.5).count()", "bounds of a range"),
+        (
+            "let mut n = 0; for i in 0.5..4.5 { n = n + 1; } n",
+            "bounds of a range",
+        ),
+        ("[1, 2].filter(|x| x + 1).sum()", "returns bool"),
+        ("(0..3).map(|x| x > 1).sum()", "`sum` adds numbers"),
+        ("(0..3).map(|x| f\"{x}\").count()", "returns str"),
+        ("(0..3).fold(0, |a, x| 1.5)", "returns f64"),
+        ("(0..3).fold(\"\", |a, x| a)", "starts with str"),
+        ("(0..3).map(|x, y| x).sum()", "1 parameter"),
+        ("let k = 2; (0..3).map(k).sum()", "1 parameter"),
+        (
+            "let f = |x| x + 1; if (-2..3).map(f).sum() == 5 { 1 } else { 0 }",
+            "takes u64, but this step gives it i64",
+        ),
+        ("if (0..3).any(|x| x + 1) { 1 } else { 0 }", "returns bool"),
+        (
+            "if (0..3).map(|x| 1.5).find(|x| x > 1.0) == 1 { 1 } else { 0 }",
+            "gives f64",
+        ),
+    ];
+    for (body, message) in messages {
+        let source = format!("module m\nfn main() -> u64 {{ {body} }}");
+        let out = refused(&source, "TYPE_MISMATCH");
+        assert!(out.contains(message), "{source}\n{out}");
+    }
+    refused(
+        "module m\nfn main() -> u64 { (-2..3).map(|x| x * x).sum() }",
+        "RETURN_TYPE_MISMATCH",
+    );
+}

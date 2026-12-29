@@ -62,6 +62,7 @@ mod closures;
 mod comptime;
 mod effects;
 mod ergonomics;
+mod pipelines;
 mod traits;
 
 use closures::defunctionalize_vec_closures;

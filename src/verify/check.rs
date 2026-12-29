@@ -4,6 +4,7 @@ mod expressions;
 mod impls;
 mod maps;
 mod names;
+mod pipelines;
 mod statements;
 
 use crate::ast::*;

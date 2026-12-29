@@ -1,3 +1,4 @@
+use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
 use crate::opt::generic_fns::{lookup, Env};
 use crate::verify::check::parse_channel_elem_ty;
@@ -12,7 +13,8 @@ use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes, TryKind};
 // Non-Option/Result `?` (legacy `fails { ... }`) is preserved untouched.
 //
 // The same walk turns each range over `i64` into a loop that counts in `i64`, because every pass
-// and engine after this one counts a range in `u64`.
+// and engine after this one counts a range in `u64`. Pipelines have the same problem, and
+// `pipelines.rs` turns them into such loops first.
 
 pub(crate) fn lower_tries_and_ranges(m: &mut Module) {
     let types = DeclaredTypes::of(m);
@@ -36,6 +38,16 @@ pub(crate) fn lower_tries_and_ranges(m: &mut Module) {
                 let ty = target.as_ref().filter(|_| p.name == "self");
                 locals.insert(p.name.clone(), Some(ty.unwrap_or(&p.ty).clone()));
             }
+            // The interpreter runs the contracts.
+            for clause in &mut f.requires {
+                lower_try_expr(clause, None, &types, &mut locals, &mut counter);
+            }
+            let result = f.ensures_bind.clone();
+            let hidden = bind(&mut locals, result.map(|r| (r, Some(f.ret_ty.clone()))));
+            for clause in &mut f.ensures {
+                lower_try_expr(clause, None, &types, &mut locals, &mut counter);
+            }
+            unbind(&mut locals, hidden);
             let ret_kind = types.classify_try_ty(&f.ret_ty);
             // The generic functions that are left have no code of their own.
             let ret_kind = ret_kind.as_ref().filter(|_| f.type_params.is_empty());
@@ -205,6 +217,28 @@ fn lower_try_block(
     let mut stmts = Vec::with_capacity(blk.stmts.len());
     for mut stmt in std::mem::take(&mut blk.stmts) {
         let mut signed_range = false;
+        if let Stmt::ForIn {
+            var, iter, body, ..
+        } = &mut stmt
+        {
+            if let Some(iter) = Pipeline::of_loop(iter, types, &lookup(locals), counter) {
+                stmt = iter.into_loop(|value, ty| {
+                    let mut stmts = vec![Stmt::Let {
+                        mutable: false,
+                        name: std::mem::take(var),
+                        ty: Some(ty.clone()),
+                        span: value.span(),
+                        value,
+                    }];
+                    stmts.append(&mut body.stmts);
+                    Block {
+                        stmts,
+                        tail: body.tail.take(),
+                        span: body.span,
+                    }
+                });
+            }
+        }
         match &mut stmt {
             Stmt::Let {
                 name, ty, value, ..
@@ -323,6 +357,9 @@ fn lower_try_expr(
     locals: &mut Env,
     counter: &mut usize,
 ) {
+    if let Some(typed) = typed_pipeline(e, types, &lookup(locals), counter) {
+        *e = typed;
+    }
     match e {
         Expr::Try { expr: inner, span } => {
             lower_try_expr(inner, ret_kind, types, locals, counter);
@@ -493,9 +530,17 @@ fn lower_try_expr(
         | Expr::Sanitize { expr: x, .. }
         | Expr::Comptime { expr: x, .. }
         | Expr::Old(x, _) => lower_try_expr(x, ret_kind, types, locals, counter),
-        Expr::Call { args, .. } => {
-            for a in args {
-                lower_try_expr(&mut a.expr, ret_kind, types, locals, counter);
+        Expr::Call { callee, args, .. } => {
+            for (nth, a) in args.iter_mut().enumerate() {
+                match (&mut a.expr, types.closure_params(callee, nth)) {
+                    (Expr::Closure { params, body, .. }, Some(tys)) => {
+                        let typed = params.iter().cloned().zip(tys.into_iter().map(Some));
+                        let hidden = bind(locals, typed);
+                        lower_try_expr(body, None, types, locals, counter);
+                        unbind(locals, hidden);
+                    }
+                    (e, _) => lower_try_expr(e, ret_kind, types, locals, counter),
+                }
             }
         }
         Expr::MethodCall {
@@ -582,7 +627,7 @@ fn lower_try_expr(
             }
         }
         Expr::Closure { params, body, .. } => {
-            // The checker gives closure parameters this type.
+            // The checker gives the parameters of any other closure this type.
             let typed = params.iter().map(|p| (p.clone(), Some(TypeExpr::U64)));
             let hidden = bind(locals, typed);
             lower_try_expr(body, None, types, locals, counter);

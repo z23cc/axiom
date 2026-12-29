@@ -1,5 +1,7 @@
 use super::super::*;
-use crate::verify::expr_ty::{builtin_method_ty, table_method_ty};
+use crate::verify::expr_ty::{
+    builtin_method_ty, is_pipeline_method, pipeline_elem_ty, pipeline_ty, table_method_ty,
+};
 
 impl Checker {
     #[allow(clippy::too_many_arguments)]
@@ -219,18 +221,9 @@ impl Checker {
                 }
                 TypeExpr::Named("Tensor".into())
             }
-            "Range" => {
-                for a in args {
-                    self.check_expr(
-                        &a.expr,
-                        f,
-                        active_tier,
-                        env,
-                        Some(&TypeExpr::U64),
-                        in_contract,
-                    );
-                }
-                TypeExpr::Named("Vec".into())
+            "Range" if method == "new" && args.len() == 2 => {
+                let [start, end] = [&args[0].expr, &args[1].expr];
+                pipeline_ty(&self.check_range(start, end, f, active_tier, env, in_contract))
             }
             "StrBuf" => {
                 for a in args {
@@ -287,20 +280,19 @@ impl Checker {
                                 );
                     }
                     if vinfo.ty == TypeExpr::Named("Vec".into()) {
-                        let is_vec_hof = matches!(
-                            method.as_str(),
-                            "map" | "filter" | "fold" | "any" | "all" | "find"
-                        );
-                        for (ai, a) in args.iter().enumerate() {
-                            let is_fn_slot = is_vec_hof
-                                && ((method == "fold" && ai == 1) || (method != "fold" && ai == 0));
-                            if is_fn_slot {
-                                if let Expr::Var(vn, _) = &a.expr {
-                                    if !env.contains_key(vn) && self.fns.contains_key(vn) {
-                                        continue;
-                                    }
-                                }
-                            }
+                        if let Some(ty) = self.check_pipeline_method(
+                            &TypeExpr::U64,
+                            method,
+                            args,
+                            *span,
+                            f,
+                            active_tier,
+                            env,
+                            in_contract,
+                        ) {
+                            return ty;
+                        }
+                        for a in args {
                             self.check_expr(
                                 &a.expr,
                                 f,
@@ -990,8 +982,26 @@ impl Checker {
     ) -> TypeExpr {
         let method = &method.to_string();
         let span = &span;
-        let rty = self.check_expr(receiver, f, active_tier, env, None, in_contract);
+        let rty = if is_pipeline_method(method) {
+            self.check_expr_or_pipeline(receiver, f, active_tier, env, None, in_contract)
+        } else {
+            self.check_expr(receiver, f, active_tier, env, None, in_contract)
+        };
         let resolved_rty = self.resolve_alias(&rty).clone();
+        if let Some(elem) = pipeline_elem_ty(&resolved_rty) {
+            if let Some(ty) = self.check_pipeline_method(
+                &elem,
+                method,
+                args,
+                *span,
+                f,
+                active_tier,
+                env,
+                in_contract,
+            ) {
+                return ty;
+            }
+        }
         let root_var = expr_root_var(receiver);
         let root_mut = root_var
             .as_deref()

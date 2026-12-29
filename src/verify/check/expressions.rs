@@ -25,7 +25,7 @@ impl Checker {
         })
     }
 
-    pub(super) fn check_expr(
+    pub(super) fn check_expr_or_pipeline(
         &mut self,
         expr: &Expr,
         f: &FnDef,

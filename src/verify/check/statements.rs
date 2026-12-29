@@ -1,6 +1,6 @@
 use super::maps::KeyUse;
 use super::*;
-use crate::verify::expr_ty::{container_elem_ty, range_var_ty, vec_elem_ty};
+use crate::verify::expr_ty::{container_elem_ty, pipeline_elem_ty, vec_elem_ty};
 
 impl Checker {
     pub(super) fn check_stmt(
@@ -536,11 +536,11 @@ impl Checker {
                 body,
                 span,
             } => {
-                let ity = self.check_expr(iter, f, active_tier, env, None, false);
-                let elem_ty = match &ity {
+                let ity = self.check_expr_or_pipeline(iter, f, active_tier, env, None, false);
+                let elem_ty = pipeline_elem_ty(&ity).or_else(|| match &ity {
                     TypeExpr::Named(n) => vec_elem_ty(n),
                     _ => None,
-                };
+                });
                 let elem_ty = elem_ty.unwrap_or_else(|| {
                     self.error(
                         "TYPE_MISMATCH",
@@ -574,20 +574,9 @@ impl Checker {
                 span,
                 ..
             } => {
-                let st = self.check_expr(start, f, active_tier, env, Some(&TypeExpr::U64), false);
-                let en = self.check_expr(end, f, active_tier, env, Some(&TypeExpr::U64), false);
-                if !st.is_numeric() || !en.is_numeric() {
-                    self.error(
-                        "TYPE_MISMATCH",
-                        &f.name,
-                        start.span(),
-                        "for range bounds must be numeric".into(),
-                        vec![],
-                    );
-                }
+                let var_ty = self.check_range(start, end, f, active_tier, env, false);
                 let before_loop_moved = self.moved_bindings.clone();
                 let mut body_env = env.clone();
-                let var_ty = range_var_ty(self.resolve_alias(&st), self.resolve_alias(&en));
                 let vi = self.new_var(var_ty, false, false, true);
                 self.bind(&mut body_env, var, vi, f, *span);
                 self.loop_depth += 1;
@@ -606,17 +595,7 @@ impl Checker {
                 span,
                 ..
             } => {
-                let st = self.check_expr(start, f, active_tier, env, Some(&TypeExpr::U64), false);
-                let en = self.check_expr(end, f, active_tier, env, Some(&TypeExpr::U64), false);
-                if !st.is_numeric() || !en.is_numeric() {
-                    self.error(
-                        "TYPE_MISMATCH",
-                        &f.name,
-                        start.span(),
-                        "par_for range bounds must be numeric".into(),
-                        vec![],
-                    );
-                }
+                let var_ty = self.check_range(start, end, f, active_tier, env, false);
                 let mut outer_vars: BTreeSet<String> = env.keys().cloned().collect();
                 if let Some((acc, op)) = reduce {
                     match env.get(acc) {
@@ -678,7 +657,6 @@ impl Checker {
                 self.check_par_for_race_freedom(body, var, &outer_vars, &mut inner_vars, &f.name);
 
                 let mut body_env = env.clone();
-                let var_ty = range_var_ty(self.resolve_alias(&st), self.resolve_alias(&en));
                 let vi = self.new_var(var_ty, false, false, true);
                 self.bind(&mut body_env, var, vi, f, *span);
                 self.check_block(body, f, active_tier, &mut body_env, None);
@@ -796,7 +774,7 @@ impl Checker {
                         true,
                     );
                 } else {
-                    self.check_expr(expr, f, active_tier, env, None, false);
+                    self.check_expr_or_pipeline(expr, f, active_tier, env, None, false);
                 }
             }
         }

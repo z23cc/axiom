@@ -22,8 +22,22 @@ pub(crate) fn hides_fn(var: &VarTy) -> bool {
     match var {
         None => false,
         Some(None) => true,
-        Some(Some(ty)) => matches!(ty, TypeExpr::Named(n) if n.starts_with("__Closure<")),
+        Some(Some(ty)) => closure_sig(ty).is_some(),
     }
+}
+
+/// The types of the parameters of a closure of type `ty`, and what it returns. In a variable, the
+/// parameters of a closure are `u64`.
+pub(crate) fn closure_sig(ty: &TypeExpr) -> Option<(Vec<TypeExpr>, TypeExpr)> {
+    let TypeExpr::Named(name) = ty else {
+        return None;
+    };
+    let Some(sig) = name.strip_prefix("__Closure<") else {
+        return ty.parse_fn_type();
+    };
+    let (arity, ret) = sig.strip_suffix('>')?.split_once(',')?;
+    let params = vec![TypeExpr::U64; arity.parse().ok()?];
+    Some((params, TypeExpr::parse(ret)))
 }
 
 /// Classification of an `Option`-like or `Result`-like enum for `?` (`Expr::Try`) propagation.
@@ -96,6 +110,54 @@ pub(crate) fn range_var_ty(start: &TypeExpr, end: &TypeExpr) -> TypeExpr {
         TypeExpr::I64
     } else {
         TypeExpr::U64
+    }
+}
+
+const PIPELINE: &str = "pipeline of ";
+
+/// The type of a range, or of what `map` and `filter` make of one, that gives values of type
+/// `elem`. A `Vec` can keep these values if they are `u64`, and it keeps a key as its number and
+/// `()` as 0. Any other pipeline is only a loop, so its type has a name that a program cannot
+/// write.
+pub(crate) fn pipeline_ty(elem: &TypeExpr) -> TypeExpr {
+    TypeExpr::Named(match elem {
+        TypeExpr::U64 | TypeExpr::Key(_) | TypeExpr::Unit => "Vec".into(),
+        elem => format!("{PIPELINE}{}", elem.display()),
+    })
+}
+
+/// The type of the values that a pipeline of type `ty` gives.
+pub(crate) fn pipeline_elem_ty(ty: &TypeExpr) -> Option<TypeExpr> {
+    match ty {
+        TypeExpr::Named(n) if n == "Vec" => Some(TypeExpr::U64),
+        TypeExpr::Named(n) => n.strip_prefix(PIPELINE).map(TypeExpr::parse),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_pipeline_method(method: &str) -> bool {
+    matches!(
+        method,
+        "map" | "filter" | "collect" | "sum" | "count" | "fold" | "any" | "all" | "find"
+    )
+}
+
+/// The type of the accumulator of `fold(init, |acc, x| ...)` for resolved types. `returned` says
+/// what the closure returns for an accumulator of some type. `Err` is a type that does not fit.
+pub(crate) fn fold_ty(
+    init: TypeExpr,
+    mut returned: impl FnMut(&TypeExpr) -> TypeExpr,
+) -> Result<TypeExpr, TypeExpr> {
+    let first = returned(&init);
+    match (&init, &first) {
+        // `fold(0, |acc, x| acc + x)` over `i64`.
+        (TypeExpr::U64, TypeExpr::I64) => match returned(&first) {
+            TypeExpr::U64 | TypeExpr::I64 => Ok(first),
+            other => Err(other),
+        },
+        (TypeExpr::I64, TypeExpr::U64) => Ok(init),
+        _ if first == init => Ok(init),
+        _ => Err(first),
     }
 }
 
@@ -217,6 +279,12 @@ impl DeclaredTypes {
 
     pub(crate) fn extern_fn(&self, name: &str) -> Option<&ExternFnDef> {
         self.externs.get(name)
+    }
+
+    /// The types of the parameters of the closure that `callee` takes as argument `nth`.
+    pub(crate) fn closure_params(&self, callee: &str, nth: usize) -> Option<Vec<TypeExpr>> {
+        let param = self.fns.get(callee)?.params.get(nth)?;
+        Some(param.parse_fn_type()?.0)
     }
 
     pub(super) fn is_effect(&self, name: &str) -> bool {
@@ -695,20 +763,22 @@ impl<'e> Typer<'_, 'e> {
             ("assert", [_]) | ("assert_eq", [_, _]) => return Some(TypeExpr::Unit),
             _ => {}
         }
+        self.returned(callee, |typer| typer.arg_tys(args))
+    }
+
+    /// What `callee` returns for arguments of these types.
+    fn returned(
+        &mut self,
+        callee: &str,
+        args: impl Fn(&mut Self) -> Vec<Option<TypeExpr>>,
+    ) -> Option<TypeExpr> {
         let var = self.var(callee);
-        if let Some(Some(ref vty)) = var {
-            if let Some((_, ret)) = vty.parse_fn_type() {
-                return Some(ret);
-            }
-        }
         if hides_fn(&var) {
-            let closure = var??.display();
-            let (_, ret) = closure.strip_suffix('>')?.split_once(',')?;
-            return Some(TypeExpr::parse(ret));
+            return Some(closure_sig(&var??)?.1);
         }
         let types = self.types;
         if let Some(sig) = types.fns.get(callee) {
-            return types.returned(sig, &mut || self.arg_tys(args));
+            return types.returned(sig, &mut || args(self));
         }
         if let Some(f) = types.extern_fn(callee) {
             return Some(match &f.ret_ty {
@@ -731,6 +801,11 @@ impl<'e> Typer<'_, 'e> {
     ) -> Option<TypeExpr> {
         let types = self.types;
         let (method, _) = merged_stage(method);
+        if let Some(elem) = pipeline_elem_ty(types.resolve(&ty)) {
+            if is_pipeline_method(method) {
+                return self.pipeline_method(elem, method, args);
+            }
+        }
         match types.resolve(&ty) {
             TypeExpr::Named(owner) => container_method_ty(owner, method)
                 .or_else(|| types.method(owner, method, &mut || self.arg_tys(args)))
@@ -745,6 +820,61 @@ impl<'e> Typer<'_, 'e> {
         }
     }
 
+    fn pipeline_method(
+        &mut self,
+        elem: TypeExpr,
+        method: &str,
+        args: &'e [CallArg],
+    ) -> Option<TypeExpr> {
+        match (method, args) {
+            ("map", [f]) => {
+                let ret = self.returned_by(&f.expr, [elem]);
+                Some(pipeline_ty(&ret.unwrap_or(TypeExpr::U64)))
+            }
+            ("filter" | "collect", _) => Some(pipeline_ty(&elem)),
+            ("sum", _) => Some(elem),
+            ("count", _) => Some(TypeExpr::U64),
+            ("any" | "all", _) => Some(TypeExpr::Bool),
+            ("find", _) => Some(TypeExpr::I64),
+            ("fold", [init, f]) => {
+                let init = self.expr(&init.expr)?;
+                let init = self.types.resolve(&init).clone();
+                let returned = |acc: &TypeExpr| {
+                    let ret = self.returned_by(&f.expr, [acc.clone(), elem.clone()]);
+                    ret.unwrap_or_else(|| acc.clone())
+                };
+                Some(fold_ty(init, returned).unwrap_or(TypeExpr::U64))
+            }
+            _ => None,
+        }
+    }
+
+    /// The resolved type that the closure `f` returns for parameters of types `params`.
+    fn returned_by<const N: usize>(
+        &mut self,
+        f: &'e Expr,
+        params: [TypeExpr; N],
+    ) -> Option<TypeExpr> {
+        let params = params.map(Some);
+        let ret = match f {
+            Expr::Closure {
+                params: names,
+                body,
+                ..
+            } => {
+                let outer = self.locals.len();
+                let typed = names.iter().map(String::as_str).zip(params);
+                self.locals.extend(typed);
+                let ret = self.expr(body);
+                self.locals.truncate(outer);
+                ret?
+            }
+            Expr::Var(name, _) => self.returned(name, |_| params.to_vec())?,
+            _ => return None,
+        };
+        Some(self.types.resolve(&ret).clone())
+    }
+
     fn method_call(
         &mut self,
         receiver: &str,
@@ -752,6 +882,13 @@ impl<'e> Typer<'_, 'e> {
         args: &'e [CallArg],
     ) -> Option<TypeExpr> {
         let types = self.types;
+        if let ("Range", "new", [start, end]) = (receiver, method, args) {
+            let mut bound = |arg: &'e CallArg| {
+                let ty = self.expr(&arg.expr).unwrap_or(TypeExpr::U64);
+                types.resolve(&ty).clone()
+            };
+            return Some(pipeline_ty(&range_var_ty(&bound(start), &bound(end))));
+        }
         if let Some(ty) = builtin_method_ty(receiver, method) {
             return Some(ty);
         }

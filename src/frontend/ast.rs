@@ -691,6 +691,16 @@ pub struct CallArg {
     pub span: Span,
 }
 
+impl CallArg {
+    pub(crate) fn read(expr: Expr) -> Self {
+        CallArg {
+            mode: ParamMode::Read,
+            span: expr.span(),
+            expr,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Pattern {
     Variant {
@@ -862,6 +872,28 @@ impl Expr {
         match self {
             Expr::Comptime { expr, .. } => expr.transparent(),
             _ => self.relabelled().map_or(self, Expr::transparent),
+        }
+    }
+
+    /// The parameters and the body of a closure with `N` parameters. The body of a closure or a
+    /// function that has a name is a call.
+    pub(crate) fn as_closure<const N: usize>(&self) -> Option<([String; N], Expr)> {
+        match self {
+            Expr::Closure { params, body, .. } => {
+                Some((params.clone().try_into().ok()?, (**body).clone()))
+            }
+            Expr::Var(callee, span) => {
+                let params: [String; N] =
+                    std::array::from_fn(|nth| format!("__pipeline_arg_{nth}"));
+                let args = params.iter().map(|p| Expr::Var(p.clone(), *span));
+                let call = Expr::Call {
+                    callee: callee.clone(),
+                    args: args.map(CallArg::read).collect(),
+                    span: *span,
+                };
+                Some((params, call))
+            }
+            _ => None,
         }
     }
 

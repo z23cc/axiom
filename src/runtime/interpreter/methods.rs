@@ -3,6 +3,19 @@ use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
 use crate::opt::mono::merged_stage;
 use crate::verify::expr_ty::vec_elem_ty;
 
+/// A value of a pipeline, for the `Vec` that keeps it. `lower_tries_and_ranges` makes a loop of
+/// every pipeline whose values do not fit.
+fn stage_item(value: &Value) -> Result<u64, RuntimeFault> {
+    let item = match value {
+        Value::Unit => Some(0),
+        value => value.as_i128().and_then(|n| u64::try_from(n).ok()),
+    };
+    item.ok_or_else(|| {
+        let value = value.display();
+        RuntimeFault::RuntimeError(format!("a pipeline cannot keep {value} in a `Vec` of u64"))
+    })
+}
+
 impl<'a> Interpreter<'a> {
     #[inline(never)]
     pub(super) fn eval_method_call(
@@ -15,25 +28,10 @@ impl<'a> Interpreter<'a> {
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
         let (method, merged) = merged_stage(method);
-        if receiver == "Range" && method == "new" {
-            let lo = args
-                .first()
-                .map(|a| self.eval_expr(&a.expr, env, old_env, old_tables))
-                .transpose()?
-                .and_then(|v| v.as_i128())
-                .unwrap_or(0) as u64;
-            let hi = args
-                .get(1)
-                .map(|a| self.eval_expr(&a.expr, env, old_env, old_tables))
-                .transpose()?
-                .and_then(|v| v.as_i128())
-                .unwrap_or(0) as u64;
-            let items: Vec<u64> = if lo < hi {
-                (lo..hi).collect()
-            } else {
-                Vec::new()
-            };
-            return Ok(self.world.stage_vec(items, true));
+        if let ("Range", "new", [lo, hi]) = (receiver, method, args) {
+            let lo = stage_item(&self.eval_expr(&lo.expr, env, old_env, old_tables)?)?;
+            let hi = stage_item(&self.eval_expr(&hi.expr, env, old_env, old_tables)?)?;
+            return Ok(self.world.stage_vec((lo..hi).collect(), true));
         }
         // Zero-cost higher-order Vec combinators (`v.map(|x| ...)`, `v.filter(|x| ...)`, `v.fold(init, |a, x| ...)`, `.count()`, `.collect()`)
         if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
@@ -94,7 +92,7 @@ impl<'a> Interpreter<'a> {
                                 cenv.insert(p.clone(), Value::U64(val));
                                 self.eval_own_body(&body, &mut cenv, old_env, old_tables)?
                             };
-                            out_vec.push(res.as_i128().unwrap_or(0) as u64);
+                            out_vec.push(stage_item(&res)?);
                         }
                         Ok(self.world.stage_vec(out_vec, merged))
                     }
@@ -209,9 +207,7 @@ impl<'a> Interpreter<'a> {
                     }
                     "fold" => {
                         let init = if let Some(a0) = args.first() {
-                            self.eval_expr(&a0.expr, env, old_env, old_tables)?
-                                .as_i128()
-                                .unwrap_or(0) as u64
+                            stage_item(&self.eval_expr(&a0.expr, env, old_env, old_tables)?)?
                         } else {
                             0
                         };
@@ -238,7 +234,7 @@ impl<'a> Interpreter<'a> {
                                 cenv.insert(xp.clone(), Value::U64(val));
                                 self.eval_own_body(&body, &mut cenv, old_env, old_tables)?
                             };
-                            acc = res.as_i128().unwrap_or(0) as u64;
+                            acc = stage_item(&res)?;
                         }
                         Ok(Value::U64(acc))
                     }
