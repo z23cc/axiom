@@ -367,7 +367,7 @@ pub fn ship_project(
         .filter(|v| v.status == VerifyStatus::Proven)
         .map(|v| v.fn_name.clone())
         .collect();
-    let target = compile_native_target(&cur_mod, &proven_set, out_bin, fast)?;
+    let target = compile_native_target(&report.for_codegen(&cur_mod), &proven_set, out_bin, fast)?;
     stages.push(format!("build: {} -> {}", target, out_bin.display()));
 
     let cert = embed_proof_certificate(out_bin, &cur_mod, &report, &target)?;

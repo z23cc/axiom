@@ -385,12 +385,12 @@ impl X86Emitter {
         self.emit(&[0x0f, 0x05]);
     }
 
-    fn emit_jit_entry_stub(&mut self) {
+    fn emit_jit_entry_stub(&mut self, entry: &str) {
         self.emit(&[0x55, 0x48, 0x89, 0xe5]);
         self.emit(&[0xe8]);
         let p = self.code.len();
         self.emit_i32(0);
-        self.call_patches.push((p, "main".to_string()));
+        self.call_patches.push((p, entry.to_owned()));
         self.emit(&[0x5d, 0xc3]);
     }
 
@@ -1352,6 +1352,14 @@ pub fn compile_to_x86_64_jit_bytes_with_proofs(
     module: &Module,
     proven_fns: &BTreeSet<String>,
 ) -> Result<X86JitCompiled, String> {
+    compile_x86_64_jit_entry(module, "main", proven_fns)
+}
+
+fn compile_x86_64_jit_entry(
+    module: &Module,
+    entry: &str,
+    proven_fns: &BTreeSet<String>,
+) -> Result<X86JitCompiled, String> {
     let t0 = Instant::now();
     let mut m = module.clone();
     let _mono = specialize_module(&mut m);
@@ -1361,22 +1369,9 @@ pub fn compile_to_x86_64_jit_bytes_with_proofs(
     let mut emitter = X86Emitter::new(&m)?;
     emitter.jit_mode = true;
     emitter.proven_fns = proven_fns.clone();
-    let main_fn = m
-        .items
-        .iter()
-        .find_map(|it| match it {
-            Item::Fn(f) if f.name == "main" => Some(f),
-            _ => None,
-        })
-        .ok_or_else(|| "`x86_64` JIT requires a `fn main()` entry point".to_string())?;
-    let main_kind_tag = match ValKind::from_type(&main_fn.ret_ty) {
-        ValKind::Unsigned => 0,
-        ValKind::Signed => 1,
-        ValKind::Float => 2,
-        ValKind::Bool => 3,
-    };
+    let main_kind_tag = super::jit_entry_kind(&m, entry)?;
 
-    emitter.emit_jit_entry_stub();
+    emitter.emit_jit_entry_stub(entry);
     emitter.emit_functions(&m)?;
     emitter.finalize()?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
@@ -1403,6 +1398,11 @@ pub fn compile_to_x86_64_jit_bytes_with_proofs(
 /// Zero-Disk In-Process Linux x86_64 `mmap(RWX)` JIT compilation & execution!
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
+    jit_run_x86_64_entry(module, "main")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn jit_run_x86_64_entry(module: &Module, entry: &str) -> Result<Arm64JitResult, String> {
     use crate::codegen_arm64::JitValue;
     use std::ffi::c_void;
 
@@ -1425,7 +1425,7 @@ pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
     }
 
     let t_total = Instant::now();
-    let compiled = compile_to_x86_64_jit_bytes(module)?;
+    let compiled = compile_x86_64_jit_entry(module, entry, &BTreeSet::new())?;
     let map_sz = compiled.bytes.len().max(16).div_ceil(4096) * 4096;
     let map_failed = (!0usize) as *mut c_void;
     let ptr = unsafe {
@@ -1493,20 +1493,25 @@ pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
 
 /// Platform-dispatching native zero-disk JIT (`MAP_JIT` on Apple Silicon, `mmap(RWX)` on Linux x86_64)!
 pub fn jit_run_native(module: &Module) -> Result<Arm64JitResult, String> {
+    jit_run_native_entry(module, "main")
+}
+
+/// Bind the JIT stub to a named entry without rewriting calls or cached function bodies.
+pub fn jit_run_native_entry(module: &Module, entry: &str) -> Result<Arm64JitResult, String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        crate::codegen_arm64::jit_run_arm64(module)
+        crate::codegen_arm64::jit_run_arm64_entry(module, entry, &BTreeSet::new())
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        jit_run_x86_64(module)
+        jit_run_x86_64_entry(module, entry)
     }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     )))]
     {
-        let _ = module;
+        let _ = (module, entry);
         Err("in-process native JIT requires Apple Silicon macOS or Linux x86_64".into())
     }
 }

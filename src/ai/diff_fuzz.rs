@@ -1,18 +1,7 @@
-//! Axiom v3.1 Zero-Miscompilation Differential Compiler Fuzzer (`src/ai/diff_fuzz.rs`, `axiom diff-fuzz`).
+//! Deterministic differential compiler tests (`axiom diff-fuzz`).
 //!
-//! Csmith / Rustlantis-inspired deterministic random Axiom program generator & 4-way
-//! differential oracle designed to catch ANY subtle miscompilation across:
-//!   1. Reference AST Interpreter (`Interpreter`)
-//!   2. Post-SSA & E-Graph Optimized AST (`optimize_module` + `Interpreter`)
-//!   3. Live Zero-LLVM Native JIT (`jit_run_native`: ARM64 `MAP_JIT` / Linux x86_64 `mmap`)
-//!   4. Cross-Target SSA-Direct Codegen Verification (BOTH ARM64 AND x86_64 machine emitters!)
-//!
-//! Stress-tests 5 compiler torture families:
-//!   - Family 0: High Register Pressure (20..28 simultaneously live locals forcing Poletto–Sarkar Spilling!)
-//!   - Family 1: 4× Loop Unrolling Edge Cases (trip counts 0..25 + cross-fn inlining + LICM + GVN + SCCP)
-//!   - Family 2: Native IEEE-754 `f64` Floating-Point Loops, Comparisons, Unary Neg & Calls
-//!   - Family 3: Signed `i64` Arithmetic, Wrapping Ops, Shifts, Div/Mod & Nested Diamond Phis
-//!   - Family 4: Multi-Function Callee-Saved & Spill-Frame Stability Across Nested Calls (`has_calls=true`)
+//! Compare reference and optimized AST execution with the host JIT, including the
+//! result type and exact bits. Both ARM64 and x86_64 must emit machine code.
 
 use crate::codegen_arm64::{compile_to_arm64_jit_words, JitValue};
 use crate::codegen_x86_64::{compile_to_x86_64_jit_bytes, jit_run_native};
@@ -24,6 +13,7 @@ use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct DiffDivergence {
+    pub case_index: usize,
     pub seed: u64,
     pub family: String,
     pub stage: String,
@@ -32,7 +22,19 @@ pub struct DiffDivergence {
     pub source: String,
 }
 
-#[derive(Debug, Clone)]
+impl DiffDivergence {
+    // Generation depends on both the case index and seed. Re-run the same
+    // prefix, including a possible u64 wraparound in the original campaign.
+    fn replay_command(&self) -> String {
+        let base = self.seed.wrapping_sub(self.case_index as u64);
+        format!(
+            "axiom diff-fuzz --seed 0x{base:016x} --seeds {}",
+            self.case_index + 1
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct DiffFuzzReport {
     pub programs_tested: usize,
     pub programs_passed: usize,
@@ -97,54 +99,55 @@ fn jit_to_canonical_bits(v: &JitValue) -> (u8, u64) {
 /// Generate a deterministic, valid, terminating, overflow-safe Axiom stress program for `seed`.
 pub fn generate_stress_program(case_idx: usize, seed: u64) -> (&'static str, String) {
     let mut rng = Rng::new(seed ^ ((case_idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95)));
-    let family_id = match case_idx % 16 {
-        0 | 5 | 10 => 0,
-        1 | 6 | 11 => 1,
-        2 | 7 => 2,
-        3 | 8 => 3,
-        4 | 9 => 4,
-        12 => 5,
-        13 => 6,
-        14 => 7,
-        _ => 8,
-    };
-    match family_id {
-        0 => (
+    // Alternate the secondary branch cases across two rounds while retaining
+    // the original spill, unroll and floating-point workloads.
+    match case_idx % 16 {
+        0 | 5 | 10 => (
             "high_reg_pressure_spill",
             gen_high_pressure_spill(&mut rng, case_idx),
         ),
-        1 => (
+        1 | 6 | 11 => (
             "unroll_4x_inlining_gvn_licm",
             gen_unroll_inlining_gvn(&mut rng, case_idx),
         ),
-        2 => (
+        2 | 7 => (
             "ieee754_f64_loops_and_branches",
             gen_f64_stress(&mut rng, case_idx),
         ),
-        3 => (
+        3 if case_idx % 32 == 3 => (
             "signed_i64_diamond_phis",
             gen_signed_i64_diamond(&mut rng, case_idx),
         ),
-        4 => (
+        4 | 9 => (
             "nested_calls_callee_saved_spills",
             gen_nested_calls_spill(&mut rng, case_idx),
         ),
-        5 => (
+        12 => (
             "full_ssa_nested_struct_and_mut",
             gen_nested_struct_mut(&mut rng, case_idx),
         ),
-        6 => (
+        13 => (
             "full_ssa_payload_enum_match_guards",
             gen_payload_enum_match(&mut rng, case_idx),
         ),
-        7 => (
+        14 => (
             "full_ssa_vec_cond_take_and_drop",
             gen_vec_cond_take_drop(&mut rng, case_idx),
         ),
-        _ => (
+        15 => (
             "full_ssa_generics_mixed_signedness",
             gen_generics_mixed_signedness(&mut rng, case_idx),
         ),
+        8 if case_idx % 32 == 8 => (
+            "short_circuit_mut_bool",
+            gen_short_circuit(&mut rng, case_idx),
+        ),
+        3 => ("tuple_str_match", gen_tuple_str_match(&mut rng, case_idx)),
+        8 => (
+            "capturing_vec_chain",
+            gen_capturing_vec_chain(&mut rng, case_idx),
+        ),
+        _ => unreachable!(),
     }
 }
 
@@ -422,20 +425,21 @@ fn gen_payload_enum_match(rng: &mut Rng, idx: usize) -> String {
          fn main() -> i64 {{\n\
              let mut sum: i64 = 0;\n\
              let mut i: i64 = 0;\n\
+             let mut uval: u64 = 4;\n\
              while i < {n} {{\n\
                  let rem: i64 = i % 3;\n\
                  let p: Packet = if rem == 0 {{\n\
                      Packet.Signed {{ v: (i * 5) - 30 }}\n\
                  }} else {{\n\
                      if rem == 1 {{\n\
-                         let uval: u64 = 4;\n\
-                         Packet.Raw {{ u: uval + (i * 7) }}\n\
+                         Packet.Raw {{ u: uval }}\n\
                      }} else {{\n\
                          Packet.Empty\n\
                      }}\n\
                  }};\n\
                  sum = sum + eval_pkt(p, i - 4);\n\
                  i = i + 1;\n\
+                 uval = uval + 7;\n\
              }}\n\
              sum\n\
          }}\n"
@@ -522,172 +526,168 @@ fn gen_generics_mixed_signedness(rng: &mut Rng, idx: usize) -> String {
     )
 }
 
-/// Run `count` randomized multi-family compiler differential fuzzing cases across
-/// AST Interpreter, Post-SSA Optimized AST, Live Native JIT, and Cross-Target ARM64+x86_64 codegen!
+fn gen_short_circuit(rng: &mut Rng, idx: usize) -> String {
+    let start = rng.range(0, 1000);
+    let lhs = rng.range(1, 31);
+    let rhs = rng.range(32, 63);
+    let expected = rng.range(0, 2) != 0;
+    format!(
+        r#"module fuzz_short_{idx}
+fn hit(mut n: u64, delta: u64) -> bool {{
+    n = n + delta;
+    true
+}}
+fn visit(gate: bool) -> bool {{
+    let mut n: u64 = {start};
+    let a = gate && hit(mut n, {lhs});
+    let b = gate || hit(mut n, {rhs});
+    let delta: u64 = if gate {{ {lhs} }} else {{ {rhs} }};
+    n == {start} + delta && a == gate && b
+}}
+fn main() -> bool {{
+    let ok = visit(true) && visit(false);
+    ok == {expected}
+}}
+"#
+    )
+}
+
+fn gen_tuple_str_match(rng: &mut Rng, idx: usize) -> String {
+    let a = rng.range(1, 100);
+    let b = rng.range(1, 100);
+    let k = rng.range(2, 17);
+    format!(
+        r#"module fuzz_patterns_{idx}
+fn score(cmd: str, a: u64, b: u64) -> u64 {{
+    let weight: u64 = match cmd {{
+        "get" => 1,
+        "set" => {k},
+        _ => 100,
+    }};
+    let pair = (a, b);
+    match pair {{
+        (0, y) => weight + y,
+        (x, 0) => weight * x,
+        (x, y) => weight * x + y,
+    }}
+}}
+fn main() -> u64 {{
+    score("set", {a}, 0) + score("get", 0, {b}) + score("other", {a}, {b})
+}}
+"#
+    )
+}
+
+fn gen_capturing_vec_chain(rng: &mut Rng, idx: usize) -> String {
+    let length = rng.range(0, 24);
+    let scale = rng.range(2, 20);
+    let bias = rng.range(1, 100);
+    let cutoff = rng.range(0, length + 1) * scale + bias;
+    format!(
+        r#"module fuzz_capture_{idx}
+fn main() -> u64 {{
+    let mut v = Vec.new();
+    for i in 0..{length} {{ v.push(i); }}
+    let scale: u64 = {scale};
+    let bias: u64 = {bias};
+    let cutoff: u64 = {cutoff};
+    let transform = |x| x * scale + bias;
+    let mapped = v.map(transform);
+    let selected = mapped.filter(|x| x >= cutoff);
+    let total = selected.fold(0, |acc, x| acc + x + bias);
+    total + selected.len()
+}}
+"#
+    )
+}
+
+/// Run a prefix of the deterministic generator schedule.
 pub fn run_differential_fuzz(count: usize, base_seed: u64) -> DiffFuzzReport {
     let t0 = Instant::now();
-    let mut programs_passed = 0usize;
-    let mut ssa_direct_arm64_fns = 0usize;
-    let mut ssa_direct_x86_fns = 0usize;
-    let mut spilled_arm64_slots = 0usize;
-    let mut spilled_x86_slots = 0usize;
-    let mut unrolled_loops_verified = 0usize;
-    let mut f64_ops_verified = 0usize;
-    let mut divergences = Vec::new();
-
+    let mut report = DiffFuzzReport {
+        programs_tested: count,
+        ..Default::default()
+    };
     for idx in 0..count {
         let seed = base_seed.wrapping_add(idx as u64);
         let (family, src) = generate_stress_program(idx, seed);
-
-        let m = match parse_module(&src) {
-            Ok(m) => m,
-            Err(e) => {
-                divergences.push(DiffDivergence {
-                    seed,
-                    family: family.into(),
-                    stage: "parse".into(),
-                    expected: "valid generated module".into(),
-                    actual: e.message,
-                    source: src,
-                });
-                continue;
-            }
-        };
-
-        // 1. Reference AST Interpreter
-        let mut interp_ref = Interpreter::new(&m, seed);
-        let ref_val = match interp_ref.call_fn("main", &mut []) {
-            Ok(v) => v,
-            Err(f) => {
-                divergences.push(DiffDivergence {
-                    seed,
-                    family: family.into(),
-                    stage: "interp_ref".into(),
-                    expected: "clean execution".into(),
-                    actual: f.display(),
-                    source: src,
-                });
-                continue;
-            }
-        };
-        let Some(ref_bits) = value_to_canonical_bits(&ref_val) else {
-            continue;
-        };
-
-        // 2. Post-SSA & E-Graph Optimized AST Interpreter (catches Middle-End SSA miscompilation!)
-        let mut m_opt = m.clone();
-        let _ = optimize_module(&mut m_opt);
-        let mut interp_opt = Interpreter::new(&m_opt, seed);
-        match interp_opt.call_fn("main", &mut []) {
-            Ok(opt_v) => {
-                if value_to_canonical_bits(&opt_v) != Some(ref_bits) {
-                    divergences.push(DiffDivergence {
-                        seed,
-                        family: family.into(),
-                        stage: "ssa_opt_ast_vs_ref".into(),
-                        expected: ref_val.display(),
-                        actual: opt_v.display(),
-                        source: src,
-                    });
-                    continue;
-                }
-            }
-            Err(f) => {
-                divergences.push(DiffDivergence {
-                    seed,
-                    family: family.into(),
-                    stage: "ssa_opt_ast_fault".into(),
-                    expected: ref_val.display(),
-                    actual: f.display(),
-                    source: src,
-                });
-                continue;
-            }
+        match check_case(&mut report, seed, &src) {
+            Ok(()) => report.programs_passed += 1,
+            Err((stage, expected, actual)) => report.divergences.push(DiffDivergence {
+                case_index: idx,
+                seed,
+                family: family.into(),
+                stage: stage.into(),
+                expected,
+                actual,
+                source: src,
+            }),
         }
+    }
+    report.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    report
+}
 
-        // 3. Cross-Target ARM64 & x86_64 SSA-Direct Machine Codegen verification!
-        match compile_to_arm64_jit_words(&m) {
-            Ok(a64) => {
-                ssa_direct_arm64_fns += a64.ssa_direct_fns;
-                spilled_arm64_slots += a64.ssa_spills_used;
-                unrolled_loops_verified += a64.ssa_loops_unrolled;
-                f64_ops_verified += a64.ssa_f64_ops;
-            }
-            Err(e) => {
-                divergences.push(DiffDivergence {
-                    seed,
-                    family: family.into(),
-                    stage: "arm64_codegen".into(),
-                    expected: "clean ARM64 emit".into(),
-                    actual: e,
-                    source: src,
-                });
-                continue;
-            }
-        }
-        match compile_to_x86_64_jit_bytes(&m) {
-            Ok(x64) => {
-                ssa_direct_x86_fns += x64.ssa_direct_fns;
-                spilled_x86_slots += x64.ssa_spills_used;
-                f64_ops_verified += x64.ssa_f64_ops;
-            }
-            Err(e) => {
-                divergences.push(DiffDivergence {
-                    seed,
-                    family: family.into(),
-                    stage: "x86_64_codegen".into(),
-                    expected: "clean x86_64 emit".into(),
-                    actual: e,
-                    source: src,
-                });
-                continue;
-            }
-        }
-
-        // 4. Live Bare-Metal Native JIT Execution (bit-exact comparison against Interpreter!)
-        match jit_run_native(&m) {
-            Ok(jr) => {
-                let jit_bits = jit_to_canonical_bits(&jr.value);
-                if jit_bits != ref_bits {
-                    divergences.push(DiffDivergence {
-                        seed,
-                        family: family.into(),
-                        stage: "native_jit_vs_ref".into(),
-                        expected: format!("{} (bits=0x{:016x})", ref_val.display(), ref_bits.1),
-                        actual: format!("{} (bits=0x{:016x})", jr.value.display(), jit_bits.1),
-                        source: src,
-                    });
-                    continue;
-                }
-            }
-            Err(e) => {
-                divergences.push(DiffDivergence {
-                    seed,
-                    family: family.into(),
-                    stage: "native_jit_exec".into(),
-                    expected: ref_val.display(),
-                    actual: e,
-                    source: src,
-                });
-                continue;
-            }
-        }
-
-        programs_passed += 1;
+fn check_case(
+    report: &mut DiffFuzzReport,
+    seed: u64,
+    src: &str,
+) -> Result<(), (&'static str, String, String)> {
+    let m = parse_module(src).map_err(|e| ("parse", "valid generated module".into(), e.message))?;
+    let check = crate::check::check_module(&m);
+    if let Some(error) = check.diagnostics.iter().find(|d| d.severity == "ERROR") {
+        return Err((
+            "tier0",
+            "well-typed generated module".into(),
+            format!(
+                "{} at {}:{}: {}",
+                error.code, error.line, error.col, error.message
+            ),
+        ));
     }
 
-    DiffFuzzReport {
-        programs_tested: count,
-        programs_passed,
-        ssa_direct_arm64_fns,
-        ssa_direct_x86_fns,
-        spilled_arm64_slots,
-        spilled_x86_slots,
-        unrolled_loops_verified,
-        f64_ops_verified,
-        divergences,
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    let ref_val = Interpreter::new(&m, seed)
+        .call_fn("main", &mut [])
+        .map_err(|f| ("interp_ref", "clean execution".into(), f.display()))?;
+    let ref_bits = value_to_canonical_bits(&ref_val)
+        .ok_or_else(|| ("interp_ref", "scalar result".into(), ref_val.display()))?;
+
+    let mut m_opt = m.clone();
+    optimize_module(&mut m_opt);
+    let opt_val = Interpreter::new(&m_opt, seed)
+        .call_fn("main", &mut [])
+        .map_err(|f| ("ssa_opt_ast_fault", ref_val.display(), f.display()))?;
+    if value_to_canonical_bits(&opt_val) != Some(ref_bits) {
+        return Err((
+            "ssa_opt_ast_vs_ref",
+            format!("{ref_val:?}"),
+            format!("{opt_val:?}"),
+        ));
     }
+
+    let arm = compile_to_arm64_jit_words(&m)
+        .map_err(|e| ("arm64_codegen", "clean ARM64 emit".into(), e))?;
+    report.ssa_direct_arm64_fns += arm.ssa_direct_fns;
+    report.spilled_arm64_slots += arm.ssa_spills_used;
+    report.unrolled_loops_verified += arm.ssa_loops_unrolled;
+    report.f64_ops_verified += arm.ssa_f64_ops;
+
+    let x86 = compile_to_x86_64_jit_bytes(&m)
+        .map_err(|e| ("x86_64_codegen", "clean x86_64 emit".into(), e))?;
+    report.ssa_direct_x86_fns += x86.ssa_direct_fns;
+    report.spilled_x86_slots += x86.ssa_spills_used;
+    report.f64_ops_verified += x86.ssa_f64_ops;
+
+    let jr = jit_run_native(&m).map_err(|e| ("native_jit_exec", ref_val.display(), e))?;
+    let jit_bits = jit_to_canonical_bits(&jr.value);
+    if jit_bits != ref_bits {
+        return Err((
+            "native_jit_vs_ref",
+            format!("{ref_val:?} (bits=0x{:016x})", ref_bits.1),
+            format!("{:?} (bits=0x{:016x})", jr.value, jit_bits.1),
+        ));
+    }
+    Ok(())
 }
 
 pub fn render_diff_fuzz_json(rep: &DiffFuzzReport) -> String {
@@ -696,12 +696,15 @@ pub fn render_diff_fuzz_json(rep: &DiffFuzzReport) -> String {
         .iter()
         .map(|d| {
             format!(
-                "{{\"seed\": {}, \"family\": {}, \"stage\": {}, \"expected\": {}, \"actual\": {}}}",
+                "{{\"seed\": {}, \"family\": {}, \"stage\": {}, \"expected\": {}, \"actual\": {}, \"case_index\": {}, \"source\": {}, \"replay\": {}}}",
                 d.seed,
                 json::esc(&d.family),
                 json::esc(&d.stage),
                 json::esc(&d.expected),
-                json::esc(&d.actual)
+                json::esc(&d.actual),
+                d.case_index,
+                json::esc(&d.source),
+                json::esc(&d.replay_command())
             )
         })
         .collect();
@@ -722,11 +725,9 @@ pub fn render_diff_fuzz_json(rep: &DiffFuzzReport) -> String {
 }
 
 pub fn render_diff_fuzz_human(rep: &DiffFuzzReport) -> String {
-    let mut out = String::from(
-        "=== Axiom v3.2 Zero-Miscompilation Differential Compiler Fuzzer (9 Families) ===\n",
-    );
+    let mut out = String::from("=== Axiom Differential Compiler Fuzzer (12 Families) ===\n");
     out.push_str(&format!(
-        "  Programs Verified:  {}/{} ({:.2} ms)\n  SSA-Direct Fns:     ARM64={} | x86_64={}\n  Spill Slots Proven: ARM64={} | x86_64={}\n  4× Unrolled Loops:  {}\n  IEEE-754 f64 Ops:   {}\n  Divergences Found:  {}\n",
+        "  Programs Passed:    {}/{} ({:.2} ms)\n  SSA-Direct Fns:     ARM64={} | x86_64={}\n  Spill Slots Used:   ARM64={} | x86_64={}\n  4× Unrolled Loops:  {}\n  IEEE-754 f64 Ops:   {}\n  Divergences Found:  {}\n",
         rep.programs_passed,
         rep.programs_tested,
         rep.elapsed_ms,
@@ -740,9 +741,76 @@ pub fn render_diff_fuzz_human(rep: &DiffFuzzReport) -> String {
     ));
     for d in rep.divergences.iter().take(5) {
         out.push_str(&format!(
-            "  ✗ DIVERGENCE [seed={} family={} stage={}]: expected={} actual={}\n",
-            d.seed, d.family, d.stage, d.expected, d.actual
+            "  ✗ DIVERGENCE [seed={} family={} stage={}]: expected={} actual={}\n    Replay: {}\n",
+            d.seed,
+            d.family,
+            d.stage,
+            d.expected,
+            d.actual,
+            d.replay_command()
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn generated_cycle_is_reproducible_and_well_typed() {
+        let mut families = BTreeSet::new();
+        for idx in 0..32 {
+            let seed = (u64::MAX - 15).wrapping_add(idx as u64);
+            let (family, src) = generate_stress_program(idx, seed);
+            let repeated = generate_stress_program(idx, seed);
+            assert_eq!((family, &src), (repeated.0, &repeated.1));
+            let module = parse_module(&src).unwrap();
+            let checked = crate::check::check_module(&module);
+            assert!(!checked.has_errors(), "{family}: {:?}", checked.diagnostics);
+            families.insert(family);
+        }
+        assert_eq!(families.len(), 12);
+    }
+
+    #[test]
+    fn invalid_or_uncomparable_programs_report_the_failing_stage() {
+        let mut report = DiffFuzzReport::default();
+        for (source, stage) in [
+            ("module m\nfn main() -> u64 { undefined_name }", "tier0"),
+            ("module m\nfn main() -> str { \"hi\" }", "interp_ref"),
+        ] {
+            let err = check_case(&mut report, 0, source).unwrap_err();
+            assert_eq!(err.0, stage, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn divergence_includes_exact_source_and_replay_after_seed_wraparound() {
+        let (family, source) = generate_stress_program(19, 0);
+        let report = DiffFuzzReport {
+            programs_tested: 20,
+            programs_passed: 19,
+            divergences: vec![DiffDivergence {
+                case_index: 19,
+                seed: 0,
+                family: family.into(),
+                stage: "native_jit_vs_ref".into(),
+                expected: "1".into(),
+                actual: "2".into(),
+                source: source.clone(),
+            }],
+            ..Default::default()
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&render_diff_fuzz_json(&report)).unwrap();
+        let failure = &json["divergences"][0];
+        let replay = "axiom diff-fuzz --seed 0xffffffffffffffed --seeds 20";
+        assert_eq!(json["all_clean"], false);
+        assert_eq!(failure["source"], source);
+        assert_eq!(failure["case_index"], 19);
+        assert_eq!(failure["replay"], replay);
+        assert!(render_diff_fuzz_human(&report).contains(replay));
+    }
 }

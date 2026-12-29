@@ -1567,6 +1567,20 @@ impl<'a> FnWasmCompiler<'a> {
             }
             Expr::Binary { op, lhs, rhs, .. } => {
                 let lt = self.emit_expr(lhs, out)?;
+                // The AST path handles RPCs and other expressions that do not lower to SSA.
+                // A WebAssembly select or bitwise operation would evaluate both sides.
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    out.extend_from_slice(&[0x04, VAL_I32]); // if (result i32)
+                    if *op == BinOp::And {
+                        self.emit_expr(rhs, out)?;
+                        out.extend_from_slice(&[0x05, 0x41, 0]); // else false
+                    } else {
+                        out.extend_from_slice(&[0x41, 1, 0x05]); // true, else
+                        self.emit_expr(rhs, out)?;
+                    }
+                    out.push(0x0B);
+                    return Ok(TypeExpr::Bool);
+                }
                 let rt = self.emit_expr(rhs, out)?;
                 let signed = lt == TypeExpr::I64 || rt == TypeExpr::I64;
                 let num_ty = if signed { TypeExpr::I64 } else { TypeExpr::U64 };
@@ -1635,14 +1649,7 @@ impl<'a> FnWasmCompiler<'a> {
                         out.push(if signed { 0x59 } else { 0x5A });
                         Ok(TypeExpr::Bool)
                     }
-                    BinOp::And => {
-                        out.push(0x71); // i32.and
-                        Ok(TypeExpr::Bool)
-                    }
-                    BinOp::Or => {
-                        out.push(0x72); // i32.or
-                        Ok(TypeExpr::Bool)
-                    }
+                    BinOp::And | BinOp::Or => unreachable!("short circuit emitted above"),
                 }
             }
             Expr::Call { callee, args, .. } => {
