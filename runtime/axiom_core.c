@@ -849,6 +849,57 @@ void axiom_vec_sort_str(void* vp) {
     }
 }
 
+void axiom_vec_reverse(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || !v->data || v->len < 2) return;
+    uint64_t i = 0, j = v->len - 1;
+    while (i < j) {
+        uint64_t t = v->data[i];
+        v->data[i] = v->data[j];
+        v->data[j] = t;
+        i++;
+        j--;
+    }
+}
+
+void axiom_vec_clear(void* vp) {
+    AxVec* v = (AxVec*)vp;
+    if (!v) return;
+    v->len = 0;
+}
+
+uint64_t axiom_vec_contains(void* vp, uint64_t needle) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || !v->data) return 0;
+    for (uint64_t i = 0; i < v->len; i++) {
+        if (v->data[i] == needle) return 1;
+    }
+    return 0;
+}
+
+uint64_t axiom_vec_contains_f64(void* vp, double needle) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || !v->data) return 0;
+    for (uint64_t i = 0; i < v->len; i++) {
+        double d = 0.0;
+        memcpy(&d, &v->data[i], sizeof(double));
+        if (d == needle) return 1;
+    }
+    return 0;
+}
+
+uint64_t axiom_vec_contains_str(void* vp, const char* needle) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || !v->data) return 0;
+    const char* nb = needle ? needle : "";
+    for (uint64_t i = 0; i < v->len; i++) {
+        const char* cur = (const char*)(uintptr_t)v->data[i];
+        if (!cur) cur = "";
+        if (strcmp(cur, nb) == 0) return 1;
+    }
+    return 0;
+}
+
 uint64_t ax_platform_timer_us(void) {
 #ifdef __APPLE__
     static mach_timebase_info_data_t tb = {0, 0};
@@ -2525,32 +2576,53 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
 #include <sched.h>
 #include <stdatomic.h>
 
-// Lock-free Vyukov MPMC ring buffer fast-path (2048 slots lazily allocated on first send so
-// idle channels occupy only ~320 bytes, 128B cache-line isolated cursors, zero DMB ISH fence)
-// with unbounded mutex-backed overflow deque when >2048 unread items accumulate.
-#define AX_CHAN_RING 2048u
-#define AX_CHAN_MASK (AX_CHAN_RING - 1u)
+// Wait-Free Segmented MPMC Channel (4096-slot segments, 2-level radix directory):
+//   - Idle channel allocates ZERO segments/tables (~512B).
+//   - Fast-path `send`: single wait-free `fetch_add` on `enq_pos` (ZERO CAS retry storms,
+//     ZERO overflow mutex!), release-store `ready[idx] = 1`, zero `DMB ISH` on ARM64.
+//   - Fast-path `recv`: lock-free `deq_pos` claim, acquire-load `ready[idx]`, immediate
+//     segment `free()` once all 4096 slots are consumed (UAF-free: directory slots are
+//     never reused across segment IDs and a segment stays pinned while any slot is live).
+#define AX_CHAN_SEG_SHIFT 12u
+#define AX_CHAN_SEG_SIZE  (1u << AX_CHAN_SEG_SHIFT)
+#define AX_CHAN_SEG_MASK  (AX_CHAN_SEG_SIZE - 1u)
+#define AX_CHAN_L2_SHIFT  10u
+#define AX_CHAN_L2_SIZE   (1u << AX_CHAN_L2_SHIFT)
+#define AX_CHAN_L2_MASK   (AX_CHAN_L2_SIZE - 1u)
+#define AX_CHAN_L1_MAX    1024u
 
 typedef struct {
-    _Atomic uint64_t seq;
-    uint64_t val;
-} AxChanCell;
+    _Alignas(128) _Atomic uint32_t consumed;
+    _Alignas(128) uint64_t vals[AX_CHAN_SEG_SIZE];
+    _Alignas(128) _Atomic uint8_t ready[AX_CHAN_SEG_SIZE];
+} AxChanSeg;
 
 typedef struct {
-    _Atomic(AxChanCell*) ring;
+    _Atomic(AxChanSeg*) segs[AX_CHAN_L2_SIZE];
+} AxChanL2;
+
+typedef struct {
+    _Atomic(AxChanL2*) l2[AX_CHAN_L1_MAX];
+} AxChanL1;
+
+static _Atomic uint64_t g_ax_chan_id_seq = 1;
+
+typedef struct {
+    uint64_t chan_id;
+    _Atomic(AxChanL1*) l1;
     _Alignas(128) _Atomic uint64_t enq_pos;
     _Alignas(128) _Atomic uint64_t deq_pos;
+    _Atomic uint64_t cached_enq;
     _Alignas(128) _Atomic int32_t waiters;
-    _Atomic uint64_t overflow_cnt;
-    uint64_t* ov_buf;
-    uint64_t ov_head;
-    uint64_t ov_tail;
-    uint64_t ov_count;
-    uint64_t ov_cap;
     int64_t refcount;
+    pthread_mutex_t seg_mu;
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } AxChannel;
+
+static _Thread_local uint64_t tl_chan_id = 0;
+static _Thread_local uint64_t tl_chan_sid = UINT64_MAX;
+static _Thread_local AxChanSeg* tl_chan_seg = NULL;
 
 static inline void ax_cpu_relax(void) {
 #if defined(__aarch64__)
@@ -2562,33 +2634,88 @@ static inline void ax_cpu_relax(void) {
 #endif
 }
 
-static AxChanCell* ax_chan_ensure_ring(AxChannel* ch) {
-    AxChanCell* r = atomic_load_explicit(&ch->ring, memory_order_acquire);
-    if (__builtin_expect(r != NULL, 1)) return r;
-    pthread_mutex_lock(&ch->mu);
-    r = atomic_load_explicit(&ch->ring, memory_order_relaxed);
-    if (!r) {
-        r = (AxChanCell*)calloc(AX_CHAN_RING, sizeof(AxChanCell));
-        if (r) {
-            for (uint64_t i = 0; i < AX_CHAN_RING; i++) {
-                atomic_init(&r[i].seq, i);
-            }
-            atomic_store_explicit(&ch->ring, r, memory_order_release);
+static AxChanSeg* ax_chan_get_seg_slow(AxChannel* ch, uint64_t sid) {
+    uint64_t i1 = sid >> AX_CHAN_L2_SHIFT;
+    uint64_t i2 = sid & AX_CHAN_L2_MASK;
+    if (i1 >= AX_CHAN_L1_MAX) return NULL;
+    pthread_mutex_lock(&ch->seg_mu);
+    AxChanL1* l1 = atomic_load_explicit(&ch->l1, memory_order_relaxed);
+    if (!l1) {
+        l1 = (AxChanL1*)calloc(1, sizeof(AxChanL1));
+        if (!l1) { pthread_mutex_unlock(&ch->seg_mu); return NULL; }
+        atomic_store_explicit(&ch->l1, l1, memory_order_release);
+    }
+    AxChanL2* l2 = atomic_load_explicit(&l1->l2[i1], memory_order_relaxed);
+    if (!l2) {
+        l2 = (AxChanL2*)calloc(1, sizeof(AxChanL2));
+        if (!l2) { pthread_mutex_unlock(&ch->seg_mu); return NULL; }
+        atomic_store_explicit(&l1->l2[i1], l2, memory_order_release);
+    }
+    AxChanSeg* seg = atomic_load_explicit(&l2->segs[i2], memory_order_relaxed);
+    if (!seg) {
+        seg = (AxChanSeg*)calloc(1, sizeof(AxChanSeg));
+        if (seg) {
+            atomic_store_explicit(&l2->segs[i2], seg, memory_order_release);
         }
     }
-    pthread_mutex_unlock(&ch->mu);
-    return r;
+    pthread_mutex_unlock(&ch->seg_mu);
+    return seg;
+}
+
+static inline AxChanSeg* ax_chan_get_seg(AxChannel* ch, uint64_t sid) {
+    if (__builtin_expect(tl_chan_id == ch->chan_id && tl_chan_sid == sid, 1)) {
+        return tl_chan_seg;
+    }
+    uint64_t i1 = sid >> AX_CHAN_L2_SHIFT;
+    uint64_t i2 = sid & AX_CHAN_L2_MASK;
+    AxChanSeg* seg = NULL;
+    AxChanL1* l1 = atomic_load_explicit(&ch->l1, memory_order_acquire);
+    if (__builtin_expect(l1 != NULL && i1 < AX_CHAN_L1_MAX, 1)) {
+        AxChanL2* l2 = atomic_load_explicit(&l1->l2[i1], memory_order_acquire);
+        if (__builtin_expect(l2 != NULL, 1)) {
+            seg = atomic_load_explicit(&l2->segs[i2], memory_order_acquire);
+        }
+    }
+    if (__builtin_expect(seg == NULL, 0)) {
+        seg = ax_chan_get_seg_slow(ch, sid);
+    }
+    if (__builtin_expect(seg != NULL, 1)) {
+        tl_chan_id = ch->chan_id;
+        tl_chan_sid = sid;
+        tl_chan_seg = seg;
+    }
+    return seg;
+}
+
+static void ax_chan_retire_seg(AxChannel* ch, uint64_t sid, AxChanSeg* seg) {
+    if (tl_chan_id == ch->chan_id && tl_chan_sid == sid) {
+        tl_chan_id = 0;
+        tl_chan_sid = UINT64_MAX;
+        tl_chan_seg = NULL;
+    }
+    uint64_t i1 = sid >> AX_CHAN_L2_SHIFT;
+    uint64_t i2 = sid & AX_CHAN_L2_MASK;
+    AxChanL1* l1 = atomic_load_explicit(&ch->l1, memory_order_acquire);
+    if (l1 && i1 < AX_CHAN_L1_MAX) {
+        AxChanL2* l2 = atomic_load_explicit(&l1->l2[i1], memory_order_acquire);
+        if (l2) {
+            atomic_store_explicit(&l2->segs[i2], NULL, memory_order_release);
+        }
+    }
+    free(seg);
 }
 
 void* axiom_chan_new(void) {
     AxChannel* ch = (AxChannel*)calloc(1, sizeof(AxChannel));
     if (!ch) return NULL;
-    atomic_init(&ch->ring, NULL);
+    ch->chan_id = atomic_fetch_add_explicit(&g_ax_chan_id_seq, 1, memory_order_relaxed);
+    atomic_init(&ch->l1, NULL);
     atomic_init(&ch->enq_pos, 0);
     atomic_init(&ch->deq_pos, 0);
+    atomic_init(&ch->cached_enq, 0);
     atomic_init(&ch->waiters, 0);
-    atomic_init(&ch->overflow_cnt, 0);
     ch->refcount = 1;
+    pthread_mutex_init(&ch->seg_mu, NULL);
     pthread_mutex_init(&ch->mu, NULL);
     pthread_cond_init(&ch->cv, NULL);
     ax_mem_track_alloc();
@@ -2605,144 +2732,115 @@ void axiom_chan_drop(void* cp) {
     AxChannel* ch = (AxChannel*)cp;
     if (!ch) return;
     if (__atomic_sub_fetch(&ch->refcount, 1, __ATOMIC_ACQ_REL) > 0) return;
+    if (tl_chan_id == ch->chan_id) {
+        tl_chan_id = 0;
+        tl_chan_sid = UINT64_MAX;
+        tl_chan_seg = NULL;
+    }
+    pthread_mutex_destroy(&ch->seg_mu);
     pthread_mutex_destroy(&ch->mu);
     pthread_cond_destroy(&ch->cv);
-    AxChanCell* r = atomic_load_explicit(&ch->ring, memory_order_relaxed);
-    free(r);
-    free(ch->ov_buf);
+    AxChanL1* l1 = atomic_load_explicit(&ch->l1, memory_order_relaxed);
+    if (l1) {
+        for (uint64_t i1 = 0; i1 < AX_CHAN_L1_MAX; i1++) {
+            AxChanL2* l2 = atomic_load_explicit(&l1->l2[i1], memory_order_relaxed);
+            if (l2) {
+                for (uint64_t i2 = 0; i2 < AX_CHAN_L2_SIZE; i2++) {
+                    AxChanSeg* seg = atomic_load_explicit(&l2->segs[i2], memory_order_relaxed);
+                    if (seg) free(seg);
+                }
+                free(l2);
+            }
+        }
+        free(l1);
+    }
     free(ch);
     ax_mem_track_free();
-}
-
-static int ax_chan_try_enq_ring(AxChannel* ch, AxChanCell* ring, uint64_t val) {
-    uint64_t pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);
-    for (;;) {
-        AxChanCell* cell = &ring[pos & AX_CHAN_MASK];
-        uint64_t seq = atomic_load_explicit(&cell->seq, memory_order_acquire);
-        int64_t diff = (int64_t)seq - (int64_t)pos;
-        if (diff == 0) {
-            if (atomic_compare_exchange_weak_explicit(
-                    &ch->enq_pos, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
-                cell->val = val;
-                atomic_store_explicit(&cell->seq, pos + 1, memory_order_seq_cst);
-                return 1;
-            }
-            ax_cpu_relax();
-        } else if (diff < 0) {
-            return 0; // ring full
-        } else {
-            ax_cpu_relax();
-            pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);
-        }
-    }
-}
-
-static int ax_chan_try_deq_ring(AxChannel* ch, uint64_t* out) {
-    AxChanCell* ring = atomic_load_explicit(&ch->ring, memory_order_acquire);
-    if (!ring) return 0;
-    uint64_t pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
-    for (;;) {
-        AxChanCell* cell = &ring[pos & AX_CHAN_MASK];
-        uint64_t seq = atomic_load_explicit(&cell->seq, memory_order_acquire);
-        int64_t diff = (int64_t)seq - (int64_t)(pos + 1);
-        if (diff == 0) {
-            if (atomic_compare_exchange_weak_explicit(
-                    &ch->deq_pos, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
-                *out = cell->val;
-                atomic_store_explicit(&cell->seq, pos + AX_CHAN_RING, memory_order_release);
-                return 1;
-            }
-        } else if (diff < 0) {
-            return 0; // ring empty
-        } else {
-            pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
-        }
-    }
 }
 
 void axiom_chan_send(void* cp, uint64_t val) {
     AxChannel* ch = (AxChannel*)cp;
     if (!ch) return;
-    AxChanCell* ring = ax_chan_ensure_ring(ch);
-    if (__builtin_expect(ring != NULL, 1)) {
-        for (int spin = 0; spin < 32; spin++) {
-            if (ax_chan_try_enq_ring(ch, ring, val)) {
-                if (__builtin_expect(
-                        atomic_load_explicit(&ch->waiters, memory_order_acquire) > 0, 0)) {
-                    pthread_mutex_lock(&ch->mu);
-                    pthread_cond_signal(&ch->cv);
-                    pthread_mutex_unlock(&ch->mu);
-                }
-                return;
-            }
-            ax_cpu_relax();
+    uint64_t pos = atomic_fetch_add_explicit(&ch->enq_pos, 1, memory_order_seq_cst);
+    uint64_t sid = pos >> AX_CHAN_SEG_SHIFT;
+    uint32_t idx = (uint32_t)(pos & AX_CHAN_SEG_MASK);
+    AxChanSeg* seg = ax_chan_get_seg(ch, sid);
+    if (__builtin_expect(seg != NULL, 1)) {
+        uint32_t v_slot = ((idx & 255u) << 4) | (idx >> 8);
+        uint32_t r_slot = ((idx & 31u) << 7) | (idx >> 5);
+        seg->vals[v_slot] = val;
+        atomic_store_explicit(&seg->ready[r_slot], 1, memory_order_release);
+    }
+    if (__builtin_expect(atomic_load_explicit(&ch->waiters, memory_order_seq_cst) > 0, 0)) {
+        pthread_mutex_lock(&ch->mu);
+        pthread_cond_broadcast(&ch->cv);
+        pthread_mutex_unlock(&ch->mu);
+    }
+}
+
+static inline int ax_chan_try_claim_deq(AxChannel* ch, uint64_t* out_pos) {
+    uint64_t pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
+    uint64_t ce = atomic_load_explicit(&ch->cached_enq, memory_order_relaxed);
+    for (;;) {
+        if (__builtin_expect(pos >= ce, 0)) {
+            ce = atomic_load_explicit(&ch->enq_pos, memory_order_acquire);
+            atomic_store_explicit(&ch->cached_enq, ce, memory_order_relaxed);
+            if (pos >= ce) return 0;
         }
-    }
-    // Unbounded overflow fallback when >2048 items are queued simultaneously
-    pthread_mutex_lock(&ch->mu);
-    if (ch->ov_count == ch->ov_cap) {
-        uint64_t nc = ch->ov_cap ? ch->ov_cap * 2 : 64;
-        uint64_t* nb = (uint64_t*)malloc(nc * sizeof(uint64_t));
-        for (uint64_t i = 0; i < ch->ov_count; i++) {
-            nb[i] = ch->ov_buf[(ch->ov_head + i) % ch->ov_cap];
+        if (atomic_compare_exchange_weak_explicit(
+                &ch->deq_pos, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
+            *out_pos = pos;
+            return 1;
         }
-        free(ch->ov_buf);
-        ch->ov_buf = nb;
-        ch->ov_head = 0;
-        ch->ov_tail = ch->ov_count;
-        ch->ov_cap = nc;
+        ax_cpu_relax();
     }
-    ch->ov_buf[ch->ov_tail] = val;
-    ch->ov_tail = (ch->ov_tail + 1) % ch->ov_cap;
-    ch->ov_count++;
-    atomic_fetch_add_explicit(&ch->overflow_cnt, 1, memory_order_release);
-    if (atomic_load_explicit(&ch->waiters, memory_order_relaxed) > 0) {
-        pthread_cond_signal(&ch->cv);
-    }
-    pthread_mutex_unlock(&ch->mu);
 }
 
 uint64_t axiom_chan_recv(void* cp) {
     AxChannel* ch = (AxChannel*)cp;
     if (!ch) return 0;
-    uint64_t v = 0;
+    uint64_t pos = 0;
     for (;;) {
-        if (ax_chan_try_deq_ring(ch, &v)) return v;
-        if (atomic_load_explicit(&ch->overflow_cnt, memory_order_acquire) > 0) {
-            pthread_mutex_lock(&ch->mu);
-            if (ch->ov_count > 0) {
-                v = ch->ov_buf[ch->ov_head];
-                ch->ov_head = (ch->ov_head + 1) % ch->ov_cap;
-                ch->ov_count--;
-                atomic_fetch_sub_explicit(&ch->overflow_cnt, 1, memory_order_release);
-                pthread_mutex_unlock(&ch->mu);
-                return v;
-            }
-            pthread_mutex_unlock(&ch->mu);
-        }
+        if (ax_chan_try_claim_deq(ch, &pos)) break;
+        int claimed = 0;
         for (int s = 0; s < 64; s++) {
-            if (ax_chan_try_deq_ring(ch, &v)) return v;
+            if (ax_chan_try_claim_deq(ch, &pos)) { claimed = 1; break; }
             ax_cpu_relax();
         }
+        if (claimed) break;
         pthread_mutex_lock(&ch->mu);
         atomic_fetch_add_explicit(&ch->waiters, 1, memory_order_seq_cst);
-        int got_ring = ax_chan_try_deq_ring(ch, &v);
-        if (!got_ring && ch->ov_count == 0) {
+        if (!ax_chan_try_claim_deq(ch, &pos)) {
             pthread_cond_wait(&ch->cv, &ch->mu);
             atomic_fetch_sub_explicit(&ch->waiters, 1, memory_order_relaxed);
             pthread_mutex_unlock(&ch->mu);
             continue;
         }
         atomic_fetch_sub_explicit(&ch->waiters, 1, memory_order_relaxed);
-        if (!got_ring && ch->ov_count > 0) {
-            v = ch->ov_buf[ch->ov_head];
-            ch->ov_head = (ch->ov_head + 1) % ch->ov_cap;
-            ch->ov_count--;
-            atomic_fetch_sub_explicit(&ch->overflow_cnt, 1, memory_order_release);
-        }
         pthread_mutex_unlock(&ch->mu);
-        return v;
+        break;
     }
+
+    uint64_t sid = pos >> AX_CHAN_SEG_SHIFT;
+    uint32_t idx = (uint32_t)(pos & AX_CHAN_SEG_MASK);
+    AxChanSeg* seg = ax_chan_get_seg(ch, sid);
+    if (!seg) return 0;
+    uint32_t v_slot = ((idx & 255u) << 4) | (idx >> 8);
+    uint32_t r_slot = ((idx & 31u) << 7) | (idx >> 5);
+    int spin = 0;
+    while (atomic_load_explicit(&seg->ready[r_slot], memory_order_acquire) == 0) {
+        if (++spin < 128) {
+            ax_cpu_relax();
+        } else {
+            sched_yield();
+            spin = 0;
+        }
+    }
+    uint64_t v = seg->vals[v_slot];
+    if (atomic_fetch_add_explicit(&seg->consumed, 1, memory_order_acq_rel) == AX_CHAN_SEG_SIZE - 1) {
+        ax_chan_retire_seg(ch, sid, seg);
+    }
+    return v;
 }
 
 uint64_t axiom_chan_len(void* cp) {
@@ -2750,8 +2848,7 @@ uint64_t axiom_chan_len(void* cp) {
     if (!ch) return 0;
     uint64_t e = atomic_load_explicit(&ch->enq_pos, memory_order_acquire);
     uint64_t d = atomic_load_explicit(&ch->deq_pos, memory_order_acquire);
-    uint64_t rlen = e >= d ? (e - d) : 0;
-    return rlen + atomic_load_explicit(&ch->overflow_cnt, memory_order_acquire);
+    return e >= d ? (e - d) : 0;
 }
 
 void* axiom_ctx_alloc(uint64_t nwords) {
@@ -3715,6 +3812,62 @@ void* axiom_str_split(const char* s, const char* delim) {
         if (!hit) break;
         cur = hit + dlen;
     }
+    return out;
+}
+
+const char* axiom_str_join(void* vp, const char* sep) {
+    AxVec* v = (AxVec*)vp;
+    if (!v || !v->data || v->len == 0) return "";
+    const char* sp = sep ? sep : "";
+    size_t sep_len = strlen(sp);
+    size_t total = 0;
+    for (uint64_t i = 0; i < v->len; i++) {
+        const char* p = (const char*)(uintptr_t)v->data[i];
+        if (p) total += strlen(p);
+        if (i + 1 < v->len) total += sep_len;
+    }
+    char* out = ax_alloc_str_buf(total);
+    if (!out) return "";
+    char* dst = out;
+    for (uint64_t i = 0; i < v->len; i++) {
+        const char* p = (const char*)(uintptr_t)v->data[i];
+        if (p) {
+            size_t pn = strlen(p);
+            if (pn > 0) memcpy(dst, p, pn);
+            dst += pn;
+        }
+        if (i + 1 < v->len && sep_len > 0) {
+            memcpy(dst, sp, sep_len);
+            dst += sep_len;
+        }
+    }
+    *dst = '\0';
+    return out;
+}
+
+const char* axiom_str_to_lower(const char* s) {
+    if (!s) return "";
+    size_t n = strlen(s);
+    char* out = ax_alloc_str_buf(n);
+    if (!out) return "";
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+    }
+    out[n] = '\0';
+    return out;
+}
+
+const char* axiom_str_to_upper(const char* s) {
+    if (!s) return "";
+    size_t n = strlen(s);
+    char* out = ax_alloc_str_buf(n);
+    if (!out) return "";
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : (char)c;
+    }
+    out[n] = '\0';
     return out;
 }
 

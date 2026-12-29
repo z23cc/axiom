@@ -773,13 +773,36 @@ impl<'e> Typer<'_, 'e> {
         let mut branches = Vec::new();
         for arm in arms.iter().filter(|a| !expr_always_terminates(&a.body)) {
             let outer = self.locals.len();
-            if let Some(bound) = self.bound(&arm.pattern, scrutinee) {
-                self.locals.push(bound);
-            }
+            let sty = self.expr(scrutinee);
+            self.push_pattern_bindings(&arm.pattern, sty, scrutinee);
             branches.push(self.expr(&arm.body));
             self.locals.truncate(outer);
         }
         self.types.join(branches)
+    }
+
+    fn push_pattern_bindings(
+        &mut self,
+        pattern: &'e Pattern,
+        pat_ty: Option<TypeExpr>,
+        scrutinee: &'e Expr,
+    ) {
+        match pattern {
+            Pattern::Tuple(pats) => {
+                for (i, sub) in pats.iter().enumerate() {
+                    let elem_ty = pat_ty
+                        .as_ref()
+                        .and_then(|t| self.types.member(t, &format!("_{i}")));
+                    self.push_pattern_bindings(sub, elem_ty, scrutinee);
+                }
+            }
+            Pattern::Bind(name) => self.locals.push((name, pat_ty)),
+            _ => {
+                if let Some(bound) = self.bound(pattern, scrutinee) {
+                    self.locals.push(bound);
+                }
+            }
+        }
     }
 
     fn bound(
@@ -800,7 +823,9 @@ impl<'e> Typer<'_, 'e> {
             Pattern::Variant { bind: None, .. }
             | Pattern::Wildcard
             | Pattern::Int(_)
-            | Pattern::Bool(_) => None,
+            | Pattern::Bool(_)
+            | Pattern::Str(_)
+            | Pattern::Tuple(_) => None,
         }
     }
 
@@ -843,7 +868,9 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
         ("Str", "eq_slice" | "slice_eq" | "eq" | "contains" | "starts_with" | "ends_with") => {
             TypeExpr::Bool
         }
-        ("Str", "concat" | "slice" | "trim" | "replace") => TypeExpr::Str,
+        ("Str", "concat" | "slice" | "trim" | "replace" | "join" | "to_lower" | "to_upper") => {
+            TypeExpr::Str
+        }
         ("Str", "split") => named("Vec<str>"),
         ("Str", "find_byte") => TypeExpr::I64,
         ("Str", _) => TypeExpr::U64,
@@ -915,14 +942,16 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
             (_, "push" | "set" | "reserve") => TypeExpr::Unit,
             (_, "get") => elem,
             (_, "len") => TypeExpr::U64,
-            ("Vec<str>", "sort") => TypeExpr::Unit,
+            ("Vec<str>", "sort" | "reverse" | "clear") => TypeExpr::Unit,
+            ("Vec<str>", "contains") => TypeExpr::Bool,
             ("Vec<str>", "get_unchecked") => elem,
             ("Vec<str>", "set_unchecked") => TypeExpr::Unit,
             ("Vec<str>", _) => return None,
             (_, "set_unchecked") => TypeExpr::Unit,
             (_, "get_unchecked") => elem,
             ("Vec" | "Vec<f64>" | "Vec<u8>" | "Vec<f32>", "bytes") => TypeExpr::U64,
-            ("Vec" | "Vec<f64>", "sort") => TypeExpr::Unit,
+            ("Vec" | "Vec<f64>", "sort" | "reverse" | "clear") => TypeExpr::Unit,
+            ("Vec" | "Vec<f64>", "contains") => TypeExpr::Bool,
             ("Vec<f64>", "sum") => TypeExpr::F64,
             ("Vec<f32>", "pop" | "sum") => TypeExpr::F64,
             ("Vec<u8>", "pop" | "sum") => TypeExpr::U64,

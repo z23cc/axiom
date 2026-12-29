@@ -549,6 +549,8 @@ pub struct AuditDiffReport {
     pub verdict: String, // "AXIOM_LOCK_PASS" | "AXIOM_LOCK_VIOLATED"
     pub axiom_violations: Vec<AxiomViolation>,
     pub proof_regressions: Vec<String>,
+    pub mem_regressions: Vec<String>,
+    pub perf_regressions: Vec<String>,
     pub fns_body_changed: Vec<String>,
     pub tier0_errors: usize,
     pub tier1_proven: usize,
@@ -585,6 +587,17 @@ fn canonical_fields(fields: &[FieldDef]) -> Vec<String> {
 }
 
 pub fn audit_diff_modules(old_src: &str, new_src: &str) -> Result<AuditDiffReport, String> {
+    audit_diff_modules_with_opts(old_src, new_src, false, false)
+}
+
+/// Machine-auditable Axiom Lock diff gate with optional static/live memory regression checking
+/// (`check_mem`) and JIT performance regression checking (`check_perf`).
+pub fn audit_diff_modules_with_opts(
+    old_src: &str,
+    new_src: &str,
+    check_mem: bool,
+    check_perf: bool,
+) -> Result<AuditDiffReport, String> {
     let old_mod =
         parse_module(old_src).map_err(|e| format!("old module parse error: {}", e.message))?;
     let new_mod =
@@ -1009,8 +1022,108 @@ pub fn audit_diff_modules(old_src: &str, new_src: &str) -> Result<AuditDiffRepor
         .filter(|v| v.status == VerifyStatus::Unchecked)
         .count();
 
+    let mut mem_regressions: Vec<String> = Vec::new();
+    let mut perf_regressions: Vec<String> = Vec::new();
+
+    if (check_mem || check_perf) && tier0_errors == 0 {
+        if let (Ok(old_mp), Ok(new_mp)) = (
+            crate::mem_profile::profile_memory_module(&old_mod, false),
+            crate::mem_profile::profile_memory_module(&new_mod, false),
+        ) {
+            if check_mem {
+                if !old_mp.metal_linked && new_mp.metal_linked {
+                    mem_regressions.push(
+                        "unexpected Metal/Foundation linking introduced (+~12 MB baseline RSS)"
+                            .into(),
+                    );
+                }
+                if new_mp.soa_vecs_lowered < old_mp.soa_vecs_lowered {
+                    mem_regressions.push(format!(
+                        "Auto-SoA Vec<Struct> lowering regressed: {} -> {}",
+                        old_mp.soa_vecs_lowered, new_mp.soa_vecs_lowered
+                    ));
+                }
+                if new_mp.soa_dead_cols_eliminated < old_mp.soa_dead_cols_eliminated {
+                    mem_regressions.push(format!(
+                        "Auto-SoA dead-column DCE regressed: {} -> {} eliminated columns",
+                        old_mp.soa_dead_cols_eliminated, new_mp.soa_dead_cols_eliminated
+                    ));
+                }
+                if new_mp.auto_arenas_promoted < old_mp.auto_arenas_promoted {
+                    mem_regressions.push(format!(
+                        "Auto-Arena escape promotion regressed: {} -> {} arenas",
+                        old_mp.auto_arenas_promoted, new_mp.auto_arenas_promoted
+                    ));
+                }
+                let old_fn_hints: BTreeSet<(&str, &str)> = old_mp
+                    .functions
+                    .iter()
+                    .flat_map(|f| {
+                        f.hints
+                            .iter()
+                            .map(move |h| (f.fn_name.as_str(), h.as_str()))
+                    })
+                    .collect();
+                for f in &new_mp.functions {
+                    for h in &f.hints {
+                        if !old_fn_hints.contains(&(f.fn_name.as_str(), h.as_str())) {
+                            mem_regressions.push(format!(
+                                "new allocation hotspot in fn `{}`: {}",
+                                f.fn_name, h
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let has_main = |m: &Module| {
+            m.items
+                .iter()
+                .any(|it| matches!(it, Item::Fn(f) if f.name == "main" && f.params.is_empty()))
+        };
+        if has_main(&old_mod) && has_main(&new_mod) {
+            let measure_jit = |m: &Module, iters: usize| -> Option<(i64, u64)> {
+                let mut m_spec = m.clone();
+                let _ = crate::mono::specialize_module(&mut m_spec);
+                let live_before = unsafe { crate::backend::jit_rt::axiom_mem_live_allocs() };
+                let mut times = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    let res = crate::backend::codegen_x86_64::jit_run_native(&m_spec).ok()?;
+                    times.push((res.exec_ns / 1000) as u64);
+                }
+                let live_after = unsafe { crate::backend::jit_rt::axiom_mem_live_allocs() };
+                times.sort_unstable();
+                let median_us = times[times.len() / 2];
+                Some((live_after as i64 - live_before as i64, median_us))
+            };
+            let iters = if check_perf { 5 } else { 1 };
+            if let (Some((old_leak, old_us)), Some((new_leak, new_us))) =
+                (measure_jit(&old_mod, iters), measure_jit(&new_mod, iters))
+            {
+                if check_mem && new_leak > old_leak && new_leak > 0 {
+                    mem_regressions.push(format!(
+                        "heap allocation leak detected in main(): live_allocs delta {} -> +{}",
+                        old_leak, new_leak
+                    ));
+                }
+                if check_perf
+                    && new_us > old_us.saturating_mul(3) / 2
+                    && new_us.saturating_sub(old_us) > 100
+                {
+                    let ratio = (new_us as f64) / (old_us.max(1) as f64);
+                    perf_regressions.push(format!(
+                        "JIT execution regressed {:.2}x: {} us -> {} us",
+                        ratio, old_us, new_us
+                    ));
+                }
+            }
+        }
+    }
+
     let passed = violations.is_empty()
         && proof_regressions.is_empty()
+        && mem_regressions.is_empty()
+        && perf_regressions.is_empty()
         && tier0_errors == 0
         && tier1_failed == 0;
 
@@ -1025,6 +1138,8 @@ pub fn audit_diff_modules(old_src: &str, new_src: &str) -> Result<AuditDiffRepor
         },
         axiom_violations: violations,
         proof_regressions,
+        mem_regressions,
+        perf_regressions,
         fns_body_changed,
         tier0_errors,
         tier1_proven,
@@ -1048,13 +1163,15 @@ pub fn render_audit_diff_json(rep: &AuditDiffReport) -> String {
         })
         .collect();
     format!(
-        "{{\n  \"old_module\": {},\n  \"new_module\": {},\n  \"verdict\": {},\n  \"passed\": {},\n  \"axiom_violations\": {},\n  \"proof_regressions\": {},\n  \"fns_body_changed\": {},\n  \"tier0_errors\": {},\n  \"tier1_proven\": {},\n  \"tier1_failed\": {},\n  \"tier1_fallback\": {},\n  \"tier1_unchecked\": {}\n}}",
+        "{{\n  \"old_module\": {},\n  \"new_module\": {},\n  \"verdict\": {},\n  \"passed\": {},\n  \"axiom_violations\": {},\n  \"proof_regressions\": {},\n  \"mem_regressions\": {},\n  \"perf_regressions\": {},\n  \"fns_body_changed\": {},\n  \"tier0_errors\": {},\n  \"tier1_proven\": {},\n  \"tier1_failed\": {},\n  \"tier1_fallback\": {},\n  \"tier1_unchecked\": {}\n}}",
         json::esc(&rep.old_module),
         json::esc(&rep.new_module),
         json::esc(&rep.verdict),
         rep.passed,
         json::raw_array(&viols),
         json::str_array(&rep.proof_regressions),
+        json::str_array(&rep.mem_regressions),
+        json::str_array(&rep.perf_regressions),
         json::str_array(&rep.fns_body_changed),
         rep.tier0_errors,
         rep.tier1_proven,
@@ -1092,6 +1209,12 @@ pub fn render_audit_diff_human(rep: &AuditDiffReport) -> String {
     }
     for r in &rep.proof_regressions {
         out.push_str(&format!("  ✗ PROOF REGRESSION: {}\n", r));
+    }
+    for m in &rep.mem_regressions {
+        out.push_str(&format!("  ✗ MEMORY REGRESSION: {}\n", m));
+    }
+    for p in &rep.perf_regressions {
+        out.push_str(&format!("  ✗ PERF REGRESSION: {}\n", p));
     }
     out
 }
@@ -1144,7 +1267,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
             )),
             "notifications/initialized" => None,
             "tools/list" => Some(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 multi-core Z3 formal proofs and return structured counterexamples & typed holes\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Auto-normalize AI cross-language syntax slips, repair effects/failures, run Z3 CEGIS branched hole synthesis & loop invariants to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_synth\",\"description\":\"Spec-driven whole-module synthesis: takes requires/ensures/test + ?synth holes and synthesizes a Z3-proven, test-passing implementation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_verify\",\"description\":\"Z3 mathematical equivalence & Axiom-Lock diff prover: proves ∀x old(x)==new(x) across refactors/optimizations or returns exact diverging counterexample\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}},{{\"name\":\"axiom_migrate\",\"description\":\"Migrate Python/Go/Rust/Blood source code directly into Z3-verified, optimized Axiom with performance report\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"from\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_debug_trace\",\"description\":\"Time-travel counterexample debugger: replays Z3 ProofFailed counterexamples and failing tests step-by-step and returns line-by-line branch/variable JSON traces\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_jit_run\",\"description\":\"Zero-disk in-process native JIT compile+execute (Apple Silicon MAP_JIT + Linux x86_64 mmap) with optional warm incremental function cache (`incremental: true`)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"incremental\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_perf_explain\",\"description\":\"AI Performance Oracle: explain which optimizations fired (Z3 O(1) loops, k-order O(log n) matrix fast-pow, auto-@memo, Metal 3 GPU fusion) and give actionable hints\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_tournament\",\"description\":\"Speculative Parallel Patch Tournament: evaluate K candidate bodies in parallel with Axiom Lock + Z3 + sub-ms ARM64 codegen and return the mathematically proven fastest winner\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"candidates\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"source\",\"fn_name\",\"candidates\"]}}}},{{\"name\":\"axiom_context_pack\",\"description\":\"Zero-redundancy AI workspace pack (supports single-file `source` or multi-file `root` + optional `focus` symbol blast-radius slicing; saves 85-99% tokens)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"focus\":{{\"type\":\"string\"}},\"hops\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_build_fast\",\"description\":\"Sub-millisecond direct ARM64 Mach-O compilation (ZERO LLVM/clang/ld/codesign) returning instruction count, compile_us & optimization stats\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_test\",\"description\":\"Run Tier 0 + Z3 proofs + all embedded `test` blocks deterministically\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole, replace_body, add_fn, add_test) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\",\"add_fn\",\"add_test\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay, input shrinking, and optional native JIT acceleration (`jit: true`) under Virtual OS/Fs HAL\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\"}},\"jit\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_cluster_sim\",\"description\":\"Run multi-node deterministic distributed chaos simulation (drops, duplicates, reorders) with automatic trace shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"nodes\":{{\"type\":\"integer\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fuzz\",\"description\":\"In-process --jit million-exec/s concolic fuzzer with delta shrinking and regression test generation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_bindgen\",\"description\":\"Zero-Trust C header (.h) bindgen into Tainted/uses{{Ffi}} Axiom extern fn declarations\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"header\":{{\"type\":\"string\"}},\"module_name\":{{\"type\":\"string\"}}}},\"required\":[\"header\"]}}}},{{\"name\":\"axiom_verify_loop\",\"description\":\"Single-call Autonomous AI Verification Loop: Auto-Fix + Spec Synth + Tier 0 + Multi-Core Z3 + Tests + --jit Concolic Fuzzer + Perf Oracle + Proof Certificate metadata\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_verify_bin\",\"description\":\"Check binary and certificate integrity only. Use the CLI with --trusted-key to authenticate a signer.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"binary_path\":{{\"type\":\"string\"}}}},\"required\":[\"binary_path\"]}}}},{{\"name\":\"axiom_ship\",\"description\":\"One-command autonomous shipping: Auto-Fix + Spec Synth + Z3 Safety/Termination + --jit Concolic Fuzz-Heal + Native Build + SHA-256 AXCERT01 Certified Binary\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"out_path\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}},\"fast\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_impact\",\"description\":\"Whole-repository semantic blast-radius analyzer: computes direct & transitive callers, affected files, affected Z3 theorems, affected tests, capabilities & token savings\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}}}},\"required\":[\"symbol\"]}}}},{{\"name\":\"axiom_repo_map\",\"description\":\"Spec-First Whole-Repo Semantic Index: strips 100% of function bodies to emit types, contracts, effects & CSG hashes (85-99% token savings)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_superopt\",\"description\":\"Z3-Verified Auto-Superoptimizer & Live JIT Microbenchmark Tournament: proves ∀x equivalence and races SSA-Direct 4x Unrolled JIT & Z3 O(1) rewrites on bare metal\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_apply_patches\",\"description\":\"Apply all compiler-emitted Tier 0 AutoPatches (ownership take, mutability, effects, impl stubs) in 1 deterministic round\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_fuzz\",\"description\":\"Zero-Miscompilation Differential Compiler Fuzzer: generates random stress programs across 9 families (spilling, 4x unroll, IEEE-754 f64, signed i64, nested calls, structs/mut, payload enums, Vec/take/Drop, generics) and cross-verifies Interpreter vs SSA vs ARM64/x86_64 Native JIT\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"seeds\":{{\"type\":\"integer\"}},\"seed\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_audit_diff\",\"description\":\"Axiom Lock PR/Agent hard gate: verifies 0 axiom violations (contracts, capabilities, Secret/Tainted, refinements, FFI surface, schemas) and 0 Z3 proof regressions across revisions\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}},{{\"name\":\"axiom_fmt\",\"description\":\"Format an Axiom source file into canonical style\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_symbols\",\"description\":\"List semantic symbols (functions, structs, tables, typestates, effects, impl methods) in a source file or multi-file workspace with optional query filter\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_definition\",\"description\":\"Go to definition for an Axiom symbol by name (`Type.method` or `ident`) or 1-indexed (`line`, `col`) across single-file or multi-file workspace\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"col\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_references\",\"description\":\"Find all semantic references to an Axiom symbol (scope-aware for locals, workspace-wide for top-level symbols) by name or 1-indexed (`line`, `col`)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"col\":{{\"type\":\"integer\"}},\"include_declaration\":{{\"type\":\"boolean\"}}}}}}}},{{\"name\":\"axiom_call_hierarchy\",\"description\":\"Return full incoming callers and outgoing callees with call-site ranges for an Axiom function in one roundtrip (single file or multi-file workspace)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"col\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_autofix_and_bench\",\"description\":\"Single-round AI optimization loop: AutoFix 3.0 (syntax, effects, types, Z3 guards, invariants, decreases, cross-fn contracts) + Z3 verification + native in-process JIT benchmark\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_infer_specs\",\"description\":\"AI-Native 4.0 Automatic Specification Inference: synthesizes and Z3-proves missing requires, ensures, decreases, and loop invariants on unannotated Axiom functions\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_profile_mem\",\"description\":\"AI-Native 4.5 Memory Profiler: reports Auto-SoA DCE columns, Auto-Arena promotions, deterministic MVS drops, Metal linking status, allocation hints, and live OS RSS / peak footprint / heap leak delta\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"live\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}}]}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 multi-core Z3 formal proofs and return structured counterexamples & typed holes\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Auto-normalize AI cross-language syntax slips, repair effects/failures, run Z3 CEGIS branched hole synthesis & loop invariants to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_synth\",\"description\":\"Spec-driven whole-module synthesis: takes requires/ensures/test + ?synth holes and synthesizes a Z3-proven, test-passing implementation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_verify\",\"description\":\"Z3 mathematical equivalence & Axiom-Lock diff prover: proves ∀x old(x)==new(x) across refactors/optimizations or returns exact diverging counterexample\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}},{{\"name\":\"axiom_migrate\",\"description\":\"Migrate Python/Go/Rust/Blood source code directly into Z3-verified, optimized Axiom with performance report\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"from\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_debug_trace\",\"description\":\"Time-travel counterexample debugger: replays Z3 ProofFailed counterexamples and failing tests step-by-step and returns line-by-line branch/variable JSON traces\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_jit_run\",\"description\":\"Zero-disk in-process native JIT compile+execute (Apple Silicon MAP_JIT + Linux x86_64 mmap) with optional warm incremental function cache (`incremental: true`)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"incremental\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_perf_explain\",\"description\":\"AI Performance Oracle: explain which optimizations fired (Z3 O(1) loops, k-order O(log n) matrix fast-pow, auto-@memo, Metal 3 GPU fusion) and give actionable hints\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_tournament\",\"description\":\"Speculative Parallel Patch Tournament: evaluate K candidate bodies in parallel with Axiom Lock + Z3 + sub-ms ARM64 codegen and return the mathematically proven fastest winner\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"candidates\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"source\",\"fn_name\",\"candidates\"]}}}},{{\"name\":\"axiom_context_pack\",\"description\":\"Zero-redundancy AI workspace pack (supports single-file `source` or multi-file `root` + optional `focus` symbol blast-radius slicing; saves 85-99% tokens)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"focus\":{{\"type\":\"string\"}},\"hops\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_build_fast\",\"description\":\"Sub-millisecond direct ARM64 Mach-O compilation (ZERO LLVM/clang/ld/codesign) returning instruction count, compile_us & optimization stats\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_test\",\"description\":\"Run Tier 0 + Z3 proofs + all embedded `test` blocks deterministically\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole, replace_body, add_fn, add_test) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\",\"add_fn\",\"add_test\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay, input shrinking, and optional native JIT acceleration (`jit: true`) under Virtual OS/Fs HAL\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\"}},\"jit\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_cluster_sim\",\"description\":\"Run multi-node deterministic distributed chaos simulation (drops, duplicates, reorders) with automatic trace shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"nodes\":{{\"type\":\"integer\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fuzz\",\"description\":\"In-process --jit million-exec/s concolic fuzzer with delta shrinking and regression test generation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_bindgen\",\"description\":\"Zero-Trust C header (.h) bindgen into Tainted/uses{{Ffi}} Axiom extern fn declarations\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"header\":{{\"type\":\"string\"}},\"module_name\":{{\"type\":\"string\"}}}},\"required\":[\"header\"]}}}},{{\"name\":\"axiom_verify_loop\",\"description\":\"Single-call Autonomous AI Verification Loop: Auto-Fix + Spec Synth + Tier 0 + Multi-Core Z3 + Tests + --jit Concolic Fuzzer + Perf Oracle + Proof Certificate metadata\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_verify_bin\",\"description\":\"Check binary and certificate integrity only. Use the CLI with --trusted-key to authenticate a signer.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"binary_path\":{{\"type\":\"string\"}}}},\"required\":[\"binary_path\"]}}}},{{\"name\":\"axiom_ship\",\"description\":\"One-command autonomous shipping: Auto-Fix + Spec Synth + Z3 Safety/Termination + --jit Concolic Fuzz-Heal + Native Build + SHA-256 AXCERT01 Certified Binary\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"out_path\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}},\"fast\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_impact\",\"description\":\"Whole-repository semantic blast-radius analyzer: computes direct & transitive callers, affected files, affected Z3 theorems, affected tests, capabilities & token savings\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}}}},\"required\":[\"symbol\"]}}}},{{\"name\":\"axiom_repo_map\",\"description\":\"Spec-First Whole-Repo Semantic Index: strips 100% of function bodies to emit types, contracts, effects & CSG hashes (85-99% token savings)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_superopt\",\"description\":\"Z3-Verified Auto-Superoptimizer & Live JIT Microbenchmark Tournament: proves ∀x equivalence and races SSA-Direct 4x Unrolled JIT & Z3 O(1) rewrites on bare metal\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_apply_patches\",\"description\":\"Apply all compiler-emitted Tier 0 AutoPatches (ownership take, mutability, effects, impl stubs) in 1 deterministic round\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_fuzz\",\"description\":\"Zero-Miscompilation Differential Compiler Fuzzer: generates random stress programs across 9 families (spilling, 4x unroll, IEEE-754 f64, signed i64, nested calls, structs/mut, payload enums, Vec/take/Drop, generics) and cross-verifies Interpreter vs SSA vs ARM64/x86_64 Native JIT\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"seeds\":{{\"type\":\"integer\"}},\"seed\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_audit_diff\",\"description\":\"Axiom Lock PR/Agent hard gate: verifies 0 axiom violations, 0 Z3 proof regressions, and optional memory/perf regressions (`check_mem`, `check_perf`) across revisions\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}},\"check_mem\":{{\"type\":\"boolean\"}},\"check_perf\":{{\"type\":\"boolean\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}},{{\"name\":\"axiom_fmt\",\"description\":\"Format an Axiom source file into canonical style\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_symbols\",\"description\":\"List semantic symbols (functions, structs, tables, typestates, effects, impl methods) in a source file or multi-file workspace with optional query filter\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_definition\",\"description\":\"Go to definition for an Axiom symbol by name (`Type.method` or `ident`) or 1-indexed (`line`, `col`) across single-file or multi-file workspace\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"col\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_references\",\"description\":\"Find all semantic references to an Axiom symbol (scope-aware for locals, workspace-wide for top-level symbols) by name or 1-indexed (`line`, `col`)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"col\":{{\"type\":\"integer\"}},\"include_declaration\":{{\"type\":\"boolean\"}}}}}}}},{{\"name\":\"axiom_call_hierarchy\",\"description\":\"Return full incoming callers and outgoing callees with call-site ranges for an Axiom function in one roundtrip (single file or multi-file workspace)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"col\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_autofix_and_bench\",\"description\":\"Single-round AI optimization loop: AutoFix 3.0 (syntax, effects, types, Z3 guards, invariants, decreases, cross-fn contracts) + Z3 verification + native in-process JIT benchmark\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_infer_specs\",\"description\":\"AI-Native 5.0 Automatic Specification Inference: synthesizes and Z3-proves missing requires, ensures, decreases, and loop invariants bottom-up across a single file (`source`) or multi-file workspace (`root`)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_profile_mem\",\"description\":\"AI-Native 4.5 Memory Profiler: reports Auto-SoA DCE columns, Auto-Arena promotions, deterministic MVS drops, Metal linking status, allocation hints, and live OS RSS / peak footprint / heap leak delta\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"live\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}}]}}}}",
                 id
             )),
             "tools/call" => {
@@ -1219,10 +1342,21 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                         }
                         Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
                     },
-                    "axiom_infer_specs" => match crate::infer_specs::infer_specs_source(&source) {
-                        Ok(r) => crate::infer_specs::render_infer_specs_json(&r),
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                    },
+                    "axiom_infer_specs" => {
+                        if let Some(root) = string("root") {
+                            match crate::infer_specs::infer_specs_workspace(std::path::Path::new(
+                                &root,
+                            )) {
+                                Ok(r) => crate::infer_specs::render_workspace_infer_specs_json(&r),
+                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                            }
+                        } else {
+                            match crate::infer_specs::infer_specs_source(&source) {
+                                Ok(r) => crate::infer_specs::render_infer_specs_json(&r),
+                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                            }
+                        }
+                    }
                     "axiom_profile_mem" => {
                         let live = !matches!(args.get("live"), Some(json::Value::Bool(false)));
                         match crate::mem_profile::profile_memory_source(&source, live) {
@@ -1541,7 +1675,11 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                     "axiom_audit_diff" => {
                         let old_s = string("old_source").unwrap_or_default();
                         let new_s = string("new_source").unwrap_or_default();
-                        match audit_diff_modules(&old_s, &new_s) {
+                        let check_mem =
+                            matches!(args.get("check_mem"), Some(json::Value::Bool(true)));
+                        let check_perf =
+                            matches!(args.get("check_perf"), Some(json::Value::Bool(true)));
+                        match audit_diff_modules_with_opts(&old_s, &new_s, check_mem, check_perf) {
                             Ok(rep) => render_audit_diff_json(&rep),
                             Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
                         }

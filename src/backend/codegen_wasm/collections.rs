@@ -16,11 +16,20 @@ pub(super) enum RtHelper {
     VecSort,
     VecSortF64,
     VecSortStr,
+    VecReverse,
+    VecContains,
+    VecContainsF64,
+    VecContainsStr,
     VecSumSimd,
     VecSumF64Simd,
     WasiWriteU64,
     WasiWriteI64,
     WasiWriteStr,
+    WasiArgc,
+    WasiArg,
+    WasiClockNs,
+    WasiClockMs,
+    WasiRandU64,
     StrAlloc,
     StrPtr,
     StrByteLen,
@@ -32,6 +41,9 @@ pub(super) enum RtHelper {
     StrTrim,
     StrReplace,
     StrSplit,
+    StrJoin,
+    StrToLower,
+    StrToUpper,
     StrEqSlice,
     StrSliceEq,
     StrBufNew,
@@ -59,21 +71,34 @@ impl RtHelper {
         match self {
             RtHelper::BumpAlloc => (vec![VAL_I32], vec![VAL_I32]),
             RtHelper::VecPush => (vec![VAL_I64, VAL_I64], vec![]),
-            RtHelper::VecSort | RtHelper::VecSortF64 | RtHelper::VecSortStr => {
-                (vec![VAL_I64], vec![])
+            RtHelper::VecSort
+            | RtHelper::VecSortF64
+            | RtHelper::VecSortStr
+            | RtHelper::VecReverse => (vec![VAL_I64], vec![]),
+            RtHelper::VecContains | RtHelper::VecContainsF64 | RtHelper::VecContainsStr => {
+                (vec![VAL_I64, VAL_I64], vec![VAL_I64])
             }
             RtHelper::VecSumSimd => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::VecSumF64Simd => (vec![VAL_I64], vec![VAL_F64]),
             RtHelper::WasiWriteU64 | RtHelper::WasiWriteI64 | RtHelper::WasiWriteStr => {
                 (vec![VAL_I64], vec![])
             }
+            RtHelper::WasiArgc
+            | RtHelper::WasiClockNs
+            | RtHelper::WasiClockMs
+            | RtHelper::WasiRandU64 => (vec![], vec![VAL_I64]),
+            RtHelper::WasiArg => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::StrAlloc => (vec![VAL_I32], vec![VAL_I64]),
             RtHelper::StrPtr | RtHelper::StrByteLen => (vec![VAL_I64], vec![VAL_I32]),
             RtHelper::StrEqI32 | RtHelper::StrGtI32 => (vec![VAL_I64, VAL_I64], vec![VAL_I32]),
             RtHelper::StrHashI32 => (vec![VAL_I64], vec![VAL_I32]),
-            RtHelper::StrContains | RtHelper::StrSplit => (vec![VAL_I64, VAL_I64], vec![VAL_I64]),
-            RtHelper::StrToU64 => (vec![VAL_I64], vec![VAL_I64]),
-            RtHelper::StrTrim => (vec![VAL_I64], vec![VAL_I64]),
+            RtHelper::StrContains | RtHelper::StrSplit | RtHelper::StrJoin => {
+                (vec![VAL_I64, VAL_I64], vec![VAL_I64])
+            }
+            RtHelper::StrToU64
+            | RtHelper::StrTrim
+            | RtHelper::StrToLower
+            | RtHelper::StrToUpper => (vec![VAL_I64], vec![VAL_I64]),
             RtHelper::StrReplace => (vec![VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64]),
             RtHelper::StrEqSlice => (vec![VAL_I64, VAL_I64, VAL_I64, VAL_I64], vec![VAL_I32]),
             RtHelper::StrSliceEq => (
@@ -137,6 +162,12 @@ impl WasmRtHelpers {
             RtHelper::VecSortStr => {
                 self.require(RtHelper::StrGtI32, mem_pool);
             }
+            RtHelper::VecContainsStr => {
+                self.require(RtHelper::StrEqI32, mem_pool);
+            }
+            RtHelper::StrJoin | RtHelper::StrToLower | RtHelper::StrToUpper => {
+                self.require(RtHelper::StrAlloc, mem_pool);
+            }
             RtHelper::StrSplit => {
                 self.require(RtHelper::BumpAlloc, mem_pool);
                 self.require(RtHelper::StrAlloc, mem_pool);
@@ -161,13 +192,24 @@ impl WasmRtHelpers {
                 self.require(RtHelper::StrHashI32, mem_pool);
                 self.require(RtHelper::StrEqI32, mem_pool);
             }
+            RtHelper::WasiArg => {
+                self.require(RtHelper::BumpAlloc, mem_pool);
+                self.require(RtHelper::StrAlloc, mem_pool);
+            }
             RtHelper::VecSort
             | RtHelper::VecSortF64
+            | RtHelper::VecReverse
+            | RtHelper::VecContains
+            | RtHelper::VecContainsF64
             | RtHelper::VecSumSimd
             | RtHelper::VecSumF64Simd
             | RtHelper::WasiWriteU64
             | RtHelper::WasiWriteI64
             | RtHelper::WasiWriteStr
+            | RtHelper::WasiArgc
+            | RtHelper::WasiClockNs
+            | RtHelper::WasiClockMs
+            | RtHelper::WasiRandU64
             | RtHelper::StrPtr
             | RtHelper::StrByteLen
             | RtHelper::StrEqI32
@@ -219,11 +261,22 @@ impl WasmRtHelpers {
             RtHelper::VecSort => emit_vec_sort(VecSortKind::U64, 0),
             RtHelper::VecSortF64 => emit_vec_sort(VecSortKind::F64, 0),
             RtHelper::VecSortStr => emit_vec_sort(VecSortKind::Str, self.idx(RtHelper::StrGtI32)),
+            RtHelper::VecReverse => emit_vec_reverse(),
+            RtHelper::VecContains => emit_vec_contains(false, 0),
+            RtHelper::VecContainsF64 => emit_vec_contains(true, 0),
+            RtHelper::VecContainsStr => emit_vec_contains_str(self.idx(RtHelper::StrEqI32)),
             RtHelper::VecSumSimd => emit_vec_sum_simd(),
             RtHelper::VecSumF64Simd => emit_vec_sum_f64_simd(),
             RtHelper::WasiWriteU64 => emit_wasi_write_u64(),
             RtHelper::WasiWriteI64 => emit_wasi_write_i64(),
             RtHelper::WasiWriteStr => emit_wasi_write_str(),
+            RtHelper::WasiArgc => emit_wasi_argc(),
+            RtHelper::WasiArg => {
+                emit_wasi_arg(self.idx(RtHelper::BumpAlloc), self.idx(RtHelper::StrAlloc))
+            }
+            RtHelper::WasiClockNs => emit_wasi_clock_ns(),
+            RtHelper::WasiClockMs => emit_wasi_clock_ms(),
+            RtHelper::WasiRandU64 => emit_wasi_rand_u64(),
             RtHelper::StrAlloc => emit_str_alloc(self.idx(RtHelper::BumpAlloc)),
             RtHelper::StrPtr => emit_str_ptr(),
             RtHelper::StrByteLen => emit_str_byte_len(),
@@ -239,6 +292,9 @@ impl WasmRtHelpers {
                 self.idx(RtHelper::StrAlloc),
                 self.idx(RtHelper::VecPush),
             ),
+            RtHelper::StrJoin => emit_str_join(self.idx(RtHelper::StrAlloc)),
+            RtHelper::StrToLower => emit_str_to_case(self.idx(RtHelper::StrAlloc), false),
+            RtHelper::StrToUpper => emit_str_to_case(self.idx(RtHelper::StrAlloc), true),
             RtHelper::StrEqSlice => emit_str_eq_slice(),
             RtHelper::StrSliceEq => emit_str_slice_eq(),
             RtHelper::StrBufNew => emit_strbuf_new(self.idx(RtHelper::StrBufWithCap)),
@@ -466,6 +522,9 @@ impl WasmAsm {
     fn i64_gt_u(&mut self) {
         self.buf.push(0x56);
     }
+    fn i64_ge_u(&mut self) {
+        self.buf.push(0x5A);
+    }
     fn i64_add(&mut self) {
         self.buf.push(0x7C);
     }
@@ -527,6 +586,9 @@ impl WasmAsm {
     }
     fn f64_gt(&mut self) {
         self.buf.push(0x64);
+    }
+    fn f64_eq(&mut self) {
+        self.buf.push(0x61);
     }
 
     /// Push `1` iff byte in `b_local` is ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
@@ -3313,4 +3375,598 @@ fn emit_str_split(bump_alloc_idx: u32, str_alloc_idx: u32, vec_push_idx: u32) ->
         VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
         VAL_I32, VAL_I64, VAL_I64,
     ])
+}
+
+/// `(vec: i64) -> ()`: reverse elements of linear-memory Vec in place.
+fn emit_vec_reverse() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // param: 0=vec(i64); locals: 1=hdr, 2=data, 3=i, 4=j (i32); 5=tmp(i64)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.i32_eqz();
+    a.if_void();
+    a.ret();
+    a.end();
+    a.local_get(1);
+    a.i32_load(0);
+    a.local_set(2);
+    a.local_get(1);
+    a.i32_load(4);
+    a.local_tee(4);
+    a.i32_const(2);
+    a.i32_lt_u();
+    a.if_void();
+    a.ret();
+    a.end();
+    a.i32_const(0);
+    a.local_set(3);
+    a.local_get(4);
+    a.i32_const(1);
+    a.i32_sub();
+    a.local_set(4);
+    a.block();
+    a.loop_();
+    a.local_get(3);
+    a.local_get(4);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(2);
+    a.local_get(3);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.i64_load(0);
+    a.local_set(5);
+    a.local_get(2);
+    a.local_get(3);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.local_get(2);
+    a.local_get(4);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.i64_load(0);
+    a.i64_store(0);
+    a.local_get(2);
+    a.local_get(4);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.local_get(5);
+    a.i64_store(0);
+    a.local_get(3);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(3);
+    a.local_get(4);
+    a.i32_const(1);
+    a.i32_sub();
+    a.local_set(4);
+    a.br(0);
+    a.end();
+    a.end();
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64])
+}
+
+/// `(vec: i64, needle: i64) -> i64`: linear scan for u64 or bitcast f64.
+fn emit_vec_contains(is_f64: bool, _unused: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=vec, 1=needle; locals: 2=hdr, 3=data, 4=len, 5=i
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(2);
+    a.i32_eqz();
+    a.if_void();
+    a.i64_const(0);
+    a.ret();
+    a.end();
+    a.local_get(2);
+    a.i32_load(0);
+    a.local_set(3);
+    a.local_get(2);
+    a.i32_load(4);
+    a.local_set(4);
+    a.i32_const(0);
+    a.local_set(5);
+    a.block();
+    a.loop_();
+    a.local_get(5);
+    a.local_get(4);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(3);
+    a.local_get(5);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.i64_load(0);
+    if is_f64 {
+        a.f64_reinterpret_i64();
+        a.local_get(1);
+        a.f64_reinterpret_i64();
+        a.f64_eq();
+    } else {
+        a.local_get(1);
+        a.i64_eq();
+    }
+    a.if_void();
+    a.i64_const(1);
+    a.ret();
+    a.end();
+    a.local_get(5);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(5);
+    a.br(0);
+    a.end();
+    a.end();
+    a.i64_const(0);
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32])
+}
+
+/// `(vec: i64, needle: i64) -> i64`: linear scan for `Vec<str>`.
+fn emit_vec_contains_str(str_eq_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=vec, 1=needle; locals: 2=hdr, 3=data, 4=len, 5=i
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(2);
+    a.i32_eqz();
+    a.if_void();
+    a.i64_const(0);
+    a.ret();
+    a.end();
+    a.local_get(2);
+    a.i32_load(0);
+    a.local_set(3);
+    a.local_get(2);
+    a.i32_load(4);
+    a.local_set(4);
+    a.i32_const(0);
+    a.local_set(5);
+    a.block();
+    a.loop_();
+    a.local_get(5);
+    a.local_get(4);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(3);
+    a.local_get(5);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.i64_load(0);
+    a.local_get(1);
+    a.call(str_eq_idx);
+    a.if_void();
+    a.i64_const(1);
+    a.ret();
+    a.end();
+    a.local_get(5);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(5);
+    a.br(0);
+    a.end();
+    a.end();
+    a.i64_const(0);
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32])
+}
+
+/// `(vec: i64, sep: i64) -> i64`: join `Vec<str>` with separator `sep`.
+fn emit_str_join(str_alloc_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=vec, 1=sep
+    // locals: 2=vhdr, 3=vdata, 4=vlen, 5=sp, 6=slen, 7=total, 8=i, 9=elem_p, 10=elem_len, 11=out_p, 12=pos, 13=k (i32); 14=out64(i64)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(2);
+    a.i32_eqz();
+    a.if_void();
+    a.i32_const(0);
+    a.call(str_alloc_idx);
+    a.ret();
+    a.end();
+
+    a.local_get(2);
+    a.i32_load(0);
+    a.local_set(3); // vdata
+    a.local_get(2);
+    a.i32_load(4);
+    a.local_tee(4); // vlen
+    a.i32_eqz();
+    a.if_void();
+    a.i32_const(0);
+    a.call(str_alloc_idx);
+    a.ret();
+    a.end();
+
+    a.local_get(1);
+    a.i32_wrap_i64();
+    a.local_tee(5);
+    a.i32_eqz();
+    a.if_void();
+    a.i32_const(0);
+    a.local_set(6);
+    a.else_();
+    a.local_get(5);
+    a.i32_load(0);
+    a.local_set(6); // slen
+    a.end();
+
+    // Pass 1: total = sum(elem_len) + (vlen - 1) * slen
+    a.local_get(4);
+    a.i32_const(1);
+    a.i32_sub();
+    a.local_get(6);
+    a.i32_mul();
+    a.local_set(7); // total
+    a.i32_const(0);
+    a.local_set(8); // i = 0
+    a.block();
+    a.loop_();
+    a.local_get(8);
+    a.local_get(4);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(3);
+    a.local_get(8);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.i64_load(0);
+    a.i32_wrap_i64();
+    a.local_tee(9);
+    a.if_void();
+    a.local_get(7);
+    a.local_get(9);
+    a.i32_load(0);
+    a.i32_add();
+    a.local_set(7);
+    a.end();
+    a.local_get(8);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(8);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(7);
+    a.call(str_alloc_idx);
+    a.local_tee(14);
+    a.i32_wrap_i64();
+    a.local_set(11); // out_p
+    a.i32_const(0);
+    a.local_set(12); // pos = 0
+
+    // Pass 2: copy elements + separators
+    a.i32_const(0);
+    a.local_set(8);
+    a.block();
+    a.loop_();
+    a.local_get(8);
+    a.local_get(4);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(3);
+    a.local_get(8);
+    a.i32_const(3);
+    a.i32_shl();
+    a.i32_add();
+    a.i64_load(0);
+    a.i32_wrap_i64();
+    a.local_tee(9);
+    a.if_void();
+    a.local_get(9);
+    a.i32_load(0);
+    a.local_set(10); // elem_len
+    a.i32_const(0);
+    a.local_set(13); // k = 0
+    a.block();
+    a.loop_();
+    a.local_get(13);
+    a.local_get(10);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(11);
+    a.local_get(12);
+    a.i32_add();
+    a.local_get(9);
+    a.local_get(13);
+    a.i32_add();
+    a.i32_load8_u(4);
+    a.i32_store8(4);
+    a.local_get(12);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(12);
+    a.local_get(13);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(13);
+    a.br(0);
+    a.end();
+    a.end();
+    a.end();
+
+    a.local_get(8);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_get(4);
+    a.i32_lt_u();
+    a.if_void();
+    a.i32_const(0);
+    a.local_set(13);
+    a.block();
+    a.loop_();
+    a.local_get(13);
+    a.local_get(6);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(11);
+    a.local_get(12);
+    a.i32_add();
+    a.local_get(5);
+    a.local_get(13);
+    a.i32_add();
+    a.i32_load8_u(4);
+    a.i32_store8(4);
+    a.local_get(12);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(12);
+    a.local_get(13);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(13);
+    a.br(0);
+    a.end();
+    a.end();
+    a.end();
+
+    a.local_get(8);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(8);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(14);
+    a.finish(&[
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32,
+        VAL_I32, VAL_I32, VAL_I64,
+    ])
+}
+
+/// `(s: i64) -> i64`: ASCII lowercase or uppercase copy.
+fn emit_str_to_case(str_alloc_idx: u32, to_upper: bool) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // param: 0=s; locals: 1=sp, 2=len, 3=out_p, 4=i, 5=ch (i32); 6=out64(i64)
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.local_tee(1);
+    a.i32_eqz();
+    a.if_void();
+    a.i32_const(0);
+    a.call(str_alloc_idx);
+    a.ret();
+    a.end();
+    a.local_get(1);
+    a.i32_load(0);
+    a.local_tee(2);
+    a.call(str_alloc_idx);
+    a.local_tee(6);
+    a.i32_wrap_i64();
+    a.local_set(3);
+    a.i32_const(0);
+    a.local_set(4);
+    let (lo, hi, delta) = if to_upper {
+        (97, 122, -32)
+    } else {
+        (65, 90, 32)
+    };
+    a.block();
+    a.loop_();
+    a.local_get(4);
+    a.local_get(2);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(1);
+    a.local_get(4);
+    a.i32_add();
+    a.i32_load8_u(4);
+    a.local_tee(5);
+    a.i32_const(lo);
+    a.i32_ge_u();
+    a.local_get(5);
+    a.i32_const(hi);
+    a.i32_le_u();
+    a.i32_and();
+    a.if_void();
+    a.local_get(5);
+    a.i32_const(delta);
+    a.i32_add();
+    a.local_set(5);
+    a.end();
+    a.local_get(3);
+    a.local_get(4);
+    a.i32_add();
+    a.local_get(5);
+    a.i32_store8(4);
+    a.local_get(4);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(4);
+    a.br(0);
+    a.end();
+    a.end();
+    a.local_get(6);
+    a.finish(&[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64])
+}
+
+/// WASI preview1 (`args_sizes_get` = func 1): `() -> argc (i64)` using low scratch `0..8`.
+fn emit_wasi_argc() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.i32_const(0);
+    a.i32_const(4);
+    a.call(1);
+    a.drop_();
+    a.i32_const(0);
+    a.i32_load(0);
+    a.i64_extend_i32_u();
+    a.finish(&[])
+}
+
+/// WASI preview1 (`args_sizes_get` = func 1, `args_get` = func 2): `(idx: i64) -> str (i64)`.
+fn emit_wasi_arg(bump_alloc_idx: u32, str_alloc_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // param: 0=idx(i64)
+    // locals: 1=argc(i32), 2=buf_sz(i32), 3=argv(i32), 4=buf(i32), 5=cstr(i32),
+    //         6=len(i32), 7=out_p(i32), 8=i(i32), 9=out64(i64)
+    a.i32_const(0);
+    a.i32_const(4);
+    a.call(1); // args_sizes_get(0, 4)
+    a.drop_();
+    a.i32_const(0);
+    a.i32_load(0);
+    a.local_set(1); // argc
+    a.i32_const(4);
+    a.i32_load(0);
+    a.local_set(2); // buf_sz
+
+    // If idx >= argc (unsigned), return empty string ""
+    a.local_get(0);
+    a.local_get(1);
+    a.i64_extend_i32_u();
+    a.i64_ge_u();
+    a.if_void();
+    a.i32_const(0);
+    a.call(str_alloc_idx);
+    a.ret();
+    a.end();
+
+    // Allocate argv (argc * 4) and argv_buf (buf_sz)
+    a.local_get(1);
+    a.i32_const(2);
+    a.i32_shl();
+    a.call(bump_alloc_idx);
+    a.local_set(3);
+    a.local_get(2);
+    a.call(bump_alloc_idx);
+    a.local_set(4);
+
+    a.local_get(3);
+    a.local_get(4);
+    a.call(2); // args_get(argv, buf)
+    a.drop_();
+
+    // cstr = i32.load(argv + (idx as i32) * 4)
+    a.local_get(3);
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.i32_const(2);
+    a.i32_shl();
+    a.i32_add();
+    a.i32_load(0);
+    a.local_set(5);
+
+    // len = strlen(cstr)
+    a.i32_const(0);
+    a.local_set(6);
+    a.block();
+    a.loop_();
+    a.local_get(5);
+    a.local_get(6);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.i32_eqz();
+    a.br_if(1);
+    a.local_get(6);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(6);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(6);
+    a.call(str_alloc_idx);
+    a.local_tee(9);
+    a.i32_wrap_i64();
+    a.local_set(7);
+
+    // Copy len bytes into Axiom string [len: i32, bytes..., 0]
+    a.i32_const(0);
+    a.local_set(8);
+    a.block();
+    a.loop_();
+    a.local_get(8);
+    a.local_get(6);
+    a.i32_ge_u();
+    a.br_if(1);
+    a.local_get(7);
+    a.local_get(8);
+    a.i32_add();
+    a.local_get(5);
+    a.local_get(8);
+    a.i32_add();
+    a.i32_load8_u(0);
+    a.i32_store8(4);
+    a.local_get(8);
+    a.i32_const(1);
+    a.i32_add();
+    a.local_set(8);
+    a.br(0);
+    a.end();
+    a.end();
+
+    a.local_get(9);
+    a.finish(&[
+        VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I64,
+    ])
+}
+
+/// WASI preview1 (`clock_time_get` = func 3): monotonic clock nanoseconds `() -> i64`.
+fn emit_wasi_clock_ns() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.i32_const(1); // CLOCKID_MONOTONIC
+    a.i64_const(0); // precision
+    a.i32_const(0); // out ptr (0..8)
+    a.call(3);
+    a.drop_();
+    a.i32_const(0);
+    a.i64_load(0);
+    a.finish(&[])
+}
+
+/// WASI preview1 (`clock_time_get` = func 3): monotonic clock milliseconds `() -> i64`.
+fn emit_wasi_clock_ms() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.i32_const(1);
+    a.i64_const(0);
+    a.i32_const(0);
+    a.call(3);
+    a.drop_();
+    a.i32_const(0);
+    a.i64_load(0);
+    a.i64_const(1_000_000);
+    a.i64_div_u();
+    a.finish(&[])
+}
+
+/// WASI preview1 (`random_get` = func 4): 64-bit random integer `() -> i64`.
+fn emit_wasi_rand_u64() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.i32_const(0); // buf = 0..8
+    a.i32_const(8); // buf_len = 8
+    a.call(4);
+    a.drop_();
+    a.i32_const(0);
+    a.i64_load(0);
+    a.finish(&[])
 }

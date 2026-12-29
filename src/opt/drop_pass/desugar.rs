@@ -242,27 +242,31 @@ pub(super) fn alpha_rename_expr(
             alpha_rename_expr(scrutinee, used, rename, ip, counter);
             for arm in arms {
                 let mut arm_rename = rename.clone();
-                match &mut arm.pattern {
-                    Pattern::Bind(b) => {
-                        if !used.insert(b.clone()) {
-                            *counter += 1;
-                            let fresh = format!("__ax_sh_{}_{}", *counter, b);
-                            used.insert(fresh.clone());
-                            arm_rename.insert(b.clone(), fresh.clone());
-                            *b = fresh;
+                fn rename_pat(
+                    pat: &mut Pattern,
+                    used: &mut BTreeSet<String>,
+                    arm_rename: &mut BTreeMap<String, String>,
+                    counter: &mut usize,
+                ) {
+                    match pat {
+                        Pattern::Bind(b) | Pattern::Variant { bind: Some(b), .. } => {
+                            if !used.insert(b.clone()) {
+                                *counter += 1;
+                                let fresh = format!("__ax_sh_{}_{}", *counter, b);
+                                used.insert(fresh.clone());
+                                arm_rename.insert(b.clone(), fresh.clone());
+                                *b = fresh;
+                            }
                         }
-                    }
-                    Pattern::Variant { bind: Some(b), .. } => {
-                        if !used.insert(b.clone()) {
-                            *counter += 1;
-                            let fresh = format!("__ax_sh_{}_{}", *counter, b);
-                            used.insert(fresh.clone());
-                            arm_rename.insert(b.clone(), fresh.clone());
-                            *b = fresh;
+                        Pattern::Tuple(ps) => {
+                            for p in ps {
+                                rename_pat(p, used, arm_rename, counter);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                rename_pat(&mut arm.pattern, used, &mut arm_rename, counter);
                 if let Some(g) = &mut arm.guard {
                     alpha_rename_expr(g, used, &arm_rename, ip, counter);
                 }

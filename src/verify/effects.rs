@@ -308,17 +308,10 @@ impl EffectScan<'_> {
             } => {
                 self.expr(scrutinee, out);
                 for arm in arms {
-                    let bound = match &arm.pattern {
-                        Pattern::Bind(name) => Some(name),
-                        Pattern::Variant { bind, .. } => bind.as_ref(),
-                        Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) => None,
-                    };
-                    self.binding(bound, out, |out| {
-                        if let Some(guard) = &arm.guard {
-                            self.expr(guard, out);
-                        }
-                        self.expr(&arm.body, out);
-                    });
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard, out);
+                    }
+                    self.expr(&arm.body, out);
                 }
             }
             Expr::IfExpr {

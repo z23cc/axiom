@@ -766,20 +766,34 @@ fn rewrite_expr(
             rewrite_expr(scrutinee, local_map, qual_map, shadowed);
             for arm in arms {
                 let mut arm_sh = shadowed.clone();
-                match &mut arm.pattern {
-                    Pattern::Variant {
-                        typestate, bind, ..
-                    } => {
-                        *typestate = resolve_name(typestate, local_map, qual_map, &empty);
-                        if let Some(b) = bind {
+                fn rewrite_pat(
+                    pat: &mut Pattern,
+                    local_map: &BTreeMap<String, String>,
+                    qual_map: &BTreeMap<(String, String), String>,
+                    empty: &BTreeSet<String>,
+                    arm_sh: &mut BTreeSet<String>,
+                ) {
+                    match pat {
+                        Pattern::Variant {
+                            typestate, bind, ..
+                        } => {
+                            *typestate = resolve_name(typestate, local_map, qual_map, empty);
+                            if let Some(b) = bind {
+                                arm_sh.insert(b.clone());
+                            }
+                        }
+                        Pattern::Bind(b) => {
                             arm_sh.insert(b.clone());
                         }
+                        Pattern::Tuple(ps) => {
+                            for p in ps {
+                                rewrite_pat(p, local_map, qual_map, empty, arm_sh);
+                            }
+                        }
+                        _ => {}
                     }
-                    Pattern::Bind(b) => {
-                        arm_sh.insert(b.clone());
-                    }
-                    _ => {}
                 }
+                rewrite_pat(&mut arm.pattern, local_map, qual_map, &empty, &mut arm_sh);
                 if let Some(g) = &mut arm.guard {
                     rewrite_expr(g, local_map, qual_map, &arm_sh);
                 }

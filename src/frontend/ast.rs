@@ -676,6 +676,8 @@ pub enum Pattern {
     Wildcard,
     Int(i128),
     Bool(bool),
+    Str(String),
+    Tuple(Vec<Pattern>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -19,7 +19,8 @@ use crate::fmt;
 use crate::json;
 use crate::parser::{parse_expr_str, parse_module};
 use crate::smt::{verify_module, VerifyStatus};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct InferredClause {
@@ -36,6 +37,14 @@ pub struct InferSpecsReport {
     pub proven_before: usize,
     pub proven_after: usize,
     pub total_fns: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceInferSpecsReport {
+    pub files: Vec<String>,
+    pub topo_order: Vec<String>,
+    pub clause_files: BTreeMap<String, String>,
+    pub report: InferSpecsReport,
 }
 
 fn fn_status(m: &Module, fn_name: &str) -> VerifyStatus {
@@ -65,9 +74,263 @@ fn expr_uses_only_params_and_pure_ops(e: &Expr, params: &BTreeSet<String>) -> bo
     }
 }
 
+fn subst_expr_vars(e: &Expr, map: &BTreeMap<String, Expr>) -> Expr {
+    match e {
+        Expr::Var(n, _) => map.get(n).cloned().unwrap_or_else(|| e.clone()),
+        Expr::Unary { op, expr, span } => Expr::Unary {
+            op: *op,
+            expr: Box::new(subst_expr_vars(expr, map)),
+            span: *span,
+        },
+        Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(subst_expr_vars(lhs, map)),
+            rhs: Box::new(subst_expr_vars(rhs, map)),
+            span: *span,
+        },
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            span,
+        } => {
+            let new_recv = match map.get(receiver) {
+                Some(Expr::Var(rn, _)) => rn.clone(),
+                _ => receiver.clone(),
+            };
+            Expr::MethodCall {
+                receiver: new_recv,
+                method: method.clone(),
+                args: args
+                    .iter()
+                    .map(|a| CallArg {
+                        mode: a.mode,
+                        expr: subst_expr_vars(&a.expr, map),
+                        span: a.span,
+                    })
+                    .collect(),
+                span: *span,
+            }
+        }
+        Expr::Call { callee, args, span } => Expr::Call {
+            callee: callee.clone(),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    mode: a.mode,
+                    expr: subst_expr_vars(&a.expr, map),
+                    span: a.span,
+                })
+                .collect(),
+            span: *span,
+        },
+        _ => e.clone(),
+    }
+}
+
+fn collect_direct_callees_expr(e: &Expr, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            out.insert(callee.clone());
+            for a in args {
+                collect_direct_callees_expr(&a.expr, out);
+            }
+        }
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::TableIndex { key: expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Comptime { expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::Old(expr, _)
+        | Expr::Closure { body: expr, .. } => collect_direct_callees_expr(expr, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_direct_callees_expr(lhs, out);
+            collect_direct_callees_expr(rhs, out);
+        }
+        Expr::MethodCall { args, .. } => {
+            for a in args {
+                collect_direct_callees_expr(&a.expr, out);
+            }
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            collect_direct_callees_expr(receiver, out);
+            for a in args {
+                collect_direct_callees_expr(&a.expr, out);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_direct_callees_expr(cond, out);
+            collect_direct_callees_block(then_blk, out);
+            collect_direct_callees_block(else_blk, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_direct_callees_expr(scrutinee, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_direct_callees_expr(g, out);
+                }
+                collect_direct_callees_expr(&a.body, out);
+            }
+        }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_direct_callees_expr(v, out);
+            }
+        }
+        Expr::VecLit { elems, .. } => {
+            for el in elems {
+                collect_direct_callees_expr(el, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_direct_callees_block(blk: &Block, out: &mut BTreeSet<String>) {
+    for s in &blk.stmts {
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt { expr: value, .. } => collect_direct_callees_expr(value, out),
+            Stmt::Return { value: Some(v), .. }
+            | Stmt::Fail {
+                message: Some(v), ..
+            } => {
+                collect_direct_callees_expr(v, out);
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                collect_direct_callees_expr(cond, out);
+                collect_direct_callees_block(then_blk, out);
+                if let Some(eb) = else_blk {
+                    collect_direct_callees_block(eb, out);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_direct_callees_expr(cond, out);
+                collect_direct_callees_block(body, out);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            }
+            | Stmt::ParFor {
+                start, end, body, ..
+            } => {
+                collect_direct_callees_expr(start, out);
+                collect_direct_callees_expr(end, out);
+                collect_direct_callees_block(body, out);
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                collect_direct_callees_expr(iter, out);
+                collect_direct_callees_block(body, out);
+            }
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+                collect_direct_callees_block(body, out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &blk.tail {
+        collect_direct_callees_expr(tail, out);
+    }
+}
+
+/// Bottom-up topological order of `Item::Fn` indices (callees/leaves before callers).
+fn topo_sort_fn_indices(m: &Module) -> Vec<usize> {
+    let mut name_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut fn_indices: Vec<usize> = Vec::new();
+    for (idx, it) in m.items.iter().enumerate() {
+        if let Item::Fn(f) = it {
+            name_to_idx.insert(f.name.clone(), idx);
+            fn_indices.push(idx);
+        }
+    }
+    let mut adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &idx in &fn_indices {
+        if let Item::Fn(f) = &m.items[idx] {
+            let mut callees = BTreeSet::new();
+            collect_direct_callees_block(&f.body, &mut callees);
+            let mut edges = Vec::new();
+            for c in callees {
+                if let Some(&cidx) = name_to_idx.get(&c) {
+                    if cidx != idx {
+                        edges.push(cidx);
+                    }
+                }
+            }
+            edges.sort_unstable();
+            adj.insert(idx, edges);
+        }
+    }
+    fn dfs(
+        u: usize,
+        adj: &BTreeMap<usize, Vec<usize>>,
+        visited: &mut BTreeSet<usize>,
+        order: &mut Vec<usize>,
+    ) {
+        if !visited.insert(u) {
+            return;
+        }
+        if let Some(nbrs) = adj.get(&u) {
+            for &v in nbrs {
+                dfs(v, adj, visited, order);
+            }
+        }
+        order.push(u);
+    }
+    let mut visited = BTreeSet::new();
+    let mut order = Vec::with_capacity(fn_indices.len());
+    for &idx in &fn_indices {
+        dfs(idx, &adj, &mut visited, &mut order);
+    }
+    order
+}
+
+fn strip_outer_parens(s: &str) -> String {
+    let mut t = s.trim();
+    while t.starts_with('(') && t.ends_with(')') {
+        let mut depth = 0i32;
+        let mut encloses_all = true;
+        for (i, ch) in t.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && i + ch.len_utf8() < t.len() {
+                        encloses_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if encloses_all {
+            t = &t[1..t.len() - 1];
+            t = t.trim();
+        } else {
+            break;
+        }
+    }
+    t.to_string()
+}
+
 fn collect_safety_requires_in_expr(
     e: &Expr,
     param_tys: &[(String, TypeExpr)],
+    fn_contracts: &BTreeMap<String, (Vec<String>, Vec<Expr>)>,
     out: &mut Vec<String>,
 ) {
     let is_u64 = |n: &str| {
@@ -126,10 +389,12 @@ fn collect_safety_requires_in_expr(
                 },
                 _ => {}
             }
-            collect_safety_requires_in_expr(lhs, param_tys, out);
-            collect_safety_requires_in_expr(rhs, param_tys, out);
+            collect_safety_requires_in_expr(lhs, param_tys, fn_contracts, out);
+            collect_safety_requires_in_expr(rhs, param_tys, fn_contracts, out);
         }
-        Expr::Unary { expr, .. } => collect_safety_requires_in_expr(expr, param_tys, out),
+        Expr::Unary { expr, .. } => {
+            collect_safety_requires_in_expr(expr, param_tys, fn_contracts, out)
+        }
         Expr::MethodCall {
             receiver,
             method,
@@ -147,7 +412,7 @@ fn collect_safety_requires_in_expr(
                 }
             }
             for a in args {
-                collect_safety_requires_in_expr(&a.expr, param_tys, out);
+                collect_safety_requires_in_expr(&a.expr, param_tys, fn_contracts, out);
             }
         }
         Expr::TableIndex { table, key, .. } => {
@@ -158,7 +423,7 @@ fn collect_safety_requires_in_expr(
                     }
                 }
             }
-            collect_safety_requires_in_expr(key, param_tys, out);
+            collect_safety_requires_in_expr(key, param_tys, fn_contracts, out);
         }
         Expr::IfExpr {
             cond,
@@ -166,13 +431,39 @@ fn collect_safety_requires_in_expr(
             else_blk,
             ..
         } => {
-            collect_safety_requires_in_expr(cond, param_tys, out);
-            collect_safety_requires_in_block(then_blk, param_tys, out);
-            collect_safety_requires_in_block(else_blk, param_tys, out);
+            collect_safety_requires_in_expr(cond, param_tys, fn_contracts, out);
+            collect_safety_requires_in_block(then_blk, param_tys, fn_contracts, out);
+            collect_safety_requires_in_block(else_blk, param_tys, fn_contracts, out);
         }
-        Expr::Call { args, .. } => {
+        Expr::Call { callee, args, .. } => {
+            // Propagate callee's already-proven preconditions by instantiating formal -> actual!
+            if let Some((cparams, creqs)) = fn_contracts.get(callee) {
+                if cparams.len() == args.len() {
+                    let caller_params: BTreeSet<String> =
+                        param_tys.iter().map(|(n, _)| n.clone()).collect();
+                    let mut subst: BTreeMap<String, Expr> = BTreeMap::new();
+                    let mut ok = true;
+                    for (cp, a) in cparams.iter().zip(args.iter()) {
+                        if expr_uses_only_params_and_pure_ops(&a.expr, &caller_params) {
+                            subst.insert(cp.clone(), a.expr.clone());
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        for req in creqs {
+                            let inst = subst_expr_vars(req, &subst);
+                            let s = strip_outer_parens(&fmt::format_expr(&inst));
+                            if !s.is_empty() && s.len() <= 100 {
+                                out.push(s);
+                            }
+                        }
+                    }
+                }
+            }
             for a in args {
-                collect_safety_requires_in_expr(&a.expr, param_tys, out);
+                collect_safety_requires_in_expr(&a.expr, param_tys, fn_contracts, out);
             }
         }
         _ => {}
@@ -182,6 +473,7 @@ fn collect_safety_requires_in_expr(
 fn collect_safety_requires_in_block(
     blk: &Block,
     param_tys: &[(String, TypeExpr)],
+    fn_contracts: &BTreeMap<String, (Vec<String>, Vec<Expr>)>,
     out: &mut Vec<String>,
 ) {
     for s in &blk.stmts {
@@ -189,10 +481,10 @@ fn collect_safety_requires_in_block(
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
             | Stmt::ExprStmt { expr: value, .. } => {
-                collect_safety_requires_in_expr(value, param_tys, out);
+                collect_safety_requires_in_expr(value, param_tys, fn_contracts, out);
             }
             Stmt::Return { value: Some(v), .. } => {
-                collect_safety_requires_in_expr(v, param_tys, out);
+                collect_safety_requires_in_expr(v, param_tys, fn_contracts, out);
             }
             Stmt::If {
                 cond,
@@ -200,28 +492,28 @@ fn collect_safety_requires_in_block(
                 else_blk,
                 ..
             } => {
-                collect_safety_requires_in_expr(cond, param_tys, out);
-                collect_safety_requires_in_block(then_blk, param_tys, out);
+                collect_safety_requires_in_expr(cond, param_tys, fn_contracts, out);
+                collect_safety_requires_in_block(then_blk, param_tys, fn_contracts, out);
                 if let Some(eb) = else_blk {
-                    collect_safety_requires_in_block(eb, param_tys, out);
+                    collect_safety_requires_in_block(eb, param_tys, fn_contracts, out);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                collect_safety_requires_in_expr(cond, param_tys, out);
-                collect_safety_requires_in_block(body, param_tys, out);
+                collect_safety_requires_in_expr(cond, param_tys, fn_contracts, out);
+                collect_safety_requires_in_block(body, param_tys, fn_contracts, out);
             }
             Stmt::ForRange {
                 start, end, body, ..
             } => {
-                collect_safety_requires_in_expr(start, param_tys, out);
-                collect_safety_requires_in_expr(end, param_tys, out);
-                collect_safety_requires_in_block(body, param_tys, out);
+                collect_safety_requires_in_expr(start, param_tys, fn_contracts, out);
+                collect_safety_requires_in_expr(end, param_tys, fn_contracts, out);
+                collect_safety_requires_in_block(body, param_tys, fn_contracts, out);
             }
             _ => {}
         }
     }
     if let Some(tail) = &blk.tail {
-        collect_safety_requires_in_expr(tail, param_tys, out);
+        collect_safety_requires_in_expr(tail, param_tys, fn_contracts, out);
     }
 }
 
@@ -309,7 +601,10 @@ fn collect_recursive_decreasing_params(
     }
 }
 
-fn generate_ensures_candidates(f: &FnDef) -> Vec<String> {
+type CalleeRequiresMap = BTreeMap<String, (Vec<String>, Vec<Expr>)>;
+type CalleeEnsuresMap = BTreeMap<String, (Vec<String>, Option<String>, Vec<Expr>)>;
+
+fn generate_ensures_candidates(f: &FnDef, callee_ensures: &CalleeEnsuresMap) -> Vec<String> {
     let mut cands: Vec<String> = Vec::new();
     let param_names: BTreeSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
     let int_params: Vec<&Param> = f
@@ -325,6 +620,36 @@ fn generate_ensures_candidates(f: &FnDef) -> Vec<String> {
                 let s = fmt::format_expr(tail);
                 if !s.is_empty() && s.len() <= 80 {
                     cands.push(format!("res == {s}"));
+                }
+            }
+            // Bottom-up callee postcondition propagation: when tail directly returns `callee(args...)`,
+            // instantiate callee's Z3-proven `ensures` clauses at the call site!
+            if let Expr::Call { callee, args, .. } = tail.as_ref() {
+                if let Some((cparams, bind_name, cens)) = callee_ensures.get(callee) {
+                    if cparams.len() == args.len() {
+                        let mut subst: BTreeMap<String, Expr> = BTreeMap::new();
+                        if let Some(bn) = bind_name {
+                            subst.insert(bn.clone(), Expr::Var("res".into(), Span::default()));
+                        }
+                        let mut ok = true;
+                        for (cp, a) in cparams.iter().zip(args.iter()) {
+                            if expr_uses_only_params_and_pure_ops(&a.expr, &param_names) {
+                                subst.insert(cp.clone(), a.expr.clone());
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            for ce in cens {
+                                let inst = subst_expr_vars(ce, &subst);
+                                let s = strip_outer_parens(&fmt::format_expr(&inst));
+                                if !s.is_empty() && s.len() <= 100 && s.contains("res") {
+                                    cands.push(s);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // Modulo / bitmask upper-bound inference
@@ -433,7 +758,7 @@ fn infer_while_invariants(
 }
 
 /// Automatically infer and Z3-prove missing `requires`, `ensures`, `decreases`, and `invariant`
-/// clauses across every function in `src`.
+/// clauses across every function in `src` in bottom-up topological call order (leaves first).
 pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
     let mut m = parse_module(src).map_err(|e| {
         format!(
@@ -441,8 +766,43 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
             e.span.line, e.span.col, e.message
         )
     })?;
+    Ok(infer_specs_module(&mut m).0)
+}
 
-    let before_verifs = verify_module(&m);
+/// Infer and Z3-prove missing contracts across a multi-file workspace (single file or directory)
+/// in bottom-up topological call order so leaf contracts propagate cleanly to cross-file callers.
+pub fn infer_specs_workspace(root: &Path) -> Result<WorkspaceInferSpecsReport, String> {
+    let mut ws = crate::workspace::load_workspace(root)?;
+    let files: Vec<String> = ws
+        .files
+        .values()
+        .map(|(p, _, _)| p.display().to_string())
+        .collect();
+    let mut clause_files: BTreeMap<String, String> = BTreeMap::new();
+    for it in &ws.merged.items {
+        if let Item::Fn(f) = it {
+            if let Some(om) = &f.origin_module {
+                if let Some((path, _, _)) = ws.files.get(om) {
+                    clause_files.insert(f.name.clone(), path.display().to_string());
+                } else {
+                    clause_files.insert(f.name.clone(), om.clone());
+                }
+            }
+        }
+    }
+    let (report, topo_order) = infer_specs_module(&mut ws.merged);
+    Ok(WorkspaceInferSpecsReport {
+        files,
+        topo_order,
+        clause_files,
+        report,
+    })
+}
+
+/// Core bottom-up topological Z3 specification inference engine operating on a parsed/merged `Module`.
+/// Returns `(InferSpecsReport, topo_order_fn_names)`.
+pub fn infer_specs_module(m: &mut Module) -> (InferSpecsReport, Vec<String>) {
+    let before_verifs = verify_module(m);
     let proven_before = before_verifs
         .iter()
         .filter(|v| v.status == VerifyStatus::Proven)
@@ -454,21 +814,48 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
         .count();
 
     let mut inferred: Vec<InferredClause> = Vec::new();
+    let topo_indices = topo_sort_fn_indices(m);
+    let mut topo_order: Vec<String> = Vec::new();
 
-    for idx in 0..m.items.len() {
+    for idx in topo_indices {
         let (fn_name, is_eligible) = match &m.items[idx] {
             Item::Fn(f) => (
                 f.name.clone(),
-                f.type_params.is_empty() && f.name != "main" && f.uses.is_empty(),
+                f.type_params.is_empty()
+                    && f.name != "main"
+                    && f.uses.is_empty()
+                    && !f
+                        .origin_module
+                        .as_deref()
+                        .is_some_and(|o| o.starts_with("<stdlib>/")),
             ),
             _ => continue,
         };
         if !is_eligible {
             continue;
         }
+        topo_order.push(fn_name.clone());
+
+        // Snapshot already-proven/declared contracts of all functions (leaves already enriched!)
+        let mut fn_req_contracts: CalleeRequiresMap = BTreeMap::new();
+        let mut fn_ens_contracts: CalleeEnsuresMap = BTreeMap::new();
+        for it in &m.items {
+            if let Item::Fn(f) = it {
+                let pnames: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+                if !f.requires.is_empty() {
+                    fn_req_contracts.insert(f.name.clone(), (pnames.clone(), f.requires.clone()));
+                }
+                if !f.ensures.is_empty() {
+                    fn_ens_contracts.insert(
+                        f.name.clone(),
+                        (pnames, f.ensures_bind.clone(), f.ensures.clone()),
+                    );
+                }
+            }
+        }
 
         // 1. Safety preconditions (`requires`) — only when function is not already Proven!
-        let cur_status = fn_status(&single_fn_module(&m, idx), &fn_name);
+        let cur_status = fn_status(&single_fn_module(m, idx), &fn_name);
         let param_tys: Vec<(String, TypeExpr)> = match &m.items[idx] {
             Item::Fn(f) => f
                 .params
@@ -481,7 +868,12 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
         if cur_status != VerifyStatus::Proven {
             let mut req_cands = Vec::new();
             if let Item::Fn(f) = &m.items[idx] {
-                collect_safety_requires_in_block(&f.body, &param_tys, &mut req_cands);
+                collect_safety_requires_in_block(
+                    &f.body,
+                    &param_tys,
+                    &fn_req_contracts,
+                    &mut req_cands,
+                );
             }
             // Also detect clamp-style `(lo, hi)` param pairs when neither is proven yet
             let has_lo_hi = param_tys.iter().any(|(n, _)| n == "lo")
@@ -494,7 +886,7 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
 
             // Try adding candidates greedily; commit if they fix proof failure!
             let mut added_exprs: Vec<(String, Expr)> = Vec::new();
-            let mut probe = single_fn_module(&m, idx);
+            let mut probe = single_fn_module(m, idx);
             for r_str in &req_cands {
                 let Ok(r_expr) = parse_expr_str(r_str) else {
                     continue;
@@ -518,7 +910,7 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
                 // Minimize: drop any candidate that is not needed for Proven
                 let mut kept = Vec::new();
                 for i in 0..added_exprs.len() {
-                    let mut test_mod = single_fn_module(&m, idx);
+                    let mut test_mod = single_fn_module(m, idx);
                     if let Item::Fn(pf) = &mut test_mod.items[idx] {
                         for (j, (_, ex)) in added_exprs.iter().enumerate() {
                             if j != i && (j > i || kept.iter().any(|(k, _)| *k == j)) {
@@ -563,7 +955,7 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
                 parse_expr_str("res >= lo"),
                 parse_expr_str("res <= hi"),
             ) {
-                let mut probe = single_fn_module(&m, idx);
+                let mut probe = single_fn_module(m, idx);
                 if let Item::Fn(pf) = &mut probe.items[idx] {
                     pf.requires.push(r_ex.clone());
                     pf.ensures_bind = Some("res".into());
@@ -599,7 +991,7 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
             let Ok(d_expr) = parse_expr_str(&d_str) else {
                 continue;
             };
-            let mut probe = single_fn_module(&m, idx);
+            let mut probe = single_fn_module(m, idx);
             if let Item::Fn(pf) = &mut probe.items[idx] {
                 pf.decreases = Some(d_expr.clone());
             }
@@ -622,7 +1014,7 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
             Item::Fn(f) => f.body.clone(),
             _ => continue,
         };
-        let inv_found = infer_while_invariants(&mut body_clone, &fn_name, &m, idx);
+        let inv_found = infer_while_invariants(&mut body_clone, &fn_name, m, idx);
         if !inv_found.is_empty() {
             if let Item::Fn(f) = &mut m.items[idx] {
                 f.body = body_clone;
@@ -636,7 +1028,7 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
                 if f.ensures.is_empty()
                     && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool) =>
             {
-                generate_ensures_candidates(f)
+                generate_ensures_candidates(f, &fn_ens_contracts)
             }
             _ => Vec::new(),
         };
@@ -648,7 +1040,7 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
             let Ok(e_expr) = parse_expr_str(&e_str) else {
                 continue;
             };
-            let mut probe = single_fn_module(&m, idx);
+            let mut probe = single_fn_module(m, idx);
             if let Item::Fn(pf) = &mut probe.items[idx] {
                 if pf.ensures_bind.is_none() {
                     pf.ensures_bind = Some("res".into());
@@ -675,20 +1067,57 @@ pub fn infer_specs_source(src: &str) -> Result<InferSpecsReport, String> {
         }
     }
 
-    let after_verifs = verify_module(&m);
+    let after_verifs = verify_module(m);
     let proven_after = after_verifs
         .iter()
         .filter(|v| v.status == VerifyStatus::Proven)
         .count();
-    let annotated_source = fmt::format_module(&m);
+    let annotated_source = fmt::format_module(m);
 
-    Ok(InferSpecsReport {
-        annotated_source,
-        inferred,
-        proven_before,
-        proven_after,
-        total_fns,
-    })
+    (
+        InferSpecsReport {
+            annotated_source,
+            inferred,
+            proven_before,
+            proven_after,
+            total_fns,
+        },
+        topo_order,
+    )
+}
+
+pub fn render_workspace_infer_specs_json(rep: &WorkspaceInferSpecsReport) -> String {
+    let items: Vec<String> = rep
+        .report
+        .inferred
+        .iter()
+        .map(|c| {
+            let fpath = rep
+                .clause_files
+                .get(&c.fn_name)
+                .map(|s| json::esc(s))
+                .unwrap_or_else(|| "null".into());
+            format!(
+                "{{\"fn\":{},\"file\":{},\"kind\":{},\"clause\":{},\"z3_proven\":{}}}",
+                json::esc(&c.fn_name),
+                fpath,
+                json::esc(&c.kind),
+                json::esc(&c.clause),
+                c.z3_proven
+            )
+        })
+        .collect();
+    format!(
+        "{{\"files\":{},\"topo_order\":{},\"inferred_count\":{},\"proven_before\":{},\"proven_after\":{},\"total_fns\":{},\"inferred\":[{}],\"annotated_source\":{}}}",
+        json::str_array(&rep.files),
+        json::str_array(&rep.topo_order),
+        rep.report.inferred.len(),
+        rep.report.proven_before,
+        rep.report.proven_after,
+        rep.report.total_fns,
+        items.join(","),
+        json::esc(&rep.report.annotated_source)
+    )
 }
 
 pub fn render_infer_specs_json(rep: &InferSpecsReport) -> String {

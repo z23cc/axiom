@@ -43,38 +43,60 @@ impl<'a> Interpreter<'a> {
                     "count" => Ok(Value::U64(items.len() as u64)),
                     "collect" => Ok(self.world.stage_vec(items, false)),
                     "map" => {
-                        let Some(Expr::Closure { params, body, .. }) =
-                            args.first().map(|a| &a.expr)
-                        else {
-                            return Err(RuntimeFault::RuntimeError(
-                                "Vec.map expects a closure `|x| expr`".into(),
-                            ));
+                        let (params, body, base_env) = match args.first().map(|a| &a.expr) {
+                            Some(Expr::Closure { params, body, .. }) => {
+                                (params.clone(), body.clone(), env.clone())
+                            }
+                            Some(expr) => match self.eval_expr(expr, env, old_env, old_tables)? {
+                                Value::ClosureVal(params, body, cap_env) => (params, body, cap_env),
+                                _ => {
+                                    return Err(RuntimeFault::RuntimeError(
+                                        "Vec.map expects a closure `|x| expr`".into(),
+                                    ));
+                                }
+                            },
+                            None => {
+                                return Err(RuntimeFault::RuntimeError(
+                                    "Vec.map expects a closure `|x| expr`".into(),
+                                ));
+                            }
                         };
                         let p = params.first().cloned().unwrap_or_else(|| "x".into());
                         let mut out_vec = Vec::with_capacity(items.len());
                         for val in items {
-                            let mut cenv = env.clone();
+                            let mut cenv = base_env.clone();
                             cenv.insert(p.clone(), Value::U64(val));
-                            let res = self.eval_own_body(body, &mut cenv, old_env, old_tables)?;
+                            let res = self.eval_own_body(&body, &mut cenv, old_env, old_tables)?;
                             out_vec.push(res.as_i128().unwrap_or(0) as u64);
                         }
                         Ok(self.world.stage_vec(out_vec, merged))
                     }
                     "filter" => {
-                        let Some(Expr::Closure { params, body, .. }) =
-                            args.first().map(|a| &a.expr)
-                        else {
-                            return Err(RuntimeFault::RuntimeError(
-                                "Vec.filter expects a closure `|x| pred`".into(),
-                            ));
+                        let (params, body, base_env) = match args.first().map(|a| &a.expr) {
+                            Some(Expr::Closure { params, body, .. }) => {
+                                (params.clone(), body.clone(), env.clone())
+                            }
+                            Some(expr) => match self.eval_expr(expr, env, old_env, old_tables)? {
+                                Value::ClosureVal(params, body, cap_env) => (params, body, cap_env),
+                                _ => {
+                                    return Err(RuntimeFault::RuntimeError(
+                                        "Vec.filter expects a closure `|x| pred`".into(),
+                                    ));
+                                }
+                            },
+                            None => {
+                                return Err(RuntimeFault::RuntimeError(
+                                    "Vec.filter expects a closure `|x| pred`".into(),
+                                ));
+                            }
                         };
                         let p = params.first().cloned().unwrap_or_else(|| "x".into());
                         let mut out_vec = Vec::new();
                         for val in items {
-                            let mut cenv = env.clone();
+                            let mut cenv = base_env.clone();
                             cenv.insert(p.clone(), Value::U64(val));
                             let keep = matches!(
-                                self.eval_own_body(body, &mut cenv, old_env, old_tables)?,
+                                self.eval_own_body(&body, &mut cenv, old_env, old_tables)?,
                                 Value::Bool(true)
                             );
                             if keep {
@@ -91,21 +113,33 @@ impl<'a> Interpreter<'a> {
                         } else {
                             0
                         };
-                        let Some(Expr::Closure { params, body, .. }) = args.get(1).map(|a| &a.expr)
-                        else {
-                            return Err(RuntimeFault::RuntimeError(
-                                "Vec.fold expects `(init, |acc, x| expr)`".into(),
-                            ));
+                        let (params, body, base_env) = match args.get(1).map(|a| &a.expr) {
+                            Some(Expr::Closure { params, body, .. }) => {
+                                (params.clone(), body.clone(), env.clone())
+                            }
+                            Some(expr) => match self.eval_expr(expr, env, old_env, old_tables)? {
+                                Value::ClosureVal(params, body, cap_env) => (params, body, cap_env),
+                                _ => {
+                                    return Err(RuntimeFault::RuntimeError(
+                                        "Vec.fold expects `(init, |acc, x| expr)`".into(),
+                                    ));
+                                }
+                            },
+                            None => {
+                                return Err(RuntimeFault::RuntimeError(
+                                    "Vec.fold expects `(init, |acc, x| expr)`".into(),
+                                ));
+                            }
                         };
                         let ap = params.first().cloned().unwrap_or_else(|| "acc".into());
                         let xp = params.get(1).cloned().unwrap_or_else(|| "x".into());
                         let mut acc = init;
                         for val in items {
-                            let mut cenv = env.clone();
+                            let mut cenv = base_env.clone();
                             cenv.insert(ap.clone(), Value::U64(acc));
                             cenv.insert(xp.clone(), Value::U64(val));
                             acc = self
-                                .eval_own_body(body, &mut cenv, old_env, old_tables)?
+                                .eval_own_body(&body, &mut cenv, old_env, old_tables)?
                                 .as_i128()
                                 .unwrap_or(0) as u64;
                         }
@@ -381,6 +415,32 @@ impl<'a> Interpreter<'a> {
                 let id = self.world.vec_strs.len();
                 self.world.vec_strs.push(parts);
                 Ok(Value::VecStrHandle(id))
+            }
+            ("Str", "join") => {
+                let out = match (eval_args.first(), eval_args.get(1)) {
+                    (Some(Value::VecStrHandle(vid)), Some(Value::Str(sep))) => self
+                        .world
+                        .vec_strs
+                        .get(*vid)
+                        .map(|v| v.join(sep.as_str()))
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                Ok(Value::Str(out))
+            }
+            ("Str", "to_lower") => {
+                let out = match eval_args.first() {
+                    Some(Value::Str(s)) => s.to_ascii_lowercase(),
+                    _ => String::new(),
+                };
+                Ok(Value::Str(out))
+            }
+            ("Str", "to_upper") => {
+                let out = match eval_args.first() {
+                    Some(Value::Str(s)) => s.to_ascii_uppercase(),
+                    _ => String::new(),
+                };
+                Ok(Value::Str(out))
             }
             ("Time", "now_ms") => Ok(Value::U64(unsafe {
                 crate::backend::jit_rt::axiom_time_now_ms()
@@ -1052,6 +1112,19 @@ impl<'a> Interpreter<'a> {
                             vec.sort_unstable();
                             Ok(Value::Unit)
                         }
+                        "reverse" => {
+                            vec.reverse();
+                            Ok(Value::Unit)
+                        }
+                        "clear" => {
+                            vec.clear();
+                            Ok(Value::Unit)
+                        }
+                        "contains" => {
+                            let needle =
+                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            Ok(Value::Bool(vec.contains(&needle)))
+                        }
                         "sum" => Ok(Value::U64(vec.iter().copied().sum())),
                         "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
                         "reserve" => {
@@ -1202,6 +1275,18 @@ impl<'a> Interpreter<'a> {
                         "sort" => {
                             vec.sort_by(|a, b| a.total_cmp(b));
                             Ok(Value::Unit)
+                        }
+                        "reverse" => {
+                            vec.reverse();
+                            Ok(Value::Unit)
+                        }
+                        "clear" => {
+                            vec.clear();
+                            Ok(Value::Unit)
+                        }
+                        "contains" => {
+                            let needle = eval_args.first().and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            Ok(Value::Bool(vec.contains(&needle)))
                         }
                         "sum" => Ok(Value::F64(vec.iter().copied().sum())),
                         "bytes" => Ok(Value::U64((vec.len() * 8) as u64)),
@@ -1373,6 +1458,21 @@ impl<'a> Interpreter<'a> {
                         "sort" => {
                             vec.sort();
                             Ok(Value::Unit)
+                        }
+                        "reverse" => {
+                            vec.reverse();
+                            Ok(Value::Unit)
+                        }
+                        "clear" => {
+                            vec.clear();
+                            Ok(Value::Unit)
+                        }
+                        "contains" => {
+                            let needle = match eval_args.first() {
+                                Some(Value::Str(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            Ok(Value::Bool(vec.iter().any(|s| s == needle)))
                         }
                         "reserve" => {
                             let cap = eval_args

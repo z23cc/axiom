@@ -484,6 +484,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 TypeExpr::Named("Vec<str>".into()),
                 span,
             )),
+            ("Str", "join") => {
+                Some(self.emit_rt("axiom_str_join", &eval_args, TypeExpr::Str, span))
+            }
+            ("Str", "to_lower") => {
+                Some(self.emit_rt("axiom_str_to_lower", &eval_args, TypeExpr::Str, span))
+            }
+            ("Str", "to_upper") => {
+                Some(self.emit_rt("axiom_str_to_upper", &eval_args, TypeExpr::Str, span))
+            }
             ("Str", "byte_at") => {
                 Some(self.emit_rt("axiom_str_byte_at", &eval_args, TypeExpr::U64, span))
             }
@@ -904,6 +913,18 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         )),
                         "pop" => Ok(self.emit_rt("axiom_vec_pop", &[h], TypeExpr::U64, span)),
                         "sort" => Ok(self.emit_rt("axiom_vec_sort", &[h], TypeExpr::Unit, span)),
+                        "reverse" => {
+                            Ok(self.emit_rt("axiom_vec_reverse", &[h], TypeExpr::Unit, span))
+                        }
+                        "clear" => Ok(self.emit_rt("axiom_vec_clear", &[h], TypeExpr::Unit, span)),
+                        "contains" => {
+                            let val = if self.val_ty(eval_args[0]) == TypeExpr::U64 {
+                                eval_args[0]
+                            } else {
+                                self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span)
+                            };
+                            Ok(self.emit_rt_bool_i64("axiom_vec_contains", &[h, val], span))
+                        }
                         "sum" => Ok(self.emit_rt("axiom_vec_sum", &[h], TypeExpr::U64, span)),
                         "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
                         "reserve" => {
@@ -978,6 +999,14 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "sum" => Ok(self.emit_rt("axiom_vec_sum_f64", &[h], TypeExpr::F64, span)),
                         "sort" => {
                             Ok(self.emit_rt("axiom_vec_sort_f64", &[h], TypeExpr::Unit, span))
+                        }
+                        "reverse" => {
+                            Ok(self.emit_rt("axiom_vec_reverse", &[h], TypeExpr::Unit, span))
+                        }
+                        "clear" => Ok(self.emit_rt("axiom_vec_clear", &[h], TypeExpr::Unit, span)),
+                        "contains" => {
+                            let val = self.coerce(eval_args[0], &TypeExpr::F64, span);
+                            Ok(self.emit_rt_bool_i64("axiom_vec_contains_f64", &[h, val], span))
                         }
                         "bytes" => Ok(self.emit_rt("axiom_vec_bytes", &[h], TypeExpr::U64, span)),
                         "reserve" => {
@@ -1142,6 +1171,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "sort" => {
                             Ok(self.emit_rt("axiom_vec_sort_str", &[h], TypeExpr::Unit, span))
                         }
+                        "reverse" => {
+                            Ok(self.emit_rt("axiom_vec_reverse", &[h], TypeExpr::Unit, span))
+                        }
+                        "clear" => Ok(self.emit_rt("axiom_vec_clear", &[h], TypeExpr::Unit, span)),
+                        "contains" => Ok(self.emit_rt_bool_i64(
+                            "axiom_vec_contains_str",
+                            &[h, eval_args[0]],
+                            span,
+                        )),
                         _ => Err(format!("ssa lower: unknown Vec<str> method '{method}'")),
                     };
                 }

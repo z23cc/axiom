@@ -574,6 +574,87 @@ impl<'a> SmtBuilder<'a> {
                 }
                 (None, bind.as_ref())
             }
+            (Pattern::Tuple(pats), SymVal::Struct(_, fields)) if pats.len() == fields.len() => {
+                let mut conds: Vec<String> = Vec::new();
+                let mut binds: Vec<(&str, SymVal)> = Vec::new();
+                let mut stack: Vec<(&Pattern, &SymVal)> = Vec::new();
+                for (i, p) in pats.iter().enumerate() {
+                    let fv = fields.get(&format!("_{i}"))?;
+                    stack.push((p, fv));
+                }
+                while let Some((p, fv)) = stack.pop() {
+                    match (p, fv) {
+                        (Pattern::Wildcard, _) => {}
+                        (Pattern::Bind(n), v) => binds.push((n.as_str(), v.clone())),
+                        (Pattern::Int(n), SymVal::Int(s, _)) => conds.push(format!("(= {s} {n})")),
+                        (Pattern::Bool(want), SymVal::Bool(b)) => {
+                            conds.push(if *want {
+                                b.clone()
+                            } else {
+                                format!("(not {b})")
+                            });
+                        }
+                        (Pattern::Tuple(sub), SymVal::Struct(_, sfields))
+                            if sub.len() == sfields.len() =>
+                        {
+                            for (i, sp) in sub.iter().enumerate() {
+                                stack.push((sp, sfields.get(&format!("_{i}"))?));
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                let pat_cond = match conds.len() {
+                    0 => None,
+                    1 => Some(conds.remove(0)),
+                    _ => Some(format!("(and {})", conds.join(" "))),
+                };
+                let with_binds = |this: &mut Self, e: &Expr, state: &mut SymState| {
+                    let depth = state.shadowed.len();
+                    for (name, val) in &binds {
+                        state.bind(name, val.clone());
+                    }
+                    let v = this.eval_expr(e, state, initial, check_safety);
+                    state.leave_scope(depth);
+                    v
+                };
+                let cond = match (pat_cond, &arm.guard) {
+                    (None, None) => return with_binds(self, &arm.body, state),
+                    (Some(pattern), None) => pattern,
+                    (None, Some(guard)) => with_binds(self, guard, state)?.smt_expr()?,
+                    (Some(pattern), Some(guard)) => {
+                        let (guard, ()) = self.fork(
+                            &pattern,
+                            state,
+                            |this, state| with_binds(this, guard, state),
+                            |_, _| Some(()),
+                        )?;
+                        format!("(and {pattern} {})", guard.smt_expr()?)
+                    }
+                };
+                if rest.is_empty() {
+                    self.obligations.push(Obligation {
+                        clause_label: format!(
+                            "match covers every value: last arm `{}`",
+                            fmt::format_pattern(&arm.pattern)
+                        ),
+                        fault_kind: "non_exhaustive_match".into(),
+                        path_conds: state.path_conds.clone(),
+                        assertion: cond.clone(),
+                        extra_assumptions: state.assumptions.clone(),
+                        suggestions: vec!["add a final `_ => ...` arm".into()],
+                        inspect_exprs: state.inspect_exprs.clone(),
+                    });
+                    return with_binds(self, &arm.body, state);
+                }
+                let (matched, rest_val) = self.fork(
+                    &cond,
+                    state,
+                    |this, state| with_binds(this, &arm.body, state),
+                    |this, state| this.eval_arms(scrutinee, rest, state, initial, check_safety),
+                )?;
+                return self.either(&cond, matched, rest_val);
+            }
             _ => return None,
         };
         let with_bound = |this: &mut Self, e: &Expr, state: &mut SymState| {

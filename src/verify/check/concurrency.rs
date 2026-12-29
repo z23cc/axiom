@@ -549,15 +549,20 @@ impl Checker {
                 );
                 for arm in arms {
                     let mut arm_inner = inner_vars.clone();
-                    match &arm.pattern {
-                        Pattern::Bind(b) => {
-                            arm_inner.insert(b.clone());
+                    fn add_arm_binds(pat: &Pattern, arm_inner: &mut BTreeSet<String>) {
+                        match pat {
+                            Pattern::Bind(b) | Pattern::Variant { bind: Some(b), .. } => {
+                                arm_inner.insert(b.clone());
+                            }
+                            Pattern::Tuple(ps) => {
+                                for p in ps {
+                                    add_arm_binds(p, arm_inner);
+                                }
+                            }
+                            _ => {}
                         }
-                        Pattern::Variant { bind: Some(b), .. } => {
-                            arm_inner.insert(b.clone());
-                        }
-                        _ => {}
                     }
+                    add_arm_binds(&arm.pattern, &mut arm_inner);
                     if let Some(g) = &arm.guard {
                         self.check_spawn_expr_races(
                             g,

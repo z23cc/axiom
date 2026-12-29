@@ -25,6 +25,11 @@ extern "C" {
     pub fn axiom_vec_sort(v: *mut c_void);
     pub fn axiom_vec_sort_f64(v: *mut c_void);
     pub fn axiom_vec_sort_str(v: *mut c_void);
+    pub fn axiom_vec_reverse(v: *mut c_void);
+    pub fn axiom_vec_clear(v: *mut c_void);
+    pub fn axiom_vec_contains(v: *mut c_void, needle: u64) -> u64;
+    pub fn axiom_vec_contains_f64(v: *mut c_void, needle: f64) -> u64;
+    pub fn axiom_vec_contains_str(v: *mut c_void, needle: *const i8) -> u64;
     pub fn axiom_vec_sum(v: *mut c_void) -> u64;
     pub fn axiom_vec_bytes(v: *mut c_void) -> u64;
     // Truly packed Vec<u8> (1 byte/elem) and Vec<f32> (4 bytes/elem)
@@ -235,6 +240,9 @@ extern "C" {
     pub fn axiom_str_ends_with(s: *const i8, sfx: *const i8) -> u64;
     pub fn axiom_str_replace(s: *const i8, from: *const i8, to: *const i8) -> *const i8;
     pub fn axiom_str_split(s: *const i8, delim: *const i8) -> *mut c_void;
+    pub fn axiom_str_join(v: *mut c_void, sep: *const i8) -> *const i8;
+    pub fn axiom_str_to_lower(s: *const i8) -> *const i8;
+    pub fn axiom_str_to_upper(s: *const i8) -> *const i8;
     pub fn axiom_timer_us() -> u64;
     pub fn axiom_time_now_ms() -> u64;
     pub fn axiom_time_now_ns() -> u64;
@@ -278,6 +286,11 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_sort" => (axiom_vec_sort as *const () as usize as u64, false),
         "axiom_vec_sort_f64" => (axiom_vec_sort_f64 as *const () as usize as u64, false),
         "axiom_vec_sort_str" => (axiom_vec_sort_str as *const () as usize as u64, false),
+        "axiom_vec_reverse" => (axiom_vec_reverse as *const () as usize as u64, false),
+        "axiom_vec_clear" => (axiom_vec_clear as *const () as usize as u64, false),
+        "axiom_vec_contains" => (axiom_vec_contains as *const () as usize as u64, false),
+        "axiom_vec_contains_f64" => (axiom_vec_contains_f64 as *const () as usize as u64, false),
+        "axiom_vec_contains_str" => (axiom_vec_contains_str as *const () as usize as u64, false),
         "axiom_vec_sum" => (axiom_vec_sum as *const () as usize as u64, false),
         "axiom_vec_bytes" => (axiom_vec_bytes as *const () as usize as u64, false),
         "axiom_vec_u8_new" => (axiom_vec_u8_new as *const () as usize as u64, false),
@@ -498,6 +511,9 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_str_ends_with" => (axiom_str_ends_with as *const () as usize as u64, false),
         "axiom_str_replace" => (axiom_str_replace as *const () as usize as u64, false),
         "axiom_str_split" => (axiom_str_split as *const () as usize as u64, false),
+        "axiom_str_join" => (axiom_str_join as *const () as usize as u64, false),
+        "axiom_str_to_lower" => (axiom_str_to_lower as *const () as usize as u64, false),
+        "axiom_str_to_upper" => (axiom_str_to_upper as *const () as usize as u64, false),
         "axiom_timer_us" => (axiom_timer_us as *const () as usize as u64, false),
         "axiom_time_now_ms" => (axiom_time_now_ms as *const () as usize as u64, false),
         "axiom_time_now_ns" => (axiom_time_now_ns as *const () as usize as u64, false),

@@ -445,16 +445,76 @@ fn collect_free_vars_expr(e: &Expr, bound: &BTreeSet<String>, out: &mut BTreeSet
         }
         Expr::Unary { expr, .. }
         | Expr::FieldAccess { expr, .. }
+        | Expr::TableIndex { key: expr, .. }
         | Expr::Declassify { expr, .. }
         | Expr::Sanitize { expr, .. }
+        | Expr::Comptime { expr, .. }
+        | Expr::Try { expr, .. }
         | Expr::Old(expr, _) => collect_free_vars_expr(expr, bound, out),
         Expr::Binary { lhs, rhs, .. } => {
             collect_free_vars_expr(lhs, bound, out);
             collect_free_vars_expr(rhs, bound, out);
         }
-        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+        Expr::Call { args, .. } => {
             for a in args {
                 collect_free_vars_expr(&a.expr, bound, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            if !bound.contains(receiver) {
+                out.insert(receiver.clone());
+            }
+            for a in args {
+                collect_free_vars_expr(&a.expr, bound, out);
+            }
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            collect_free_vars_expr(receiver, bound, out);
+            for a in args {
+                collect_free_vars_expr(&a.expr, bound, out);
+            }
+        }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            for (_, fe) in fields {
+                collect_free_vars_expr(fe, bound, out);
+            }
+        }
+        Expr::VecLit { elems, .. } => {
+            for el in elems {
+                collect_free_vars_expr(el, bound, out);
+            }
+        }
+        Expr::FormatStr { parts, .. } => {
+            for p in parts {
+                if let FormatPart::Expr(ex) = p {
+                    collect_free_vars_expr(ex, bound, out);
+                }
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_free_vars_expr(scrutinee, bound, out);
+            fn add_pat_bound(pat: &Pattern, b: &mut BTreeSet<String>) {
+                match pat {
+                    Pattern::Bind(n) | Pattern::Variant { bind: Some(n), .. } => {
+                        b.insert(n.clone());
+                    }
+                    Pattern::Tuple(ps) => {
+                        for p in ps {
+                            add_pat_bound(p, b);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for a in arms {
+                let mut arm_bound = bound.clone();
+                add_pat_bound(&a.pattern, &mut arm_bound);
+                if let Some(g) = &a.guard {
+                    collect_free_vars_expr(g, &arm_bound, out);
+                }
+                collect_free_vars_expr(&a.body, &arm_bound, out);
             }
         }
         Expr::IfExpr {
@@ -1428,7 +1488,13 @@ impl ClosureDefunc {
     }
 
     #[inline(never)]
-    fn lower_method_combinator(&mut self, expr: &mut Expr, locals: &BTreeSet<String>) -> bool {
+    fn lower_method_combinator(
+        &mut self,
+        expr: &mut Expr,
+        locals: &BTreeSet<String>,
+        var_tys: &BTreeMap<String, TypeExpr>,
+        local_closures: &LocalClosureMap,
+    ) -> bool {
         if let Expr::MethodCall {
             receiver,
             method,
@@ -1438,15 +1504,55 @@ impl ClosureDefunc {
         {
             if matches!(method.as_str(), "map" | "filter" | "fold") {
                 let s = *span;
+                // Allow passing a named local capturing closure (`let f = |x| x * k; v.map(f)`)!
+                let closure_arg_idx = if method == "fold" { 1 } else { 0 };
+                if let Some(carg) = args.get_mut(closure_arg_idx) {
+                    if let Expr::Var(cname, cspan) = &carg.expr {
+                        if let Some((synth_fn, cap_vars, arity)) = local_closures.get(cname) {
+                            let csp = *cspan;
+                            let synth_params: Vec<String> =
+                                (0..*arity).map(|i| format!("__cp_{i}")).collect();
+                            let mut call_args: Vec<CallArg> = cap_vars
+                                .iter()
+                                .map(|c| CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: Expr::Var(c.clone(), csp),
+                                    span: csp,
+                                })
+                                .collect();
+                            for p in &synth_params {
+                                call_args.push(CallArg {
+                                    mode: ParamMode::Read,
+                                    expr: Expr::Var(p.clone(), csp),
+                                    span: csp,
+                                });
+                            }
+                            carg.expr = Expr::Closure {
+                                params: synth_params,
+                                body: Box::new(Expr::Call {
+                                    callee: synth_fn.clone(),
+                                    args: call_args,
+                                    span: csp,
+                                }),
+                                span: csp,
+                            };
+                        }
+                    }
+                }
                 if method == "map" && args.len() == 1 {
-                    if let Expr::Closure { params, body, .. } = &args[0].expr {
+                    if let Expr::Closure { params, body, .. } = &mut args[0].expr {
                         if params.len() == 1 {
                             let elem_var = params[0].clone();
+                            let mut inner_l = locals.clone();
+                            inner_l.insert(elem_var.clone());
+                            let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
                             let bound: BTreeSet<String> = [elem_var.clone()].into_iter().collect();
                             let mut free = BTreeSet::new();
                             collect_free_vars_expr(body, &bound, &mut free);
-                            let captures: Vec<String> =
-                                free.into_iter().filter(|v| locals.contains(v)).collect();
+                            let captures: Vec<String> = free
+                                .into_iter()
+                                .filter(|v| locals.contains(v) && !local_closures.contains_key(v))
+                                .collect();
 
                             self.counter += 1;
                             self.inlined += 1;
@@ -1461,7 +1567,7 @@ impl ClosureDefunc {
                                 fn_params.push(Param {
                                     mode: ParamMode::Read,
                                     name: c.clone(),
-                                    ty: TypeExpr::U64,
+                                    ty: var_tys.get(c).cloned().unwrap_or(TypeExpr::U64),
                                     span: s,
                                 });
                             }
@@ -1583,14 +1689,19 @@ impl ClosureDefunc {
                         }
                     }
                 } else if method == "filter" && args.len() == 1 {
-                    if let Expr::Closure { params, body, .. } = &args[0].expr {
+                    if let Expr::Closure { params, body, .. } = &mut args[0].expr {
                         if params.len() == 1 {
                             let elem_var = params[0].clone();
+                            let mut inner_l = locals.clone();
+                            inner_l.insert(elem_var.clone());
+                            let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
                             let bound: BTreeSet<String> = [elem_var.clone()].into_iter().collect();
                             let mut free = BTreeSet::new();
                             collect_free_vars_expr(body, &bound, &mut free);
-                            let captures: Vec<String> =
-                                free.into_iter().filter(|v| locals.contains(v)).collect();
+                            let captures: Vec<String> = free
+                                .into_iter()
+                                .filter(|v| locals.contains(v) && !local_closures.contains_key(v))
+                                .collect();
 
                             self.counter += 1;
                             self.inlined += 1;
@@ -1605,7 +1716,7 @@ impl ClosureDefunc {
                                 fn_params.push(Param {
                                     mode: ParamMode::Read,
                                     name: c.clone(),
-                                    ty: TypeExpr::U64,
+                                    ty: var_tys.get(c).cloned().unwrap_or(TypeExpr::U64),
                                     span: s,
                                 });
                             }
@@ -1735,16 +1846,22 @@ impl ClosureDefunc {
                     }
                 } else if method == "fold" && args.len() == 2 {
                     let init_expr = args[0].expr.clone();
-                    if let Expr::Closure { params, body, .. } = &args[1].expr {
+                    if let Expr::Closure { params, body, .. } = &mut args[1].expr {
                         if params.len() == 2 {
                             let acc_var = params[0].clone();
                             let elem_var = params[1].clone();
+                            let mut inner_l = locals.clone();
+                            inner_l.insert(acc_var.clone());
+                            inner_l.insert(elem_var.clone());
+                            let _ = self.rewrite_expr(body, &inner_l, var_tys, local_closures);
                             let bound: BTreeSet<String> =
                                 [acc_var.clone(), elem_var.clone()].into_iter().collect();
                             let mut free = BTreeSet::new();
                             collect_free_vars_expr(body, &bound, &mut free);
-                            let captures: Vec<String> =
-                                free.into_iter().filter(|v| locals.contains(v)).collect();
+                            let captures: Vec<String> = free
+                                .into_iter()
+                                .filter(|v| locals.contains(v) && !local_closures.contains_key(v))
+                                .collect();
 
                             self.counter += 1;
                             self.inlined += 1;
@@ -1767,7 +1884,7 @@ impl ClosureDefunc {
                                 fn_params.push(Param {
                                     mode: ParamMode::Read,
                                     name: c.clone(),
-                                    ty: TypeExpr::U64,
+                                    ty: var_tys.get(c).cloned().unwrap_or(TypeExpr::U64),
                                     span: s,
                                 });
                             }
@@ -1914,7 +2031,7 @@ impl ClosureDefunc {
             Expr::MethodCall { method, .. }
                 if matches!(method.as_str(), "map" | "filter" | "fold") =>
             {
-                self.lower_method_combinator(expr, locals)
+                self.lower_method_combinator(expr, locals, var_tys, local_closures)
             }
             Expr::Binary { lhs, rhs, .. } => {
                 let _ = self.rewrite_expr(lhs, locals, var_tys, local_closures);

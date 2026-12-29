@@ -1500,6 +1500,7 @@ impl SsaFn {
                             callee.as_str(),
                             "axiom_vec_push"
                                 | "axiom_vec_pop"
+                                | "axiom_vec_clear"
                                 | "axiom_vec_reserve"
                                 | "axiom_vec_drop"
                         ) && (self.is_full_ssa

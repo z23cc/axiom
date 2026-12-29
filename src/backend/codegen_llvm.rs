@@ -111,7 +111,7 @@ pub fn emit_llvm_ir_with_debug(
         current_fn_fast_math: false,
         ssa_opt_stats: OptStats::default(),
         debug_info: debug_source.is_some(),
-        dbg_next_md: 11,
+        dbg_next_md: 14,
         dbg_metadata: String::new(),
     };
 
@@ -345,6 +345,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_str_ends_with(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare ptr @axiom_str_replace(ptr, ptr, ptr)\n");
     header.push_str("declare noalias ptr @axiom_str_split(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_str_join(ptr, ptr)\n");
+    header.push_str("declare ptr @axiom_str_to_lower(ptr)\n");
+    header.push_str("declare ptr @axiom_str_to_upper(ptr)\n");
     header.push_str("declare i64 @axiom_time_now_ms()\n");
     header.push_str("declare i64 @axiom_time_now_ns()\n");
     header.push_str("declare i64 @axiom_clock_now()\n");
@@ -364,6 +367,13 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @axiom_vec_sort(ptr)\n");
     header.push_str("declare void @axiom_vec_sort_f64(ptr)\n");
     header.push_str("declare void @axiom_vec_sort_str(ptr)\n");
+    header.push_str("declare void @axiom_vec_reverse(ptr)\n");
+    header.push_str("declare void @axiom_vec_clear(ptr)\n");
+    header.push_str("declare i64 @axiom_vec_contains(ptr, i64) readonly nounwind willreturn\n");
+    header.push_str(
+        "declare i64 @axiom_vec_contains_f64(ptr, double) readonly nounwind willreturn\n",
+    );
+    header.push_str("declare i64 @axiom_vec_contains_str(ptr, ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_vec_sum(ptr) readonly nounwind willreturn\n");
     header.push_str("declare i64 @axiom_vec_bytes(ptr) readonly nounwind willreturn\n");
     header.push_str("declare noalias ptr @axiom_vec_u8_new()\n");
@@ -726,6 +736,10 @@ simd:\n\
     header.push_str("!8 = !{!\"AxVecElem\", !6, i64 0}\n");
     header.push_str("!9 = !{!7, !7, i64 0}\n");
     header.push_str("!10 = !{!8, !8, i64 0}\n");
+    // Branchless vector-reduction loop hint (2-lane 128-bit SIMD x 4 interleave = 8 elements/iter)
+    header.push_str("!11 = distinct !{!11, !12, !13}\n");
+    header.push_str("!12 = !{!\"llvm.loop.vectorize.width\", i32 2}\n");
+    header.push_str("!13 = !{!\"llvm.loop.interleave.count\", i32 4}\n");
     Ok((
         header,
         cg.elided_checks,

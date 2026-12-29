@@ -3,6 +3,188 @@
 use super::*;
 
 impl<'m, 'c> FullLowerCtx<'m, 'c> {
+    fn lower_tuple_pattern_tests(
+        &mut self,
+        pats: &[Pattern],
+        val: ValueId,
+        val_ty: &TypeExpr,
+        fail_bb: BlockId,
+        span: Span,
+        arm_env: &mut BTreeMap<String, VarSlot>,
+    ) -> Result<(), String> {
+        let TypeExpr::Named(sname) = val_ty else {
+            return Err(format!(
+                "ssa lower: tuple pattern on non-struct type {}",
+                val_ty.display()
+            ));
+        };
+        let sdef = *self
+            .module
+            .structs
+            .get(sname.as_str())
+            .ok_or_else(|| format!("ssa lower: unknown tuple struct {sname}"))?;
+        for (i, sub) in pats.iter().enumerate() {
+            let fname = format!("_{i}");
+            let (fidx, fd) = sdef
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.name == fname)
+                .ok_or_else(|| format!("ssa lower: missing field {fname} on {sname}"))?;
+            let fty = unwrap_ty(&fd.ty);
+            let fval = self.emit_ty(
+                fty.clone(),
+                SsaOp::FieldGet {
+                    base: val,
+                    struct_name: sname.clone(),
+                    field_idx: fidx,
+                },
+                span,
+            );
+            match sub {
+                Pattern::Wildcard => {}
+                Pattern::Bind(bname) => {
+                    let bslot = self.emit_alloca(&fty, span);
+                    self.emit_store(bslot, fval, span);
+                    arm_env.insert(
+                        bname.clone(),
+                        VarSlot {
+                            ptr: bslot,
+                            ty: fty,
+                        },
+                    );
+                }
+                Pattern::Int(n) => {
+                    let cmp_ty = if fty == TypeExpr::I64 {
+                        TypeExpr::I64
+                    } else {
+                        TypeExpr::U64
+                    };
+                    let c_lit = self.emit_ty(cmp_ty, SsaOp::ConstInt(*n), span);
+                    let cmp = self.emit_ty(
+                        TypeExpr::Bool,
+                        SsaOp::BinOp {
+                            op: BinOp::Eq,
+                            lhs: fval,
+                            rhs: c_lit,
+                        },
+                        span,
+                    );
+                    let cont_bb = self.new_block("tup_pat_ok");
+                    self.set_term(
+                        self.cur_bb,
+                        Terminator::Branch {
+                            cond: cmp,
+                            then_bb: cont_bb,
+                            else_bb: fail_bb,
+                        },
+                    );
+                    self.cur_bb = cont_bb;
+                }
+                Pattern::Bool(b) => {
+                    let b_u64 = self.coerce(fval, &TypeExpr::U64, span);
+                    let c_lit =
+                        self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(if *b { 1 } else { 0 }), span);
+                    let cmp = self.emit_ty(
+                        TypeExpr::Bool,
+                        SsaOp::BinOp {
+                            op: BinOp::Eq,
+                            lhs: b_u64,
+                            rhs: c_lit,
+                        },
+                        span,
+                    );
+                    let cont_bb = self.new_block("tup_pat_ok");
+                    self.set_term(
+                        self.cur_bb,
+                        Terminator::Branch {
+                            cond: cmp,
+                            then_bb: cont_bb,
+                            else_bb: fail_bb,
+                        },
+                    );
+                    self.cur_bb = cont_bb;
+                }
+                Pattern::Str(lit) => {
+                    let c_str = self.emit_ty(TypeExpr::Str, SsaOp::ConstStr(lit.clone()), span);
+                    let cmp = self.emit_rt_bool_i64("axiom_str_eq", &[fval, c_str], span);
+                    let cont_bb = self.new_block("tup_pat_ok");
+                    self.set_term(
+                        self.cur_bb,
+                        Terminator::Branch {
+                            cond: cmp,
+                            then_bb: cont_bb,
+                            else_bb: fail_bb,
+                        },
+                    );
+                    self.cur_bb = cont_bb;
+                }
+                Pattern::Tuple(nested) => {
+                    self.lower_tuple_pattern_tests(nested, fval, &fty, fail_bb, span, arm_env)?;
+                }
+                Pattern::Variant {
+                    typestate,
+                    variant,
+                    bind,
+                } => {
+                    let ts = *self
+                        .module
+                        .typestates
+                        .get(typestate.as_str())
+                        .ok_or_else(|| format!("ssa lower: unknown enum {typestate}"))?;
+                    let vidx = ts
+                        .variants
+                        .iter()
+                        .position(|v| &v.name == variant)
+                        .ok_or_else(|| {
+                            format!("ssa lower: unknown variant {typestate}.{variant}")
+                        })?;
+                    let tag = self.emit_ty(
+                        TypeExpr::U64,
+                        SsaOp::VariantTag {
+                            base: fval,
+                            typestate: typestate.clone(),
+                        },
+                        span,
+                    );
+                    let c_lit = self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(vidx as i128), span);
+                    let cmp = self.emit_ty(
+                        TypeExpr::Bool,
+                        SsaOp::BinOp {
+                            op: BinOp::Eq,
+                            lhs: tag,
+                            rhs: c_lit,
+                        },
+                        span,
+                    );
+                    let cont_bb = self.new_block("tup_pat_ok");
+                    self.set_term(
+                        self.cur_bb,
+                        Terminator::Branch {
+                            cond: cmp,
+                            then_bb: cont_bb,
+                            else_bb: fail_bb,
+                        },
+                    );
+                    self.cur_bb = cont_bb;
+                    if let Some(bname) = bind {
+                        let bty = TypeExpr::Typestate(typestate.clone(), variant.clone());
+                        let bslot = self.emit_alloca(&bty, span);
+                        self.emit_store(bslot, fval, span);
+                        arm_env.insert(
+                            bname.clone(),
+                            VarSlot {
+                                ptr: bslot,
+                                ty: bty,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn lower_expr(
         &mut self,
         expr: &Expr,
@@ -608,6 +790,32 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                     else_bb: next_bb,
                                 },
                             );
+                            self.cur_bb = body_bb;
+                        }
+                        Pattern::Str(lit) => {
+                            let c_str =
+                                self.emit_ty(TypeExpr::Str, SsaOp::ConstStr(lit.clone()), arm.span);
+                            let cmp = self.emit_rt_bool_i64("axiom_str_eq", &[sv, c_str], arm.span);
+                            self.set_term(
+                                self.cur_bb,
+                                Terminator::Branch {
+                                    cond: cmp,
+                                    then_bb: body_bb,
+                                    else_bb: next_bb,
+                                },
+                            );
+                            self.cur_bb = body_bb;
+                        }
+                        Pattern::Tuple(pats) => {
+                            self.lower_tuple_pattern_tests(
+                                pats,
+                                sv,
+                                &sv_ty,
+                                next_bb,
+                                arm.span,
+                                &mut arm_env,
+                            )?;
+                            self.set_term(self.cur_bb, Terminator::Jump(body_bb));
                             self.cur_bb = body_bb;
                         }
                         Pattern::Variant {

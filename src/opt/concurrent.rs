@@ -1273,15 +1273,20 @@ fn collect_free_vars_expr(e: &Expr, bound: &BTreeSet<String>, free: &mut BTreeSe
             collect_free_vars_expr(scrutinee, bound, free);
             for a in arms {
                 let mut ab = bound.clone();
-                match &a.pattern {
-                    Pattern::Bind(n) => {
-                        ab.insert(n.clone());
+                fn add_pat_binds(pat: &Pattern, ab: &mut BTreeSet<String>) {
+                    match pat {
+                        Pattern::Bind(n) | Pattern::Variant { bind: Some(n), .. } => {
+                            ab.insert(n.clone());
+                        }
+                        Pattern::Tuple(ps) => {
+                            for p in ps {
+                                add_pat_binds(p, ab);
+                            }
+                        }
+                        _ => {}
                     }
-                    Pattern::Variant { bind: Some(n), .. } => {
-                        ab.insert(n.clone());
-                    }
-                    _ => {}
                 }
+                add_pat_binds(&a.pattern, &mut ab);
                 if let Some(g) = &a.guard {
                     collect_free_vars_expr(g, &ab, free);
                 }

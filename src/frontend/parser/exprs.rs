@@ -852,13 +852,42 @@ impl Parser {
                 self.bump();
                 Ok(Pattern::Bool(false))
             }
+            TokenKind::Str(s) => {
+                self.bump();
+                Ok(Pattern::Str(s))
+            }
+            TokenKind::LParen => {
+                self.bump();
+                let mut pats = Vec::new();
+                while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                    pats.push(self.parse_pattern()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let rspan = self.expect(&TokenKind::RParen, "')'")?.span;
+                if pats.len() < 2 || pats.len() > 4 {
+                    return Err(ParseError {
+                        message: format!(
+                            "tuple patterns support between 2 and 4 elements, found {}",
+                            pats.len()
+                        ),
+                        span: rspan,
+                    });
+                }
+                Ok(Pattern::Tuple(pats))
+            }
             TokenKind::Ident(mut ts) => {
                 self.bump();
                 while self.eat(&TokenKind::ColonColon) {
                     let (sub, _) = self.expect_ident("qualified enum/typestate name")?;
                     ts = format!("{}::{}", ts, sub);
                 }
-                if self.check(&TokenKind::If) || self.check(&TokenKind::FatArrow) {
+                if self.check(&TokenKind::If)
+                    || self.check(&TokenKind::FatArrow)
+                    || self.check(&TokenKind::Comma)
+                    || self.check(&TokenKind::RParen)
+                {
                     return Ok(Pattern::Bind(ts));
                 }
                 let variant = if self.eat(&TokenKind::Lt) {

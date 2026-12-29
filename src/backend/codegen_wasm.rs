@@ -61,6 +61,7 @@ pub struct WasmBuildResult {
     pub exported_fns: Vec<String>,
     pub rpc_imports_used: usize,
     pub ssa_compiled_fns: usize,
+    pub simd_loops_vectorized: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -144,7 +145,13 @@ fn emit_wasm_module_impl(
     {
         return Err("WASI target requires a zero-argument `fn main()` entrypoint".into());
     }
-    let import_count: u32 = if is_wasi { 1 } else { 3 };
+    // WASI preview1 imports:
+    //   0: fd_write(i32, i32, i32, i32) -> i32
+    //   1: args_sizes_get(i32, i32) -> i32
+    //   2: args_get(i32, i32) -> i32
+    //   3: clock_time_get(i32, i64, i32) -> i32
+    //   4: random_get(i32, i32) -> i32
+    let import_count: u32 = if is_wasi { 5 } else { 3 };
 
     // Reachable non-scalar helpers (e.g. `str`/`Vec`/struct/enum/`mut` internal helpers) are
     // compiled as internal (non-exported) WASM functions when Full-SSA accepts them.
@@ -166,6 +173,7 @@ fn emit_wasm_module_impl(
         mem_pool,
         total_rpc_calls,
         ssa_compiled_fns,
+        simd_loops_vectorized,
         exported_fns,
         abi_exports,
     ) = 'compile: {
@@ -185,8 +193,14 @@ fn emit_wasm_module_impl(
             //   Type 2: (i64) -> ()                    [env.console_i64]
             // WASI mode:
             //   Type 0: (i32, i32, i32, i32) -> (i32)  [wasi_snapshot_preview1.fd_write]
+            //   Type 1: (i32, i32) -> (i32)            [args_sizes_get, args_get, random_get]
+            //   Type 2: (i32, i64, i32) -> (i32)       [clock_time_get]
             let mut types: Vec<(Vec<u8>, Vec<u8>)> = if is_wasi {
-                vec![(vec![VAL_I32, VAL_I32, VAL_I32, VAL_I32], vec![VAL_I32])]
+                vec![
+                    (vec![VAL_I32, VAL_I32, VAL_I32, VAL_I32], vec![VAL_I32]),
+                    (vec![VAL_I32, VAL_I32], vec![VAL_I32]),
+                    (vec![VAL_I32, VAL_I64, VAL_I32], vec![VAL_I32]),
+                ]
             } else {
                 vec![
                     (vec![VAL_I32, VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64]),
@@ -222,6 +236,7 @@ fn emit_wasm_module_impl(
             let mut code_bodies: Vec<Vec<u8>> = Vec::new();
             let mut total_rpc_calls = 0usize;
             let mut ssa_compiled_fns = 0usize;
+            let mut simd_loops_vectorized = 0usize;
             let mut exported_fns = Vec::new();
             let mut helpers_ok = true;
 
@@ -231,15 +246,26 @@ fn emit_wasm_module_impl(
                 if !has_rpc {
                     if is_export {
                         if let Some(mut ssa_fn) = lowering.promoted_optimized(f) {
-                            ssa_fn.if_convert_diamonds();
-                            ssa_fn.merge_linear_blocks();
-                            if let Some(body) =
-                                emit_wasm_body_from_ssa(f, &ssa_fn, &fn_indices, &fn_defs_map)
-                            {
-                                code_bodies.push(body);
-                                ssa_compiled_fns += 1;
-                                exported_fns.push(f.name.clone());
-                                continue;
+                            let uses_wasi_host_op = is_wasi
+                                && ssa_fn.blocks.iter().any(|bb| {
+                                    bb.insts.iter().any(|i| {
+                                        matches!(
+                                            i.op,
+                                            SsaOp::GlobalClockNow | SsaOp::GlobalRandNext
+                                        )
+                                    })
+                                });
+                            if !uses_wasi_host_op {
+                                ssa_fn.if_convert_diamonds();
+                                ssa_fn.merge_linear_blocks();
+                                if let Some(body) =
+                                    emit_wasm_body_from_ssa(f, &ssa_fn, &fn_indices, &fn_defs_map)
+                                {
+                                    code_bodies.push(body);
+                                    ssa_compiled_fns += 1;
+                                    exported_fns.push(f.name.clone());
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -254,6 +280,7 @@ fn emit_wasm_module_impl(
                                 &mut mem_pool,
                                 &mut rt_helpers,
                                 is_wasi,
+                                &mut simd_loops_vectorized,
                             ) {
                                 code_bodies.push(body);
                                 ssa_compiled_fns += 1;
@@ -400,6 +427,7 @@ fn emit_wasm_module_impl(
                     mem_pool,
                     total_rpc_calls,
                     ssa_compiled_fns,
+                    simd_loops_vectorized,
                     exported_fns,
                     abi_exports,
                 );
@@ -425,11 +453,15 @@ fn emit_wasm_module_impl(
     }
     write_section(&mut wasm, 1, &sec1);
 
-    // Section 2: Import (`wasi_snapshot_preview1.fd_write` in WASI mode, or 3 host fns in "env")
+    // Section 2: Import (5 WASI preview1 syscalls in WASI mode, or 3 host fns in "env")
     let mut sec2 = Vec::new();
     if is_wasi {
-        write_u32_leb(&mut sec2, 1);
+        write_u32_leb(&mut sec2, 5);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_write", 0);
+        write_import_func(&mut sec2, "wasi_snapshot_preview1", "args_sizes_get", 1);
+        write_import_func(&mut sec2, "wasi_snapshot_preview1", "args_get", 1);
+        write_import_func(&mut sec2, "wasi_snapshot_preview1", "clock_time_get", 2);
+        write_import_func(&mut sec2, "wasi_snapshot_preview1", "random_get", 1);
     } else {
         write_u32_leb(&mut sec2, 3);
         write_import_func(&mut sec2, "env", "rpc_call", 0);
@@ -504,6 +536,7 @@ fn emit_wasm_module_impl(
         exported_fns,
         rpc_imports_used: total_rpc_calls,
         ssa_compiled_fns,
+        simd_loops_vectorized,
     })
 }
 

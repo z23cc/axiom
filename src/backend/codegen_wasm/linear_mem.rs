@@ -16,11 +16,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod helpers;
 mod runtime;
+mod simd;
 
 use helpers::*;
 pub(super) use helpers::{
     collect_reachable_internal_helpers, full_ssa_wasm_val_ty, wasm_param_val_ty,
 };
+use simd::{emit_wasm_simd_loop, wasm_simd_loop_supported, SimdLocals, VAL_V128};
 
 /// Compile a Full-SSA `SsaFn` using WebAssembly Linear Memory (static UTF-8 strings +
 /// `$heap_ptr` auto-growing bump allocator for structs, payload enums, `Str.*`, and `Vec.*`).
@@ -34,6 +36,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
     mem_pool: &mut WasmMemPool,
     rt_helpers: &mut WasmRtHelpers,
     is_wasi: bool,
+    simd_loops_vectorized: &mut usize,
 ) -> Option<Vec<u8>> {
     if ssa.params.len() != f.params.len() {
         return None;
@@ -88,8 +91,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 | SsaOp::Print { .. }
                 | SsaOp::Assert { .. }
                 | SsaOp::Trap => {}
-                SsaOp::GlobalClockNow => {
-                    if is_wasi {
+                SsaOp::GlobalClockNow => {}
+                SsaOp::GlobalRandNext => {
+                    if !is_wasi {
                         return None;
                     }
                 }
@@ -151,10 +155,14 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     "axiom_str_find_byte" if args.len() == 3 => {}
                     "axiom_str_eq_slice" if args.len() == 4 => {}
                     "axiom_str_slice_eq" if args.len() == 5 => {}
-                    "axiom_str_trim" if args.len() == 1 => {
+                    "axiom_str_trim" | "axiom_str_to_lower" | "axiom_str_to_upper"
+                        if args.len() == 1 =>
+                    {
                         needs_heap = true;
                     }
-                    "axiom_str_concat" | "axiom_str_split" if args.len() == 2 => {
+                    "axiom_str_concat" | "axiom_str_split" | "axiom_str_join"
+                        if args.len() == 2 =>
+                    {
                         needs_heap = true;
                     }
                     "axiom_str_slice" | "axiom_str_replace" if args.len() == 3 => {
@@ -199,10 +207,19 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     {
                         needs_heap = true;
                     }
+                    "axiom_vec_contains" | "axiom_vec_contains_f64" | "axiom_vec_contains_str"
+                        if args.len() == 2 => {}
+                    "axiom_io_argc" | "axiom_time_now_ns" | "axiom_time_now_ms"
+                        if is_wasi && args.is_empty() => {}
+                    "axiom_io_arg" if is_wasi && args.len() == 1 => {
+                        needs_heap = true;
+                    }
                     "axiom_vec_pop"
                     | "axiom_vec_sort"
                     | "axiom_vec_sort_f64"
                     | "axiom_vec_sort_str"
+                    | "axiom_vec_reverse"
+                    | "axiom_vec_clear"
                     | "axiom_vec_sum"
                     | "axiom_vec_sum_f64"
                     | "axiom_vec_len"
@@ -270,6 +287,31 @@ pub(super) fn emit_wasm_body_from_full_ssa(
         f64a: alloc_local(VAL_F64, &mut next_local, &mut extra_local_types),
     };
 
+    // Detect vectorizable SIMD128 loops (`VecStream`, `VecMap2`, `VecAxpy`, `VecAxpyReduce`)
+    // directly on Full-SSA. Only allocate `v128` locals when at least one loop vectorizes so
+    // non-SIMD modules stay pure WebAssembly 1.0!
+    let simd_loops: BTreeMap<usize, crate::opt::ssa::SsaSimdLoop> = if pc_local.is_some() {
+        crate::opt::ssa::detect_ssa_simd_loops(ssa, true)
+            .into_iter()
+            .filter(|(_, sl)| wasm_simd_loop_supported(sl, f.fast_math))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let simd_skip_blocks: BTreeSet<usize> = simd_loops.values().map(|sl| sl.body_bb).collect();
+    let simd_locals = if !simd_loops.is_empty() {
+        Some(SimdLocals {
+            ptr_b: alloc_local(VAL_I32, &mut next_local, &mut extra_local_types),
+            ptr_c: alloc_local(VAL_I32, &mut next_local, &mut extra_local_types),
+            end64: alloc_local(VAL_I64, &mut next_local, &mut extra_local_types),
+            f64b: alloc_local(VAL_F64, &mut next_local, &mut extra_local_types),
+            v_acc: alloc_local(VAL_V128, &mut next_local, &mut extra_local_types),
+            v_tmp: alloc_local(VAL_V128, &mut next_local, &mut extra_local_types),
+        })
+    } else {
+        None
+    };
+
     for &bid in &rpo {
         let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
@@ -308,6 +350,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
     }
 
     for &bid in &rpo {
+        if simd_skip_blocks.contains(&bid) {
+            continue;
+        }
         let bb = &ssa.blocks[bid];
         if let Some(pc) = pc_local {
             code.push(0x20);
@@ -317,6 +362,22 @@ pub(super) fn emit_wasm_body_from_full_ssa(
             code.push(0x46); // i32.eq
             code.push(0x04); // if (void)
             code.push(0x40);
+        }
+
+        if let (Some(sl), Some(ref simdl), Some(pc)) =
+            (simd_loops.get(&bid), &simd_locals, pc_local)
+        {
+            emit_wasm_simd_loop(sl, &sc, simdl, &val_locals, &val_tys, &mut code)?;
+            emit_wasm_phi_copies(sl.cond_bb, sl.end_bb, ssa, &val_locals, &mut code);
+            code.push(0x41);
+            write_i64_sleb(&mut code, sl.end_bb as i64);
+            code.push(0x21);
+            write_u32_leb(&mut code, pc);
+            code.push(0x0C); // br 1 (outer dispatch loop)
+            write_u32_leb(&mut code, 1);
+            code.push(0x0B); // end if (pc == bb.id)
+            *simd_loops_vectorized += 1;
+            continue;
         }
 
         for inst in &bb.insts {
@@ -933,10 +994,30 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     has_result = false;
                     code.push(0x00);
                 }
+                SsaOp::GlobalClockNow => {
+                    if is_wasi {
+                        let h = rt_helpers.require(RtHelper::WasiClockNs, mem_pool);
+                        code.push(0x10);
+                        write_u32_leb(&mut code, h);
+                    } else {
+                        code.push(0x10);
+                        write_u32_leb(&mut code, 1); // env.clock_now
+                    }
+                }
+                SsaOp::GlobalRandNext => {
+                    if is_wasi {
+                        let h = rt_helpers.require(RtHelper::WasiRandU64, mem_pool);
+                        code.push(0x10);
+                        write_u32_leb(&mut code, h);
+                    } else {
+                        return None;
+                    }
+                }
                 SsaOp::RuntimeCall { .. } => {
                     if let Some(res) = runtime::emit_wasm_runtime_call(
                         inst,
                         f.fast_math,
+                        is_wasi,
                         &sc,
                         &val_locals,
                         &val_tys,

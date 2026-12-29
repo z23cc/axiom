@@ -156,7 +156,7 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
         }
         "audit-diff" => {
             if args.len() < 4 {
-                eprintln!("usage: axiom audit-diff <old.ax> <new.ax> [--json]");
+                eprintln!("usage: axiom audit-diff <old.ax> <new.ax> [--mem] [--perf] [--json]");
                 process::exit(1);
             }
             let old_src = fs::read_to_string(&args[2]).unwrap_or_else(|e| {
@@ -167,7 +167,9 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 eprintln!("error reading '{}': {}", args[3], e);
                 process::exit(1);
             });
-            match acp::audit_diff_modules(&old_src, &new_src) {
+            let check_mem = args.iter().any(|a| a == "--mem");
+            let check_perf = args.iter().any(|a| a == "--perf");
+            match acp::audit_diff_modules_with_opts(&old_src, &new_src, check_mem, check_perf) {
                 Ok(rep) => {
                     if json_flag {
                         println!("{}", acp::render_audit_diff_json(&rep));
@@ -387,45 +389,89 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
             }
         }
         "infer-specs" => {
-            let src = fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("error reading '{}': {}", path.display(), e);
-                process::exit(1);
-            });
-            let write_disk = args.iter().any(|a| a == "--write");
-            match crate::infer_specs::infer_specs_source(&src) {
-                Ok(rep) => {
-                    if write_disk && !rep.inferred.is_empty() {
-                        if let Err(e) = fs::write(path, &rep.annotated_source) {
-                            eprintln!("failed writing annotated file: {}", e);
-                            process::exit(1);
+            if path.is_dir() {
+                match crate::infer_specs::infer_specs_workspace(path) {
+                    Ok(wrep) => {
+                        if json_flag {
+                            println!(
+                                "{}",
+                                crate::infer_specs::render_workspace_infer_specs_json(&wrep)
+                            );
+                        } else {
+                            println!(
+                                "=== Axiom Workspace Infer-Specs ({} files): {} Z3-proven clause(s) | proven {}/{} -> {}/{} ===",
+                                wrep.files.len(),
+                                wrep.report.inferred.len(),
+                                wrep.report.proven_before,
+                                wrep.report.total_fns,
+                                wrep.report.proven_after,
+                                wrep.report.total_fns
+                            );
+                            if !wrep.topo_order.is_empty() {
+                                println!(
+                                    "  Bottom-up call order: {}",
+                                    wrep.topo_order.join(" -> ")
+                                );
+                            }
+                            for c in &wrep.report.inferred {
+                                let loc = wrep
+                                    .clause_files
+                                    .get(&c.fn_name)
+                                    .map(|f| format!(" ({})", f))
+                                    .unwrap_or_default();
+                                println!(
+                                    "  ✓ [fn {}{}] {} {{ {} }}",
+                                    c.fn_name, loc, c.kind, c.clause
+                                );
+                            }
                         }
                     }
-                    if json_flag {
-                        println!("{}", crate::infer_specs::render_infer_specs_json(&rep));
-                    } else {
-                        println!(
-                            "=== Axiom Infer-Specs: {} Z3-proven clause(s) inferred | proven {}/{} -> {}/{} ===",
-                            rep.inferred.len(),
-                            rep.proven_before,
-                            rep.total_fns,
-                            rep.proven_after,
-                            rep.total_fns
-                        );
-                        for c in &rep.inferred {
-                            println!("  ✓ [fn {}] {} {{ {} }}", c.fn_name, c.kind, c.clause);
-                        }
-                        if !write_disk && !rep.inferred.is_empty() {
-                            println!("\n{}", rep.annotated_source);
-                            println!(
-                                "(pass `--write` to apply specs directly to {})",
-                                path.display()
-                            );
-                        }
+                    Err(e) => {
+                        eprintln!("infer-specs error: {}", e);
+                        process::exit(1);
                     }
                 }
-                Err(e) => {
-                    eprintln!("infer-specs error: {}", e);
+            } else {
+                let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                    eprintln!("error reading '{}': {}", path.display(), e);
                     process::exit(1);
+                });
+                let write_disk = args.iter().any(|a| a == "--write");
+                match crate::infer_specs::infer_specs_source(&src) {
+                    Ok(rep) => {
+                        if write_disk && !rep.inferred.is_empty() {
+                            if let Err(e) = fs::write(path, &rep.annotated_source) {
+                                eprintln!("failed writing annotated file: {}", e);
+                                process::exit(1);
+                            }
+                        }
+                        if json_flag {
+                            println!("{}", crate::infer_specs::render_infer_specs_json(&rep));
+                        } else {
+                            println!(
+                                "=== Axiom Infer-Specs: {} Z3-proven clause(s) inferred | proven {}/{} -> {}/{} ===",
+                                rep.inferred.len(),
+                                rep.proven_before,
+                                rep.total_fns,
+                                rep.proven_after,
+                                rep.total_fns
+                            );
+                            for c in &rep.inferred {
+                                println!("  ✓ [fn {}] {} {{ {} }}", c.fn_name, c.kind, c.clause);
+                            }
+                            if !write_disk && !rep.inferred.is_empty() {
+                                println!("\n{}", rep.annotated_source);
+                                println!(
+                                    "(pass `--write` to apply specs directly to {})",
+                                    path.display()
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("infer-specs error: {}", e);
+                        process::exit(1);
+                    }
                 }
             }
         }

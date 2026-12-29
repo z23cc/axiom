@@ -351,18 +351,33 @@ impl<'a> Interpreter<'a> {
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
         let sv = self.eval_expr(scrutinee, env, old_env, old_tables)?;
-        for arm in arms {
-            let mut arm_env = env.clone();
-            let mut bound_name: Option<String> = None;
-            let matched = match (&arm.pattern, &sv) {
+        fn match_pattern(
+            pat: &Pattern,
+            val: &Value,
+            arm_env: &mut BTreeMap<String, Value>,
+            bound_names: &mut Vec<String>,
+        ) -> bool {
+            match (pat, val) {
                 (Pattern::Wildcard, _) => true,
                 (Pattern::Bind(b), _) => {
-                    arm_env.insert(b.clone(), sv.clone());
-                    bound_name = Some(b.clone());
+                    arm_env.insert(b.clone(), val.clone());
+                    bound_names.push(b.clone());
                     true
                 }
                 (Pattern::Bool(b), Value::Bool(vb)) => b == vb,
-                (Pattern::Int(n), _) => sv.as_i128() == Some(*n),
+                (Pattern::Int(n), _) => val.as_i128() == Some(*n),
+                (Pattern::Str(s), Value::Str(vs)) => s == vs,
+                (Pattern::Tuple(pats), Value::Struct(_, fields)) if pats.len() == fields.len() => {
+                    for (i, sub) in pats.iter().enumerate() {
+                        let Some(fv) = fields.get(&format!("_{i}")) else {
+                            return false;
+                        };
+                        if !match_pattern(sub, fv, arm_env, bound_names) {
+                            return false;
+                        }
+                    }
+                    true
+                }
                 (
                     Pattern::Variant {
                         typestate,
@@ -374,19 +389,24 @@ impl<'a> Interpreter<'a> {
                     && variant == svar =>
                 {
                     if let Some(b) = bind {
-                        arm_env.insert(b.clone(), sv.clone());
-                        bound_name = Some(b.clone());
+                        arm_env.insert(b.clone(), val.clone());
+                        bound_names.push(b.clone());
                     }
                     true
                 }
                 _ => false,
-            };
+            }
+        }
+        for arm in arms {
+            let mut arm_env = env.clone();
+            let mut bound_names: Vec<String> = Vec::new();
+            let matched = match_pattern(&arm.pattern, &sv, &mut arm_env, &mut bound_names);
             if matched {
                 let sync_outer = |env: &mut BTreeMap<String, Value>,
                                   arm_env: &BTreeMap<String, Value>,
-                                  bound: &Option<String>| {
+                                  bound: &[String]| {
                     for (k, v) in env.iter_mut() {
-                        if bound.as_deref() != Some(k.as_str()) {
+                        if !bound.iter().any(|b| b == k) {
                             if let Some(updated) = arm_env.get(k) {
                                 *v = updated.clone();
                             }
@@ -395,13 +415,13 @@ impl<'a> Interpreter<'a> {
                 };
                 if let Some(ref g) = arm.guard {
                     let gv = self.eval_expr(g, &mut arm_env, old_env, old_tables);
-                    sync_outer(env, &arm_env, &bound_name);
+                    sync_outer(env, &arm_env, &bound_names);
                     if gv?.as_bool() != Some(true) {
                         continue;
                     }
                 }
                 let res = self.eval_expr(&arm.body, &mut arm_env, old_env, old_tables);
-                sync_outer(env, &arm_env, &bound_name);
+                sync_outer(env, &arm_env, &bound_names);
                 return res.map(|v| self.join_match(v, scrutinee, arms, env));
             }
         }

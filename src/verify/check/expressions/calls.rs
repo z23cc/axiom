@@ -1,6 +1,95 @@
 use super::super::*;
 
 impl Checker {
+    fn bind_tuple_pattern(
+        &mut self,
+        pats: &[Pattern],
+        sty: &TypeExpr,
+        arm_env: &mut BTreeMap<String, VarInfo>,
+        f: &FnDef,
+        span: Span,
+    ) {
+        let resolved = self.resolve_alias(sty).clone();
+        let sdef = match &resolved {
+            TypeExpr::Named(n) => self.structs.get(n).cloned(),
+            _ => None,
+        };
+        let Some(sd) = sdef else {
+            self.error(
+                "TYPE_MISMATCH",
+                &f.name,
+                span,
+                format!(
+                    "tuple pattern cannot match non-tuple type {}",
+                    sty.display()
+                ),
+                vec![],
+            );
+            return;
+        };
+        if sd.fields.len() != pats.len() {
+            self.error(
+                "TYPE_MISMATCH",
+                &f.name,
+                span,
+                format!(
+                    "tuple pattern arity mismatch: expected {} element(s), found {}",
+                    sd.fields.len(),
+                    pats.len()
+                ),
+                vec![],
+            );
+            return;
+        }
+        for (i, sub) in pats.iter().enumerate() {
+            let fty = sd
+                .fields
+                .iter()
+                .find(|fd| fd.name == format!("_{i}"))
+                .map(|fd| fd.ty.clone())
+                .unwrap_or(TypeExpr::U64);
+            match sub {
+                Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) => {}
+                Pattern::Str(_) => {
+                    if !matches!(self.resolve_alias(&fty), TypeExpr::Str) {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            span,
+                            format!(
+                                "string pattern cannot match tuple element of type {}",
+                                fty.display()
+                            ),
+                            vec![],
+                        );
+                    }
+                }
+                Pattern::Bind(bname) => {
+                    let owned = !self.is_owned_heap_handle_ty(&fty);
+                    let vi = self.new_var(fty, false, false, owned);
+                    self.bind(arm_env, bname, vi, f, span);
+                }
+                Pattern::Tuple(nested) => {
+                    self.bind_tuple_pattern(nested, &fty, arm_env, f, span);
+                }
+                Pattern::Variant {
+                    typestate,
+                    variant,
+                    bind: Some(bname),
+                } => {
+                    let vi = self.new_var(
+                        TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                        false,
+                        false,
+                        true,
+                    );
+                    self.bind(arm_env, bname, vi, f, span);
+                }
+                Pattern::Variant { bind: None, .. } => {}
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::verify::check) fn check_match_expr(
         &mut self,
@@ -56,6 +145,34 @@ impl Checker {
                         );
                         self.bind(&mut arm_env, bname, vi, f, span);
                     }
+                }
+                Pattern::Str(_) => {
+                    let resolved = self.resolve_alias(&sty);
+                    if !matches!(resolved, TypeExpr::Str) {
+                        self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            arm.span,
+                            format!(
+                                "string pattern cannot match scrutinee of type {}",
+                                sty.display()
+                            ),
+                            vec![],
+                        );
+                    }
+                }
+                Pattern::Tuple(pats) => {
+                    fn pattern_is_irrefutable(p: &Pattern) -> bool {
+                        match p {
+                            Pattern::Wildcard | Pattern::Bind(_) => true,
+                            Pattern::Tuple(ps) => ps.iter().all(pattern_is_irrefutable),
+                            _ => false,
+                        }
+                    }
+                    if arm.guard.is_none() && pats.iter().all(pattern_is_irrefutable) {
+                        has_wildcard = true;
+                    }
+                    self.bind_tuple_pattern(pats, &sty, &mut arm_env, f, arm.span);
                 }
                 _ => {}
             }

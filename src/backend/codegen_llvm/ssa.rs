@@ -287,7 +287,43 @@ impl LlvmCodegen {
             }
             writeln!(body, "  br label %exit{id}\nexit{id}:").ok()?;
             match bb.term {
-                Terminator::Jump(b) => writeln!(body, "  br label %bb{b}"),
+                Terminator::Jump(b) => {
+                    // Emit 128-bit SIMD x4 interleave metadata on pure single-block branchless
+                    // `VecGet` + `Select` reduction backedges so LLVM vectorizes `select i1` loops.
+                    let is_select_vec_backedge = bb.preds == [b]
+                        && ssa.blocks[b].preds.contains(&id)
+                        && bb
+                            .insts
+                            .iter()
+                            .any(|i| matches!(i.op, SsaOp::Select { .. }))
+                        && bb.insts.iter().any(|i| {
+                            matches!(
+                                i.op,
+                                SsaOp::VecGet {
+                                    unchecked: true,
+                                    ..
+                                }
+                            )
+                        })
+                        && bb.insts.iter().all(|i| {
+                            !matches!(
+                                i.op,
+                                SsaOp::Call { .. }
+                                    | SsaOp::RuntimeCall { .. }
+                                    | SsaOp::ExternCall { .. }
+                                    | SsaOp::Store { .. }
+                                    | SsaOp::VecSet { .. }
+                                    | SsaOp::MethodCall { .. }
+                                    | SsaOp::Trap
+                                    | SsaOp::Assert { .. }
+                            )
+                        });
+                    if is_select_vec_backedge {
+                        writeln!(body, "  br label %bb{b}, !llvm.loop !11")
+                    } else {
+                        writeln!(body, "  br label %bb{b}")
+                    }
+                }
                 Terminator::Branch {
                     cond,
                     then_bb,

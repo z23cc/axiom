@@ -369,16 +369,51 @@ fn resolve_tuple_literals(m: &mut Module) {
                 Expr::Match {
                     scrutinee, arms, ..
                 } => {
+                    fn bind_pat_tys(
+                        declared: &crate::verify::expr_ty::DeclaredTypes,
+                        pat: &Pattern,
+                        pat_ty: Option<&TypeExpr>,
+                        out: &mut BTreeMap<String, TypeExpr>,
+                    ) {
+                        match pat {
+                            Pattern::Bind(b) => {
+                                if let Some(t) = pat_ty {
+                                    out.insert(b.clone(), t.clone());
+                                }
+                            }
+                            Pattern::Variant {
+                                typestate,
+                                variant,
+                                bind: Some(b),
+                            } => {
+                                out.insert(
+                                    b.clone(),
+                                    TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                                );
+                            }
+                            Pattern::Tuple(pats) => {
+                                for (i, sub) in pats.iter().enumerate() {
+                                    let fty = pat_ty.and_then(|t| {
+                                        let TypeExpr::Named(n) = declared.resolve(t) else {
+                                            return None;
+                                        };
+                                        parse_generic_inst_str(n)
+                                            .and_then(|(_, args)| args.get(i).cloned())
+                                            .or_else(|| {
+                                                declared.field(n, &format!("_{i}")).cloned()
+                                            })
+                                    });
+                                    bind_pat_tys(declared, sub, fty.as_ref(), out);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     self.resolve_expr(scrutinee, env, None);
+                    let sty = self.infer_ty(scrutinee, env);
                     for arm in arms {
                         let mut arm_env = env.clone();
-                        if let Some((bname, Some(bty))) =
-                            self.declared.bound_ty(&arm.pattern, scrutinee, &|name| {
-                                env.get(name).cloned().map(Some)
-                            })
-                        {
-                            arm_env.insert(bname.to_string(), bty);
-                        }
+                        bind_pat_tys(self.declared, &arm.pattern, sty.as_ref(), &mut arm_env);
                         if let Some(ref mut g) = arm.guard {
                             self.resolve_expr(g, &arm_env, Some(&TypeExpr::Bool));
                         }
@@ -865,11 +900,22 @@ impl GenericMonoCtx {
             Expr::Match {
                 scrutinee, arms, ..
             } => {
+                fn rewrite_pat(ctx: &mut GenericMonoCtx, pat: &mut Pattern) {
+                    match pat {
+                        Pattern::Variant { typestate, .. } => {
+                            *typestate = ctx.rewrite_generic_name_str(typestate);
+                        }
+                        Pattern::Tuple(ps) => {
+                            for sub in ps {
+                                rewrite_pat(ctx, sub);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 self.rewrite_expr(scrutinee);
                 for arm in arms {
-                    if let Pattern::Variant { typestate, .. } = &mut arm.pattern {
-                        *typestate = self.rewrite_generic_name_str(typestate);
-                    }
+                    rewrite_pat(self, &mut arm.pattern);
                     if let Some(g) = &mut arm.guard {
                         self.rewrite_expr(g);
                     }

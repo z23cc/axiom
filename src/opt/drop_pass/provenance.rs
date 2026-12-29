@@ -227,32 +227,28 @@ pub(super) fn expr_provenance_inner(
                 let mut arm_tys = var_types.clone();
                 let mut arm_borrowed = borrowed_vars.clone();
                 let mut arm_soa = soa_ret_vars.clone();
-                match &arm.pattern {
-                    Pattern::Bind(b) => {
-                        if let Some(ref st) = sty {
-                            arm_tys.insert(b.clone(), st.clone());
-                            if ip.kind_from_type(st).is_some() {
-                                arm_borrowed.insert(b.clone());
-                            }
-                        }
+                bind_pattern_provenance(
+                    &arm.pattern,
+                    sty.as_ref(),
+                    &mut arm_tys,
+                    &mut arm_borrowed,
+                    ip,
+                );
+                if let Pattern::Variant {
+                    typestate,
+                    variant,
+                    bind: Some(b),
+                } = &arm.pattern
+                {
+                    arm_tys.insert(
+                        b.clone(),
+                        TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                    );
+                    // Extracting an owned payload field out of an owned enum transfers ownership!
+                    if scrut_prov == Provenance::Owned && arm_extracts_owned_variant_field(arm, ip)
+                    {
+                        arm_soa.insert(b.clone());
                     }
-                    Pattern::Variant {
-                        typestate,
-                        variant,
-                        bind: Some(b),
-                    } => {
-                        arm_tys.insert(
-                            b.clone(),
-                            TypeExpr::Typestate(typestate.clone(), variant.clone()),
-                        );
-                        // Extracting an owned payload field out of an owned enum transfers ownership!
-                        if scrut_prov == Provenance::Owned
-                            && arm_extracts_owned_variant_field(arm, ip)
-                        {
-                            arm_soa.insert(b.clone());
-                        }
-                    }
-                    _ => {}
                 }
                 let p = expr_provenance_inner(
                     &arm.body,
@@ -267,6 +263,36 @@ pub(super) fn expr_provenance_inner(
             acc.unwrap_or(Provenance::Borrowed)
         }
         _ => Provenance::Borrowed,
+    }
+}
+
+fn bind_pattern_provenance(
+    pat: &Pattern,
+    ty: Option<&TypeExpr>,
+    arm_tys: &mut BTreeMap<String, TypeExpr>,
+    arm_borrowed: &mut BTreeSet<String>,
+    ip: &InterprocInfo,
+) {
+    match pat {
+        Pattern::Bind(b) => {
+            if let Some(st) = ty {
+                arm_tys.insert(b.clone(), st.clone());
+                if ip.kind_from_type(st).is_some() {
+                    arm_borrowed.insert(b.clone());
+                }
+            }
+        }
+        Pattern::Tuple(ps) => {
+            let sname = ty.and_then(|t| match ip.resolve_ty(t) {
+                TypeExpr::Named(n) => Some(n.as_str()),
+                _ => None,
+            });
+            for (i, p) in ps.iter().enumerate() {
+                let sub_ty = sname.and_then(|n| ip.declared_types.field(n, &format!("_{i}")));
+                bind_pattern_provenance(p, sub_ty, arm_tys, arm_borrowed, ip);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -426,26 +452,23 @@ pub(super) fn mark_owned_arms_set_flag_expr(
                 }
                 let mut arm_tys = var_types.clone();
                 let mut arm_borrowed = borrowed_vars.clone();
-                match &arm.pattern {
-                    Pattern::Bind(b) => {
-                        if let Some(ref st) = sty {
-                            arm_tys.insert(b.clone(), st.clone());
-                            if ip.kind_from_type(st).is_some() {
-                                arm_borrowed.insert(b.clone());
-                            }
-                        }
-                    }
-                    Pattern::Variant {
-                        typestate,
-                        variant,
-                        bind: Some(b),
-                    } => {
-                        arm_tys.insert(
-                            b.clone(),
-                            TypeExpr::Typestate(typestate.clone(), variant.clone()),
-                        );
-                    }
-                    _ => {}
+                bind_pattern_provenance(
+                    &arm.pattern,
+                    sty.as_ref(),
+                    &mut arm_tys,
+                    &mut arm_borrowed,
+                    ip,
+                );
+                if let Pattern::Variant {
+                    typestate,
+                    variant,
+                    bind: Some(b),
+                } = &arm.pattern
+                {
+                    arm_tys.insert(
+                        b.clone(),
+                        TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                    );
                 }
                 let asp = arm.body.span();
                 match expr_provenance(&arm.body, &arm_tys, &arm_borrowed, soa_ret_vars, ip) {

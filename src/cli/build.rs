@@ -371,11 +371,12 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                             "WebAssembly 1.0"
                         };
                         println!(
-                            "✓ Built {} binary `{}` ({} bytes) | exports: {:?}",
+                            "✓ Built {} binary `{}` ({} bytes) | exports: {:?} | simd-loops: {}",
                             label,
                             out_wasm.display(),
                             res.bytes.len(),
-                            res.exported_fns
+                            res.exported_fns,
+                            res.simd_loops_vectorized
                         );
                     }
                     Err(e) => {

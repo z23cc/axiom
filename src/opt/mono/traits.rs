@@ -584,23 +584,35 @@ fn rewrite_trait_calls_expr(
             );
             for arm in arms {
                 let mut arm_tys = var_tys.clone();
-                match &arm.pattern {
-                    Pattern::Bind(b) => {
-                        if let Some(ref s) = sty {
-                            arm_tys.insert(b.clone(), s.clone());
-                        } else {
-                            arm_tys.remove(b);
+                fn bind_pat_tys(
+                    pat: &Pattern,
+                    sty: Option<&String>,
+                    arm_tys: &mut BTreeMap<String, String>,
+                ) {
+                    match pat {
+                        Pattern::Bind(b) => {
+                            if let Some(s) = sty {
+                                arm_tys.insert(b.clone(), s.clone());
+                            } else {
+                                arm_tys.remove(b);
+                            }
                         }
+                        Pattern::Variant {
+                            typestate,
+                            bind: Some(b),
+                            ..
+                        } => {
+                            arm_tys.insert(b.clone(), typestate.clone());
+                        }
+                        Pattern::Tuple(ps) => {
+                            for p in ps {
+                                bind_pat_tys(p, None, arm_tys);
+                            }
+                        }
+                        _ => {}
                     }
-                    Pattern::Variant {
-                        typestate,
-                        bind: Some(b),
-                        ..
-                    } => {
-                        arm_tys.insert(b.clone(), typestate.clone());
-                    }
-                    _ => {}
                 }
+                bind_pat_tys(&arm.pattern, sty.as_ref(), &mut arm_tys);
                 if let Some(g) = &mut arm.guard {
                     rewrite_trait_calls_expr(
                         g,

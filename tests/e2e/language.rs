@@ -4359,3 +4359,432 @@ fn strict_sum(n: u64) -> f64 {
         }
     }
 }
+
+#[test]
+fn wave16_waitfree_channel_simd_select_match_str_tuple_closures_wasi2_workspace_infer_audit_mem() {
+    let tmp = std::env::temp_dir().join("axiom_wave16_e2e");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1A. Pillar 1: LLVM IR `!llvm.loop !11` NEON SIMD hint on branchless `VecGet` + `Select` reduction
+    let select_red_src = r#"
+module wave16_sel_red
+fn red(n: u64) -> u64 {
+    let mut v = Vec.with_capacity(n);
+    for i in 0..n { v.push(i); }
+    v.map(|x| x *% 3 +% 1).filter(|y| y % 2 == 0).fold(0, |acc, y| acc +% y)
+}
+fn main() -> u64 { red(100) }
+"#;
+    let mut sel_mod = parse_module(select_red_src).expect("parse select_red");
+    let _ = axiom::mono::specialize_module(&mut sel_mod);
+    let sel_ir = axiom::codegen_llvm::emit_llvm_ir(&sel_mod, &BTreeSet::new())
+        .expect("llvm select_red")
+        .0;
+    assert!(
+        sel_ir.contains("select i1 ") && sel_ir.contains("!llvm.loop !11"),
+        "expected branchless `select i1` with `!llvm.loop !11` SIMD hint in LLVM IR"
+    );
+    assert!(
+        sel_ir.contains("llvm.loop.vectorize.width")
+            && sel_ir.contains("llvm.loop.interleave.count"),
+        "expected SIMD vectorize/interleave loop metadata in LLVM IR"
+    );
+
+    // 1B. Pillar 1: Wait-Free Segmented MPMC Channel across multiple 4096-slot segments (4 producers x 5000 msgs)
+    let chan_src = r#"
+module wave16_chan
+fn main() -> u64 {
+    let ch = Channel<u64>.new();
+    let per: u64 = 5000;
+    spawn { for i in 0..per { ch.send(i); } }
+    spawn { for i in 0..per { ch.send(5000 + i); } }
+    spawn { for i in 0..per { ch.send(10000 + i); } }
+    spawn { for i in 0..per { ch.send(15000 + i); } }
+    let mut sum: u64 = 0;
+    for _i in 0..(per * 4) {
+        sum = sum + ch.recv();
+    }
+    Task.join_all();
+    // Sum of 0..20000 = 19999 * 20000 / 2 = 199990000
+    sum
+}
+"#;
+    let mut chan_mod = parse_module(chan_src).expect("parse chan");
+    let _ = axiom::mono::specialize_module(&mut chan_mod);
+    let chan_jit = jit_run_native(&chan_mod).expect("jit chan");
+    assert_eq!(
+        chan_jit.value.display(),
+        "199990000",
+        "wait-free segmented channel sum mismatch"
+    );
+
+    // 2. Pillar 2: Typed capturing closures (inline & named), `match` on `str` & Tuple (Z3-proven!),
+    //    `Vec.reverse/clear/contains`, `Str.join/to_lower/to_upper` across ALL 5 engines!
+    let lang_src = r#"
+module wave16_lang;
+
+fn tuple_score(a: u64, b: u64) -> u64
+    requires { a <= 1000 && b <= 1000 }
+    ensures |r| { r >= a && r >= b }
+{
+    let p = (a, b);
+    match p {
+        (0, y) => y,
+        (x, 0) => x,
+        (x, y) => x + y,
+    }
+}
+
+fn route(cmd: str) -> u64 {
+    match cmd {
+        "get" => 10,
+        "set" => 20,
+        "del" => 30,
+        _ => 99,
+    }
+}
+
+fn main() -> u64 {
+    let mut v = Vec.new();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.push(4);
+    let k: u64 = 10;
+    let bias: u64 = 5;
+    let scale = |x| x * k + bias;
+    let mapped = v.map(scale);
+    let thresh: u64 = 20;
+    let filtered = mapped.filter(|x| x > thresh);
+    let sum = filtered.fold(0, |acc, x| acc + x + bias);
+
+    let r = route("get") + route("set") + route("other");
+    let t1 = tuple_score(0, 7);
+    let t2 = tuple_score(9, 0);
+    let t3 = tuple_score(4, 5);
+
+    v.reverse();
+    let rev_ok: u64 = if v.get(0) == 4 && v.get(3) == 1 && v.contains(3) && !v.contains(99) {
+        1
+    } else {
+        0
+    };
+    v.clear();
+    let clr_ok: u64 = if v.len() == 0 { 1 } else { 0 };
+
+    let mut vf = Vec.new_f64();
+    vf.push(1.5);
+    vf.push(2.5);
+    vf.reverse();
+    let vf_ok: u64 = if vf.contains(2.5) && !vf.contains(9.0) { 1 } else { 0 };
+    vf.clear();
+
+    let mut vs = Vec.new_str();
+    vs.push("Alpha");
+    vs.push("Beta");
+    vs.push("Gamma");
+    vs.reverse();
+    let joined = Str.join(vs, "-");
+    let lo = Str.to_lower(joined);
+    let hi = Str.to_upper("hi!");
+    let str_ok: u64 = if vs.contains("Beta")
+        && !vs.contains("Delta")
+        && Str.eq(lo, "gamma-beta-alpha")
+        && Str.eq(hi, "HI!")
+    {
+        1
+    } else {
+        0
+    };
+    vs.clear();
+
+    sum + r + t1 + t2 + t3 + rev_ok + clr_ok + vf_ok + str_ok
+}
+"#;
+    let lang_mod = parse_module(lang_src).expect("parse wave16_lang");
+    let chk = axiom::check::check_module(&lang_mod);
+    assert!(
+        chk.diagnostics.iter().all(|d| d.severity != "ERROR"),
+        "Tier 0 errors: {:?}",
+        chk.diagnostics
+    );
+    let verifs = axiom::smt::verify_module(&lang_mod);
+    let ts_verif = verifs
+        .iter()
+        .find(|v| v.fn_name == "tuple_score")
+        .expect("tuple_score verif");
+    assert_eq!(
+        ts_verif.status,
+        axiom::smt::VerifyStatus::Proven,
+        "expected Z3 to prove tuple pattern match postcondition: {:?}",
+        ts_verif
+    );
+
+    // Engine 1: Interpreter
+    let mut interp = Interpreter::new(&lang_mod, 0x16);
+    assert_eq!(interp.call_fn("main", &mut []).unwrap(), Value::U64(278));
+
+    // Engine 2: Native ARM64/x86_64 JIT + 0-leak check
+    let live_before = unsafe { axiom::jit_rt::axiom_mem_live_allocs() };
+    let jit_val = jit_run_native(&lang_mod).expect("jit wave16_lang");
+    let live_after = unsafe { axiom::jit_rt::axiom_mem_live_allocs() };
+    assert_eq!(jit_val.value.display(), "278");
+    assert_eq!(
+        live_after, live_before,
+        "expected 0 heap leaks after closures + str/tuple match + Vec/Str methods"
+    );
+
+    // Engine 3: LLVM -O3 Native Binary
+    let llvm_bin = tmp.join("wave16_lang_llvm");
+    let l_built =
+        compile_to_native(&lang_mod, &BTreeSet::new(), &llvm_bin, false).expect("llvm wave16");
+    let llvm_out = std::process::Command::new(&l_built.bin_path)
+        .output()
+        .unwrap();
+    assert!(
+        llvm_out.status.success()
+            && String::from_utf8_lossy(&llvm_out.stdout).contains("[Axiom Native] 278"),
+        "LLVM wave16_lang mismatch: {}",
+        String::from_utf8_lossy(&llvm_out.stdout)
+    );
+
+    // Engine 4: WASM 1.0
+    let wasm_res =
+        axiom::codegen_wasm::emit_wasm_module(&lang_mod, &BTreeMap::new()).expect("wasm wave16");
+    let wasm_path = tmp.join("wave16_lang.wasm");
+    std::fs::write(&wasm_path, &wasm_res.bytes).unwrap();
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
+        if node_ok.status.success() {
+            let run = std::process::Command::new("node")
+                .args([
+                    "-e",
+                    &format!(
+                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n,console_i64:()=>{{}}}}}}).then(r=>console.log(r.instance.exports.main().toString()))",
+                        wasm_path
+                    ),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success() && String::from_utf8_lossy(&run.stdout).trim() == "278",
+                "WASM wave16_lang failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
+
+    // Immutable `Vec.reverse()` & `Vec.clear()` rejected by Tier 0
+    for meth in ["reverse", "clear"] {
+        let immut = parse_module(&format!(
+            "module m\nfn f() -> u64 {{ let v = [1, 2, 3]; v.{meth}(); 0 }}\n"
+        ))
+        .unwrap();
+        let ichk = axiom::check::check_module(&immut);
+        assert!(
+            ichk.diagnostics
+                .iter()
+                .any(|d| d.code == "IMMUTABLE_MUTATION"),
+            "expected IMMUTABLE_MUTATION on immutable v.{meth}(): {:?}",
+            ichk.diagnostics
+        );
+    }
+
+    // 3. Pillar 3: WASI 2.0 (`args_sizes_get`, `args_get`, `clock_time_get`, `random_get`) +
+    //    General WASM SIMD128 Loops (`VecMap2`, `VecStream`, `VecAxpy`)
+    let wasi2_src = r#"
+module wave16_wasi2;
+
+@fast_math
+fn simd_loops_kernel(n: u64) -> u64 {
+    let mut a = Vec.with_capacity(n);
+    let mut b = Vec.with_capacity(n);
+    let mut out = Vec.with_capacity(n);
+    let mut fa = Vec.with_capacity_f64(n);
+    let mut fb = Vec.with_capacity_f64(n);
+    let mut fout = Vec.with_capacity_f64(n);
+    for i in 0..n {
+        a.push(i + 1);
+        b.push(2);
+        out.push(0);
+        fa.push(1.5);
+        fb.push(2.0);
+        fout.push(0.0);
+    }
+    for i in 0..n {
+        out.set_unchecked(i, a.get_unchecked(i) + b.get_unchecked(i));
+    }
+    let mut isum: u64 = 0;
+    for i in 0..n {
+        isum = isum + out.get_unchecked(i);
+    }
+    let dt: f64 = 0.5;
+    for i in 0..n {
+        fout.set_unchecked(i, fa.get_unchecked(i) + fb.get_unchecked(i) * dt);
+    }
+    let fsum = fout.sum();
+    let fsum_ok: u64 = if fsum > 27.49 && fsum < 27.51 { 100 } else { 0 };
+    isum + fsum_ok
+}
+
+fn main() -> u64 uses { Io, Clock, Rand } {
+    let argc = Io.argc();
+    let a1 = Io.arg(1);
+    let a2 = Io.arg(2);
+    let arg_ok: u64 = if argc == 3 && Str.eq(a1, "hello") && Str.eq(a2, "42") { 1000 } else { 0 };
+    let t0 = Time.now_ns();
+    let simd_res = simd_loops_kernel(11);
+    let t1 = Time.now_ns();
+    let ms = Time.now_ms();
+    let clk = Clock.now();
+    let time_ok: u64 = if t0 > 0 && t1 >= t0 && ms > 0 && clk >= t0 { 10000 } else { 0 };
+    let r1 = Rand.next_u64();
+    let r2 = Rand.next_u64();
+    let rand_ok: u64 = if r1 != r2 || r1 != 0 { 100000 } else { 0 };
+    rand_ok + time_ok + arg_ok + simd_res
+}
+"#;
+    let wasi2_mod = parse_module(wasi2_src).expect("parse wasi2");
+    let wasi2_res = axiom::codegen_wasm::emit_wasi_module(&wasi2_mod).expect("emit wasi2");
+    assert!(
+        wasi2_res.simd_loops_vectorized >= 3,
+        "expected >= 3 WASM SIMD128 vectorized loops, got {}",
+        wasi2_res.simd_loops_vectorized
+    );
+    assert!(
+        wasi2_res.bytes.windows(3).any(|w| w == [0xFD, 0xCE, 0x01])
+            && wasi2_res.bytes.windows(3).any(|w| w == [0xFD, 0xF2, 0x01]),
+        "expected WASM SIMD128 `i64x2.add` and `f64x2.mul` in WASI binary"
+    );
+    let wasi2_path = tmp.join("wave16_wasi2.wasm");
+    std::fs::write(&wasi2_path, &wasi2_res.bytes).unwrap();
+    if let Ok(node_ok) = std::process::Command::new("node").arg("--version").output() {
+        if node_ok.status.success() {
+            let run = std::process::Command::new("node")
+                .args([
+                    "-e",
+                    &format!(
+                        "const fs=require('fs'),{{WASI}}=require('node:wasi'); const w=new WASI({{version:'preview1',args:['prog','hello','42']}}); WebAssembly.instantiate(fs.readFileSync({:?}), w.getImportObject()).then(r=>w.start(r.instance))",
+                        wasi2_path
+                    ),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success() && String::from_utf8_lossy(&run.stdout).trim() == "111188",
+                "WASI 2.0 + SIMD128 execution failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
+
+    // 4A. Pillar 4: Workspace-level bottom-up `infer-specs` + MCP `axiom_infer_specs(root)`
+    let ws_dir = tmp.join("ws_infer");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(
+        ws_dir.join("math.ax"),
+        "module math;\nfn safe_div(a: u64, b: u64) -> u64 { a / b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("main.ax"),
+        "module main;\nimport math;\nfn ratio(x: u64, y: u64) -> u64 { safe_div(x, y) }\nfn main() -> u64 { ratio(20, 4) }\n",
+    )
+    .unwrap();
+    let wrep = axiom::infer_specs::infer_specs_workspace(&ws_dir).expect("workspace infer-specs");
+    assert_eq!(wrep.files.len(), 2);
+    let sd_pos = wrep
+        .topo_order
+        .iter()
+        .position(|n| n == "safe_div")
+        .expect("safe_div in topo");
+    let rt_pos = wrep
+        .topo_order
+        .iter()
+        .position(|n| n == "ratio")
+        .expect("ratio in topo");
+    assert!(
+        sd_pos < rt_pos,
+        "leaf `safe_div` must be inferred before caller `ratio`: {:?}",
+        wrep.topo_order
+    );
+    assert!(
+        wrep.report
+            .inferred
+            .iter()
+            .any(|c| c.fn_name == "ratio" && c.kind == "requires" && c.clause == "y != 0"),
+        "expected cross-file propagated `requires {{ y != 0 }}` on `ratio`: {:?}",
+        wrep.report.inferred
+    );
+    assert!(
+        wrep.report.proven_after >= 2,
+        "expected both leaf and caller Z3-proven: before={} after={}",
+        wrep.report.proven_before,
+        wrep.report.proven_after
+    );
+    let mut mcp = axiom::ai::acp::McpState::default();
+    let ws_mcp_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{{\"name\":\"axiom_infer_specs\",\"arguments\":{{\"root\":{}}}}}}}",
+        axiom::util::json::esc(&ws_dir.display().to_string())
+    );
+    let ws_mcp_resp =
+        axiom::ai::acp::handle_mcp_message(&mut mcp, &ws_mcp_req).expect("mcp workspace infer");
+    assert!(
+        ws_mcp_resp.contains("topo_order") && ws_mcp_resp.contains("y != 0"),
+        "unexpected MCP workspace infer-specs response: {ws_mcp_resp}"
+    );
+
+    // 4B. Pillar 4: `audit-diff --mem` & MCP `axiom_audit_diff(check_mem: true)` regression gate
+    let mem_old = r#"
+module mem_gate;
+struct Particle { x: f64, y: f64, z: f64 }
+fn sum_x(n: u64) -> f64 {
+    let mut ps = Vec<Particle>.with_capacity(n);
+    for i in 0..n { ps.push(Particle { x: 1.0, y: 2.0, z: 3.0 }); }
+    let mut s: f64 = 0.0;
+    for i in 0..n {
+        let p = ps.get_unchecked(i);
+        s = s + p.x;
+    }
+    s
+}
+fn main() -> u64 { if sum_x(10) > 9.5 { 1 } else { 0 } }
+"#;
+    let mem_new = r#"
+module mem_gate;
+struct Particle { x: f64, y: f64, z: f64 }
+fn sum_x(n: u64) -> f64 {
+    let mut ps = Vec<Particle>.with_capacity(n);
+    for i in 0..n { ps.push(Particle { x: 1.0, y: 2.0, z: 3.0 }); }
+    let mut s: f64 = 0.0;
+    for i in 0..n {
+        let p = ps.get_unchecked(i);
+        s = s + p.x + p.y * 0.0 + p.z * 0.0;
+    }
+    s
+}
+fn main() -> u64 { if sum_x(10) > 9.5 { 1 } else { 0 } }
+"#;
+    let base_diff = axiom::ai::acp::audit_diff_modules(mem_old, mem_new).expect("base audit diff");
+    assert!(base_diff.passed, "without --mem, refactor should pass");
+    let mem_diff = axiom::ai::acp::audit_diff_modules_with_opts(mem_old, mem_new, true, false)
+        .expect("mem audit diff");
+    assert!(
+        !mem_diff.passed && !mem_diff.mem_regressions.is_empty(),
+        "with --mem, Auto-SoA dead-column DCE regression must be flagged: {:?}",
+        mem_diff
+    );
+    let mem_mcp_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{{\"name\":\"axiom_audit_diff\",\"arguments\":{{\"old_source\":{},\"new_source\":{},\"check_mem\":true}}}}}}",
+        axiom::util::json::esc(mem_old),
+        axiom::util::json::esc(mem_new)
+    );
+    let mem_mcp_resp =
+        axiom::ai::acp::handle_mcp_message(&mut mcp, &mem_mcp_req).expect("mcp audit_diff mem");
+    assert!(
+        mem_mcp_resp.contains("AXIOM_LOCK_VIOLATED") && mem_mcp_resp.contains("mem_regressions"),
+        "unexpected MCP axiom_audit_diff(check_mem) reply: {mem_mcp_resp}"
+    );
+}

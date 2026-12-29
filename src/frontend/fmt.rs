@@ -573,6 +573,11 @@ pub(crate) fn format_pattern(p: &Pattern) -> String {
         Pattern::Bind(n) => n.clone(),
         Pattern::Int(v) => v.to_string(),
         Pattern::Bool(b) => b.to_string(),
+        Pattern::Str(s) => format!("{:?}", s),
+        Pattern::Tuple(ps) => {
+            let parts: Vec<String> = ps.iter().map(format_pattern).collect();
+            format!("({})", parts.join(", "))
+        }
         Pattern::Variant {
             typestate,
             variant,
