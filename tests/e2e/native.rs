@@ -559,9 +559,15 @@ fn v16_zero_llvm_jit_runtime_bridge_vec_map_closures_and_metal_gpu() {
         use axiom::codegen_arm64::JitValue;
         let res = jit_run_arm64(&m).expect("run v16_singularity in Apple Silicon MAP_JIT");
         assert_eq!(res.value, JitValue::U64(8514));
+        // The compiler itself is not optimized in debug: shared CI machines needed up to 22 ms.
+        let limit_us = if cfg!(debug_assertions) {
+            100_000
+        } else {
+            10_000
+        };
         assert!(
-            res.compile_us < 10_000,
-            "zero-LLVM JIT compile should be sub-10ms: {} us",
+            res.compile_us < limit_us,
+            "zero-LLVM JIT compile should take less than {limit_us} us: {} us",
             res.compile_us
         );
     }
