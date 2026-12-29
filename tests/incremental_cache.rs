@@ -15,6 +15,15 @@ fn test_dir(name: &str) -> PathBuf {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn cli(root: &std::path::Path, cache: &std::path::Path, args: &[&str]) -> String {
+    cli_with_exit(root, cache, args, 0)
+}
+
+fn cli_with_exit(
+    root: &std::path::Path,
+    cache: &std::path::Path,
+    args: &[&str],
+    code: i32,
+) -> String {
     use std::process::{Command, Stdio};
 
     // A concurrent Z3 worker can inherit a pipe writer on macOS and prevent EOF.
@@ -31,8 +40,9 @@ fn cli(root: &std::path::Path, cache: &std::path::Path, args: &[&str]) -> String
         .unwrap();
     let stdout = fs::read_to_string(stdout).unwrap();
     let stderr = fs::read_to_string(stderr).unwrap();
-    assert!(
-        status.success(),
+    assert_eq!(
+        status.code(),
+        Some(code),
         "{args:?}: {status}\nstdout: {stdout}\nstderr: {stderr}"
     );
     stdout
@@ -249,6 +259,45 @@ fn daemon_observes_signedness_edits() {
 }
 
 #[test]
+fn incremental_check_invalidates_loop_proofs_after_callee_writes_change() {
+    for (name, caller, original, changed) in [
+        (
+            "table",
+            "fn f(k: Key<T>) -> u64 uses { T } ensures |r| { r == 0 } {
+                 T[k].v = 0; let mut i = 0;
+                 while i < 3 invariant { i <= 3 } decreases 3 - i { put(k); i += 1; }
+                 T[k].v
+             }",
+            "table T { v: u64 }\nfn put(k: Key<T>) { }",
+            "table T { v: u64 }\nfn put(k: Key<T>) uses { T } { T[k].v = 7; }",
+        ),
+        (
+            "mut",
+            "fn f() -> u64 ensures |r| { r == 0 } {
+                 let mut x: u64 = 0; let mut i = 0;
+                 while i < 3 invariant { i <= 3 } decreases 3 - i { put(x); i += 1; }
+                 x
+             }",
+            "fn put(a: u64) { }",
+            "fn put(mut a: u64) { a = 7; }",
+        ),
+    ] {
+        let dir = test_dir(&format!("loop-effects-{name}"));
+        let path = dir.join("main.ax");
+        let check = ["check", "main.ax", "--incremental"];
+        fs::write(&path, format!("module m\n{original}\n{caller}")).unwrap();
+        let initial = cli_with_exit(&dir, &dir, &check, 0);
+        assert!(initial.contains("Proven (SMT_T1)  f "), "{initial}");
+        assert!(dir.join(".axiom/proof_cache.tsv").is_file());
+        let caller = caller.replace("put(x)", "put(mut x)");
+        fs::write(path, format!("module m\n{changed}\n{caller}")).unwrap();
+        let updated = cli_with_exit(&dir, &dir, &check, 2);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(updated.contains("Proof Failed (SMT_T1)  f "), "{updated}");
+    }
+}
+
+#[test]
 fn changed_transitive_helper_invalidates_proof() {
     let mut db = IncrementalDb::new();
     let mut daemon = AxiomDaemonEngine::new();
@@ -434,11 +483,11 @@ fn register_pressure_has_deterministic_codegen() {
 
 #[test]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn cold_jits_compile_four_thousand_functions_within_ten_seconds() {
+fn cold_jits_compile_four_thousand_functions_within_thirty_seconds() {
     use std::time::{Duration, Instant};
 
-    // An absolute limit separates linear debug builds (~2s) from quadratic release builds (~14s).
-    const LIMIT: Duration = Duration::from_secs(10);
+    // In a debug build a linear JIT takes 2s here and 5s on CI, and a quadratic one takes 80s.
+    const LIMIT: Duration = Duration::from_secs(30);
     const EXPECTED: u64 = 274_387_934_219;
     let mut source = String::from("module bench\n");
     for i in 0..4000 {

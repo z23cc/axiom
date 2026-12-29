@@ -542,7 +542,7 @@ pub fn format_expr(e: &Expr) -> String {
     }
 }
 
-fn format_pattern(p: &Pattern) -> String {
+pub(crate) fn format_pattern(p: &Pattern) -> String {
     match p {
         Pattern::Wildcard => "_".into(),
         Pattern::Bind(n) => n.clone(),

@@ -1,0 +1,637 @@
+use axiom::smt::VerifyStatus::{FallbackSim, ProofFailed, Proven};
+use axiom::smt::{verify_module, VerifyStatus};
+
+fn assert_claim(source: &str, claim: &str, expected: VerifyStatus) {
+    let contract = format!("ensures |r| {{ {claim} }}");
+    assert_statuses(&source.replace("CLAIM", &contract), &[("f", expected)]);
+}
+
+fn assert_statuses(source: &str, expected: &[(&str, VerifyStatus)]) {
+    let source = format!("module m\n{source}");
+    let m = axiom::parser::parse_module(&source).unwrap();
+    let check = axiom::check::check_module(&m);
+    assert!(!check.has_errors(), "{source}\n{:?}", check.diagnostics);
+    let results = verify_module(&m);
+    for (name, status) in expected {
+        let f = results.iter().find(|v| v.fn_name == *name).unwrap();
+        assert_eq!(&f.status, status, "{source}\n{f:?}");
+    }
+}
+
+fn check_pairs(cases: &[(&str, &str, &str)]) {
+    check_pairs_with(cases, ProofFailed);
+}
+
+fn check_pairs_with(cases: &[(&str, &str, &str)], wrong_status: VerifyStatus) {
+    for (source, incorrect, correct) in cases {
+        assert_claim(source, incorrect, wrong_status.clone());
+        assert_claim(source, correct, Proven);
+    }
+}
+
+#[test]
+fn match_patterns_and_guards_select_the_right_paths() {
+    check_pairs(&[
+        (
+            "fn f(x: u64) -> u64 CLAIM { match x { 1 => 10, _ => 20 } }",
+            "r == 20",
+            "r == 20 || x == 1",
+        ),
+        (
+            "fn f(x: u64) -> u64 CLAIM { match x { y if y > 5 => 10, _ => 20 } }",
+            "r == 10",
+            "r == 10 || x <= 5",
+        ),
+        (
+            "fn hit(mut a: u64) -> bool { a = 5; false }
+             fn f() -> u64 CLAIM { let mut x: u64 = 0; let y = match 1 { 1 if hit(mut x) => 1, _ => 2 }; x }",
+            "r == 0",
+            "r == 5",
+        ),
+        (
+            "fn f(x: u64) -> u64 CLAIM { if x == 0 || x > 2 { return 0; } match x { 1 => 10, 2 => 20 } }",
+            "r == 10",
+            "r <= 20",
+        ),
+    ]);
+    assert_claim(
+        "fn f(x: u64) -> u64 CLAIM { match x { 1 => 10, 2 => 20 } }",
+        "r <= 20",
+        VerifyStatus::ProofFailed,
+    );
+}
+
+#[test]
+fn match_result_type_includes_unselected_arms() {
+    check_pairs(&[
+        (
+            "enum E { A { v: u64 }, B { w: i64 } }
+             fn f() -> u64 CLAIM {
+                 let e = E.A { v: 0 };
+                 let z = match e { E.A(p) => p.v, E.B(p) => p.w };
+                 if z -% 1 > 3 { 1 } else { 0 }
+             }",
+            "r == 1",
+            "r == 0",
+        ),
+        (
+            "fn f() -> u64 CLAIM {
+                 let y: i64 = 5;
+                 let z = match 1 { _ => 0, 1 => y };
+                 if z -% 1 > 3 { 1 } else { 0 }
+             }",
+            "r == 1",
+            "r == 0",
+        ),
+    ]);
+}
+
+#[test]
+fn vector_field_reads_preserve_signedness_and_observe_writes() {
+    for read in ["v[0]", "v.get(0)"] {
+        let source = format!(
+            "struct P {{ a: i64 }}
+             fn f(v: Vec<P>) -> bool CLAIM {{ {read}.a >= 0 }}"
+        );
+        assert_claim(&source, "r", FallbackSim);
+    }
+    check_pairs_with(
+        &[(
+            "struct P { a: i64 }
+         fn f(mut v: Vec<P>) -> u64 CLAIM {
+             if v[0].a == 1 {
+                 v.set(0, P { a: 2 });
+                 if v[0].a == 1 { 1 } else { 0 }
+             } else { 1 }
+         }",
+            "r == 1",
+            "r <= 1",
+        )],
+        FallbackSim,
+    );
+}
+
+#[test]
+fn float_vector_reads_allow_negative_values_and_bounded_branches() {
+    assert_claim(
+        "fn f(v: Vec<f64>) -> bool CLAIM { let a = v.get(0); a >= a - a }",
+        "r",
+        FallbackSim,
+    );
+    check_pairs_with(
+        &[(
+            "fn f(v: Vec<f64>) -> u64 CLAIM { if v.get(0) < v.get(1) { 1 } else { 2 } }",
+            "r == 1",
+            "r <= 2",
+        )],
+        FallbackSim,
+    );
+}
+
+#[test]
+fn local_map_value_type_determines_match_range() {
+    for (ty, status) in [("u64", Proven), ("i64", FallbackSim)] {
+        let source = format!(
+            "fn f(x: u64) -> {ty} CLAIM {{
+                 let mut m = Map<u64,{ty}>.new();
+                 let n = match x {{ 0 => m.get(1), _ => 1 }};
+                 n
+             }}"
+        );
+        assert_claim(&source, "r >= 0", status);
+    }
+}
+
+#[test]
+fn loop_proofs_account_for_indirect_writes() {
+    check_pairs(&[
+        (
+            "fn bump(mut a: u64) requires { a < 100 } ensures { a == old(a) + 1 } { a = a + 1; }
+             fn f() -> u64 CLAIM {
+                 let mut x: u64 = 0; let mut i: u64 = 0;
+                 while i < 3 invariant { i <= 3 && x == i } decreases 3 - i { bump(mut x); i += 1; }
+                 x
+             }",
+            "r == 0",
+            "r == 3",
+        ),
+        (
+            "struct S { a: u64 }
+             trait P { fn put(mut self: S) -> u64; }
+             impl P for S { fn put(mut self: S) -> u64 { self.a = 9; 1 } }
+             fn f() -> u64 CLAIM {
+                 let mut s = S { a: 0 }; let mut i: u64 = 0;
+                 while i < 3 invariant { i <= 3 } decreases 3 - i { let z = s.put(); i += 1; }
+                 s.a % 10
+             }",
+            "r == 0",
+            "r <= 9",
+        ),
+        (
+            "table T { v: u64 }
+             fn put(k: Key<T>) uses { T } { T[k].v = 7; }
+             fn f(k: Key<T>) -> u64 uses { T } CLAIM {
+                 T[k].v = 0; let mut i: u64 = 0;
+                 while i < 3 invariant { i <= 3 && (T[k].v == 0 || T[k].v == 7) } decreases 3 - i { put(k); i += 1; }
+                 T[k].v
+             }",
+            "r == 0",
+            "r == 0 || r == 7",
+        ),
+        (
+            "fn hit(mut a: u64) { a = 5; }
+             fn f() -> u64 CLAIM {
+                 let mut x: u64 = 0; let mut i: u64 = 0;
+                 while i < 3 invariant { i <= 3 && x <= 5 } decreases 3 - i {
+                     let mut j: u64 = 0;
+                     while j < 2 invariant { j <= 2 && x <= 5 } decreases 2 - j { hit(mut x); j += 1; }
+                     i += 1;
+                 }
+                 x
+             }",
+            "r == 0",
+            "r <= 5",
+        ),
+    ]);
+}
+
+#[test]
+fn skipped_calls_do_not_write_or_constrain_state() {
+    check_pairs(&[
+        (
+            "fn hit(mut a: u64) -> u64 { a = 5; 1 }
+             fn f(c: bool) -> u64 CLAIM { let mut x: u64 = 0; let b = if c { hit(mut x) } else { 0 }; x }",
+            "r == 0",
+            "r == 5 || !c",
+        ),
+        (
+            "fn hit(mut a: u64) -> bool { a = 5; true }
+             fn f(c: bool) -> u64 CLAIM { let mut x: u64 = 0; let b = c && hit(mut x); x }",
+            "r == 5",
+            "r == 5 || !c",
+        ),
+        (
+            "fn hit(mut a: u64) -> bool { a = 5; true }
+             fn f(c: bool) -> u64 CLAIM { let mut x: u64 = 0; let b = c || hit(mut x); x }",
+            "r == 5",
+            "r == 5 || c",
+        ),
+        (
+            "fn g(x: u64) -> u64 requires { x > 0 } ensures |q| { q < x } { 0 }
+             fn f(x: u64) -> u64 CLAIM { let y = if x > 0 { g(x) } else { 1 }; y }",
+            "r < x",
+            "r < x || r == 1",
+        ),
+    ]);
+}
+
+#[test]
+fn table_contracts_distinguish_pre_call_and_post_call_values() {
+    check_pairs(&[
+        (
+            "table T { v: u64 }
+             fn put(k: Key<T>) uses { T } ensures { T[k].v == old(T[k].v) +% 1 } { T[k].v = T[k].v +% 1; }
+             fn f(k: Key<T>) -> u64 uses { T } CLAIM { put(k); T[k].v }",
+            "r == old(T[k].v)",
+            "r == old(T[k].v) +% 1",
+        ),
+        (
+            "table T { v: u64 }
+             fn put(k: Key<T>) uses { T } ensures { true } { T[k].v = 7; }
+             fn f(k: Key<T>) -> u64 uses { T } CLAIM { put(k); T[k].v % 10 }",
+            "r == old(T[k].v) % 10",
+            "r <= 9",
+        ),
+    ]);
+}
+
+#[test]
+fn nested_block_tails_contribute_to_the_proof() {
+    check_pairs(&[
+        (
+            "fn inc(mut a: u64) { a = a +% 1; }
+             fn f(b: bool, u: u64) -> u64 CLAIM {
+                 let mut a: u64 = 5;
+                 if b { if u > 3 { a = 7; inc(mut a) } else { a = 9; inc(mut a) } }
+                 a
+             }",
+            "r <= 9",
+            "r <= 10",
+        ),
+        (
+            "fn inc(mut a: u64) { a = a +% 1; }
+             fn f(b: bool, u: u64) -> u64 CLAIM {
+                 let mut a: u64 = 5;
+                 if b { if u > 3 { a = 7; } else { a = 8; inc(mut a) } }
+                 a
+             }",
+            "r <= 8",
+            "r <= 9",
+        ),
+        (
+            "fn inc(mut a: u64) { a = a +% 1; }
+             fn f(b: bool, u: u64) -> u64 CLAIM {
+                 let mut a: u64 = 5;
+                 if b { if u > 3 { a = 7; } else { a = 4; inc(mut a) } }
+                 a
+             }",
+            "r == 5",
+            "r <= 7",
+        ),
+        (
+            "fn f(b: bool, u: u64) -> u64 CLAIM { if b { let a = 3; a } else { 9 } }",
+            "r == 9",
+            "r <= 9",
+        ),
+    ]);
+}
+
+#[test]
+fn inner_bindings_do_not_overwrite_the_caller() {
+    check_pairs(&[
+        (
+            "fn f(c: bool) -> u64 CLAIM { let x: u64 = 1; if c { let x: u64 = 2; } x }",
+            "r == 2 || !c",
+            "r == 1",
+        ),
+        (
+            "fn g(mut a: u64) { let a: u64 = 9; }
+             fn f() -> u64 CLAIM { let mut x: u64 = 0; g(mut x); x }",
+            "r == 9",
+            "r == 0",
+        ),
+    ]);
+}
+
+#[test]
+fn aliased_table_columns_require_arithmetic_guards() {
+    for (params, expr, guard) in [
+        (", n: u64", "T[k].v - n", "T[k].v >= n"),
+        ("", "100 / T[k].v", "T[k].v > 0"),
+    ] {
+        for (condition, expected) in [
+            (format!("{expr} > 3"), ProofFailed),
+            (format!("{guard} && {expr} > 3"), Proven),
+        ] {
+            let source = format!(
+                "type Cnt = u64 where self >= 0;
+                 table T {{ v: Cnt }}
+                 fn f(k: Key<T>{params}) -> u64 uses {{ T }} CLAIM {{
+                     if {condition} {{ 1 }} else {{ 0 }}
+                 }}"
+            );
+            assert_claim(&source, "r <= 1", expected);
+        }
+    }
+}
+
+#[test]
+fn checker_rejects_builtin_collisions_and_impure_memoization() {
+    for (source, error) in [
+        (
+            "effect Time { fn delta() -> i64; }
+             fn f() -> i64 uses { Time } { Time.delta() }",
+            Some("RESERVED_SYMBOL"),
+        ),
+        (
+            "struct Time { a: u64 }
+             trait D { fn delta() -> i64; }
+             impl D for Time { fn delta() -> i64 { -1 } }
+             fn f() -> i64 { Time.delta() }",
+            Some("RESERVED_SYMBOL"),
+        ),
+        (
+            "struct Task { a: u64 }
+             trait D { fn delta(self: Task) -> i64; }
+             impl D for Task { fn delta(self: Task) -> i64 { -1 } }
+             fn f(t: Task) -> i64 { t.delta() }",
+            None,
+        ),
+        (
+            "struct S { a: u64 }
+             trait D { fn delta(self: S) -> i64; }
+             impl D for S { fn delta(self: S) -> i64 { -1 } }
+             fn f(Time: S) -> u64 ensures |r| { r == 1 } {
+                 let d = Time.delta(); if d >= 0 { 1 } else { 2 }
+             }",
+            Some("RESERVED_SYMBOL"),
+        ),
+        (
+            "table T { v: u64 }
+             struct S { a: u64 }
+             trait P { fn put(mut self: S) -> u64; }
+             impl P for S { fn put(mut self: S) -> u64 { self.a = 9; 1 } }
+             fn f() -> u64 ensures |r| { r == 1 } {
+                 let mut T = S { a: 1 }; let z = T.put(); T.a
+             }",
+            Some("RESERVED_SYMBOL"),
+        ),
+        (
+            "struct S { a: u64 }
+             effect E { fn delta() -> u64; }
+             trait D { fn delta(self: S) -> i64; }
+             impl D for S { fn delta(self: S) -> i64 { -1 } }
+             fn f(E: S) -> u64 ensures |r| { r == 1 } {
+                 let d = E.delta(); if d >= 0 { 1 } else { 2 }
+             }",
+            Some("RESERVED_SYMBOL"),
+        ),
+        (
+            "fn a(x: u64) -> u64 { let Net = x; Net }",
+            Some("RESERVED_SYMBOL"),
+        ),
+        (
+            "table T { v: u64 }
+             fn b(x: Vec) -> u64 { let mut s: u64 = 0; for T in x { s = s + T; } s }",
+            Some("RESERVED_SYMBOL"),
+        ),
+        (
+            "effect E { fn op() -> u64; }
+             fn c(x: u64) -> u64 { match x { E => E } }",
+            Some("RESERVED_SYMBOL"),
+        ),
+        (
+            "fn d(x: u64) -> u64 { let g = |Out| Out + 1; g(x) }",
+            Some("RESERVED_SYMBOL"),
+        ),
+        (
+            "fn e() -> u64 ensures |Str| { Str == 1 } { 1 }",
+            Some("RESERVED_SYMBOL"),
+        ),
+        (
+            "@memo
+             fn g(mut a: u64) -> u64 { a = a + 1; a }",
+            Some("MEMO_IMPURE_FN"),
+        ),
+    ] {
+        let m = axiom::parser::parse_module(&format!("module m\n{source}")).unwrap();
+        let check = axiom::check::check_module(&m);
+        let errors: Vec<_> = check
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == "ERROR")
+            .map(|d| d.code.as_str())
+            .collect();
+        assert_eq!(
+            errors,
+            error.as_slice(),
+            "{source}\n{:?}",
+            check.diagnostics
+        );
+    }
+}
+
+#[test]
+fn parameter_named_after_a_struct_uses_its_own_receiver_type() {
+    assert_claim(
+        "struct S { a: u64 }
+         struct R { a: u64 }
+         trait A { fn get() -> i64; }
+         trait B { fn get(self: R) -> u64; }
+         impl A for S { fn get() -> i64 { -1 } }
+         impl B for R { fn get(self: R) -> u64 { 1 } }
+         fn f(S: R) -> u64 CLAIM { let d = S.get(); if d >= 0 { 1 } else { 2 } }",
+        "r == 1",
+        Proven,
+    );
+}
+
+#[test]
+fn repeated_short_circuits_and_matches_prove_within_ten_seconds() {
+    use std::time::{Duration, Instant};
+
+    let calls = (1..=16)
+        .map(|i| format!("let s{i} = p.ok && next(mut p, 1);\n"))
+        .collect::<String>();
+    let matches = "y = match y { 0 => 1, _ => y };\n".repeat(16);
+    for (source, claim) in [
+        (
+            format!(
+                "struct P {{ pos: u64, ok: bool }}
+                fn next(mut p: P, want: u64) -> bool {{
+                    p.pos = p.pos +% want; p.ok = p.pos < 100; p.ok
+                }}
+                fn f(x: u64) -> u64 CLAIM {{
+                    let mut p = P {{ pos: x, ok: true }};
+                    {calls}
+                    if p.ok {{ 1 }} else {{ 0 }}
+                }}"
+            ),
+            "r <= 1",
+        ),
+        (
+            format!(
+                "fn f(x: u64) -> u64 requires {{ x < 100 }} CLAIM {{
+                let mut y = x; {matches} y
+            }}"
+            ),
+            "r <= x + 1",
+        ),
+    ] {
+        let start = Instant::now();
+        assert_claim(&source, claim, Proven);
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}\n{source}");
+    }
+}
+
+#[test]
+fn untracked_container_and_operator_results_need_simulation() {
+    for (source, claim) in [
+        (
+            "fn f() -> u64 CLAIM {
+                let mut m: Map<u64,u64> = Map.new(); m.set(1, 5);
+                if m.has(1) { 1 } else { 2 }
+            }",
+            "r == 1",
+        ),
+        (
+            "fn f() -> u64 CLAIM { let mut v = Vec.new(); v.push(3); v[0] }",
+            "r == 3",
+        ),
+        (
+            r#"fn f() -> u64 CLAIM { if "abc" == "abc" { 1 } else { 2 } }"#,
+            "r == 1",
+        ),
+        (
+            "fn lt(a: f64, b: f64) -> bool { a < b }
+             fn f(a: f64, b: f64) -> u64 requires { lt(a, b) } CLAIM { 1 }",
+            "lt(a, b) && r == 1",
+        ),
+    ] {
+        assert_claim(source, claim, FallbackSim);
+    }
+}
+
+#[test]
+fn method_results_and_writes_depend_on_the_receiver_and_impl() {
+    let bound = "trait P { fn put(self: Self) -> u64; }
+                 struct S { a: u64 }";
+    for (method, result, claim, status) in [
+        (
+            "u64 { self.a }",
+            "if v > 100 { 100 } else { v }",
+            "r <= 100",
+            Proven,
+        ),
+        (
+            "i64 { -1 }",
+            "if v >= 0 { 1 } else { 2 }",
+            "r == 1",
+            FallbackSim,
+        ),
+    ] {
+        let source = format!(
+            "{bound}
+             impl P for S {{ fn put(self: S) -> {method} }}
+             fn f<X: P>(x: X) -> u64 CLAIM {{ let v = x.put(); {result} }}
+             fn main() -> u64 {{ f(S {{ a: 500 }}) }}"
+        );
+        assert_claim(&source, claim, status);
+    }
+
+    let methods = "struct S { a: u64 }
+        struct R { b: u64 }
+        trait P { fn put(self: S) -> u64; }
+        trait Q { fn put(mut self: R) -> u64; }
+        impl P for S { fn put(self: S) -> u64 { 1 } }
+        impl Q for R { fn put(mut self: R) -> u64 { self.b = 2; 1 } }";
+    for (ty, field, status) in [("S", "a", Proven), ("R", "b", FallbackSim)] {
+        let source = format!(
+            "{methods}
+             fn f() -> u64 CLAIM {{
+                 let mut s = {ty} {{ {field}: 7 }}; let z = s.put(); s.{field}
+             }}"
+        );
+        assert_claim(&source, "r == 7", status);
+    }
+}
+
+#[test]
+fn loops_forget_only_written_columns_and_check_invariant_calls() {
+    for (field, status) in [("w", Proven), ("v", ProofFailed)] {
+        let source = format!(
+            "table T {{ v: u64, w: u64 }}
+             fn f(k: Key<T>) -> u64 uses {{ T }} CLAIM {{
+                 let mut i: u64 = 0;
+                 while i < 3 invariant {{ i <= 3 }} decreases 3 - i {{ T[k].v = 3; i = i + 1; }}
+                 T[k].{field}
+             }}"
+        );
+        assert_claim(&source, &format!("r == old(T[k].{field})"), status);
+    }
+    assert_claim(
+        "fn h(x: u64) -> u64 requires { x > 0 } ensures |r| { r < x } { 0 }
+         fn f(x: u64) -> u64 requires { x == 0 } CLAIM {
+             let mut i: u64 = 0;
+             while i < 1 invariant { i <= 1 && h(x) < x } { i = i + 1; }
+             7
+         }",
+        "r == 5",
+        ProofFailed,
+    );
+}
+
+#[test]
+fn table_writes_in_handlers_and_destructors_need_simulation() {
+    for (callee, call) in [
+        ("", "E.op(k)"),
+        (
+            "fn call(k: Key<T>) -> u64 uses { E } ensures |r| { r >= 0 } { E.op(k) }",
+            "call(k)",
+        ),
+    ] {
+        let source = format!(
+            "table T {{ v: u64 }}
+             effect E {{ fn op(k: Key<T>) -> u64; }}
+             fn w(j: Key<T>) -> u64 uses {{ T }} {{ T[j].v = 3; 0 }}
+             {callee}
+             fn f(k: Key<T>) -> u64 uses {{ T, E }} CLAIM {{
+                 T[k].v = 1; let z = {call}; T[k].v
+             }}
+             fn main() -> u64 uses {{ T }} {{
+                 let a = T.insert(0); handle f(a) with E {{ op(j) => w(j), }}
+             }}"
+        );
+        assert_claim(&source, "r == 1", FallbackSim);
+    }
+    assert_statuses(
+        "table T { v: u64 }
+         struct S { id: Key<T> }
+         impl Drop for S { fn drop(self) uses { T } { T[self.id].v = 9; } }
+         fn g(k: Key<T>) -> u64 uses { T } { let s = S { id: k }; 0 }
+         fn f(k: Key<T>) -> u64 uses { T } ensures |r| { r == 1 } {
+             T[k].v = 1; let z = g(k); T[k].v
+         }
+         fn local(k: Key<T>) -> u64 uses { T } ensures |r| { T[k].v == 1 } {
+             T[k].v = 1; let s = S { id: k }; 0
+         }
+         fn borrow(s: S) -> u64 uses { T } ensures |r| { T[s.id].v == 1 } {
+             T[s.id].v = 1; 0
+         }",
+        &[
+            ("f", FallbackSim),
+            ("local", FallbackSim),
+            ("borrow", Proven),
+        ],
+    );
+}
+
+#[test]
+fn generated_names_do_not_alias_parameters() {
+    for (source, status) in [
+        (
+            "fn f(v: Vec, len_1: u64) -> u64 CLAIM {
+                 let n = v.len(); if n == len_1 { 1 } else { 2 }
+             }",
+            FallbackSim,
+        ),
+        (
+            "struct P { a: u64 }
+             fn f(p: P, p__a: u64) -> u64 CLAIM { if p.a == p__a { 1 } else { 2 } }",
+            ProofFailed,
+        ),
+    ] {
+        assert_claim(source, "r == 1", status);
+    }
+}

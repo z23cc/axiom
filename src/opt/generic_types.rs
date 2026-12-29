@@ -54,6 +54,7 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
     }
 
     let mut ctx = GenericMonoCtx {
+        aliases: alias_targets(m),
         gen_structs,
         gen_enums,
         gen_impls,
@@ -100,6 +101,8 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
 }
 
 struct GenericMonoCtx {
+    /// `Box<Id>` is the type `Box<u64>` if `Id` is an alias of `u64`.
+    aliases: BTreeMap<String, TypeExpr>,
     gen_structs: BTreeMap<String, StructDef>,
     gen_enums: BTreeMap<String, TypestateDef>,
     gen_impls: Vec<ImplDef>,
@@ -150,7 +153,8 @@ impl GenericMonoCtx {
 
     fn ensure_instance(&mut self, base: &str, args: &[TypeExpr]) -> Option<String> {
         // First rewrite nested generic arguments inside `args`
-        let mut norm_args: Vec<TypeExpr> = args.to_vec();
+        let resolved = args.iter().map(|a| subst_alias(a, &self.aliases));
+        let mut norm_args: Vec<TypeExpr> = resolved.collect();
         for a in &mut norm_args {
             self.rewrite_type(a);
         }
@@ -244,7 +248,7 @@ impl GenericMonoCtx {
     fn rewrite_generic_name_str(&mut self, raw: &str) -> String {
         if let Some((base, args)) = parse_generic_inst_str(raw) {
             if base == "Vec" && args.len() == 1 {
-                let mut inner = args[0].clone();
+                let mut inner = subst_alias(&args[0], &self.aliases);
                 self.rewrite_type(&mut inner);
                 return if inner == TypeExpr::U64 {
                     "Vec".into()
@@ -253,8 +257,8 @@ impl GenericMonoCtx {
                 };
             }
             if base == "Map" && args.len() == 2 {
-                let mut k = args[0].clone();
-                let mut v = args[1].clone();
+                let mut k = subst_alias(&args[0], &self.aliases);
+                let mut v = subst_alias(&args[1], &self.aliases);
                 self.rewrite_type(&mut k);
                 self.rewrite_type(&mut v);
                 return if k == TypeExpr::U64 && v == TypeExpr::U64 {
@@ -584,7 +588,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
-fn parse_type_from_str(raw: &str) -> TypeExpr {
+pub(crate) fn parse_type_from_str(raw: &str) -> TypeExpr {
     let s = raw.trim();
     match s {
         "u64" => TypeExpr::U64,
@@ -616,18 +620,12 @@ pub fn parse_generic_inst_str(raw: &str) -> Option<(String, Vec<TypeExpr>)> {
     }
 }
 
-pub fn subst_name_str(raw: &str, subst: &BTreeMap<String, TypeExpr>) -> String {
-    if let Some(rep) = subst.get(raw) {
-        return rep.display();
-    }
-    if let Some((base, args)) = parse_generic_inst_str(raw) {
-        let new_args: Vec<String> = args
-            .iter()
-            .map(|a| subst_type_expr(a, subst).display())
-            .collect();
-        return format!("{}<{}>", base, new_args.join(","));
-    }
-    raw.to_string()
+/// The type `base<args>`. A container of `u64` is written without arguments.
+fn generic_instance(base: &str, args: &str) -> TypeExpr {
+    TypeExpr::Named(match (base, args) {
+        ("Vec" | "Channel", "u64") | ("Map", "u64,u64") => base.into(),
+        _ => format!("{base}<{args}>"),
+    })
 }
 
 pub fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
@@ -641,13 +639,13 @@ pub fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> Typ
                     .iter()
                     .map(|a| subst_type_expr(a, subst).display())
                     .collect();
-                return TypeExpr::Named(format!("{}<{}>", base, new_args.join(",")));
+                return generic_instance(&base, &new_args.join(","));
             }
             ty.clone()
         }
         TypeExpr::Typestate(base, arg) => {
             if let Some(rep) = subst.get(arg) {
-                return TypeExpr::Named(format!("{}<{}>", base, rep.display()));
+                return generic_instance(base, &rep.display());
             }
             ty.clone()
         }
@@ -662,29 +660,64 @@ pub fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> Typ
     }
 }
 
+/// The type behind every alias of `m`. An alias may name another one.
+pub(crate) fn alias_targets(m: &Module) -> BTreeMap<String, TypeExpr> {
+    let mut declared = BTreeMap::new();
+    for item in &m.items {
+        if let Item::TypeAlias(td) = item {
+            declared.insert(td.name.clone(), td.base_ty.clone());
+        }
+    }
+    let mut targets = declared.clone();
+    // Each round follows one more name, and the bound ends an ill-formed cycle.
+    for _ in 1..declared.len() {
+        for ty in targets.values_mut() {
+            *ty = subst_alias(ty, &declared);
+        }
+    }
+    targets
+}
+
+pub(crate) fn subst_alias(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> TypeExpr {
+    match ty {
+        TypeExpr::Secret(o, i) => TypeExpr::Secret(o.clone(), Box::new(subst_alias(i, aliases))),
+        TypeExpr::Tainted(i) => TypeExpr::Tainted(Box::new(subst_alias(i, aliases))),
+        TypeExpr::Union(v) => TypeExpr::Union(v.iter().map(|t| subst_alias(t, aliases)).collect()),
+        // What is in brackets here can be a variant.
+        TypeExpr::Typestate(..) => ty.clone(),
+        _ => subst_type_expr(ty, aliases),
+    }
+}
+
 pub fn subst_fn_types(f: &mut FnDef, subst: &BTreeMap<String, TypeExpr>) {
     for p in &mut f.params {
         p.ty = subst_type_expr(&p.ty, subst);
     }
     f.ret_ty = subst_type_expr(&f.ret_ty, subst);
-    for req in &mut f.requires {
-        subst_expr_types(req, subst);
-    }
-    for ens in &mut f.ensures {
-        subst_expr_types(ens, subst);
+    let subst = |ty: &TypeExpr| subst_type_expr(ty, subst);
+    for e in f.requires.iter_mut().chain(&mut f.ensures) {
+        subst_expr_types(e, &subst);
     }
     if let Some(ref mut d) = f.decreases {
-        subst_expr_types(d, subst);
+        subst_expr_types(d, &subst);
     }
-    subst_block_types(&mut f.body, subst);
+    subst_block_types(&mut f.body, &subst);
 }
 
-pub fn subst_block_types(blk: &mut Block, subst: &BTreeMap<String, TypeExpr>) {
+type TypeMap<'a> = &'a dyn Fn(&TypeExpr) -> TypeExpr;
+
+/// Replaces a type that an expression holds by name.
+fn subst_name(name: &mut String, subst: TypeMap<'_>) {
+    *name = subst(&TypeExpr::Named(std::mem::take(name))).display();
+}
+
+/// Replaces every type written in `blk`.
+pub fn subst_block_types(blk: &mut Block, subst: TypeMap<'_>) {
     for s in &mut blk.stmts {
         match s {
             Stmt::Let { ty, value, .. } => {
                 if let Some(t) = ty {
-                    *t = subst_type_expr(t, subst);
+                    *t = subst(t);
                 }
                 subst_expr_types(value, subst);
             }
@@ -692,15 +725,14 @@ pub fn subst_block_types(blk: &mut Block, subst: &BTreeMap<String, TypeExpr>) {
                 match target {
                     LValue::TableField { key, .. } => subst_expr_types(key, subst),
                     LValue::Index { index, .. } => subst_expr_types(index, subst),
-                    _ => {}
+                    LValue::Var(..) | LValue::Field { .. } => {}
                 }
                 subst_expr_types(value, subst);
             }
-            Stmt::Return { value: Some(v), .. }
-            | Stmt::Fail {
-                message: Some(v), ..
-            } => {
-                subst_expr_types(v, subst);
+            Stmt::Return { value: v, .. } | Stmt::Fail { message: v, .. } => {
+                if let Some(v) = v {
+                    subst_expr_types(v, subst);
+                }
             }
             Stmt::ExprStmt { expr, .. } => subst_expr_types(expr, subst),
             Stmt::If {
@@ -715,8 +747,17 @@ pub fn subst_block_types(blk: &mut Block, subst: &BTreeMap<String, TypeExpr>) {
                     subst_block_types(eb, subst);
                 }
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
                 subst_expr_types(cond, subst);
+                for e in invariants.iter_mut().chain(decreases) {
+                    subst_expr_types(e, subst);
+                }
                 subst_block_types(body, subst);
             }
             Stmt::ForRange {
@@ -736,7 +777,6 @@ pub fn subst_block_types(blk: &mut Block, subst: &BTreeMap<String, TypeExpr>) {
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
                 subst_block_types(body, subst);
             }
-            _ => {}
         }
     }
     if let Some(ref mut t) = blk.tail {
@@ -744,7 +784,7 @@ pub fn subst_block_types(blk: &mut Block, subst: &BTreeMap<String, TypeExpr>) {
     }
 }
 
-pub fn subst_expr_types(e: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
+fn subst_expr_types(e: &mut Expr, subst: TypeMap<'_>) {
     match e {
         Expr::Binary { lhs, rhs, .. } => {
             subst_expr_types(lhs, subst);
@@ -759,7 +799,7 @@ pub fn subst_expr_types(e: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
         | Expr::Try { expr, .. } => subst_expr_types(expr, subst),
         Expr::TableIndex { key, .. } => subst_expr_types(key, subst),
         Expr::StructLit { name, fields, .. } => {
-            *name = subst_name_str(name, subst);
+            subst_name(name, subst);
             for (_, v) in fields {
                 subst_expr_types(v, subst);
             }
@@ -767,7 +807,7 @@ pub fn subst_expr_types(e: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
         Expr::VariantLit {
             typestate, fields, ..
         } => {
-            *typestate = subst_name_str(typestate, subst);
+            subst_name(typestate, subst);
             for (_, v) in fields {
                 subst_expr_types(v, subst);
             }
@@ -779,7 +819,7 @@ pub fn subst_expr_types(e: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
         }
         Expr::MethodCall { receiver, args, .. } => {
             if receiver.contains('<') {
-                *receiver = subst_name_str(receiver, subst);
+                subst_name(receiver, subst);
             }
             for a in args {
                 subst_expr_types(&mut a.expr, subst);
@@ -791,7 +831,7 @@ pub fn subst_expr_types(e: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
             subst_expr_types(scrutinee, subst);
             for arm in arms {
                 if let Pattern::Variant { typestate, .. } = &mut arm.pattern {
-                    *typestate = subst_name_str(typestate, subst);
+                    subst_name(typestate, subst);
                 }
                 if let Some(g) = &mut arm.guard {
                     subst_expr_types(g, subst);
@@ -829,7 +869,22 @@ pub fn subst_expr_types(e: &mut Expr, subst: &BTreeMap<String, TypeExpr>) {
                 subst_expr_types(el, subst);
             }
         }
-        _ => {}
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::UnitLit(_)
+        | Expr::Var(..)
+        | Expr::Hole { .. } => {}
+    }
+}
+
+/// The type arguments in the name of a type. A container of `u64` can leave them out.
+fn type_arguments(name: &str) -> Option<(String, Vec<TypeExpr>)> {
+    match name {
+        "Vec" | "Channel" => Some((name.into(), vec![TypeExpr::U64])),
+        "Map" => Some((name.into(), vec![TypeExpr::U64, TypeExpr::U64])),
+        _ => parse_generic_inst_str(name),
     }
 }
 
@@ -845,7 +900,7 @@ pub fn unify_type_params(
         }
         TypeExpr::Typestate(pb, pa) if type_params.contains(pa) => match arg_ty {
             TypeExpr::Named(an) => {
-                if let Some((ab, aargs)) = parse_generic_inst_str(an) {
+                if let Some((ab, aargs)) = type_arguments(an) {
                     if ab == *pb && aargs.len() == 1 {
                         subst.entry(pa.clone()).or_insert_with(|| aargs[0].clone());
                     }
@@ -862,7 +917,7 @@ pub fn unify_type_params(
             if let Some((pb, pargs)) = parse_generic_inst_str(pn) {
                 match arg_ty {
                     TypeExpr::Named(an) => {
-                        if let Some((ab, aargs)) = parse_generic_inst_str(an) {
+                        if let Some((ab, aargs)) = type_arguments(an) {
                             if ab == pb && aargs.len() == pargs.len() {
                                 for (p, a) in pargs.iter().zip(aargs.iter()) {
                                     unify_type_params(p, a, type_params, subst);
@@ -880,6 +935,16 @@ pub fn unify_type_params(
                     }
                     _ => {}
                 }
+            }
+        }
+        TypeExpr::Secret(_, param) => {
+            if let TypeExpr::Secret(_, arg) = arg_ty {
+                unify_type_params(param, arg, type_params, subst);
+            }
+        }
+        TypeExpr::Tainted(param) => {
+            if let TypeExpr::Tainted(arg) = arg_ty {
+                unify_type_params(param, arg, type_params, subst);
             }
         }
         _ => {}

@@ -4,6 +4,8 @@ mod statements;
 
 use crate::ast::*;
 use crate::fmt;
+use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
+use crate::verify::expr_ty::builtin_method_ty;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Machine-executable auto-patch emitted directly by the Tier 0 compiler alongside a diagnostic.
@@ -76,7 +78,7 @@ fn check_module_linked(m: &Module) -> CheckResult {
     if crate::opt::generic_types::has_generic_adts(m) {
         let mut mono_mod = m.clone();
         let bound_obligations =
-            crate::opt::mono::monomorphize_generic_fns_with_bounds(&mut mono_mod);
+            monomorphize_generic_fns(&mut mono_mod, OnUnknownType::AssumeU64).bounds;
         crate::opt::generic_types::monomorphize_generic_types(&mut mono_mod);
         let mut res = check_module_linked(&mono_mod);
         // Verify all trait-bound obligations recorded before monomorphization against concrete impls!
@@ -150,6 +152,30 @@ fn check_module_linked(m: &Module) -> CheckResult {
         }
         return res;
     }
+    let mut res = check_items(m);
+    // Whether a value is owned depends on its type, so a generic function can break an
+    // ownership rule that only its copies show.
+    let mut copies = m.clone();
+    if monomorphize_generic_fns(&mut copies, OnUnknownType::AssumeU64).instances > 0 {
+        let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
+        let mut reported: BTreeSet<_> = res.diagnostics.iter().map(place).collect();
+        for mut d in check_items(&copies).diagnostics {
+            let of_ownership = ["MVS_", "DROP_", "AFFINE_", "LINEAR_"]
+                .iter()
+                .any(|family| d.code.starts_with(family));
+            if of_ownership && reported.insert(place(&d)) {
+                // A patch would look for the types of the copy in the source.
+                d.auto_patches.clear();
+                res.diagnostics.push(d);
+            }
+        }
+    }
+    res
+}
+
+/// Checks each item as it is written. A generic function is checked for a type `T` that is not
+/// known.
+fn check_items(m: &Module) -> CheckResult {
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut tables: BTreeMap<String, TableDef> = BTreeMap::new();
     let mut typestates: BTreeMap<String, TypestateDef> = BTreeMap::new();
@@ -366,7 +392,15 @@ fn check_module_linked(m: &Module) -> CheckResult {
                     }
                 }
                 for mf in &im.methods {
+                    if mf.params.first().is_none_or(|p| p.name != "self") {
+                        checker.reserve_builtin_module(&im.target_ty, &mf.name, mf.span);
+                    }
                     checker.check_fn(mf);
+                }
+            }
+            Item::Effect(ef) => {
+                for op in &ef.ops {
+                    checker.reserve_builtin_module(&ef.name, &op.name, op.span);
                 }
             }
             Item::Test(t) => {
@@ -472,6 +506,37 @@ impl Checker {
             moved: false,
             moved_line: None,
         }
+    }
+
+    /// Adds a variable to `env`. In `T.push(x)` or `T[i]` the passes do not agree on what `T` is
+    /// if it is a variable and also one of the names refused here.
+    pub(super) fn bind(
+        &mut self,
+        env: &mut BTreeMap<String, VarInfo>,
+        name: &str,
+        var: VarInfo,
+        f: &FnDef,
+        span: Span,
+    ) {
+        let other_meaning = if builtin_method_ty(name, "").is_some() {
+            Some("a built-in module")
+        } else if self.tables.contains_key(name) {
+            Some("a table")
+        } else if self.effects.contains_key(name) {
+            Some("an effect")
+        } else {
+            None
+        };
+        if let Some(other_meaning) = other_meaning {
+            self.error(
+                "RESERVED_SYMBOL",
+                &f.name,
+                span,
+                format!("variable `{name}` has the name of {other_meaning}"),
+                vec![format!("rename the variable `{name}`")],
+            );
+        }
+        env.insert(name.to_string(), var);
     }
 
     pub(super) fn mark_var_moved(
@@ -637,6 +702,20 @@ impl Checker {
         });
     }
 
+    /// Refuses `Clock.now` as the name of a user's operation. Every engine reads that call as one
+    /// of the built-in module.
+    fn reserve_builtin_module(&mut self, module: &str, method: &str, span: Span) {
+        if builtin_method_ty(module, method).is_some() {
+            self.error(
+                "RESERVED_SYMBOL",
+                module,
+                span,
+                format!("`{module}.{method}` calls the built-in module `{module}`"),
+                vec![format!("rename `{module}`")],
+            );
+        }
+    }
+
     fn check_fn(&mut self, f: &FnDef) {
         // Check each returned owner for borrow escape on the same edges used by cleanup.
         let mut normalized;
@@ -660,6 +739,20 @@ impl Checker {
                 vec!["remove side effects from @memo function or remove @memo annotation".into()],
             );
         }
+        if let Some(p) = f.params.iter().find(|p| p.mode == ParamMode::Mut) {
+            if f.memo {
+                self.error(
+                    "MEMO_IMPURE_FN",
+                    &f.name,
+                    f.span,
+                    format!(
+                        "@memo function '{}' must be pure, but a cached call would not change `mut {}`",
+                        f.name, p.name
+                    ),
+                    vec!["return the new value or remove @memo annotation".into()],
+                );
+            }
+        }
         self.active_type_params = f.type_params.iter().cloned().collect();
         self.active_type_bounds.clear();
         for (tp, tr) in &f.type_bounds {
@@ -682,7 +775,7 @@ impl Checker {
                 linear,
                 owned,
             );
-            env.insert(p.name.clone(), vi);
+            self.bind(&mut env, &p.name, vi, f, p.span);
         }
 
         // Typecheck requires clauses (read-only)
@@ -715,7 +808,7 @@ impl Checker {
         let mut ens_env = env.clone();
         if let Some(ref bind) = f.ensures_bind {
             let vi = self.new_var(f.ret_ty.clone(), false, false, true);
-            ens_env.insert(bind.clone(), vi);
+            self.bind(&mut ens_env, bind, vi, f, f.span);
         }
         for ens in &f.ensures {
             let saved_moved = self.moved_bindings.clone();

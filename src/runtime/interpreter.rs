@@ -1,12 +1,14 @@
 use crate::ast::*;
 use crate::fmt;
+use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
 use crate::stdlib::ForeignPtr;
+use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{c_void, CStr, CString};
 use std::sync::Arc;
 
 mod int_ty;
-use int_ty::{eval_bitwise, keep_int_ty, same_int_ty, Container, DeclaredTypes};
+use int_ty::{eval_bitwise, keep_int_ty, same_int_ty, Container};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -272,12 +274,12 @@ impl<'a> Interpreter<'a> {
         let mut lowered = m.clone();
         crate::stdlib::link_referenced_stdlib(&mut lowered);
         if crate::opt::generic_types::has_generic_adts(&lowered) {
-            let _ = crate::opt::mono::monomorphize_generic_fns_with_bounds(&mut lowered);
+            monomorphize_generic_fns(&mut lowered, OnUnknownType::KeepCall);
             crate::opt::generic_types::monomorphize_generic_types(&mut lowered);
         }
         crate::opt::drop_pass::lower_drops(&mut lowered, true);
         let mut fns = BTreeMap::new();
-        let mut types = DeclaredTypes::default();
+        let types = DeclaredTypes::of(&lowered);
         let mut tests = BTreeMap::new();
         for item in lowered.items {
             match item {
@@ -296,7 +298,13 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-                other => types.record(other),
+                Item::Struct(_)
+                | Item::Table(_)
+                | Item::Typestate(_)
+                | Item::Effect(_)
+                | Item::ExternFn(_)
+                | Item::TypeAlias(_)
+                | Item::Trait(_) => {}
             }
         }
         Interpreter {

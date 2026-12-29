@@ -5,6 +5,8 @@
 //!      — stamps out concrete type-specialized functions with zero boxing or vtables.
 
 use crate::ast::*;
+use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
+use crate::opt::generic_types::{alias_targets, subst_alias, subst_block_types};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default)]
@@ -26,9 +28,11 @@ pub struct MonoStats {
 
 pub fn specialize_module(m: &mut Module) -> MonoStats {
     crate::stdlib::link_referenced_stdlib(m);
-    let mut stats = MonoStats::default();
     // 1. Monomorphize generic functions FIRST (handles `fn unwrap_or<T>(o: Option<T>)` & `fn f<T: Trait>(x: T)`)
-    monomorphize_generics(m, &mut stats);
+    let mut stats = MonoStats {
+        generic_instances_created: monomorphize_generic_fns(m, OnUnknownType::KeepCall).instances,
+        ..MonoStats::default()
+    };
     // 2. Monomorphize generic ADTs (`Pair<A,B>`, `Option<T>`, `Result<T,E>`) & generic `impl<T>` blocks!
     stats.generic_types_monomorphized = crate::opt::generic_types::monomorphize_generic_types(m);
     // 3. Lower SoA `Vec<MyStruct>` (including nested structs, cross-fn params/returns, and concrete generic structs!)
@@ -37,7 +41,6 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
     lower_ergonomics_and_bounds(m, &mut stats);
     monomorphize_traits_and_impls(m, &mut stats);
     specialize_effects(m, &mut stats);
-    monomorphize_generics(m, &mut stats);
     defunctionalize_vec_closures(m, &mut stats);
     eval_comptime_exprs(m, &mut stats);
     stats.channel_structs_lowered = crate::opt::concurrent::lower_channel_structs(m);
@@ -46,23 +49,6 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
     stats.ownership_moves_tracked = moves;
     stats.spawns_outlined = crate::opt::concurrent::outline_spawns(m);
     stats
-}
-
-#[derive(Debug, Clone)]
-pub struct BoundCheckObligation {
-    pub caller_fn: String,
-    pub callee_fn: String,
-    pub type_param: String,
-    pub concrete_ty: TypeExpr,
-    pub required_trait: String,
-    pub span: Span,
-}
-
-/// Public helper for `check.rs` and `smt.rs`: monomorphizes generic functions (returning any
-/// trait-bound obligations so `check.rs` can verify them AFTER generic `impl<T>` instantiation!).
-pub fn monomorphize_generic_fns_with_bounds(m: &mut Module) -> Vec<BoundCheckObligation> {
-    let mut stats = MonoStats::default();
-    monomorphize_generics_inner(m, &mut stats)
 }
 
 // ============================================================================
@@ -1722,59 +1708,49 @@ fn fold_comptime_expr(expr: &mut Expr, snapshot: &Module, mod_sig: &str, stats: 
 // ============================================================================
 
 fn lower_refinement_types(m: &mut Module, stats: &mut MonoStats) {
-    let mut alias_map = BTreeMap::new();
-    for item in &m.items {
-        if let Item::TypeAlias(td) = item {
-            alias_map.insert(td.name.clone(), td.base_ty.clone());
-        }
-    }
+    let alias_map = alias_targets(m);
     if alias_map.is_empty() {
         return;
     }
     stats.refinement_types_lowered = alias_map.len();
+    let lowered = |ty: &TypeExpr| subst_alias(ty, &alias_map);
+    let lower = |ty: &mut TypeExpr| *ty = lowered(ty);
+    let lower_params = |params: &mut Vec<Param>| params.iter_mut().for_each(|p| lower(&mut p.ty));
+    let lower_fields = |fs: &mut Vec<FieldDef>| fs.iter_mut().for_each(|f| lower(&mut f.ty));
+    let lower_fn = |f: &mut FnDef| {
+        lower_params(&mut f.params);
+        lower(&mut f.ret_ty);
+        subst_block_types(&mut f.body, &lowered);
+    };
     for item in &mut m.items {
         match item {
-            Item::Fn(f) => {
-                for p in &mut f.params {
-                    p.ty = subst_ty(&p.ty, &alias_map);
-                }
-                f.ret_ty = subst_ty(&f.ret_ty, &alias_map);
-                subst_block_types(&mut f.body, &alias_map);
-            }
-            Item::Struct(sd) => {
-                for fl in &mut sd.fields {
-                    fl.ty = subst_ty(&fl.ty, &alias_map);
-                }
-            }
-            Item::Table(tb) => {
-                for fl in &mut tb.fields {
-                    fl.ty = subst_ty(&fl.ty, &alias_map);
-                }
-            }
+            Item::Fn(f) => lower_fn(f),
+            Item::Impl(im) => im.methods.iter_mut().for_each(lower_fn),
+            Item::Test(t) => subst_block_types(&mut t.body, &lowered),
+            Item::Struct(s) => lower_fields(&mut s.fields),
+            Item::Table(t) => lower_fields(&mut t.fields),
             Item::Typestate(ts) => {
                 for v in &mut ts.variants {
-                    for fl in &mut v.fields {
-                        fl.ty = subst_ty(&fl.ty, &alias_map);
-                    }
+                    lower_fields(&mut v.fields);
                 }
             }
-            Item::ExternFn(ef) => {
-                for p in &mut ef.params {
-                    p.ty = subst_ty(&p.ty, &alias_map);
-                }
-                ef.ret_ty = subst_ty(&ef.ret_ty, &alias_map);
+            Item::ExternFn(f) => {
+                lower_params(&mut f.params);
+                lower(&mut f.ret_ty);
             }
-            Item::Test(t) => subst_block_types(&mut t.body, &alias_map),
-            Item::Impl(im) => {
-                for mf in &mut im.methods {
-                    for p in &mut mf.params {
-                        p.ty = subst_ty(&p.ty, &alias_map);
-                    }
-                    mf.ret_ty = subst_ty(&mf.ret_ty, &alias_map);
-                    subst_block_types(&mut mf.body, &alias_map);
+            Item::Effect(e) => {
+                for op in &mut e.ops {
+                    lower_params(&mut op.params);
+                    lower(&mut op.ret_ty);
                 }
             }
-            _ => {}
+            Item::Trait(t) => {
+                for method in &mut t.methods {
+                    lower_params(&mut method.params);
+                    lower(&mut method.ret_ty);
+                }
+            }
+            Item::TypeAlias(_) => {}
         }
     }
 }
@@ -2056,374 +2032,6 @@ impl EffectSpecializer {
                 self.rewrite_expr(cond, active);
                 self.rewrite_block(then_blk, active);
                 self.rewrite_block(else_blk, active);
-            }
-            _ => {}
-        }
-    }
-}
-
-// ============================================================================
-// PART 2: ZERO-COST GENERIC FUNCTION MONOMORPHIZATION (`fn foo<T>(...)`)
-// ============================================================================
-
-struct GenericMonomorphizer {
-    templates: BTreeMap<String, FnDef>,
-    fn_ret_types: BTreeMap<String, TypeExpr>,
-    instantiated: BTreeSet<String>,
-    generated: Vec<FnDef>,
-    bound_obligations: Vec<BoundCheckObligation>,
-    cur_caller: String,
-}
-
-fn monomorphize_generics(m: &mut Module, stats: &mut MonoStats) {
-    let _ = monomorphize_generics_inner(m, stats);
-}
-
-fn monomorphize_generics_inner(m: &mut Module, stats: &mut MonoStats) -> Vec<BoundCheckObligation> {
-    let mut templates = BTreeMap::new();
-    let mut fn_ret_types = BTreeMap::new();
-    for item in &m.items {
-        if let Item::Fn(f) = item {
-            fn_ret_types.insert(f.name.clone(), f.ret_ty.clone());
-            if !f.type_params.is_empty() {
-                templates.insert(f.name.clone(), f.clone());
-            }
-        }
-    }
-    if templates.is_empty() {
-        return Vec::new();
-    }
-
-    let mut mono = GenericMonomorphizer {
-        templates,
-        fn_ret_types,
-        instantiated: BTreeSet::new(),
-        generated: Vec::new(),
-        bound_obligations: Vec::new(),
-        cur_caller: String::new(),
-    };
-
-    for item in &mut m.items {
-        match item {
-            Item::Fn(f) if f.type_params.is_empty() => {
-                mono.cur_caller = f.name.clone();
-                let mut env: BTreeMap<String, TypeExpr> = f
-                    .params
-                    .iter()
-                    .map(|p| (p.name.clone(), p.ty.clone()))
-                    .collect();
-                mono.rewrite_block(&mut f.body, &mut env);
-            }
-            Item::Impl(im) if im.type_params.is_empty() => {
-                for mf in &mut im.methods {
-                    mono.cur_caller = format!("{}::{}", im.target_ty, mf.name);
-                    let mut env: BTreeMap<String, TypeExpr> = mf
-                        .params
-                        .iter()
-                        .map(|p| (p.name.clone(), p.ty.clone()))
-                        .collect();
-                    mono.rewrite_block(&mut mf.body, &mut env);
-                }
-            }
-            Item::Test(t) => {
-                mono.cur_caller = format!("test::{}", t.name);
-                let mut env = BTreeMap::new();
-                mono.rewrite_block(&mut t.body, &mut env);
-            }
-            _ => {}
-        }
-    }
-
-    // Remove generic templates & append concrete specialized instances
-    m.items
-        .retain(|it| !matches!(it, Item::Fn(f) if !f.type_params.is_empty()));
-    stats.generic_instances_created += mono.generated.len();
-    for gf in mono.generated {
-        m.items.push(Item::Fn(gf));
-    }
-    mono.bound_obligations
-}
-
-impl GenericMonomorphizer {
-    fn infer_expr_ty(&self, e: &Expr, env: &BTreeMap<String, TypeExpr>) -> TypeExpr {
-        match e {
-            Expr::IntLit(v, _) => {
-                if *v >= 0 {
-                    TypeExpr::U64
-                } else {
-                    TypeExpr::I64
-                }
-            }
-            Expr::FloatLit(_, _) => TypeExpr::F64,
-            Expr::BoolLit(_, _) => TypeExpr::Bool,
-            Expr::StrLit(_, _) => TypeExpr::Str,
-            Expr::Var(n, _) => env.get(n).cloned().unwrap_or(TypeExpr::U64),
-            Expr::Unary {
-                op: UnaryOp::Not, ..
-            } => TypeExpr::Bool,
-            Expr::Unary {
-                op: UnaryOp::Neg,
-                expr,
-                ..
-            } => {
-                let inner = self.infer_expr_ty(expr, env);
-                if inner == TypeExpr::F64 {
-                    TypeExpr::F64
-                } else {
-                    TypeExpr::I64
-                }
-            }
-            Expr::Binary { op, lhs, rhs, .. } => match op {
-                BinOp::Eq
-                | BinOp::Ne
-                | BinOp::Lt
-                | BinOp::Le
-                | BinOp::Gt
-                | BinOp::Ge
-                | BinOp::And
-                | BinOp::Or => TypeExpr::Bool,
-                _ => {
-                    let lt = self.infer_expr_ty(lhs, env);
-                    let rt = self.infer_expr_ty(rhs, env);
-                    if lt == TypeExpr::F64 || rt == TypeExpr::F64 {
-                        TypeExpr::F64
-                    } else if lt == TypeExpr::I64 || rt == TypeExpr::I64 {
-                        TypeExpr::I64
-                    } else {
-                        TypeExpr::U64
-                    }
-                }
-            },
-            Expr::StructLit { name, .. } => TypeExpr::Named(name.clone()),
-            Expr::VariantLit {
-                typestate, variant, ..
-            } => {
-                if typestate.contains('<') {
-                    TypeExpr::Named(typestate.clone())
-                } else {
-                    TypeExpr::Typestate(typestate.clone(), variant.clone())
-                }
-            }
-            Expr::Call { callee, .. } => self
-                .fn_ret_types
-                .get(callee)
-                .cloned()
-                .unwrap_or(TypeExpr::U64),
-            _ => TypeExpr::U64,
-        }
-    }
-
-    fn rewrite_block(&mut self, blk: &mut Block, env: &mut BTreeMap<String, TypeExpr>) {
-        for stmt in &mut blk.stmts {
-            match stmt {
-                Stmt::Let {
-                    name, ty, value, ..
-                } => {
-                    self.rewrite_expr(value, env);
-                    let inferred = ty.clone().unwrap_or_else(|| self.infer_expr_ty(value, env));
-                    env.insert(name.clone(), inferred);
-                }
-                Stmt::Assign { target, value, .. } => {
-                    if let LValue::TableField { key, .. } = target {
-                        self.rewrite_expr(key, env);
-                    }
-                    self.rewrite_expr(value, env);
-                }
-                Stmt::Return { value: Some(v), .. } => self.rewrite_expr(v, env),
-                Stmt::Fail {
-                    message: Some(m), ..
-                } => self.rewrite_expr(m, env),
-                Stmt::If {
-                    cond,
-                    then_blk,
-                    else_blk,
-                    ..
-                } => {
-                    self.rewrite_expr(cond, env);
-                    self.rewrite_block(then_blk, &mut env.clone());
-                    if let Some(eb) = else_blk {
-                        self.rewrite_block(eb, &mut env.clone());
-                    }
-                }
-                Stmt::While { cond, body, .. } => {
-                    self.rewrite_expr(cond, env);
-                    self.rewrite_block(body, &mut env.clone());
-                }
-                Stmt::ForRange {
-                    var,
-                    start,
-                    end,
-                    body,
-                    ..
-                } => {
-                    self.rewrite_expr(start, env);
-                    self.rewrite_expr(end, env);
-                    let mut benv = env.clone();
-                    benv.insert(var.clone(), TypeExpr::U64);
-                    self.rewrite_block(body, &mut benv);
-                }
-                Stmt::ExprStmt { expr, .. } => self.rewrite_expr(expr, env),
-                _ => {}
-            }
-        }
-        if let Some(tail) = &mut blk.tail {
-            self.rewrite_expr(tail, env);
-        }
-    }
-
-    fn rewrite_expr(&mut self, expr: &mut Expr, env: &BTreeMap<String, TypeExpr>) {
-        if let Expr::Call { callee, args, span } = expr {
-            let call_span = *span;
-            for a in args.iter_mut() {
-                self.rewrite_expr(&mut a.expr, env);
-            }
-            if let Some(tmpl) = self.templates.get(callee).cloned() {
-                let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
-                for (arg, param) in args.iter().zip(tmpl.params.iter()) {
-                    let arg_ty = self.infer_expr_ty(&arg.expr, env);
-                    crate::opt::generic_types::unify_type_params(
-                        &param.ty,
-                        &arg_ty,
-                        &tmpl.type_params,
-                        &mut subst,
-                    );
-                }
-                for (tp, req_trait) in &tmpl.type_bounds {
-                    if let Some(cty) = subst.get(tp) {
-                        self.bound_obligations.push(BoundCheckObligation {
-                            caller_fn: self.cur_caller.clone(),
-                            callee_fn: tmpl.name.clone(),
-                            type_param: tp.clone(),
-                            concrete_ty: cty.clone(),
-                            required_trait: req_trait.clone(),
-                            span: call_span,
-                        });
-                    }
-                }
-                let suffix: Vec<String> = tmpl
-                    .type_params
-                    .iter()
-                    .map(|tp| subst.get(tp).map(mangle_ty).unwrap_or_else(|| "u64".into()))
-                    .collect();
-                let mangled = format!("{}__{}", tmpl.name, suffix.join("_"));
-                if self.instantiated.insert(mangled.clone()) {
-                    let mut spec = tmpl.clone();
-                    spec.name = mangled.clone();
-                    spec.type_params.clear();
-                    spec.type_bounds.clear();
-                    crate::opt::generic_types::subst_fn_types(&mut spec, &subst);
-                    self.fn_ret_types
-                        .insert(mangled.clone(), spec.ret_ty.clone());
-                    let prev_caller = std::mem::replace(&mut self.cur_caller, mangled.clone());
-                    let mut spec_env: BTreeMap<String, TypeExpr> = spec
-                        .params
-                        .iter()
-                        .map(|p| (p.name.clone(), p.ty.clone()))
-                        .collect();
-                    self.rewrite_block(&mut spec.body, &mut spec_env);
-                    self.cur_caller = prev_caller;
-                    self.generated.push(spec);
-                }
-                *callee = mangled;
-            }
-            return;
-        }
-        match expr {
-            Expr::Unary { expr: inner, .. }
-            | Expr::FieldAccess { expr: inner, .. }
-            | Expr::Declassify { expr: inner, .. }
-            | Expr::Sanitize { expr: inner, .. }
-            | Expr::Old(inner, _) => self.rewrite_expr(inner, env),
-            Expr::Binary { lhs, rhs, .. } => {
-                self.rewrite_expr(lhs, env);
-                self.rewrite_expr(rhs, env);
-            }
-            Expr::TableIndex { key, .. } => self.rewrite_expr(key, env),
-            Expr::MethodCall { args, .. } => {
-                for a in args {
-                    self.rewrite_expr(&mut a.expr, env);
-                }
-            }
-            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
-                for (_, v) in fields {
-                    self.rewrite_expr(v, env);
-                }
-            }
-            Expr::Match {
-                scrutinee, arms, ..
-            } => {
-                self.rewrite_expr(scrutinee, env);
-                for arm in arms {
-                    self.rewrite_expr(&mut arm.body, env);
-                }
-            }
-            Expr::IfExpr {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                self.rewrite_expr(cond, env);
-                self.rewrite_block(then_blk, &mut env.clone());
-                self.rewrite_block(else_blk, &mut env.clone());
-            }
-            _ => {}
-        }
-    }
-}
-
-fn mangle_ty(ty: &TypeExpr) -> String {
-    match ty {
-        TypeExpr::U64 => "u64".into(),
-        TypeExpr::I64 => "i64".into(),
-        TypeExpr::F64 => "f64".into(),
-        TypeExpr::Bool => "bool".into(),
-        TypeExpr::Str => "str".into(),
-        TypeExpr::Unit => "unit".into(),
-        TypeExpr::Named(n) => {
-            let mut s = String::with_capacity(n.len());
-            for ch in n.chars() {
-                if ch.is_ascii_alphanumeric() || ch == '_' {
-                    s.push(ch);
-                } else if !s.ends_with('_') {
-                    s.push('_');
-                }
-            }
-            s.trim_end_matches('_').to_string()
-        }
-        TypeExpr::Key(t) => format!("Key_{}", t),
-        TypeExpr::Typestate(ts, v) => format!("{}_{}", ts, v),
-        _ => "any".into(),
-    }
-}
-
-fn subst_ty(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
-    match ty {
-        TypeExpr::Named(n) => subst.get(n).cloned().unwrap_or_else(|| ty.clone()),
-        TypeExpr::Secret(o, i) => TypeExpr::Secret(o.clone(), Box::new(subst_ty(i, subst))),
-        TypeExpr::Tainted(i) => TypeExpr::Tainted(Box::new(subst_ty(i, subst))),
-        TypeExpr::Union(v) => TypeExpr::Union(v.iter().map(|t| subst_ty(t, subst)).collect()),
-        other => other.clone(),
-    }
-}
-
-fn subst_block_types(blk: &mut Block, subst: &BTreeMap<String, TypeExpr>) {
-    for stmt in &mut blk.stmts {
-        match stmt {
-            Stmt::Let { ty: Some(t), .. } => *t = subst_ty(t, subst),
-            Stmt::If {
-                then_blk, else_blk, ..
-            } => {
-                subst_block_types(then_blk, subst);
-                if let Some(eb) = else_blk {
-                    subst_block_types(eb, subst);
-                }
-            }
-            Stmt::While { body, .. }
-            | Stmt::ForRange { body, .. }
-            | Stmt::ParFor { body, .. }
-            | Stmt::Parallel { body, .. } => {
-                subst_block_types(body, subst);
             }
             _ => {}
         }

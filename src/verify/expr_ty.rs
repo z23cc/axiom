@@ -1,0 +1,824 @@
+//! Static type of an expression, for the passes that need one while the checker is not running.
+//!
+//! It follows `Checker::check_expr` but reports nothing. `None` means that the type is not
+//! known. A pass must not read that as `u64`: an `i64` typed as `u64` still compiles, and then
+//! divides, compares and shifts as unsigned.
+
+use super::check::{parse_channel_elem_ty, parse_map_kv_tys};
+use crate::ast::*;
+use crate::opt::generic_types::{
+    alias_targets, parse_generic_inst_str, parse_type_from_str, subst_alias, subst_type_expr,
+    unify_type_params,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What the code around an expression says about a name: `None` if it is not a variable, and
+/// `Some(None)` if it is a variable of unknown type.
+pub(crate) type VarTy = Option<Option<TypeExpr>>;
+
+/// A call by the name of a closure runs the closure, even if a function has the same name. Any
+/// other variable does not hide the function. A variable of unknown type may be a closure.
+pub(crate) fn hides_fn(var: &VarTy) -> bool {
+    match var {
+        None => false,
+        Some(None) => true,
+        Some(Some(ty)) => matches!(ty, TypeExpr::Named(n) if n.starts_with("__Closure<")),
+    }
+}
+
+/// `Box` of `Box<u64>`.
+pub(super) fn base_name(ty: &str) -> &str {
+    ty.split_once('<').map_or(ty, |(base, _)| base).trim()
+}
+
+type Subst = BTreeMap<String, TypeExpr>;
+
+struct Signature {
+    type_params: Vec<String>,
+    /// Without the `self` of a method.
+    params: Vec<TypeExpr>,
+    ret: TypeExpr,
+}
+
+impl Signature {
+    fn new(f: &FnDef, params: &[Param]) -> Self {
+        Signature {
+            type_params: f.type_params.clone(),
+            params: params.iter().map(|p| p.ty.clone()).collect(),
+            ret: f.ret_ty.clone(),
+        }
+    }
+
+    fn of_method(f: &FnDef) -> Self {
+        let has_self = f.params.first().is_some_and(|p| p.name == "self");
+        Self::new(f, &f.params[usize::from(has_self)..])
+    }
+}
+
+/// The declarations of a module that give a type to an expression.
+#[derive(Default)]
+pub(crate) struct DeclaredTypes {
+    aliases: BTreeMap<String, TypeExpr>,
+    /// Structs, and tables (a table row reads as a struct named after the table), with their
+    /// type parameters.
+    fields: BTreeMap<String, (Vec<String>, Vec<FieldDef>)>,
+    variants: BTreeMap<String, (Vec<String>, Vec<StateVariant>)>,
+    /// The names in `fields` that are tables.
+    tables: BTreeSet<String>,
+    effects: BTreeMap<String, Vec<EffectOpDef>>,
+    externs: BTreeMap<String, ExternFnDef>,
+    fns: BTreeMap<String, Signature>,
+    /// By the name of the type without its arguments, and the name of the method.
+    methods: BTreeMap<(String, String), Vec<Method>>,
+    /// By the name of the method, what each trait that has it says that it returns.
+    trait_methods: BTreeMap<String, Vec<TypeExpr>>,
+}
+
+struct Method {
+    /// `Box<T>` in `impl<T> Get for Box<T>`.
+    target: TypeExpr,
+    type_params: Vec<String>,
+    sig: Signature,
+}
+
+impl DeclaredTypes {
+    pub(crate) fn of(m: &Module) -> Self {
+        let mut types = DeclaredTypes {
+            aliases: alias_targets(m),
+            ..DeclaredTypes::default()
+        };
+        for item in &m.items {
+            types.record(item);
+        }
+        types
+    }
+
+    fn record(&mut self, item: &Item) {
+        match item {
+            Item::Struct(s) => {
+                let def = (s.type_params.clone(), s.fields.clone());
+                self.fields.insert(s.name.clone(), def);
+            }
+            Item::Table(t) => {
+                self.tables.insert(t.name.clone());
+                self.fields
+                    .insert(t.name.clone(), (Vec::new(), t.fields.clone()));
+            }
+            Item::Typestate(t) => {
+                let def = (t.type_params.clone(), t.variants.clone());
+                self.variants.insert(t.name.clone(), def);
+            }
+            Item::Effect(e) => {
+                self.effects.insert(e.name.clone(), e.ops.clone());
+            }
+            Item::ExternFn(f) => {
+                // A program may redeclare a stdlib symbol; the trusted declaration wins.
+                if !self.extern_fn(&f.name).is_some_and(|e| e.trusted_stdlib) {
+                    self.externs.insert(f.name.clone(), f.clone());
+                }
+            }
+            Item::Fn(f) => self.record_fn(f),
+            Item::Impl(im) => {
+                let base = base_name(&im.target_ty).to_string();
+                for f in &im.methods {
+                    let method = Method {
+                        target: TypeExpr::Named(im.target_ty.clone()),
+                        type_params: im.type_params.clone(),
+                        sig: Signature::of_method(f),
+                    };
+                    self.methods
+                        .entry((base.clone(), f.name.clone()))
+                        .or_default()
+                        .push(method);
+                }
+            }
+            Item::Trait(t) => {
+                for f in &t.methods {
+                    let returned = self.trait_methods.entry(f.name.clone()).or_default();
+                    returned.push(f.ret_ty.clone());
+                }
+            }
+            Item::TypeAlias(_) | Item::Test(_) => {}
+        }
+    }
+
+    pub(crate) fn record_fn(&mut self, f: &FnDef) {
+        let sig = Signature::new(f, &f.params);
+        self.fns.insert(f.name.clone(), sig);
+    }
+
+    pub(crate) fn extern_fn(&self, name: &str) -> Option<&ExternFnDef> {
+        self.externs.get(name)
+    }
+
+    pub(super) fn is_effect(&self, name: &str) -> bool {
+        self.effects.contains_key(name)
+    }
+
+    pub(crate) fn effect_op(&self, effect: &str, op: &str) -> Option<&EffectOpDef> {
+        self.effects.get(effect)?.iter().find(|o| o.name == op)
+    }
+
+    /// The type of a field of a struct or table that has no type parameters.
+    pub(crate) fn field(&self, owner: &str, field: &str) -> Option<&TypeExpr> {
+        field_ty(&self.fields.get(owner)?.1, field)
+    }
+
+    pub(crate) fn variant_field(
+        &self,
+        typestate: &str,
+        variant: &str,
+        field: &str,
+    ) -> Option<&TypeExpr> {
+        let (_, variants) = self.variants.get(typestate)?;
+        field_ty(&variants.iter().find(|v| v.name == variant)?.fields, field)
+    }
+
+    /// The representation type behind aliases and security wrappers.
+    pub(crate) fn resolve<'t>(&'t self, mut ty: &'t TypeExpr) -> &'t TypeExpr {
+        // Bounded, so an ill-formed alias cycle cannot hang the caller.
+        for _ in 0..=self.aliases.len() {
+            ty = match ty {
+                TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner,
+                TypeExpr::Named(n) => match self.aliases.get(n) {
+                    Some(target) => target,
+                    None => return ty,
+                },
+                _ => return ty,
+            };
+        }
+        ty
+    }
+
+    pub(crate) fn is_i64(&self, ty: &TypeExpr) -> bool {
+        self.resolve(ty) == &TypeExpr::I64
+    }
+
+    pub(crate) fn expr_ty(&self, e: &Expr, outer: &dyn Fn(&str) -> VarTy) -> Option<TypeExpr> {
+        self.typer(outer).expr(e)
+    }
+
+    pub(crate) fn block_ty(&self, b: &Block, outer: &dyn Fn(&str) -> VarTy) -> Option<TypeExpr> {
+        self.typer(outer).branch(b)
+    }
+
+    pub(crate) fn match_ty(
+        &self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        outer: &dyn Fn(&str) -> VarTy,
+    ) -> Option<TypeExpr> {
+        self.typer(outer).arms(scrutinee, arms)
+    }
+
+    fn typer<'a, 'e>(&'a self, outer: &'a dyn Fn(&str) -> VarTy) -> Typer<'a, 'e> {
+        Typer {
+            types: self,
+            outer,
+            locals: Vec::new(),
+        }
+    }
+
+    /// The type of `name` in a value of type `owner`.
+    fn member(&self, owner: &TypeExpr, name: &str) -> Option<TypeExpr> {
+        let of_struct = |owner: &str| {
+            let (fields, subst) = instance(&self.fields, owner)?;
+            Some(subst_type_expr(field_ty(fields, name)?, &subst))
+        };
+        match self.resolve(owner) {
+            TypeExpr::Named(owner) => of_struct(owner),
+            TypeExpr::Typestate(ts, variant) => {
+                let of_variant = || {
+                    let (variants, subst) = instance(&self.variants, ts)?;
+                    let variant = variants.iter().find(|v| v.name == *variant)?;
+                    Some(subst_type_expr(field_ty(&variant.fields, name)?, &subst))
+                };
+                // `Box<Point>` parses like `Payment<Pending>`.
+                of_variant().or_else(|| of_struct(&format!("{ts}<{variant}>")))
+            }
+            _ => None,
+        }
+    }
+
+    /// What a method of `owner`, a type name, returns.
+    fn method(
+        &self,
+        owner: &str,
+        method: &str,
+        args: &mut dyn FnMut() -> Vec<Option<TypeExpr>>,
+    ) -> Option<TypeExpr> {
+        let (base, owner_args) = match parse_generic_inst_str(owner) {
+            Some((base, args)) => (base, args),
+            None => (owner.to_string(), Vec::new()),
+        };
+        let owner = TypeExpr::Named(owner.to_string());
+        self.methods
+            .get(&(base, method.to_string()))?
+            .iter()
+            .find_map(|m| {
+                let mut subst = Subst::new();
+                if owner_args.is_empty() {
+                    (m.target == owner).then_some(())?;
+                } else {
+                    unify_type_params(&m.target, &owner, &m.type_params, &mut subst);
+                    (subst_type_expr(&m.target, &subst) == subst_type_expr(&owner, &subst))
+                        .then_some(())?;
+                }
+                Some(subst_type_expr(&self.returned(&m.sig, args)?, &subst))
+            })
+    }
+
+    /// What `method` returns for a value of a type parameter. Which trait bounds the parameter
+    /// is not known here, and the checker does not compare an impl with its trait, so every
+    /// method of this name must agree.
+    fn bound_method(&self, type_param: &str, method: &str) -> Option<TypeExpr> {
+        let of_self = |ret: &TypeExpr, this: &TypeExpr| {
+            subst_type_expr(ret, &Subst::from([("Self".into(), this.clone())]))
+        };
+        let (ret, others) = self.trait_methods.get(method)?.split_first()?;
+        let same_name = self.methods.iter().filter(|((_, name), _)| name == method);
+        let impls_agree = same_name
+            .flat_map(|(_, impls)| impls)
+            .all(|m| of_self(&m.sig.ret, &m.target) == of_self(ret, &m.target));
+        (impls_agree && others.iter().all(|other| other == ret))
+            .then(|| of_self(ret, &TypeExpr::Named(type_param.into())))
+    }
+
+    fn returned(
+        &self,
+        sig: &Signature,
+        args: &mut dyn FnMut() -> Vec<Option<TypeExpr>>,
+    ) -> Option<TypeExpr> {
+        if sig.type_params.is_empty() {
+            return Some(sig.ret.clone());
+        }
+        let mut subst = self
+            .type_args(&sig.type_params, &sig.params, &args())
+            .ok()?;
+        for tp in &sig.type_params {
+            subst.entry(tp.clone()).or_insert(TypeExpr::U64);
+        }
+        Some(subst_type_expr(&sig.ret, &subst))
+    }
+
+    /// The types that a call with arguments of types `args` gives to `type_params`. A type
+    /// parameter that no parameter mentions gets none. `Err` holds what is known when an
+    /// argument that decides one of the others has an unknown or a wrong type.
+    pub(crate) fn type_args(
+        &self,
+        type_params: &[String],
+        params: &[TypeExpr],
+        args: &[Option<TypeExpr>],
+    ) -> Result<Subst, Subst> {
+        let mentions = |ty: &TypeExpr, tp: &String| {
+            subst_type_expr(ty, &Subst::from([(tp.clone(), TypeExpr::Unit)])) != *ty
+        };
+        let mut subst = Subst::new();
+        let mut complete = true;
+        for (param, arg) in params.iter().zip(args) {
+            let open = |s: &Subst| {
+                type_params
+                    .iter()
+                    .any(|tp| !s.contains_key(tp) && mentions(param, tp))
+            };
+            if !open(&subst) {
+                continue;
+            }
+            let arg = arg.as_ref().map(|arg| match arg {
+                // A value of a generic enum. Its type names the enum, not the variant.
+                TypeExpr::Typestate(inst, _) if inst.contains('<') => TypeExpr::Named(inst.clone()),
+                // An alias would make `f(x: Id)` and `f(x: u64)` two functions, and would put
+                // its predicate on every result of type `T`.
+                arg => subst_alias(arg, &self.aliases),
+            });
+            if let Some(arg) = arg {
+                unify_type_params(param, &arg, type_params, &mut subst);
+            }
+            complete &= !open(&subst);
+        }
+        if complete {
+            Ok(subst)
+        } else {
+            Err(subst)
+        }
+    }
+
+    /// The name that `pattern` binds in a `match` on `scrutinee`, and its type.
+    pub(crate) fn bound_ty<'p>(
+        &self,
+        pattern: &'p Pattern,
+        scrutinee: &'p Expr,
+        outer: &dyn Fn(&str) -> VarTy,
+    ) -> Option<(&'p str, Option<TypeExpr>)> {
+        self.typer(outer).bound(pattern, scrutinee)
+    }
+
+    /// The type of an `if` or `match` with these branches, which leaves out the ones that never
+    /// give a value. A `u64` branch converts to `i64` but not back.
+    fn join(&self, branches: impl IntoIterator<Item = Option<TypeExpr>>) -> Option<TypeExpr> {
+        let mut joined: Option<TypeExpr> = None;
+        let mut all_known = true;
+        for branch in branches {
+            joined = match (joined, branch) {
+                (Some(first), Some(next)) => {
+                    Some(match (self.resolve(&first), self.resolve(&next)) {
+                        (TypeExpr::U64, TypeExpr::I64) => next,
+                        (TypeExpr::Typestate(a, v), TypeExpr::Typestate(b, w))
+                            if a == b && v != w =>
+                        {
+                            TypeExpr::Named(a.clone())
+                        }
+                        (TypeExpr::Typestate(a, _), TypeExpr::Named(b)) if a == b => next,
+                        _ => first,
+                    })
+                }
+                (first, next) => {
+                    all_known &= next.is_some();
+                    first.or(next)
+                }
+            };
+        }
+        // An unknown branch can still widen these.
+        joined.filter(|ty| {
+            all_known || !matches!(self.resolve(ty), TypeExpr::U64 | TypeExpr::Typestate(..))
+        })
+    }
+}
+
+fn field_ty<'f>(fields: &'f [FieldDef], name: &str) -> Option<&'f TypeExpr> {
+    fields.iter().find(|f| f.name == name).map(|f| &f.ty)
+}
+
+/// The definition of the type called `name`, and the arguments that `name` gives to its type
+/// parameters.
+fn instance<'d, D>(
+    defs: &'d BTreeMap<String, (Vec<String>, Vec<D>)>,
+    name: &str,
+) -> Option<(&'d [D], Subst)> {
+    if let Some((_, def)) = defs.get(name) {
+        return Some((def, Subst::new()));
+    }
+    let (base, args) = parse_generic_inst_str(name)?;
+    let (type_params, def) = defs.get(&base)?;
+    Some((def, type_params.iter().cloned().zip(args).collect()))
+}
+
+struct Typer<'a, 'e> {
+    types: &'a DeclaredTypes,
+    outer: &'a dyn Fn(&str) -> VarTy,
+    /// What the expression itself binds, innermost last.
+    locals: Vec<(&'e str, Option<TypeExpr>)>,
+}
+
+impl<'e> Typer<'_, 'e> {
+    fn var(&self, name: &str) -> VarTy {
+        match self.locals.iter().rev().find(|(n, _)| *n == name) {
+            Some((_, ty)) => Some(ty.clone()),
+            None => (self.outer)(name),
+        }
+    }
+
+    fn expr(&mut self, e: &'e Expr) -> Option<TypeExpr> {
+        let types = self.types;
+        Some(match e {
+            Expr::IntLit(n, _) if *n < 0 => TypeExpr::I64,
+            Expr::IntLit(..) => TypeExpr::U64,
+            Expr::FloatLit(..) => TypeExpr::F64,
+            Expr::BoolLit(..) => TypeExpr::Bool,
+            Expr::StrLit(..) => TypeExpr::Str,
+            Expr::UnitLit(_) => TypeExpr::Unit,
+            Expr::Var(name, _) => self.var(name)??,
+            Expr::Hole { .. } => return None,
+            Expr::Old(inner, _)
+            | Expr::Comptime { expr: inner, .. }
+            | Expr::Try { expr: inner, .. }
+            | Expr::Handle { body: inner, .. } => self.expr(inner)?,
+            Expr::Declassify { expr: inner, .. } => match self.expr(inner)? {
+                TypeExpr::Secret(_, inner) => *inner,
+                ty => ty,
+            },
+            Expr::Sanitize { expr: inner, .. } => match self.expr(inner)? {
+                TypeExpr::Tainted(inner) => *inner,
+                ty => ty,
+            },
+            Expr::Unary {
+                op: UnaryOp::Not, ..
+            } => TypeExpr::Bool,
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+                ..
+            } => match types.resolve(&self.expr(inner)?) {
+                TypeExpr::F64 => TypeExpr::F64,
+                _ => TypeExpr::I64,
+            },
+            Expr::Binary { op, lhs, rhs, .. } => match op {
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or => TypeExpr::Bool,
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::WrapAdd
+                | BinOp::WrapSub
+                | BinOp::WrapMul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr => {
+                    let sides = [self.expr(lhs), self.expr(rhs)];
+                    let any = |ty: &TypeExpr| {
+                        let mut known = sides.iter().flatten();
+                        known.any(|side| types.resolve(side) == ty)
+                    };
+                    if any(&TypeExpr::F64) {
+                        TypeExpr::F64
+                    } else if sides.contains(&None) {
+                        return None;
+                    } else if any(&TypeExpr::I64) {
+                        TypeExpr::I64
+                    } else {
+                        TypeExpr::U64
+                    }
+                }
+            },
+            Expr::FieldAccess {
+                expr: base, field, ..
+            } => types.member(&self.expr(base)?, field)?,
+            Expr::TableIndex { table, .. } if !types.tables.contains(table) => {
+                match self.var(table)? {
+                    Some(TypeExpr::Named(container)) => container_elem_ty(&container)?,
+                    _ => return None,
+                }
+            }
+            Expr::TableIndex { table, .. } => TypeExpr::Named(table.clone()),
+            Expr::StructLit { name, .. } => TypeExpr::Named(name.clone()),
+            Expr::VariantLit {
+                typestate, variant, ..
+            } => TypeExpr::Typestate(typestate.clone(), variant.clone()),
+            Expr::Call { callee, args, .. } => self.call(callee, args)?,
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => self.method_call(receiver, method, args)?,
+            Expr::TierRpc { body, .. } => self.block(body)?,
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.arms(scrutinee, arms)?,
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => {
+                let branches: Vec<_> = [then_blk, else_blk]
+                    .into_iter()
+                    .filter(|b| !block_always_terminates(b))
+                    .map(|b| self.block(b))
+                    .collect();
+                types.join(branches)?
+            }
+            Expr::Closure { params, body, .. } => {
+                let outer = self.locals.len();
+                // The checker gives closure parameters this type.
+                let params_ty = params.iter().map(|p| (p.as_str(), Some(TypeExpr::U64)));
+                self.locals.extend(params_ty);
+                let ret = self.expr(body);
+                self.locals.truncate(outer);
+                TypeExpr::Named(format!("__Closure<{}|{}>", params.len(), ret?.display()))
+            }
+            Expr::FormatStr { parts, .. } => {
+                let tainted = parts.iter().any(|p| match p {
+                    FormatPart::Expr(e) => self.expr(e).is_some_and(|ty| ty.is_tainted()),
+                    FormatPart::Lit(_) => false,
+                });
+                if tainted {
+                    TypeExpr::Tainted(Box::new(TypeExpr::Str))
+                } else {
+                    TypeExpr::Str
+                }
+            }
+            Expr::VecLit { elems, .. } => TypeExpr::Named(match elems.first() {
+                None => "Vec".into(),
+                Some(first) => match self.expr(first)? {
+                    TypeExpr::F64 => "Vec<f64>".into(),
+                    TypeExpr::Str => "Vec<str>".into(),
+                    ty @ (TypeExpr::Named(_) | TypeExpr::Typestate(..))
+                        if instance(&types.fields, &ty.display()).is_some()
+                            && !types.tables.contains(&ty.display()) =>
+                    {
+                        format!("Vec<{}>", ty.display())
+                    }
+                    _ => "Vec".into(),
+                },
+            }),
+        })
+    }
+
+    fn call(&mut self, callee: &str, args: &'e [CallArg]) -> Option<TypeExpr> {
+        match (callee, args) {
+            ("secret", [arg]) => {
+                let inner = Box::new(self.expr(&arg.expr)?);
+                return Some(TypeExpr::Secret("owner".into(), inner));
+            }
+            ("taint", [arg]) => {
+                return Some(TypeExpr::Tainted(Box::new(self.expr(&arg.expr)?)));
+            }
+            ("assert", [_]) | ("assert_eq", [_, _]) => return Some(TypeExpr::Unit),
+            _ => {}
+        }
+        let var = self.var(callee);
+        if hides_fn(&var) {
+            let closure = var??.display();
+            let (_, ret) = closure.strip_suffix('>')?.split_once('|')?;
+            return Some(parse_type_from_str(ret));
+        }
+        let types = self.types;
+        if let Some(sig) = types.fns.get(callee) {
+            return types.returned(sig, &mut || self.arg_tys(args));
+        }
+        if let Some(f) = types.extern_fn(callee) {
+            return Some(match &f.ret_ty {
+                TypeExpr::Unit => TypeExpr::Unit,
+                ret => TypeExpr::Tainted(Box::new(ret.clone())),
+            });
+        }
+        matches!(callee, "abs" | "labs").then_some(TypeExpr::I64)
+    }
+
+    fn arg_tys(&mut self, args: &'e [CallArg]) -> Vec<Option<TypeExpr>> {
+        args.iter().map(|a| self.expr(&a.expr)).collect()
+    }
+
+    fn method_call(
+        &mut self,
+        receiver: &str,
+        method: &str,
+        args: &'e [CallArg],
+    ) -> Option<TypeExpr> {
+        let types = self.types;
+        if let Some(ty) = builtin_method_ty(receiver, method) {
+            return Some(ty);
+        }
+        if let Some(ty) = self.var(receiver) {
+            let ty = ty?;
+            return match types.resolve(&ty) {
+                TypeExpr::Named(owner) => container_method_ty(owner, method)
+                    .or_else(|| types.method(owner, method, &mut || self.arg_tys(args)))
+                    .or_else(|| types.bound_method(owner, method)),
+                TypeExpr::Typestate(owner, arg) => types
+                    .method(owner, method, &mut || self.arg_tys(args))
+                    .or_else(|| {
+                        let owner = format!("{owner}<{arg}>");
+                        types.method(&owner, method, &mut || self.arg_tys(args))
+                    }),
+                _ => None,
+            };
+        }
+        if let Some(ty) = types.method(receiver, method, &mut || self.arg_tys(args)) {
+            return Some(ty);
+        }
+        if types.effects.contains_key(receiver) {
+            return Some(types.effect_op(receiver, method)?.ret_ty.clone());
+        }
+        if types.tables.contains(receiver) {
+            return Some(table_method_ty(receiver, method));
+        }
+        // `Vec<Point>.new()`
+        let is_container = container_method_ty(receiver, "len").is_some();
+        (method == "new" && is_container)
+            .then(|| subst_type_expr(&TypeExpr::Named(receiver.into()), &Subst::new()))
+    }
+
+    fn arms(&mut self, scrutinee: &'e Expr, arms: &'e [MatchArm]) -> Option<TypeExpr> {
+        let mut branches = Vec::new();
+        for arm in arms.iter().filter(|a| !expr_always_terminates(&a.body)) {
+            let outer = self.locals.len();
+            if let Some(bound) = self.bound(&arm.pattern, scrutinee) {
+                self.locals.push(bound);
+            }
+            branches.push(self.expr(&arm.body));
+            self.locals.truncate(outer);
+        }
+        self.types.join(branches)
+    }
+
+    fn bound(
+        &mut self,
+        pattern: &'e Pattern,
+        scrutinee: &'e Expr,
+    ) -> Option<(&'e str, Option<TypeExpr>)> {
+        match pattern {
+            Pattern::Bind(name) => Some((name, self.expr(scrutinee))),
+            Pattern::Variant {
+                typestate,
+                variant,
+                bind: Some(name),
+            } => {
+                let ty = TypeExpr::Typestate(typestate.clone(), variant.clone());
+                Some((name, Some(ty)))
+            }
+            Pattern::Variant { bind: None, .. }
+            | Pattern::Wildcard
+            | Pattern::Int(_)
+            | Pattern::Bool(_) => None,
+        }
+    }
+
+    /// The type of a block that is a branch. One that leaves the function gives no value.
+    fn branch(&mut self, b: &'e Block) -> Option<TypeExpr> {
+        (!block_always_terminates(b)).then(|| self.block(b))?
+    }
+
+    fn block(&mut self, b: &'e Block) -> Option<TypeExpr> {
+        let Some(tail) = &b.tail else {
+            return Some(TypeExpr::Unit);
+        };
+        let outer = self.locals.len();
+        for stmt in &b.stmts {
+            if let Stmt::Let {
+                name, ty, value, ..
+            } = stmt
+            {
+                let ty = ty.clone().or_else(|| self.expr(value));
+                self.locals.push((name, ty));
+            }
+        }
+        let ty = self.expr(tail);
+        self.locals.truncate(outer);
+        ty
+    }
+}
+
+/// What a method of a built-in module such as `Str` returns, or `None` if there is no such
+/// module.
+pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> {
+    let named = |name: &str| TypeExpr::Named(name.into());
+    let tainted_str = || TypeExpr::Tainted(Box::new(TypeExpr::Str));
+    Some(match (module, method) {
+        ("Clock" | "Rand" | "Time" | "AuditLog" | "Arena" | "Mem", _) => TypeExpr::U64,
+        ("Console" | "Task", _) => TypeExpr::Unit,
+        ("Net", "send") => TypeExpr::Unit,
+        ("Net", "http_get" | "http_post") => tainted_str(),
+        ("Net", _) => TypeExpr::U64,
+        ("Str", "eq_slice" | "slice_eq" | "eq" | "contains" | "starts_with" | "ends_with") => {
+            TypeExpr::Bool
+        }
+        ("Str", "concat" | "slice" | "trim" | "replace") => TypeExpr::Str,
+        ("Str", _) => TypeExpr::U64,
+        ("Fs", "read_text") => tainted_str(),
+        ("Fs", "write_text") => TypeExpr::Bool,
+        ("Fs", _) => TypeExpr::Unit,
+        ("Io", "argc" | "check_z3_buf") => TypeExpr::U64,
+        ("Io", "arg" | "read_file" | "read_sibling") => TypeExpr::Str,
+        ("Io", _) => TypeExpr::Unit,
+        ("Out", "len") => TypeExpr::U64,
+        ("Out", "snapshot") => TypeExpr::Str,
+        ("Out", "write_file" | "write_exec_file") => TypeExpr::Bool,
+        ("Out", _) => TypeExpr::Unit,
+        (
+            "Gpu",
+            "matmul_f32"
+            | "matmul_f16"
+            | "matmul_f16_relu"
+            | "matmul_f16_gelu"
+            | "rmsnorm"
+            | "mlp_f16"
+            | "softmax"
+            | "flash_attention_f16"
+            | "transformer_block_f16"
+            | "gemv_q4_f16",
+        ) => TypeExpr::F64,
+        ("Gpu", _) => TypeExpr::U64,
+        ("Vec", "new_f64") => named("Vec<f64>"),
+        ("Vec", "new_str") => named("Vec<str>"),
+        ("Vec", _) => named("Vec"),
+        ("Map", "new_str") | ("StrMap", _) => named("Map<str,u64>"),
+        ("Map", _) => named("Map"),
+        ("Channel", _) => named("Channel"),
+        ("Tensor", _) => named("Tensor"),
+        _ => return None,
+    })
+}
+
+/// What a method of a value of the built-in type `container` returns, or `None` if it has no
+/// such method.
+pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeExpr> {
+    let named = |name: &str| TypeExpr::Named(name.into());
+    if container == "Tensor" {
+        return Some(match method {
+            "rows" | "cols" | "argmax" => TypeExpr::U64,
+            "save_gguf" => TypeExpr::Bool,
+            "get" | "sum" | "mse_loss" => TypeExpr::F64,
+            "set" | "sgd_step" => TypeExpr::Unit,
+            "add" | "matmul" | "gelu" | "softmax" | "rmsnorm" | "backward_mse"
+            | "linear_backward_w" | "quantize_q4" | "matmul_q4" | "transpose" | "silu" | "rope" => {
+                named("Tensor")
+            }
+            _ => return None,
+        });
+    }
+    if let Some(elem) = vec_elem_ty(container) {
+        return Some(match (container, method) {
+            (_, "push" | "set") => TypeExpr::Unit,
+            (_, "get") => elem,
+            (_, "len") => TypeExpr::U64,
+            ("Vec<str>", _) => return None,
+            (_, "set_unchecked") => TypeExpr::Unit,
+            (_, "get_unchecked") => elem,
+            ("Vec<f64>", "sum") => TypeExpr::F64,
+            ("Vec", "pop" | "sum" | "fold") => TypeExpr::U64,
+            ("Vec", "map" | "filter") => named("Vec"),
+            ("Vec" | "Vec<f64>", _) => return None,
+            (_, "__drop") => TypeExpr::Unit,
+            _ => return None,
+        });
+    }
+    if let Some((_, value)) = parse_map_kv_tys(container) {
+        return Some(match method {
+            "set" => TypeExpr::Unit,
+            "get" => value,
+            "len" => TypeExpr::U64,
+            "has" | "remove" => TypeExpr::Bool,
+            _ => return None,
+        });
+    }
+    let elem = parse_channel_elem_ty(container)?;
+    Some(match method {
+        "send" | "__retain" => TypeExpr::Unit,
+        "recv" => elem,
+        "len" => TypeExpr::U64,
+        _ => return None,
+    })
+}
+
+pub(crate) fn table_method_ty(table: &str, method: &str) -> TypeExpr {
+    match method {
+        "insert" => TypeExpr::Key(table.into()),
+        "len" | "sum" | "map_reduce_sum_gpu" => TypeExpr::U64,
+        "exists" => TypeExpr::Bool,
+        _ => TypeExpr::Unit,
+    }
+}
+
+pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
+    Some(match container {
+        "Vec" => TypeExpr::U64,
+        "Vec<f64>" => TypeExpr::F64,
+        "Vec<str>" => TypeExpr::Str,
+        // The checker refuses the other scalar types because of this.
+        _ => TypeExpr::Named(container.strip_prefix("Vec<")?.strip_suffix('>')?.into()),
+    })
+}
+
+/// The type of `container[i]`.
+fn container_elem_ty(container: &str) -> Option<TypeExpr> {
+    vec_elem_ty(container).or_else(|| Some(parse_map_kv_tys(container)?.1))
+}

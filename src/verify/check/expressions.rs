@@ -1,6 +1,26 @@
 use super::*;
+use crate::verify::expr_ty::{builtin_method_ty, container_method_ty, table_method_ty};
 
 impl Checker {
+    fn container_method_ty(
+        &mut self,
+        container: &str,
+        method: &str,
+        sym: &str,
+        span: Span,
+    ) -> TypeExpr {
+        container_method_ty(container, method).unwrap_or_else(|| {
+            self.error(
+                "UNKNOWN_METHOD",
+                sym,
+                span,
+                format!("{container} has no method '{method}'"),
+                vec![],
+            );
+            TypeExpr::Unit
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_match_expr(
         &mut self,
@@ -37,7 +57,7 @@ impl Checker {
                     }
                     // Binding an owned scrutinee in `match` borrows it; it does not transfer ownership.
                     let vi = self.new_var(sty.clone(), false, false, !scrut_is_owned);
-                    arm_env.insert(bname.clone(), vi);
+                    self.bind(&mut arm_env, bname, vi, f, span);
                 }
                 Pattern::Variant {
                     typestate,
@@ -54,7 +74,7 @@ impl Checker {
                             false,
                             true,
                         );
-                        arm_env.insert(bname.clone(), vi);
+                        self.bind(&mut arm_env, bname, vi, f, span);
                     }
                 }
                 _ => {}
@@ -1276,6 +1296,7 @@ impl Checker {
                 span,
             } => {
                 // Built-in system effects & table operations!
+                let builtin_ty = builtin_method_ty(receiver, method).unwrap_or(TypeExpr::Unit);
                 match receiver.as_str() {
                     "Clock" => {
                         self.require_effect("Clock", f, *span);
@@ -1311,24 +1332,13 @@ impl Checker {
                                 );
                             }
                         }
-                        match method.as_str() {
-                            "send" => TypeExpr::Unit,
-                            "node_id" | "http_serve" => TypeExpr::U64,
-                            "http_get" | "http_post" => TypeExpr::Tainted(Box::new(TypeExpr::Str)),
-                            _ => TypeExpr::U64,
-                        }
+                        builtin_ty
                     }
                     "Str" => {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
-                        match method.as_str() {
-                            "len" | "byte_at" | "to_u64" => TypeExpr::U64,
-                            "eq_slice" | "slice_eq" | "eq" | "contains" | "starts_with"
-                            | "ends_with" => TypeExpr::Bool,
-                            "concat" | "slice" | "trim" | "replace" => TypeExpr::Str,
-                            _ => TypeExpr::U64,
-                        }
+                        builtin_ty
                     }
                     "Time" => {
                         for a in args {
@@ -1356,22 +1366,14 @@ impl Checker {
                                 );
                             }
                         }
-                        match method.as_str() {
-                            "read_text" => TypeExpr::Tainted(Box::new(TypeExpr::Str)),
-                            "write_text" => TypeExpr::Bool,
-                            _ => TypeExpr::Unit,
-                        }
+                        builtin_ty
                     }
                     "Io" => {
                         self.require_effect("Io", f, *span);
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
-                        match method.as_str() {
-                            "argc" | "check_z3_buf" => TypeExpr::U64,
-                            "arg" | "read_file" | "read_sibling" => TypeExpr::Str,
-                            _ => TypeExpr::Unit,
-                        }
+                        builtin_ty
                     }
                     "Out" => {
                         self.require_effect("Out", f, *span);
@@ -1388,12 +1390,7 @@ impl Checker {
                                 );
                             }
                         }
-                        match method.as_str() {
-                            "len" => TypeExpr::U64,
-                            "snapshot" => TypeExpr::Str,
-                            "write_file" | "write_exec_file" => TypeExpr::Bool,
-                            _ => TypeExpr::Unit,
-                        }
+                        builtin_ty
                     }
                     "Console" | "AuditLog" => {
                         self.require_effect(receiver, f, *span);
@@ -1440,19 +1437,7 @@ impl Checker {
                         for a in args {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
-                        match method.as_str() {
-                            "matmul_f32"
-                            | "matmul_f16"
-                            | "matmul_f16_relu"
-                            | "matmul_f16_gelu"
-                            | "rmsnorm"
-                            | "mlp_f16"
-                            | "softmax"
-                            | "flash_attention_f16"
-                            | "transformer_block_f16"
-                            | "gemv_q4_f16" => TypeExpr::F64,
-                            _ => TypeExpr::U64,
-                        }
+                        builtin_ty
                     }
                     "Vec" => {
                         for a in args {
@@ -1597,23 +1582,7 @@ impl Checker {
                                         vec![format!("declare `let mut {} = Vec.new();`", other)],
                                     );
                                 }
-                                return match method.as_str() {
-                                    "push" | "set" | "set_unchecked" => TypeExpr::Unit,
-                                    "get" | "get_unchecked" | "len" | "pop" | "sum" | "fold" => {
-                                        TypeExpr::U64
-                                    }
-                                    "map" | "filter" => TypeExpr::Named("Vec".into()),
-                                    _ => {
-                                        self.error(
-                                            "UNKNOWN_METHOD",
-                                            &f.name,
-                                            *span,
-                                            format!("Vec has no method '{}'", method),
-                                            vec![],
-                                        );
-                                        TypeExpr::Unit
-                                    }
-                                };
+                                return self.container_method_ty("Vec", method, &f.name, *span);
                             }
                             if vinfo.ty == TypeExpr::Named("Map".into()) {
                                 for a in args {
@@ -1638,21 +1607,7 @@ impl Checker {
                                         vec![format!("declare `let mut {} = Map.new();`", other)],
                                     );
                                 }
-                                return match method.as_str() {
-                                    "set" => TypeExpr::Unit,
-                                    "get" | "len" => TypeExpr::U64,
-                                    "has" | "remove" => TypeExpr::Bool,
-                                    _ => {
-                                        self.error(
-                                            "UNKNOWN_METHOD",
-                                            &f.name,
-                                            *span,
-                                            format!("Map has no method '{}'", method),
-                                            vec![],
-                                        );
-                                        TypeExpr::Unit
-                                    }
-                                };
+                                return self.container_method_ty("Map", method, &f.name, *span);
                             }
                             if vinfo.ty == TypeExpr::Named("Vec<f64>".into()) {
                                 for a in args {
@@ -1677,21 +1632,8 @@ impl Checker {
                                         vec![format!("declare `let mut {} = Vec.new_f64();`", other)],
                                     );
                                 }
-                                return match method.as_str() {
-                                    "push" | "set" | "set_unchecked" => TypeExpr::Unit,
-                                    "get" | "get_unchecked" | "sum" => TypeExpr::F64,
-                                    "len" => TypeExpr::U64,
-                                    _ => {
-                                        self.error(
-                                            "UNKNOWN_METHOD",
-                                            &f.name,
-                                            *span,
-                                            format!("Vec<f64> has no method '{}'", method),
-                                            vec![],
-                                        );
-                                        TypeExpr::Unit
-                                    }
-                                };
+                                return self
+                                    .container_method_ty("Vec<f64>", method, &f.name, *span);
                             }
                             if vinfo.ty == TypeExpr::Named("Vec<str>".into()) {
                                 for a in args {
@@ -1716,21 +1658,8 @@ impl Checker {
                                         vec![format!("declare `let mut {} = Vec.new_str();`", other)],
                                     );
                                 }
-                                return match method.as_str() {
-                                    "push" | "set" => TypeExpr::Unit,
-                                    "get" => TypeExpr::Str,
-                                    "len" => TypeExpr::U64,
-                                    _ => {
-                                        self.error(
-                                            "UNKNOWN_METHOD",
-                                            &f.name,
-                                            *span,
-                                            format!("Vec<str> has no method '{}'", method),
-                                            vec![],
-                                        );
-                                        TypeExpr::Unit
-                                    }
-                                };
+                                return self
+                                    .container_method_ty("Vec<str>", method, &f.name, *span);
                             }
                             if let TypeExpr::Named(ref vn) = vinfo.ty {
                                 if vn.starts_with("Vec<")
@@ -1738,8 +1667,6 @@ impl Checker {
                                     && vn != "Vec<f64>"
                                     && vn != "Vec<str>"
                                 {
-                                    let elem_name = vn[4..vn.len() - 1].to_string();
-                                    let elem_ty = TypeExpr::Named(elem_name);
                                     for a in args {
                                         self.check_expr(
                                             &a.expr,
@@ -1764,23 +1691,7 @@ impl Checker {
                                             vec![format!("declare `let mut {} = ...;`", other)],
                                         );
                                     }
-                                    return match method.as_str() {
-                                        "push" | "set" | "set_unchecked" | "__drop" => {
-                                            TypeExpr::Unit
-                                        }
-                                        "get" | "get_unchecked" => elem_ty,
-                                        "len" => TypeExpr::U64,
-                                        _ => {
-                                            self.error(
-                                                "UNKNOWN_METHOD",
-                                                &f.name,
-                                                *span,
-                                                format!("{} has no method '{}'", vn, method),
-                                                vec![],
-                                            );
-                                            TypeExpr::Unit
-                                        }
-                                    };
+                                    return self.container_method_ty(vn, method, &f.name, *span);
                                 }
                             }
                             if let TypeExpr::Named(ref mn) = vinfo.ty {
@@ -1857,22 +1768,7 @@ impl Checker {
                                             vec![format!("declare `let mut {} = {}.new();`", other, mn)],
                                         );
                                     }
-                                    return match method.as_str() {
-                                        "set" => TypeExpr::Unit,
-                                        "get" => vty,
-                                        "len" => TypeExpr::U64,
-                                        "has" | "remove" => TypeExpr::Bool,
-                                        _ => {
-                                            self.error(
-                                                "UNKNOWN_METHOD",
-                                                &f.name,
-                                                *span,
-                                                format!("{} has no method '{}'", mn, method),
-                                                vec![],
-                                            );
-                                            TypeExpr::Unit
-                                        }
-                                    };
+                                    return self.container_method_ty(mn, method, &f.name, *span);
                                 }
                             }
                             if let TypeExpr::Named(ref cn) = vinfo.ty {
@@ -1973,21 +1869,7 @@ impl Checker {
                                             );
                                         }
                                     }
-                                    return match method.as_str() {
-                                        "send" | "__retain" => TypeExpr::Unit,
-                                        "recv" => elem_ty,
-                                        "len" => TypeExpr::U64,
-                                        _ => {
-                                            self.error(
-                                                "UNKNOWN_METHOD",
-                                                &f.name,
-                                                *span,
-                                                format!("{} has no method '{}'", cn, method),
-                                                vec![],
-                                            );
-                                            TypeExpr::Unit
-                                        }
-                                    };
+                                    return self.container_method_ty(cn, method, &f.name, *span);
                                 }
                             }
                             if vinfo.ty == TypeExpr::Named("Tensor".into()) {
@@ -2004,27 +1886,7 @@ impl Checker {
                                         in_contract,
                                     );
                                 }
-                                return match method.as_str() {
-                                    "rows" | "cols" | "argmax" => TypeExpr::U64,
-                                    "save_gguf" => TypeExpr::Bool,
-                                    "get" | "sum" | "mse_loss" => TypeExpr::F64,
-                                    "set" | "sgd_step" => TypeExpr::Unit,
-                                    "add" | "matmul" | "gelu" | "softmax" | "rmsnorm"
-                                    | "backward_mse" | "linear_backward_w" | "quantize_q4"
-                                    | "matmul_q4" | "transpose" | "silu" | "rope" => {
-                                        TypeExpr::Named("Tensor".into())
-                                    }
-                                    _ => {
-                                        self.error(
-                                            "UNKNOWN_METHOD",
-                                            &f.name,
-                                            *span,
-                                            format!("Tensor has no method '{}'", method),
-                                            vec![],
-                                        );
-                                        TypeExpr::Unit
-                                    }
-                                };
+                                return self.container_method_ty("Tensor", method, &f.name, *span);
                             }
                             // Trait-bounded generic type parameter method call (`fn f<T: Area>(x: T) { x.area() }`)
                             if let TypeExpr::Named(ref tp) = vinfo.ty {
@@ -2358,14 +2220,7 @@ impl Checker {
                                     );
                                 }
                             }
-                            match method.as_str() {
-                                "insert" => TypeExpr::Key(other.into()),
-                                "len" | "sum" | "map_reduce_sum_gpu" => TypeExpr::U64,
-                                "exists" => TypeExpr::Bool,
-                                "reserve" | "fill_seq" | "add_all" | "map_gpu" | "gpu_apply"
-                                | "clear" => TypeExpr::Unit,
-                                _ => TypeExpr::Unit,
-                            }
+                            table_method_ty(other, method)
                         } else if other.starts_with("Vec<")
                             && other.ends_with('>')
                             && method == "new"
@@ -2643,7 +2498,7 @@ impl Checker {
                             let mut arm_env = env.clone();
                             for (pname, op_param) in arm.params.iter().zip(op.params.iter()) {
                                 let vi = self.new_var(op_param.ty.clone(), false, false, true);
-                                arm_env.insert(pname.clone(), vi);
+                                self.bind(&mut arm_env, pname, vi, f, arm.span);
                             }
                             let aty = self.check_expr(
                                 &arm.body,
@@ -2695,11 +2550,11 @@ impl Checker {
                 self.handled_effects.pop();
                 res_ty
             }
-            Expr::Closure { params, body, .. } => {
+            Expr::Closure { params, body, span } => {
                 let mut cenv = env.clone();
                 for p in params {
                     let vi = self.new_var(TypeExpr::U64, false, false, true);
-                    cenv.insert(p.clone(), vi);
+                    self.bind(&mut cenv, p, vi, f, *span);
                 }
                 let ret_ty = self.check_expr(body, f, active_tier, &mut cenv, None, in_contract);
                 TypeExpr::Named(format!("__Closure<{}|{}>", params.len(), ret_ty.display()))

@@ -679,10 +679,66 @@ fn lower_chan_struct_block(
                 lower_chan_struct_block(body, struct_defs, &mut cb, counter, lowered);
                 out.push(stmt);
             }
+            Stmt::Return { value: Some(e), .. } => {
+                out.extend(name_received(
+                    e,
+                    struct_defs,
+                    chan_structs,
+                    counter,
+                    lowered,
+                ));
+                out.push(stmt);
+            }
             _ => out.push(stmt),
         }
     }
+    if let Some(tail) = &mut blk.tail {
+        out.extend(name_received(
+            tail,
+            struct_defs,
+            chan_structs,
+            counter,
+            lowered,
+        ));
+    }
     blk.stmts = out;
+}
+
+/// Only a `let` unpacks what a channel of structs gives, so a `recv()` that is a result gets
+/// one. Returns its statements.
+fn name_received(
+    result: &mut Expr,
+    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
+    chan_structs: &BTreeMap<String, String>,
+    counter: &mut usize,
+    lowered: &mut usize,
+) -> Vec<Stmt> {
+    let span = match result {
+        Expr::MethodCall {
+            receiver,
+            method,
+            span,
+            ..
+        } if method == "recv" && chan_structs.contains_key(receiver) => *span,
+        _ => return Vec::new(),
+    };
+    *counter += 1;
+    let name = format!("__ax_cr_result_{}", *counter);
+    let value = std::mem::replace(result, Expr::Var(name.clone(), span));
+    let mut blk = Block {
+        stmts: vec![Stmt::Let {
+            mutable: false,
+            name,
+            ty: None,
+            value,
+            span,
+        }],
+        tail: None,
+        span,
+    };
+    let mut chan_structs = chan_structs.clone();
+    lower_chan_struct_block(&mut blk, struct_defs, &mut chan_structs, counter, lowered);
+    blk.stmts
 }
 
 // ============================================================================

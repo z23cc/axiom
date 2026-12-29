@@ -14,6 +14,10 @@ enum Backend {
 use Backend::*;
 
 fn run(source: &str, expected: i128, backends: &[Backend], printed: &[&str]) {
+    run_expect(source, Ok(expected), backends, printed);
+}
+
+fn run_expect(source: &str, expected: Result<i128, &str>, backends: &[Backend], printed: &[&str]) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "axiom-signed-{}-{}",
@@ -62,6 +66,17 @@ fn run(source: &str, expected: i128, backends: &[Backend], printed: &[&str]) {
             .unwrap();
         let stdout = fs::read_to_string(stdout).unwrap();
         let stderr = fs::read_to_string(stderr).unwrap();
+        let expected = match expected {
+            Ok(value) => value,
+            Err(message) => {
+                assert!(
+                    status.code().is_some_and(|code| code != 0)
+                        && (stdout.contains(message) || stderr.contains(message)),
+                    "{backend:?}: {source}\n{status}\nstdout: {stdout}\nstderr: {stderr}"
+                );
+                continue;
+            }
+        };
         assert!(
             status.success(),
             "{backend:?}: {source}\n{status}\nstdout: {stdout}\nstderr: {stderr}"
@@ -91,6 +106,198 @@ fn check(source: &str, expected: i128) {
 
 fn check_all(source: &str, expected: i128) {
     run(source, expected, &[Interpreter, Jit, Llvm], &[]);
+}
+
+fn generic_variants(source: &str) -> [String; 2] {
+    [
+        source.to_owned(),
+        format!("struct Zz<T> {{ zz: T }}\n{source}"),
+    ]
+}
+
+#[test]
+fn generic_arguments_from_branches_and_patterns() {
+    for (program, expected) in [
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; half(n) }", -3),
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n = match 3 { 1 => 0, _ => -7 }; half(n) }", -3),
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { 0 => 0, y => half(y) } }", -3),
+        ("enum E { A { v: i64 }, B { w: i64 } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let e = E.A { v: -7 }; match e { E.A(q) => half(q.v), E.B(q) => q.w } }", -3),
+    ] {
+        for source in generic_variants(program) {
+            check_all(&source, expected);
+        }
+    }
+}
+
+#[test]
+fn generic_arguments_from_fields_and_methods() {
+    for (program, expected) in [
+        ("struct S { a: i64 }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let s = S { a: -7 }; half(s.a) }", -3),
+        ("struct P<A, B> { a: A, b: B }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = P<i64, u64> { a: -7, b: 1 }; half(p.a) }", -3),
+        ("struct P { a: i64 }\ntrait D { fn delta(self: P) -> i64; }\nimpl D for P { fn delta(self: P) -> i64 { return self.a; } }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let p = P { a: -7 }; half(p.delta()) }", -3),
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let mut m = Map<u64, i64>.new(); m.set(1, -7); half(m.get(1)) }", -3),
+    ] {
+        for source in generic_variants(program) {
+            check_all(&source, expected);
+        }
+    }
+}
+
+#[test]
+fn generic_calls_keep_signed_arithmetic() {
+    for (program, expected) in [
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn q<T>(a: T) -> T { half(half(a)) }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; q(n) }", -1),
+        ("fn halve<T>(mut a: T) { a = a / 2; }\nfn main() -> i64 { let mut n = if false { 0 } else { -7 }; halve(mut n); n }", -3),
+        ("fn neg<T>(a: T) -> u64 { if a < 0 { 1 } else { 0 } }\nfn main() -> u64 { let n = if false { 0 } else { -7 }; neg(n) }", 1),
+        ("fn r<T>(a: T) -> T { a % 4 }\nfn main() -> i64 { let n = if false { 0 } else { -7 }; r(n) }", -3),
+    ] {
+        for source in generic_variants(program) {
+            check_all(&source, expected);
+        }
+    }
+}
+
+#[test]
+fn generic_calls_in_nested_expressions_and_blocks() {
+    for (program, expected) in [
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { comptime(half(-7)) }", -3),
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; match n { y if half(y) == -3 => -3, _ => 0 } }", -3),
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> u64 { let mut v = Vec.new(); v.push(8); let mut r = 0; for x in v { r = half(x); } r }", 4),
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let mut r: i64 = 0; arena { r = half(n); } r }", -3),
+        ("effect Read { fn get(x: u64) -> i64; }\nfn half<T>(a: T) -> T { a / 2 }\nfn f() -> i64 uses { Read } { half(Read.get(4)) }\nfn main() -> i64 { handle f() with Read { get(x) => half(-14), } }", -3),
+    ] {
+        for source in generic_variants(program) {
+            check_all(&source, expected);
+        }
+    }
+}
+
+#[test]
+fn refinement_aliases_lower_through_generics_and_containers() {
+    for (program, expected) in [
+        ("type Age = i64 where self >= -100;\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let x: Age = -7; half(x + 0) }", -3),
+        ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn main() -> i64 { let x: S = -7; x / 2 }", -3),
+        ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn main() -> S { -7 }", -7),
+        ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let x: S = -7; half(x) }", -3),
+        ("type Age = i64 where self >= -100;\nfn main() -> i64 { let mut m = Map<u64, Age>.new(); m.set(1, -7); m.get(1) / 2 }", -3),
+        ("type Age = i64 where self >= -100;\ntype S = Age where self >= -50;\nstruct P<T> { a: T }\nfn main() -> i64 { let p = P<S> { a: -7 }; p.a / 2 }", -3),
+    ] {
+        for source in generic_variants(program) {
+            check_all(&source, expected);
+        }
+    }
+}
+
+#[test]
+fn generic_argument_from_a_table_column() {
+    let program = "table T { bal: i64 }\nfn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 uses { T } { let k = T.insert(-7); half(T[k].bal) }";
+    for source in generic_variants(program) {
+        run(&source, -3, &[Interpreter, Llvm], &[]);
+    }
+}
+
+#[test]
+fn generic_calls_with_closures_require_a_known_argument_type() {
+    let known = "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let f = |x| x + n; half(f(0)) }";
+    for source in generic_variants(known) {
+        check_all(&source, -3);
+    }
+
+    for (same_name, expected) in [
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let half = |x| x + n; half(1) }", -6),
+        ("fn half<T>(a: T) -> T { a / 2 }\nfn f(half: i64) -> i64 { half(half) }\nfn main() -> i64 { f(-7) }", -3),
+    ] {
+        for source in generic_variants(same_name) {
+            check_all(&source, expected);
+        }
+    }
+
+    let unresolved = "fn half<T>(a: T) -> T { a / 2 }\nfn main() -> i64 { let n: i64 = -7; let f = |x| half(n); f(0) }";
+    run(unresolved, -3, &[Interpreter], &[]);
+    run_expect(unresolved, Err("unknown fn 'half'"), &[Jit, Llvm], &[]);
+}
+
+#[test]
+fn generic_vector_return_requires_ownership_transfer() {
+    let borrowed = "fn id<T>(x: T) -> T { x }
+        fn main() -> u64 { let mut v = Vec.new(); v.push(7); let w = id(v); v.get(0) }";
+    run_expect(
+        borrowed,
+        Err("MVS_BORROW_ESCAPE_RETURN"),
+        &[Interpreter, Jit, Llvm],
+        &[],
+    );
+
+    let owned = "fn id<T>(take x: T) -> T { x }
+        fn main() -> u64 {
+            let mut s: u64 = 0;
+            for i in 0..1000 { let mut v = Vec.new(); v.push(i); let w = id(take v); s += w.get(0); }
+            s
+        }";
+    check_all(owned, 499500);
+}
+
+#[test]
+fn native_backends_reject_unbounded_generic_specialization() {
+    let source = "fn rec<T>(x: T, n: u64) -> u64 { if n == 0 { 1 } else { rec(taint(x), n - 1) } }
+        fn main() -> u64 { rec(7, 2) }";
+    run(source, 1, &[Interpreter], &[]);
+    run_expect(source, Err("unknown fn 'rec'"), &[Jit, Llvm], &[]);
+}
+
+#[test]
+fn generic_type_arguments_use_alias_targets() {
+    for (source, expected) in [
+        (
+            "enum Opt<T> { Some { v: T }, None }
+          type UserId = u64;
+          struct User { id: UserId }
+          fn some<T>(x: T) -> Opt<T> { Opt<T>.Some { v: x } }
+          fn find(u: User) -> Opt<u64> { some(u.id) }
+          fn main() -> u64 { match find(User { id: 7 }) { Opt<u64>.Some(s) => s.v, _ => 0 } }",
+            7,
+        ),
+        (
+            "struct Zz<T> { zz: T }
+          type UserId = u64;
+          fn f(b: Zz<UserId>) -> u64 { b.zz }
+          fn main() -> u64 { f(Zz<u64> { zz: 5 }) }",
+            5,
+        ),
+        (
+            "struct Zz<T> { zz: T }
+          type Small = u64 where self < 10;
+          struct User { id: Small }
+          fn add<T>(a: T, b: u64) -> T { a + b }
+          fn main() -> u64 { let u = User { id: 7 }; let r = add(u.id, 90); r }",
+            97,
+        ),
+    ] {
+        check_all(source, expected);
+    }
+}
+
+#[test]
+fn channel_receive_returns_a_struct_by_value() {
+    for mk in [
+        "fn mk(x: Q) -> Q { let v = Channel<Q>.new(); v.send(x); v.recv() }",
+        "fn mk(x: Q) -> Q { let v = Channel<Q>.new(); v.send(x); return v.recv(); }",
+        "fn mk<T>(x: T) -> T { let v = Channel<T>.new(); v.send(x); v.recv() }",
+    ] {
+        let source = format!(
+            "struct Q {{ b: i64, c: u64 }}\n{mk}\nfn main() -> i64 {{ let q = mk(Q {{ b: -4, c: 2 }}); q.b / 2 }}"
+        );
+        check_all(&source, -2);
+    }
+}
+
+#[test]
+fn generic_call_with_explicit_self_preserves_signed_result() {
+    let source = "struct P { a: i64 }
+        fn half<T>(a: T) -> T { a / 2 }
+        fn pick<T>(self: P, x: T) -> T { x }
+        fn main() -> i64 { let p = P { a: -7 }; let z = if false { 0 } else { p.a }; half(pick(p, z)) }";
+    check_all(source, -3);
 }
 
 fn assert_claim(items: &str, result: &str, body: &str, claim: &str, expected: VerifyStatus) {
@@ -457,7 +664,14 @@ fn smt_does_not_assume_signed_reads_are_nonnegative() {
             "E.read()",
         ),
     ] {
-        assert_claim(items, result, body, "r >= 0", VerifyStatus::ProofFailed);
+        assert_claim(items, result, body, "r >= 0", VerifyStatus::FallbackSim);
+    }
+    for source in [
+        "fn f(x: i64) -> i64 ensures |r| { r >= 0 } { x }",
+        "table T { v: i64 }
+         fn f(k: Key<T>) -> i64 uses { T } ensures |r| { r >= 0 } { T[k].v }",
+    ] {
+        assert_contract(source, VerifyStatus::ProofFailed);
     }
 }
 

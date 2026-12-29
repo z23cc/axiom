@@ -1,0 +1,452 @@
+//! Monomorphization of generic functions (`fn name<T>(...)`): every call gets a copy of the
+//! function for the types of its arguments, with zero boxing and no vtables.
+
+use crate::ast::*;
+use crate::opt::generic_types::subst_fn_types;
+use crate::verify::expr_ty::{hides_fn, vec_elem_ty, DeclaredTypes, VarTy};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone)]
+pub struct BoundCheckObligation {
+    pub caller_fn: String,
+    pub callee_fn: String,
+    pub type_param: String,
+    pub concrete_ty: TypeExpr,
+    pub required_trait: String,
+    pub span: Span,
+}
+
+/// The most generic types that the type arguments of one call can hold.
+const MAX_TYPE_NESTING: usize = 32;
+
+/// What to do with a call whose argument types do not decide the type arguments.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OnUnknownType {
+    /// Leave the call as it is. Its function is gone, so running or compiling it is an error,
+    /// while a guess would be a wrong result.
+    KeepCall,
+    /// Take `u64`, so that the checker reports what is wrong with the argument.
+    AssumeU64,
+}
+
+pub struct GenericFns {
+    pub instances: usize,
+    /// Trait bounds, to be checked after `impl<T>` blocks are instantiated.
+    pub bounds: Vec<BoundCheckObligation>,
+}
+
+pub fn monomorphize_generic_fns(m: &mut Module, on_unknown: OnUnknownType) -> GenericFns {
+    let mut templates = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    for item in &m.items {
+        if let Item::Fn(f) = item {
+            names.insert(f.name.clone());
+            if !f.type_params.is_empty() {
+                templates.insert(f.name.clone(), f.clone());
+            }
+        }
+    }
+    let mut mono = GenericMonomorphizer {
+        templates,
+        types: DeclaredTypes::default(),
+        on_unknown,
+        instances: BTreeMap::new(),
+        names,
+        generated: Vec::new(),
+        bounds: Vec::new(),
+        cur_caller: String::new(),
+    };
+    if !mono.templates.is_empty() {
+        mono.types = DeclaredTypes::of(m);
+        for item in &mut m.items {
+            mono.rewrite_item(item);
+        }
+        m.items
+            .retain(|it| !matches!(it, Item::Fn(f) if !f.type_params.is_empty()));
+    }
+    let instances = mono.generated.len();
+    m.items.extend(mono.generated.into_iter().map(Item::Fn));
+    GenericFns {
+        instances,
+        bounds: mono.bounds,
+    }
+}
+
+/// The variables in scope, with `None` for an unknown type.
+type Env = BTreeMap<String, Option<TypeExpr>>;
+
+fn lookup(env: &Env) -> impl Fn(&str) -> VarTy + '_ {
+    |name| env.get(name).cloned()
+}
+
+struct GenericMonomorphizer {
+    templates: BTreeMap<String, FnDef>,
+    types: DeclaredTypes,
+    on_unknown: OnUnknownType,
+    /// The names of the copies, by `name<type arguments>`.
+    instances: BTreeMap<String, String>,
+    names: BTreeSet<String>,
+    generated: Vec<FnDef>,
+    bounds: Vec<BoundCheckObligation>,
+    cur_caller: String,
+}
+
+impl GenericMonomorphizer {
+    fn rewrite_item(&mut self, item: &mut Item) {
+        match item {
+            Item::Fn(f) if f.type_params.is_empty() => {
+                self.cur_caller = f.name.clone();
+                self.rewrite_fn(f);
+            }
+            Item::Impl(im) if im.type_params.is_empty() => {
+                for f in &mut im.methods {
+                    self.cur_caller = format!("{}::{}", im.target_ty, f.name);
+                    self.rewrite_fn(f);
+                }
+            }
+            Item::Test(t) => {
+                self.cur_caller = format!("test::{}", t.name);
+                self.rewrite_block(&mut t.body, &mut Env::new());
+            }
+            Item::TypeAlias(a) => {
+                self.cur_caller = a.name.clone();
+                let env = Env::from([("self".into(), Some(a.base_ty.clone()))]);
+                self.rewrite_expr(&mut a.predicate, &env);
+            }
+            Item::Fn(_)
+            | Item::Impl(_)
+            | Item::Struct(_)
+            | Item::Table(_)
+            | Item::Typestate(_)
+            | Item::Effect(_)
+            | Item::ExternFn(_)
+            | Item::Trait(_) => {}
+        }
+    }
+
+    fn rewrite_fn(&mut self, f: &mut FnDef) {
+        let typed = |p: &Param| (p.name.clone(), Some(p.ty.clone()));
+        let mut env: Env = f.params.iter().map(typed).collect();
+        for e in f.requires.iter_mut().chain(&mut f.decreases) {
+            self.rewrite_expr(e, &env);
+        }
+        if !f.ensures.is_empty() {
+            let mut env = env.clone();
+            if let Some(result) = &f.ensures_bind {
+                env.insert(result.clone(), Some(f.ret_ty.clone()));
+            }
+            for e in &mut f.ensures {
+                self.rewrite_expr(e, &env);
+            }
+        }
+        self.rewrite_block(&mut f.body, &mut env);
+    }
+
+    fn rewrite_block(&mut self, blk: &mut Block, env: &mut Env) {
+        for stmt in &mut blk.stmts {
+            self.rewrite_stmt(stmt, env);
+        }
+        if let Some(tail) = &mut blk.tail {
+            self.rewrite_expr(tail, env);
+        }
+    }
+
+    fn rewrite_stmt(&mut self, stmt: &mut Stmt, env: &mut Env) {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                self.rewrite_expr(value, env);
+                let ty = ty
+                    .clone()
+                    .or_else(|| self.types.expr_ty(value, &lookup(env)));
+                env.insert(name.clone(), ty);
+            }
+            Stmt::Assign { target, value, .. } => {
+                match target {
+                    LValue::TableField { key: at, .. } | LValue::Index { index: at, .. } => {
+                        self.rewrite_expr(at, env);
+                    }
+                    LValue::Var(..) | LValue::Field { .. } => {}
+                }
+                self.rewrite_expr(value, env);
+            }
+            Stmt::Return { value: e, .. } | Stmt::Fail { message: e, .. } => {
+                if let Some(e) = e {
+                    self.rewrite_expr(e, env);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.rewrite_expr(cond, env);
+                self.rewrite_block(then_blk, &mut env.clone());
+                if let Some(eb) = else_blk {
+                    self.rewrite_block(eb, &mut env.clone());
+                }
+            }
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
+                self.rewrite_expr(cond, env);
+                for e in invariants.iter_mut().chain(decreases) {
+                    self.rewrite_expr(e, env);
+                }
+                self.rewrite_block(body, &mut env.clone());
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            }
+            | Stmt::ParFor {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                self.rewrite_expr(start, env);
+                self.rewrite_expr(end, env);
+                let mut env = env.clone();
+                env.insert(var.clone(), Some(TypeExpr::U64));
+                self.rewrite_block(body, &mut env);
+            }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                self.rewrite_expr(iter, env);
+                let elem = match self.types.expr_ty(iter, &lookup(env)) {
+                    Some(TypeExpr::Named(container)) => vec_elem_ty(&container),
+                    _ => None,
+                };
+                let mut env = env.clone();
+                env.insert(var.clone(), elem);
+                self.rewrite_block(body, &mut env);
+            }
+            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+                self.rewrite_block(body, &mut env.clone());
+            }
+            Stmt::ExprStmt { expr, .. } => self.rewrite_expr(expr, env),
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &mut Expr, env: &Env) {
+        match expr {
+            Expr::Call { callee, args, span } => {
+                for a in args.iter_mut() {
+                    self.rewrite_expr(&mut a.expr, env);
+                }
+                if let Some(instance) = self.instantiate(callee, args, env, *span) {
+                    *callee = instance;
+                }
+            }
+            Expr::MethodCall { args, .. } => {
+                for a in args {
+                    self.rewrite_expr(&mut a.expr, env);
+                }
+            }
+            Expr::Unary { expr: inner, .. }
+            | Expr::FieldAccess { expr: inner, .. }
+            | Expr::TableIndex { key: inner, .. }
+            | Expr::Declassify { expr: inner, .. }
+            | Expr::Sanitize { expr: inner, .. }
+            | Expr::Comptime { expr: inner, .. }
+            | Expr::Try { expr: inner, .. }
+            | Expr::Old(inner, _) => self.rewrite_expr(inner, env),
+            Expr::Binary { lhs, rhs, .. } => {
+                self.rewrite_expr(lhs, env);
+                self.rewrite_expr(rhs, env);
+            }
+            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.rewrite_expr(v, env);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.rewrite_expr(scrutinee, env);
+                for arm in arms {
+                    let bound = self
+                        .types
+                        .bound_ty(&arm.pattern, scrutinee, &lookup(env))
+                        .map(|(name, ty)| (name.to_string(), ty));
+                    let mut arm_env;
+                    let env = match bound {
+                        Some((name, ty)) => {
+                            arm_env = env.clone();
+                            arm_env.insert(name, ty);
+                            &arm_env
+                        }
+                        None => env,
+                    };
+                    if let Some(guard) = &mut arm.guard {
+                        self.rewrite_expr(guard, env);
+                    }
+                    self.rewrite_expr(&mut arm.body, env);
+                }
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                self.rewrite_expr(cond, env);
+                self.rewrite_block(then_blk, &mut env.clone());
+                self.rewrite_block(else_blk, &mut env.clone());
+            }
+            Expr::TierRpc { body, .. } => self.rewrite_block(body, &mut env.clone()),
+            Expr::Handle {
+                body, effect, arms, ..
+            } => {
+                self.rewrite_expr(body, env);
+                for arm in arms {
+                    let mut env = env.clone();
+                    let op = self.types.effect_op(effect, &arm.op_name);
+                    let params = op.into_iter().flat_map(|op| &op.params);
+                    for (name, p) in arm.params.iter().zip(params) {
+                        env.insert(name.clone(), Some(p.ty.clone()));
+                    }
+                    self.rewrite_expr(&mut arm.body, &env);
+                }
+            }
+            Expr::FormatStr { parts, .. } => {
+                for part in parts {
+                    if let FormatPart::Expr(e) = part {
+                        self.rewrite_expr(e, env);
+                    }
+                }
+            }
+            Expr::VecLit { elems, .. } => {
+                for e in elems {
+                    self.rewrite_expr(e, env);
+                }
+            }
+            // `defunctionalize_vec_closures` picks the types of the parameters later, so a
+            // generic call in the body has no argument types yet.
+            Expr::Closure { .. } => {}
+            Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..)
+            | Expr::UnitLit(_)
+            | Expr::Var(..)
+            | Expr::Hole { .. } => {}
+        }
+    }
+
+    /// The name of the copy of `callee` for these arguments, if `callee` is generic and the
+    /// arguments decide its types.
+    fn instantiate(
+        &mut self,
+        callee: &str,
+        args: &[CallArg],
+        env: &Env,
+        span: Span,
+    ) -> Option<String> {
+        let template = self.templates.get(callee)?;
+        if hides_fn(&lookup(env)(callee)) {
+            return None;
+        }
+        let params: Vec<_> = template.params.iter().map(|p| p.ty.clone()).collect();
+        let arg_tys: Vec<_> = args
+            .iter()
+            .map(|a| self.types.expr_ty(&a.expr, &lookup(env)))
+            .collect();
+        let known = self
+            .types
+            .type_args(&template.type_params, &params, &arg_tys);
+        let mut subst = match known {
+            Ok(subst) => subst,
+            Err(partial) if self.on_unknown == OnUnknownType::AssumeU64 => partial,
+            Err(_) => return None,
+        };
+        for (type_param, required_trait) in &template.type_bounds {
+            if let Some(concrete_ty) = subst.get(type_param) {
+                self.bounds.push(BoundCheckObligation {
+                    caller_fn: self.cur_caller.clone(),
+                    callee_fn: callee.to_string(),
+                    type_param: type_param.clone(),
+                    concrete_ty: concrete_ty.clone(),
+                    required_trait: required_trait.clone(),
+                    span,
+                });
+            }
+        }
+        for tp in &template.type_params {
+            subst.entry(tp.clone()).or_insert(TypeExpr::U64);
+        }
+
+        let type_args = |f: fn(&TypeExpr) -> String, sep| {
+            let args: Vec<_> = template
+                .type_params
+                .iter()
+                .map(|tp| f(&subst[tp]))
+                .collect();
+            args.join(sep)
+        };
+        let instance = format!("{callee}<{}>", type_args(TypeExpr::display, ","));
+        if let Some(name) = self.instances.get(&instance) {
+            return Some(name.clone());
+        }
+        // `fn f<T>(x: T) { f(Box<T> { v: x }) }` needs a copy for every depth.
+        if instance.matches('<').count() > MAX_TYPE_NESTING {
+            return None;
+        }
+        let mut name = format!("{callee}__{}", type_args(mangle_ty, "_"));
+        while !self.names.insert(name.clone()) {
+            name.push('_');
+        }
+        self.instances.insert(instance, name.clone());
+
+        let mut spec = template.clone();
+        spec.name = name.clone();
+        spec.type_params.clear();
+        spec.type_bounds.clear();
+        subst_fn_types(&mut spec, &subst);
+        self.types.record_fn(&spec);
+        let caller = std::mem::replace(&mut self.cur_caller, name.clone());
+        self.rewrite_fn(&mut spec);
+        self.cur_caller = caller;
+        self.generated.push(spec);
+        Some(name)
+    }
+}
+
+fn mangle_ty(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::U64
+        | TypeExpr::I64
+        | TypeExpr::F64
+        | TypeExpr::Bool
+        | TypeExpr::Str
+        | TypeExpr::Unit => ty.display(),
+        TypeExpr::Named(n) => {
+            let mut s = String::with_capacity(n.len());
+            for ch in n.chars() {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    s.push(ch);
+                } else if !s.ends_with('_') {
+                    s.push('_');
+                }
+            }
+            s.trim_end_matches('_').to_string()
+        }
+        TypeExpr::Key(t) => format!("Key_{t}"),
+        TypeExpr::Typestate(ts, v) => format!("{ts}_{v}"),
+        TypeExpr::Secret(_, inner) => format!("Secret_{}", mangle_ty(inner)),
+        TypeExpr::Tainted(inner) => format!("Tainted_{}", mangle_ty(inner)),
+        TypeExpr::Union(types) => types.iter().map(mangle_ty).collect::<Vec<_>>().join("_or_"),
+    }
+}

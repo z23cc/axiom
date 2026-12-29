@@ -74,7 +74,7 @@ impl Checker {
                 let owned = !(self.is_owned_heap_handle_ty(&final_ty)
                     && self.expr_may_borrow_handle(value, env));
                 let vi = self.new_var(final_ty, *mutable, linear, owned);
-                env.insert(name.clone(), vi);
+                self.bind(env, name, vi, f, *span);
             }
             Stmt::Assign {
                 target,
@@ -537,7 +537,10 @@ impl Checker {
                 self.sync_env_moved(env);
             }
             Stmt::ForIn {
-                var, iter, body, ..
+                var,
+                iter,
+                body,
+                span,
             } => {
                 let ity = self.check_expr(iter, f, active_tier, env, None, false);
                 let elem_ty = match ity {
@@ -565,7 +568,7 @@ impl Checker {
                 let before_loop_moved = self.moved_bindings.clone();
                 let mut body_env = env.clone();
                 let vi = self.new_var(elem_ty, false, false, true);
-                body_env.insert(var.clone(), vi);
+                self.bind(&mut body_env, var, vi, f, *span);
                 self.check_block(body, f, active_tier, &mut body_env, None);
                 let after_loop_moved = self.moved_bindings.clone();
                 self.check_loop_moves(body, f, env, &before_loop_moved, &after_loop_moved);
@@ -576,6 +579,7 @@ impl Checker {
                 start,
                 end,
                 body,
+                span,
                 ..
             } => {
                 let st = self.check_expr(start, f, active_tier, env, Some(&TypeExpr::U64), false);
@@ -592,7 +596,7 @@ impl Checker {
                 let before_loop_moved = self.moved_bindings.clone();
                 let mut body_env = env.clone();
                 let vi = self.new_var(TypeExpr::U64, false, false, true);
-                body_env.insert(var.clone(), vi);
+                self.bind(&mut body_env, var, vi, f, *span);
                 self.check_block(body, f, active_tier, &mut body_env, None);
                 let after_loop_moved = self.moved_bindings.clone();
                 self.check_loop_moves(body, f, env, &before_loop_moved, &after_loop_moved);
@@ -603,6 +607,7 @@ impl Checker {
                 start,
                 end,
                 body,
+                span,
                 ..
             } => {
                 let st = self.check_expr(start, f, active_tier, env, Some(&TypeExpr::U64), false);
@@ -623,7 +628,7 @@ impl Checker {
 
                 let mut body_env = env.clone();
                 let vi = self.new_var(TypeExpr::U64, false, false, true);
-                body_env.insert(var.clone(), vi);
+                self.bind(&mut body_env, var, vi, f, *span);
                 self.check_block(body, f, active_tier, &mut body_env, None);
             }
             Stmt::Parallel { body, span } => {

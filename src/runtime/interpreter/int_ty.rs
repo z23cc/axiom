@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
+use crate::verify::expr_ty::VarTy;
 
 type Env = BTreeMap<String, Value>;
 
@@ -118,97 +119,11 @@ pub(super) fn eval_bitwise(op: BinOp, l: &Value, r: &Value) -> Value {
     }
 }
 
-#[derive(Default)]
-pub(super) struct DeclaredTypes {
-    aliases: BTreeMap<String, TypeExpr>,
-    /// Structs, and tables (a table row reads as a struct named after the table).
-    fields: BTreeMap<String, Vec<FieldDef>>,
-    variants: BTreeMap<String, Vec<StateVariant>>,
-    effects: BTreeMap<String, Vec<EffectOpDef>>,
-    externs: BTreeMap<String, ExternFnDef>,
-}
-
-impl DeclaredTypes {
-    /// Records the definitions the interpreter does not execute itself.
-    pub(super) fn record(&mut self, item: Item) {
-        match item {
-            Item::Struct(s) => {
-                self.fields.insert(s.name, s.fields);
-            }
-            Item::Table(t) => {
-                self.fields.insert(t.name, t.fields);
-            }
-            Item::Typestate(t) => {
-                self.variants.insert(t.name, t.variants);
-            }
-            Item::TypeAlias(a) => {
-                self.aliases.insert(a.name, a.base_ty);
-            }
-            Item::Effect(e) => {
-                self.effects.insert(e.name, e.ops);
-            }
-            Item::ExternFn(f) => {
-                // A program may redeclare a stdlib symbol; the trusted declaration wins.
-                if !self.extern_fn(&f.name).is_some_and(|e| e.trusted_stdlib) {
-                    self.externs.insert(f.name.clone(), f);
-                }
-            }
-            Item::Fn(_) | Item::Test(_) | Item::Trait(_) | Item::Impl(_) => {}
-        }
-    }
-
-    pub(super) fn extern_fn(&self, name: &str) -> Option<&ExternFnDef> {
-        self.externs.get(name)
-    }
-
-    pub(super) fn effect_op(&self, effect: &str, op: &str) -> Option<&EffectOpDef> {
-        self.effects.get(effect)?.iter().find(|o| o.name == op)
-    }
-
-    pub(super) fn field(&self, owner: &str, field: &str) -> Option<&TypeExpr> {
-        field_ty(self.fields.get(owner)?, field)
-    }
-
-    pub(super) fn variant_field(
-        &self,
-        typestate: &str,
-        variant: &str,
-        field: &str,
-    ) -> Option<&TypeExpr> {
-        let variants = self.variants.get(typestate)?;
-        field_ty(&variants.iter().find(|v| v.name == variant)?.fields, field)
-    }
-
-    /// The representation type behind aliases and security wrappers.
-    fn resolve<'t>(&'t self, mut ty: &'t TypeExpr) -> &'t TypeExpr {
-        // Bounded, so an ill-formed alias cycle cannot hang the interpreter.
-        for _ in 0..=self.aliases.len() {
-            ty = match ty {
-                TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner,
-                TypeExpr::Named(n) => match self.aliases.get(n) {
-                    Some(target) => target,
-                    None => return ty,
-                },
-                _ => return ty,
-            };
-        }
-        ty
-    }
-
-    fn is_i64(&self, ty: &TypeExpr) -> bool {
-        self.resolve(ty) == &TypeExpr::I64
-    }
-
-    /// Element type of the container type `name`, if it is a map or a channel.
-    fn element_ty(&self, name: &str) -> Option<TypeExpr> {
-        parse_map_kv_tys(name)
-            .map(|(_, value)| value)
-            .or_else(|| parse_channel_elem_ty(name))
-    }
-}
-
-fn field_ty<'f>(fields: &'f [FieldDef], name: &str) -> Option<&'f TypeExpr> {
-    fields.iter().find(|f| f.name == name).map(|f| &f.ty)
+/// Element type of the container type `name`, if it is a map or a channel.
+fn element_ty(name: &str) -> Option<TypeExpr> {
+    parse_map_kv_tys(name)
+        .map(|(_, value)| value)
+        .or_else(|| parse_channel_elem_ty(name))
 }
 
 impl Interpreter<'_> {
@@ -219,8 +134,7 @@ impl Interpreter<'_> {
             (Value::I64(n), TypeExpr::U64) => Value::U64(n as u64),
             (v, TypeExpr::Named(name)) => {
                 if let Some(container) = v.container() {
-                    let elem = self.types.element_ty(name);
-                    if elem.is_some_and(|t| self.types.is_i64(&t)) {
+                    if element_ty(name).is_some_and(|t| self.types.is_i64(&t)) {
                         self.world.i64_containers.insert(container);
                     }
                 }
@@ -240,12 +154,7 @@ impl Interpreter<'_> {
     /// The value of an `if` that did not run `other`. Like the checker and the native
     /// backends, a join of `u64` and `i64` branches is `i64`, whichever one ran.
     pub(super) fn join_if(&self, taken: Value, other: &Block, env: &Env) -> Value {
-        let Value::U64(n) = taken else { return taken };
-        let ty = self.block_ty(other, env, &mut Locals::new());
-        if ty.is_some_and(|t| self.types.is_i64(&t)) {
-            return Value::I64(n as i64);
-        }
-        taken
+        self.join(taken, |vars| self.types.block_ty(other, vars), env)
     }
 
     /// `join_if` for a `match`.
@@ -256,237 +165,57 @@ impl Interpreter<'_> {
         arms: &[MatchArm],
         env: &Env,
     ) -> Value {
+        self.join(
+            taken,
+            |vars| self.types.match_ty(scrutinee, arms, vars),
+            env,
+        )
+    }
+
+    fn join(
+        &self,
+        taken: Value,
+        joined_ty: impl FnOnce(&dyn Fn(&str) -> VarTy) -> Option<TypeExpr>,
+        env: &Env,
+    ) -> Value {
         let Value::U64(n) = taken else { return taken };
-        let ty = self.arms_ty(scrutinee, arms, env, &mut Locals::new());
-        if ty.is_some_and(|t| self.types.is_i64(&t)) {
+        let joined_ty = joined_ty(&|name| env.get(name).map(|v| self.value_ty(v)));
+        if joined_ty.is_some_and(|t| self.types.is_i64(&t)) {
             return Value::I64(n as i64);
         }
         taken
     }
 
-    fn arms_ty<'e>(
-        &self,
-        scrutinee: &'e Expr,
-        arms: &'e [MatchArm],
-        env: &Env,
-        locals: &mut Locals<'e>,
-    ) -> Option<TypeExpr> {
-        arms.iter().fold(None, |acc, arm| {
-            if expr_always_terminates(&arm.body) {
-                return acc;
-            }
-            let outer = locals.len();
-            self.bind_pattern(&arm.pattern, scrutinee, env, locals);
-            let ty = self.expr_ty(&arm.body, env, locals);
-            locals.truncate(outer);
-            self.join_ty(acc, ty)
-        })
-    }
-
-    fn bind_pattern<'e>(
-        &self,
-        pattern: &'e Pattern,
-        scrutinee: &'e Expr,
-        env: &Env,
-        locals: &mut Locals<'e>,
-    ) {
-        match pattern {
-            Pattern::Bind(name) => {
-                let ty = self.expr_ty(scrutinee, env, locals);
-                locals.push((name, ty));
-            }
-            Pattern::Variant {
-                typestate,
-                variant,
-                bind: Some(name),
-            } => locals.push((
-                name,
-                Some(TypeExpr::Typestate(typestate.clone(), variant.clone())),
-            )),
-            _ => {}
-        }
-    }
-
-    fn block_ty<'e>(
-        &self,
-        block: &'e Block,
-        env: &Env,
-        locals: &mut Locals<'e>,
-    ) -> Option<TypeExpr> {
-        // A branch that leaves the function gives the join no value.
-        if block_always_terminates(block) {
-            return None;
-        }
-        let outer = locals.len();
-        for stmt in &block.stmts {
-            if let Stmt::Let {
-                name, ty, value, ..
-            } = stmt
-            {
-                let ty = ty.clone().or_else(|| self.expr_ty(value, env, locals));
-                locals.push((name, ty));
-            }
-        }
-        let ty = block
-            .tail
-            .as_deref()
-            .and_then(|tail| self.expr_ty(tail, env, locals));
-        locals.truncate(outer);
-        ty
-    }
-
-    /// Static type of an expression that is not going to run, as far as it can decide whether
-    /// a join is `i64`. `None` means "not an integer, or unknown".
-    fn expr_ty<'e>(&self, e: &'e Expr, env: &Env, locals: &mut Locals<'e>) -> Option<TypeExpr> {
-        match e {
-            Expr::IntLit(n, _) if *n < 0 => Some(TypeExpr::I64),
-            Expr::IntLit(..) => Some(TypeExpr::U64),
-            Expr::FloatLit(..) => Some(TypeExpr::F64),
-            Expr::Var(name, _) => self.var_ty(name, env, locals),
-            Expr::Old(inner, _)
-            | Expr::Declassify { expr: inner, .. }
-            | Expr::Sanitize { expr: inner, .. }
-            | Expr::Comptime { expr: inner, .. }
-            | Expr::Try { expr: inner, .. }
-            | Expr::Handle { body: inner, .. } => self.expr_ty(inner, env, locals),
-            Expr::Unary {
-                op: UnaryOp::Neg,
-                expr: inner,
-                ..
-            } => match self.expr_ty(inner, env, locals) {
-                Some(TypeExpr::F64) => Some(TypeExpr::F64),
-                _ => Some(TypeExpr::I64),
-            },
-            Expr::Binary {
-                op:
-                    BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge
-                    | BinOp::And
-                    | BinOp::Or,
-                ..
-            } => Some(TypeExpr::Bool),
-            Expr::Binary { lhs, rhs, .. } => {
-                let l = self.expr_ty(lhs, env, locals);
-                let r = self.expr_ty(rhs, env, locals);
-                self.join_ty(l, r)
-            }
-            Expr::FieldAccess {
-                expr: base, field, ..
-            } => {
-                let base = self.expr_ty(base, env, locals)?;
-                match self.types.resolve(&base) {
-                    TypeExpr::Named(owner) => self.types.field(owner, field),
-                    TypeExpr::Typestate(ts, variant) => {
-                        self.types.variant_field(ts, variant, field)
-                    }
-                    _ => None,
-                }
-                .cloned()
-            }
-            Expr::TableIndex { table, .. } => match self.var_ty(table, env, locals) {
-                Some(TypeExpr::Named(container)) => self.types.element_ty(&container),
-                _ => Some(TypeExpr::Named(table.clone())),
-            },
-            Expr::StructLit { name, .. } => Some(TypeExpr::Named(name.clone())),
-            Expr::Call { callee, args, .. } => match (callee.as_str(), args.as_slice()) {
-                ("secret" | "taint", [arg]) => self.expr_ty(&arg.expr, env, locals),
-                _ if may_be_closure(callee, env, locals) => None,
-                _ => self.callable_ret_ty(callee),
-            },
-            Expr::MethodCall {
-                receiver, method, ..
-            } => {
-                let owner = match self.var_ty(receiver, env, locals) {
-                    Some(ty) => match self.types.resolve(&ty) {
-                        TypeExpr::Named(n) | TypeExpr::Typestate(n, _) => n.clone(),
-                        _ => return None,
-                    },
-                    None => receiver.clone(),
-                };
-                if matches!(method.as_str(), "get" | "recv") {
-                    if let Some(elem) = self.types.element_ty(&owner) {
-                        return Some(elem);
-                    }
-                }
-                self.fns
-                    .get(&format!("{owner}__{method}"))
-                    .map(|f| f.ret_ty.clone())
-                    .or_else(|| Some(self.types.effect_op(&owner, method)?.ret_ty.clone()))
-            }
-            Expr::IfExpr {
-                then_blk, else_blk, ..
-            } => {
-                let t = self.block_ty(then_blk, env, locals);
-                let e = self.block_ty(else_blk, env, locals);
-                self.join_ty(t, e)
-            }
-            Expr::Match {
-                scrutinee, arms, ..
-            } => self.arms_ty(scrutinee, arms, env, locals),
-            _ => None,
-        }
-    }
-
-    fn join_ty(&self, a: Option<TypeExpr>, b: Option<TypeExpr>) -> Option<TypeExpr> {
-        match (a, b) {
-            (_, Some(b)) if self.types.is_i64(&b) => Some(TypeExpr::I64),
-            (Some(a), _) => Some(a),
-            (None, b) => b,
-        }
-    }
-
-    fn var_ty(&self, name: &str, env: &Env, locals: &Locals<'_>) -> Option<TypeExpr> {
-        if let Some((_, ty)) = locals.iter().rev().find(|(n, _)| *n == name) {
-            return ty.clone();
-        }
-        let elem = |c| {
+    /// The type of a variable that holds `v`, as far as the value shows it.
+    fn value_ty(&self, v: &Value) -> Option<TypeExpr> {
+        let int = |c| {
             if self.world.i64_containers.contains(&c) {
                 "i64"
             } else {
                 "u64"
             }
         };
-        Some(match env.get(name)? {
+        let named = |n: &str| TypeExpr::Named(n.into());
+        Some(match v {
             Value::I64(_) => TypeExpr::I64,
             Value::U64(_) => TypeExpr::U64,
             Value::F64(_) => TypeExpr::F64,
-            Value::Struct(n, _) => TypeExpr::Named(n.clone()),
+            Value::Bool(_) => TypeExpr::Bool,
+            Value::Str(_) => TypeExpr::Str,
+            Value::Unit => TypeExpr::Unit,
+            Value::Key(table, _) => TypeExpr::Key(table.clone()),
+            Value::Struct(n, _) => named(n),
             Value::Variant(ts, variant, _) => TypeExpr::Typestate(ts.clone(), variant.clone()),
-            Value::MapHandle(id) => {
-                TypeExpr::Named(format!("Map<u64,{}>", elem(Container::Map(*id))))
+            Value::VecHandle(_) => named("Vec"),
+            Value::VecF64Handle(_) => named("Vec<f64>"),
+            Value::VecStrHandle(_) => named("Vec<str>"),
+            Value::MapHandle(id) => named(&format!("Map<u64,{}>", int(Container::Map(*id)))),
+            Value::StrMapHandle(id) => named(&format!("Map<str,{}>", int(Container::StrMap(*id)))),
+            Value::ChanHandle(id) => named(&format!("Channel<{}>", int(Container::Chan(*id)))),
+            Value::TensorPtr(_) => named("Tensor"),
+            Value::VecStructHandle(_) | Value::FnRef(_) | Value::Ptr(_) | Value::ClosureVal(..) => {
+                return None
             }
-            Value::StrMapHandle(id) => {
-                TypeExpr::Named(format!("Map<str,{}>", elem(Container::StrMap(*id))))
-            }
-            Value::ChanHandle(id) => {
-                TypeExpr::Named(format!("Channel<{}>", elem(Container::Chan(*id))))
-            }
-            _ => return None,
         })
-    }
-
-    fn callable_ret_ty(&self, callee: &str) -> Option<TypeExpr> {
-        if let Some(f) = self.fns.get(callee) {
-            return Some(f.ret_ty.clone());
-        }
-        if let Some(f) = self.types.extern_fn(callee) {
-            return Some(f.ret_ty.clone());
-        }
-        matches!(callee, "abs" | "labs").then_some(TypeExpr::I64)
-    }
-}
-
-/// Bindings of the branch being typed, innermost last.
-type Locals<'e> = Vec<(&'e String, Option<TypeExpr>)>;
-
-/// A closure hides the function of the same name in a call. Any other variable does not.
-fn may_be_closure(name: &str, env: &Env, locals: &Locals<'_>) -> bool {
-    match locals.iter().rev().find(|(n, _)| *n == name) {
-        Some((_, ty)) => ty.is_none(),
-        None => matches!(env.get(name), Some(Value::ClosureVal(..))),
     }
 }

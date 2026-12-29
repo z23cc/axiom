@@ -1,7 +1,7 @@
 use crate::ast::*;
 use crate::check::{check_module, CheckResult};
 use crate::frontend::fn_key::{proof_keys, Digest};
-use crate::smt::{with_concrete_types, Definitions, FnVerification, VerifyStatus};
+use crate::smt::{spawn_prover, with_concrete_types, Definitions, FnVerification, VerifyStatus};
 use crate::util::sha256::to_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -202,28 +202,24 @@ impl IncrementalDb {
             } else {
                 let defs = Definitions::new(m);
                 let workers = crate::z3_pool::recommended_parallelism().min(misses.len());
-                if workers <= 1 {
-                    misses.iter().map(|x| defs.verify(fn_items[x.0])).collect()
-                } else {
-                    let (defs, fn_items) = (&defs, &fn_items);
-                    std::thread::scope(|s| {
-                        let handles: Vec<_> = misses
-                            .chunks(misses.len().div_ceil(workers))
-                            .map(|chunk| {
-                                s.spawn(move || {
-                                    chunk
-                                        .iter()
-                                        .map(|x| defs.verify(fn_items[x.0]))
-                                        .collect::<Vec<_>>()
-                                })
+                let (defs, fn_items) = (&defs, &fn_items);
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = misses
+                        .chunks(misses.len().div_ceil(workers))
+                        .map(|chunk| {
+                            spawn_prover(s, move || {
+                                chunk
+                                    .iter()
+                                    .map(|x| defs.verify(fn_items[x.0]))
+                                    .collect::<Vec<_>>()
                             })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .flat_map(|h| h.join().expect("incremental verification worker failed"))
-                            .collect()
-                    })
-                }
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().expect("incremental verification worker failed"))
+                        .collect()
+                })
             };
 
             for ((idx, name, fh, sh), v) in misses.into_iter().zip(verified) {
