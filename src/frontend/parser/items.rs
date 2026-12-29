@@ -16,7 +16,16 @@ impl Parser {
 
         let mut imports = Vec::new();
         while self.eat(&TokenKind::Import) {
-            let (imp, _) = self.expect_ident("imported module name")?;
+            let (mut imp, _) = self.expect_ident("imported module name")?;
+            while self.eat(&TokenKind::ColonColon) {
+                let (seg, _) = self.expect_ident("imported submodule name")?;
+                imp = format!("{imp}::{seg}");
+            }
+            if matches!(self.peek().kind, TokenKind::Ident(ref kw) if kw == "as") {
+                self.bump();
+                let (alias, _) = self.expect_ident("import alias")?;
+                imp = format!("{imp} as {alias}");
+            }
             let _ = self.eat(&TokenKind::Semi);
             imports.push(imp);
         }

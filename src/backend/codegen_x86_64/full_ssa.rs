@@ -34,7 +34,12 @@ impl X86Emitter {
             .configure_function_pins(ssa, &layout.val_words, max_pins);
         let hits_before = self.reg_cache.hits;
 
-        // Store flattened parameter registers (RDI, RSI, RDX, RCX, R8, R9) into parameter slots
+        // Save hidden `sret` pointer (R10) BEFORE `param_store_start` so TCO preserves it.
+        if let Some(sret_off) = layout.sret_ptr_off {
+            self.emit_store_rbp_neg_r10(sret_off);
+        }
+
+        // Store flattened parameter registers (RDI..R9) + caller stack overflow words `[RBP + 16 + j*8]`
         let param_store_start = self.code.len();
         self.reg_cache.clear();
         let mut arg_idx = 0usize;
@@ -45,27 +50,28 @@ impl X86Emitter {
             } else {
                 self.ssa_type_word_width(pty)
             };
-            if arg_idx + w > 6 {
-                return Err(format!(
-                    "`x86_64-fast` supports up to 6 flattened parameter registers (`{}`)",
-                    ssa.name
-                ));
-            }
             if w > 0 {
                 let base = layout.val_offs[pid];
                 for k in 0..w {
-                    if w == 1 && k == 0 {
-                        if let Some(preg) = self.reg_cache.pin_on_def(*pid) {
-                            self.emit_mov_rr(preg, X86_ARG_REGS[arg_idx]);
-                            arg_idx += 1;
-                            continue;
+                    if arg_idx < 6 {
+                        if w == 1 && k == 0 {
+                            if let Some(preg) = self.reg_cache.pin_on_def(*pid) {
+                                self.emit_mov_rr(preg, X86_ARG_REGS[arg_idx]);
+                                arg_idx += 1;
+                                continue;
+                            }
                         }
+                        self.emit_store_rbp_neg_argreg(base - k * 8, arg_idx);
+                    } else {
+                        let stack_word = arg_idx - 6;
+                        self.emit_load_rbp_pos_rax(16 + stack_word * 8);
+                        self.emit_store_val_word_rax(&layout, *pid, k);
                     }
-                    self.emit_store_rbp_neg_argreg(base - k * 8, arg_idx);
                     arg_idx += 1;
                 }
             }
         }
+        let total_param_words = arg_idx;
 
         // @memo L1 direct-mapped cache lookup
         if let (Some(table_ptr), Some(key_off)) = (memo_ptr, layout.memo_key_off) {
@@ -134,24 +140,25 @@ impl X86Emitter {
             }
 
             // Detect direct self-recursive tail call (TCO)
-            let tco_call_args: Option<Vec<(ParamMode, ValueId)>> = if memo_ptr.is_none() {
-                if let Terminator::Return(Some(rv)) = bb.term {
-                    bb.insts.last().and_then(|last| match &last.op {
-                        SsaOp::Call { callee, args, .. }
-                            if last.id == rv
-                                && callee == &ssa.name
-                                && args.iter().all(|(m, _)| *m != ParamMode::Mut) =>
-                        {
-                            Some(args.clone())
-                        }
-                        _ => None,
-                    })
+            let tco_call_args: Option<Vec<(ParamMode, ValueId)>> =
+                if memo_ptr.is_none() && total_param_words <= 6 {
+                    if let Terminator::Return(Some(rv)) = bb.term {
+                        bb.insts.last().and_then(|last| match &last.op {
+                            SsaOp::Call { callee, args, .. }
+                                if last.id == rv
+                                    && callee == &ssa.name
+                                    && args.iter().all(|(m, _)| *m != ParamMode::Mut) =>
+                            {
+                                Some(args.clone())
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
             // Detect fused integer `Cmp + Branch` (eliminates SETcc + stack store + TEST/JE!)
             let fused_cmp: Option<(BinOp, ValueId, ValueId, bool)> = if tco_call_args.is_none() {
@@ -361,12 +368,19 @@ impl X86Emitter {
                 if let Some(rv) = val {
                     let w = self.ssa_type_word_width(&ssa.ret_ty);
                     if w > 4 {
-                        return Err(format!(
-                            "`x86_64-fast` supports returning up to 4 flattened fields (`{}` needs {})",
-                            ssa.name, w
-                        ));
-                    }
-                    if w == 0 {
+                        let Some(sret_off) = layout.sret_ptr_off else {
+                            return Err(format!(
+                                "`x86_64-fast` `main` cannot return >4 flattened fields (`{}` needs {})",
+                                ssa.name, w
+                            ));
+                        };
+                        self.emit_load_rbp_neg_r10(sret_off);
+                        for k in 0..w {
+                            self.emit_load_val_word_rax(layout, rv, k);
+                            self.emit_store_r10_word_rax(k);
+                        }
+                        self.emit_mov_rr(0, 10); // MOV RAX, R10
+                    } else if w == 0 {
                         self.emit_imm64_rax(0);
                     } else {
                         for k in 0..w {

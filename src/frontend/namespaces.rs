@@ -15,6 +15,14 @@ pub fn merge_namespaced_modules(
     entry: &str,
     files: &BTreeMap<String, (PathBuf, String, Module)>,
 ) -> Module {
+    merge_namespaced_modules_with_aliases(entry, files, &BTreeMap::new())
+}
+
+pub fn merge_namespaced_modules_with_aliases(
+    entry: &str,
+    files: &BTreeMap<String, (PathBuf, String, Module)>,
+    import_aliases: &BTreeMap<(String, String), String>,
+) -> Module {
     // 1. Collect symbol definitions per module and detect cross-module collisions.
     let mut mod_defs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut def_count: BTreeMap<String, usize> = BTreeMap::new();
@@ -93,17 +101,34 @@ pub fn merge_namespaced_modules(
     for mname in ordered_mods {
         let (_, _, orig_mod) = &files[mname];
         let local_defs = mod_defs.get(mname).cloned().unwrap_or_default();
+        // Expand per-caller alias map (`m::sym` or `pkg::sub::sym` -> target module's canonical sym)
+        let mut caller_qual_map = global_qual_map.clone();
+        let mut caller_alias_targets: BTreeMap<String, String> = BTreeMap::new();
+        for ((caller, alias_key), target_mod) in import_aliases {
+            if caller == mname {
+                caller_alias_targets.insert(alias_key.clone(), target_mod.clone());
+                if let Some(target_syms) = mod_defs.get(target_mod) {
+                    for sym in target_syms {
+                        if let Some(canon) = global_qual_map.get(&(target_mod.clone(), sym.clone()))
+                        {
+                            caller_qual_map.insert((alias_key.clone(), sym.clone()), canon.clone());
+                        }
+                    }
+                }
+            }
+        }
         check_module_visibility(
             mname,
             &orig_mod.items,
             &local_defs,
             &mod_private,
             &sym_owner,
+            &caller_alias_targets,
             &mut visibility_violations,
         );
         let mut cloned = orig_mod.clone();
         let local_map = per_mod_local_map.get(mname).cloned().unwrap_or_default();
-        rewrite_module_items(&mut cloned.items, &local_map, &global_qual_map);
+        rewrite_module_items(&mut cloned.items, &local_map, &caller_qual_map);
         for it in cloned.items {
             let iname = crate::frontend::workspace::item_name(&it);
             if seen_names.insert(iname) {
@@ -128,11 +153,16 @@ fn check_module_visibility(
     local_defs: &BTreeSet<String>,
     mod_private: &BTreeMap<String, BTreeSet<String>>,
     sym_owner: &BTreeMap<String, String>,
+    alias_targets: &BTreeMap<String, String>,
     out: &mut Vec<VisibilityViolation>,
 ) {
     let check_ref = |raw: &str, span: Span, out: &mut Vec<VisibilityViolation>| {
         let base = raw.split('<').next().unwrap_or(raw);
-        if let Some((tmod, sym)) = base.split_once("::") {
+        if let Some((raw_tmod, sym)) = base.rsplit_once("::") {
+            let tmod = alias_targets
+                .get(raw_tmod)
+                .map(String::as_str)
+                .unwrap_or(raw_tmod);
             if tmod != caller_mod && mod_private.get(tmod).is_some_and(|ps| ps.contains(sym)) {
                 out.push(VisibilityViolation {
                     caller_module: caller_mod.to_string(),
@@ -368,7 +398,7 @@ fn resolve_plain_name(
     qual_map: &BTreeMap<(String, String), String>,
     shadowed: &BTreeSet<String>,
 ) -> String {
-    if let Some((m, s)) = raw.split_once("::") {
+    if let Some((m, s)) = raw.rsplit_once("::") {
         if let Some(mapped) = qual_map.get(&(m.to_string(), s.to_string())) {
             return mapped.clone();
         }

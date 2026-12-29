@@ -318,8 +318,8 @@ pub(crate) fn expr_always_terminates(e: &Expr) -> bool {
     }
 }
 
-pub(crate) fn block_always_terminates(b: &Block) -> bool {
-    for s in &b.stmts {
+pub(crate) fn stmts_always_terminate(stmts: &[Stmt]) -> bool {
+    for s in stmts {
         match s {
             Stmt::Return { .. } | Stmt::Fail { .. } => return true,
             Stmt::If {
@@ -333,7 +333,11 @@ pub(crate) fn block_always_terminates(b: &Block) -> bool {
             _ => {}
         }
     }
-    b.tail.as_deref().is_some_and(expr_always_terminates)
+    false
+}
+
+pub(crate) fn block_always_terminates(b: &Block) -> bool {
+    stmts_always_terminate(&b.stmts) || b.tail.as_deref().is_some_and(expr_always_terminates)
 }
 
 impl Block {

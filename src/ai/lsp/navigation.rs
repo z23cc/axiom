@@ -323,7 +323,9 @@ pub(super) fn collect_workspace_docs(
     if let Some(path) = file_uri_to_path(uri) {
         if let Some(dir) = path.parent() {
             for imp in &m.imports {
-                let candidate = dir.join(format!("{imp}.ax"));
+                let (imp_path, _) = crate::frontend::workspace::parse_import_spec(imp);
+                let candidate =
+                    dir.join(crate::frontend::workspace::import_path_to_rel_ax(imp_path));
                 if candidate.is_file() {
                     let c_uri = path_to_file_uri(&candidate);
                     if c_uri != uri && !out.contains_key(&c_uri) {

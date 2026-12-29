@@ -1122,3 +1122,262 @@ fn main() -> u64 {
     assert!(String::from_utf8_lossy(&out.stdout).contains(&exp_line));
     let _ = std::fs::remove_file(&built.bin_path);
 }
+
+#[test]
+fn direction_a4_stdlib_option_result_try_propagation_smt_and_zero_leak_backends() {
+    // 1. Standard library Option<T> / Result<T, E> (zero user enum defs!) + chained `?` +
+    //    expression-level `?` + 0-leak deterministic MVS drop on early `?` return (verified via
+    //    `Mem.live_allocs()` & `Mem.freed_allocs()`) + large >4-word `sret` struct carrying an
+    //    owned `Vec` alongside 11-word overflow args!
+    let src = r#"module direction_a4_e2e
+
+struct BigPack {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    buf: Vec,
+}
+
+fn make_big(seed: u64) -> BigPack {
+    let mut v = Vec.new();
+    v.push(seed);
+    v.push(seed + 1);
+    BigPack { a: seed, b: seed + 2, c: seed + 3, d: seed + 4, e: seed + 5, buf: v }
+}
+
+fn consume_big_and_many(p: BigPack, x1: u64, x2: u64, x3: u64, x4: u64, x5: u64) -> u64 {
+    p.a + p.b + p.c + p.d + p.e + p.buf.get(0) + p.buf.get(1) + x1 + x2 + x3 + x4 + x5
+}
+
+fn safe_div_opt(a: u64, b: u64) -> Option<u64> {
+    if b == 0 {
+        return Option<u64>.None;
+    }
+    Option<u64>.Some { value: a / b }
+}
+
+fn safe_div_res(a: u64, b: u64) -> Result<u64, u64> {
+    if b == 0 {
+        return Result<u64, u64>.Err { error: 400 };
+    }
+    Result<u64, u64>.Ok { value: a / b }
+}
+
+// Formal Z3 SMT proof THROUGH `Option<u64>?` and `Result<u64, u64>?`!
+fn verified_opt_chain(a: u64) -> Option<u64>
+    requires { a <= 1000 }
+    ensures |r| {
+        match r {
+            Option<u64>.Some(s) => s.value == a / 2 + 1,
+            Option<u64>.None => false,
+        }
+    }
+{
+    let q: u64 = safe_div_opt(a, 2)?;
+    Option<u64>.Some { value: q + 1 }
+}
+
+fn verified_res_chain(a: u64, d: u64) -> Result<u64, u64>
+    requires { a <= 1000 }
+    ensures |r| {
+        match r {
+            Result<u64, u64>.Ok(v) => d > 0 && v.value == a / d + 1,
+            Result<u64, u64>.Err(e) => d == 0 && e.error == 400,
+        }
+    }
+{
+    let q: u64 = safe_div_res(a, d)?;
+    Result<u64, u64>.Ok { value: q + 1 }
+}
+
+// Early `?` return with owned `Vec` + `JsonDoc` in scope — MUST drop cleanly with 0 leaks!
+fn try_with_owned_cleanup(a: u64, d: u64) -> Result<u64, u64> {
+    let mut tmp = Vec.new();
+    tmp.push(a);
+    let doc = Json.parse("{}");
+    let q: u64 = safe_div_res(a, d)?;
+    let extra: u64 = safe_div_res(q + 10, 2)?;
+    let doc_ok: bool = doc.is_valid();
+    let bonus: u64 = if doc_ok { 0 } else { 1 };
+    Result<u64, u64>.Ok { value: tmp.get(0) + extra + bonus }
+}
+
+// Cross-type `?` propagation (`Option<u64>?` inside `-> Option<bool>`, and expression-level `?`)
+fn sum_two_opts(a: u64, b: u64, c: u64, d: u64) -> Option<u64> {
+    Option<u64>.Some { value: safe_div_opt(a, b)? + safe_div_opt(c, d)? }
+}
+
+fn opt_is_even(a: u64, b: u64) -> Option<bool> {
+    let q: u64 = safe_div_opt(a, b)?;
+    Option<bool>.Some { value: (q % 2) == 0 }
+}
+
+fn run_owned_work() -> u64 {
+    let r_ok: Result<u64, u64> = try_with_owned_cleanup(10, 2);  // Ok(17)
+    let r_err: Result<u64, u64> = try_with_owned_cleanup(10, 0); // Err(400) — early `?` drop!
+    let bp: BigPack = make_big(10);
+    let big_sum: u64 = consume_big_and_many(bp, 1, 2, 3, 4, 5);  // 100
+    let r_ok_v: u64 = r_ok.unwrap_or(0);
+    let r_err_v: u64 = match r_err {
+        Result<u64, u64>.Ok(_) => 0,
+        Result<u64, u64>.Err(e) => e.error,
+    };
+    let flags: u64 = if r_ok.is_ok() && r_err.is_err() { 1000 } else { 0 };
+    r_ok_v + r_err_v + big_sum + flags
+}
+
+fn main() -> u64 {
+    let o1: Option<u64> = sum_two_opts(20, 4, 30, 5); // Some(5 + 6 = 11)
+    let o2: Option<u64> = sum_two_opts(20, 0, 30, 5); // None
+    let o3: Option<bool> = opt_is_even(12, 3);        // Some(true)
+    let o4: Option<bool> = opt_is_even(12, 0);        // None
+
+    let init_live: u64 = Mem.live_allocs();
+    let work: u64 = run_owned_work();
+    let leaked: u64 = Mem.live_allocs() - init_live;
+    let zero_leak_bonus: u64 = if leaked == 0 { 1000 } else { 0 };
+
+    let v1: u64 = o1.unwrap_or(999);
+    let v2: u64 = o2.unwrap_or(50);
+    let b_score: u64 = if o1.is_some() && o2.is_none() && o3.unwrap_or(false) && o4.is_none() {
+        100
+    } else {
+        0
+    };
+    v1 + v2 + b_score + work + zero_leak_bonus
+}
+"#;
+    let m = parse_module(src).expect("parse direction_a4_e2e");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "direction_a4_e2e check failed: {:?}",
+        chk.diagnostics
+    );
+
+    // 2. Verify Tier 1 Z3 SMT mathematically proves BOTH `verified_opt_chain` and `verified_res_chain`!
+    let smt_res = axiom::smt::verify_module(&m);
+    for fname in ["verified_opt_chain", "verified_res_chain"] {
+        let fv = smt_res
+            .iter()
+            .find(|v| v.fn_name == fname)
+            .unwrap_or_else(|| panic!("missing SMT result for {fname}"));
+        assert_eq!(
+            fv.status,
+            axiom::smt::VerifyStatus::Proven,
+            "expected Z3 Proven for {fname}, got {:?}",
+            fv
+        );
+    }
+
+    // Expected: 11 + 50 + 100 + (17 + 400 + 100 + 1000) + 1000 = 2678
+    let expected: u64 = 11 + 50 + 100 + 1517 + 1000;
+
+    // 3. Interpreter
+    let mut interp = Interpreter::new(&m, 42);
+    let got_interp = interp
+        .call_fn("main", &mut [])
+        .expect("interp a4")
+        .as_i128()
+        .unwrap() as u64;
+    assert_eq!(got_interp, expected);
+
+    // 4. ARM64 Native JIT (Option/Result `?` + 0-leak JsonDoc/Vec drop + >4-word sret + >8-word args!)
+    let jit = jit_run_native(&m).expect("jit a4");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
+
+    // 5. x86_64 Native JIT codegen succeeds cleanly
+    let _x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit compile a4");
+
+    // 6. LLVM Native executable matches identically with 0 leaks!
+    let out_bin = std::env::temp_dir().join("axiom_a4_e2e_llvm");
+    let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm a4");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("exec llvm a4");
+    assert!(out.status.success());
+    let exp_line = format!("[Axiom Native] {}", expected);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&exp_line),
+        "expected {exp_line} in LLVM stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = std::fs::remove_file(&built.bin_path);
+
+    // 7. Custom `impl Drop` side-effect count on early `?` return (Interpreter + LLVM Native)
+    let drop_guard_src = r#"module a4_drop_guard
+struct Guard { id: u64 }
+impl Drop for Guard {
+    fn drop(self) -> unit uses { Out } { Out.str("D"); }
+}
+fn maybe(d: u64) -> Result<u64, u64> {
+    if d == 0 { return Result<u64, u64>.Err { error: 1 }; }
+    Result<u64, u64>.Ok { value: 42 / d }
+}
+fn step(d: u64) -> Result<u64, u64> uses { Out } {
+    let g: Guard = Guard { id: d };
+    let v: u64 = maybe(d)?;
+    Result<u64, u64>.Ok { value: v + g.id }
+}
+fn main() -> u64 uses { Out } {
+    Out.reset();
+    let _a = step(2);
+    let _b = step(0);
+    Out.len()
+}
+"#;
+    let gm = parse_module(drop_guard_src).expect("parse drop_guard_src");
+    assert!(!axiom::check::check_module(&gm).has_errors());
+    let mut gi = Interpreter::new(&gm, 1);
+    assert_eq!(
+        gi.call_fn("main", &mut [])
+            .expect("interp guard")
+            .as_i128()
+            .unwrap(),
+        2
+    );
+    let gbin = std::env::temp_dir().join("axiom_a4_guard_llvm");
+    let gbuilt = compile_to_native(&gm, &BTreeSet::new(), &gbin, false).expect("llvm guard");
+    let gout = Command::new(&gbuilt.bin_path).output().expect("exec guard");
+    assert!(gout.status.success());
+    assert!(String::from_utf8_lossy(&gout.stdout).contains("[Axiom Native] 2"));
+    let _ = std::fs::remove_file(&gbuilt.bin_path);
+
+    // 8. Tier 0 `TRY_RETURN_MISMATCH` negative checks!
+    let bad_cases = [
+        // Option? inside non-Option fn
+        r#"module bad_try1
+fn f(x: Option<u64>) -> u64 {
+    let v: u64 = x?;
+    v
+}
+"#,
+        // Result<u64, str>? inside -> Result<u64, u64>
+        r#"module bad_try2
+fn f(x: Result<u64, str>) -> Result<u64, u64> {
+    let v: u64 = x?;
+    Result<u64, u64>.Ok { value: v }
+}
+"#,
+        // Option<u64>? inside -> Result<u64, u64>
+        r#"module bad_try3
+fn f(x: Option<u64>) -> Result<u64, u64> {
+    let v: u64 = x?;
+    Result<u64, u64>.Ok { value: v }
+}
+"#,
+    ];
+    for (idx, bad) in bad_cases.iter().enumerate() {
+        let bm = parse_module(bad).expect("parse bad try");
+        let bchk = axiom::check::check_module(&bm);
+        assert!(
+            bchk.diagnostics
+                .iter()
+                .any(|d| d.code == "TRY_RETURN_MISMATCH"),
+            "case #{idx} expected TRY_RETURN_MISMATCH, got: {:?}",
+            bchk.diagnostics
+        );
+    }
+}

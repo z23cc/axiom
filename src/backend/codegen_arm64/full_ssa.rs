@@ -47,11 +47,16 @@ impl Arm64Emitter {
             .configure_function_pins(ssa, &layout.val_words, max_pins);
         let hits_before = self.reg_cache.hits;
 
-        // Store flattened parameter registers X0..X7 into parameter value slots
-        // (TCO tail-recursive jumps branch directly back here with fresh X0..X7!)
+        // Save AAPCS64 indirect result pointer (X8) BEFORE `param_store_start` so TCO preserves it.
+        if let Some(sret_off) = layout.sret_ptr_off {
+            self.emit_store_fp_neg(8, sret_off);
+        }
+
+        // Store flattened parameter registers X0..X7 (and caller stack overflow words `[FP + 16 + j*8]`)
+        // into parameter value slots (TCO tail-recursive jumps branch directly back here with fresh X0..X7!).
         let param_store_start = self.words.len();
         self.reg_cache.clear();
-        let mut arg_reg = 0u32;
+        let mut arg_reg = 0usize;
         for (idx, (_, pty, pid)) in ssa.params.iter().enumerate() {
             let is_mut = ssa.param_modes.get(idx) == Some(&ParamMode::Mut);
             let w = if is_mut {
@@ -59,17 +64,18 @@ impl Arm64Emitter {
             } else {
                 self.ssa_type_word_width(pty)
             };
-            if arg_reg as usize + w > 8 {
-                return Err(format!(
-                    "`--fast` ARM64 backend supports up to 8 flattened parameter registers (`{}`)",
-                    ssa.name
-                ));
-            }
             for k in 0..w {
-                self.emit_store_val_word(&layout, *pid, k, arg_reg);
+                if arg_reg < 8 {
+                    self.emit_store_val_word(&layout, *pid, k, arg_reg as u32);
+                } else {
+                    let stack_word = arg_reg - 8;
+                    self.emit_ldr_base_word(9, 29, 2 + stack_word); // LDR X9, [FP, #(16 + stack_word*8)]
+                    self.emit_store_val_word(&layout, *pid, k, 9);
+                }
                 arg_reg += 1;
             }
         }
+        let total_param_words = arg_reg;
 
         // @memo L1 lookup right after saving param 0
         if let (Some(midx), Some(key_off)) = (memo_idx, layout.memo_key_off) {
@@ -135,24 +141,25 @@ impl Arm64Emitter {
 
             // Detect direct self-recursive tail call (TCO):
             //   `%rv = Call(self, args)` immediately followed by `Return(Some(%rv))`
-            let tco_call_args: Option<Vec<(ParamMode, ValueId)>> = if memo_idx.is_none() {
-                if let Terminator::Return(Some(rv)) = bb.term {
-                    bb.insts.last().and_then(|last| match &last.op {
-                        SsaOp::Call { callee, args, .. }
-                            if last.id == rv
-                                && callee == &ssa.name
-                                && args.iter().all(|(m, _)| *m != ParamMode::Mut) =>
-                        {
-                            Some(args.clone())
-                        }
-                        _ => None,
-                    })
+            let tco_call_args: Option<Vec<(ParamMode, ValueId)>> =
+                if memo_idx.is_none() && total_param_words <= 8 {
+                    if let Terminator::Return(Some(rv)) = bb.term {
+                        bb.insts.last().and_then(|last| match &last.op {
+                            SsaOp::Call { callee, args, .. }
+                                if last.id == rv
+                                    && callee == &ssa.name
+                                    && args.iter().all(|(m, _)| *m != ParamMode::Mut) =>
+                            {
+                                Some(args.clone())
+                            }
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
             // Detect fused integer `Cmp + Branch` (eliminates CSET + stack store + CBZ!)
             let fused_cmp: Option<(BinOp, ValueId, ValueId, bool)> = if tco_call_args.is_none() {
@@ -371,12 +378,19 @@ impl Arm64Emitter {
                 if let Some(rv) = val {
                     let w = self.ssa_type_word_width(&ssa.ret_ty);
                     if w > 4 {
-                        return Err(format!(
-                            "`--fast` ARM64 backend supports returning up to 4 flattened fields (`{}` needs {})",
-                            ssa.name, w
-                        ));
-                    }
-                    if w == 0 {
+                        let Some(sret_off) = layout.sret_ptr_off else {
+                            return Err(format!(
+                                "`--fast` ARM64 `main` cannot return >4 flattened fields (`{}` needs {})",
+                                ssa.name, w
+                            ));
+                        };
+                        self.emit_load_fp_neg(9, sret_off); // X9 = caller sret buffer
+                        for k in 0..w {
+                            self.emit_load_val_word(layout, rv, k, 0);
+                            self.emit_str_base_word(0, 9, k);
+                        }
+                        self.emit(enc_mov_reg(0, 9));
+                    } else if w == 0 {
                         self.emit_imm64(0);
                     } else {
                         for k in 0..w {

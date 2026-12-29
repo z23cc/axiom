@@ -12,6 +12,7 @@ pub(super) struct X86FullSsaLayout {
     pub(super) const_strs: HashMap<ValueId, String>,
     pub(super) const_ints: HashMap<ValueId, i128>,
     pub(super) memo_key_off: Option<usize>,
+    pub(super) sret_ptr_off: Option<usize>,
     pub(super) simd_scratch_off: Option<usize>,
     pub(super) frame_bytes: usize,
 }
@@ -52,6 +53,12 @@ impl X86Emitter {
         let mut frame_bytes = 40usize; // RBX, R12..R15 saved at [RBP - 8..-40]
 
         let memo_key_off = if has_memo {
+            frame_bytes += 8;
+            Some(frame_bytes)
+        } else {
+            None
+        };
+        let sret_ptr_off = if ssa.name != "main" && self.ssa_type_word_width(&ssa.ret_ty) > 4 {
             frame_bytes += 8;
             Some(frame_bytes)
         } else {
@@ -130,9 +137,41 @@ impl X86Emitter {
             const_strs,
             const_ints,
             memo_key_off,
+            sret_ptr_off,
             simd_scratch_off,
             frame_bytes,
         }
+    }
+
+    /// Save/load/LEA `R10` (internal hidden `sret` pointer) and stack-overflow arg helpers.
+    pub(super) fn emit_store_rbp_neg_r10(&mut self, neg_off: usize) {
+        self.emit_rbp_disp(0x4c, 0x89, 0x95, neg_off); // MOV [RBP - off], R10
+    }
+
+    pub(super) fn emit_load_rbp_neg_r10(&mut self, neg_off: usize) {
+        self.emit_rbp_disp(0x4c, 0x8b, 0x95, neg_off); // MOV R10, [RBP - off]
+    }
+
+    pub(super) fn emit_lea_rbp_neg_r10(&mut self, neg_off: usize) {
+        self.emit_rbp_disp(0x4c, 0x8d, 0x95, neg_off); // LEA R10, [RBP - off]
+    }
+
+    pub(super) fn emit_store_r10_word_rax(&mut self, word_idx: usize) {
+        // MOV [R10 + disp32], RAX (REX.W|B=0x49, op=0x89, ModRM=0x82)
+        self.emit(&[0x49, 0x89, 0x82]);
+        self.emit_i32((word_idx * 8) as i32);
+    }
+
+    pub(super) fn emit_store_rsp_word_rax(&mut self, word_idx: usize) {
+        // MOV [RSP + disp32], RAX (REX.W=0x48, op=0x89, ModRM=0x84, SIB=0x24)
+        self.emit(&[0x48, 0x89, 0x84, 0x24]);
+        self.emit_i32((word_idx * 8) as i32);
+    }
+
+    pub(super) fn emit_load_rbp_pos_rax(&mut self, pos_off: usize) {
+        // MOV RAX, [RBP + disp32] (caller stack-passed overflow arg)
+        self.emit(&[0x48, 0x8b, 0x85]);
+        self.emit_i32(pos_off as i32);
     }
 
     // Compact `[RBP - neg_off]` encoding: 4-byte disp8 when `neg_off <= 128`, else 7-byte disp32.

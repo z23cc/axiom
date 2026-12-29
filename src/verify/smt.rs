@@ -72,15 +72,21 @@ pub struct FnVerification {
     pub note: Option<String>,
 }
 
-/// `m` with every generic struct and enum replaced by its instances. A proof needs the
-/// declared type of each field.
+/// `m` with stdlib types linked and every generic struct and enum replaced by its instances.
+/// A proof needs the declared type of each field.
 pub(crate) fn with_concrete_types(m: &Module) -> Cow<'_, Module> {
-    if !crate::opt::generic_types::has_generic_adts(m) {
+    let mut concrete = m.clone();
+    let orig_len = concrete.items.len();
+    crate::stdlib::link_referenced_stdlib(&mut concrete);
+    let linked_stdlib = concrete.items.len() != orig_len;
+    let has_generics = crate::opt::generic_types::has_generic_adts(&concrete);
+    if !linked_stdlib && !has_generics {
         return Cow::Borrowed(m);
     }
-    let mut concrete = m.clone();
-    monomorphize_generic_fns(&mut concrete, OnUnknownType::KeepCall);
-    crate::opt::generic_types::monomorphize_generic_types(&mut concrete);
+    if has_generics {
+        monomorphize_generic_fns(&mut concrete, OnUnknownType::KeepCall);
+        crate::opt::generic_types::monomorphize_generic_types(&mut concrete);
+    }
     Cow::Owned(concrete)
 }
 
@@ -432,6 +438,7 @@ fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
         obligations: Vec::new(),
         unsupported_reason: None,
         cur_fn_name: f.name.clone(),
+        cur_fn_ret_ty: f.ret_ty.clone(),
         cur_fn_decreases: f.decreases.clone(),
         entry_decreases_smt: None,
         in_measure: false,

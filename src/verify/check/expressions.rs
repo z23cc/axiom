@@ -1137,8 +1137,97 @@ impl Checker {
                 }
                 ty
             }
-            Expr::Try { expr: inner, .. } => {
-                self.check_expr(inner, f, active_tier, env, expected, in_contract)
+            Expr::Try { expr: inner, span } => {
+                let inner_ty = self.check_expr(inner, f, active_tier, env, None, in_contract);
+                let Some(kind) = self.classify_try_ty(&inner_ty) else {
+                    // Legacy `fails { ... }` transparent propagation (e.g. `checked_div(a, b)?`)
+                    return inner_ty;
+                };
+                let ret_kind = self.classify_try_ty(&f.ret_ty);
+                match kind {
+                    crate::verify::expr_ty::TryKind::Option { ok_ty, .. } => {
+                        if !matches!(
+                            ret_kind,
+                            Some(crate::verify::expr_ty::TryKind::Option { .. })
+                        ) {
+                            self.error(
+                                "TRY_RETURN_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "the `?` operator on `{}` can only be used in a function returning `Option<...>`, found return type `{}`",
+                                    inner_ty.display(),
+                                    f.ret_ty.display()
+                                ),
+                                vec!["change the enclosing function's return type to `Option<...>` or handle with `match`".into()],
+                            );
+                        }
+                        if self.is_owned_heap_handle_ty(&ok_ty) {
+                            self.error(
+                                "DROP_ALIAS",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "cannot move owned handle ({}) out of `Option` via `?`; match and borrow the inner value instead",
+                                    ok_ty.display()
+                                ),
+                                vec![],
+                            );
+                        }
+                        ok_ty
+                    }
+                    crate::verify::expr_ty::TryKind::Result { ok_ty, err_ty, .. } => {
+                        match ret_kind {
+                            Some(crate::verify::expr_ty::TryKind::Result {
+                                err_ty: ret_err_ty,
+                                ..
+                            }) => {
+                                if !self.type_assignable(&err_ty, &ret_err_ty) {
+                                    self.error(
+                                        "TRY_RETURN_MISMATCH",
+                                        &f.name,
+                                        *span,
+                                        format!(
+                                            "the `?` operator cannot propagate error type `{}` into function return error type `{}`",
+                                            err_ty.display(),
+                                            ret_err_ty.display()
+                                        ),
+                                        vec![format!(
+                                            "align error types (`{}` vs `{}`) or map the error with `match`",
+                                            err_ty.display(),
+                                            ret_err_ty.display()
+                                        )],
+                                    );
+                                }
+                            }
+                            _ => {
+                                self.error(
+                                    "TRY_RETURN_MISMATCH",
+                                    &f.name,
+                                    *span,
+                                    format!(
+                                        "the `?` operator on `{}` can only be used in a function returning `Result<..., E>`, found return type `{}`",
+                                        inner_ty.display(),
+                                        f.ret_ty.display()
+                                    ),
+                                    vec!["change the enclosing function's return type to `Result<..., E>` or handle with `match`".into()],
+                                );
+                            }
+                        }
+                        if self.is_owned_heap_handle_ty(&ok_ty)
+                            || self.is_owned_heap_handle_ty(&err_ty)
+                        {
+                            self.error(
+                                "DROP_ALIAS",
+                                &f.name,
+                                *span,
+                                "cannot move owned handle out of `Result` via `?`; match and borrow the inner value instead".into(),
+                                vec![],
+                            );
+                        }
+                        ok_ty
+                    }
+                }
             }
             Expr::FormatStr { parts, span } => {
                 let mut any_tainted = false;

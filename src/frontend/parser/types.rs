@@ -20,7 +20,7 @@ impl Parser {
 
     pub(super) fn parse_single_type(&mut self) -> Result<TypeExpr, ParseError> {
         let (mut name, _span) = self.expect_ident("type name")?;
-        if self.eat(&TokenKind::ColonColon) {
+        while self.eat(&TokenKind::ColonColon) {
             let (sub, _) = self.expect_ident("qualified type name")?;
             name = format!("{}::{}", name, sub);
         }

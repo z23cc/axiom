@@ -1,9 +1,423 @@
 use super::*;
+use crate::verify::expr_ty::{DeclaredTypes, TryKind, VarTy};
+
+// PART 0A-0: REAL `?` (`Expr::Try`) PROPAGATION LOWERING FOR `Option<T>` / `Result<T, E>`
+// ============================================================================
+// Desugars `inner?` on any Option-like or Result-like enum into an explicit `match` with
+// early-return `IfExpr` on `None` / `Err`, running AFTER `monomorphize_generic_types` and
+// BEFORE `drop_pass` so every backend (Interpreter, ARM64/x86_64 JIT, LLVM, WASM) shares
+// identical short-circuiting and 0-leak deterministic MVS cleanup.
+// Non-Option/Result `?` (legacy `fails { ... }`) is preserved untouched.
+
+pub(crate) fn lower_try_exprs(m: &mut Module) {
+    let types = DeclaredTypes::of(m);
+    let mut counter = 0usize;
+    for item in &mut m.items {
+        match item {
+            Item::Fn(f) if f.type_params.is_empty() => {
+                if let Some(ret_kind) = types.classify_try_ty(&f.ret_ty) {
+                    let mut locals: BTreeMap<String, TypeExpr> = f
+                        .params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.ty.clone()))
+                        .collect();
+                    lower_try_block(&mut f.body, &ret_kind, &types, &mut locals, &mut counter);
+                }
+            }
+            Item::Impl(im) if im.type_params.is_empty() => {
+                for mf in &mut im.methods {
+                    if !mf.type_params.is_empty() {
+                        continue;
+                    }
+                    if let Some(ret_kind) = types.classify_try_ty(&mf.ret_ty) {
+                        let mut locals: BTreeMap<String, TypeExpr> = mf
+                            .params
+                            .iter()
+                            .map(|p| {
+                                let ty = if p.name == "self" {
+                                    TypeExpr::Named(im.target_ty.clone())
+                                } else {
+                                    p.ty.clone()
+                                };
+                                (p.name.clone(), ty)
+                            })
+                            .collect();
+                        lower_try_block(&mut mf.body, &ret_kind, &types, &mut locals, &mut counter);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn try_var_lookup(locals: &BTreeMap<String, TypeExpr>) -> impl Fn(&str) -> VarTy + '_ {
+    move |name: &str| locals.get(name).cloned().map(Some)
+}
+
+fn lower_try_block(
+    blk: &mut Block,
+    ret_kind: &TryKind,
+    types: &DeclaredTypes,
+    locals: &mut BTreeMap<String, TypeExpr>,
+    counter: &mut usize,
+) {
+    for stmt in &mut blk.stmts {
+        match stmt {
+            Stmt::Let {
+                name, ty, value, ..
+            } => {
+                lower_try_expr(value, ret_kind, types, locals, counter);
+                let inferred = ty
+                    .clone()
+                    .or_else(|| types.expr_ty(value, &try_var_lookup(locals)));
+                if let Some(vty) = inferred {
+                    locals.insert(name.clone(), vty);
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                match target {
+                    LValue::TableField { key, .. } => {
+                        lower_try_expr(key, ret_kind, types, locals, counter);
+                    }
+                    LValue::Index { index, .. } => {
+                        lower_try_expr(index, ret_kind, types, locals, counter);
+                    }
+                    _ => {}
+                }
+                lower_try_expr(value, ret_kind, types, locals, counter);
+            }
+            Stmt::Return { value: Some(v), .. }
+            | Stmt::Fail {
+                message: Some(v), ..
+            }
+            | Stmt::ExprStmt { expr: v, .. } => {
+                lower_try_expr(v, ret_kind, types, locals, counter);
+            }
+            Stmt::If {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                lower_try_expr(cond, ret_kind, types, locals, counter);
+                let mut tloc = locals.clone();
+                lower_try_block(then_blk, ret_kind, types, &mut tloc, counter);
+                if let Some(eb) = else_blk {
+                    let mut eloc = locals.clone();
+                    lower_try_block(eb, ret_kind, types, &mut eloc, counter);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                lower_try_expr(cond, ret_kind, types, locals, counter);
+                let mut bloc = locals.clone();
+                lower_try_block(body, ret_kind, types, &mut bloc, counter);
+            }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                lower_try_expr(start, ret_kind, types, locals, counter);
+                lower_try_expr(end, ret_kind, types, locals, counter);
+                let mut bloc = locals.clone();
+                let ity = types
+                    .expr_ty(start, &try_var_lookup(locals))
+                    .unwrap_or(TypeExpr::U64);
+                bloc.insert(var.clone(), ity);
+                lower_try_block(body, ret_kind, types, &mut bloc, counter);
+            }
+            Stmt::ForIn {
+                var, iter, body, ..
+            } => {
+                lower_try_expr(iter, ret_kind, types, locals, counter);
+                let mut bloc = locals.clone();
+                if let Some(TypeExpr::Named(n)) = types.expr_ty(iter, &try_var_lookup(locals)) {
+                    if let Some(elem) = crate::verify::expr_ty::vec_elem_ty(&n) {
+                        bloc.insert(var.clone(), elem);
+                    }
+                }
+                lower_try_block(body, ret_kind, types, &mut bloc, counter);
+            }
+            Stmt::Arena { body, .. } => {
+                let mut bloc = locals.clone();
+                lower_try_block(body, ret_kind, types, &mut bloc, counter);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &mut blk.tail {
+        lower_try_expr(tail, ret_kind, types, locals, counter);
+    }
+}
+
+fn lower_try_expr(
+    e: &mut Expr,
+    ret_kind: &TryKind,
+    types: &DeclaredTypes,
+    locals: &BTreeMap<String, TypeExpr>,
+    counter: &mut usize,
+) {
+    match e {
+        Expr::Try { expr: inner, span } => {
+            lower_try_expr(inner, ret_kind, types, locals, counter);
+            let Some(inner_ty) = types.expr_ty(inner, &try_var_lookup(locals)) else {
+                return;
+            };
+            let Some(inner_kind) = types.classify_try_ty(&inner_ty) else {
+                return;
+            };
+            let sp = *span;
+            match (inner_kind, ret_kind) {
+                (
+                    TryKind::Option {
+                        enum_name,
+                        some_field,
+                        ..
+                    },
+                    TryKind::Option {
+                        enum_name: ret_enum,
+                        ..
+                    },
+                ) => {
+                    *counter += 1;
+                    let bind_v = format!("__try_v_{}", *counter);
+                    let ret_stmt = Stmt::Return {
+                        value: Some(Expr::VariantLit {
+                            typestate: ret_enum.clone(),
+                            variant: "None".into(),
+                            fields: Vec::new(),
+                            span: sp,
+                        }),
+                        span: sp,
+                    };
+                    *e = Expr::Match {
+                        scrutinee: Box::new((**inner).clone()),
+                        arms: vec![
+                            MatchArm {
+                                pattern: Pattern::Variant {
+                                    typestate: enum_name.clone(),
+                                    variant: "Some".into(),
+                                    bind: Some(bind_v.clone()),
+                                },
+                                guard: None,
+                                body: Expr::FieldAccess {
+                                    expr: Box::new(Expr::Var(bind_v, sp)),
+                                    field: some_field,
+                                    span: sp,
+                                },
+                                span: sp,
+                            },
+                            MatchArm {
+                                pattern: Pattern::Variant {
+                                    typestate: enum_name,
+                                    variant: "None".into(),
+                                    bind: None,
+                                },
+                                guard: None,
+                                body: Expr::IfExpr {
+                                    cond: Box::new(Expr::BoolLit(true, sp)),
+                                    then_blk: Block {
+                                        stmts: vec![ret_stmt.clone()],
+                                        tail: None,
+                                        span: sp,
+                                    },
+                                    else_blk: Block {
+                                        stmts: vec![ret_stmt],
+                                        tail: None,
+                                        span: sp,
+                                    },
+                                    span: sp,
+                                },
+                                span: sp,
+                            },
+                        ],
+                        span: sp,
+                    };
+                }
+                (
+                    TryKind::Result {
+                        enum_name,
+                        ok_field,
+                        err_field,
+                        ..
+                    },
+                    TryKind::Result {
+                        enum_name: ret_enum,
+                        err_field: ret_err_field,
+                        ..
+                    },
+                ) => {
+                    *counter += 1;
+                    let bind_v = format!("__try_v_{}", *counter);
+                    let bind_e = format!("__try_e_{}", *counter);
+                    let ret_stmt = Stmt::Return {
+                        value: Some(Expr::VariantLit {
+                            typestate: ret_enum.clone(),
+                            variant: "Err".into(),
+                            fields: vec![(
+                                ret_err_field.clone(),
+                                Expr::FieldAccess {
+                                    expr: Box::new(Expr::Var(bind_e.clone(), sp)),
+                                    field: err_field,
+                                    span: sp,
+                                },
+                            )],
+                            span: sp,
+                        }),
+                        span: sp,
+                    };
+                    *e = Expr::Match {
+                        scrutinee: Box::new((**inner).clone()),
+                        arms: vec![
+                            MatchArm {
+                                pattern: Pattern::Variant {
+                                    typestate: enum_name.clone(),
+                                    variant: "Ok".into(),
+                                    bind: Some(bind_v.clone()),
+                                },
+                                guard: None,
+                                body: Expr::FieldAccess {
+                                    expr: Box::new(Expr::Var(bind_v, sp)),
+                                    field: ok_field,
+                                    span: sp,
+                                },
+                                span: sp,
+                            },
+                            MatchArm {
+                                pattern: Pattern::Variant {
+                                    typestate: enum_name,
+                                    variant: "Err".into(),
+                                    bind: Some(bind_e),
+                                },
+                                guard: None,
+                                body: Expr::IfExpr {
+                                    cond: Box::new(Expr::BoolLit(true, sp)),
+                                    then_blk: Block {
+                                        stmts: vec![ret_stmt.clone()],
+                                        tail: None,
+                                        span: sp,
+                                    },
+                                    else_blk: Block {
+                                        stmts: vec![ret_stmt],
+                                        tail: None,
+                                        span: sp,
+                                    },
+                                    span: sp,
+                                },
+                                span: sp,
+                            },
+                        ],
+                        span: sp,
+                    };
+                }
+                _ => {}
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            lower_try_expr(lhs, ret_kind, types, locals, counter);
+            lower_try_expr(rhs, ret_kind, types, locals, counter);
+        }
+        Expr::Unary { expr: x, .. }
+        | Expr::FieldAccess { expr: x, .. }
+        | Expr::TableIndex { key: x, .. }
+        | Expr::Declassify { expr: x, .. }
+        | Expr::Sanitize { expr: x, .. }
+        | Expr::Comptime { expr: x, .. }
+        | Expr::Old(x, _) => lower_try_expr(x, ret_kind, types, locals, counter),
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+            for a in args {
+                lower_try_expr(&mut a.expr, ret_kind, types, locals, counter);
+            }
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            lower_try_expr(receiver, ret_kind, types, locals, counter);
+            for a in args {
+                lower_try_expr(&mut a.expr, ret_kind, types, locals, counter);
+            }
+        }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            for (_, v) in fields {
+                lower_try_expr(v, ret_kind, types, locals, counter);
+            }
+        }
+        Expr::VecLit { elems, .. } => {
+            for el in elems {
+                lower_try_expr(el, ret_kind, types, locals, counter);
+            }
+        }
+        Expr::FormatStr { parts, .. } => {
+            for p in parts {
+                if let FormatPart::Expr(ex) = p {
+                    lower_try_expr(ex, ret_kind, types, locals, counter);
+                }
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            lower_try_expr(cond, ret_kind, types, locals, counter);
+            let mut tloc = locals.clone();
+            lower_try_block(then_blk, ret_kind, types, &mut tloc, counter);
+            let mut eloc = locals.clone();
+            lower_try_block(else_blk, ret_kind, types, &mut eloc, counter);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            lower_try_expr(scrutinee, ret_kind, types, locals, counter);
+            let sty = types.expr_ty(scrutinee, &try_var_lookup(locals));
+            for arm in arms {
+                let mut aloc = locals.clone();
+                match &arm.pattern {
+                    Pattern::Bind(b) => {
+                        if let Some(ref t) = sty {
+                            aloc.insert(b.clone(), t.clone());
+                        }
+                    }
+                    Pattern::Variant {
+                        typestate,
+                        variant,
+                        bind: Some(b),
+                    } => {
+                        aloc.insert(
+                            b.clone(),
+                            TypeExpr::Typestate(typestate.clone(), variant.clone()),
+                        );
+                    }
+                    _ => {}
+                }
+                if let Some(g) = &mut arm.guard {
+                    lower_try_expr(g, ret_kind, types, &aloc, counter);
+                }
+                lower_try_expr(&mut arm.body, ret_kind, types, &aloc, counter);
+            }
+        }
+        Expr::Handle { body, .. } => {
+            lower_try_expr(body, ret_kind, types, locals, counter);
+        }
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::UnitLit(_)
+        | Expr::Var(..)
+        | Expr::Hole { .. }
+        | Expr::Closure { .. }
+        | Expr::TierRpc { .. } => {}
+    }
+}
 
 // PART 0A: ERGONOMIC LOWERING (`[a,b,c]`, `for x in vec`, `v[i]`) + BOUNDS ELISION
 // ============================================================================
 
 pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats) {
+    lower_try_exprs(m);
     let table_names: BTreeSet<String> = m
         .items
         .iter()

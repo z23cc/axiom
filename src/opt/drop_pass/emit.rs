@@ -25,7 +25,9 @@ pub(super) fn process_block(
     let mut escaped = BTreeSet::new();
     collect_escaped_in_block(blk, ip, var_types, true, &cond_moved, &mut escaped);
 
-    let ends_with_return = block_always_terminates(blk);
+    let stmts_terminate = stmts_always_terminate(&blk.stmts);
+    let ends_with_return =
+        stmts_terminate || blk.tail.as_deref().is_some_and(expr_always_terminates);
     let mut outer_live = outer_live.to_vec();
     let mut flags = inherited_flags.clone();
     let orig = std::mem::take(&mut blk.stmts);
@@ -999,9 +1001,10 @@ pub(super) fn process_block(
         }
     }
 
-    // Normal scope exit: process tail expression, hoist tail temporaries, disarm moves/transfers,
-    // then drop remaining live `local_owned` (+ tail temps) in reverse LIFO order!
-    if !ends_with_return {
+    // Process tail expression whenever preceding statements did not already unconditionally
+    // terminate (even when the tail itself terminates, e.g. `if c { return ... } else { return ... }`
+    // or a diverging `match` arm, so nested `return` statements still drop live owners!).
+    if !stmts_terminate {
         let mut tail_temps = Vec::new();
         if let Some(tail_expr) = blk.tail.as_mut() {
             let tail_span = tail_expr.span();
@@ -1025,6 +1028,7 @@ pub(super) fn process_block(
             {
                 let mut live = outer_live.to_vec();
                 live.extend(local_owned.iter().cloned());
+                live.extend(tail_temps.iter().cloned());
                 let mut nested = |body: &mut Block, val_branch: bool| {
                     process_block(
                         body,
@@ -1058,55 +1062,59 @@ pub(super) fn process_block(
             );
             // If tail directly returns a handle variable (even wrapped in sanitize/declassify),
             // do not drop it (ownership transfers to caller/enclosing let).
-            if let Expr::Var(vn, _) = peel_transparent(tail_expr) {
-                if is_value_branch {
-                    if let Some(flag_name) = flags.get(vn) {
-                        out.push(make_clear_flag_stmt(flag_name, tail_span));
+            if !ends_with_return {
+                if let Expr::Var(vn, _) = peel_transparent(tail_expr) {
+                    if is_value_branch {
+                        if let Some(flag_name) = flags.get(vn) {
+                            out.push(make_clear_flag_stmt(flag_name, tail_span));
+                        }
                     }
+                    local_owned.retain(|(n, _)| n != vn);
                 }
-                local_owned.retain(|(n, _)| n != vn);
             }
         }
-        let mut to_drop: Vec<(String, Span)> = Vec::new();
-        for item in tail_temps.iter().rev() {
-            to_drop.push(item.clone());
-        }
-        for item in local_owned.iter().rev() {
-            to_drop.push(item.clone());
-        }
-        if !to_drop.is_empty() {
-            if let Some(tail_expr) = blk.tail.as_ref() {
-                if expr_mentions_any(tail_expr, &to_drop)
-                    || to_drop
-                        .iter()
-                        .any(|(v, _)| matches!(var_kinds.get(v), Some(OwnedKind::Custom(_))))
-                {
-                    *counter += 1;
-                    let tmp = format!("__ax_drop_tail_{}", *counter);
-                    let s = blk.span;
-                    let t_owned = *blk.tail.take().unwrap();
-                    out.push(Stmt::Let {
-                        mutable: false,
-                        name: tmp.clone(),
-                        ty: None,
-                        value: t_owned,
-                        span: s,
-                    });
-                    for (vn, sp) in &to_drop {
-                        out.push(make_guarded_drop_stmt(vn, *sp, var_kinds, &flags, ip));
-                        *inserted += 1;
+        if !ends_with_return {
+            let mut to_drop: Vec<(String, Span)> = Vec::new();
+            for item in tail_temps.iter().rev() {
+                to_drop.push(item.clone());
+            }
+            for item in local_owned.iter().rev() {
+                to_drop.push(item.clone());
+            }
+            if !to_drop.is_empty() {
+                if let Some(tail_expr) = blk.tail.as_ref() {
+                    if expr_mentions_any(tail_expr, &to_drop)
+                        || to_drop
+                            .iter()
+                            .any(|(v, _)| matches!(var_kinds.get(v), Some(OwnedKind::Custom(_))))
+                    {
+                        *counter += 1;
+                        let tmp = format!("__ax_drop_tail_{}", *counter);
+                        let s = blk.span;
+                        let t_owned = *blk.tail.take().unwrap();
+                        out.push(Stmt::Let {
+                            mutable: false,
+                            name: tmp.clone(),
+                            ty: None,
+                            value: t_owned,
+                            span: s,
+                        });
+                        for (vn, sp) in &to_drop {
+                            out.push(make_guarded_drop_stmt(vn, *sp, var_kinds, &flags, ip));
+                            *inserted += 1;
+                        }
+                        blk.tail = Some(Box::new(Expr::Var(tmp, s)));
+                    } else {
+                        for (vn, sp) in &to_drop {
+                            out.push(make_guarded_drop_stmt(vn, *sp, var_kinds, &flags, ip));
+                            *inserted += 1;
+                        }
                     }
-                    blk.tail = Some(Box::new(Expr::Var(tmp, s)));
                 } else {
                     for (vn, sp) in &to_drop {
                         out.push(make_guarded_drop_stmt(vn, *sp, var_kinds, &flags, ip));
                         *inserted += 1;
                     }
-                }
-            } else {
-                for (vn, sp) in &to_drop {
-                    out.push(make_guarded_drop_stmt(vn, *sp, var_kinds, &flags, ip));
-                    *inserted += 1;
                 }
             }
         }

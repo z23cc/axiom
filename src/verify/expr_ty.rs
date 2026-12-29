@@ -25,6 +25,64 @@ pub(crate) fn hides_fn(var: &VarTy) -> bool {
     }
 }
 
+/// Classification of an `Option`-like or `Result`-like enum for `?` (`Expr::Try`) propagation.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TryKind {
+    Option {
+        enum_name: String,
+        ok_ty: TypeExpr,
+        some_field: String,
+    },
+    Result {
+        enum_name: String,
+        ok_ty: TypeExpr,
+        err_ty: TypeExpr,
+        ok_field: String,
+        err_field: String,
+    },
+}
+
+/// Inspects an enum's name and variants to determine whether `?` treats it as an `Option` or
+/// `Result` propagation carrier. Works identically on stdlib `Option`/`Result`, monomorphized
+/// `Option__T`/`Result__T__E`, and user-defined `Option`/`Result` enums with custom field names.
+pub(crate) fn classify_try_variants(
+    enum_name: &str,
+    variants: &[StateVariant],
+    subst: &BTreeMap<String, TypeExpr>,
+) -> Option<TryKind> {
+    let base = base_name(enum_name);
+    let is_option_name = base == "Option" || base.starts_with("Option__");
+    let is_result_name = base == "Result" || base.starts_with("Result__");
+    if is_option_name {
+        let some_v = variants.iter().find(|v| v.name == "Some")?;
+        let none_v = variants.iter().find(|v| v.name == "None")?;
+        if some_v.fields.len() == 1 && none_v.fields.is_empty() {
+            let f = &some_v.fields[0];
+            return Some(TryKind::Option {
+                enum_name: enum_name.to_string(),
+                ok_ty: subst_type_expr(&f.ty, subst),
+                some_field: f.name.clone(),
+            });
+        }
+    }
+    if is_result_name {
+        let ok_v = variants.iter().find(|v| v.name == "Ok")?;
+        let err_v = variants.iter().find(|v| v.name == "Err")?;
+        if ok_v.fields.len() == 1 && err_v.fields.len() == 1 {
+            let ok_f = &ok_v.fields[0];
+            let err_f = &err_v.fields[0];
+            return Some(TryKind::Result {
+                enum_name: enum_name.to_string(),
+                ok_ty: subst_type_expr(&ok_f.ty, subst),
+                err_ty: subst_type_expr(&err_f.ty, subst),
+                ok_field: ok_f.name.clone(),
+                err_field: err_f.name.clone(),
+            });
+        }
+    }
+    None
+}
+
 /// `Box` of `Box<u64>`.
 pub(super) fn base_name(ty: &str) -> &str {
     ty.split_once('<').map_or(ty, |(base, _)| base).trim()
@@ -190,6 +248,27 @@ impl DeclaredTypes {
 
     pub(crate) fn is_i64(&self, ty: &TypeExpr) -> bool {
         self.resolve(ty) == &TypeExpr::I64
+    }
+
+    pub(crate) fn classify_try_ty(&self, ty: &TypeExpr) -> Option<TryKind> {
+        let by_name = |name: &str| {
+            let (variants, subst) = instance(&self.variants, name)?;
+            classify_try_variants(name, variants, &subst)
+        };
+        match self.resolve(ty) {
+            TypeExpr::Named(n) => by_name(n),
+            TypeExpr::Typestate(ts, arg) => {
+                // Distinguish `Option<Point>` (generic inst parsed as Typestate) from
+                // `Option__u64.Some` (variant-narrowed enum value).
+                if let Some((variants, subst)) = instance(&self.variants, ts) {
+                    if variants.iter().any(|v| v.name == *arg) {
+                        return classify_try_variants(ts, variants, &subst);
+                    }
+                }
+                by_name(&format!("{ts}<{arg}>")).or_else(|| by_name(ts))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn expr_ty(&self, e: &Expr, outer: &dyn Fn(&str) -> VarTy) -> Option<TypeExpr> {
@@ -430,8 +509,16 @@ impl<'e> Typer<'_, 'e> {
             Expr::Hole { .. } => return None,
             Expr::Old(inner, _)
             | Expr::Comptime { expr: inner, .. }
-            | Expr::Try { expr: inner, .. }
             | Expr::Handle { body: inner, .. } => self.expr(inner)?,
+            Expr::Try { expr: inner, .. } => {
+                let inner_ty = self.expr(inner)?;
+                match types.classify_try_ty(&inner_ty) {
+                    Some(TryKind::Option { ok_ty, .. }) | Some(TryKind::Result { ok_ty, .. }) => {
+                        ok_ty
+                    }
+                    None => inner_ty,
+                }
+            }
             Expr::Declassify { expr: inner, .. } => match self.expr(inner)? {
                 TypeExpr::Secret(_, inner) => *inner,
                 ty => ty,

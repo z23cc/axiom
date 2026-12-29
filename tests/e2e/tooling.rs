@@ -1146,3 +1146,152 @@ fn hot_mix(n: u64, salt: u64) -> u64
     let sjson = axiom::superopt::render_superopt_json(&srep);
     assert!(sjson.contains("\"z3_proven_equivalent\": true"));
 }
+
+#[test]
+fn direction_a3_init_nested_imports_aliases_and_package_deps() {
+    let base = std::env::temp_dir().join(format!(
+        "axiom_a3_pkg_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let app_dir = base.join("demo_app");
+    let dep_dir = base.join("math_dep");
+
+    // 1. `axiom init <dir> --name demo_app` scaffolds a runnable, testable package!
+    let init = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args(["init", app_dir.to_str().unwrap(), "--name", "demo_app"])
+        .output()
+        .expect("run axiom init");
+    assert!(
+        init.status.success(),
+        "axiom init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(app_dir.join("axiom.toml").is_file());
+    assert!(app_dir.join("src/main.ax").is_file());
+    assert!(app_dir.join("src/util.ax").is_file());
+
+    // Run `axiom check`, `axiom test`, and `axiom run <pkg_dir> --jit` directly on the package directory!
+    let app_str = app_dir.to_str().unwrap();
+    for args in [
+        vec!["check", app_str],
+        vec!["test", app_str],
+        vec!["run", app_str, "--jit"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+            .args(&args)
+            .output()
+            .expect("run axiom on package dir");
+        assert!(
+            out.status.success(),
+            "axiom {:?} failed:\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Add a dependency package `math_dep` with nested submodule `src/math/ops.ax`
+    //    and nested local submodule `src/nested/helper.ax`, using BOTH aliased and multi-segment imports!
+    std::fs::create_dir_all(dep_dir.join("src/math")).unwrap();
+    std::fs::write(
+        dep_dir.join("axiom.toml"),
+        "[package]\nname = \"math_dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep_dir.join("src/math/ops.ax"),
+        r#"module ops
+
+priv fn secret_bias() -> u64 {
+    999
+}
+
+pub fn scale(x: u64) -> u64 {
+    x * 3 + 1
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(app_dir.join("src/nested")).unwrap();
+    std::fs::write(
+        app_dir.join("axiom.toml"),
+        "[package]\nname = \"demo_app\"\nversion = \"0.1.0\"\nentry = \"src/main.ax\"\n\n[dependencies]\nmath_dep = \"../math_dep\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/nested/helper.ax"),
+        r#"module helper
+import math_dep::math::ops as mo;
+
+pub fn lift(x: u64) -> u64 {
+    mo::scale(x) + 10
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("src/main.ax"),
+        r#"module demo_app
+import nested::helper as nh;
+import math_dep::math::ops;
+
+fn main() -> u64 {
+    nh::lift(4) + math_dep::math::ops::scale(5)
+}
+"#,
+    )
+    .unwrap();
+
+    let ws = axiom::workspace::load_workspace(&app_dir).expect("load multi-package workspace");
+    assert!(
+        ws.files.len() >= 3,
+        "expected >=3 loaded files: {:?}",
+        ws.files
+    );
+    let chk = axiom::check::check_module(&ws.merged);
+    assert!(
+        !chk.has_errors(),
+        "nested + dependency workspace check failed: {:?}",
+        chk.diagnostics
+    );
+    let mut interp = Interpreter::new(&ws.merged, 42);
+    let expected = interp
+        .call_fn("main", &mut [])
+        .expect("interp multi-pkg")
+        .as_i128()
+        .unwrap() as u64;
+    // lift(4) = (4*3+1)+10 = 23; scale(5) = 5*3+1 = 16; total = 39
+    assert_eq!(expected, 39);
+    let jit = jit_run_native(&ws.merged).expect("jit multi-pkg");
+    assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(39));
+
+    // 3. Private symbol access through an alias MUST fail with PRIVATE_SYMBOL_ACCESS!
+    std::fs::write(
+        app_dir.join("src/main.ax"),
+        r#"module demo_app
+import math_dep::math::ops as mo;
+
+fn main() -> u64 {
+    mo::secret_bias()
+}
+"#,
+    )
+    .unwrap();
+    let ws_bad = axiom::workspace::load_workspace(&app_dir).expect("load workspace with priv call");
+    let chk_bad = axiom::check::check_module(&ws_bad.merged);
+    assert!(
+        chk_bad
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PRIVATE_SYMBOL_ACCESS"),
+        "expected PRIVATE_SYMBOL_ACCESS via alias, got: {:?}",
+        chk_bad.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -63,4 +63,5 @@ use closures::defunctionalize_vec_closures;
 use comptime::{eval_comptime_exprs, lower_refinement_types};
 use effects::specialize_effects;
 use ergonomics::lower_ergonomics_and_bounds;
+pub(crate) use ergonomics::lower_try_exprs;
 use traits::monomorphize_traits_and_impls;

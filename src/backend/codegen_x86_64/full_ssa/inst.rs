@@ -669,10 +669,37 @@ impl X86Emitter {
             }
             SsaOp::Call { callee, args, .. } => {
                 let ret_w = layout.val_words.get(&inst.id).copied().unwrap_or(0);
-                if ret_w > 4 {
-                    return Err(format!(
-                        "`x86_64-fast` supports returning up to 4 flattened fields (`{callee}` returns {ret_w})"
-                    ));
+                let mut total_arg_w = 0usize;
+                for (mode, av) in args {
+                    total_arg_w += if *mode == ParamMode::Mut {
+                        1
+                    } else {
+                        layout.val_words.get(av).copied().unwrap_or(0)
+                    };
+                }
+                let stack_bytes = if total_arg_w > 6 {
+                    ((total_arg_w - 6) * 8).div_ceil(16) * 16
+                } else {
+                    0
+                };
+                if stack_bytes > 0 {
+                    self.emit(&[0x48, 0x81, 0xec]); // SUB RSP, imm32
+                    self.emit_u32(stack_bytes as u32);
+                    let mut flat = 0usize;
+                    for (mode, av) in args {
+                        let w = if *mode == ParamMode::Mut {
+                            1
+                        } else {
+                            layout.val_words.get(av).copied().unwrap_or(0)
+                        };
+                        for k in 0..w {
+                            if flat >= 6 {
+                                self.emit_load_val_word_rax(layout, *av, k);
+                                self.emit_store_rsp_word_rax(flat - 6);
+                            }
+                            flat += 1;
+                        }
+                    }
                 }
                 let mut reg_idx = 0usize;
                 for (mode, av) in args {
@@ -681,26 +708,40 @@ impl X86Emitter {
                     } else {
                         layout.val_words.get(av).copied().unwrap_or(0)
                     };
-                    if reg_idx + w > 6 {
-                        return Err(format!(
-                            "`x86_64-fast` call `{callee}` exceeds 6 flattened argument registers"
-                        ));
-                    }
                     for k in 0..w {
-                        self.emit_load_val_word_argreg(layout, *av, k, reg_idx);
+                        if reg_idx < 6 {
+                            self.emit_load_val_word_argreg(layout, *av, k, reg_idx);
+                        }
                         reg_idx += 1;
                     }
+                }
+                if ret_w > 4 {
+                    let base = *layout
+                        .val_offs
+                        .get(&inst.id)
+                        .ok_or_else(|| format!("missing frame slot for sret call `{callee}`"))?;
+                    self.emit_lea_rbp_neg_r10(base); // R10 = &inst.id[0] (hidden sret)
                 }
                 self.emit(&[0xe8]);
                 let p = self.code.len();
                 self.emit_i32(0);
                 self.call_patches.push((p, callee.clone()));
+                if stack_bytes > 0 {
+                    self.emit(&[0x48, 0x81, 0xc4]); // ADD RSP, imm32
+                    self.emit_u32(stack_bytes as u32);
+                }
                 if ret_w == 1 {
                     self.emit_store_val_word_rax(layout, inst.id, 0);
-                } else if ret_w > 1 {
+                } else if ret_w > 1 && ret_w <= 4 {
                     if let Some(&base) = layout.val_offs.get(&inst.id) {
                         for k in 0..ret_w {
                             self.emit_store_rbp_neg_retreg(base - k * 8, k);
+                        }
+                    }
+                } else if ret_w > 4 {
+                    if let Some(&base) = layout.val_offs.get(&inst.id) {
+                        for k in 0..ret_w {
+                            self.reg_cache.invalidate_off(base - k * 8);
                         }
                     }
                 }

@@ -619,32 +619,71 @@ impl Arm64Emitter {
             }
             SsaOp::Call { callee, args, .. } => {
                 let ret_w = layout.val_words.get(&inst.id).copied().unwrap_or(0);
-                if ret_w > 4 {
-                    return Err(format!(
-                        "`--fast` ARM64 backend supports returning up to 4 flattened fields (`{callee}` returns {ret_w})"
-                    ));
+                let mut total_arg_w = 0usize;
+                for (mode, av) in args {
+                    total_arg_w += if *mode == ParamMode::Mut {
+                        1
+                    } else {
+                        layout.val_words.get(av).copied().unwrap_or(0)
+                    };
                 }
-                let mut reg_idx = 0u32;
+                let stack_bytes = if total_arg_w > 8 {
+                    ((total_arg_w - 8) * 8).div_ceil(16) * 16
+                } else {
+                    0
+                };
+                if stack_bytes > 0 {
+                    self.emit_sub_sp_imm(stack_bytes);
+                    let mut flat = 0usize;
+                    for (mode, av) in args {
+                        let w = if *mode == ParamMode::Mut {
+                            1
+                        } else {
+                            layout.val_words.get(av).copied().unwrap_or(0)
+                        };
+                        for k in 0..w {
+                            if flat >= 8 {
+                                self.emit_load_val_word(layout, *av, k, 0);
+                                self.emit_str_sp_word(0, flat - 8);
+                            }
+                            flat += 1;
+                        }
+                    }
+                }
+                let mut reg_idx = 0usize;
                 for (mode, av) in args {
                     let w = if *mode == ParamMode::Mut {
                         1
                     } else {
                         layout.val_words.get(av).copied().unwrap_or(0)
                     };
-                    if reg_idx as usize + w > 8 {
-                        return Err(format!(
-                            "`--fast` ARM64 call `{callee}` exceeds 8 flattened argument registers"
-                        ));
-                    }
                     for k in 0..w {
-                        self.emit_load_val_word(layout, *av, k, reg_idx);
+                        if reg_idx < 8 {
+                            self.emit_load_val_word(layout, *av, k, reg_idx as u32);
+                        }
                         reg_idx += 1;
                     }
                 }
+                if ret_w > 4 {
+                    let base = *layout
+                        .val_offs
+                        .get(&inst.id)
+                        .ok_or_else(|| format!("missing frame slot for sret call `{callee}`"))?;
+                    self.emit_addr_fp_neg(8, base); // X8 = &inst.id[0] (AAPCS64 sret)
+                }
                 let site = self.emit(0);
                 self.call_patches.push((site, callee.clone()));
-                for k in 0..ret_w {
-                    self.emit_store_val_word(layout, inst.id, k, k as u32);
+                if stack_bytes > 0 {
+                    self.emit_add_sp_imm(stack_bytes);
+                }
+                if ret_w <= 4 {
+                    for k in 0..ret_w {
+                        self.emit_store_val_word(layout, inst.id, k, k as u32);
+                    }
+                } else if let Some(&base) = layout.val_offs.get(&inst.id) {
+                    for k in 0..ret_w {
+                        self.reg_cache.invalidate_off(base - k * 8);
+                    }
                 }
             }
             SsaOp::ExternCall {

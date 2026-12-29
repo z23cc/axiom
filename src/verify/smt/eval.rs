@@ -18,6 +18,7 @@ pub(super) struct SmtBuilder<'a> {
     pub(super) obligations: Vec<Obligation>,
     pub(super) unsupported_reason: Option<String>,
     pub(super) cur_fn_name: String,
+    pub(super) cur_fn_ret_ty: TypeExpr,
     pub(super) cur_fn_decreases: Option<Expr>,
     pub(super) entry_decreases_smt: Option<String>,
     pub(super) in_measure: bool,
@@ -794,6 +795,7 @@ impl<'a> SmtBuilder<'a> {
         // Case 2: Pure contract-less helper -> bounded symbolic inlining
         if self.inline_depth < 4 {
             let base_pc_len = state.path_conds.len();
+            let saved_ret_ty = std::mem::replace(&mut self.cur_fn_ret_ty, callee_fn.ret_ty.clone());
             self.inline_depth += 1;
             let sub_state = state.enter(entry_vars.clone());
             let sub_init = sub_state.clone();
@@ -806,6 +808,7 @@ impl<'a> SmtBuilder<'a> {
                 &mut sub_paths,
             );
             self.inline_depth -= 1;
+            self.cur_fn_ret_ty = saved_ret_ty;
             complete?;
 
             if sub_paths.len() == 1 && !sub_paths[0].failed {
@@ -1513,6 +1516,24 @@ impl<'a> SmtBuilder<'a> {
             Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
                 self.eval_expr(inner, state, initial, check_safety)
             }
+            Expr::Try { expr: inner, .. } => {
+                let v = self.eval_expr(inner, state, initial, check_safety)?;
+                if let SymVal::Variant(ref ts, ref variant, ref fields) = v {
+                    if let Some(kind) = self.types.classify_try_ty(&TypeExpr::Named(ts.clone())) {
+                        return match (kind, variant.as_str()) {
+                            (
+                                crate::verify::expr_ty::TryKind::Option { some_field, .. },
+                                "Some",
+                            ) => fields.get(&some_field).cloned(),
+                            (crate::verify::expr_ty::TryKind::Result { ok_field, .. }, "Ok") => {
+                                fields.get(&ok_field).cloned()
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+                Some(v)
+            }
             Expr::Match {
                 scrutinee, arms, ..
             } => {
@@ -1554,6 +1575,154 @@ impl<'a> SmtBuilder<'a> {
                 ));
                 None
             }
+        }
+    }
+
+    /// Evaluates the operand of `?` into one or more symbolic `(state, value)` paths, allowing
+    /// pure contract-less `Option`/`Result` helpers (such as `safe_div`) to split cleanly into
+    /// `Some`/`Ok` continuation paths and `None`/`Err` early-return paths.
+    pub(super) fn eval_try_source_paths(
+        &mut self,
+        inner: &Expr,
+        cur: &mut SymState,
+        initial: &SymState,
+    ) -> Option<Vec<(SymState, SymVal)>> {
+        if let Expr::Call { callee, args, .. } = inner {
+            if self.inline_depth < 4 && callee != &self.cur_fn_name {
+                if let Some(callee_fn) = self.fns.get(callee).cloned() {
+                    if callee_fn.requires.is_empty()
+                        && callee_fn.ensures.is_empty()
+                        && callee_fn.fails.is_empty()
+                        && self.types.classify_try_ty(&callee_fn.ret_ty).is_some()
+                    {
+                        let mut eval_args = Vec::with_capacity(args.len());
+                        for (p, a) in callee_fn.params.iter().zip(args) {
+                            let v = self.eval_expr(&a.expr, cur, initial, true)?;
+                            eval_args.push(self.conform(v, &p.ty));
+                        }
+                        for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
+                            if let TypeExpr::Named(aname) = &p.ty {
+                                if let Some(td) = self.refinements.get(aname) {
+                                    let mut rstate = cur.clone();
+                                    rstate.vars.insert("self".into(), v.clone());
+                                    let rsnap = rstate.clone();
+                                    let rsmt = self.eval_scalar(
+                                        &td.predicate,
+                                        &mut rstate,
+                                        &rsnap,
+                                        false,
+                                    )?;
+                                    self.obligations.push(Obligation {
+                                        clause_label: format!(
+                                            "refinement `{}` on `{}({})`: {}",
+                                            aname,
+                                            callee,
+                                            p.name,
+                                            fmt::format_expr(&td.predicate)
+                                        ),
+                                        fault_kind: format!("refinement_violated({})", aname),
+                                        path_conds: cur.path_conds.clone(),
+                                        assertion: rsmt,
+                                        extra_assumptions: cur.assumptions.clone(),
+                                        suggestions: vec![],
+                                        inspect_exprs: cur.inspect_exprs.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        let params = callee_fn.params.iter().map(|p| p.name.clone());
+                        let entry_vars: BTreeMap<_, _> = params.zip(eval_args).collect();
+                        let saved_ret_ty =
+                            std::mem::replace(&mut self.cur_fn_ret_ty, callee_fn.ret_ty.clone());
+                        self.inline_depth += 1;
+                        let sub_state = cur.enter(entry_vars);
+                        let sub_init = sub_state.clone();
+                        let mut sub_paths = Vec::new();
+                        let complete = self.exec_stmts(
+                            &callee_fn.body.stmts,
+                            callee_fn.body.tail.as_deref(),
+                            sub_state,
+                            &sub_init,
+                            &mut sub_paths,
+                        );
+                        self.inline_depth -= 1;
+                        self.cur_fn_ret_ty = saved_ret_ty;
+                        complete?;
+                        if (1..=4).contains(&sub_paths.len())
+                            && sub_paths
+                                .iter()
+                                .all(|p| !p.failed && p.return_val.is_some())
+                        {
+                            let mut out = Vec::with_capacity(sub_paths.len());
+                            for mut p in sub_paths {
+                                p.leave_scope(0);
+                                let mut next = cur.clone();
+                                next.path_conds = p.path_conds.clone();
+                                next.tables = p.tables.clone();
+                                next.assumptions = p.assumptions.clone();
+                                next.inspect_exprs = p.inspect_exprs.clone();
+                                self.write_back(&callee_fn.params, args, &p, &mut next)?;
+                                let rv = self.conform(p.return_val?, &callee_fn.ret_ty);
+                                out.push((next, rv));
+                            }
+                            return Some(out);
+                        }
+                    }
+                }
+            }
+        }
+        let v = self.eval_expr(inner, cur, initial, true)?;
+        Some(vec![(cur.clone(), v)])
+    }
+
+    /// Splits a `SymVal` through `?`:
+    /// - `Some(Ok(unwrapped))`: continue with `unwrapped`
+    /// - `Some(Err(early_ret))`: short-circuit return `early_ret` from the enclosing function
+    /// - `None`: value is not an `Option`/`Result` (legacy `fails` passthrough)
+    pub(super) fn split_try_val(&self, val: &SymVal) -> Option<Result<SymVal, SymVal>> {
+        let SymVal::Variant(ts, variant, fields) = val else {
+            return None;
+        };
+        let inner_kind = self.types.classify_try_ty(&TypeExpr::Named(ts.clone()))?;
+        let ret_kind = self.types.classify_try_ty(&self.cur_fn_ret_ty)?;
+        match (inner_kind, ret_kind, variant.as_str()) {
+            (
+                crate::verify::expr_ty::TryKind::Option { some_field, .. },
+                crate::verify::expr_ty::TryKind::Option { .. },
+                "Some",
+            ) => fields.get(&some_field).cloned().map(Ok),
+            (
+                crate::verify::expr_ty::TryKind::Option { .. },
+                crate::verify::expr_ty::TryKind::Option {
+                    enum_name: ret_enum,
+                    ..
+                },
+                "None",
+            ) => Some(Err(SymVal::Variant(
+                ret_enum,
+                "None".into(),
+                BTreeMap::new(),
+            ))),
+            (
+                crate::verify::expr_ty::TryKind::Result { ok_field, .. },
+                crate::verify::expr_ty::TryKind::Result { .. },
+                "Ok",
+            ) => fields.get(&ok_field).cloned().map(Ok),
+            (
+                crate::verify::expr_ty::TryKind::Result { err_field, .. },
+                crate::verify::expr_ty::TryKind::Result {
+                    enum_name: ret_enum,
+                    err_field: ret_err_field,
+                    ..
+                },
+                "Err",
+            ) => {
+                let ev = fields.get(&err_field)?.clone();
+                let mut rfs = BTreeMap::new();
+                rfs.insert(ret_err_field, ev);
+                Some(Err(SymVal::Variant(ret_enum, "Err".into(), rfs)))
+            }
+            _ => None,
         }
     }
 

@@ -496,7 +496,7 @@ impl Parser {
             }
             TokenKind::Ident(mut name) => {
                 self.bump();
-                if self.eat(&TokenKind::ColonColon) {
+                while self.eat(&TokenKind::ColonColon) {
                     let (sub, _) = self.expect_ident("qualified symbol name")?;
                     name = format!("{}::{}", name, sub);
                 }
@@ -670,7 +670,7 @@ impl Parser {
             }
             TokenKind::Ident(mut ts) => {
                 self.bump();
-                if self.eat(&TokenKind::ColonColon) {
+                while self.eat(&TokenKind::ColonColon) {
                     let (sub, _) = self.expect_ident("qualified enum/typestate name")?;
                     ts = format!("{}::{}", ts, sub);
                 }
@@ -711,9 +711,14 @@ impl Parser {
                     v
                 };
                 let bind = if self.eat(&TokenKind::LParen) {
-                    let (b, _) = self.expect_ident("pattern binding")?;
+                    let b = if self.eat(&TokenKind::Underscore) {
+                        None
+                    } else {
+                        let (b, _) = self.expect_ident("pattern binding")?;
+                        Some(b)
+                    };
                     self.expect(&TokenKind::RParen, "')'")?;
-                    Some(b)
+                    b
                 } else {
                     None
                 };

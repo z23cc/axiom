@@ -38,6 +38,27 @@ impl<'a> SmtBuilder<'a> {
                     return Some(());
                 }
             }
+            if let Some(Expr::Try { expr: inner, .. }) = tail {
+                let paths = self.eval_try_source_paths(inner, &mut cur, initial)?;
+                for (mut pstate, raw) in paths {
+                    match self.split_try_val(&raw) {
+                        Some(Err(early)) => {
+                            pstate.return_val = Some(early);
+                            pstate.returned = true;
+                            out_paths.push(pstate);
+                        }
+                        Some(Ok(unwrapped)) => {
+                            pstate.return_val = Some(unwrapped);
+                            out_paths.push(pstate);
+                        }
+                        None => {
+                            pstate.return_val = Some(raw);
+                            out_paths.push(pstate);
+                        }
+                    }
+                }
+                return Some(());
+            }
             cur.return_val = Some(match tail {
                 Some(tail) => self.eval_expr(tail, &mut cur, initial, true)?,
                 None => SymVal::Unit,
@@ -50,6 +71,54 @@ impl<'a> SmtBuilder<'a> {
             Stmt::Let {
                 name, ty, value, ..
             } => {
+                if let Expr::Try { expr: inner, .. } = value {
+                    let paths = self.eval_try_source_paths(inner, &mut cur, initial)?;
+                    for (mut pstate, raw) in paths {
+                        let mut v = match self.split_try_val(&raw) {
+                            Some(Err(early)) => {
+                                pstate.return_val = Some(early);
+                                pstate.returned = true;
+                                out_paths.push(pstate);
+                                continue;
+                            }
+                            Some(Ok(unwrapped)) => unwrapped,
+                            None => raw,
+                        };
+                        if let Some(ty) = ty {
+                            v = self.conform(v, ty);
+                        }
+                        if let Some(TypeExpr::Named(aname)) = ty {
+                            if let Some(td) = self.refinements.get(aname) {
+                                let mut rstate = pstate.clone();
+                                rstate.vars.insert("self".into(), v.clone());
+                                let rsnap = rstate.clone();
+                                let rsmt =
+                                    self.eval_scalar(&td.predicate, &mut rstate, &rsnap, false)?;
+                                self.obligations.push(Obligation {
+                                    clause_label: format!(
+                                        "let refinement `{}: {}`: {}",
+                                        name,
+                                        aname,
+                                        fmt::format_expr(&td.predicate)
+                                    ),
+                                    fault_kind: format!("refinement_violated({})", aname),
+                                    path_conds: pstate.path_conds.clone(),
+                                    assertion: rsmt,
+                                    extra_assumptions: pstate.assumptions.clone(),
+                                    suggestions: vec![format!(
+                                        "ensure value assigned to `{}` satisfies `{}`",
+                                        name,
+                                        fmt::format_expr(&td.predicate)
+                                    )],
+                                    inspect_exprs: pstate.inspect_exprs.clone(),
+                                });
+                            }
+                        }
+                        pstate.bind(name, v);
+                        self.exec_stmts(rest, tail, pstate, initial, out_paths)?;
+                    }
+                    return Some(());
+                }
                 let mut v = self.eval_expr(value, &mut cur, initial, true)?;
                 if let Some(ty) = ty {
                     v = self.conform(v, ty);
@@ -236,6 +305,20 @@ impl<'a> SmtBuilder<'a> {
                 self.exec_stmts(rest, tail, cur, initial, out_paths)
             }
             Stmt::Return { value, .. } => {
+                if let Some(Expr::Try { expr: inner, .. }) = value {
+                    let paths = self.eval_try_source_paths(inner, &mut cur, initial)?;
+                    for (mut pstate, raw) in paths {
+                        let rv = match self.split_try_val(&raw) {
+                            Some(Err(early)) => early,
+                            Some(Ok(unwrapped)) => unwrapped,
+                            None => raw,
+                        };
+                        pstate.return_val = Some(rv);
+                        pstate.returned = true;
+                        out_paths.push(pstate);
+                    }
+                    return Some(());
+                }
                 cur.return_val = Some(match value {
                     Some(v) => self.eval_expr(v, &mut cur, initial, true)?,
                     None => SymVal::Unit,

@@ -173,10 +173,45 @@ impl<'a> Interpreter<'a> {
             Expr::Comptime { expr: inner, .. } => {
                 self.eval_own_body(inner, env, old_env, old_tables)
             }
-            Expr::Try { expr: inner, .. } => self.eval_expr(inner, env, old_env, old_tables),
+            Expr::Try { expr: inner, .. } => self.eval_try(inner, env, old_env, old_tables),
             Expr::FormatStr { parts, .. } => self.eval_format_str(parts, env, old_env, old_tables),
             Expr::VecLit { elems, .. } => self.eval_vec_lit(elems, env, old_env, old_tables),
         }
+    }
+
+    #[inline(never)]
+    fn eval_try(
+        &mut self,
+        inner: &Expr,
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<Value, RuntimeFault> {
+        let v = self.eval_expr(inner, env, old_env, old_tables)?;
+        if let Value::Variant(ref ts, ref variant, ref fields) = v {
+            if let Some(kind) = self.types.classify_try_ty(&TypeExpr::Named(ts.clone())) {
+                match (kind, variant.as_str()) {
+                    (crate::verify::expr_ty::TryKind::Option { some_field, .. }, "Some") => {
+                        if let Some(val) = fields.get(&some_field) {
+                            return Ok(val.clone());
+                        }
+                    }
+                    (crate::verify::expr_ty::TryKind::Option { .. }, "None") => {
+                        return Err(RuntimeFault::ReturnFromExpr(Box::new(v)));
+                    }
+                    (crate::verify::expr_ty::TryKind::Result { ok_field, .. }, "Ok") => {
+                        if let Some(val) = fields.get(&ok_field) {
+                            return Ok(val.clone());
+                        }
+                    }
+                    (crate::verify::expr_ty::TryKind::Result { .. }, "Err") => {
+                        return Err(RuntimeFault::ReturnFromExpr(Box::new(v)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(v)
     }
 
     #[inline(never)]

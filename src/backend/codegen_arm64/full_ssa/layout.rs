@@ -72,6 +72,7 @@ pub(super) struct FullSsaLayout {
     pub(super) const_strs: HashMap<ValueId, String>,
     pub(super) const_ints: HashMap<ValueId, i128>,
     pub(super) memo_key_off: Option<usize>,
+    pub(super) sret_ptr_off: Option<usize>,
     pub(super) frame_bytes: usize,
 }
 
@@ -147,6 +148,12 @@ impl Arm64Emitter {
         } else {
             None
         };
+        let sret_ptr_off = if ssa.name != "main" && self.ssa_type_word_width(&ssa.ret_ty) > 4 {
+            frame_bytes += 8;
+            Some(frame_bytes)
+        } else {
+            None
+        };
 
         for (idx, (_, pty, pid)) in ssa.params.iter().enumerate() {
             let is_mut = ssa.param_modes.get(idx) == Some(&ParamMode::Mut);
@@ -214,7 +221,19 @@ impl Arm64Emitter {
             const_strs,
             const_ints,
             memo_key_off,
+            sret_ptr_off,
             frame_bytes,
+        }
+    }
+
+    /// Store `X{rs}` into `[SP + word_idx*8]`. Safe for arbitrary `word_idx` (uses `X16` if `>= 4096`).
+    pub(super) fn emit_str_sp_word(&mut self, rs: u32, word_idx: usize) {
+        if word_idx < 4096 {
+            self.emit(0xf900_0000 | ((word_idx as u32) << 10) | (31 << 5) | (rs & 31));
+        } else {
+            self.emit_imm64_reg(16, (word_idx * 8) as u64);
+            self.emit(0x8b30_63f0); // ADD X16, SP, X16, UXTX
+            self.emit(0xf900_0000 | (16 << 5) | (rs & 31));
         }
     }
 

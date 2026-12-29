@@ -285,6 +285,7 @@ fn check_items(m: &Module) -> CheckResult {
     }
 
     let mut drop_targets = BTreeSet::new();
+    let mut seen_trait_impls: BTreeSet<(String, String)> = BTreeSet::new();
     let mut checker = Checker {
         structs,
         tables,
@@ -422,9 +423,115 @@ fn check_items(m: &Module) -> CheckResult {
                     }
                 } else if !im.trait_name.is_empty() && im.trait_name != im.target_ty {
                     let tname = &im.trait_name;
+                    if !seen_trait_impls.insert((tname.clone(), im.target_ty.clone())) {
+                        checker.error(
+                            "DUPLICATE_TRAIT_IMPL",
+                            &im.target_ty,
+                            im.span,
+                            format!(
+                                "duplicate implementation of trait `{}` for `{}`",
+                                tname, im.target_ty
+                            ),
+                            vec!["remove the duplicate `impl` block".into()],
+                        );
+                    }
                     if let Some(tr) = checker.traits.get(tname).cloned() {
+                        let self_ty = crate::opt::generic_types::parse_type_from_str(&im.target_ty);
+                        let self_subst = BTreeMap::from([("Self".to_string(), self_ty)]);
+                        let norm_ty = |checker: &Checker, ty: &TypeExpr| -> TypeExpr {
+                            let sub = crate::opt::generic_types::subst_type_expr(ty, &self_subst);
+                            let res = checker.resolve_alias(&sub).clone();
+                            match res {
+                                TypeExpr::Named(ref n) => {
+                                    crate::opt::generic_types::parse_type_from_str(n)
+                                }
+                                other => other,
+                            }
+                        };
                         for req_m in &tr.methods {
-                            if !im.methods.iter().any(|m| m.name == req_m.name) {
+                            if let Some(imp_m) = im.methods.iter().find(|m| m.name == req_m.name) {
+                                if imp_m.params.len() != req_m.params.len() {
+                                    checker.error(
+                                        "TRAIT_SIGNATURE_MISMATCH",
+                                        &im.target_ty,
+                                        imp_m.span,
+                                        format!(
+                                            "method `{}` in `impl {} for {}` has {} parameter(s), but trait `{}` requires {}",
+                                            req_m.name,
+                                            tname,
+                                            im.target_ty,
+                                            imp_m.params.len(),
+                                            tname,
+                                            req_m.params.len()
+                                        ),
+                                        vec![],
+                                    );
+                                } else {
+                                    for (idx, (rp, ip)) in
+                                        req_m.params.iter().zip(&imp_m.params).enumerate()
+                                    {
+                                        if rp.mode != ip.mode {
+                                            checker.error(
+                                                "TRAIT_SIGNATURE_MISMATCH",
+                                                &im.target_ty,
+                                                ip.span,
+                                                format!(
+                                                    "parameter #{} (`{}`) of `{}` in `impl {} for {}` has mode `{:?}`, expected `{:?}` from trait `{}`",
+                                                    idx + 1,
+                                                    ip.name,
+                                                    req_m.name,
+                                                    tname,
+                                                    im.target_ty,
+                                                    ip.mode,
+                                                    rp.mode,
+                                                    tname
+                                                ),
+                                                vec![],
+                                            );
+                                        }
+                                        let rty = norm_ty(&checker, &rp.ty);
+                                        let ity = norm_ty(&checker, &ip.ty);
+                                        if rty != ity {
+                                            checker.error(
+                                                "TRAIT_SIGNATURE_MISMATCH",
+                                                &im.target_ty,
+                                                ip.span,
+                                                format!(
+                                                    "parameter #{} (`{}`) of `{}` in `impl {} for {}` has type `{}`, expected `{}` from trait `{}`",
+                                                    idx + 1,
+                                                    ip.name,
+                                                    req_m.name,
+                                                    tname,
+                                                    im.target_ty,
+                                                    ity.display(),
+                                                    rty.display(),
+                                                    tname
+                                                ),
+                                                vec![],
+                                            );
+                                        }
+                                    }
+                                }
+                                let rret = norm_ty(&checker, &req_m.ret_ty);
+                                let iret = norm_ty(&checker, &imp_m.ret_ty);
+                                if rret != iret {
+                                    checker.error(
+                                        "TRAIT_SIGNATURE_MISMATCH",
+                                        &im.target_ty,
+                                        imp_m.span,
+                                        format!(
+                                            "method `{}` in `impl {} for {}` returns `{}`, expected `{}` from trait `{}`",
+                                            req_m.name,
+                                            tname,
+                                            im.target_ty,
+                                            iret.display(),
+                                            rret.display(),
+                                            tname
+                                        ),
+                                        vec![],
+                                    );
+                                }
+                            } else {
                                 checker.error(
                                     "TRAIT_MISSING_METHOD",
                                     &im.target_ty,
@@ -440,6 +547,23 @@ fn check_items(m: &Module) -> CheckResult {
                                 );
                             }
                         }
+                        for imp_m in &im.methods {
+                            if !tr.methods.iter().any(|rm| rm.name == imp_m.name) {
+                                checker.error(
+                                    "TRAIT_UNKNOWN_METHOD",
+                                    &im.target_ty,
+                                    imp_m.span,
+                                    format!(
+                                        "method `{}` is not a member of trait `{}`",
+                                        imp_m.name, tname
+                                    ),
+                                    vec![format!(
+                                        "move `{}` to an inherent `impl {} {{ ... }}` block or add it to `trait {}`",
+                                        imp_m.name, im.target_ty, tname
+                                    )],
+                                );
+                            }
+                        }
                     } else {
                         checker.error(
                             "UNKNOWN_TRAIT",
@@ -450,12 +574,27 @@ fn check_items(m: &Module) -> CheckResult {
                         );
                     }
                 }
+                let saved_impl_tps = checker.active_type_params.clone();
+                for tp in &im.type_params {
+                    checker.active_type_params.insert(tp.clone());
+                }
                 for mf in &im.methods {
                     if mf.params.first().is_none_or(|p| p.name != "self") {
                         checker.reserve_builtin_module(&im.target_ty, &mf.name, mf.span);
                     }
+                    // Skip checking stdlib `Option<T>::unwrap_or` / `Result<T, E>::unwrap_or`
+                    // when instantiated with an owned heap handle `T`: uncalled instances must
+                    // not reject valid `Option<Vec>` programs, while actual call sites report
+                    // `DROP_ALIAS` in `methods.rs`.
+                    if mf.origin_module.as_deref() == Some("<stdlib>/std_result")
+                        && mf.name == "unwrap_or"
+                        && checker.is_owned_heap_handle_ty(&mf.ret_ty)
+                    {
+                        continue;
+                    }
                     checker.check_fn(mf);
                 }
+                checker.active_type_params = saved_impl_tps;
             }
             Item::Effect(ef) => {
                 for op in &ef.ops {
@@ -777,6 +916,47 @@ impl Checker {
                 format!("`{module}.{method}` calls the built-in module `{module}`"),
                 vec![format!("rename `{module}`")],
             );
+        }
+    }
+
+    pub(in crate::verify::check) fn classify_try_ty(
+        &self,
+        ty: &TypeExpr,
+    ) -> Option<crate::verify::expr_ty::TryKind> {
+        let by_name = |name: &str| {
+            if let Some(ts) = self.typestates.get(name) {
+                return crate::verify::expr_ty::classify_try_variants(
+                    name,
+                    &ts.variants,
+                    &BTreeMap::new(),
+                );
+            }
+            let (base, args) = crate::opt::generic_types::parse_generic_inst_str(name)?;
+            let ts = self.typestates.get(&base)?;
+            let subst: BTreeMap<String, TypeExpr> =
+                ts.type_params.iter().cloned().zip(args).collect();
+            crate::verify::expr_ty::classify_try_variants(name, &ts.variants, &subst)
+        };
+        let resolved = self.resolve_alias(ty);
+        let inner = match resolved {
+            TypeExpr::Secret(_, i) | TypeExpr::Tainted(i) => self.resolve_alias(i),
+            other => other,
+        };
+        match inner {
+            TypeExpr::Named(n) => by_name(n),
+            TypeExpr::Typestate(ts, arg) => {
+                if let Some(tdef) = self.typestates.get(ts) {
+                    if tdef.variants.iter().any(|v| v.name == *arg) {
+                        return crate::verify::expr_ty::classify_try_variants(
+                            ts,
+                            &tdef.variants,
+                            &BTreeMap::new(),
+                        );
+                    }
+                }
+                by_name(&format!("{ts}<{arg}>")).or_else(|| by_name(ts))
+            }
+            _ => None,
         }
     }
 

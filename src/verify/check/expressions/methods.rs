@@ -713,6 +713,22 @@ impl Checker {
                             } else {
                                 &mf.params[..]
                             };
+                            if mf.origin_module.as_deref() == Some("<stdlib>/std_result")
+                                && mf.name == "unwrap_or"
+                                && self.is_owned_heap_handle_ty(&mf.ret_ty)
+                            {
+                                self.error(
+                                    "DROP_ALIAS",
+                                    &f.name,
+                                    *span,
+                                    format!(
+                                        "cannot move owned handle ({}) out of `{}` via `unwrap_or`; match and borrow the inner value instead",
+                                        mf.ret_ty.display(),
+                                        tname
+                                    ),
+                                    vec![],
+                                );
+                            }
                             let cname = format!("{}.{}", tname, method);
                             return self.check_callable_invocation(
                                 &cname,
@@ -1080,6 +1096,22 @@ impl Checker {
                 } else {
                     &mf.params[..]
                 };
+                if mf.origin_module.as_deref() == Some("<stdlib>/std_result")
+                    && mf.name == "unwrap_or"
+                    && self.is_owned_heap_handle_ty(&mf.ret_ty)
+                {
+                    self.error(
+                        "DROP_ALIAS",
+                        &f.name,
+                        *span,
+                        format!(
+                            "cannot move owned handle ({}) out of `{}` via `unwrap_or`; match and borrow the inner value instead",
+                            mf.ret_ty.display(),
+                            tname
+                        ),
+                        vec![],
+                    );
+                }
                 let cname = format!("{}.{}", tname, method);
                 return self.check_callable_invocation(
                     &cname,

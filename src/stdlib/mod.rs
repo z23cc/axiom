@@ -23,6 +23,7 @@ pub(crate) fn module_source(name: &str) -> Option<&'static str> {
         "std_gguf" => Some(include_str!("std_gguf.ax")),
         "std_kv" => Some(include_str!("std_kv.ax")),
         "std_tokenizer" => Some(include_str!("std_tokenizer.ax")),
+        "std_result" => Some(include_str!("std_result.ax")),
         _ => None,
     }
 }
@@ -63,6 +64,7 @@ fn parsed_stdlib_items(mod_name: &str) -> Option<&'static [Item]> {
             "std_gguf",
             "std_kv",
             "std_tokenizer",
+            "std_result",
         ] {
             if let Some(src) = module_source(name) {
                 let mut std_mod = crate::parser::parse_module(src).unwrap_or_else(|e| {
@@ -85,16 +87,41 @@ pub fn link_referenced_stdlib(m: &mut Module) {
     collect_module_refs(m, &mut refs);
 
     let mut defined_structs = BTreeSet::new();
+    let mut defined_typestates = BTreeSet::new();
     let mut defined_externs = BTreeSet::new();
     for item in &m.items {
         match item {
             Item::Struct(s) => {
                 defined_structs.insert(s.name.clone());
             }
+            Item::Typestate(ts) => {
+                defined_typestates.insert(ts.name.clone());
+            }
             Item::ExternFn(ef) => {
                 defined_externs.insert(ef.name.clone());
             }
             _ => {}
+        }
+    }
+
+    // Selectively link standard `Option<T>` and/or `Result<T, E>` (without clobbering any
+    // user-defined enum of the same name).
+    let want_option = refs.contains("Option") && !defined_typestates.contains("Option");
+    let want_result = refs.contains("Result") && !defined_typestates.contains("Result");
+    if want_option || want_result {
+        if let Some(items) = parsed_stdlib_items("std_result") {
+            for item in items {
+                let keep = match item {
+                    Item::Typestate(ts) if ts.name == "Option" => want_option,
+                    Item::Typestate(ts) if ts.name == "Result" => want_result,
+                    Item::Impl(im) if im.target_ty.starts_with("Option<") => want_option,
+                    Item::Impl(im) if im.target_ty.starts_with("Result<") => want_result,
+                    _ => false,
+                };
+                if keep {
+                    m.items.push(item.clone());
+                }
+            }
         }
     }
 
@@ -388,21 +415,26 @@ fn collect_fn_refs(f: &FnDef, out: &mut BTreeSet<String>) {
     collect_block_refs(&f.body, out);
 }
 
+fn collect_named_ref(raw: &str, out: &mut BTreeSet<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    out.insert(trimmed.to_string());
+    if let Some((base, args)) = crate::opt::generic_types::parse_generic_inst_str(trimmed) {
+        out.insert(base);
+        for arg in args {
+            collect_ty_refs(&arg, out);
+        }
+    }
+}
+
 fn collect_ty_refs(ty: &TypeExpr, out: &mut BTreeSet<String>) {
     match ty {
-        TypeExpr::Named(n) => {
-            out.insert(n.clone());
-            if let Some(inner) = n.strip_prefix("Channel<").and_then(|s| s.strip_suffix('>')) {
-                out.insert(inner.trim().to_string());
-            }
-            if let Some(inner) = n.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
-                out.insert(inner.trim().to_string());
-            }
-            if let Some(inner) = n.strip_prefix("Map<").and_then(|s| s.strip_suffix('>')) {
-                for part in inner.split(',') {
-                    out.insert(part.trim().to_string());
-                }
-            }
+        TypeExpr::Named(n) => collect_named_ref(n, out),
+        TypeExpr::Typestate(base, arg) => {
+            collect_named_ref(base, out);
+            collect_named_ref(arg, out);
         }
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => collect_ty_refs(inner, out),
         TypeExpr::Union(alts) => {
@@ -496,12 +528,15 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
             }
         }
         Expr::StructLit { name, fields, .. } => {
-            out.insert(name.clone());
+            collect_named_ref(name, out);
             for (_, v) in fields {
                 collect_expr_refs(v, out);
             }
         }
-        Expr::VariantLit { fields, .. } => {
+        Expr::VariantLit {
+            typestate, fields, ..
+        } => {
+            collect_named_ref(typestate, out);
             for (_, v) in fields {
                 collect_expr_refs(v, out);
             }
@@ -533,6 +568,9 @@ fn collect_expr_refs(e: &Expr, out: &mut BTreeSet<String>) {
         } => {
             collect_expr_refs(scrutinee, out);
             for a in arms {
+                if let Pattern::Variant { typestate, .. } = &a.pattern {
+                    collect_named_ref(typestate, out);
+                }
                 if let Some(g) = &a.guard {
                     collect_expr_refs(g, out);
                 }

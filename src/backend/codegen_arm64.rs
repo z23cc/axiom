@@ -852,23 +852,6 @@ impl Arm64Emitter {
                 slots.push(Slot::Serial(f, key));
                 continue;
             }
-            let param_slots: usize = f
-                .params
-                .iter()
-                .map(|p| {
-                    if p.mode == ParamMode::Mut {
-                        1
-                    } else {
-                        self.layout.type_expr_word_width(&p.ty)
-                    }
-                })
-                .sum();
-            if param_slots > 8 {
-                return Err(format!(
-                    "`--fast` backend supports up to 8 flattened parameter registers (`{}` needs {})",
-                    f.name, param_slots
-                ));
-            }
             if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
                 slots.push(Slot::Hit(f.name.clone(), hit));
             } else {
@@ -1010,12 +993,6 @@ impl Arm64Emitter {
                 }
             })
             .sum();
-        if param_slots > 8 {
-            return Err(format!(
-                "`--fast` backend supports up to 8 flattened parameter registers (`{}` needs {})",
-                f.name, param_slots
-            ));
-        }
         let f_off = self.words.len();
         self.fn_offsets.insert(f.name.clone(), f_off);
 

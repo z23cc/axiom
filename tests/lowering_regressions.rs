@@ -625,16 +625,47 @@ fn main() -> u64 { pick((), 3) }
     assert!(x86_unit.is_ok(), "x86_64 unit arg failed: {x86_unit:?}");
 
     let wide_src = r#"module wide
-struct Five { a: u64, b: u64, c: u64, d: u64, e: u64 }
-fn main() -> u64 { let x = make(); x.a }
-fn make() -> Five { Five { a: 1, b: 2, c: 3, d: 4, e: 5 } }
+struct Ten { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64 }
+fn make(seed: u64) -> Ten {
+    Ten {
+        a: seed + 1, b: seed + 2, c: seed + 3, d: seed + 4, e: seed + 5,
+        f: seed + 6, g: seed + 7, h: seed + 8, i: seed + 9, j: seed + 10,
+    }
+}
+fn sum_ten(t: Ten, extra: u64) -> u64 {
+    t.a + t.b + t.c + t.d + t.e + t.f + t.g + t.h + t.i + t.j + extra
+}
+fn make_tail(n: u64, seed: u64) -> Ten {
+    if n == 0 {
+        return make(seed);
+    }
+    make_tail(n - 1, seed + 1)
+}
+fn main() -> u64 {
+    let x = make_tail(5, 10);
+    // seed becomes 15 -> 16+17+...+25 = 205, plus extra 7 = 212
+    sum_ten(x, 7)
+}
 "#;
     let m_wide = axiom::parser::parse_module(wide_src).unwrap();
     let x86_wide = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&m_wide);
     assert!(
-        x86_wide.is_err(),
-        "x86_64 wide return (>4 words) should return an error, not panic"
+        x86_wide.is_ok(),
+        "x86_64 sret (>4-word return + >6-word stack args) failed: {x86_wide:?}"
     );
+    let arm_wide = axiom::codegen_arm64::compile_to_arm64_jit_words(&m_wide);
+    assert!(
+        arm_wide.is_ok(),
+        "ARM64 sret (>4-word return + >8-word stack args) failed: {arm_wide:?}"
+    );
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let jit_res = axiom::codegen_x86_64::jit_run_native(&m_wide).unwrap();
+        assert_eq!(jit_res.value, axiom::codegen_arm64::JitValue::U64(212));
+    }
 
     let ext_abi_src = r#"module ext_abi
 extern fn axiom_str_len(s: str) -> f64;

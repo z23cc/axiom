@@ -523,12 +523,6 @@ impl X86Emitter {
                     }
                 })
                 .sum();
-            if param_slots > 6 {
-                return Err(format!(
-                    "`x86_64-fast` supports up to 6 flattened parameter registers (`{}` needs {})",
-                    f.name, param_slots
-                ));
-            }
             if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
                 slots.push(Slot::Hit(f.name.clone(), hit));
             } else {
@@ -662,12 +656,6 @@ impl X86Emitter {
                 }
             })
             .sum();
-        if param_slots > 6 {
-            return Err(format!(
-                "`x86_64-fast` supports up to 6 flattened parameter registers (`{}` needs {})",
-                f.name, param_slots
-            ));
-        }
 
         let off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), off);

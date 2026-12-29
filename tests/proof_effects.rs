@@ -530,30 +530,49 @@ fn untracked_container_and_operator_results_need_simulation() {
 
 #[test]
 fn method_results_and_writes_depend_on_the_receiver_and_impl() {
-    let bound = "trait P { fn put(self: Self) -> u64; }
-                 struct S { a: u64 }";
-    for (method, result, claim, status) in [
+    // Valid matching impls: u64 proves boundedness, i64 preserves signedness (no false Proven).
+    for (ret_ty, body, result, claim, status) in [
         (
-            "u64 { self.a }",
+            "u64",
+            "self.a",
             "if v > 100 { 100 } else { v }",
             "r <= 100",
             Proven,
         ),
         (
-            "i64 { -1 }",
+            "i64",
+            "-1",
             "if v >= 0 { 1 } else { 2 }",
             "r == 1",
             FallbackSim,
         ),
     ] {
         let source = format!(
-            "{bound}
-             impl P for S {{ fn put(self: S) -> {method} }}
+            "trait P {{ fn put(self: Self) -> {ret_ty}; }}
+             struct S {{ a: u64 }}
+             impl P for S {{ fn put(self: S) -> {ret_ty} {{ {body} }} }}
              fn f<X: P>(x: X) -> u64 CLAIM {{ let v = x.put(); {result} }}
              fn main() -> u64 {{ f(S {{ a: 500 }}) }}"
         );
         assert_claim(&source, claim, status);
     }
+
+    // Mismatched impl return type vs trait declaration is now rejected statically at Tier 0.
+    let mismatched = axiom::parser::parse_module(
+        "module m
+         trait P { fn put(self: Self) -> u64; }
+         struct S { a: u64 }
+         impl P for S { fn put(self: S) -> i64 { -1 } }",
+    )
+    .unwrap();
+    let chk = axiom::check::check_module(&mismatched);
+    assert!(
+        chk.diagnostics
+            .iter()
+            .any(|d| d.code == "TRAIT_SIGNATURE_MISMATCH"),
+        "{:?}",
+        chk.diagnostics
+    );
 
     let methods = "struct S { a: u64 }
         struct R { b: u64 }
