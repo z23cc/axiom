@@ -766,3 +766,166 @@ fn main() -> u64 {
         );
     }
 }
+
+#[test]
+fn pure_axiom_http_and_kv_stdlib_execute_across_interpreter_jit_llvm_and_wasm() {
+    let src = r#"module pure_http_kv
+
+fn run_http_kv() -> u64 {
+    let req: str = "POST /users/42/posts/7?sort=desc&limit=25 HTTP/1.1\r\nHost: edge.axiom\r\nX-Api-Version:  3 \r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+    let meth: str = Http.parse_method(req);
+    let path: str = Http.parse_path(req);
+    let limit: u64 = Str.to_u64(Http.parse_query(req, "limit"));
+    let ver: u64 = Str.to_u64(Http.parse_header(req, "x-api-version"));
+    let body: str = Http.parse_body(req);
+    let matched: bool = Http.match_route("/users/:uid/posts/:pid", path)
+        && !Http.match_route("/users/:uid/comments", path);
+    let uid: u64 = Str.to_u64(Http.route_param("/users/:uid/posts/:pid", path, "uid"));
+    let pid: u64 = Str.to_u64(Http.route_param("/users/:uid/posts/:pid", path, "pid"));
+    let resp: str = Http.response("200 OK", "application/json", body);
+    let resp_ok: u64 = if Str.starts_with(resp, "HTTP/1.1 200 OK\r\n")
+        && Str.contains(resp, "Content-Length: 11\r\n")
+        && Str.ends_with(resp, "\r\n\r\n{\"ok\":true}")
+    {
+        1000
+    } else {
+        0
+    };
+
+    let mut kv = KvStore.new();
+    kv.set("method", meth);
+    kv.set("host", Http.parse_header(req, "HOST"));
+    kv.set_u64("hits", 10);
+    let after_incr: u64 = kv.incr("hits", 5);
+    let fallback_ok: u64 = if Str.eq(kv.get_or("missing", "none"), "none")
+        && Str.eq(kv.get("method"), "POST")
+        && Str.eq(kv.get("host"), "edge.axiom")
+    {
+        100
+    } else {
+        0
+    };
+    let rm_ok: u64 = if kv.remove("host") && !kv.has("host") && kv.len() == 2 {
+        10
+    } else {
+        0
+    };
+    let match_ok: u64 = if matched { 1 } else { 0 };
+    resp_ok + fallback_ok + rm_ok + match_ok + uid + pid + limit + ver + after_incr + kv.get_u64("hits")
+}
+
+fn main() -> u64 {
+    run_http_kv()
+}
+"#;
+    // Expected sum:
+    // resp_ok(1000) + fallback_ok(100) + rm_ok(10) + match_ok(1)
+    // + uid(42) + pid(7) + limit(25) + ver(3) + after_incr(15) + get_u64(15) = 1218
+    let m = axiom::parser::parse_module(src).unwrap();
+    let check = axiom::check::check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+
+    // 1. Interpreter
+    let mut interp = axiom::runtime::Interpreter::new(&m, 0);
+    assert_eq!(
+        interp.call_fn("main", &mut []).unwrap(),
+        axiom::runtime::interpreter::Value::U64(1218)
+    );
+
+    // 2. Native JIT (with leak check wrapper!)
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let leak_src = format!(
+            "{src}\nfn check_zero_leak() -> u64 {{\n    let l0: u64 = Mem.live_allocs();\n    let r: u64 = run_http_kv();\n    let l1: u64 = Mem.live_allocs();\n    let bonus: u64 = if l1 == l0 {{ 5000 }} else {{ 0 }};\n    r + bonus\n}}\n"
+        );
+        let lm = axiom::parser::parse_module(&leak_src).unwrap();
+        let res = axiom::codegen_x86_64::jit_run_native(&lm).unwrap();
+        assert_eq!(res.value, axiom::codegen_arm64::JitValue::U64(1218));
+        // Also verify check_zero_leak via main override:
+        let leak_main = leak_src.replace(
+            "fn main() -> u64 {\n    run_http_kv()\n}",
+            "fn main() -> u64 {\n    check_zero_leak()\n}",
+        );
+        let lm2 = axiom::parser::parse_module(&leak_main).unwrap();
+        let res2 = axiom::codegen_x86_64::jit_run_native(&lm2).unwrap();
+        assert_eq!(
+            res2.value,
+            axiom::codegen_arm64::JitValue::U64(6218),
+            "KvStore recursive drop glue must leave 0 live allocs"
+        );
+    }
+
+    // 3. LLVM Native
+    if Path::new("/opt/homebrew/opt/llvm/bin/clang").is_file()
+        || Command::new("clang").arg("--version").output().is_ok()
+    {
+        let llvm_out = cli(
+            "pure-http-kv-llvm",
+            src,
+            &[
+                "build",
+                "main.ax",
+                "--target",
+                "native",
+                "-o",
+                "./program",
+                "--run",
+            ],
+            0,
+        );
+        assert!(
+            llvm_out.trim_end().ends_with("[Axiom Native] 1218"),
+            "{llvm_out}"
+        );
+    }
+
+    // 4. WebAssembly (V8 execution — pure Axiom Http + KvStore with zero C FFI!)
+    let wasm = axiom::codegen_wasm::emit_wasm_module(&m, &std::collections::BTreeMap::new())
+        .expect("emit wasm for pure Http + KvStore");
+    assert!(wasm.exported_fns.contains(&"main".to_string()));
+    if Command::new("node").arg("--version").output().is_ok() {
+        let dir = std::env::temp_dir().join(format!("axiom-pure-http-kv-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let wasm_path = dir.join("http_kv.wasm");
+        fs::write(&wasm_path, &wasm.bytes).unwrap();
+        let js = format!(
+            r#"const fs = require('fs');
+const bytes = fs.readFileSync({:?});
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
+  console.log(instance.exports.main().toString());
+}});"#,
+            wasm_path.to_str().unwrap()
+        );
+        let out = Command::new("node").args(["-e", &js]).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "V8 exec failed for pure Http + KvStore: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1218");
+    }
+
+    // 5. Verify KvCache pure-Axiom metadata helpers (`capacity`, `head_dim`, `remaining`, `is_full`)
+    let kv_meta_src = r#"module kv_meta
+fn main() -> u64 {
+    let kv = KvCache.new(8, 16);
+    let cap: u64 = kv.capacity();
+    let dim: u64 = kv.head_dim();
+    let rem: u64 = kv.remaining();
+    let full: u64 = if kv.is_full() { 1 } else { 0 };
+    cap * 100 + dim * 10 + rem + full
+}
+"#;
+    let km = axiom::parser::parse_module(kv_meta_src).unwrap();
+    let mut ki = axiom::runtime::Interpreter::new(&km, 0);
+    // 8*100 + 16*10 + 8 + 0 = 968
+    assert_eq!(
+        ki.call_fn("main", &mut []).unwrap(),
+        axiom::runtime::interpreter::Value::U64(968)
+    );
+}

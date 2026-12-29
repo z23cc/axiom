@@ -113,6 +113,46 @@ impl Z3Session {
 
         Ok(Z3Reply { status, model_raw })
     }
+
+    fn run_batch_statuses(&mut self, script: &str, count: usize) -> Result<Vec<String>, String> {
+        self.stdin
+            .write_all(b"(reset)\n")
+            .map_err(|e| e.to_string())?;
+        self.stdin
+            .write_all(script.as_bytes())
+            .map_err(|e| e.to_string())?;
+        self.stdin
+            .write_all(format!("\n(echo \"{}\")\n", SENTINEL).as_bytes())
+            .map_err(|e| e.to_string())?;
+        self.stdin.flush().map_err(|e| e.to_string())?;
+
+        let mut statuses = Vec::with_capacity(count);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self
+                .stdout
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("z3 pipe closed unexpectedly during batch".into());
+            }
+            if line.contains(SENTINEL) {
+                break;
+            }
+            let tr = line.trim();
+            if matches!(tr, "unsat" | "sat" | "unknown") {
+                statuses.push(tr.to_string());
+            }
+        }
+        if statuses.len() != count {
+            return Err(format!(
+                "z3 batch status count mismatch: expected {count}, got {}",
+                statuses.len()
+            ));
+        }
+        Ok(statuses)
+    }
 }
 
 impl Drop for Z3Session {
@@ -238,7 +278,7 @@ pub fn query_z3(script: &str, get_value_cmd: Option<&str>) -> Result<Z3Reply, St
                 p.queries_executed.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut cache_w) = p.cache.write() {
                     if cache_w.len() < 16384 && !cache_w.contains_key(&key) {
-                        if reply.status == "unsat" && get_value_cmd.is_none() {
+                        if reply.status == "unsat" {
                             append_z3_unsat_disk_cache(&key);
                         }
                         cache_w.insert(key, reply.clone());
@@ -262,6 +302,83 @@ pub fn query_z3_unsat(script: &str) -> bool {
     query_z3(script, None)
         .map(|r| r.status == "unsat")
         .unwrap_or(false)
+}
+
+/// Execute multiple `(push 1) ... (check-sat) (pop 1)` checks against one shared declaration
+/// header in a single Z3 pipe roundtrip, caching all-UNSAT batches in memory and on disk.
+pub fn query_z3_batch_statuses(
+    shared_header: &str,
+    checks: &[String],
+) -> Result<Vec<String>, String> {
+    let mut script = String::with_capacity(
+        shared_header.len() + checks.iter().map(|c| c.len() + 32).sum::<usize>(),
+    );
+    script.push_str(shared_header);
+    for chk in checks {
+        script.push_str("(push 1)\n");
+        script.push_str(chk);
+        script.push_str("(check-sat)\n(pop 1)\n");
+    }
+
+    let mut key_buf = Vec::with_capacity(script.len() + 8);
+    key_buf.extend_from_slice(b"BATCH\0");
+    key_buf.extend_from_slice(script.as_bytes());
+    let key = sha256_bytes(&key_buf);
+    let p = pool();
+
+    if let Ok(cache_r) = p.cache.read() {
+        if let Some(hit) = cache_r.get(&key) {
+            if hit.status == "unsat" {
+                p.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(vec!["unsat".to_string(); checks.len()]);
+            }
+        }
+    }
+
+    for attempt in 0..2 {
+        let mut session = {
+            let mut idle = p.idle_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            idle.pop()
+        };
+        if session.is_none() {
+            session = Some(Z3Session::spawn()?);
+            p.workers_spawned.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut sess = session.unwrap();
+        match sess.run_batch_statuses(&script, checks.len()) {
+            Ok(statuses) => {
+                {
+                    let mut idle = p.idle_sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if idle.len() < p.max_idle {
+                        idle.push(sess);
+                    }
+                }
+                p.queries_executed.fetch_add(1, Ordering::Relaxed);
+                if statuses.iter().all(|s| s == "unsat") {
+                    if let Ok(mut cache_w) = p.cache.write() {
+                        if cache_w.len() < 16384 && !cache_w.contains_key(&key) {
+                            append_z3_unsat_disk_cache(&key);
+                            cache_w.insert(
+                                key,
+                                Z3Reply {
+                                    status: "unsat".to_string(),
+                                    model_raw: String::new(),
+                                },
+                            );
+                        }
+                    }
+                }
+                return Ok(statuses);
+            }
+            Err(e) => {
+                drop(sess);
+                if attempt == 1 {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Err("z3 daemon pool unavailable".into())
 }
 
 pub fn pool_stats() -> (usize, usize) {

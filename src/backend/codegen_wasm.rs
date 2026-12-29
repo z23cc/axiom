@@ -12,7 +12,9 @@ use crate::backend::layout::NativeTypeLayout;
 use crate::opt::ssa::{SsaFn, SsaLowering, SsaOp, SsaType, Terminator, ValueId};
 use std::collections::BTreeMap;
 
+mod collections;
 mod linear_mem;
+use collections::WasmRtHelpers;
 use linear_mem::{
     collect_reachable_internal_helpers, emit_wasm_body_from_full_ssa, wasm_param_val_ty,
 };
@@ -151,6 +153,7 @@ pub fn emit_wasm_module(
             }
 
             let mut mem_pool = WasmMemPool::default();
+            let mut rt_helpers = WasmRtHelpers::new((3 + fns.len()) as u32);
             let mut code_bodies: Vec<Vec<u8>> = Vec::new();
             let mut total_rpc_calls = 0usize;
             let mut ssa_compiled_fns = 0usize;
@@ -182,6 +185,7 @@ pub fn emit_wasm_module(
                                 &fn_indices,
                                 &fn_defs_map,
                                 &mut mem_pool,
+                                &mut rt_helpers,
                             ) {
                                 code_bodies.push(body);
                                 ssa_compiled_fns += 1;
@@ -242,6 +246,7 @@ pub fn emit_wasm_module(
             }
 
             if helpers_ok {
+                rt_helpers.emit_into(&mut types, &mut fn_type_indices, &mut code_bodies);
                 break 'compile (
                     types,
                     fn_type_indices,

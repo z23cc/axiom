@@ -1,0 +1,128 @@
+//! Type expression parsing (`u64`, `Key<T>`, `Secret<O, T>`, `Tainted<T>`, generics, unions).
+
+use super::{ParseError, Parser};
+use crate::ast::*;
+use crate::lexer::TokenKind;
+
+impl Parser {
+    pub(super) fn parse_type(&mut self) -> Result<TypeExpr, ParseError> {
+        let first = self.parse_single_type()?;
+        if self.check(&TokenKind::Pipe) {
+            let mut items = vec![first];
+            while self.eat(&TokenKind::Pipe) {
+                items.push(self.parse_single_type()?);
+            }
+            Ok(TypeExpr::Union(items))
+        } else {
+            Ok(first)
+        }
+    }
+
+    pub(super) fn parse_single_type(&mut self) -> Result<TypeExpr, ParseError> {
+        let (mut name, _span) = self.expect_ident("type name")?;
+        if self.eat(&TokenKind::ColonColon) {
+            let (sub, _) = self.expect_ident("qualified type name")?;
+            name = format!("{}::{}", name, sub);
+        }
+        match name.as_str() {
+            "i64" => Ok(TypeExpr::I64),
+            "u64" => Ok(TypeExpr::U64),
+            "f64" => Ok(TypeExpr::F64),
+            "bool" => Ok(TypeExpr::Bool),
+            "str" => Ok(TypeExpr::Str),
+            "unit" => Ok(TypeExpr::Unit),
+            "Key" => {
+                self.expect(&TokenKind::Lt, "'<'")?;
+                let (tbl, _) = self.expect_ident("table name")?;
+                self.expect_gt()?;
+                Ok(TypeExpr::Key(tbl))
+            }
+            "Secret" => {
+                self.expect(&TokenKind::Lt, "'<'")?;
+                let (owner, _) = self.expect_ident("owner label")?;
+                self.expect(&TokenKind::Comma, "','")?;
+                let inner = self.parse_type()?;
+                self.expect_gt()?;
+                Ok(TypeExpr::Secret(owner, Box::new(inner)))
+            }
+            "Tainted" => {
+                self.expect(&TokenKind::Lt, "'<'")?;
+                let inner = self.parse_type()?;
+                self.expect_gt()?;
+                Ok(TypeExpr::Tainted(Box::new(inner)))
+            }
+            "Vec" => {
+                if self.eat(&TokenKind::Lt) {
+                    let inner = self.parse_type()?;
+                    self.expect_gt()?;
+                    if inner == TypeExpr::U64 {
+                        Ok(TypeExpr::Named("Vec".into()))
+                    } else {
+                        Ok(TypeExpr::Named(format!("Vec<{}>", inner.display())))
+                    }
+                } else {
+                    Ok(TypeExpr::Named("Vec".into()))
+                }
+            }
+            "Map" => {
+                if self.eat(&TokenKind::Lt) {
+                    let k = self.parse_type()?;
+                    self.expect(&TokenKind::Comma, "','")?;
+                    let v = self.parse_type()?;
+                    self.expect_gt()?;
+                    if k == TypeExpr::U64 && v == TypeExpr::U64 {
+                        Ok(TypeExpr::Named("Map".into()))
+                    } else {
+                        Ok(TypeExpr::Named(format!(
+                            "Map<{},{}>",
+                            k.display(),
+                            v.display()
+                        )))
+                    }
+                } else {
+                    Ok(TypeExpr::Named("Map".into()))
+                }
+            }
+            "Channel" => {
+                if self.eat(&TokenKind::Lt) {
+                    let inner = self.parse_type()?;
+                    self.expect_gt()?;
+                    if inner == TypeExpr::U64 {
+                        Ok(TypeExpr::Named("Channel".into()))
+                    } else {
+                        Ok(TypeExpr::Named(format!("Channel<{}>", inner.display())))
+                    }
+                } else {
+                    Ok(TypeExpr::Named("Channel".into()))
+                }
+            }
+            _ => {
+                if self.eat(&TokenKind::Lt) {
+                    let mut args = Vec::new();
+                    loop {
+                        args.push(self.parse_type()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_gt()?;
+                    if args.len() == 1 {
+                        if let TypeExpr::Named(ref single) = args[0] {
+                            if !single.contains('<') && !single.contains("::") {
+                                return Ok(TypeExpr::Typestate(name, single.clone()));
+                            }
+                        }
+                    }
+                    let joined = args
+                        .iter()
+                        .map(|t| t.display())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    Ok(TypeExpr::Named(format!("{}<{}>", name, joined)))
+                } else {
+                    Ok(TypeExpr::Named(name))
+                }
+            }
+        }
+    }
+}

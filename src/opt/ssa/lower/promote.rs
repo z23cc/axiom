@@ -144,14 +144,56 @@ fn promote_multi_store_scalar_allocas(ssa: &mut SsaFn, protected: &BTreeSet<Valu
     let mut new_phis_by_bb: HashMap<BlockId, Vec<PhiNode>> = HashMap::new();
 
     for (aid, aty) in candidates {
-        // 1. Iterative dominance-frontier phi placement for `aid`.
+        // 0. Compute single-variable `live_in` blocks for Pruned SSA so loop-local
+        //    allocas (e.g. `IfExpr` temps inside loops) never get dead Phis at loop headers!
+        let mut live_in: BTreeSet<BlockId> = BTreeSet::new();
+        let mut killed_before_use: BTreeSet<BlockId> = BTreeSet::new();
+        let mut live_work: Vec<BlockId> = Vec::new();
+        for bb in &ssa.blocks {
+            if !reachable.contains(&bb.id) {
+                continue;
+            }
+            let mut saw_store = false;
+            for inst in &bb.insts {
+                match &inst.op {
+                    SsaOp::Load { ptr, .. } if *ptr == aid => {
+                        if !saw_store && live_in.insert(bb.id) {
+                            live_work.push(bb.id);
+                        }
+                    }
+                    SsaOp::Store { ptr, .. } if *ptr == aid => {
+                        saw_store = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_store && !live_in.contains(&bb.id) {
+                killed_before_use.insert(bb.id);
+            }
+        }
+        while let Some(b) = live_work.pop() {
+            for &pred in &ssa.blocks[b].preds {
+                if reachable.contains(&pred)
+                    && !killed_before_use.contains(&pred)
+                    && live_in.insert(pred)
+                {
+                    live_work.push(pred);
+                }
+            }
+        }
+
+        // 1. Pruned iterative dominance-frontier phi placement for `aid`.
         let defs = &def_blocks[&aid];
         let mut phi_blocks: BTreeSet<BlockId> = BTreeSet::new();
         let mut work: Vec<BlockId> = defs.iter().copied().collect();
         while let Some(b) = work.pop() {
             if let Some(df) = ssa.dom_frontiers.get(b) {
                 for &y in df {
-                    if reachable.contains(&y) && phi_blocks.insert(y) && !defs.contains(&y) {
+                    if reachable.contains(&y)
+                        && live_in.contains(&y)
+                        && phi_blocks.insert(y)
+                        && !defs.contains(&y)
+                    {
                         work.push(y);
                     }
                 }

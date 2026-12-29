@@ -1,0 +1,454 @@
+//! LSP diagnostics, CodeLens, hover, code actions, formatting, inlay hints, and workspace symbols.
+
+use super::navigation::{collect_workspace_docs, format_lsp_range};
+use super::LspState;
+use crate::acp;
+use crate::ast::{Block, Item, Module, Span, Stmt};
+use crate::autofix::auto_fix_source;
+use crate::fmt;
+use crate::json::esc;
+use crate::oracle::explain_module_perf;
+use crate::parser::parse_module;
+use crate::smt::VerifyStatus;
+use crate::synth::synth_from_spec;
+use std::collections::BTreeMap;
+
+pub(super) fn build_publish_diagnostics(
+    proof_db: &mut crate::incremental::IncrementalDb,
+    uri: &str,
+    src: &str,
+) -> String {
+    let mut diags: Vec<String> = Vec::new();
+    let parsed = parse_module(src).map_err(|e| {
+        format!(
+            "parse error at {}:{}: {}",
+            e.span.line, e.span.col, e.message
+        )
+    });
+    let analyzed = parsed.map(|m| acp::analyze_module_incremental(proof_db, &m).0);
+    match analyzed {
+        Err(e) => {
+            diags.push(format!(
+                "{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":1}}}},\"severity\":1,\"source\":\"axiom-parser\",\"message\":{}}}",
+                esc(&e)
+            ));
+        }
+        Ok(rep) => {
+            for d in &rep.tier0.diagnostics {
+                let l = d.line.saturating_sub(1);
+                let c = d.col.saturating_sub(1);
+                let msg = format!("[{}] {}", d.code, d.message);
+                diags.push(format!(
+                    "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"source\":\"axiom-tier0\",\"code\":{},\"message\":{}}}",
+                    l, c, l, c + 1, esc(&d.code), esc(&msg)
+                ));
+            }
+            let fn_lines = collect_fn_lines(src);
+            for v in &rep.tier1 {
+                if v.status == VerifyStatus::ProofFailed {
+                    let l = fn_lines
+                        .get(&v.fn_name)
+                        .copied()
+                        .unwrap_or(1)
+                        .saturating_sub(1);
+                    let ce = v
+                        .counterexample
+                        .as_ref()
+                        .map(|c| {
+                            let assigns: Vec<String> = c
+                                .values
+                                .iter()
+                                .map(|(k, val)| format!("{}={}", k, val))
+                                .collect();
+                            format!(" [counterexample: {}]", assigns.join(", "))
+                        })
+                        .unwrap_or_default();
+                    let note = v.note.as_deref().unwrap_or("proof obligation violated");
+                    let msg = format!("Z3 ProofFailed for `{}`: {}{}", v.fn_name, note, ce);
+                    diags.push(format!(
+                        "{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":80}}}},\"severity\":1,\"source\":\"axiom-z3\",\"message\":{}}}",
+                        l, l, esc(&msg)
+                    ));
+                }
+            }
+        }
+    }
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{},\"diagnostics\":[{}]}}}}",
+        esc(uri),
+        diags.join(",")
+    )
+}
+
+pub(super) fn build_code_lenses(src: &str) -> Vec<String> {
+    let mut lenses = Vec::new();
+    let Ok(m) = parse_module(src) else {
+        return lenses;
+    };
+    let rep = acp::analyze_module(&m);
+    let perf = explain_module_perf(&m);
+    let perf_map: BTreeMap<String, Vec<String>> = perf
+        .functions
+        .into_iter()
+        .map(|f| (f.fn_name, f.optimizations_fired))
+        .collect();
+    let fn_lines = collect_fn_lines(src);
+    for v in &rep.tier1 {
+        let l = fn_lines
+            .get(&v.fn_name)
+            .copied()
+            .unwrap_or(1)
+            .saturating_sub(1);
+        let hash = rep
+            .csg
+            .nodes
+            .get(&v.fn_name)
+            .map(|n| n.hash.as_str())
+            .unwrap_or("0000");
+        let perf_suffix = perf_map
+            .get(&v.fn_name)
+            .filter(|hits| !hits.is_empty())
+            .map(|hits| format!(" | ⚡ {}", hits.join(", ")))
+            .unwrap_or_default();
+        let title = match v.status {
+            VerifyStatus::Proven => format!(
+                "✓ Z3 Proven ({}/{} obligations) | CSG #{}{}",
+                v.obligations_proven, v.obligations_checked, hash, perf_suffix
+            ),
+            VerifyStatus::ProofFailed => format!(
+                "✗ Z3 ProofFailed ({}) — Quick Fix available{}",
+                v.note.as_deref().unwrap_or("counterexample"),
+                perf_suffix
+            ),
+            VerifyStatus::FallbackSim => {
+                format!("~ Tier-2 Sim Fallback | CSG #{}{}", hash, perf_suffix)
+            }
+            VerifyStatus::Unchecked => format!("○ Unchecked | CSG #{}{}", hash, perf_suffix),
+        };
+        lenses.push(format!(
+            "{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":1}}}},\"command\":{{\"title\":{},\"command\":\"axiom.inspect\",\"arguments\":[{}]}}}}",
+            l, l, esc(&title), esc(&v.fn_name)
+        ));
+    }
+    lenses
+}
+
+pub(super) fn build_hover_markdown(src: &str, target_line_1based: usize) -> Option<String> {
+    let m = parse_module(src).ok()?;
+    // First check if hovering directly on a Z3 Refinement Type declaration!
+    for item in &m.items {
+        if let Item::TypeAlias(td) = item {
+            if td.span.line == target_line_1based {
+                return Some(format!(
+                    "```axiom\n{}\n```\n\n**Z3 Refinement Type**: `{}` refines `{}` with compile-time invariant `{}`",
+                    fmt::format_item(item),
+                    td.name,
+                    td.base_ty.display(),
+                    fmt::format_expr(&td.predicate)
+                ));
+            }
+        }
+    }
+    let rep = acp::analyze_module(&m);
+    let perf = explain_module_perf(&m);
+    let mut best_fn = None;
+    for item in &m.items {
+        if let Item::Fn(f) = item {
+            if f.span.line <= target_line_1based {
+                best_fn = Some(f);
+            }
+        }
+    }
+    let f = best_fn?;
+    let sig = fmt::format_fn_signature(f);
+    let hash = rep
+        .csg
+        .nodes
+        .get(&f.name)
+        .map(|n| n.hash.as_str())
+        .unwrap_or("0000");
+    let z3 = rep
+        .tier1
+        .iter()
+        .find(|v| v.fn_name == f.name)
+        .map(|v| {
+            format!(
+                "`{}` ({})",
+                v.status.badge(),
+                v.note.as_deref().unwrap_or("")
+            )
+        })
+        .unwrap_or_else(|| "`Unchecked`".into());
+    let mut extra = String::new();
+    if let Some(pi) = perf.functions.iter().find(|x| x.fn_name == f.name) {
+        if !pi.optimizations_fired.is_empty() {
+            extra.push_str(&format!(
+                "  \n**Performance Oracle**: ⚡ {}",
+                pi.optimizations_fired.join(" · ")
+            ));
+        }
+    }
+    for item in &m.items {
+        if let Item::TypeAlias(td) = item {
+            let referenced =
+                f.params.iter().any(|p| p.ty.display() == td.name) || f.ret_ty.display() == td.name;
+            if referenced {
+                extra.push_str(&format!(
+                    "  \n**Refinement Type `{}`**: `{} where {}`",
+                    td.name,
+                    td.base_ty.display(),
+                    fmt::format_expr(&td.predicate)
+                ));
+            }
+        }
+    }
+    Some(format!(
+        "```axiom\n{}\n```\n\n**CSG Hash**: `{}#{}`  \n**Z3 Verification**: {}{}",
+        sig, f.name, hash, z3, extra
+    ))
+}
+
+pub(super) fn build_code_actions(uri: &str, src: &str) -> Vec<String> {
+    let mut actions = Vec::new();
+    let line_count = src.lines().count() + 1;
+    if src.contains('?') {
+        if let Ok(srep) = synth_from_spec(src) {
+            if !srep.synthesized_fns.is_empty() && srep.synthesized_source != src {
+                let title = format!(
+                    "✨ Synthesize ?synth via Z3 ({} fn(s))",
+                    srep.synthesized_fns.len()
+                );
+                actions.push(format!(
+                    "{{\"title\":{},\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
+                    esc(&title),
+                    esc(uri),
+                    line_count,
+                    esc(&srep.synthesized_source)
+                ));
+            }
+        }
+    }
+    if let Ok(rep) = auto_fix_source(src) {
+        if !rep.applied_fixes.is_empty() && rep.fixed_source != src {
+            let title = format!("Axiom Auto-Fix ({} repair(s))", rep.applied_fixes.len());
+            actions.push(format!(
+                "{{\"title\":{},\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
+                esc(&title),
+                esc(uri),
+                line_count,
+                esc(&rep.fixed_source)
+            ));
+        }
+    }
+    actions
+}
+
+pub(super) fn build_formatting_edits(src: &str) -> Vec<String> {
+    let Ok(m) = parse_module(src) else {
+        return Vec::new();
+    };
+    let formatted = fmt::format_module(&m);
+    if formatted == src {
+        return Vec::new();
+    }
+    let line_count = src.lines().count() + 1;
+    vec![format!(
+        "{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}",
+        line_count,
+        esc(&formatted)
+    )]
+}
+
+pub(super) fn infer_inlay_expr_ty(m: &Module, e: &crate::ast::Expr) -> Option<String> {
+    use crate::ast::Expr;
+    match e {
+        Expr::IntLit(_, _) => Some("u64".into()),
+        Expr::FloatLit(_, _) => Some("f64".into()),
+        Expr::BoolLit(_, _) => Some("bool".into()),
+        Expr::StrLit(_, _) => Some("str".into()),
+        Expr::StructLit { name, .. } => Some(name.clone()),
+        Expr::VariantLit { typestate, .. } => Some(typestate.clone()),
+        Expr::Call { callee, .. } => m.items.iter().find_map(|it| match it {
+            Item::Fn(f) if f.name == *callee => Some(f.ret_ty.display()),
+            Item::ExternFn(ef) if ef.name == *callee => Some(ef.ret_ty.display()),
+            _ => None,
+        }),
+        Expr::MethodCall {
+            receiver, method, ..
+        } => match (receiver.as_str(), method.as_str()) {
+            ("Vec", "new") => Some("Vec".into()),
+            ("Vec", "new_f64") => Some("Vec<f64>".into()),
+            ("Vec", "new_str") => Some("Vec<str>".into()),
+            ("Map", "new") => Some("Map".into()),
+            ("Map", "new_str") | ("StrMap", "new") => Some("StrMap".into()),
+            ("Bytes", "new" | "from_str") => Some("Bytes".into()),
+            ("Tokenizer", "new") => Some("Tokenizer".into()),
+            ("KvStore", "new") => Some("KvStore".into()),
+            ("KvCache", "new") => Some("KvCache".into()),
+            ("HttpRouter", "new") => Some("HttpRouter".into()),
+            ("Json", "parse") => Some("JsonDoc".into()),
+            ("Clock", "now" | "elapsed_us")
+            | ("Time", "now_ms" | "now_ns")
+            | ("Rand", "next_u64") => Some("u64".into()),
+            ("Fs", "read_text") => Some("Tainted<str>".into()),
+            ("Fs", "write_text") => Some("bool".into()),
+            _ => m.items.iter().find_map(|it| match it {
+                Item::Impl(im) if im.target_ty == *receiver => im
+                    .methods
+                    .iter()
+                    .find(|mf| mf.name == *method)
+                    .map(|mf| mf.ret_ty.display()),
+                _ => None,
+            }),
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn collect_inlay_hints_block(
+    m: &Module,
+    src_lines: &[&str],
+    blk: &Block,
+    start_line1: usize,
+    end_line1: usize,
+    out: &mut Vec<String>,
+) {
+    for st in &blk.stmts {
+        match st {
+            Stmt::Let {
+                name,
+                ty: None,
+                value,
+                span,
+                ..
+            } => {
+                if span.line >= start_line1 && span.line <= end_line1 {
+                    if let Some(inferred) = infer_inlay_expr_ty(m, value) {
+                        if let Some(line_txt) = src_lines.get(span.line.saturating_sub(1)) {
+                            if let Some(pos) = line_txt.find(name.as_str()) {
+                                let char_after = pos + name.len();
+                                out.push(format!(
+                                    "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":{},\"kind\":1,\"paddingLeft\":false,\"paddingRight\":true}}",
+                                    span.line.saturating_sub(1),
+                                    char_after,
+                                    esc(&format!(": {inferred}"))
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                collect_inlay_hints_block(m, src_lines, then_blk, start_line1, end_line1, out);
+                if let Some(eb) = else_blk {
+                    collect_inlay_hints_block(m, src_lines, eb, start_line1, end_line1, out);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::ParFor { body, .. }
+            | Stmt::Parallel { body, .. }
+            | Stmt::Spawn { body, .. }
+            | Stmt::Arena { body, .. } => {
+                collect_inlay_hints_block(m, src_lines, body, start_line1, end_line1, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn build_inlay_hints(src: &str, start_line0: usize, end_line0: usize) -> Vec<String> {
+    let Ok(m) = parse_module(src) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = src.lines().collect();
+    let lo = start_line0.saturating_add(1);
+    let hi = end_line0.saturating_add(1);
+    let mut hints = Vec::new();
+    for item in &m.items {
+        match item {
+            Item::Fn(f) => collect_inlay_hints_block(&m, &lines, &f.body, lo, hi, &mut hints),
+            Item::Impl(im) => {
+                for mf in &im.methods {
+                    collect_inlay_hints_block(&m, &lines, &mf.body, lo, hi, &mut hints);
+                }
+            }
+            _ => {}
+        }
+    }
+    hints
+}
+
+pub(super) fn build_workspace_symbols(state: &LspState, query: &str) -> Vec<String> {
+    let q = query.to_ascii_lowercase();
+    let mut docs: BTreeMap<String, String> = state.docs.clone();
+    let open_uris: Vec<(String, String)> = state
+        .docs
+        .iter()
+        .map(|(u, s)| (u.clone(), s.clone()))
+        .collect();
+    for (uri, src) in open_uris {
+        if let Ok(m) = parse_module(&src) {
+            for (other_uri, other_src) in collect_workspace_docs(state, &uri, &m) {
+                docs.entry(other_uri).or_insert(other_src);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (uri, src) in docs {
+        let Ok(m) = parse_module(&src) else {
+            continue;
+        };
+        let mut push_sym = |name: &str, kind: u8, span: Span, container: Option<&str>| {
+            if !q.is_empty() && !name.to_ascii_lowercase().contains(&q) {
+                return;
+            }
+            let loc = format!(
+                "{{\"uri\":{},\"range\":{}}}",
+                esc(&uri),
+                format_lsp_range(span.line, span.col, name.len())
+            );
+            let cname = container.unwrap_or(&m.name);
+            out.push(format!(
+                "{{\"name\":{},\"kind\":{},\"location\":{},\"containerName\":{}}}",
+                esc(name),
+                kind,
+                loc,
+                esc(cname)
+            ));
+        };
+        for item in &m.items {
+            match item {
+                Item::Fn(f) => push_sym(&f.name, 12, f.span, None),
+                Item::ExternFn(ef) => push_sym(&ef.name, 12, ef.span, None),
+                Item::Struct(s) => push_sym(&s.name, 23, s.span, None),
+                Item::Table(t) => push_sym(&t.name, 23, t.span, None),
+                Item::Typestate(ts) => push_sym(&ts.name, 10, ts.span, None),
+                Item::Effect(e) => push_sym(&e.name, 11, e.span, None),
+                Item::Impl(im) => {
+                    for mf in &im.methods {
+                        push_sym(&mf.name, 6, mf.span, Some(&im.target_ty));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn collect_fn_lines(src: &str) -> BTreeMap<String, usize> {
+    let mut map = BTreeMap::new();
+    if let Ok(m) = parse_module(src) {
+        for item in &m.items {
+            if let Item::Fn(f) = item {
+                map.insert(f.name.clone(), f.span.line);
+            }
+        }
+    }
+    map
+}

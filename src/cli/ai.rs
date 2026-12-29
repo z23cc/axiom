@@ -1,0 +1,698 @@
+//! CLI subcommands for AI tooling, formal audits, synthesis, auto-fix, patching, and diagnostics.
+
+use super::{cert_error, flag_val, key_arg, parse_seed};
+use crate::acp;
+use crate::autofix::{auto_fix_source, render_autofix_json};
+use crate::csg::SemanticGraph;
+use crate::fmt;
+use crate::migrate::{
+    migrate_to_axiom, render_migrate_json, render_pkg_audit_json, verify_package_manifest,
+};
+use crate::oracle::{
+    build_context_pack, build_workspace_context_pack, explain_module_perf,
+    render_context_pack_json, render_debug_trace_human, render_debug_trace_json,
+    render_perf_explain_human, render_perf_explain_json, render_workspace_context_pack_json,
+    trace_module_counterexamples,
+};
+use crate::parser::parse_module;
+use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
+use crate::workspace::load_workspace;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+
+pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
+    match cmd {
+        "verify-bin" => {
+            let integrity = args.iter().any(|arg| arg == "--integrity-only");
+            let key = key_arg(args, "--trusted-key").map(|bytes| {
+                ed25519_dalek::VerifyingKey::from_bytes(&bytes).unwrap_or_else(|e| cert_error(e))
+            });
+            if integrity && key.is_some() {
+                cert_error("choose --trusted-key or --integrity-only");
+            }
+            match crate::ai::cert::verify_with_key(path, key.as_ref()) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::ai::cert::render_cert_verify_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::cert::render_cert_verify_human(&rep));
+                    }
+                    if !(rep.valid || integrity && rep.status == "INTEGRITY_ONLY") {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("verify-bin error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "inspect-debug" => match crate::ai::debug_map::inspect_debug_binary(path) {
+            Ok(dmap) => {
+                let query_pc = flag_val(args, "--pc").map(|s| parse_seed(&s));
+                if json_flag {
+                    println!("{}", crate::ai::debug_map::render_debug_map_json(&dmap));
+                } else {
+                    print!(
+                        "{}",
+                        crate::ai::debug_map::render_debug_map_human(&dmap, query_pc)
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("inspect-debug error: {}", e);
+                process::exit(1);
+            }
+        },
+        "verify-loop" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let write_disk = args.iter().any(|a| a == "--write");
+            let iters = flag_val(args, "--iters")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(50_000);
+            match crate::ai::cert::run_verify_loop(&src, iters) {
+                Ok(rep) => {
+                    if write_disk && rep.final_source != src {
+                        let _ = fs::write(path, &rep.final_source);
+                    }
+                    if json_flag {
+                        println!("{}", crate::ai::cert::render_verify_loop_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::cert::render_verify_loop_human(&rep));
+                    }
+                    if !rep.passed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("verify-loop error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "fuzz" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let target_fn = flag_val(args, "--fn");
+            let iters = flag_val(args, "--iters")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(100_000);
+            match crate::ai::fuzzer::fuzz_source(&src, target_fn.as_deref(), iters) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::ai::fuzzer::render_fuzz_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::fuzzer::render_fuzz_human(&rep));
+                    }
+                    if !rep.all_passed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("fuzz error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "bindgen" => {
+            let hdr = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let mod_name = flag_val(args, "--module").unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("c_ffi")
+                    .replace('-', "_")
+            });
+            let rep = crate::ai::bindgen::bindgen_c_header(&hdr, &mod_name);
+            if let Some(out_path) = flag_val(args, "-o") {
+                if let Err(e) = fs::write(&out_path, &rep.axiom_source) {
+                    eprintln!("failed writing '{}': {}", out_path, e);
+                    process::exit(1);
+                }
+            }
+            if json_flag {
+                println!("{}", crate::ai::bindgen::render_bindgen_json(&rep));
+            } else {
+                println!(
+                    "=== Axiom Zero-Trust C Bindgen: {} function(s) bound (tier0_verified={}) ===\n{}",
+                    rep.functions_bound, rep.tier0_verified, rep.axiom_source
+                );
+            }
+        }
+        "audit-diff" => {
+            if args.len() < 4 {
+                eprintln!("usage: axiom audit-diff <old.ax> <new.ax> [--json]");
+                process::exit(1);
+            }
+            let old_src = fs::read_to_string(&args[2]).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", args[2], e);
+                process::exit(1);
+            });
+            let new_src = fs::read_to_string(&args[3]).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", args[3], e);
+                process::exit(1);
+            });
+            match acp::audit_diff_modules(&old_src, &new_src) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", acp::render_audit_diff_json(&rep));
+                    } else {
+                        print!("{}", acp::render_audit_diff_human(&rep));
+                    }
+                    if !rep.passed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("audit-diff error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "diff-verify" => {
+            if args.len() < 4 {
+                eprintln!("usage: axiom diff-verify <old.ax> <new.ax> [--json]");
+                process::exit(1);
+            }
+            let old_src = fs::read_to_string(&args[2]).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", args[2], e);
+                process::exit(1);
+            });
+            let new_src = fs::read_to_string(&args[3]).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", args[3], e);
+                process::exit(1);
+            });
+            match crate::ai::synth::diff_verify_modules(&old_src, &new_src) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::ai::synth::render_diff_verify_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::synth::render_diff_verify_human(&rep));
+                    }
+                    if !rep.all_equivalent {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("diff-verify error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "repo-map" => match crate::ai::superopt::build_repo_spec_index(path) {
+            Ok(idx) => {
+                if json_flag {
+                    println!("{}", crate::ai::superopt::render_repo_spec_json(&idx));
+                } else {
+                    print!("{}", crate::ai::superopt::render_repo_spec_human(&idx));
+                }
+            }
+            Err(e) => {
+                eprintln!("repo-map error: {}", e);
+                process::exit(1);
+            }
+        },
+        "superopt" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            match crate::ai::superopt::superoptimize_source(&src) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::ai::superopt::render_superopt_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::superopt::render_superopt_human(&rep));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("superopt error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "ship" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let out_bin = flag_val(args, "-o").map(PathBuf::from).unwrap_or_else(|| {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("axiom_app");
+                PathBuf::from(format!("./{}", stem))
+            });
+            let iters = flag_val(args, "--iters")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(50_000);
+            let fast = args.iter().any(|a| a == "--fast");
+            let write_disk = args.iter().any(|a| a == "--write");
+            match crate::ai::ship::ship_project(&src, &out_bin, iters, fast) {
+                Ok(rep) => {
+                    if write_disk && rep.final_source != src {
+                        let _ = fs::write(path, &rep.final_source);
+                    }
+                    if json_flag {
+                        println!("{}", crate::ai::ship::render_ship_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::ship::render_ship_human(&rep));
+                    }
+                    if !rep.shipped {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ship error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "impact" => {
+            if args.len() < 4 {
+                eprintln!("usage: axiom impact <file.ax|dir> <symbol> [--json]");
+                process::exit(1);
+            }
+            let sym = &args[3];
+            match crate::ai::ship::analyze_workspace_impact(path, sym) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", crate::ai::ship::render_impact_json(&rep));
+                    } else {
+                        print!("{}", crate::ai::ship::render_impact_human(&rep));
+                    }
+                    if !rep.found {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("impact error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "synth" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let write_disk = args.iter().any(|a| a == "--write");
+            match crate::ai::synth::synth_from_spec(&src) {
+                Ok(rep) => {
+                    if write_disk {
+                        let _ = fs::write(path, &rep.synthesized_source);
+                    }
+                    if json_flag {
+                        println!("{}", crate::ai::synth::render_synth_json(&rep));
+                    } else {
+                        println!(
+                            "=== Axiom Spec-Driven Synth: {} fn(s) synthesized | tests={}/{} | fully_proven={} ===",
+                            rep.synthesized_fns.len(),
+                            rep.tests_passed,
+                            rep.tests_total,
+                            rep.fully_proven
+                        );
+                        for n in &rep.notes {
+                            println!("  ✨ {}", n);
+                        }
+                        println!("\n{}", rep.synthesized_source);
+                    }
+                    if !rep.fully_proven {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("synth error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "fix" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let write_disk = args.iter().any(|a| a == "--write");
+            match auto_fix_source(&src) {
+                Ok(rep) => {
+                    if write_disk && !rep.applied_fixes.is_empty() {
+                        if let Err(e) = fs::write(path, &rep.fixed_source) {
+                            eprintln!("failed writing fixed file: {}", e);
+                            process::exit(1);
+                        }
+                    }
+                    if json_flag {
+                        println!("{}", render_autofix_json(&rep));
+                    } else {
+                        println!(
+                            "=== Axiom Auto-Fix: {} fix(es) applied | fully_proven={} ===",
+                            rep.applied_fixes.len(),
+                            rep.fully_proven
+                        );
+                        for fix in &rep.applied_fixes {
+                            println!("  ✨ {}", fix);
+                        }
+                        println!();
+                        print!("{}", acp::render_check_human(&rep.final_check));
+                        if !write_disk && !rep.applied_fixes.is_empty() {
+                            println!(
+                                "(pass `--write` to apply fixes directly to {})",
+                                path.display()
+                            );
+                        }
+                    }
+                    if !rep.fully_proven {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("fix error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "patch" => {
+            let src = match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error reading '{}': {}", path.display(), e);
+                    process::exit(1);
+                }
+            };
+            let fn_name = match flag_val(args, "--fn") {
+                Some(n) => n,
+                None => {
+                    eprintln!("missing --fn <name>");
+                    process::exit(1);
+                }
+            };
+            let op = if let Some(body) = flag_val(args, "--body") {
+                PatchOp::ReplaceBody {
+                    fn_name,
+                    body_src: body,
+                }
+            } else if let Some(cond) = flag_val(args, "--guard") {
+                let ret = flag_val(args, "--ret").unwrap_or_else(|| "()".into());
+                PatchOp::AddGuard {
+                    fn_name,
+                    cond_src: cond,
+                    return_expr_src: ret,
+                }
+            } else {
+                let hole_id = flag_val(args, "--hole").unwrap_or_else(|| "*".into());
+                let expr_src = match flag_val(args, "--expr") {
+                    Some(e) => e,
+                    None => {
+                        eprintln!("missing --expr <expr> (or --body / --guard)");
+                        process::exit(1);
+                    }
+                };
+                PatchOp::FillHole {
+                    fn_name,
+                    hole_id,
+                    expr_src,
+                }
+            };
+            let write_disk = args.iter().any(|a| a == "--write");
+            match apply_transactional_patch(&src, &op) {
+                Ok(outcome) => {
+                    if outcome.committed && write_disk {
+                        if let Err(e) = fs::write(path, &outcome.patched_source) {
+                            eprintln!("failed writing patched file: {}", e);
+                            process::exit(1);
+                        }
+                    }
+                    if json_flag {
+                        println!("{}", render_patch_json(&outcome));
+                    } else {
+                        println!("{}", outcome.summary);
+                        if outcome.committed && !write_disk {
+                            println!("(dry-run passed; pass `--write` to persist to disk)");
+                        }
+                    }
+                    if !outcome.committed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("patch error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "fmt" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            match parse_module(&src) {
+                Ok(m) => print!("{}", fmt::format_module(&m)),
+                Err(e) => {
+                    eprintln!(
+                        "parse error at {}:{}: {}",
+                        e.span.line, e.span.col, e.message
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+        "slice" => {
+            if args.len() < 4 {
+                eprintln!("usage: axiom slice <file.ax|dir> <symbol> [--budget N] [--json]");
+                process::exit(1);
+            }
+            let target = &args[3];
+            let budget = flag_val(args, "--budget")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(600);
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let csg = SemanticGraph::build(&ws.merged);
+            match csg.slice(target, budget) {
+                Some(slice) => {
+                    if json_flag {
+                        println!("{}", acp::render_slice_json(&slice));
+                    } else {
+                        println!(
+                            "=== Axiom Context Slice: {} {} (~{}/{} tokens) ===",
+                            slice.target,
+                            slice.target_hash,
+                            slice.estimated_tokens,
+                            slice.budget_tokens
+                        );
+                        print!("{}", slice.slice_source);
+                    }
+                }
+                None => {
+                    eprintln!(
+                        "symbol '{}' not found in module '{}'",
+                        target, ws.merged.name
+                    );
+                    process::exit(1);
+                }
+            }
+        }
+        "holes" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let report = acp::analyze_module(&ws.merged);
+            if json_flag {
+                println!("{}", acp::render_holes_json(&report.tier0.holes));
+            } else if report.tier0.holes.is_empty() {
+                println!("No typed holes found.");
+            } else {
+                for h in &report.tier0.holes {
+                    println!(
+                        "?{} in `{}` ({}:{}) expects `{}` | uses: [{}]",
+                        h.id,
+                        h.fn_name,
+                        h.line,
+                        h.col,
+                        h.expected_type,
+                        h.available_effects.join(", ")
+                    );
+                    for (n, m, t) in &h.in_scope {
+                        println!("  in_scope: ({}) {}: {}", m, n, t);
+                    }
+                    for c in &h.ensures_clauses {
+                        println!("  must satisfy: {}", c);
+                    }
+                }
+            }
+        }
+        "audit" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let canon = fmt::format_module(&ws.merged);
+            match acp::render_audit_manifest(&canon, json_flag) {
+                Ok(out) => print!("{}", out),
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "migrate" => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", path.display(), e);
+                process::exit(1);
+            });
+            let from = flag_val(args, "--from").unwrap_or_else(|| "auto".into());
+            match migrate_to_axiom(&src, &from) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", render_migrate_json(&rep));
+                    } else {
+                        println!(
+                            "=== Axiom Migrator: {} -> Axiom (clean={} | proven={}) ===",
+                            rep.detected_lang, rep.fully_clean, rep.fully_proven
+                        );
+                        for n in &rep.migration_notes {
+                            println!("  ✨ {}", n);
+                        }
+                        println!("\n{}", rep.axiom_source);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("migrate error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "pkg" => {
+            let target_dir = if args.get(2).map(|s| s.as_str()) == Some("check") {
+                args.get(3).map(Path::new).unwrap_or_else(|| Path::new("."))
+            } else {
+                path
+            };
+            match verify_package_manifest(target_dir) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", render_pkg_audit_json(&rep));
+                    } else {
+                        println!(
+                            "=== Axiom Capability-Sandboxed Package Audit: `{}` ({}) ===",
+                            rep.package_name, rep.package_csg_hash
+                        );
+                        println!(
+                            "  Files: {} | Deps: {} | Status: {}",
+                            rep.files_checked,
+                            rep.deps_checked,
+                            if rep.passed {
+                                "✓ SANDBOX PASSED"
+                            } else {
+                                "✗ SANDBOX VIOLATED"
+                            }
+                        );
+                        for v in &rep.violations {
+                            println!(
+                                "  ✗ [{}] {}::{}: {}",
+                                v.code, v.package, v.symbol, v.message
+                            );
+                        }
+                    }
+                    if !rep.passed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("pkg error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "trace" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let rep = trace_module_counterexamples(&ws.merged);
+            if json_flag {
+                println!("{}", render_debug_trace_json(&rep));
+            } else {
+                print!("{}", render_debug_trace_human(&rep));
+            }
+        }
+        "explain" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let rep = explain_module_perf(&ws.merged);
+            if json_flag {
+                println!("{}", render_perf_explain_json(&rep));
+            } else {
+                print!("{}", render_perf_explain_human(&rep));
+            }
+        }
+        "context-pack" => {
+            let focus = flag_val(args, "--focus");
+            let hops = flag_val(args, "--hops")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            if path.is_dir() || focus.is_some() {
+                match build_workspace_context_pack(path, focus.as_deref(), hops) {
+                    Ok(pack) => {
+                        if json_flag {
+                            println!("{}", render_workspace_context_pack_json(&pack));
+                        } else {
+                            println!(
+                                "=== Axiom Workspace Context Pack: `{}` (focus={:?}, hops={} | {}/{} files | {}/{} symbols | ~{} -> ~{} tokens, {:.1}x compression) ===",
+                                pack.root,
+                                pack.focus,
+                                pack.hops,
+                                pack.files_included,
+                                pack.files_scanned,
+                                pack.symbols_included,
+                                pack.symbols_total,
+                                pack.raw_tokens,
+                                pack.pack_tokens,
+                                pack.compression_ratio
+                            );
+                            print!("{}", pack.skeleton);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("context-pack error: {}", e);
+                        process::exit(1);
+                    }
+                }
+            } else {
+                let ws = load_workspace(path).unwrap_or_else(|e| {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                });
+                let pack = build_context_pack(&ws.merged);
+                if json_flag {
+                    println!("{}", render_context_pack_json(&pack));
+                } else {
+                    println!(
+                        "=== Axiom Context Pack: `{}` ({} symbols | ~{} -> ~{} tokens, {:.1}x compression) ===",
+                        pack.module_name,
+                        pack.symbol_count,
+                        pack.raw_tokens,
+                        pack.pack_tokens,
+                        pack.compression_ratio
+                    );
+                    print!("{}", pack.skeleton);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}

@@ -1,0 +1,571 @@
+//! CLI subcommands for checking, building, full-stack splitting, serving, running, and simulating.
+
+use super::{cert_error, flag_val, key_arg, parse_seed};
+use crate::acp;
+use crate::cluster_sim::{
+    render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
+};
+use crate::codegen_arm64::compile_to_arm64_fast;
+use crate::codegen_llvm::compile_to_native_with_debug;
+use crate::codegen_wasm::emit_wasm_module;
+use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native};
+use crate::durable_sqlite::SqliteStore;
+use crate::incremental::IncrementalDb;
+use crate::runtime::Interpreter;
+use crate::server;
+use crate::sim::simulate_module_with_mode;
+use crate::smt::VerifyStatus;
+use crate::tier_split::{split_fullstack, write_split_bundle};
+use crate::workspace::load_workspace;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+
+pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
+    match cmd {
+        "check" => {
+            let ws = match load_workspace(path) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            };
+            let incremental = args.iter().any(|a| a == "--incremental");
+            if incremental {
+                let mut db = IncrementalDb::load_from_dir(&ws.root_dir);
+                let rep = db.check_incremental(&ws.merged);
+                let _ = db.save_to_dir(&ws.root_dir);
+                println!(
+                    "=== Axiom Incremental Check: module `{}` ({} files) ===",
+                    rep.module_name,
+                    ws.files.len()
+                );
+                println!(
+                    "  Time: {:.2} ms | Z3 runs: {} | Cache hits: {} | Early cutoffs: {}",
+                    rep.elapsed_us as f64 / 1000.0,
+                    rep.z3_invocations,
+                    rep.cache_hits,
+                    rep.early_cutoffs
+                );
+                if rep.tier0.has_errors() {
+                    for d in &rep.tier0.diagnostics {
+                        println!("  ✗ [{}] {}:{}: {}", d.code, d.line, d.col, d.message);
+                    }
+                    process::exit(2);
+                }
+                let mut failed = false;
+                for v in &rep.verifications {
+                    println!(
+                        "  {}  {} ({}/{} obligations) — {}",
+                        v.status.badge(),
+                        v.fn_name,
+                        v.obligations_proven,
+                        v.obligations_checked,
+                        v.note.as_deref().unwrap_or("")
+                    );
+                    if v.status.blocks_codegen() {
+                        failed = true;
+                    }
+                }
+                if failed {
+                    process::exit(2);
+                }
+                return true;
+            }
+
+            let report = acp::analyze_module(&ws.merged);
+            if json_flag {
+                println!("{}", acp::render_check_json(&report));
+            } else {
+                if ws.files.len() > 1 {
+                    println!("Loaded multi-file workspace ({} modules)", ws.files.len());
+                }
+                print!("{}", acp::render_check_human(&report));
+            }
+            let failed = !report.allows_codegen();
+            if failed {
+                process::exit(2);
+            }
+        }
+        "build" => {
+            let ws = match load_workspace(path) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            };
+            let report = acp::analyze_module(&ws.merged);
+            if !report.allows_codegen() {
+                print!("{}", acp::render_check_human(&report));
+                eprintln!("Build aborted: resolve verification errors or run unsupported contracts in the interpreter.");
+                process::exit(2);
+            }
+
+            let fast_flag = args.iter().any(|a| a == "--fast");
+            let cert_flag = args.iter().any(|a| a == "--cert");
+            let target = if fast_flag {
+                "arm64-fast".into()
+            } else {
+                flag_val(args, "--target").unwrap_or_else(|| "native".into())
+            };
+            let signing_key = key_arg(args, "--sign-key")
+                .map(|bytes| ed25519_dalek::SigningKey::from_bytes(&bytes));
+            if signing_key.is_some() && !cert_flag {
+                cert_error("--sign-key requires --cert");
+            }
+            if cert_flag && !matches!(target.as_str(), "x86_64-fast" | "arm64-fast" | "native") {
+                cert_error("unsupported certificate target");
+            }
+            let certify = |binary: &Path| {
+                if cert_flag {
+                    let c = crate::ai::cert::embed_with_key(
+                        binary,
+                        &ws.merged,
+                        &report,
+                        &target,
+                        signing_key.as_ref(),
+                    )
+                    .unwrap_or_else(|e| cert_error(e));
+                    println!(
+                        "  Embedded {} certificate (Z3 proven={} | caps=[{}])",
+                        if signing_key.is_some() {
+                            "Ed25519 signed"
+                        } else {
+                            "unsigned integrity-only"
+                        },
+                        c.z3_proven_fns.len(),
+                        c.capabilities_allowed.join(", ")
+                    );
+                }
+            };
+            if target == "x86_64-fast" {
+                let out_bin = flag_val(args, "-o")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(format!("./{}_x64", ws.merged.name)));
+                let run_after = args.iter().any(|a| a == "--run");
+                let embed_debug = args.iter().any(|a| a == "--debug");
+                match compile_to_x86_64_fast(&ws.merged, &out_bin) {
+                    Ok(res) => {
+                        if embed_debug {
+                            let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
+                                &ws.merged,
+                                &path.display().to_string(),
+                                "x86_64",
+                                &res.fn_pc_ranges,
+                            );
+                            let _ = crate::ai::debug_map::embed_debug_map_in_binary(
+                                &res.bin_path,
+                                &dmap,
+                            );
+                        }
+                        println!(
+                            "⚡ Built Direct Linux x86_64 ELF64 `{}` in {:.3} ms (ZERO LLVM/gcc/ld/libc!)",
+                            res.bin_path.display(),
+                            res.compile_us as f64 / 1000.0
+                        );
+                        println!(
+                            "  Code: {} bytes | ELF64: {} bytes | Z3 O(1) loops: {} | O(log n) fast-pow: {} | SSE2 SIMD loops: {}",
+                            res.code_bytes,
+                            res.elf_bytes,
+                            res.opt_stats.closed_form_loops_synthesized,
+                            res.opt_stats.matrix_fast_pow_synthesized,
+                            res.simd_loops_vectorized
+                        );
+                        certify(&res.bin_path);
+                        if run_after {
+                            let status = Command::new(&res.bin_path).status();
+                            if let Ok(st) = status {
+                                if !st.success() {
+                                    process::exit(st.code().unwrap_or(1));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("x86_64-fast build error: {}", e);
+                        process::exit(1);
+                    }
+                }
+                return true;
+            }
+            if target == "arm64-fast" {
+                let out_bin = flag_val(args, "-o")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
+                let run_after = args.iter().any(|a| a == "--run");
+                let embed_debug = args.iter().any(|a| a == "--debug");
+                match compile_to_arm64_fast(&ws.merged, &out_bin) {
+                    Ok(res) => {
+                        if embed_debug {
+                            let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
+                                &ws.merged,
+                                &path.display().to_string(),
+                                "arm64",
+                                &res.fn_pc_ranges,
+                            );
+                            let _ = crate::ai::debug_map::embed_debug_map_in_binary(
+                                &res.bin_path,
+                                &dmap,
+                            );
+                        }
+                        println!(
+                            "⚡ Built Direct ARM64 Mach-O `{}` in {:.3} ms (ZERO LLVM/clang/ld/codesign!)",
+                            res.bin_path.display(),
+                            res.compile_us as f64 / 1000.0
+                        );
+                        println!(
+                            "  Instructions: {} | Mach-O: {} bytes | Z3 O(1) loops: {} | O(log n) fast-pow: {} | auto-@memo: {} | inlined: {} | NEON SIMD loops: {} | fn-cache hits: {}",
+                            res.insn_count,
+                            res.macho_bytes,
+                            res.opt_stats.closed_form_loops_synthesized,
+                            res.opt_stats.matrix_fast_pow_synthesized,
+                            res.opt_stats.auto_memoized_fns,
+                            res.inlined_calls,
+                            res.simd_loops_vectorized,
+                            res.fn_cache_hits
+                        );
+                        certify(&res.bin_path);
+                        if run_after {
+                            println!("--- Running direct ARM64 binary ---");
+                            let status = Command::new(&res.bin_path).status();
+                            if let Ok(st) = status {
+                                if !st.success() {
+                                    process::exit(st.code().unwrap_or(1));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("fast arm64 build error: {}", e);
+                        process::exit(1);
+                    }
+                }
+                return true;
+            }
+            if target == "wasm" {
+                let out_wasm = flag_val(args, "-o")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(format!("./{}.wasm", ws.merged.name)));
+                match emit_wasm_module(&ws.merged, &BTreeMap::new()) {
+                    Ok(res) => {
+                        if let Err(e) = fs::write(&out_wasm, &res.bytes) {
+                            eprintln!("failed writing wasm: {}", e);
+                            process::exit(1);
+                        }
+                        println!(
+                            "✓ Built WebAssembly 1.0 binary `{}` ({} bytes) | exports: {:?}",
+                            out_wasm.display(),
+                            res.bytes.len(),
+                            res.exported_fns
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("wasm build error: {}", e);
+                        process::exit(1);
+                    }
+                }
+                return true;
+            }
+
+            let proven: BTreeSet<String> = report
+                .tier1
+                .iter()
+                .filter(|v| v.status == VerifyStatus::Proven)
+                .map(|v| v.fn_name.clone())
+                .collect();
+
+            if args.iter().any(|a| a == "--emit-ssa") {
+                let mut m_ssa = ws.merged.clone();
+                let _ = crate::mono::specialize_module(&mut m_ssa);
+                let ssa_mod = crate::ssa::lower_and_optimize_module(&m_ssa);
+                print!("{}", ssa_mod.dump());
+                return true;
+            }
+
+            let out_bin = flag_val(args, "-o")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
+            let emit_ll = args.iter().any(|a| a == "--emit-llvm");
+            let embed_debug = args.iter().any(|a| a == "--debug");
+            let run_after = args.iter().any(|a| a == "--run");
+
+            match compile_to_native_with_debug(
+                &ws.merged,
+                &proven,
+                &out_bin,
+                emit_ll,
+                embed_debug.then_some(path),
+            ) {
+                Ok(res) => {
+                    println!(
+                        "✓ Built native ARM64 binary `{}` in {} ms{}",
+                        res.bin_path.display(),
+                        res.compile_ms,
+                        if embed_debug { " (DWARF -g)" } else { "" }
+                    );
+                    println!(
+                        "  SoA Columnar Tables: [{}] | Proof-Guided Opt: {} overflow checks ELIDED (`nuw`), {} runtime-guarded",
+                        res.soa_tables.join(", "),
+                        res.elided_overflow_checks,
+                        res.guarded_overflow_checks
+                    );
+                    println!(
+                        "  E-Graph Optimizer: {} exprs | {} O(1) loops | {} O(log n) fast-pow | {} auto-@memo | {} auto-GPU loops | {} GPU fusions | {} map-reduce | {} Z3 proofs | Metal: [{}]",
+                        res.opt_stats.exprs_optimized,
+                        res.opt_stats.closed_form_loops_synthesized,
+                        res.opt_stats.matrix_fast_pow_synthesized,
+                        res.opt_stats.auto_memoized_fns,
+                        res.opt_stats.auto_gpu_loops_offloaded,
+                        res.opt_stats.gpu_kernels_fused,
+                        res.opt_stats.map_reduce_fusions,
+                        res.opt_stats.translation_validations_proven,
+                        res.metal_kernels.join(", ")
+                    );
+                    if emit_ll {
+                        println!("  LLVM IR written to: {}", res.ll_path.display());
+                    }
+                    certify(&res.bin_path);
+                    if run_after {
+                        println!("--- Running native binary ---");
+                        let status = Command::new(&res.bin_path).status();
+                        if let Ok(st) = status {
+                            if !st.success() {
+                                process::exit(st.code().unwrap_or(1));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("build error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        "split" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let out_dir = flag_val(args, "-o")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("./dist_{}", ws.merged.name)));
+            match split_fullstack(&ws.merged) {
+                Ok(bundle) => {
+                    if let Err(e) = write_split_bundle(&bundle, &out_dir) {
+                        eprintln!("split write error: {}", e);
+                        process::exit(1);
+                    }
+                    println!(
+                        "✓ Multi-Tier Full-Stack Split complete -> `{}/`",
+                        out_dir.display()
+                    );
+                    println!(
+                        "  - server.ax         ({} RPC endpoints auto-extracted, secret_leak_checked=true)",
+                        bundle.rpc_endpoints.len()
+                    );
+                    println!(
+                        "  - client.wasm       ({} bytes, exports: {:?})",
+                        bundle.client_wasm.len(),
+                        bundle.client_exports
+                    );
+                    println!("  - schema.sql        (SQLite durable DDL)");
+                    println!("  - rpc_manifest.json + client_bridge.mjs");
+                }
+                Err(e) => {
+                    eprintln!("split error: {}", e);
+                    process::exit(2);
+                }
+            }
+        }
+        "serve" => {
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let port = flag_val(args, "--port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(8787);
+            let db_path = flag_val(args, "--db")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(format!("./{}_durable.db", ws.merged.name)));
+            if let Err(e) = server::serve_blocking(&ws.merged, &db_path, port, true) {
+                eprintln!("serve error: {}", e);
+                process::exit(1);
+            }
+        }
+        "run" => {
+            let jit_flag = args.iter().any(|a| a == "--jit");
+            let fn_name = flag_val(args, "--fn").unwrap_or_else(|| "main".into());
+            let explicit_seed = flag_val(args, "--seed").map(|s| parse_seed(&s));
+            let seed = explicit_seed.unwrap_or(0xA10_0000_0001);
+            let db_opt = flag_val(args, "--db").map(PathBuf::from);
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let report = acp::analyze_module(&ws.merged);
+            let rejected = if jit_flag {
+                !report.allows_codegen()
+            } else {
+                report.tier0.has_errors()
+                    || report
+                        .tier1
+                        .iter()
+                        .any(|v| v.status == VerifyStatus::ProofFailed)
+            };
+            if rejected {
+                print!("{}", acp::render_check_human(&report));
+                process::exit(2);
+            }
+            if jit_flag && db_opt.is_some() {
+                eprintln!("--db requires the interpreter. Remove --jit to persist changes.");
+                process::exit(1);
+            }
+            if jit_flag {
+                let _virtual_hal =
+                    explicit_seed.map(crate::backend::jit_rt::VirtualHalGuard::enter);
+                match jit_run_native(&ws.merged) {
+                    Ok(res) => {
+                        let seed_tag = explicit_seed
+                            .map(|s| format!(" | virtual-hal=0x{s:016x}"))
+                            .unwrap_or_default();
+                        println!(
+                            "⚡ [Axiom Native Zero-Disk JIT | compile={:.3} ms | exec={:.3} µs | total={:.3} ms | insns={} | simd-loops={} | fn-cache hits={}{}] => {}",
+                            res.compile_us as f64 / 1000.0,
+                            res.exec_ns as f64 / 1000.0,
+                            res.total_us as f64 / 1000.0,
+                            res.insn_count,
+                            res.simd_loops_vectorized,
+                            res.fn_cache_hits,
+                            seed_tag,
+                            res.value.display()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("JIT error: {}", e);
+                        process::exit(1);
+                    }
+                }
+                return true;
+            }
+            let mut interp = Interpreter::new(&ws.merged, seed);
+            let store_opt = if let Some(ref db_p) = db_opt {
+                let s = SqliteStore::open(db_p).unwrap_or_else(|e| {
+                    eprintln!("sqlite open error: {}", e);
+                    process::exit(1);
+                });
+                s.ensure_schema(&ws.merged)
+                    .and_then(|_| s.load_into_world(&ws.merged, &mut interp.world))
+                    .unwrap_or_else(|e| {
+                        eprintln!("sqlite initialization failed: {e}");
+                        process::exit(1);
+                    });
+                Some(s)
+            } else {
+                None
+            };
+
+            match interp.call_fn(&fn_name, &mut []) {
+                Ok(val) => {
+                    if let Some(ref s) = store_opt {
+                        if let Err(e) = s.sync_from_world(&ws.merged, &interp.world) {
+                            eprintln!("sqlite persistence failed: {e}");
+                            process::exit(1);
+                        }
+                    }
+                    for line in &interp.world.console_out {
+                        println!("{}", line);
+                    }
+                    println!(
+                        "[Deterministic World sim://0x{:016x} | steps={} | audit_entries={}] => {}",
+                        seed,
+                        interp.world.steps,
+                        interp.world.audit_log.len(),
+                        val.display()
+                    );
+                }
+                Err(fault) => {
+                    eprintln!(
+                        "[Deterministic Fault at sim://0x{:016x}] {}",
+                        seed,
+                        fault.display()
+                    );
+                    process::exit(2);
+                }
+            }
+        }
+        "sim" => {
+            let seeds = flag_val(args, "--seeds")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(300);
+            let fixed_seed = flag_val(args, "--seed").map(|s| parse_seed(&s));
+            let jit_flag = args.iter().any(|a| a == "--jit");
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let reps = simulate_module_with_mode(&ws.merged, seeds, fixed_seed, jit_flag);
+            if json_flag {
+                println!("{}", acp::render_sim_json(&reps));
+            } else {
+                print!("{}", acp::render_sim_human(&reps));
+            }
+            if reps.iter().any(|r| r.status == "SIM_FAILED") {
+                process::exit(2);
+            }
+        }
+        "cluster-sim" => {
+            let num_nodes = flag_val(args, "--nodes")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(3);
+            let seeds = flag_val(args, "--seeds")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(150);
+            let drop_pct = flag_val(args, "--drop-pct")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(15);
+            let dup_pct = flag_val(args, "--dup-pct")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(20);
+            let fixed_seed = flag_val(args, "--seed").map(|s| {
+                let c = s
+                    .strip_prefix("sim://cluster:")
+                    .or_else(|| s.strip_prefix("sim://"))
+                    .unwrap_or(&s);
+                parse_seed(c)
+            });
+            let ws = load_workspace(path).unwrap_or_else(|e| {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            });
+            let cfg = ChaosConfig {
+                num_nodes,
+                seeds,
+                drop_pct,
+                dup_pct,
+                fixed_seed,
+            };
+            match simulate_cluster(&ws.merged, cfg) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", render_cluster_sim_json(&rep));
+                    } else {
+                        print!("{}", render_cluster_sim_human(&rep));
+                    }
+                    if rep.status == "CLUSTER_BUG_FOUND" {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("cluster-sim error: {}", e);
+                    process::exit(1);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}

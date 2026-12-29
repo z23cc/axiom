@@ -6,8 +6,24 @@ priv extern fn axiom_kv_append(kv: Ptr, k: Tensor, v: Tensor) -> unit uses {};
 priv extern fn axiom_kv_len(kv: Ptr) -> u64 uses {};
 priv extern fn axiom_kv_attend(kv: Ptr, q: Tensor) -> Tensor uses {};
 
+fn __kv_u64_to_str(n: u64) -> str {
+    if n == 0 {
+        return "0";
+    }
+    let mut x: u64 = n;
+    let mut out: str = "";
+    while x > 0 {
+        let d: u64 = x % 10;
+        out = Str.concat(Str.slice("0123456789", d, d + 1), out);
+        x = x / 10;
+    }
+    out
+}
+
 pub struct KvCache {
     priv raw: Ptr,
+    priv max_seq: u64,
+    priv head_dim: u64,
 }
 
 impl Drop for KvCache {
@@ -18,7 +34,13 @@ impl Drop for KvCache {
 
 impl KvCache {
     pub fn new(max_seq: u64, head_dim: u64) -> KvCache {
-        KvCache { raw: sanitize(axiom_kv_new(max_seq, head_dim)) }
+        let cap: u64 = if max_seq > 0 { max_seq } else { 1 };
+        let dim: u64 = if head_dim > 0 { head_dim } else { 1 };
+        KvCache {
+            raw: sanitize(axiom_kv_new(cap, dim)),
+            max_seq: cap,
+            head_dim: dim,
+        }
     }
     pub fn append(self, k: Tensor, v: Tensor) -> unit {
         axiom_kv_append(self.raw, k, v);
@@ -26,7 +48,78 @@ impl KvCache {
     pub fn len(self) -> u64 {
         sanitize(axiom_kv_len(self.raw))
     }
+    pub fn capacity(self) -> u64 {
+        self.max_seq
+    }
+    pub fn head_dim(self) -> u64 {
+        self.head_dim
+    }
+    pub fn is_full(self) -> bool {
+        sanitize(axiom_kv_len(self.raw)) >= self.max_seq
+    }
+    pub fn remaining(self) -> u64 {
+        let used: u64 = sanitize(axiom_kv_len(self.raw));
+        if used >= self.max_seq {
+            0
+        } else {
+            self.max_seq - used
+        }
+    }
     pub fn attend(self, q: Tensor) -> Tensor {
         sanitize(axiom_kv_attend(self.raw, q))
+    }
+}
+
+// Pure-Axiom in-memory key-value store backed by `Map<str, str>`
+// (zero C FFI, automatic recursive drop glue, runs across Interpreter, JIT, LLVM, and WASM).
+pub struct KvStore {
+    priv store: Map<str, str>,
+}
+
+impl KvStore {
+    pub fn new() -> KvStore {
+        KvStore { store: Map<str, str>.new() }
+    }
+    pub fn set(mut self, key: str, value: str) -> unit {
+        self.store.set(key, value);
+    }
+    pub fn get(self, key: str) -> str {
+        self.store.get(key)
+    }
+    pub fn get_or(self, key: str, default_val: str) -> str {
+        if self.store.has(key) {
+            self.store.get(key)
+        } else {
+            default_val
+        }
+    }
+    pub fn set_u64(mut self, key: str, value: u64) -> unit {
+        self.store.set(key, __kv_u64_to_str(value));
+    }
+    pub fn get_u64(self, key: str) -> u64 {
+        if self.store.has(key) {
+            Str.to_u64(self.store.get(key))
+        } else {
+            0
+        }
+    }
+    pub fn incr(mut self, key: str, delta: u64) -> u64 {
+        let cur: u64 = if self.store.has(key) {
+            Str.to_u64(self.store.get(key))
+        } else {
+            0
+        };
+        let next: u64 = cur + delta;
+        self.store.set(key, __kv_u64_to_str(next));
+        next
+    }
+    pub fn has(self, key: str) -> bool {
+        self.store.has(key)
+    }
+    pub fn remove(mut self, key: str) -> bool {
+        self.store.remove(key)
+    }
+    pub fn len(self) -> u64 {
+        self.store.len()
     }
 }

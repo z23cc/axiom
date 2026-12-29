@@ -609,9 +609,19 @@ fn verify_fn(f: &FnDef, defs: &Definitions) -> FnVerification {
     }
     let mut proven = 0usize;
     let mut first_fallback: Option<String> = None;
+    let batch_statuses = z3::batch_precheck_obligations(&builder.symbols, &builder.obligations);
 
-    for ob in &builder.obligations {
-        match check_obligation_with_z3(&builder.symbols, ob) {
+    for (idx, ob) in builder.obligations.iter().enumerate() {
+        let outcome = if batch_statuses
+            .as_ref()
+            .and_then(|bs| bs.get(idx))
+            .is_some_and(|s| s == "unsat")
+        {
+            Z3Outcome::Unsat
+        } else {
+            check_obligation_with_z3(&builder.symbols, ob)
+        };
+        match outcome {
             Z3Outcome::Unsat => {
                 proven += 1;
             }

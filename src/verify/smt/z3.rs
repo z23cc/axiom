@@ -8,6 +8,48 @@ pub(super) enum Z3Outcome {
     Unknown(String),
 }
 
+/// Batch-verify multiple obligations of one function using a single Z3 `(push 1)/(pop 1)`
+/// script sharing all symbol declarations. Returns per-obligation status strings (`"unsat"`,
+/// `"sat"`, `"unknown"`), letting the caller skip individual Z3 queries for every `"unsat"`.
+pub(super) fn batch_precheck_obligations(
+    symbols: &Symbols,
+    obs: &[Obligation],
+) -> Option<Vec<String>> {
+    if obs.len() < 2 {
+        return None;
+    }
+    let mut header = String::new();
+    header.push_str("(set-option :rlimit 5000000)\n");
+    let terms = obs.iter().flat_map(|ob| {
+        ob.extra_assumptions
+            .iter()
+            .chain(&ob.path_conds)
+            .chain([&ob.assertion])
+    });
+    for i in symbols.reached_by(terms) {
+        let Symbol {
+            name, sort, term, ..
+        } = &symbols.list[i];
+        header.push_str(&match term {
+            Some(term) => format!("(define-fun {name} () {sort} {term})\n"),
+            None => format!("(declare-const {name} {sort})\n"),
+        });
+    }
+    let mut checks = Vec::with_capacity(obs.len());
+    for ob in obs {
+        let mut c = String::new();
+        for a in &ob.extra_assumptions {
+            c.push_str(&format!("(assert {})\n", a));
+        }
+        for pc in &ob.path_conds {
+            c.push_str(&format!("(assert {})\n", pc));
+        }
+        c.push_str(&format!("(assert (not {}))\n", ob.assertion));
+        checks.push(c);
+    }
+    z3_pool::query_z3_batch_statuses(&header, &checks).ok()
+}
+
 pub(super) fn check_obligation_with_z3(symbols: &Symbols, ob: &Obligation) -> Z3Outcome {
     let mut script = String::new();
     script.push_str("(set-option :produce-models true)\n");

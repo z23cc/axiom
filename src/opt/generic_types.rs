@@ -718,6 +718,7 @@ impl Brackets {
         // In the brackets of another type, `str | Conn<Open>` is one text. Its `base` is `str | Conn`.
         match base.rsplit('|').next().map_or(base, str::trim) {
             "Vec" | "Map" | "Channel" | "Tainted" => true,
+            "Key" => false,
             "Secret" => index > 0,
             base => !self.enums.contains(base),
         }
@@ -862,10 +863,18 @@ impl Aliases {
             declared.targets.remove(&td.name);
         }
         let mut targets = declared.targets.clone();
-        // Each round follows one more name.
+        // Each round follows one more name; stop early as soon as expansion converges.
         for _ in 1..targets.len() {
+            let mut changed = false;
             for ty in targets.values_mut() {
-                *ty = declared.expand(ty);
+                let next = declared.expand(ty);
+                if next != *ty {
+                    *ty = next;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
         Aliases {

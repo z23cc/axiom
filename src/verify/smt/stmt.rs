@@ -309,8 +309,73 @@ impl<'a> SmtBuilder<'a> {
                 }
                 self.exec_stmts(rest, tail, post_loop, initial, out_paths)
             }
-            Stmt::ForRange { .. }
-            | Stmt::ForIn { .. }
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                let sv = self.eval_expr(start, &mut cur, initial, true)?;
+                let ev = self.eval_expr(end, &mut cur, initial, true)?;
+                let (sv, ev) = SymVal::same_int_ty(sv, ev);
+                let parse_const = |v: &SymVal| -> Option<i128> {
+                    let s = v.smt_expr()?;
+                    let tr = s.trim();
+                    if let Ok(n) = tr.parse::<i128>() {
+                        return Some(n);
+                    }
+                    tr.strip_prefix("(- ")
+                        .and_then(|r| r.strip_suffix(')'))
+                        .and_then(|n| n.trim().parse::<i128>().ok())
+                        .map(|n| -n)
+                };
+                if let (Some(lo), Some(hi)) = (parse_const(&sv), parse_const(&ev)) {
+                    let iters = hi.saturating_sub(lo);
+                    if (0..=16).contains(&iters) {
+                        let iv_ty = sv.ty();
+                        let mut active = vec![cur];
+                        for k in lo..hi {
+                            let mut next_active = Vec::new();
+                            let kval_smt = if k < 0 {
+                                format!("(- {})", k.unsigned_abs())
+                            } else {
+                                k.to_string()
+                            };
+                            for mut st in active {
+                                let depth = st.shadowed.len();
+                                st.bind(var, SymVal::Int(kval_smt.clone(), iv_ty.clone()));
+                                for mut after in self.exec_block(body, st, initial)? {
+                                    after.leave_scope(depth);
+                                    if after.has_left() {
+                                        out_paths.push(after);
+                                    } else {
+                                        next_active.push(after);
+                                    }
+                                }
+                                if next_active.len() > 32 {
+                                    self.unsupported_reason = Some(
+                                        "for-range unrolling exceeded path limit (>32 paths); deferred to Tier 2 Simulation"
+                                            .into(),
+                                    );
+                                    return None;
+                                }
+                            }
+                            active = next_active;
+                        }
+                        for st in active {
+                            self.exec_stmts(rest, tail, st, initial, out_paths)?;
+                        }
+                        return Some(());
+                    }
+                }
+                self.unsupported_reason = Some(
+                    "loop/parallel block verification deferred to Tier 0 race-freedom + Tier 2 Simulation"
+                        .into(),
+                );
+                None
+            }
+            Stmt::ForIn { .. }
             | Stmt::ParFor { .. }
             | Stmt::Parallel { .. }
             | Stmt::Spawn { .. }

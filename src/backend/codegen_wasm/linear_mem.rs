@@ -4,6 +4,7 @@
 //! dynamic `Vec` (`new`, `push`, `get`, `set`, `len`, `pop`, `sum`, `sum_f64`), `mut`
 //! references, and internal helper calls directly to standalone `.wasm` bytecode.
 
+use super::collections::{RtHelper, WasmRtHelpers};
 use super::{
     emit_wasm_coerce, emit_wasm_phi_copies, emit_wasm_ssa_inst, emit_wasm_zero, wasm_val_ty,
     write_i64_sleb, write_u32_leb, WasmMemPool, VAL_F64, VAL_I32, VAL_I64,
@@ -371,6 +372,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
     fn_indices: &BTreeMap<String, u32>,
     fn_defs: &BTreeMap<String, &FnDef>,
     mem_pool: &mut WasmMemPool,
+    rt_helpers: &mut WasmRtHelpers,
 ) -> Option<Vec<u8>> {
     if ssa.params.len() != f.params.len() {
         return None;
@@ -464,25 +466,39 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     needs_heap = true;
                 }
                 SsaOp::RuntimeCall { callee, args } => match callee.as_str() {
-                    "axiom_str_len" if args.len() == 1 => {}
-                    "axiom_str_byte_at" if args.len() == 2 => {}
-                    "axiom_str_eq" if args.len() == 2 => {}
-                    "axiom_str_starts_with" if args.len() == 2 => {}
-                    "axiom_str_ends_with" if args.len() == 2 => {}
+                    "axiom_str_len" | "axiom_str_to_u64" if args.len() == 1 => {}
+                    "axiom_str_byte_at"
+                    | "axiom_str_eq"
+                    | "axiom_str_contains"
+                    | "axiom_str_starts_with"
+                    | "axiom_str_ends_with"
+                        if args.len() == 2 => {}
+                    "axiom_str_eq_slice" if args.len() == 4 => {}
+                    "axiom_str_slice_eq" if args.len() == 5 => {}
+                    "axiom_str_trim" if args.len() == 1 => {
+                        needs_heap = true;
+                    }
                     "axiom_str_concat" if args.len() == 2 => {
                         needs_heap = true;
                     }
-                    "axiom_str_slice" if args.len() == 3 => {
+                    "axiom_str_slice" | "axiom_str_replace" if args.len() == 3 => {
                         needs_heap = true;
                     }
-                    "axiom_vec_new" if args.is_empty() => {
+                    "axiom_vec_new" | "axiom_map_new" | "axiom_smap_new" if args.is_empty() => {
                         needs_heap = true;
                     }
                     "axiom_vec_push" if args.len() == 2 => {
                         needs_heap = true;
                     }
+                    "axiom_map_set" | "axiom_smap_set" if args.len() == 3 => {
+                        needs_heap = true;
+                    }
+                    "axiom_map_get" | "axiom_map_has" | "axiom_map_remove" | "axiom_smap_get"
+                    | "axiom_smap_has" | "axiom_smap_remove"
+                        if args.len() == 2 => {}
                     "axiom_vec_pop" | "axiom_vec_sum" | "axiom_vec_sum_f64" | "axiom_vec_len"
-                    | "axiom_vec_drop"
+                    | "axiom_vec_drop" | "axiom_map_len" | "axiom_smap_len" | "axiom_map_drop"
+                    | "axiom_smap_drop"
                         if args.len() == 1 => {}
                     _ => return None,
                 },
@@ -1775,9 +1791,78 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     code.push(0x20);
                     write_u32_leb(&mut code, sc.f64a);
                 }
-                SsaOp::RuntimeCall { callee, .. } if callee == "axiom_vec_drop" => {
+                SsaOp::RuntimeCall { callee, .. }
+                    if matches!(
+                        callee.as_str(),
+                        "axiom_vec_drop" | "axiom_map_drop" | "axiom_smap_drop"
+                    ) =>
+                {
                     // Linear-memory bump arena: drop is a zero-cost no-op.
                     has_result = false;
+                }
+                SsaOp::RuntimeCall { callee, args }
+                    if matches!(callee.as_str(), "axiom_map_len" | "axiom_smap_len") =>
+                {
+                    get(&args[0].1, &mut code)?;
+                    code.push(0xA7);
+                    code.push(0x28); // i32.load offset=4 (len)
+                    code.push(0x02);
+                    write_u32_leb(&mut code, 4);
+                    code.push(0xAD); // i64.extend_i32_u
+                }
+                SsaOp::RuntimeCall { callee, args }
+                    if matches!(
+                        callee.as_str(),
+                        "axiom_str_contains"
+                            | "axiom_str_to_u64"
+                            | "axiom_str_trim"
+                            | "axiom_str_replace"
+                            | "axiom_str_eq_slice"
+                            | "axiom_str_slice_eq"
+                            | "axiom_map_new"
+                            | "axiom_smap_new"
+                            | "axiom_map_set"
+                            | "axiom_smap_set"
+                            | "axiom_map_get"
+                            | "axiom_map_has"
+                            | "axiom_map_remove"
+                            | "axiom_smap_get"
+                            | "axiom_smap_has"
+                            | "axiom_smap_remove"
+                    ) =>
+                {
+                    for (_, av) in args {
+                        get(av, &mut code)?;
+                        match full_ssa_wasm_val_ty(val_tys.get(av)?)? {
+                            VAL_F64 => code.push(0xBD), // i64.reinterpret_f64
+                            VAL_I32 => code.push(0xAD), // i64.extend_i32_u
+                            _ => {}
+                        }
+                    }
+                    let (helper, void_ret) = match callee.as_str() {
+                        "axiom_str_contains" => (RtHelper::StrContains, false),
+                        "axiom_str_to_u64" => (RtHelper::StrToU64, false),
+                        "axiom_str_trim" => (RtHelper::StrTrim, false),
+                        "axiom_str_replace" => (RtHelper::StrReplace, false),
+                        "axiom_str_eq_slice" => (RtHelper::StrEqSlice, false),
+                        "axiom_str_slice_eq" => (RtHelper::StrSliceEq, false),
+                        "axiom_map_new" | "axiom_smap_new" => (RtHelper::MapNew, false),
+                        "axiom_map_set" => (RtHelper::MapSet, true),
+                        "axiom_smap_set" => (RtHelper::SMapSet, true),
+                        "axiom_map_get" => (RtHelper::MapGet, false),
+                        "axiom_map_has" => (RtHelper::MapHas, false),
+                        "axiom_map_remove" => (RtHelper::MapRemove, false),
+                        "axiom_smap_get" => (RtHelper::SMapGet, false),
+                        "axiom_smap_has" => (RtHelper::SMapHas, false),
+                        "axiom_smap_remove" => (RtHelper::SMapRemove, false),
+                        _ => unreachable!(),
+                    };
+                    let helper_idx = rt_helpers.require(helper, mem_pool);
+                    code.push(0x10); // call
+                    write_u32_leb(&mut code, helper_idx);
+                    if void_ret {
+                        has_result = false;
+                    }
                 }
                 _ => {
                     emit_wasm_ssa_inst(

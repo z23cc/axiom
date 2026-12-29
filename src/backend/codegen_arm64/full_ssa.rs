@@ -36,6 +36,34 @@ fn enc_ldp_fp_neg(rt1: u32, rt2: u32, neg_off: usize) -> u32 {
     0xa940_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | (29 << 5) | (rt1 & 31)
 }
 
+#[inline]
+fn enc_lsl_imm_x(rd: u32, rn: u32, shift: u32) -> u32 {
+    let immr = (64 - shift) & 63;
+    let imms = 63 - shift;
+    0xd340_0000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_lsr_imm_x(rd: u32, rn: u32, shift: u32) -> u32 {
+    0xd340_fc00 | ((shift & 63) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_asr_imm_x(rd: u32, rn: u32, shift: u32) -> u32 {
+    0x9340_fc00 | ((shift & 63) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_and_lowmask_x(rd: u32, rn: u32, bits: u32) -> u32 {
+    // 64-bit contiguous low bitmask (1..=63 ones): N=1, immr=0, imms=bits-1
+    0x9240_0000 | (((bits - 1) & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_fmov_d_reg(rd: u32, rn: u32) -> u32 {
+    0x1e60_4000 | ((rn & 31) << 5) | (rd & 31)
+}
+
 struct FullSsaLayout {
     val_types: HashMap<ValueId, SsaType>,
     val_words: HashMap<ValueId, usize>,
@@ -380,9 +408,13 @@ impl Arm64Emitter {
         let mut block_starts: Vec<usize> = vec![0; ssa.blocks.len()];
         let mut branch_patches: Vec<(usize, BlockId, BranchPatchKind)> = Vec::new();
 
+        let mut fp_cache: Vec<(ValueId, u32)> = Vec::with_capacity(6);
+
         for bb in &ssa.blocks {
             block_starts[bb.id] = self.words.len();
             self.reg_cache.clear();
+            fp_cache.clear();
+            let mut fp_rr = 0usize;
             if skip_blocks.contains(&bb.id) {
                 continue;
             }
@@ -463,7 +495,22 @@ impl Arm64Emitter {
                 bb.insts.len()
             };
             for inst in &bb.insts[..inst_count] {
-                self.emit_full_ssa_inst(inst, &layout)?;
+                if !matches!(
+                    inst.op,
+                    SsaOp::ConstFloat(_)
+                        | SsaOp::ConstInt(_)
+                        | SsaOp::ConstBool(_)
+                        | SsaOp::Copy(_)
+                        | SsaOp::UnaryOp { .. }
+                        | SsaOp::BinOp { .. }
+                        | SsaOp::Select { .. }
+                        | SsaOp::FieldGet { .. }
+                        | SsaOp::Load { .. }
+                        | SsaOp::Store { .. }
+                ) {
+                    fp_cache.clear();
+                }
+                self.emit_full_ssa_inst_with_fp(inst, &layout, Some((&mut fp_cache, &mut fp_rr)))?;
             }
 
             if let Some(args) = tco_call_args {
@@ -631,6 +678,15 @@ impl Arm64Emitter {
     }
 
     fn emit_full_ssa_inst(&mut self, inst: &SsaInst, layout: &FullSsaLayout) -> Result<(), String> {
+        self.emit_full_ssa_inst_with_fp(inst, layout, None)
+    }
+
+    fn emit_full_ssa_inst_with_fp(
+        &mut self,
+        inst: &SsaInst,
+        layout: &FullSsaLayout,
+        mut fp_state: Option<(&mut Vec<(ValueId, u32)>, &mut usize)>,
+    ) -> Result<(), String> {
         match &inst.op {
             SsaOp::Param(_, _) | SsaOp::ParamPtr(_, _) | SsaOp::ConstUnit => {}
             SsaOp::ConstInt(v) => {
@@ -915,6 +971,9 @@ impl Arm64Emitter {
                 if (lty == SsaType::Str || rty == SsaType::Str)
                     && matches!(op, BinOp::Eq | BinOp::Ne)
                 {
+                    if let Some((ref mut fc, _)) = fp_state {
+                        fc.clear();
+                    }
                     self.emit_arm64_c_runtime_call(
                         "axiom_str_eq",
                         &[*lhs, *rhs],
@@ -936,26 +995,113 @@ impl Arm64Emitter {
                 let is_fp = lty == SsaType::F64 || rty == SsaType::F64 || inst.ty == SsaType::F64;
                 let signed = lty == SsaType::I64 || rty == SsaType::I64 || inst.ty == SsaType::I64;
 
-                // Fast immediate path for 12-bit integer Add/Sub/Cmp (`i + 1`, `b - 0x30`, `ch == 0x22`)
+                // Fast immediate & power-of-2 strength-reduction path for integer BinOps
                 if !is_fp {
                     let lc = layout.const_ints.get(lhs).copied();
                     let rc = layout.const_ints.get(rhs).copied();
                     match (op, lc, rc) {
                         (BinOp::Add | BinOp::WrapAdd, _, Some(c)) if (0..4096).contains(&c) => {
                             self.emit_load_val_word(layout, *lhs, 0, 0);
-                            self.emit(enc_add_imm(0, 0, c as u32));
+                            if c != 0 {
+                                self.emit(enc_add_imm(0, 0, c as u32));
+                            }
                             self.emit_store_val_word(layout, inst.id, 0, 0);
                             return Ok(());
                         }
                         (BinOp::Add | BinOp::WrapAdd, Some(c), _) if (0..4096).contains(&c) => {
                             self.emit_load_val_word(layout, *rhs, 0, 0);
-                            self.emit(enc_add_imm(0, 0, c as u32));
+                            if c != 0 {
+                                self.emit(enc_add_imm(0, 0, c as u32));
+                            }
                             self.emit_store_val_word(layout, inst.id, 0, 0);
                             return Ok(());
                         }
                         (BinOp::Sub | BinOp::WrapSub, _, Some(c)) if (0..4096).contains(&c) => {
                             self.emit_load_val_word(layout, *lhs, 0, 0);
-                            self.emit(enc_sub_imm(0, 0, c as u32));
+                            if c != 0 {
+                                self.emit(enc_sub_imm(0, 0, c as u32));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Mul | BinOp::WrapMul, _, Some(c))
+                            if c > 0
+                                && (c as u64).is_power_of_two()
+                                && (c as u64) <= (1u64 << 62) =>
+                        {
+                            let k = (c as u64).trailing_zeros();
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            if k > 0 {
+                                self.emit(enc_lsl_imm_x(0, 0, k));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Mul | BinOp::WrapMul, Some(c), _)
+                            if c > 0
+                                && (c as u64).is_power_of_two()
+                                && (c as u64) <= (1u64 << 62) =>
+                        {
+                            let k = (c as u64).trailing_zeros();
+                            self.emit_load_val_word(layout, *rhs, 0, 0);
+                            if k > 0 {
+                                self.emit(enc_lsl_imm_x(0, 0, k));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Div, _, Some(c))
+                            if !signed && c > 0 && (c as u64).is_power_of_two() =>
+                        {
+                            let k = (c as u64).trailing_zeros();
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            if k > 0 {
+                                self.emit(enc_lsr_imm_x(0, 0, k));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Mod, _, Some(c))
+                            if !signed && c > 0 && (c as u64).is_power_of_two() =>
+                        {
+                            let k = (c as u64).trailing_zeros();
+                            if k == 0 {
+                                self.emit_imm64(0);
+                            } else {
+                                self.emit_load_val_word(layout, *lhs, 0, 0);
+                                self.emit(enc_and_lowmask_x(0, 0, k));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Shl, _, Some(c)) if (0..64).contains(&c) => {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            if c > 0 {
+                                self.emit(enc_lsl_imm_x(0, 0, c as u32));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Shr, _, Some(c)) if (0..64).contains(&c) => {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            if c > 0 {
+                                if signed {
+                                    self.emit(enc_asr_imm_x(0, 0, c as u32));
+                                } else {
+                                    self.emit(enc_lsr_imm_x(0, 0, c as u32));
+                                }
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::BitAnd, _, Some(c))
+                            if c > 0
+                                && ((c as u64) & (c as u64).wrapping_add(1)) == 0
+                                && (c as u64) < u64::MAX =>
+                        {
+                            let bits = (c as u64).count_ones();
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            self.emit(enc_and_lowmask_x(0, 0, bits));
                             self.emit_store_val_word(layout, inst.id, 0, 0);
                             return Ok(());
                         }
@@ -974,41 +1120,65 @@ impl Arm64Emitter {
                     }
                 }
 
-                self.emit_load_val_word(layout, *lhs, 0, 0);
-                self.emit_load_val_word(layout, *rhs, 0, 1);
-
                 if is_fp {
                     if lty == SsaType::F64 {
-                        self.emit(enc_fmov_d_from_x(0, 0));
+                        let cached = fp_state
+                            .as_ref()
+                            .and_then(|(fc, _)| fc.iter().find(|(v, _)| v == lhs).map(|&(_, r)| r));
+                        if let Some(dreg) = cached {
+                            self.emit(enc_fmov_d_reg(0, dreg));
+                            self.reg_cache.hits += 1;
+                        } else {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            self.emit(enc_fmov_d_from_x(0, 0));
+                        }
                     } else if lty == SsaType::I64 {
+                        self.emit_load_val_word(layout, *lhs, 0, 0);
                         self.emit(0x9e62_0000); // SCVTF D0, X0
                     } else {
+                        self.emit_load_val_word(layout, *lhs, 0, 0);
                         self.emit(0x9e63_0000); // UCVTF D0, X0
                     }
                     if rty == SsaType::F64 {
-                        self.emit(enc_fmov_d_from_x(1, 1));
+                        let cached = fp_state
+                            .as_ref()
+                            .and_then(|(fc, _)| fc.iter().find(|(v, _)| v == rhs).map(|&(_, r)| r));
+                        if let Some(dreg) = cached {
+                            self.emit(enc_fmov_d_reg(1, dreg));
+                            self.reg_cache.hits += 1;
+                        } else {
+                            self.emit_load_val_word(layout, *rhs, 0, 1);
+                            self.emit(enc_fmov_d_from_x(1, 1));
+                        }
                     } else if rty == SsaType::I64 {
+                        self.emit_load_val_word(layout, *rhs, 0, 1);
                         self.emit(0x9e62_0021); // SCVTF D1, X1
                     } else {
+                        self.emit_load_val_word(layout, *rhs, 0, 1);
                         self.emit(0x9e63_0021); // UCVTF D1, X1
                     }
                     self.ssa_f64_ops += 1;
+                    let mut produced_f64 = false;
                     match op {
                         BinOp::Add | BinOp::WrapAdd => {
                             self.emit(0x1e61_2800); // FADD D0, D0, D1
                             self.emit(enc_fmov_x_from_d(0, 0));
+                            produced_f64 = true;
                         }
                         BinOp::Sub | BinOp::WrapSub => {
                             self.emit(0x1e61_3800); // FSUB D0, D0, D1
                             self.emit(enc_fmov_x_from_d(0, 0));
+                            produced_f64 = true;
                         }
                         BinOp::Mul | BinOp::WrapMul => {
                             self.emit(0x1e61_0800); // FMUL D0, D0, D1
                             self.emit(enc_fmov_x_from_d(0, 0));
+                            produced_f64 = true;
                         }
                         BinOp::Div => {
                             self.emit(0x1e61_1800); // FDIV D0, D0, D1
                             self.emit(enc_fmov_x_from_d(0, 0));
+                            produced_f64 = true;
                         }
                         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                             self.emit(0x1e61_2000); // FCMP D0, D1
@@ -1030,7 +1200,18 @@ impl Arm64Emitter {
                             ));
                         }
                     }
+                    if produced_f64 {
+                        if let Some((fc, rr)) = fp_state {
+                            let dreg = 16u32 + (*rr % 6) as u32;
+                            *rr += 1;
+                            self.emit(enc_fmov_d_reg(dreg, 0));
+                            fc.retain(|&(v, r)| v != inst.id && r != dreg);
+                            fc.push((inst.id, dreg));
+                        }
+                    }
                 } else {
+                    self.emit_load_val_word(layout, *lhs, 0, 0);
+                    self.emit_load_val_word(layout, *rhs, 0, 1);
                     match op {
                         BinOp::Add | BinOp::WrapAdd => {
                             self.emit(enc_add_reg(0, 0, 1));

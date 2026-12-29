@@ -329,3 +329,70 @@ fn holder_len_guard(h: Holder, x: u64) -> u64
         "MethodCallExpr (h.buf.len()) should translate soundly without Tier 2 fallback: {v_holder:?}"
     );
 }
+
+#[test]
+fn smt_proves_multipath_pure_helpers_bounded_for_range_and_batched_obligations() {
+    let src = r#"module smt_wave4
+
+fn clamp(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    x
+}
+
+fn use_clamp_and_div(x: u64) -> u64
+    ensures |r| { r >= 1, r <= 1000 }
+{
+    let c = clamp(x, 10, 100);
+    1000 / c
+}
+
+fn unrolled_for_sum(base: u64) -> u64
+    requires { base <= 100 }
+    ensures |r| { r == base * 5 + 10 }
+{
+    let mut acc: u64 = 0;
+    for i in 0..5 {
+        acc = acc + base + i;
+    }
+    acc
+}
+
+fn unrolled_for_bug(base: u64) -> u64
+    requires { base <= 100 }
+    ensures |r| { r == base * 5 + 99 }
+{
+    let mut acc: u64 = 0;
+    for i in 0..5 {
+        acc = acc + base + i;
+    }
+    acc
+}
+"#;
+    let m = parse_module(src).unwrap();
+    let v_clamp = smt::verify_single_fn(&m, "use_clamp_and_div").unwrap();
+    assert_eq!(
+        v_clamp.status,
+        VerifyStatus::Proven,
+        "multi-path pure `clamp` should merge into SMT (ite ...) and prove division safety & bounds: {v_clamp:?}"
+    );
+
+    let v_for = smt::verify_single_fn(&m, "unrolled_for_sum").unwrap();
+    assert_eq!(
+        v_for.status,
+        VerifyStatus::Proven,
+        "bounded constant `for i in 0..5` should unroll cleanly and prove exact sum: {v_for:?}"
+    );
+
+    let v_bug = smt::verify_single_fn(&m, "unrolled_for_bug").unwrap();
+    assert_eq!(
+        v_bug.status,
+        VerifyStatus::ProofFailed,
+        "false postcondition on unrolled `for` must be refuted with counterexample: {v_bug:?}"
+    );
+    assert!(v_bug.counterexample.is_some());
+}

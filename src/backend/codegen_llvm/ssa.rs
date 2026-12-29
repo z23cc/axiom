@@ -85,7 +85,8 @@ impl LlvmCodegen {
                         if self.llvm_ty(&l.ty) != self.llvm_ty(&r.ty) {
                             return None;
                         }
-                        self.emit_binary_values(op, l, r, false, body).ok()?.reg
+                        let proven = ssa.proven_ops.contains(&inst.id);
+                        self.emit_binary_values(op, l, r, proven, body).ok()?.reg
                     }
                     SsaOp::UnaryOp { op, val } => {
                         let dst = self.tmp();
@@ -197,6 +198,30 @@ impl LlvmCodegen {
                             body,
                         );
                         "0".into()
+                    }
+                    SsaOp::Select {
+                        cond,
+                        then_val,
+                        else_val,
+                    } => {
+                        let c = values.get(cond)?;
+                        let t = values.get(then_val)?;
+                        let e = values.get(else_val)?;
+                        if c.ty != TypeExpr::Bool || self.llvm_ty(&t.ty) != self.llvm_ty(&e.ty) {
+                            return None;
+                        }
+                        let dst = self.tmp();
+                        writeln!(
+                            body,
+                            "  {dst} = select i1 {}, {} {}, {} {}",
+                            c.reg,
+                            self.llvm_ty(&ty),
+                            t.reg,
+                            self.llvm_ty(&ty),
+                            e.reg
+                        )
+                        .ok()?;
+                        dst
                     }
                     SsaOp::VecLen { vec_val, .. } => self.emit_inline_vec_len(reg(vec_val)?, body),
                     SsaOp::MethodCall {
@@ -838,6 +863,25 @@ impl LlvmCodegen {
                     }
                     UnaryOp::Neg => ir.push_str(&format!("  {out} = sub i64 0, {}\n", v.reg)),
                 }
+                Ok(out)
+            }
+            SsaOp::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let c = get(cond)?;
+                let t = get(then_val)?;
+                let e = get(else_val)?;
+                let c_i1 = self.emit_llvm_coerce(&c, &TypeExpr::Bool, ir);
+                let dst_ty = inst.ty.to_type_expr();
+                let t_reg = self.emit_llvm_coerce(&t, &dst_ty, ir);
+                let e_reg = self.emit_llvm_coerce(&e, &dst_ty, ir);
+                let lty = self.llvm_ty(&dst_ty);
+                let out = self.tmp();
+                ir.push_str(&format!(
+                    "  {out} = select i1 {c_i1}, {lty} {t_reg}, {lty} {e_reg}\n"
+                ));
                 Ok(out)
             }
             SsaOp::IntToBool(v) => {

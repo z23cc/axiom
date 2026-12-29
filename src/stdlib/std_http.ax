@@ -8,6 +8,307 @@ priv extern fn axiom_http_router_route_fn(r: Ptr, method: str, path: str, handle
 priv extern fn axiom_http_router_serve(r: Ptr, port: u64) -> u64 uses { Net };
 priv extern fn axiom_http_router_serve_async(r: Ptr, port: u64) -> u64 uses { Net };
 
+fn __http_ascii_lower(b: u64) -> u64 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn __http_u64_to_str(n: u64) -> str {
+    if n == 0 {
+        return "0";
+    }
+    let mut x: u64 = n;
+    let mut out: str = "";
+    while x > 0 {
+        let d: u64 = x % 10;
+        out = Str.concat(Str.slice("0123456789", d, d + 1), out);
+        x = x / 10;
+    }
+    out
+}
+
+fn __http_find_byte(s: str, target: u64, from: u64) -> u64 {
+    let n: u64 = Str.len(s);
+    let mut i: u64 = from;
+    while i < n {
+        if Str.byte_at(s, i) == target {
+            return i;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+fn __http_first_line_end(s: str) -> u64 {
+    let n: u64 = Str.len(s);
+    let mut i: u64 = 0;
+    while i < n {
+        let b: u64 = Str.byte_at(s, i);
+        if b == 13 || b == 10 {
+            return i;
+        }
+        i = i + 1;
+    }
+    n
+}
+
+fn __http_seg_eq(a: str, a_start: u64, a_len: u64, b: str, b_start: u64, b_len: u64) -> bool {
+    if a_len != b_len {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < a_len {
+        if Str.byte_at(a, a_start + i) != Str.byte_at(b, b_start + i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+fn __http_ci_eq_slice(s: str, start: u64, len: u64, target: str) -> bool {
+    if len != Str.len(target) {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < len {
+        if __http_ascii_lower(Str.byte_at(s, start + i)) != __http_ascii_lower(Str.byte_at(target, i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Pure-Axiom HTTP protocol parser, route matcher, query parser, and response builder
+// (zero C FFI — runs identically on Interpreter, Native JIT, LLVM, and WebAssembly).
+pub struct Http {
+    priv _unused: u64,
+}
+
+impl Http {
+    pub fn parse_method(raw_req: str) -> str {
+        let line_end: u64 = __http_first_line_end(raw_req);
+        let sp: u64 = __http_find_byte(raw_req, 32, 0);
+        if sp < line_end {
+            Str.slice(raw_req, 0, sp)
+        } else {
+            ""
+        }
+    }
+
+    pub fn parse_target(raw_req: str) -> str {
+        let line_end: u64 = __http_first_line_end(raw_req);
+        let sp1: u64 = __http_find_byte(raw_req, 32, 0);
+        if sp1 >= line_end {
+            return "";
+        }
+        let start: u64 = sp1 + 1;
+        let mut sp2: u64 = start;
+        while sp2 < line_end && Str.byte_at(raw_req, sp2) != 32 {
+            sp2 = sp2 + 1;
+        }
+        Str.slice(raw_req, start, sp2)
+    }
+
+    pub fn parse_path(raw_req: str) -> str {
+        let target: str = Http.parse_target(raw_req);
+        let q: u64 = __http_find_byte(target, 63, 0);
+        Str.slice(target, 0, q)
+    }
+
+    pub fn parse_query(raw_or_target: str, key: str) -> str {
+        let klen: u64 = Str.len(key);
+        if klen == 0 {
+            return "";
+        }
+        let line_end: u64 = __http_first_line_end(raw_or_target);
+        let sp: u64 = __http_find_byte(raw_or_target, 32, 0);
+        let src: str = if sp < line_end {
+            Http.parse_target(raw_or_target)
+        } else {
+            raw_or_target
+        };
+        let n: u64 = Str.len(src);
+        let q: u64 = __http_find_byte(src, 63, 0);
+        if q >= n {
+            return "";
+        }
+        let mut pos: u64 = q + 1;
+        while pos < n {
+            let amp: u64 = __http_find_byte(src, 38, pos);
+            let mut eq: u64 = pos;
+            while eq < amp && Str.byte_at(src, eq) != 61 {
+                eq = eq + 1;
+            }
+            if eq < amp && __http_seg_eq(src, pos, eq - pos, key, 0, klen) {
+                return Str.slice(src, eq + 1, amp);
+            }
+            pos = if amp < n { amp + 1 } else { n };
+        }
+        ""
+    }
+
+    pub fn parse_header(raw_req: str, name: str) -> str {
+        let n: u64 = Str.len(raw_req);
+        let mut pos: u64 = __http_first_line_end(raw_req);
+        if pos < n && Str.byte_at(raw_req, pos) == 13 {
+            pos = pos + 1;
+        }
+        if pos < n && Str.byte_at(raw_req, pos) == 10 {
+            pos = pos + 1;
+        }
+        while pos < n {
+            let mut end: u64 = pos;
+            while end < n && Str.byte_at(raw_req, end) != 13 && Str.byte_at(raw_req, end) != 10 {
+                end = end + 1;
+            }
+            if end == pos {
+                return "";
+            }
+            let mut colon: u64 = pos;
+            while colon < end && Str.byte_at(raw_req, colon) != 58 {
+                colon = colon + 1;
+            }
+            if colon < end && __http_ci_eq_slice(raw_req, pos, colon - pos, name) {
+                return Str.trim(Str.slice(raw_req, colon + 1, end));
+            }
+            pos = end;
+            if pos < n && Str.byte_at(raw_req, pos) == 13 {
+                pos = pos + 1;
+            }
+            if pos < n && Str.byte_at(raw_req, pos) == 10 {
+                pos = pos + 1;
+            }
+        }
+        ""
+    }
+
+    pub fn parse_body(raw_req: str) -> str {
+        let n: u64 = Str.len(raw_req);
+        let mut i: u64 = 0;
+        while i + 3 < n {
+            if Str.byte_at(raw_req, i) == 13
+                && Str.byte_at(raw_req, i + 1) == 10
+                && Str.byte_at(raw_req, i + 2) == 13
+                && Str.byte_at(raw_req, i + 3) == 10
+            {
+                return Str.slice(raw_req, i + 4, n);
+            }
+            i = i + 1;
+        }
+        let mut j: u64 = 0;
+        while j + 1 < n {
+            if Str.byte_at(raw_req, j) == 10 && Str.byte_at(raw_req, j + 1) == 10 {
+                return Str.slice(raw_req, j + 2, n);
+            }
+            j = j + 1;
+        }
+        ""
+    }
+
+    pub fn match_route(pattern: str, path: str) -> bool {
+        let pn: u64 = Str.len(pattern);
+        let plen: u64 = __http_find_byte(path, 63, 0);
+        let mut pi: u64 = 0;
+        let mut si: u64 = 0;
+        while true {
+            while pi < pn && Str.byte_at(pattern, pi) == 47 {
+                pi = pi + 1;
+            }
+            while si < plen && Str.byte_at(path, si) == 47 {
+                si = si + 1;
+            }
+            if pi >= pn && si >= plen {
+                return true;
+            }
+            if pi >= pn || si >= plen {
+                return false;
+            }
+            let mut pe: u64 = pi;
+            while pe < pn && Str.byte_at(pattern, pe) != 47 {
+                pe = pe + 1;
+            }
+            let mut se: u64 = si;
+            while se < plen && Str.byte_at(path, se) != 47 {
+                se = se + 1;
+            }
+            if Str.byte_at(pattern, pi) == 58 {
+                if se == si {
+                    return false;
+                }
+            } else {
+                if !__http_seg_eq(pattern, pi, pe - pi, path, si, se - si) {
+                    return false;
+                }
+            }
+            pi = pe;
+            si = se;
+        }
+        false
+    }
+
+    pub fn route_param(pattern: str, path: str, name: str) -> str {
+        let pn: u64 = Str.len(pattern);
+        let plen: u64 = __http_find_byte(path, 63, 0);
+        let nlen: u64 = Str.len(name);
+        let mut pi: u64 = 0;
+        let mut si: u64 = 0;
+        let mut captured: str = "";
+        while true {
+            while pi < pn && Str.byte_at(pattern, pi) == 47 {
+                pi = pi + 1;
+            }
+            while si < plen && Str.byte_at(path, si) == 47 {
+                si = si + 1;
+            }
+            if pi >= pn && si >= plen {
+                return captured;
+            }
+            if pi >= pn || si >= plen {
+                return "";
+            }
+            let mut pe: u64 = pi;
+            while pe < pn && Str.byte_at(pattern, pe) != 47 {
+                pe = pe + 1;
+            }
+            let mut se: u64 = si;
+            while se < plen && Str.byte_at(path, se) != 47 {
+                se = se + 1;
+            }
+            if Str.byte_at(pattern, pi) == 58 {
+                if se == si {
+                    return "";
+                }
+                if __http_seg_eq(pattern, pi + 1, pe - pi - 1, name, 0, nlen) {
+                    captured = Str.slice(path, si, se);
+                }
+            } else {
+                if !__http_seg_eq(pattern, pi, pe - pi, path, si, se - si) {
+                    return "";
+                }
+            }
+            pi = pe;
+            si = se;
+        }
+        ""
+    }
+
+    pub fn response(status: str, content_type: str, body: str) -> str {
+        let len_s: str = __http_u64_to_str(Str.len(body));
+        let h1: str = Str.concat("HTTP/1.1 ", status);
+        let h2: str = Str.concat(h1, "\r\nContent-Type: ");
+        let h3: str = Str.concat(h2, content_type);
+        let h4: str = Str.concat(h3, "\r\nContent-Length: ");
+        let h5: str = Str.concat(h4, len_s);
+        let h6: str = Str.concat(h5, "\r\nConnection: close\r\n\r\n");
+        Str.concat(h6, body)
+    }
+}
+
 pub struct HttpRouter {
     priv raw: Ptr,
 }

@@ -62,6 +62,27 @@ pub fn analyze_module(m: &Module) -> FullCheckReport {
     }
 }
 
+/// Incremental analysis backed by a warm `IncrementalDb` Z3 early-cutoff proof cache.
+pub fn analyze_module_incremental(
+    db: &mut crate::incremental::IncrementalDb,
+    m: &Module,
+) -> (FullCheckReport, usize, usize, usize) {
+    let csg = SemanticGraph::build(m);
+    let inc = db.check_incremental(m);
+    let report = FullCheckReport {
+        module_name: m.name.clone(),
+        csg,
+        tier0: inc.tier0,
+        tier1: inc.verifications,
+    };
+    (
+        report,
+        inc.cache_hits,
+        inc.z3_invocations,
+        inc.early_cutoffs,
+    )
+}
+
 pub fn render_check_json(report: &FullCheckReport) -> String {
     let diags: Vec<String> = report.tier0.diagnostics.iter().map(diag_to_json).collect();
     let holes: Vec<String> = report.tier0.holes.iter().map(hole_to_json).collect();
@@ -1055,10 +1076,12 @@ pub fn render_audit_diff_human(rep: &AuditDiffReport) -> String {
     out
 }
 
-/// Persistent state for a native MCP JSON-RPC 2.0 session (keeps warm IncrementalJitEngine cache).
+/// Persistent state for a native MCP JSON-RPC 2.0 session (keeps warm IncrementalJitEngine
+/// and IncrementalDb Z3 early-cutoff proof cache across repeated AI agent tool calls).
 #[derive(Default)]
 pub struct McpState {
     pub jit: crate::backend::inc_jit::IncrementalJitEngine,
+    pub proof_db: crate::incremental::IncrementalDb,
 }
 
 /// Native MCP JSON-RPC 2.0 stdio server for AI Coding Agents!
@@ -1112,9 +1135,24 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                 let number = |key: &str| args.get(key)?.as_u64();
                 let source = string("source").unwrap_or_default();
                 let result_text = match tool_name {
-                    "axiom_check" => match analyze_source(&source) {
-                        Ok(r) => render_check_json(&r),
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                    "axiom_check" => match parse_module(&source) {
+                        Ok(m) => {
+                            let (r, hits, z3_calls, cutoffs) =
+                                analyze_module_incremental(&mut state.proof_db, &m);
+                            let base = render_check_json(&r);
+                            let trimmed = base.trim_end().strip_suffix('}').unwrap_or(&base);
+                            format!(
+                                "{},\n  \"z3_cache_hits\": {},\n  \"z3_invocations\": {},\n  \"early_cutoffs\": {}\n}}",
+                                trimmed, hits, z3_calls, cutoffs
+                            )
+                        }
+                        Err(e) => format!(
+                            "{{\"error\": {}}}",
+                            json::esc(&format!(
+                                "parse error at {}:{}: {}",
+                                e.span.line, e.span.col, e.message
+                            ))
+                        ),
                     },
                     "axiom_fix" => match auto_fix_source(&source) {
                         Ok(r) => render_autofix_json(&r),
@@ -1151,7 +1189,8 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                             let use_inc =
                                 matches!(args.get("incremental"), Some(json::Value::Bool(true)));
                             if use_inc {
-                                let report = analyze_module(&m);
+                                let (report, z3_hits, _, _) =
+                                    analyze_module_incremental(&mut state.proof_db, &m);
                                 if !report.allows_codegen() {
                                     format!(
                                         "{{\"ok\": false, \"error\": {}}}",
@@ -1160,14 +1199,15 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                                 } else {
                                     match state.jit.run_incremental(&m) {
                                         Ok(r) => format!(
-                                            "{{\"ok\": true, \"value\": {}, \"compile_us\": {}, \"exec_ns\": {}, \"total_us\": {}, \"insn_count\": {}, \"fn_cache_hits\": {}, \"recompiled_fns\": {}}}",
+                                            "{{\"ok\": true, \"value\": {}, \"compile_us\": {}, \"exec_ns\": {}, \"total_us\": {}, \"insn_count\": {}, \"fn_cache_hits\": {}, \"recompiled_fns\": {}, \"z3_cache_hits\": {}}}",
                                             json::esc(&r.value.display()),
                                             r.compile_us,
                                             r.exec_ns,
                                             r.total_us,
                                             r.code_units,
                                             r.cache_hits,
-                                            r.recompiled_fns
+                                            r.recompiled_fns,
+                                            z3_hits
                                         ),
                                         Err(e) => {
                                             format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e))
@@ -1517,5 +1557,19 @@ mod mcp_tests {
                 "{r2}"
             );
         }
+
+        // Incremental Z3 proof cache across repeated `axiom_check` calls
+        let chk_src = "module mc\nfn inc(x: u64) -> u64 requires { x < 100 } ensures |r| { r == x + 1 } { x + 1 }\n";
+        let chk_req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"axiom_check\",\"arguments\":{{\"source\":{}}}}}}}",
+            json::esc(chk_src)
+        );
+        let c1 = handle_mcp_message(&mut st, &chk_req).unwrap();
+        assert!(c1.contains("\\\"z3_invocations\\\": 1"), "{c1}");
+        let c2 = handle_mcp_message(&mut st, &chk_req).unwrap();
+        assert!(
+            c2.contains("\\\"z3_cache_hits\\\": 1") && c2.contains("\\\"z3_invocations\\\": 0"),
+            "{c2}"
+        );
     }
 }

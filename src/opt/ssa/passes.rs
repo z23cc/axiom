@@ -73,12 +73,15 @@ impl SsaFn {
                 self.stats.branches_pruned,
                 self.stats.gvn_eliminated,
                 self.stats.licm_hoisted,
+                self.stats.bounds_elided,
                 self.stats.dce_removed,
             );
             self.run_sccp();
             self.run_gvn();
             if self.blocks.len() > 1 {
                 self.run_licm();
+                self.run_ssa_bounds_elision();
+                self.if_convert_diamonds();
             }
             self.run_copy_prop_and_dce();
             let after = (
@@ -86,6 +89,7 @@ impl SsaFn {
                 self.stats.branches_pruned,
                 self.stats.gvn_eliminated,
                 self.stats.licm_hoisted,
+                self.stats.bounds_elided,
                 self.stats.dce_removed,
             );
             if after == before {
@@ -777,8 +781,10 @@ impl SsaFn {
 
         for (_preheader, header, loop_blocks) in loops {
             // Check header terminator: `br cond` where `cond = Lt(iv_phi, VecLen(v))`
-            let bound_vec: Option<(ValueId, String)> = if let Terminator::Branch { cond, .. } =
-                self.blocks[header].term
+            let bound_vec: Option<(ValueId, String, ValueId)> = if let Terminator::Branch {
+                cond,
+                ..
+            } = self.blocks[header].term
             {
                 if let Some(SsaOp::BinOp {
                     op: BinOp::Lt,
@@ -786,7 +792,10 @@ impl SsaFn {
                     rhs,
                 }) = def_ops.get(&cond)
                 {
-                    if let Some(SsaOp::VecLen { vec_name, .. }) = def_ops.get(rhs) {
+                    if let Some(SsaOp::VecLen {
+                        vec_name, vec_val, ..
+                    }) = def_ops.get(rhs)
+                    {
                         // Verify `lhs` is a header phi initialized to 0 and incremented by 1
                         let is_zero_to_len_iv = self.blocks[header].phis.iter().any(|phi| {
                             if phi.id != *lhs {
@@ -800,7 +809,7 @@ impl SsaFn {
                                         has_zero = true;
                                     }
                                 } else if let Some(SsaOp::BinOp {
-                                    op: BinOp::Add,
+                                    op: BinOp::Add | BinOp::WrapAdd,
                                     lhs: a,
                                     rhs: b,
                                 }) = def_ops.get(&v)
@@ -817,7 +826,7 @@ impl SsaFn {
                             has_zero && has_step1
                         });
                         if is_zero_to_len_iv {
-                            Some((*lhs, vec_name.clone()))
+                            Some((*lhs, vec_name.clone(), *vec_val))
                         } else {
                             None
                         }
@@ -831,18 +840,35 @@ impl SsaFn {
                 None
             };
 
-            let Some((iv_id, vname)) = bound_vec else {
+            let Some((iv_id, vname, len_vec_val)) = bound_vec else {
                 continue;
             };
 
-            // Ensure `vname` is NOT resized inside the loop
+            // Ensure the vector is NOT resized or aliased via mut/call inside the loop.
             let resized = loop_blocks.iter().any(|&lb| {
-                self.blocks[lb].insts.iter().any(|i| {
-                    matches!(
-                        &i.op,
-                        SsaOp::MethodCall { receiver_name, method, .. }
-                            if receiver_name == &vname && matches!(method.as_str(), "push" | "pop")
-                    )
+                self.blocks[lb].insts.iter().any(|i| match &i.op {
+                    SsaOp::MethodCall {
+                        receiver_name,
+                        receiver_val,
+                        method,
+                        ..
+                    } if matches!(method.as_str(), "push" | "pop")
+                        && (receiver_name == &vname || *receiver_val == Some(len_vec_val)) =>
+                    {
+                        true
+                    }
+                    SsaOp::RuntimeCall { callee, args }
+                        if matches!(
+                            callee.as_str(),
+                            "axiom_vec_push" | "axiom_vec_pop" | "axiom_vec_drop"
+                        ) && (self.is_full_ssa
+                            || args.iter().any(|(_, v)| *v == len_vec_val)) =>
+                    {
+                        true
+                    }
+                    SsaOp::Call { .. } | SsaOp::ExternCall { .. } if self.is_full_ssa => true,
+                    SsaOp::Store { .. } if self.is_full_ssa => true,
+                    _ => false,
                 })
             });
             if resized {
@@ -855,19 +881,26 @@ impl SsaFn {
                     match &mut inst.op {
                         SsaOp::VecGet {
                             vec_name,
+                            vec_val,
                             idx,
                             unchecked,
-                            ..
-                        } if vec_name == &vname && *idx == iv_id && !*unchecked => {
+                        } if (vec_name == &vname || *vec_val == len_vec_val)
+                            && *idx == iv_id
+                            && !*unchecked =>
+                        {
                             *unchecked = true;
                             self.stats.bounds_elided += 1;
                         }
                         SsaOp::VecSet {
                             vec_name,
+                            vec_val,
                             idx,
                             unchecked,
                             ..
-                        } if vec_name == &vname && *idx == iv_id && !*unchecked => {
+                        } if (vec_name == &vname || *vec_val == len_vec_val)
+                            && *idx == iv_id
+                            && !*unchecked =>
+                        {
                             *unchecked = true;
                             self.stats.bounds_elided += 1;
                         }
@@ -1014,7 +1047,9 @@ impl SsaFn {
     /// Flatten pure, trap-free diamond & triangle `if` CFGs into branchless `SsaOp::Select`,
     /// eliminating branch mispredictions in binary search, heapsort, and bitwise CRC loops!
     pub fn if_convert_diamonds(&mut self) {
-        fn is_speculable_inst(inst: &SsaInst) -> bool {
+        let is_full_ssa = self.is_full_ssa;
+        let proven_ops = self.proven_ops.clone();
+        let is_speculable_inst = |inst: &SsaInst| -> bool {
             match &inst.op {
                 SsaOp::ConstInt(_)
                 | SsaOp::ConstFloat(_)
@@ -1023,10 +1058,24 @@ impl SsaFn {
                 | SsaOp::UnaryOp { .. }
                 | SsaOp::Select { .. }
                 | SsaOp::Crc32Byte { .. } => true,
-                SsaOp::BinOp { op, .. } => !matches!(op, BinOp::Div | BinOp::Mod),
+                SsaOp::BinOp { op, .. } => {
+                    if matches!(op, BinOp::Div | BinOp::Mod) {
+                        return false;
+                    }
+                    // In Full-SSA, non-wrapping u64 Add/Sub/Mul may emit runtime overflow traps
+                    // on LLVM unless proven safe — never speculate an unproven trapping op.
+                    if is_full_ssa
+                        && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                        && matches!(inst.ty, SsaType::U64)
+                        && !proven_ops.contains(&inst.id)
+                    {
+                        return false;
+                    }
+                    true
+                }
                 _ => false,
             }
-        }
+        };
 
         for _iter in 0..32 {
             let mut changed = false;

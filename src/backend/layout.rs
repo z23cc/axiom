@@ -1245,5 +1245,82 @@ fn main() -> i64 {
             };
             assert_eq!(res.value, crate::codegen_arm64::JitValue::I64(exp_i));
         }
+
+        // 4. Full-SSA bounds elision, branchless If-Conversion (`Select`), power-of-2 strength
+        //    reduction (preserving signed i64 division), and intra-block `f64` FP register cache.
+        let sr_src = r#"module full_ssa_sr_fp
+struct Scale { mul: u64, bias: f64, tag: str }
+fn vec_bounds_and_select(s: Scale, x: u64, neg: i64) -> u64 {
+    let mut v: Vec = Vec.new();
+    v.push(x * 8);
+    v.push((x + 15) / 4);
+    v.push((x + 7) % 16);
+    v.push((x << 2) ^ (x >> 1));
+    let mut i: u64 = 0;
+    let mut sum: u64 = 0;
+    while i < v.len() {
+        let cur = v.get(i);
+        let pick = if (cur & 1) == 0 { cur +% 3 } else { cur ^ 5 };
+        sum = sum + pick;
+        i = i + 1;
+    }
+    let sd: i64 = (neg / 2) + (neg % 2);
+    let f1: f64 = s.bias * 2.5 + 1.25;
+    let f2: f64 = (f1 * f1) - (f1 / 2.0);
+    let fp_bonus: u64 = if f2 > 10.0 { 100 } else { 0 };
+    if sd == -3 { sum + fp_bonus + s.mul + Str.len(s.tag) } else { 0 }
+}
+fn main() -> u64 {
+    let s = Scale { mul: 7, bias: 3.0, tag: "ok" };
+    vec_bounds_and_select(s, 13, -5)
+}
+"#;
+        let sm = parse_module(sr_src).unwrap();
+        let slow = SsaLowering::new(&sm);
+        let sf = sm
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == "vec_bounds_and_select" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let (sssa, _) = slow.lower_full(sf, false, &mut 0).unwrap();
+        assert!(
+            sssa.stats.bounds_elided >= 1,
+            "expected Full-SSA bounds elision on `v.get(i)`, stats={:?}\n{}",
+            sssa.stats,
+            sssa.dump()
+        );
+        let has_select = sssa
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, crate::ssa::SsaOp::Select { .. }));
+        assert!(
+            has_select,
+            "expected Full-SSA branchless `Select` from diamond if-conversion"
+        );
+        let (sir, _, _, _) = crate::codegen_llvm::emit_llvm_ir(&sm, &BTreeSet::new()).unwrap();
+        assert!(
+            sir.contains(" = select i1 "),
+            "expected LLVM Full-SSA `select i1` instruction:\n{sir}"
+        );
+
+        let mut sinterp = crate::runtime::Interpreter::new(&sm, 0);
+        let sexp = sinterp.call_fn("main", &mut []).unwrap();
+        let _sa64 = crate::codegen_arm64::compile_to_arm64_jit_words(&sm).unwrap();
+        let _sx64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&sm).unwrap();
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        {
+            let res = crate::codegen_x86_64::jit_run_native(&sm).unwrap();
+            let crate::runtime::interpreter::Value::U64(ev) = sexp else {
+                panic!("expected u64");
+            };
+            assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(ev));
+        }
     }
 }

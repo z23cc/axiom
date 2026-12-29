@@ -104,9 +104,17 @@ pub fn link_referenced_stdlib(m: &mut Module) {
             refs.contains("Json") || refs.contains("JsonDoc"),
             "JsonDoc",
         ),
-        ("std_http", refs.contains("HttpRouter"), "HttpRouter"),
+        (
+            "std_http",
+            refs.contains("Http") || refs.contains("HttpRouter"),
+            "HttpRouter",
+        ),
         ("std_gguf", refs.contains("Gguf"), "Gguf"),
-        ("std_kv", refs.contains("KvCache"), "KvCache"),
+        (
+            "std_kv",
+            refs.contains("KvCache") || refs.contains("KvStore"),
+            "KvCache",
+        ),
         ("std_bytes", refs.contains("Bytes"), "Bytes"),
         ("std_tokenizer", refs.contains("Tokenizer"), "Tokenizer"),
     ];

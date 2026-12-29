@@ -683,6 +683,7 @@ impl<'a> SmtBuilder<'a> {
 
         // Case 2: Pure contract-less helper -> bounded symbolic inlining
         if self.inline_depth < 4 {
+            let base_pc_len = state.path_conds.len();
             self.inline_depth += 1;
             let sub_state = state.enter(entry_vars.clone());
             let sub_init = sub_state.clone();
@@ -705,6 +706,71 @@ impl<'a> SmtBuilder<'a> {
                 state.assumptions = done.assumptions;
                 state.inspect_exprs = done.inspect_exprs;
                 return done.return_val.map(|v| self.conform(v, &callee_fn.ret_ty));
+            }
+
+            // Merge 2..=4 pure, side-effect-free return paths (e.g. `max`, `min`, `abs`, `clamp`)
+            // into exact nested SMT `(ite cond val1 val2)` expressions!
+            if (2..=4).contains(&sub_paths.len())
+                && callee_fn.params.iter().all(|p| p.mode != ParamMode::Mut)
+                && sub_paths
+                    .iter()
+                    .all(|p| !p.failed && p.return_val.is_some() && p.tables == state.tables)
+            {
+                let mut merged: Option<SymVal> = None;
+                let mut extra_assumps: Vec<String> = Vec::new();
+                let mut ok = true;
+                for p in sub_paths.into_iter().rev() {
+                    let Some(rv) = p.return_val else {
+                        ok = false;
+                        break;
+                    };
+                    let val = self.conform(rv, &callee_fn.ret_ty);
+                    let delta_conds = if p.path_conds.len() > base_pc_len {
+                        &p.path_conds[base_pc_len..]
+                    } else {
+                        &[]
+                    };
+                    let guard = match delta_conds.len() {
+                        0 => None,
+                        1 => Some(delta_conds[0].clone()),
+                        _ => Some(format!("(and {})", delta_conds.join(" "))),
+                    };
+                    for a in &p.assumptions {
+                        if !state.assumptions.contains(a) {
+                            let ga = match &guard {
+                                Some(g) => format!("(=> {g} {a})"),
+                                None => a.clone(),
+                            };
+                            if !extra_assumps.contains(&ga) {
+                                extra_assumps.push(ga);
+                            }
+                        }
+                    }
+                    merged = match (merged.take(), guard) {
+                        (None, _) => Some(val),
+                        (Some(acc), Some(g)) => match self.either(&g, val, acc) {
+                            Some(v) => Some(v),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        },
+                        (Some(_), None) => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                }
+                if ok {
+                    if let Some(res) = merged {
+                        for a in extra_assumps {
+                            if !state.assumptions.contains(&a) {
+                                state.assumptions.push(a);
+                            }
+                        }
+                        return Some(res);
+                    }
+                }
             }
         }
 

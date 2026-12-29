@@ -512,9 +512,13 @@ impl X86Emitter {
         let mut block_starts: Vec<usize> = vec![0; ssa.blocks.len()];
         let mut branch_patches: Vec<(usize, BlockId)> = Vec::new();
 
+        let mut fp_cache: Vec<(ValueId, u8)> = Vec::with_capacity(6);
+
         for bb in &ssa.blocks {
             block_starts[bb.id] = self.code.len();
             self.reg_cache.clear();
+            fp_cache.clear();
+            let mut fp_rr = 0usize;
             if skip_blocks.contains(&bb.id) {
                 continue;
             }
@@ -594,7 +598,22 @@ impl X86Emitter {
                 bb.insts.len()
             };
             for inst in &bb.insts[..inst_count] {
-                self.emit_full_ssa_inst(inst, &layout)?;
+                if !matches!(
+                    inst.op,
+                    SsaOp::ConstFloat(_)
+                        | SsaOp::ConstInt(_)
+                        | SsaOp::ConstBool(_)
+                        | SsaOp::Copy(_)
+                        | SsaOp::UnaryOp { .. }
+                        | SsaOp::BinOp { .. }
+                        | SsaOp::Select { .. }
+                        | SsaOp::FieldGet { .. }
+                        | SsaOp::Load { .. }
+                        | SsaOp::Store { .. }
+                ) {
+                    fp_cache.clear();
+                }
+                self.emit_full_ssa_inst_with_fp(inst, &layout, Some((&mut fp_cache, &mut fp_rr)))?;
             }
 
             if let Some(args) = tco_call_args {
@@ -758,6 +777,15 @@ impl X86Emitter {
         &mut self,
         inst: &SsaInst,
         layout: &X86FullSsaLayout,
+    ) -> Result<(), String> {
+        self.emit_full_ssa_inst_with_fp(inst, layout, None)
+    }
+
+    fn emit_full_ssa_inst_with_fp(
+        &mut self,
+        inst: &SsaInst,
+        layout: &X86FullSsaLayout,
+        mut fp_state: Option<(&mut Vec<(ValueId, u8)>, &mut usize)>,
     ) -> Result<(), String> {
         match &inst.op {
             SsaOp::Param(_, _) | SsaOp::ParamPtr(_, _) | SsaOp::ConstUnit => {}
@@ -1037,6 +1065,9 @@ impl X86Emitter {
                 if (lty == SsaType::Str || rty == SsaType::Str)
                     && matches!(op, BinOp::Eq | BinOp::Ne)
                 {
+                    if let Some((ref mut fc, _)) = fp_state {
+                        fc.clear();
+                    }
                     self.emit_x86_c_runtime_call(
                         "axiom_str_eq",
                         &[*lhs, *rhs],
@@ -1053,26 +1084,143 @@ impl X86Emitter {
                 let is_fp = lty == SsaType::F64 || rty == SsaType::F64 || inst.ty == SsaType::F64;
                 let signed = lty == SsaType::I64 || rty == SsaType::I64 || inst.ty == SsaType::I64;
 
-                // Fast immediate path for i32 integer Add/Sub/Cmp (`i + 1`, `b - 0x30`, `ch == 0x22`)
+                // Fast immediate & power-of-2 strength-reduction path for integer BinOps
                 if !is_fp {
                     let lc = layout.const_ints.get(lhs).copied();
                     let rc = layout.const_ints.get(rhs).copied();
                     match (op, lc, rc) {
                         (BinOp::Add | BinOp::WrapAdd, _, Some(c)) if i32::try_from(c).is_ok() => {
                             self.emit_load_val_word_rax(layout, *lhs, 0);
-                            self.emit_add_rax_imm32(c as i32);
+                            if c != 0 {
+                                self.emit_add_rax_imm32(c as i32);
+                            }
                             self.emit_store_val_word_rax(layout, inst.id, 0);
                             return Ok(());
                         }
                         (BinOp::Add | BinOp::WrapAdd, Some(c), _) if i32::try_from(c).is_ok() => {
                             self.emit_load_val_word_rax(layout, *rhs, 0);
-                            self.emit_add_rax_imm32(c as i32);
+                            if c != 0 {
+                                self.emit_add_rax_imm32(c as i32);
+                            }
                             self.emit_store_val_word_rax(layout, inst.id, 0);
                             return Ok(());
                         }
                         (BinOp::Sub | BinOp::WrapSub, _, Some(c)) if i32::try_from(c).is_ok() => {
                             self.emit_load_val_word_rax(layout, *lhs, 0);
-                            self.emit_sub_rax_imm32(c as i32);
+                            if c != 0 {
+                                self.emit_sub_rax_imm32(c as i32);
+                            }
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Mul | BinOp::WrapMul, _, Some(c))
+                            if c > 0
+                                && (c as u64).is_power_of_two()
+                                && (c as u64) <= (1u64 << 62) =>
+                        {
+                            let k = (c as u64).trailing_zeros() as u8;
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            if k > 0 {
+                                self.emit(&[0x48, 0xc1, 0xe0, k]); // SHL RAX, k
+                            }
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Mul | BinOp::WrapMul, Some(c), _)
+                            if c > 0
+                                && (c as u64).is_power_of_two()
+                                && (c as u64) <= (1u64 << 62) =>
+                        {
+                            let k = (c as u64).trailing_zeros() as u8;
+                            self.emit_load_val_word_rax(layout, *rhs, 0);
+                            if k > 0 {
+                                self.emit(&[0x48, 0xc1, 0xe0, k]); // SHL RAX, k
+                            }
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Div, _, Some(c))
+                            if !signed && c > 0 && (c as u64).is_power_of_two() =>
+                        {
+                            let k = (c as u64).trailing_zeros() as u8;
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            if k > 0 {
+                                self.emit(&[0x48, 0xc1, 0xe8, k]); // SHR RAX, k
+                            }
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Mod, _, Some(c))
+                            if !signed
+                                && c > 0
+                                && (c as u64).is_power_of_two()
+                                && (c as u64) <= (1u64 << 31) =>
+                        {
+                            let mask = (c as u64) - 1;
+                            if mask == 0 {
+                                self.emit(&[0x31, 0xc0]); // XOR EAX, EAX
+                            } else {
+                                self.emit_load_val_word_rax(layout, *lhs, 0);
+                                if mask <= 127 {
+                                    self.emit(&[0x48, 0x83, 0xe0, mask as u8]); // AND RAX, imm8
+                                } else {
+                                    self.emit(&[0x48, 0x25]); // AND RAX, imm32
+                                    self.emit_i32(mask as i32);
+                                }
+                            }
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Shl, _, Some(c)) if (0..64).contains(&c) => {
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            if c > 0 {
+                                self.emit(&[0x48, 0xc1, 0xe0, c as u8]); // SHL RAX, c
+                            }
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Shr, _, Some(c)) if (0..64).contains(&c) => {
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            if c > 0 {
+                                let ext = if signed { 0xf8 } else { 0xe8 };
+                                self.emit(&[0x48, 0xc1, ext, c as u8]); // SAR/SHR RAX, c
+                            }
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::BitAnd, _, Some(c)) if i32::try_from(c).is_ok() => {
+                            let imm = c as i32;
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            if (-128..=127).contains(&imm) {
+                                self.emit(&[0x48, 0x83, 0xe0, imm as i8 as u8]);
+                            } else {
+                                self.emit(&[0x48, 0x25]);
+                                self.emit_i32(imm);
+                            }
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::BitOr, _, Some(c)) if i32::try_from(c).is_ok() => {
+                            let imm = c as i32;
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            if (-128..=127).contains(&imm) {
+                                self.emit(&[0x48, 0x83, 0xc8, imm as i8 as u8]);
+                            } else {
+                                self.emit(&[0x48, 0x0d]);
+                                self.emit_i32(imm);
+                            }
+                            self.emit_store_val_word_rax(layout, inst.id, 0);
+                            return Ok(());
+                        }
+                        (BinOp::BitXor, _, Some(c)) if i32::try_from(c).is_ok() => {
+                            let imm = c as i32;
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            if (-128..=127).contains(&imm) {
+                                self.emit(&[0x48, 0x83, 0xf0, imm as i8 as u8]);
+                            } else {
+                                self.emit(&[0x48, 0x35]);
+                                self.emit_i32(imm);
+                            }
                             self.emit_store_val_word_rax(layout, inst.id, 0);
                             return Ok(());
                         }
@@ -1092,41 +1240,65 @@ impl X86Emitter {
                     }
                 }
 
-                self.emit_load_val_word_rax(layout, *lhs, 0);
-                self.emit_load_val_word_rcx(layout, *rhs, 0);
-
                 if is_fp {
                     if lty == SsaType::F64 {
-                        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                        let cached = fp_state
+                            .as_ref()
+                            .and_then(|(fc, _)| fc.iter().find(|(v, _)| v == lhs).map(|&(_, r)| r));
+                        if let Some(xreg) = cached {
+                            self.emit(&[0xf2, 0x41, 0x0f, 0x10, 0xc0 | (xreg - 8)]);
+                            self.reg_cache.hits += 1;
+                        } else {
+                            self.emit_load_val_word_rax(layout, *lhs, 0);
+                            self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                        }
                     } else if lty == SsaType::I64 {
+                        self.emit_load_val_word_rax(layout, *lhs, 0);
                         self.emit(&[0xf2, 0x48, 0x0f, 0x2a, 0xc0]); // CVTSI2SD XMM0, RAX
                     } else {
+                        self.emit_load_val_word_rax(layout, *lhs, 0);
                         self.emit_u64_rax_to_xmm0();
                     }
                     if rty == SsaType::F64 {
-                        self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc9]); // MOVQ XMM1, RCX
+                        let cached = fp_state
+                            .as_ref()
+                            .and_then(|(fc, _)| fc.iter().find(|(v, _)| v == rhs).map(|&(_, r)| r));
+                        if let Some(xreg) = cached {
+                            self.emit(&[0xf2, 0x41, 0x0f, 0x10, 0xc8 | (xreg - 8)]);
+                            self.reg_cache.hits += 1;
+                        } else {
+                            self.emit_load_val_word_rcx(layout, *rhs, 0);
+                            self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc9]); // MOVQ XMM1, RCX
+                        }
                     } else if rty == SsaType::I64 {
+                        self.emit_load_val_word_rcx(layout, *rhs, 0);
                         self.emit(&[0xf2, 0x48, 0x0f, 0x2a, 0xc9]); // CVTSI2SD XMM1, RCX
                     } else {
+                        self.emit_load_val_word_rcx(layout, *rhs, 0);
                         self.emit_u64_rcx_to_xmm1();
                     }
                     self.ssa_f64_ops += 1;
+                    let mut produced_f64 = false;
                     match op {
                         BinOp::Add | BinOp::WrapAdd => {
                             self.emit(&[0xf2, 0x0f, 0x58, 0xc1]); // ADDSD
                             self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
+                            produced_f64 = true;
                         }
                         BinOp::Sub | BinOp::WrapSub => {
                             self.emit(&[0xf2, 0x0f, 0x5c, 0xc1]); // SUBSD
                             self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+                            produced_f64 = true;
                         }
                         BinOp::Mul | BinOp::WrapMul => {
                             self.emit(&[0xf2, 0x0f, 0x59, 0xc1]); // MULSD
                             self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+                            produced_f64 = true;
                         }
                         BinOp::Div => {
                             self.emit(&[0xf2, 0x0f, 0x5e, 0xc1]); // DIVSD
                             self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+                            produced_f64 = true;
                         }
                         BinOp::Eq => {
                             self.emit(&[
@@ -1169,7 +1341,18 @@ impl X86Emitter {
                             ));
                         }
                     }
+                    if produced_f64 {
+                        if let Some((fc, rr)) = fp_state {
+                            let xreg = 8u8 + (*rr % 6) as u8;
+                            *rr += 1;
+                            self.emit(&[0xf2, 0x44, 0x0f, 0x10, 0xc0 | ((xreg - 8) << 3)]);
+                            fc.retain(|&(v, r)| v != inst.id && r != xreg);
+                            fc.push((inst.id, xreg));
+                        }
+                    }
                 } else {
+                    self.emit_load_val_word_rax(layout, *lhs, 0);
+                    self.emit_load_val_word_rcx(layout, *rhs, 0);
                     match op {
                         BinOp::Add | BinOp::WrapAdd => self.emit(&[0x48, 0x01, 0xc8]),
                         BinOp::Sub | BinOp::WrapSub => self.emit(&[0x48, 0x29, 0xc8]),

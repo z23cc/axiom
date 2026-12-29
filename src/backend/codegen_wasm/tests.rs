@@ -349,3 +349,117 @@ WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
         );
     }
 }
+
+#[test]
+fn wasm_linear_memory_map_smap_and_rich_str_ops_run_in_v8() {
+    let src = r#"module wasm_collections
+
+fn test_u64_map(n: u64) -> u64 {
+    let mut m: Map = Map.new();
+    let mut i: u64 = 0;
+    while i < n {
+        m.set(i, i * i + 1);
+        i = i + 1;
+    }
+    // Overwrite existing key + remove + re-insert across tombstones
+    m.set(0, 1000);
+    let had_5: u64 = if m.has(5) { 1 } else { 0 };
+    let rm_5: u64 = if m.remove(5) { 10 } else { 0 };
+    let gone_5: u64 = if !m.has(5) && !m.remove(5) { 100 } else { 0 };
+    let miss: u64 = m.get(9999);
+    m.set(5, 77);
+    m.get(0) + m.get(5) + m.get(n - 1) + m.len() + had_5 + rm_5 + gone_5 + miss
+}
+
+fn test_str_map_and_rich_str() -> u64 {
+    let mut headers: Map<str, str> = Map<str, str>.new();
+    let mut i: u64 = 0;
+    while i < 12 {
+        let k: str = Str.concat("k", Str.slice("0123456789ab", i, i + 1));
+        headers.set(k, "ok");
+        i = i + 1;
+    }
+    headers.set("content-type", "  application/json \r\n");
+    headers.set("x-port", "  8443\t");
+    let removed_old: bool = headers.remove("k0");
+    let raw_ct: str = headers.get("content-type");
+    let trimmed: str = Str.trim(raw_ct);
+    let replaced: str = Str.replace(trimmed, "json", "axiom");
+    let has_ax: u64 = if Str.contains(replaced, "axiom") && Str.eq(replaced, "application/axiom") {
+        1000
+    } else {
+        0
+    };
+    let port: u64 = Str.to_u64(headers.get("x-port"));
+    let slice_ok: u64 = if Str.eq_slice(replaced, 12, 5, "axiom")
+        && Str.slice_eq("ab_ab", 0, 2, 3, 2)
+        && !Str.slice_eq("ab_cd", 0, 2, 3, 2)
+    {
+        100
+    } else {
+        0
+    };
+    let rm_ok: u64 = if removed_old && !headers.has("k0") && headers.has("x-port") {
+        10
+    } else {
+        0
+    };
+    port + has_ax + slice_ok + rm_ok + headers.len()
+}
+"#;
+    let m = parse_module(src).unwrap();
+    let check = crate::check::check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+
+    let res = emit_wasm_module(&m, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        res.exported_fns,
+        ["test_u64_map", "test_str_map_and_rich_str"]
+    );
+    assert_eq!(res.ssa_compiled_fns, 2);
+
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let dir = std::env::temp_dir().join(format!("axiom-wasm-col-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm_path = dir.join("col.wasm");
+        std::fs::write(&wasm_path, &res.bytes).unwrap();
+        let js = format!(
+            r#"const fs = require('fs');
+const bytes = fs.readFileSync({:?});
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
+  const e = instance.exports;
+  console.log(
+    e.test_u64_map(20n).toString(),
+    e.test_str_map_and_rich_str().toString()
+  );
+}});"#,
+            wasm_path.to_str().unwrap()
+        );
+        let out = std::process::Command::new("node")
+            .args(["-e", &js])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "V8 WebAssembly collections exec failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // test_u64_map(20):
+        //   m.get(0)=1000, m.get(5)=77, m.get(19)=362, m.len()=20, had_5=1, rm_5=10, gone_5=100, miss=0
+        //   sum = 1000 + 77 + 362 + 20 + 1 + 10 + 100 = 1570
+        // test_str_map_and_rich_str():
+        //   port=8443, has_ax=1000, slice_ok=100, rm_ok=10, len=(12 + 2 - 1)=13
+        //   sum = 8443 + 1000 + 100 + 10 + 13 = 9566
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "1570 9566",
+            "unexpected live WASM results for Map, SMap, and rich Str ops"
+        );
+    }
+}
