@@ -1261,6 +1261,24 @@ impl LlvmCodegen {
                 Ok("0".into())
             }
             SsaOp::SpawnCall { worker, captures } => {
+                if !captures.is_empty() && captures.len() <= 4 {
+                    // Zero-malloc inline 4-word capture directly into work-stealing task slot!
+                    let mut wregs = [
+                        "0".to_string(),
+                        "0".to_string(),
+                        "0".to_string(),
+                        "0".to_string(),
+                    ];
+                    for (idx, cid) in captures.iter().enumerate() {
+                        let cv = get(cid)?;
+                        wregs[idx] = self.box_ty_to_i64(&cv.reg, &cv.ty, ir);
+                    }
+                    ir.push_str(&format!(
+                        "  call void @axiom_spawn_task_inline(ptr @{worker}, i64 {}, i64 {}, i64 {}, i64 {})\n",
+                        wregs[0], wregs[1], wregs[2], wregs[3]
+                    ));
+                    return Ok("0".into());
+                }
                 let ctx_ptr = if captures.is_empty() {
                     "null".to_string()
                 } else {

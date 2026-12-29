@@ -1526,8 +1526,11 @@ impl<'a> SmtBuilder<'a> {
                             elem_ty: TypeExpr::F64,
                         });
                     }
-                    if method == "new" {
+                    if matches!(method.as_str(), "new" | "with_capacity") {
                         if let Some(val_ty) = tracked_map_val_ty(receiver) {
+                            for a in args {
+                                let _ = self.eval_expr(&a.expr, state, initial, check_safety);
+                            }
                             return Some(SymVal::Map {
                                 vals: "((as const (Array Int Int)) 0)".into(),
                                 has: "((as const (Array Int Bool)) false)".into(),
@@ -2233,6 +2236,10 @@ impl<'a> SmtBuilder<'a> {
                             val_ty,
                         }),
                     ))
+                }
+                "reserve" if args.len() == 1 => {
+                    let _ = self.eval_expr(&args[0].expr, state, initial, check_safety);
+                    Some((SymVal::Unit, None))
                 }
                 _ => None,
             },

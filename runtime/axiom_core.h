@@ -54,6 +54,7 @@ typedef struct {
     int64_t live;
     uint64_t freed;
     int64_t active_spawns;
+    int32_t join_waiters;
     pthread_mutex_t spawn_mu;
     pthread_cond_t spawn_cv;
 } AxMemScope;
@@ -70,6 +71,7 @@ typedef void (*axiom_par_task_fn)(void* ctx);
 
 void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx);
 void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs);
+void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3);
 uint64_t axiom_ws_pool_workers(void);
 uint64_t axiom_ws_pool_executed(void);
 uint64_t axiom_ws_pool_steals(void);

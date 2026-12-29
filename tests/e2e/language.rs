@@ -2428,7 +2428,7 @@ ZEXTERN int gzclose(gzFile file);
 fn wave8_c3_cross_language_benchmark_arena_checksum_verified() {
     let rep = axiom::bench::run_cross_language_arena(axiom::bench::ArenaConfig::quick())
         .expect("cross-language arena failed");
-    assert_eq!(rep.workloads.len(), 4);
+    assert_eq!(rep.workloads.len(), 5);
     assert!(
         rep.detected_tools.iter().any(|t| t == "axiom-llvm"),
         "expected axiom-llvm in detected tools: {:?}",
@@ -2471,6 +2471,7 @@ fn wave8_c3_cross_language_benchmark_arena_checksum_verified() {
     assert!(human.contains("proven_vec_sum"));
     assert!(human.contains("fused_iter_pipeline"));
     assert!(human.contains("work_stealing_parallel"));
+    assert!(human.contains("hash_map_heavy"));
     let js = axiom::bench::render_arena_json(&rep);
     assert!(
         axiom::util::json::parse(&js).is_some(),
@@ -2762,4 +2763,234 @@ fn main() -> u64 {
         "expected IMMUTABLE_MUTATION for reserve on immutable Vec, got: {:?}",
         bad_chk.diagnostics
     );
+}
+
+#[test]
+fn wave10_vrp_branchless_fast_obj_lockfree_swisstable_and_autofix() {
+    // 1. Pillar 1 + 4 + 5: Local `let` inference + SSA VRP (`& 1023` -> branchless `Select`, zero ovf trap)
+    //    + SwissTable 16B SIMD `Map.with_capacity` / `StrMap.with_capacity` / `reserve` + `arena` + 0 leaks!
+    let src = r#"
+module wave10_all
+fn bench_vrp_and_swiss() -> u64 {
+    let n = 128;
+    let mut v = Vec.with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        v.push((i * 5 + 1) & 1023);
+        i = i + 1;
+    }
+    // Fused iterator inlined + VRP proves `x * 3 + 1` overflow-free -> branchless `Select`!
+    let iter_sum = v
+        .filter(|x| x % 2 == 0)
+        .map(|x| x * 3 + 1)
+        .fold(0, |acc, y| acc +% y);
+
+    // SwissTable Map with edge-case keys (0 and u64::MAX!) + reserve + remove
+    let mut m = Map.with_capacity(64);
+    m.reserve(256);
+    m.set(0, 111);
+    m.set(18446744073709551615, 222);
+    let mut k = 1;
+    while k <= 100 {
+        m.set(k * 17, k * 3);
+        k = k + 1;
+    }
+    let removed = m.remove(34);
+    let map_ok = if m.get(0) == 111
+        && m.get(18446744073709551615) == 222
+        && m.has(0)
+        && !m.has(34)
+        && removed
+        && m.get(51) == 9
+        && m.len() == 101
+    {
+        1
+    } else {
+        0
+    };
+
+    // SwissTable StrMap with_capacity + reserve
+    let mut sm = StrMap.with_capacity(16);
+    sm.reserve(64);
+    sm.set("alpha", 10);
+    sm.set("beta", 20);
+    sm.set("gamma", 30);
+    let sm_ok = if sm.get("alpha") + sm.get("beta") + sm.get("gamma") == 60
+        && sm.remove("beta")
+        && !sm.has("beta")
+        && sm.len() == 2
+    {
+        1
+    } else {
+        0
+    };
+
+    // Arena-scoped SwissTable Map (0 heap alloc leaks!)
+    let mut arena_ok = 0;
+    arena {
+        let mut am = Map.with_capacity(32);
+        am.set(7, 42);
+        am.set(99, 58);
+        if am.get(7) + am.get(99) == 100 {
+            arena_ok = 1;
+        }
+    }
+
+    // Lock-free Channel (including sending `0`!) + inline zero-malloc `spawn` (<= 4 captures)
+    let ch = Channel<u64>.new();
+    let a = 19;
+    let b = 23;
+    spawn {
+        ch.send(0);
+        ch.send(a + b);
+    }
+    Task.join_all();
+    let r1 = ch.recv();
+    let r2 = ch.recv();
+    let chan_ok = if r1 + r2 == 42 { 1 } else { 0 };
+
+    iter_sum + map_ok * 1000000 + sm_ok * 10000000 + arena_ok * 100000000 + chan_ok * 1000000000
+}
+
+fn main() -> u64 {
+    let base = Mem.live_allocs();
+    let res = bench_vrp_and_swiss();
+    let after = Mem.live_allocs();
+    let leaked = if after > base { after - base } else { 0 };
+    res + leaked * 10000000000
+}
+"#;
+    let m = parse_module(src).expect("parse wave10");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "wave10 check errors: {:?}",
+        chk.diagnostics
+    );
+
+    // 1. Interpreter baseline
+    let mut interp = Interpreter::new(&m, 0);
+    let Value::U64(expected) = interp.call_fn("main", &mut []).expect("interp wave10") else {
+        panic!("expected U64");
+    };
+    assert!(
+        expected > 1_111_000_000 && expected < 2_000_000_000,
+        "unexpected wave10 result: {expected}"
+    );
+
+    // 2. LLVM IR check: VRP eliminated overflow trap in fused filter/map/fold (select + nuw!)
+    //    AND inline zero-malloc `axiom_spawn_task_inline` AND `noalias @axiom_map_with_capacity`!
+    let empty = BTreeSet::new();
+    let (ir, _, _, _) = emit_llvm_ir(&m, &empty).expect("emit llvm ir wave10");
+    assert!(
+        ir.contains("declare noalias ptr @axiom_map_with_capacity(i64)"),
+        "expected noalias @axiom_map_with_capacity in LLVM IR"
+    );
+    assert!(
+        ir.contains("call void @axiom_spawn_task_inline("),
+        "expected zero-malloc @axiom_spawn_task_inline in LLVM IR"
+    );
+    assert!(
+        ir.contains("select i1 "),
+        "expected branchless VRP-enabled `select i1` for fused filter/map/fold in LLVM IR"
+    );
+    let out_dir = std::env::temp_dir().join(format!("axiom_wave10_llvm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let built = compile_to_native(&m, &empty, &out_dir, false).expect("llvm compile wave10");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("run llvm wave10");
+    assert!(
+        out.status.success(),
+        "llvm wave10 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let llvm_val = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .last()
+        .and_then(|s| s.parse::<u64>().ok())
+        .expect("parse llvm wave10 stdout");
+    assert_eq!(llvm_val, expected, "LLVM wave10 mismatch (or leak!)");
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    // 3. ARM64 JIT + Direct Fast Mach-O `.o` Linked AOT Binary (Pillar 2 + 3 + 4!)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let jit = axiom::backend::codegen_arm64::jit_run_arm64_with_proofs(&m, &empty)
+            .expect("ARM64 JIT wave10 failed");
+        assert_eq!(
+            jit.value,
+            axiom::codegen_arm64::JitValue::U64(expected),
+            "ARM64 JIT wave10 mismatch (or leak!)"
+        );
+
+        let fast_bin =
+            std::env::temp_dir().join(format!("axiom_wave10_fast_obj_{}", std::process::id()));
+        let fast_res =
+            axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &empty, &fast_bin)
+                .expect("ARM64 fast linked Mach-O `.o` build failed");
+        assert!(fast_res.macho_bytes > 0);
+        let fout = Command::new(&fast_res.bin_path)
+            .output()
+            .expect("run fast linked wave10");
+        assert!(
+            fout.status.success(),
+            "fast linked wave10 failed: {}",
+            String::from_utf8_lossy(&fout.stderr)
+        );
+        let fast_val = String::from_utf8_lossy(&fout.stdout)
+            .split_whitespace()
+            .last()
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("parse fast linked stdout");
+        assert_eq!(fast_val, expected, "fast linked Mach-O `.o` mismatch!");
+        let _ = std::fs::remove_file(&fast_bin);
+    }
+
+    // 4. x86_64 JIT codegen + ELF64 relocatable `.o` writer check
+    let x86_art =
+        axiom::backend::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&m, &empty)
+            .expect("x86_64 JIT wave10 failed");
+    assert!(!x86_art.bytes.is_empty());
+    let elf_obj = axiom::backend::native_obj::emit_x86_64_elf_object(
+        &[0xe8, 0, 0, 0, 0, 0xc3],
+        "main",
+        &[(1, "axiom_vec_new".into())],
+    );
+    assert_eq!(&elf_obj[0..4], b"\x7fELF");
+    assert_eq!(u16::from_le_bytes([elf_obj[16], elf_obj[17]]), 1); // ET_REL
+
+    // 5. Pillar 5: AutoFix Tier 0 `IMMUTABLE_MUTATION` + Tier 1 Z3 `vec_oob` & `div_by_zero` repair!
+    let broken_src = r#"
+module wave10_autofix
+fn safe_div(a: u64, b: u64) -> u64
+    ensures |r| { r <= a }
+{
+    a / b
+}
+fn safe_read(v: Vec, idx: u64) -> u64
+    ensures |r| { r >= 0 }
+{
+    v.get(idx)
+}
+fn push_item(x: u64) -> u64 {
+    let v = Vec.with_capacity(4);
+    v.push(x);
+    v.len()
+}
+"#;
+    let fix_rep = auto_fix_source(broken_src).expect("auto_fix_source wave10");
+    assert!(
+        fix_rep.fully_clean,
+        "expected autofix to produce Tier 0 clean code, fixes={:?}, src:\n{}",
+        fix_rep.applied_fixes, fix_rep.fixed_source
+    );
+    assert!(
+        fix_rep.fully_proven,
+        "expected autofix to Z3-prove repaired div0 + vec_oob + mut, fixes={:?}, src:\n{}",
+        fix_rep.applied_fixes, fix_rep.fixed_source
+    );
+    assert!(fix_rep.fixed_source.contains("let mut v"));
+    assert!(fix_rep.fixed_source.contains("b != 0"));
+    assert!(fix_rep.fixed_source.contains("idx < v.len()"));
 }

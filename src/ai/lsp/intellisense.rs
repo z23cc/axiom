@@ -40,7 +40,14 @@ pub(super) fn stdlib_member_completions(recv: &str) -> Vec<(&'static str, u8, &'
         ],
         "Map" | "StrMap" => vec![
             ("new", 2, "fn Map.new() -> Map"),
+            ("with_capacity", 2, "fn Map.with_capacity(cap: u64) -> Map"),
             ("new_str", 2, "fn Map.new_str() -> StrMap"),
+            (
+                "with_capacity_str",
+                2,
+                "fn Map.with_capacity_str(cap: u64) -> StrMap",
+            ),
+            ("reserve", 2, "fn reserve(mut self, cap: u64)"),
             ("set", 2, "fn set(mut self, key, val)"),
             ("get", 2, "fn get(self, key)"),
             ("has", 2, "fn has(self, key) -> bool"),

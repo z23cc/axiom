@@ -71,6 +71,19 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
                             }
                         }
                     }
+                    "IMMUTABLE_MUTATION" => {
+                        if let Some(var_name) = extract_immutable_var_name(&diag.message) {
+                            if let Some(f) = find_fn_mut(&mut m, &diag.symbol) {
+                                if promote_let_to_mut_in_block(&mut f.body, &var_name) {
+                                    applied_fixes.push(format!(
+                                        "[Tier 0] Upgraded `let {}` to `let mut {}` in `fn {}`",
+                                        var_name, var_name, f.name
+                                    ));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
                     "MVS_MISSING_MUT" | "AFFINE_MISSING_TAKE" => {
                         let target_mode = if diag.code == "MVS_MISSING_MUT" {
                             ParamMode::Mut
@@ -171,7 +184,7 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
             }
         }
 
-        // Pass C: Tier 1 Z3 Overflow / Underflow Guard Auto-Synthesis!
+        // Pass C: Tier 1 Z3 Overflow / Underflow / Div0 / Vec-OOB Guard & Precondition Auto-Synthesis!
         let failed_verif = report
             .tier1
             .iter()
@@ -179,7 +192,12 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
             .cloned();
         if let Some(fv) = failed_verif {
             if let Some(ref ce) = fv.counterexample {
-                if let Some(fix_desc) = synthesize_overflow_guard(&mut m, &fv.fn_name, &ce.fault) {
+                if let Some(fix_desc) = synthesize_overflow_guard(
+                    &mut m,
+                    &fv.fn_name,
+                    &ce.fault,
+                    &ce.suggested_constraints,
+                ) {
                     applied_fixes.push(fix_desc);
                     cur_src = fmt::format_module(&m);
                     changed = true;
@@ -989,8 +1007,102 @@ fn synthesize_cegis_branched_hole(
     None
 }
 
-fn synthesize_overflow_guard(m: &mut Module, fn_name: &str, fault: &str) -> Option<String> {
+fn extract_immutable_var_name(msg: &str) -> Option<String> {
+    // Matches messages like:
+    //   "cannot call mutating method 'v.push' on immutable Vec"
+    //   "cannot assign to immutable variable 'acc'"
+    //   "cannot call mutating method '.push' on Vec inside immutable 'v'"
+    for part in msg.split('\'').skip(1).step_by(2) {
+        if part.starts_with('.') {
+            continue;
+        }
+        let base = part.split('.').next().unwrap_or(part);
+        if !base.is_empty() && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+fn promote_let_to_mut_in_block(blk: &mut Block, target: &str) -> bool {
+    let mut changed = false;
+    for stmt in &mut blk.stmts {
+        match stmt {
+            Stmt::Let { mutable, name, .. } if name == target && !*mutable => {
+                *mutable = true;
+                changed = true;
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                changed |= promote_let_to_mut_in_block(then_blk, target);
+                if let Some(eb) = else_blk {
+                    changed |= promote_let_to_mut_in_block(eb, target);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::ParFor { body, .. }
+            | Stmt::Parallel { body, .. }
+            | Stmt::Spawn { body, .. }
+            | Stmt::Arena { body, .. } => {
+                changed |= promote_let_to_mut_in_block(body, target);
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn synthesize_overflow_guard(
+    m: &mut Module,
+    fn_name: &str,
+    fault: &str,
+    suggestions: &[String],
+) -> Option<String> {
     let f = find_fn_mut(m, fn_name)?;
+    if let Some(expr_part) = fault.strip_prefix("div_by_zero on ") {
+        let stripped = expr_part
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')');
+        let rhs_str = stripped
+            .rsplit_once('/')
+            .or_else(|| stripped.rsplit_once('%'))
+            .map(|(_, r)| r.trim())?;
+        if !rhs_str.is_empty() {
+            let req_src = format!("{} != 0", rhs_str);
+            let req = parse_expr_str(&req_src).ok()?;
+            f.requires.push(req);
+            return Some(format!(
+                "[Tier 1 Z3 Auto-Spec] Added non-zero divisor precondition `{}` to `fn {}`",
+                req_src, fn_name
+            ));
+        }
+    }
+
+    if fault == "vec_index_out_of_bounds" {
+        // Parse suggestion `"ensure 0 <= <idx> < <vec>.len() before indexing"`
+        for suggestion in suggestions {
+            if let Some(rest) = suggestion.strip_prefix("ensure 0 <= ") {
+                if let Some((idx_part, tail)) = rest.split_once(" < ") {
+                    if let Some((vec_len_part, _)) = tail.split_once(" before indexing") {
+                        let idx_s = idx_part.trim();
+                        let vl_s = vec_len_part.trim();
+                        let req_src = format!("{} < {}", idx_s, vl_s);
+                        let req = parse_expr_str(&req_src).ok()?;
+                        f.requires.push(req);
+                        return Some(format!(
+                            "[Tier 1 Z3 Auto-Spec] Added bounds precondition `{}` to `fn {}`",
+                            req_src, fn_name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(expr_part) = fault.strip_prefix("u64_overflow on ") {
         let (lhs_str, rhs_str) = if let Some((l, r)) = expr_part.split_once("+=") {
             (l.trim(), r.trim())

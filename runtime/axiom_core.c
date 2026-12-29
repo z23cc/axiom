@@ -16,6 +16,8 @@
 #include <unistd.h>
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 
@@ -604,64 +606,177 @@ uint64_t axiom_vec_f32_bytes(void* vp) {
     return v ? v->len * sizeof(float) : 0;
 }
 
-// Cache-Line-Packed 16-Byte Flat Hash Map (1 cache fetch per probe, Fibonacci hashing!)
+// === SwissTable 16-Byte SIMD Probing (ARM64 NEON / x86_64 SSE2) for AxMap & AxStrMap ===
+#define AX_CTRL_EMPTY   ((uint8_t)0x80u)
+#define AX_CTRL_DELETED ((uint8_t)0xFEu)
+
+static inline uint32_t ax_swiss_match_tag(const uint8_t* ctrl, uint8_t tag) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    static const uint8_t bit_w[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128
+    };
+    uint8x16_t g = vld1q_u8(ctrl);
+    uint8x16_t eq = vceqq_u8(g, vdupq_n_u8(tag));
+    uint8x16_t w = vandq_u8(eq, vld1q_u8(bit_w));
+    uint8x8_t p1 = vpadd_u8(vget_low_u8(w), vget_high_u8(w));
+    uint8x8_t p2 = vpadd_u8(p1, p1);
+    uint8x8_t p3 = vpadd_u8(p2, p2);
+    return (uint32_t)vget_lane_u16(vreinterpret_u16_u8(p3), 0);
+#elif defined(__SSE2__)
+    __m128i g = _mm_loadu_si128((const __m128i*)ctrl);
+    return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_set1_epi8((char)tag)));
+#else
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < 16; i++) {
+        if (ctrl[i] == tag) mask |= (1u << i);
+    }
+    return mask;
+#endif
+}
+
+static inline uint32_t ax_swiss_match_empty_or_deleted(const uint8_t* ctrl) {
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    static const uint8_t bit_w[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128
+    };
+    int8x16_t g = vld1q_s8((const int8_t*)ctrl);
+    uint8x16_t neg = vcltzq_s8(g); // MSB == 1 iff EMPTY (0x80) or DELETED (0xFE)
+    uint8x16_t w = vandq_u8(neg, vld1q_u8(bit_w));
+    uint8x8_t p1 = vpadd_u8(vget_low_u8(w), vget_high_u8(w));
+    uint8x8_t p2 = vpadd_u8(p1, p1);
+    uint8x8_t p3 = vpadd_u8(p2, p2);
+    return (uint32_t)vget_lane_u16(vreinterpret_u16_u8(p3), 0);
+#elif defined(__SSE2__)
+    __m128i g = _mm_loadu_si128((const __m128i*)ctrl);
+    return (uint32_t)_mm_movemask_epi8(g);
+#else
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < 16; i++) {
+        if (ctrl[i] & 0x80u) mask |= (1u << i);
+    }
+    return mask;
+#endif
+}
+
+static inline uint64_t ax_swiss_hash_u64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static inline uint64_t ax_swiss_next_pow2_for(uint64_t want_elems) {
+    uint64_t target = (want_elems * 8ULL) / 7ULL + 1ULL;
+    uint64_t cap = 16ULL;
+    while (cap < target && cap < (1ULL << 30)) cap <<= 1;
+    return cap;
+}
+
 typedef struct {
     uint64_t key;
     uint64_t val;
 } AxMapEntry;
 
 typedef struct {
+    uint8_t* ctrl;      // cap + 16 mirrored control bytes
     AxMapEntry* entries;
     uint64_t len;
-    uint64_t used_slots;
+    uint64_t growth_left;
     uint64_t cap;
-    uint64_t zero_val;
-    uint64_t max_val;
-    uint8_t has_zero;
-    uint8_t has_max;
-    uint8_t shift;
+    uint8_t is_arena;
 } AxMap;
 
-static inline uint64_t ax_hash_slot(uint64_t x, uint8_t shift) {
-    x ^= x >> 33;
-    return (x * 11400714819323198485ULL) >> shift;
+static inline void ax_map_set_ctrl(AxMap* m, uint64_t idx, uint8_t tag) {
+    m->ctrl[idx] = tag;
+    if (idx < 16) m->ctrl[m->cap + idx] = tag;
 }
 
-static void ax_map_grow(AxMap* m, uint64_t new_cap) {
-    AxMapEntry* ne = (AxMapEntry*)calloc((size_t)new_cap, sizeof(AxMapEntry));
-    uint8_t nshift = (uint8_t)(64 - __builtin_ctzll(new_cap));
-    uint64_t mask = new_cap - 1;
-    uint64_t live = 0;
-    if (m->entries) {
-        for (uint64_t i = 0; i < m->cap; i++) {
-            uint64_t k = m->entries[i].key;
-            if (k != 0 && k != UINT64_MAX) {
-                uint64_t slot = ax_hash_slot(k, nshift);
-                while (ne[slot].key != 0) slot = (slot + 1) & mask;
-                ne[slot].key = k;
-                ne[slot].val = m->entries[i].val;
-                live++;
-            }
-        }
-        free(m->entries);
+static void ax_map_alloc_table(AxMap* m, uint64_t new_cap) {
+    size_t ctrl_bytes = (size_t)(new_cap + 16);
+    size_t ent_bytes = (size_t)new_cap * sizeof(AxMapEntry);
+    uint8_t* nc = NULL;
+    AxMapEntry* ne = NULL;
+    if (m->is_arena && tl_arena != NULL) {
+        nc = (uint8_t*)ax_arena_alloc_aligned(ctrl_bytes, 16);
+        ne = (AxMapEntry*)ax_arena_alloc_aligned(ent_bytes, 16);
+    } else {
+        nc = (uint8_t*)malloc(ctrl_bytes);
+        ne = (AxMapEntry*)malloc(ent_bytes);
     }
+    if (!nc || !ne) {
+        if (!m->is_arena) { free(nc); free(ne); }
+        return;
+    }
+    memset(nc, AX_CTRL_EMPTY, ctrl_bytes);
+    uint8_t* old_ctrl = m->ctrl;
+    AxMapEntry* old_entries = m->entries;
+    uint64_t old_cap = m->cap;
+    m->ctrl = nc;
     m->entries = ne;
     m->cap = new_cap;
-    m->shift = nshift;
-    m->used_slots = live;
+    m->growth_left = (new_cap * 7ULL) / 8ULL;
+    uint64_t mask = new_cap - 1;
+    if (old_ctrl && old_entries) {
+        for (uint64_t i = 0; i < old_cap; i++) {
+            uint8_t tag = old_ctrl[i];
+            if ((tag & 0x80u) == 0) {
+                uint64_t k = old_entries[i].key;
+                uint64_t h = ax_swiss_hash_u64(k);
+                uint64_t pos = (h >> 7) & mask;
+                for (uint64_t step = 0;; step += 16) {
+                    uint32_t em = ax_swiss_match_empty_or_deleted(m->ctrl + pos);
+                    if (em) {
+                        uint64_t dst = (pos + (uint64_t)__builtin_ctz(em)) & mask;
+                        ax_map_set_ctrl(m, dst, tag);
+                        m->entries[dst] = old_entries[i];
+                        m->growth_left--;
+                        break;
+                    }
+                    pos = (pos + step + 16) & mask;
+                }
+            }
+        }
+        if (!m->is_arena) {
+            free(old_ctrl);
+            free(old_entries);
+        }
+    }
+}
+
+void* axiom_map_with_capacity(uint64_t cap_elems) {
+    AxMap* m = (AxMap*)ax_arena_alloc_aligned(sizeof(AxMap), 8);
+    if (m) {
+        m->is_arena = 1;
+    } else {
+        m = (AxMap*)calloc(1, sizeof(AxMap));
+        if (!m) return NULL;
+        ax_mem_track_alloc();
+    }
+    uint64_t init_cap = cap_elems > 0 ? ax_swiss_next_pow2_for(cap_elems) : 16ULL;
+    ax_map_alloc_table(m, init_cap);
+    return m;
 }
 
 void* axiom_map_new(void) {
-    AxMap* m = (AxMap*)calloc(1, sizeof(AxMap));
-    if (!m) return NULL;
-    ax_map_grow(m, 32);
-    ax_mem_track_alloc();
-    return m;
+    return axiom_map_with_capacity(0);
+}
+
+void axiom_map_reserve(void* mp, uint64_t cap_elems) {
+    AxMap* m = (AxMap*)mp;
+    if (!m || cap_elems == 0) return;
+    uint64_t need_cap = ax_swiss_next_pow2_for(cap_elems);
+    if (need_cap > m->cap) {
+        ax_map_alloc_table(m, need_cap);
+    }
 }
 
 void axiom_map_drop(void* mp) {
     AxMap* m = (AxMap*)mp;
     if (!m) return;
+    if (m->is_arena) return;
+    free(m->ctrl);
     free(m->entries);
     free(m);
     ax_mem_track_free();
@@ -670,71 +785,83 @@ void axiom_map_drop(void* mp) {
 void axiom_map_set(void* mp, uint64_t key, uint64_t val) {
     AxMap* m = (AxMap*)mp;
     if (!m) return;
-    if (__builtin_expect(key == 0, 0)) {
-        if (!m->has_zero) { m->has_zero = 1; m->len++; }
-        m->zero_val = val;
-        return;
+    if (__builtin_expect(m->growth_left == 0, 0)) {
+        uint64_t next_cap = (m->len * 2ULL >= m->cap) ? (m->cap ? m->cap * 2ULL : 16ULL) : m->cap;
+        ax_map_alloc_table(m, next_cap);
     }
-    if (__builtin_expect(key == UINT64_MAX, 0)) {
-        if (!m->has_max) { m->has_max = 1; m->len++; }
-        m->max_val = val;
-        return;
-    }
-    if (__builtin_expect((m->used_slots + 1) * 10 >= m->cap * 7, 0)) {
-        ax_map_grow(m, m->cap * 2);
-    }
+    uint64_t h = ax_swiss_hash_u64(key);
+    uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
-    uint64_t slot = ax_hash_slot(key, m->shift);
-    uint64_t first_tomb = UINT64_MAX;
-    AxMapEntry* entries = m->entries;
-    for (;;) {
-        uint64_t ek = entries[slot].key;
-        if (ek == key) {
-            entries[slot].val = val;
-            return;
+    uint64_t pos = (h >> 7) & mask;
+    uint64_t first_del = UINT64_MAX;
+    for (uint64_t step = 0;; step += 16) {
+        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        while (match) {
+            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            if (m->entries[idx].key == key) {
+                m->entries[idx].val = val;
+                return;
+            }
+            match &= match - 1;
         }
-        if (ek == 0) {
-            uint64_t dst = first_tomb != UINT64_MAX ? first_tomb : slot;
-            entries[dst].key = key;
-            entries[dst].val = val;
+        if (first_del == UINT64_MAX) {
+            uint32_t dm = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_DELETED);
+            if (dm) first_del = (pos + (uint64_t)__builtin_ctz(dm)) & mask;
+        }
+        uint32_t em = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY);
+        if (em) {
+            uint64_t dst;
+            if (first_del != UINT64_MAX) {
+                dst = first_del;
+            } else {
+                dst = (pos + (uint64_t)__builtin_ctz(em)) & mask;
+                m->growth_left--;
+            }
+            ax_map_set_ctrl(m, dst, h2);
+            m->entries[dst].key = key;
+            m->entries[dst].val = val;
             m->len++;
-            if (first_tomb == UINT64_MAX) m->used_slots++;
             return;
         }
-        if (ek == UINT64_MAX && first_tomb == UINT64_MAX) first_tomb = slot;
-        slot = (slot + 1) & mask;
+        pos = (pos + step + 16) & mask;
     }
 }
 
 uint64_t axiom_map_get(void* mp, uint64_t key) {
     AxMap* m = (AxMap*)mp;
     if (!m || m->cap == 0) return 0;
-    if (__builtin_expect(key == 0, 0)) return m->has_zero ? m->zero_val : 0;
-    if (__builtin_expect(key == UINT64_MAX, 0)) return m->has_max ? m->max_val : 0;
+    uint64_t h = ax_swiss_hash_u64(key);
+    uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
-    uint64_t slot = ax_hash_slot(key, m->shift);
-    const AxMapEntry* entries = m->entries;
-    for (;;) {
-        uint64_t ek = entries[slot].key;
-        if (ek == key) return entries[slot].val;
-        if (ek == 0) return 0;
-        slot = (slot + 1) & mask;
+    uint64_t pos = (h >> 7) & mask;
+    for (uint64_t step = 0;; step += 16) {
+        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        while (match) {
+            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            if (m->entries[idx].key == key) return m->entries[idx].val;
+            match &= match - 1;
+        }
+        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
+        pos = (pos + step + 16) & mask;
     }
 }
 
 int8_t axiom_map_has(void* mp, uint64_t key) {
     AxMap* m = (AxMap*)mp;
     if (!m || m->cap == 0) return 0;
-    if (__builtin_expect(key == 0, 0)) return (int8_t)m->has_zero;
-    if (__builtin_expect(key == UINT64_MAX, 0)) return (int8_t)m->has_max;
+    uint64_t h = ax_swiss_hash_u64(key);
+    uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
-    uint64_t slot = ax_hash_slot(key, m->shift);
-    const AxMapEntry* entries = m->entries;
-    for (;;) {
-        uint64_t ek = entries[slot].key;
-        if (ek == key) return 1;
-        if (ek == 0) return 0;
-        slot = (slot + 1) & mask;
+    uint64_t pos = (h >> 7) & mask;
+    for (uint64_t step = 0;; step += 16) {
+        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        while (match) {
+            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            if (m->entries[idx].key == key) return 1;
+            match &= match - 1;
+        }
+        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
+        pos = (pos + step + 16) & mask;
     }
 }
 
@@ -746,33 +873,24 @@ uint64_t axiom_map_len(void* mp) {
 int8_t axiom_map_remove(void* mp, uint64_t key) {
     AxMap* m = (AxMap*)mp;
     if (!m || m->cap == 0) return 0;
-    if (__builtin_expect(key == 0, 0)) {
-        if (!m->has_zero) return 0;
-        m->has_zero = 0;
-        m->zero_val = 0;
-        m->len--;
-        return 1;
-    }
-    if (__builtin_expect(key == UINT64_MAX, 0)) {
-        if (!m->has_max) return 0;
-        m->has_max = 0;
-        m->max_val = 0;
-        m->len--;
-        return 1;
-    }
+    uint64_t h = ax_swiss_hash_u64(key);
+    uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
-    uint64_t slot = ax_hash_slot(key, m->shift);
-    AxMapEntry* entries = m->entries;
-    for (;;) {
-        uint64_t ek = entries[slot].key;
-        if (ek == key) {
-            entries[slot].key = UINT64_MAX;
-            entries[slot].val = 0;
-            m->len--;
-            return 1;
+    uint64_t pos = (h >> 7) & mask;
+    for (uint64_t step = 0;; step += 16) {
+        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        while (match) {
+            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            if (m->entries[idx].key == key) {
+                ax_map_set_ctrl(m, idx, AX_CTRL_DELETED);
+                m->entries[idx].val = 0;
+                m->len--;
+                return 1;
+            }
+            match &= match - 1;
         }
-        if (ek == 0) return 0;
-        slot = (slot + 1) & mask;
+        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
+        pos = (pos + step + 16) & mask;
     }
 }
 
@@ -782,6 +900,18 @@ static char** g_axiom_argv = NULL;
 void axiom_io_set_args(int argc, char** argv) {
     g_axiom_argc = argc;
     g_axiom_argv = argv;
+}
+
+void axiom_print_ret_u64(uint64_t v) {
+    printf("[Axiom Native] %llu\n", (unsigned long long)v);
+}
+
+void axiom_print_ret_i64(int64_t v) {
+    printf("[Axiom Native] %lld\n", (long long)v);
+}
+
+void axiom_print_ret_f64(double v) {
+    printf("[Axiom Native] %g\n", v);
 }
 
 uint64_t axiom_io_argc(void) {
@@ -1511,11 +1641,13 @@ double axiom_vec_sum_f64(void* vp) {
 }
 
 typedef struct {
+    uint8_t* ctrl;      // cap + 16 mirrored SwissTable control bytes
     char** keys;
     uint64_t* vals;
-    uint8_t* states;
     uint64_t len;
+    uint64_t growth_left;
     uint64_t cap;
+    uint8_t is_arena;
 } AxStrMap;
 
 static uint64_t ax_fnv1a_str(const char* s) {
@@ -1536,96 +1668,195 @@ char* ax_strdup(const char* s) {
     return p;
 }
 
-void* axiom_smap_new(void) {
-    AxStrMap* m = (AxStrMap*)calloc(1, sizeof(AxStrMap));
-    if (!m) return NULL;
-    m->cap = 32;
-    m->keys = (char**)calloc(m->cap, sizeof(char*));
-    m->vals = (uint64_t*)calloc(m->cap, sizeof(uint64_t));
-    m->states = (uint8_t*)calloc(m->cap, sizeof(uint8_t));
-    ax_mem_track_alloc();
+static inline void ax_smap_set_ctrl(AxStrMap* m, uint64_t idx, uint8_t tag) {
+    m->ctrl[idx] = tag;
+    if (idx < 16) m->ctrl[m->cap + idx] = tag;
+}
+
+static void ax_smap_alloc_table(AxStrMap* m, uint64_t new_cap) {
+    size_t ctrl_bytes = (size_t)(new_cap + 16);
+    uint8_t* nc = NULL;
+    char** nk = NULL;
+    uint64_t* nv = NULL;
+    if (m->is_arena && tl_arena != NULL) {
+        nc = (uint8_t*)ax_arena_alloc_aligned(ctrl_bytes, 16);
+        nk = (char**)ax_arena_alloc_aligned((size_t)new_cap * sizeof(char*), 16);
+        nv = (uint64_t*)ax_arena_alloc_aligned((size_t)new_cap * sizeof(uint64_t), 16);
+    } else {
+        nc = (uint8_t*)malloc(ctrl_bytes);
+        nk = (char**)calloc((size_t)new_cap, sizeof(char*));
+        nv = (uint64_t*)calloc((size_t)new_cap, sizeof(uint64_t));
+    }
+    if (!nc || !nk || !nv) {
+        if (!m->is_arena) { free(nc); free(nk); free(nv); }
+        return;
+    }
+    memset(nc, AX_CTRL_EMPTY, ctrl_bytes);
+    uint8_t* oc = m->ctrl;
+    char** ok = m->keys;
+    uint64_t* ov = m->vals;
+    uint64_t old_cap = m->cap;
+    m->ctrl = nc;
+    m->keys = nk;
+    m->vals = nv;
+    m->cap = new_cap;
+    m->growth_left = (new_cap * 7ULL) / 8ULL;
+    uint64_t mask = new_cap - 1;
+    if (oc && ok && ov) {
+        for (uint64_t i = 0; i < old_cap; i++) {
+            uint8_t tag = oc[i];
+            if ((tag & 0x80u) == 0) {
+                uint64_t h = ax_fnv1a_str(ok[i]);
+                uint64_t pos = (h >> 7) & mask;
+                for (uint64_t step = 0;; step += 16) {
+                    uint32_t em = ax_swiss_match_empty_or_deleted(m->ctrl + pos);
+                    if (em) {
+                        uint64_t dst = (pos + (uint64_t)__builtin_ctz(em)) & mask;
+                        ax_smap_set_ctrl(m, dst, tag);
+                        m->keys[dst] = ok[i];
+                        m->vals[dst] = ov[i];
+                        m->growth_left--;
+                        break;
+                    }
+                    pos = (pos + step + 16) & mask;
+                }
+            }
+        }
+        if (!m->is_arena) {
+            free(oc); free(ok); free(ov);
+        }
+    }
+}
+
+void* axiom_smap_with_capacity(uint64_t cap_elems) {
+    AxStrMap* m = (AxStrMap*)ax_arena_alloc_aligned(sizeof(AxStrMap), 8);
+    if (m) {
+        m->is_arena = 1;
+    } else {
+        m = (AxStrMap*)calloc(1, sizeof(AxStrMap));
+        if (!m) return NULL;
+        ax_mem_track_alloc();
+    }
+    uint64_t init_cap = cap_elems > 0 ? ax_swiss_next_pow2_for(cap_elems) : 16ULL;
+    ax_smap_alloc_table(m, init_cap);
     return m;
+}
+
+void* axiom_smap_new(void) {
+    return axiom_smap_with_capacity(0);
+}
+
+void axiom_smap_reserve(void* mp, uint64_t cap_elems) {
+    AxStrMap* m = (AxStrMap*)mp;
+    if (!m || cap_elems == 0) return;
+    uint64_t need_cap = ax_swiss_next_pow2_for(cap_elems);
+    if (need_cap > m->cap) {
+        ax_smap_alloc_table(m, need_cap);
+    }
 }
 
 void axiom_smap_drop(void* mp) {
     AxStrMap* m = (AxStrMap*)mp;
     if (!m) return;
+    if (m->is_arena) return;
     for (uint64_t i = 0; i < m->cap; i++) {
-        if (m->states[i] == 1) free(m->keys[i]);
+        if ((m->ctrl[i] & 0x80u) == 0) free(m->keys[i]);
     }
+    free(m->ctrl);
     free(m->keys);
     free(m->vals);
-    free(m->states);
     free(m);
     ax_mem_track_free();
-}
-
-static void ax_smap_grow(AxStrMap* m) {
-    uint64_t old_cap = m->cap;
-    char** ok = m->keys;
-    uint64_t* ov = m->vals;
-    uint8_t* os = m->states;
-    m->cap = old_cap * 2;
-    m->keys = (char**)calloc(m->cap, sizeof(char*));
-    m->vals = (uint64_t*)calloc(m->cap, sizeof(uint64_t));
-    m->states = (uint8_t*)calloc(m->cap, sizeof(uint8_t));
-    uint64_t mask = m->cap - 1;
-    for (uint64_t i = 0; i < old_cap; i++) {
-        if (os[i] == 1) {
-            uint64_t idx = ax_fnv1a_str(ok[i]) & mask;
-            while (m->states[idx] == 1) idx = (idx + 1) & mask;
-            m->keys[idx] = ok[i];
-            m->vals[idx] = ov[i];
-            m->states[idx] = 1;
-        }
-    }
-    free(ok); free(ov); free(os);
 }
 
 void axiom_smap_set(void* mp, const char* key, uint64_t val) {
     AxStrMap* m = (AxStrMap*)mp;
     if (!m || !key) return;
-    if ((m->len + 1) * 10 >= m->cap * 7) ax_smap_grow(m);
+    if (__builtin_expect(m->growth_left == 0, 0)) {
+        uint64_t next_cap = (m->len * 2ULL >= m->cap) ? (m->cap ? m->cap * 2ULL : 16ULL) : m->cap;
+        ax_smap_alloc_table(m, next_cap);
+    }
+    uint64_t h = ax_fnv1a_str(key);
+    uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
-    uint64_t idx = ax_fnv1a_str(key) & mask;
-    uint64_t first_tomb = UINT64_MAX;
-    while (m->states[idx] != 0) {
-        if (m->states[idx] == 1 && strcmp(m->keys[idx], key) == 0) {
-            m->vals[idx] = val;
+    uint64_t pos = (h >> 7) & mask;
+    uint64_t first_del = UINT64_MAX;
+    for (uint64_t step = 0;; step += 16) {
+        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        while (match) {
+            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            if (strcmp(m->keys[idx], key) == 0) {
+                m->vals[idx] = val;
+                return;
+            }
+            match &= match - 1;
+        }
+        if (first_del == UINT64_MAX) {
+            uint32_t dm = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_DELETED);
+            if (dm) first_del = (pos + (uint64_t)__builtin_ctz(dm)) & mask;
+        }
+        uint32_t em = ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY);
+        if (em) {
+            uint64_t dst;
+            if (first_del != UINT64_MAX) {
+                dst = first_del;
+            } else {
+                dst = (pos + (uint64_t)__builtin_ctz(em)) & mask;
+                m->growth_left--;
+            }
+            ax_smap_set_ctrl(m, dst, h2);
+            if (m->is_arena && tl_arena != NULL) {
+                size_t kn = strlen(key) + 1;
+                char* kp = (char*)ax_arena_alloc_aligned(kn, 1);
+                if (kp) memcpy(kp, key, kn);
+                m->keys[dst] = kp ? kp : (char*)"";
+            } else {
+                m->keys[dst] = ax_strdup(key);
+            }
+            m->vals[dst] = val;
+            m->len++;
             return;
         }
-        if (m->states[idx] == 2 && first_tomb == UINT64_MAX) first_tomb = idx;
-        idx = (idx + 1) & mask;
+        pos = (pos + step + 16) & mask;
     }
-    uint64_t dst = first_tomb != UINT64_MAX ? first_tomb : idx;
-    m->keys[dst] = ax_strdup(key);
-    m->vals[dst] = val;
-    m->states[dst] = 1;
-    m->len++;
 }
 
 uint64_t axiom_smap_get(void* mp, const char* key) {
     AxStrMap* m = (AxStrMap*)mp;
-    if (!m || !key) return 0;
+    if (!m || !key || m->cap == 0) return 0;
+    uint64_t h = ax_fnv1a_str(key);
+    uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
-    uint64_t idx = ax_fnv1a_str(key) & mask;
-    while (m->states[idx] != 0) {
-        if (m->states[idx] == 1 && strcmp(m->keys[idx], key) == 0) return m->vals[idx];
-        idx = (idx + 1) & mask;
+    uint64_t pos = (h >> 7) & mask;
+    for (uint64_t step = 0;; step += 16) {
+        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        while (match) {
+            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            if (strcmp(m->keys[idx], key) == 0) return m->vals[idx];
+            match &= match - 1;
+        }
+        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
+        pos = (pos + step + 16) & mask;
     }
-    return 0;
 }
 
 uint64_t axiom_smap_has(void* mp, const char* key) {
     AxStrMap* m = (AxStrMap*)mp;
-    if (!m || !key) return 0;
+    if (!m || !key || m->cap == 0) return 0;
+    uint64_t h = ax_fnv1a_str(key);
+    uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
-    uint64_t idx = ax_fnv1a_str(key) & mask;
-    while (m->states[idx] != 0) {
-        if (m->states[idx] == 1 && strcmp(m->keys[idx], key) == 0) return 1;
-        idx = (idx + 1) & mask;
+    uint64_t pos = (h >> 7) & mask;
+    for (uint64_t step = 0;; step += 16) {
+        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        while (match) {
+            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            if (strcmp(m->keys[idx], key) == 0) return 1;
+            match &= match - 1;
+        }
+        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
+        pos = (pos + step + 16) & mask;
     }
-    return 0;
 }
 
 uint64_t axiom_smap_len(void* mp) {
@@ -1635,39 +1866,79 @@ uint64_t axiom_smap_len(void* mp) {
 
 uint64_t axiom_smap_remove(void* mp, const char* key) {
     AxStrMap* m = (AxStrMap*)mp;
-    if (!m || !key) return 0;
+    if (!m || !key || m->cap == 0) return 0;
+    uint64_t h = ax_fnv1a_str(key);
+    uint8_t h2 = (uint8_t)(h & 0x7Fu);
     uint64_t mask = m->cap - 1;
-    uint64_t idx = ax_fnv1a_str(key) & mask;
-    while (m->states[idx] != 0) {
-        if (m->states[idx] == 1 && strcmp(m->keys[idx], key) == 0) {
-            free(m->keys[idx]);
-            m->keys[idx] = NULL;
-            m->vals[idx] = 0;
-            m->states[idx] = 2;
-            m->len--;
-            return 1;
+    uint64_t pos = (h >> 7) & mask;
+    for (uint64_t step = 0;; step += 16) {
+        uint32_t match = ax_swiss_match_tag(m->ctrl + pos, h2);
+        while (match) {
+            uint64_t idx = (pos + (uint64_t)__builtin_ctz(match)) & mask;
+            if (strcmp(m->keys[idx], key) == 0) {
+                if (!m->is_arena) free(m->keys[idx]);
+                m->keys[idx] = NULL;
+                m->vals[idx] = 0;
+                ax_smap_set_ctrl(m, idx, AX_CTRL_DELETED);
+                m->len--;
+                return 1;
+            }
+            match &= match - 1;
         }
-        idx = (idx + 1) & mask;
+        if (ax_swiss_match_tag(m->ctrl + pos, AX_CTRL_EMPTY)) return 0;
+        pos = (pos + step + 16) & mask;
     }
-    return 0;
 }
 
+#include <sched.h>
+#include <stdatomic.h>
+
+// Lock-free Vyukov MPMC ring buffer fast-path (1024 slots, zero mutex on common send/recv)
+// with unbounded mutex-backed overflow deque when >1024 unread items accumulate.
+#define AX_CHAN_RING 1024u
+#define AX_CHAN_MASK (AX_CHAN_RING - 1u)
+
 typedef struct {
-    uint64_t* buf;
-    uint64_t head;
-    uint64_t tail;
-    uint64_t count;
-    uint64_t cap;
+    _Atomic uint64_t seq;
+    uint64_t val;
+} AxChanCell;
+
+typedef struct {
+    AxChanCell ring[AX_CHAN_RING];
+    _Atomic uint64_t enq_pos;
+    _Atomic uint64_t deq_pos;
+    _Atomic int32_t waiters;
+    _Atomic uint64_t overflow_cnt;
+    uint64_t* ov_buf;
+    uint64_t ov_head;
+    uint64_t ov_tail;
+    uint64_t ov_count;
+    uint64_t ov_cap;
     int64_t refcount;
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } AxChannel;
 
+static inline void ax_cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ __volatile__("pause" ::: "memory");
+#else
+    sched_yield();
+#endif
+}
+
 void* axiom_chan_new(void) {
     AxChannel* ch = (AxChannel*)calloc(1, sizeof(AxChannel));
     if (!ch) return NULL;
-    ch->cap = 64;
-    ch->buf = (uint64_t*)malloc(ch->cap * sizeof(uint64_t));
+    for (uint64_t i = 0; i < AX_CHAN_RING; i++) {
+        atomic_init(&ch->ring[i].seq, i);
+    }
+    atomic_init(&ch->enq_pos, 0);
+    atomic_init(&ch->deq_pos, 0);
+    atomic_init(&ch->waiters, 0);
+    atomic_init(&ch->overflow_cnt, 0);
     ch->refcount = 1;
     pthread_mutex_init(&ch->mu, NULL);
     pthread_cond_init(&ch->cv, NULL);
@@ -1687,30 +1958,83 @@ void axiom_chan_drop(void* cp) {
     if (__atomic_sub_fetch(&ch->refcount, 1, __ATOMIC_ACQ_REL) > 0) return;
     pthread_mutex_destroy(&ch->mu);
     pthread_cond_destroy(&ch->cv);
-    free(ch->buf);
+    free(ch->ov_buf);
     free(ch);
     ax_mem_track_free();
+}
+
+static int ax_chan_try_enq_ring(AxChannel* ch, uint64_t val) {
+    uint64_t pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);
+    for (;;) {
+        AxChanCell* cell = &ch->ring[pos & AX_CHAN_MASK];
+        uint64_t seq = atomic_load_explicit(&cell->seq, memory_order_acquire);
+        int64_t diff = (int64_t)seq - (int64_t)pos;
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &ch->enq_pos, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
+                cell->val = val;
+                atomic_store_explicit(&cell->seq, pos + 1, memory_order_release);
+                return 1;
+            }
+        } else if (diff < 0) {
+            return 0; // ring full
+        } else {
+            pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);
+        }
+    }
+}
+
+static int ax_chan_try_deq_ring(AxChannel* ch, uint64_t* out) {
+    uint64_t pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
+    for (;;) {
+        AxChanCell* cell = &ch->ring[pos & AX_CHAN_MASK];
+        uint64_t seq = atomic_load_explicit(&cell->seq, memory_order_acquire);
+        int64_t diff = (int64_t)seq - (int64_t)(pos + 1);
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &ch->deq_pos, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
+                *out = cell->val;
+                atomic_store_explicit(&cell->seq, pos + AX_CHAN_RING, memory_order_release);
+                return 1;
+            }
+        } else if (diff < 0) {
+            return 0; // ring empty
+        } else {
+            pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
+        }
+    }
 }
 
 void axiom_chan_send(void* cp, uint64_t val) {
     AxChannel* ch = (AxChannel*)cp;
     if (!ch) return;
-    pthread_mutex_lock(&ch->mu);
-    if (ch->count == ch->cap) {
-        uint64_t nc = ch->cap * 2;
-        uint64_t* nb = (uint64_t*)malloc(nc * sizeof(uint64_t));
-        for (uint64_t i = 0; i < ch->count; i++) {
-            nb[i] = ch->buf[(ch->head + i) % ch->cap];
+    if (ax_chan_try_enq_ring(ch, val)) {
+        atomic_thread_fence(memory_order_seq_cst);
+        if (atomic_load_explicit(&ch->waiters, memory_order_relaxed) > 0) {
+            pthread_mutex_lock(&ch->mu);
+            pthread_cond_signal(&ch->cv);
+            pthread_mutex_unlock(&ch->mu);
         }
-        free(ch->buf);
-        ch->buf = nb;
-        ch->head = 0;
-        ch->tail = ch->count;
-        ch->cap = nc;
+        return;
     }
-    ch->buf[ch->tail] = val;
-    ch->tail = (ch->tail + 1) % ch->cap;
-    ch->count++;
+    // Unbounded overflow fallback when >1024 items are queued simultaneously
+    pthread_mutex_lock(&ch->mu);
+    if (ch->ov_count == ch->ov_cap) {
+        uint64_t nc = ch->ov_cap ? ch->ov_cap * 2 : 64;
+        uint64_t* nb = (uint64_t*)malloc(nc * sizeof(uint64_t));
+        for (uint64_t i = 0; i < ch->ov_count; i++) {
+            nb[i] = ch->ov_buf[(ch->ov_head + i) % ch->ov_cap];
+        }
+        free(ch->ov_buf);
+        ch->ov_buf = nb;
+        ch->ov_head = 0;
+        ch->ov_tail = ch->ov_count;
+        ch->ov_cap = nc;
+    }
+    ch->ov_buf[ch->ov_tail] = val;
+    ch->ov_tail = (ch->ov_tail + 1) % ch->ov_cap;
+    ch->ov_count++;
+    atomic_fetch_add_explicit(&ch->overflow_cnt, 1, memory_order_release);
     pthread_cond_signal(&ch->cv);
     pthread_mutex_unlock(&ch->mu);
 }
@@ -1718,24 +2042,53 @@ void axiom_chan_send(void* cp, uint64_t val) {
 uint64_t axiom_chan_recv(void* cp) {
     AxChannel* ch = (AxChannel*)cp;
     if (!ch) return 0;
-    pthread_mutex_lock(&ch->mu);
-    while (ch->count == 0) {
-        pthread_cond_wait(&ch->cv, &ch->mu);
+    uint64_t v = 0;
+    for (;;) {
+        if (ax_chan_try_deq_ring(ch, &v)) return v;
+        if (atomic_load_explicit(&ch->overflow_cnt, memory_order_acquire) > 0) {
+            pthread_mutex_lock(&ch->mu);
+            if (ch->ov_count > 0) {
+                v = ch->ov_buf[ch->ov_head];
+                ch->ov_head = (ch->ov_head + 1) % ch->ov_cap;
+                ch->ov_count--;
+                atomic_fetch_sub_explicit(&ch->overflow_cnt, 1, memory_order_release);
+                pthread_mutex_unlock(&ch->mu);
+                return v;
+            }
+            pthread_mutex_unlock(&ch->mu);
+        }
+        for (int s = 0; s < 64; s++) {
+            if (ax_chan_try_deq_ring(ch, &v)) return v;
+            ax_cpu_relax();
+        }
+        pthread_mutex_lock(&ch->mu);
+        atomic_fetch_add_explicit(&ch->waiters, 1, memory_order_seq_cst);
+        int got_ring = ax_chan_try_deq_ring(ch, &v);
+        if (!got_ring && ch->ov_count == 0) {
+            pthread_cond_wait(&ch->cv, &ch->mu);
+            atomic_fetch_sub_explicit(&ch->waiters, 1, memory_order_relaxed);
+            pthread_mutex_unlock(&ch->mu);
+            continue;
+        }
+        atomic_fetch_sub_explicit(&ch->waiters, 1, memory_order_relaxed);
+        if (!got_ring && ch->ov_count > 0) {
+            v = ch->ov_buf[ch->ov_head];
+            ch->ov_head = (ch->ov_head + 1) % ch->ov_cap;
+            ch->ov_count--;
+            atomic_fetch_sub_explicit(&ch->overflow_cnt, 1, memory_order_release);
+        }
+        pthread_mutex_unlock(&ch->mu);
+        return v;
     }
-    uint64_t v = ch->buf[ch->head];
-    ch->head = (ch->head + 1) % ch->cap;
-    ch->count--;
-    pthread_mutex_unlock(&ch->mu);
-    return v;
 }
 
 uint64_t axiom_chan_len(void* cp) {
     AxChannel* ch = (AxChannel*)cp;
     if (!ch) return 0;
-    pthread_mutex_lock(&ch->mu);
-    uint64_t c = ch->count;
-    pthread_mutex_unlock(&ch->mu);
-    return c;
+    uint64_t e = atomic_load_explicit(&ch->enq_pos, memory_order_acquire);
+    uint64_t d = atomic_load_explicit(&ch->deq_pos, memory_order_acquire);
+    uint64_t rlen = e >= d ? (e - d) : 0;
+    return rlen + atomic_load_explicit(&ch->overflow_cnt, memory_order_acquire);
 }
 
 void* axiom_ctx_alloc(uint64_t nwords) {
@@ -1758,13 +2111,9 @@ void axiom_ctx_free(void* ctx) {
 }
 
 // ============================================================================
-// Persistent Work-Stealing Thread Pool (per-worker LIFO/FIFO deques + helping wait)
-// Eliminates per-spawn `pthread_create` overhead, dynamically load-balances
-// irregular `par_for` chunks, and prevents deadlocks under nested `spawn`.
+// Persistent Work-Stealing Thread Pool (per-worker LIFO/FIFO deques, inline
+// 4-word zero-malloc captures, atomic sleeper tracking, and helping wait)
 // ============================================================================
-#include <sched.h>
-#include <stdatomic.h>
-
 #define AX_WS_MAX_WORKERS 16
 #define AX_WS_INIT_CAP 256
 
@@ -1776,6 +2125,8 @@ typedef struct {
     void* ctx;
     AxMemScope* scope;
     _Atomic int64_t* group_remaining;
+    uint64_t inline_ctx[4];
+    uint8_t use_inline;
 } AxWsTask;
 
 typedef struct {
@@ -1795,6 +2146,7 @@ typedef struct {
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
     _Atomic uint64_t pending;
+    _Atomic int32_t sleepers;
     _Atomic uint64_t executed;
     _Atomic uint64_t steals;
     _Atomic uint64_t rr_cursor;
@@ -1877,15 +2229,16 @@ static int ax_ws_deque_pop_top_blocking(AxWsDeque* d, AxWsTask* out) {
     return 1;
 }
 
-static void ax_ws_exec_task(const AxWsTask* t) {
+static void ax_ws_exec_task(AxWsTask* t) {
     AxMemScope* prev_scope = g_ax_mem_scope;
     if (t->scope != NULL) {
         g_ax_mem_scope = t->scope;
     }
+    void* task_ctx = t->use_inline ? (void*)t->inline_ctx : t->ctx;
     if (t->chunk_fn != NULL) {
-        t->chunk_fn(t->lo, t->hi, t->ctx);
+        t->chunk_fn(t->lo, t->hi, task_ctx);
     } else if (t->task_fn != NULL) {
-        t->task_fn(t->ctx);
+        t->task_fn(task_ctx);
     }
     g_ax_mem_scope = prev_scope;
     atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
@@ -1893,12 +2246,12 @@ static void ax_ws_exec_task(const AxWsTask* t) {
         atomic_fetch_sub_explicit(t->group_remaining, 1, memory_order_release);
     }
     if (t->scope != NULL) {
-        pthread_mutex_lock(&t->scope->spawn_mu);
-        t->scope->active_spawns--;
-        if (t->scope->active_spawns <= 0) {
+        int64_t rem = __atomic_sub_fetch(&t->scope->active_spawns, 1, __ATOMIC_SEQ_CST);
+        if (rem <= 0 && __atomic_load_n(&t->scope->join_waiters, __ATOMIC_SEQ_CST) > 0) {
+            pthread_mutex_lock(&t->scope->spawn_mu);
             pthread_cond_broadcast(&t->scope->spawn_cv);
+            pthread_mutex_unlock(&t->scope->spawn_mu);
         }
-        pthread_mutex_unlock(&t->scope->spawn_mu);
     }
 }
 
@@ -1939,25 +2292,31 @@ static void* ax_ws_worker_main(void* raw) {
             ax_ws_exec_task(&task);
             continue;
         }
-        // Brief spin before sleeping to avoid kernel futex overhead on bursty workloads
+        // Adaptive user-space spin (yield/pause) before sleeping on kernel futex
         int got = 0;
-        for (int spin = 0; spin < 64; spin++) {
+        for (int spin = 0; spin < 256; spin++) {
             if (atomic_load_explicit(&g_ws_pool.pending, memory_order_acquire) > 0) {
                 if (ax_ws_try_pop_or_steal(wid, &task)) {
                     got = 1;
                     break;
                 }
             }
-            sched_yield();
+            if ((spin & 31) == 31) {
+                sched_yield();
+            } else {
+                ax_cpu_relax();
+            }
         }
         if (got) {
             ax_ws_exec_task(&task);
             continue;
         }
         pthread_mutex_lock(&g_ws_pool.wake_mu);
-        while (atomic_load_explicit(&g_ws_pool.pending, memory_order_acquire) == 0) {
+        atomic_fetch_add_explicit(&g_ws_pool.sleepers, 1, memory_order_seq_cst);
+        while (atomic_load_explicit(&g_ws_pool.pending, memory_order_seq_cst) == 0) {
             pthread_cond_wait(&g_ws_pool.wake_cv, &g_ws_pool.wake_mu);
         }
+        atomic_fetch_sub_explicit(&g_ws_pool.sleepers, 1, memory_order_relaxed);
         pthread_mutex_unlock(&g_ws_pool.wake_mu);
     }
     return NULL;
@@ -1972,6 +2331,7 @@ static void ax_ws_pool_init_impl(void) {
     pthread_mutex_init(&g_ws_pool.wake_mu, NULL);
     pthread_cond_init(&g_ws_pool.wake_cv, NULL);
     atomic_store(&g_ws_pool.pending, 0);
+    atomic_store(&g_ws_pool.sleepers, 0);
     atomic_store(&g_ws_pool.executed, 0);
     atomic_store(&g_ws_pool.steals, 0);
     atomic_store(&g_ws_pool.rr_cursor, 0);
@@ -1999,16 +2359,18 @@ static void ax_ws_submit_task(AxWsTask t, int target_wid) {
     } else {
         ax_ws_deque_push_bottom(&g_ws_pool.global_q, t);
     }
-    atomic_fetch_add_explicit(&g_ws_pool.pending, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_ws_pool.pending, 1, memory_order_seq_cst);
 }
 
 static inline void ax_ws_wake_one(void) {
+    if (atomic_load_explicit(&g_ws_pool.sleepers, memory_order_seq_cst) == 0) return;
     pthread_mutex_lock(&g_ws_pool.wake_mu);
     pthread_cond_signal(&g_ws_pool.wake_cv);
     pthread_mutex_unlock(&g_ws_pool.wake_mu);
 }
 
 static inline void ax_ws_wake_all(void) {
+    if (atomic_load_explicit(&g_ws_pool.sleepers, memory_order_seq_cst) == 0) return;
     pthread_mutex_lock(&g_ws_pool.wake_mu);
     pthread_cond_broadcast(&g_ws_pool.wake_cv);
     pthread_mutex_unlock(&g_ws_pool.wake_mu);
@@ -2044,13 +2406,11 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
     atomic_store_explicit(&remaining, (int64_t)actual, memory_order_relaxed);
     AxMemScope* scope = g_ax_mem_scope;
 
-    // Distribute chunks across worker deques (leaving chunk 0 to execute inline if desired,
-    // or pushing all and helping immediately so every core starts in microseconds!).
     for (uint64_t c = 1; c < actual; c++) {
         uint64_t lo = start + c * chunk_sz;
         uint64_t hi = lo + chunk_sz;
         if (hi > end) hi = end;
-        AxWsTask t = { NULL, fn, lo, hi, ctx, scope, &remaining };
+        AxWsTask t = { NULL, fn, lo, hi, ctx, scope, &remaining, {0, 0, 0, 0}, 0 };
         ax_ws_submit_task(t, (int)(c % (uint64_t)w));
     }
     ax_ws_wake_all();
@@ -2067,7 +2427,7 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
         if (ax_ws_try_pop_or_steal(tl_ws_wid, &work)) {
             ax_ws_exec_task(&work);
         } else {
-            sched_yield();
+            ax_cpu_relax();
         }
     }
 }
@@ -2085,7 +2445,7 @@ void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs
     AxMemScope* scope = g_ax_mem_scope;
 
     for (uint64_t i = 1; i < count; i++) {
-        AxWsTask t = { fns[i], NULL, 0, 0, ctxs ? ctxs[i] : NULL, scope, &remaining };
+        AxWsTask t = { fns[i], NULL, 0, 0, ctxs ? ctxs[i] : NULL, scope, &remaining, {0, 0, 0, 0}, 0 };
         ax_ws_submit_task(t, (int)(i % (uint64_t)w));
     }
     ax_ws_wake_all();
@@ -2099,7 +2459,7 @@ void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs
         if (ax_ws_try_pop_or_steal(tl_ws_wid, &work)) {
             ax_ws_exec_task(&work);
         } else {
-            sched_yield();
+            ax_cpu_relax();
         }
     }
 }
@@ -2109,11 +2469,22 @@ void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
     ax_ws_ensure_init();
     AxMemScope* scope = ax_cur_mem_scope();
     if (scope) {
-        pthread_mutex_lock(&scope->spawn_mu);
-        scope->active_spawns++;
-        pthread_mutex_unlock(&scope->spawn_mu);
+        __atomic_add_fetch(&scope->active_spawns, 1, __ATOMIC_SEQ_CST);
     }
-    AxWsTask t = { fn, NULL, 0, 0, ctx, scope, NULL };
+    AxWsTask t = { fn, NULL, 0, 0, ctx, scope, NULL, {0, 0, 0, 0}, 0 };
+    int target = tl_ws_wid >= 0 ? tl_ws_wid : (int)(atomic_fetch_add_explicit(&g_ws_pool.rr_cursor, 1, memory_order_relaxed) % (uint64_t)g_ws_pool.num_workers);
+    ax_ws_submit_task(t, target);
+    ax_ws_wake_one();
+}
+
+void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) {
+    if (!fn) return;
+    ax_ws_ensure_init();
+    AxMemScope* scope = ax_cur_mem_scope();
+    if (scope) {
+        __atomic_add_fetch(&scope->active_spawns, 1, __ATOMIC_SEQ_CST);
+    }
+    AxWsTask t = { fn, NULL, 0, 0, NULL, scope, NULL, {w0, w1, w2, w3}, 1 };
     int target = tl_ws_wid >= 0 ? tl_ws_wid : (int)(atomic_fetch_add_explicit(&g_ws_pool.rr_cursor, 1, memory_order_relaxed) % (uint64_t)g_ws_pool.num_workers);
     ax_ws_submit_task(t, target);
     ax_ws_wake_one();
@@ -2124,19 +2495,33 @@ void axiom_spawn_wait_all(void) {
     if (!scope) return;
     AxWsTask work;
     for (;;) {
-        pthread_mutex_lock(&scope->spawn_mu);
-        int64_t active = scope->active_spawns;
-        pthread_mutex_unlock(&scope->spawn_mu);
-        if (active <= 0) break;
+        if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) break;
         // Help execute queued work-stealing tasks (prevents nested-spawn deadlock!)
         if (ax_ws_try_pop_or_steal(tl_ws_wid, &work)) {
             ax_ws_exec_task(&work);
             continue;
         }
+        int done = 0;
+        for (int s = 0; s < 128; s++) {
+            if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) {
+                done = 1;
+                break;
+            }
+            if (ax_ws_try_pop_or_steal(tl_ws_wid, &work)) {
+                ax_ws_exec_task(&work);
+                break;
+            }
+            ax_cpu_relax();
+        }
+        if (done) break;
+        if (__atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) <= 0) break;
         pthread_mutex_lock(&scope->spawn_mu);
-        if (scope->active_spawns > 0 && atomic_load_explicit(&g_ws_pool.pending, memory_order_acquire) == 0) {
+        __atomic_add_fetch(&scope->join_waiters, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&scope->active_spawns, __ATOMIC_SEQ_CST) > 0
+            && atomic_load_explicit(&g_ws_pool.pending, memory_order_seq_cst) == 0) {
             pthread_cond_wait(&scope->spawn_cv, &scope->spawn_mu);
         }
+        __atomic_sub_fetch(&scope->join_waiters, 1, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&scope->spawn_mu);
     }
 }

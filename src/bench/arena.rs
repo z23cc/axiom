@@ -184,9 +184,9 @@ struct Particle {{
     mass: f64,
 }}
 fn bench() -> u64 {{
-    let n: u64 = {n};
-    let mut pts: Vec<Particle> = Vec<Particle>.with_capacity(n);
-    let mut i: u64 = 0;
+    let n = {n};
+    let mut pts = Vec<Particle>.with_capacity(n);
+    let mut i = 0;
     while i < n {{
         pts.push(Particle {{
             id: i,
@@ -200,24 +200,23 @@ fn bench() -> u64 {{
         }});
         i = i + 1;
     }}
-    let mut acc: f64 = 0.0;
-    let mut p: u64 = 0;
+    let mut acc = 0.0;
+    let mut p = 0;
     while p < {passes} {{
         for pt in pts {{
             acc += pt.x + pt.vx * 0.5;
         }}
         p = p + 1;
     }}
-    let scaled: u64 = if acc > 0.0 {{ {n} * {passes} * 7 / 4 }} else {{ 0 }};
-    // Cross-check floating result matches exact mathematical value (1.75 * N * passes)
-    let exp_f: f64 = ({n} * {passes}) * 1.75;
-    let diff: f64 = if acc > exp_f {{ acc - exp_f }} else {{ exp_f - acc }};
+    let scaled = if acc > 0.0 {{ {n} * {passes} * 7 / 4 }} else {{ 0 }};
+    let exp_f = ({n} * {passes}) * 1.75;
+    let diff = if acc > exp_f {{ acc - exp_f }} else {{ exp_f - acc }};
     if diff < 1.0 {{ scaled }} else {{ 0 }}
 }}
 fn main() -> u64 uses {{ Console }} {{
-    let t0: u64 = Time.now_ns();
-    let res: u64 = bench();
-    let us: u64 = (Time.now_ns() - t0) / 1000;
+    let t0 = Time.now_ns();
+    let res = bench();
+    let us = (Time.now_ns() - t0) / 1000;
     Console.print("ARENA", res, us);
     res
 }}
@@ -335,8 +334,8 @@ print(f"ARENA {{res}} {{us}}")
 fn sum_proven(v: Vec, n: u64) -> u64
     requires {{ n <= v.len() && n <= 10000000 }}
 {{
-    let mut i: u64 = 0;
-    let mut acc: u64 = 0;
+    let mut i = 0;
+    let mut acc = 0;
     while i < n
         invariant {{ i <= n }}
         decreases {{ n - i }}
@@ -347,15 +346,15 @@ fn sum_proven(v: Vec, n: u64) -> u64
     acc
 }}
 fn bench() -> u64 {{
-    let n: u64 = {n};
-    let mut v: Vec = Vec.with_capacity(n);
-    let mut i: u64 = 0;
+    let n = {n};
+    let mut v = Vec.with_capacity(n);
+    let mut i = 0;
     while i < n {{
         v.push((i * 7 + 3) & 1023);
         i = i + 1;
     }}
-    let mut total: u64 = 0;
-    let mut p: u64 = 0;
+    let mut total = 0;
+    let mut p = 0;
     while p < {passes} {{
         total = total +% sum_proven(v, n);
         p = p + 1;
@@ -363,9 +362,9 @@ fn bench() -> u64 {{
     total
 }}
 fn main() -> u64 uses {{ Console }} {{
-    let t0: u64 = Time.now_ns();
-    let res: u64 = bench();
-    let us: u64 = (Time.now_ns() - t0) / 1000;
+    let t0 = Time.now_ns();
+    let res = bench();
+    let us = (Time.now_ns() - t0) / 1000;
     Console.print("ARENA", res, us);
     res
 }}
@@ -463,17 +462,17 @@ print(f"ARENA {{total}} {{us}}")
         axiom_src: format!(
             r#"module arena_fused_iter
 fn bench() -> u64 {{
-    let n: u64 = {n};
-    let mut v: Vec = Vec.with_capacity(n);
-    let mut i: u64 = 0;
+    let n = {n};
+    let mut v = Vec.with_capacity(n);
+    let mut i = 0;
     while i < n {{
         v.push((i * 5 + 1) & 1023);
         i = i + 1;
     }}
-    let mut total: u64 = 0;
-    let mut p: u64 = 0;
+    let mut total = 0;
+    let mut p = 0;
     while p < {passes} {{
-        let s: u64 = v
+        let s = v
             .filter(|x| x % 2 == 0)
             .map(|x| x * 3 + 1)
             .fold(0, |acc, y| acc +% y);
@@ -483,9 +482,9 @@ fn bench() -> u64 {{
     total
 }}
 fn main() -> u64 uses {{ Console }} {{
-    let t0: u64 = Time.now_ns();
-    let res: u64 = bench();
-    let us: u64 = (Time.now_ns() - t0) / 1000;
+    let t0 = Time.now_ns();
+    let res = bench();
+    let us = (Time.now_ns() - t0) / 1000;
     Console.print("ARENA", res, us);
     res
 }}
@@ -583,8 +582,8 @@ print(f"ARENA {{total}} {{us}}")
         axiom_src: format!(
             r#"module arena_ws_par
 fn chunk_work(lo: u64, hi: u64) -> u64 {{
-    let mut i: u64 = lo;
-    let mut acc: u64 = 0;
+    let mut i = lo;
+    let mut acc = 0;
     while i < hi {{
         acc = acc +% ((i *% 2654435761) >> 16);
         i = i + 1;
@@ -592,20 +591,20 @@ fn chunk_work(lo: u64, hi: u64) -> u64 {{
     acc
 }}
 fn bench() -> u64 {{
-    let ch: Channel<u64> = Channel<u64>.new();
-    let step: u64 = {chunk};
-    let mut w: u64 = 0;
+    let ch = Channel<u64>.new();
+    let step = {chunk};
+    let mut w = 0;
     while w < 8 {{
-        let lo: u64 = w * step;
-        let hi: u64 = lo + step;
+        let lo = w * step;
+        let hi = lo + step;
         spawn {{
             ch.send(chunk_work(lo, hi));
         }}
         w = w + 1;
     }}
     Task.join_all();
-    let mut total: u64 = 0;
-    let mut k: u64 = 0;
+    let mut total = 0;
+    let mut k = 0;
     while k < 8 {{
         total = total +% ch.recv();
         k = k + 1;
@@ -613,9 +612,9 @@ fn bench() -> u64 {{
     total
 }}
 fn main() -> u64 uses {{ Console }} {{
-    let t0: u64 = Time.now_ns();
-    let res: u64 = bench();
-    let us: u64 = (Time.now_ns() - t0) / 1000;
+    let t0 = Time.now_ns();
+    let res = bench();
+    let us = (Time.now_ns() - t0) / 1000;
     Console.print("ARENA", res, us);
     res
 }}
@@ -711,7 +710,137 @@ print(f"ARENA {{acc}} {{us}}")
         safety_py: "Single-thread GIL",
     };
 
-    vec![w1, w2, w3, w4]
+    // 5. SwissTable 16B SIMD HashMap (`Map.with_capacity(n)` insert + hot lookups)
+    let map_n = (n / 4).max(2_000);
+    let map_passes = (passes / 4).max(2);
+    let w5 = WorkloadSpec {
+        id: "hash_map_heavy",
+        title: "SwissTable 16B SIMD HashMap (`Map.with_capacity` + lookups)",
+        axiom_src: format!(
+            r#"module arena_hashmap
+fn bench() -> u64 {{
+    let n = {map_n};
+    let mut m = Map.with_capacity(n);
+    let mut i = 0;
+    while i < n {{
+        m.set(i * 13 + 7, i * 3 + 1);
+        i = i + 1;
+    }}
+    let mut acc = 0;
+    let mut p = 0;
+    while p < {map_passes} {{
+        let mut k = 0;
+        while k < n {{
+            acc = acc +% m.get(k * 13 + 7);
+            k = k + 1;
+        }}
+        p = p + 1;
+    }}
+    acc
+}}
+fn main() -> u64 uses {{ Console }} {{
+    let t0 = Time.now_ns();
+    let res = bench();
+    let us = (Time.now_ns() - t0) / 1000;
+    Console.print("ARENA", res, us);
+    res
+}}
+"#
+        ),
+        c_src: format!(
+            r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+static uint64_t now_ns(void) {{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}}
+typedef struct {{ uint64_t k, v; }} Ent;
+static inline uint64_t mix64(uint64_t x) {{
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; return x;
+}}
+int main(void) {{
+    uint64_t t0 = now_ns();
+    uint64_t n = {map_n}ULL;
+    uint64_t cap = 16; while (cap < n * 2) cap <<= 1;
+    uint64_t mask = cap - 1;
+    Ent* tab = (Ent*)calloc(cap, sizeof(Ent));
+    for (uint64_t i = 0; i < n; i++) {{
+        uint64_t key = i * 13ULL + 7ULL, val = i * 3ULL + 1ULL;
+        uint64_t s = mix64(key) & mask;
+        while (tab[s].k != 0 && tab[s].k != key) s = (s + 1) & mask;
+        tab[s].k = key; tab[s].v = val;
+    }}
+    uint64_t acc = 0;
+    for (uint64_t p = 0; p < {map_passes}ULL; p++) {{
+        for (uint64_t k = 0; k < n; k++) {{
+            uint64_t key = k * 13ULL + 7ULL;
+            uint64_t s = mix64(key) & mask;
+            while (tab[s].k != 0 && tab[s].k != key) s = (s + 1) & mask;
+            if (tab[s].k == key) acc += tab[s].v;
+        }}
+    }}
+    free(tab);
+    uint64_t us = (now_ns() - t0) / 1000ULL;
+    printf("ARENA %llu %llu\n", (unsigned long long)acc, (unsigned long long)us);
+    return 0;
+}}
+"#
+        ),
+        rust_src: format!(
+            r#"use std::collections::HashMap;
+use std::time::Instant;
+fn main() {{
+    let t0 = Instant::now();
+    let n: u64 = {map_n};
+    let mut m = HashMap::with_capacity(n as usize);
+    for i in 0..n {{ m.insert(i * 13 + 7, i * 3 + 1); }}
+    let mut acc = 0u64;
+    for _ in 0..{map_passes} {{
+        for k in 0..n {{ acc = acc.wrapping_add(*m.get(&(k * 13 + 7)).unwrap_or(&0)); }}
+    }}
+    println!("ARENA {{}} {{}}", acc, t0.elapsed().as_micros());
+}}
+"#
+        ),
+        go_src: format!(
+            r#"package main
+import ("fmt"; "time")
+func main() {{
+    t0 := time.Now()
+    n := uint64({map_n})
+    m := make(map[uint64]uint64, n)
+    for i := uint64(0); i < n; i++ {{ m[i*13+7] = i*3 + 1 }}
+    var acc uint64
+    for p := uint64(0); p < {map_passes}; p++ {{
+        for k := uint64(0); k < n; k++ {{ acc += m[k*13+7] }}
+    }}
+    fmt.Printf("ARENA %d %d\n", acc, time.Since(t0).Microseconds())
+}}
+"#
+        ),
+        py_src: format!(
+            r#"import time
+t0 = time.perf_counter_ns()
+n = {map_n}
+m = {{i * 13 + 7: i * 3 + 1 for i in range(n)}}
+acc = 0
+for _ in range({map_passes}):
+    for k in range(n):
+        acc += m[k * 13 + 7]
+us = (time.perf_counter_ns() - t0) // 1000
+print(f"ARENA {{acc}} {{us}}")
+"#
+        ),
+        safety_axiom: "SwissTable 16B SIMD + 0-Leak MVS",
+        safety_c: "Manual open-addr + calloc/free",
+        safety_rust: "SwissTable (SipHash DoS-safe)",
+        safety_go: "Bucket hash + GC",
+        safety_py: "Dict + GC",
+    };
+
+    vec![w1, w2, w3, w4, w5]
 }
 
 pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String> {

@@ -174,7 +174,7 @@ pub(super) fn infer_expr_type(
         } => {
             if let Some(TypeExpr::Named(n)) = ty_hint {
                 if (receiver == "Map"
-                    && method == "new"
+                    && matches!(method.as_str(), "new" | "with_capacity")
                     && (n.starts_with("Map<") || n == "StrMap"))
                     || (receiver == "Channel" && method == "new" && n.starts_with("Channel<"))
                 {

@@ -52,8 +52,10 @@ extern "C" {
     pub fn axiom_vec_f32_sum(v: *mut c_void) -> f64;
     pub fn axiom_vec_f32_bytes(v: *mut c_void) -> u64;
 
-    // Open-Addressed Map
+    // SwissTable 16B SIMD Map
     pub fn axiom_map_new() -> *mut c_void;
+    pub fn axiom_map_with_capacity(cap: u64) -> *mut c_void;
+    pub fn axiom_map_reserve(m: *mut c_void, cap: u64);
     pub fn axiom_map_set(m: *mut c_void, key: u64, val: u64);
     pub fn axiom_map_get(m: *mut c_void, key: u64) -> u64;
     pub fn axiom_map_has(m: *mut c_void, key: u64) -> u64;
@@ -75,6 +77,8 @@ extern "C" {
     // Typed Vec<f64> & Map<str, u64>
     pub fn axiom_vec_sum_f64(v: *mut c_void) -> f64;
     pub fn axiom_smap_new() -> *mut c_void;
+    pub fn axiom_smap_with_capacity(cap: u64) -> *mut c_void;
+    pub fn axiom_smap_reserve(m: *mut c_void, cap: u64);
     pub fn axiom_smap_set(m: *mut c_void, key: *const i8, val: u64);
     pub fn axiom_smap_get(m: *mut c_void, key: *const i8) -> u64;
     pub fn axiom_smap_has(m: *mut c_void, key: *const i8) -> u64;
@@ -92,6 +96,9 @@ extern "C" {
     pub fn axiom_ctx_get(ctx: *mut c_void, idx: u64) -> u64;
     pub fn axiom_ctx_free(ctx: *mut c_void);
     pub fn axiom_spawn_task(fn_ptr: *mut c_void, ctx: *mut c_void);
+    pub fn axiom_spawn_task_inline(fn_ptr: *mut c_void, w0: u64, w1: u64, w2: u64, w3: u64);
+    pub fn axiom_ws_parallel_for(start: u64, end: u64, fn_ptr: *mut c_void, ctx: *mut c_void);
+    pub fn axiom_ws_parallel_tasks(count: u64, fns: *mut c_void, ctxs: *mut c_void);
     pub fn axiom_spawn_wait_all();
     pub fn axiom_ws_pool_workers() -> u64;
     pub fn axiom_ws_pool_executed() -> u64;
@@ -287,6 +294,8 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_vec_f32_sum" => (axiom_vec_f32_sum as *const () as usize as u64, true),
         "axiom_vec_f32_bytes" => (axiom_vec_f32_bytes as *const () as usize as u64, false),
         "axiom_map_new" => (axiom_map_new as *const () as usize as u64, false),
+        "axiom_map_with_capacity" => (axiom_map_with_capacity as *const () as usize as u64, false),
+        "axiom_map_reserve" => (axiom_map_reserve as *const () as usize as u64, false),
         "axiom_map_set" => (axiom_map_set as *const () as usize as u64, false),
         "axiom_map_get" => (axiom_map_get as *const () as usize as u64, false),
         "axiom_map_has" => (axiom_map_has as *const () as usize as u64, false),
@@ -314,6 +323,10 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_gpu_gemv_q4_f16" => (axiom_gpu_gemv_q4_f16 as *const () as usize as u64, true),
         "axiom_vec_sum_f64" => (axiom_vec_sum_f64 as *const () as usize as u64, true),
         "axiom_smap_new" => (axiom_smap_new as *const () as usize as u64, false),
+        "axiom_smap_with_capacity" => {
+            (axiom_smap_with_capacity as *const () as usize as u64, false)
+        }
+        "axiom_smap_reserve" => (axiom_smap_reserve as *const () as usize as u64, false),
         "axiom_smap_set" => (axiom_smap_set as *const () as usize as u64, false),
         "axiom_smap_get" => (axiom_smap_get as *const () as usize as u64, false),
         "axiom_smap_has" => (axiom_smap_has as *const () as usize as u64, false),
@@ -329,6 +342,9 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_ctx_get" => (axiom_ctx_get as *const () as usize as u64, false),
         "axiom_ctx_free" => (axiom_ctx_free as *const () as usize as u64, false),
         "axiom_spawn_task" => (axiom_spawn_task as *const () as usize as u64, false),
+        "axiom_spawn_task_inline" => (axiom_spawn_task_inline as *const () as usize as u64, false),
+        "axiom_ws_parallel_for" => (axiom_ws_parallel_for as *const () as usize as u64, false),
+        "axiom_ws_parallel_tasks" => (axiom_ws_parallel_tasks as *const () as usize as u64, false),
         "axiom_spawn_wait_all" => (axiom_spawn_wait_all as *const () as usize as u64, false),
         "axiom_ws_pool_workers" => (axiom_ws_pool_workers as *const () as usize as u64, false),
         "axiom_ws_pool_executed" => (axiom_ws_pool_executed as *const () as usize as u64, false),

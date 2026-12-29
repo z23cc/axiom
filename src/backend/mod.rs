@@ -9,4 +9,5 @@ pub mod codegen_x86_64;
 pub mod inc_jit;
 pub mod jit_rt;
 pub(crate) mod layout;
+pub mod native_obj;
 pub mod tier_split;

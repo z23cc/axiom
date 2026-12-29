@@ -706,6 +706,7 @@ impl Arm64Emitter {
             }
             SsaOp::RuntimeCall { callee, args } => {
                 if !self.jit_mode
+                    && !self.obj_mode
                     && matches!(callee.as_str(), "axiom_arena_enter" | "axiom_arena_exit")
                 {
                     return Ok(());
@@ -773,18 +774,12 @@ impl Arm64Emitter {
                 args,
                 ..
             } if method == "push" && args.len() == 1 => {
-                if !self.jit_mode {
+                if !self.jit_mode && !self.obj_mode {
                     return Err(
                         "`--fast` standalone ARM64 cannot call runtime `axiom_vec_push` — use `--jit` or `axiom build`"
                             .into(),
                     );
                 }
-                let (push_addr, _) =
-                    crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_push")
-                        .ok_or_else(|| {
-                            "`--jit` ARM64 does not support runtime symbol `axiom_vec_push`"
-                                .to_string()
-                        })?;
                 // Inline 8-instruction fast path: if len < cap { data[len++] = val; } else { axiom_vec_push(h, val) }
                 // Eliminates millions of C FFI calls when pushing into pre-allocated / growing `Vec`s & SoA columns.
                 self.emit_load_val_word(layout, *rv, 0, 9); // X9  = AxVec* h
@@ -802,13 +797,7 @@ impl Arm64Emitter {
                 self.words[j_slow] = enc_b_cond(j_slow, slow_pos, COND_HS);
                 self.emit(enc_mov_reg(0, 9)); // X0 = h
                 self.emit(enc_mov_reg(1, 10)); // X1 = val
-                let rt_site = self.words.len();
-                for w in encode_imm64_fixed4(16, push_addr) {
-                    self.emit(w);
-                }
-                self.jit_rt_patches
-                    .push((rt_site, "axiom_vec_push".to_string()));
-                self.emit(0xd63f_0200); // BLR X16
+                self.emit_ext_rt_call("axiom_vec_push")?;
                 let done_pos = self.words.len();
                 self.words[j_done] = enc_b(j_done, done_pos);
             }
@@ -904,14 +893,33 @@ impl Arm64Emitter {
                         self.emit_load_val_word(layout, cv, 0, 0);
                         self.emit_str_base_word(0, 31, ci);
                     }
-                    self.emit(0x9100_03e2); // MOV X2, SP
-                } else {
-                    self.emit_imm64_reg(2, 0);
                 }
-                self.emit_load_val_word(layout, *start, 0, 0);
-                self.emit_load_val_word(layout, *end, 0, 1);
-                let site = self.emit(0);
-                self.call_patches.push((site, worker.clone()));
+                if self.jit_mode || self.obj_mode {
+                    // True multi-core work-stealing dispatch: axiom_ws_parallel_for(start, end, worker_fn, ctx)
+                    self.cur_fn_used_abs_addr = true;
+                    let site = self.emit(0);
+                    self.emit(0);
+                    self.fn_addr_patches.push((site, worker.clone()));
+                    self.emit(enc_mov_reg(2, 0)); // X2 = worker_fn
+                    if cap_bytes > 0 {
+                        self.emit(0x9100_03e3); // MOV X3, SP
+                    } else {
+                        self.emit_imm64_reg(3, 0);
+                    }
+                    self.emit_load_val_word(layout, *start, 0, 0); // X0 = start
+                    self.emit_load_val_word(layout, *end, 0, 1); // X1 = end
+                    self.emit_ext_rt_call("axiom_ws_parallel_for")?;
+                } else {
+                    if cap_bytes > 0 {
+                        self.emit(0x9100_03e2); // MOV X2, SP
+                    } else {
+                        self.emit_imm64_reg(2, 0);
+                    }
+                    self.emit_load_val_word(layout, *start, 0, 0);
+                    self.emit_load_val_word(layout, *end, 0, 1);
+                    let site = self.emit(0);
+                    self.call_patches.push((site, worker.clone()));
+                }
                 if cap_bytes > 0 {
                     self.emit_add_sp_imm(cap_bytes);
                 }
@@ -939,7 +947,7 @@ impl Arm64Emitter {
                 }
             }
             SsaOp::SpawnCall { worker, captures } => {
-                if !self.jit_mode {
+                if !self.jit_mode && !self.obj_mode {
                     return Err(
                         "`--fast` standalone ARM64 does not support `spawn` — use `--jit` or `axiom build`"
                             .into(),
@@ -951,21 +959,23 @@ impl Arm64Emitter {
                     self.emit(0);
                     self.fn_addr_patches.push((site, worker.clone()));
                     self.emit_imm64_reg(1, 0);
-                    let (addr, _) =
-                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_spawn_task")
-                            .ok_or_else(|| "missing JIT symbol `axiom_spawn_task`".to_string())?;
-                    self.emit_imm64_reg(16, addr);
-                    self.emit(0xd63f_0200);
+                    self.emit_ext_rt_call("axiom_spawn_task")?;
+                } else if captures.len() <= 4 {
+                    // Zero-malloc inline 4-word capture: axiom_spawn_task_inline(worker, w0, w1, w2, w3)
+                    for i in 0..4 {
+                        if let Some(&cv) = captures.get(i) {
+                            self.emit_load_val_word(layout, cv, 0, (i + 1) as u32);
+                        } else {
+                            self.emit_imm64_reg((i + 1) as u32, 0);
+                        }
+                    }
+                    let site = self.emit(0);
+                    self.emit(0);
+                    self.fn_addr_patches.push((site, worker.clone())); // X0 = worker
+                    self.emit_ext_rt_call("axiom_spawn_task_inline")?;
                 } else {
-                    let (malloc_addr, _) =
-                        crate::backend::jit_rt::lookup_jit_runtime_symbol("malloc")
-                            .ok_or_else(|| "missing JIT symbol `malloc`".to_string())?;
-                    let (spawn_addr, _) =
-                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_spawn_task")
-                            .ok_or_else(|| "missing JIT symbol `axiom_spawn_task`".to_string())?;
                     self.emit_imm64((captures.len() * 8) as u64);
-                    self.emit_imm64_reg(16, malloc_addr);
-                    self.emit(0xd63f_0200); // X0 = heap ctx
+                    self.emit_ext_rt_call("malloc")?; // X0 = heap ctx
                     self.emit(enc_mov_reg(9, 0));
                     for (ci, &cv) in captures.iter().enumerate() {
                         self.emit_load_val_word(layout, cv, 0, 1);
@@ -975,8 +985,7 @@ impl Arm64Emitter {
                     let site = self.emit(0);
                     self.emit(0);
                     self.fn_addr_patches.push((site, worker.clone()));
-                    self.emit_imm64_reg(16, spawn_addr);
-                    self.emit(0xd63f_0200);
+                    self.emit_ext_rt_call("axiom_spawn_task")?;
                 }
             }
             SsaOp::GlobalClockNow => {

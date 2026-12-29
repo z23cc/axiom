@@ -838,7 +838,7 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
         ("Vec", "new_u8" | "with_capacity_u8") => named("Vec<u8>"),
         ("Vec", "new_f32" | "with_capacity_f32") => named("Vec<f32>"),
         ("Vec", _) => named("Vec"),
-        ("Map", "new_str") | ("StrMap", _) => named("Map<str,u64>"),
+        ("Map", "new_str" | "with_capacity_str") | ("StrMap", _) => named("Map<str,u64>"),
         ("Map", _) => named("Map"),
         ("Channel", _) => named("Channel"),
         ("Tensor", _) => named("Tensor"),
@@ -884,7 +884,7 @@ pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeE
     }
     if let Some((_, value)) = parse_map_kv_tys(container) {
         return Some(match method {
-            "set" => TypeExpr::Unit,
+            "set" | "reserve" => TypeExpr::Unit,
             "get" => value,
             "len" => TypeExpr::U64,
             "has" | "remove" => TypeExpr::Bool,

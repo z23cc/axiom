@@ -11,24 +11,29 @@ impl Arm64Emitter {
         i8_bool_ret: bool,
         expected_ret_f64: Option<bool>,
     ) -> Result<(), String> {
-        if !self.jit_mode {
+        if !self.jit_mode && !self.obj_mode {
             return Err(format!(
                 "`--fast` standalone ARM64 cannot call runtime `{callee}` — use `--jit` or `axiom build`"
             ));
         }
-        let (addr, ret_f64) = crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)
-            .ok_or_else(|| {
-                format!(
-                    "`--jit` ARM64 does not support runtime symbol `{callee}` — use `axiom build`"
-                )
-            })?;
-        if let Some(exp) = expected_ret_f64 {
-            if exp != ret_f64 {
-                return Err(format!(
-                    "`--jit` ARM64 extern fn `{callee}` return ABI mismatch with built-in runtime symbol"
-                ));
+        let ret_f64 = if let Some((_, rf)) =
+            crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)
+        {
+            if let Some(exp) = expected_ret_f64 {
+                if exp != rf {
+                    return Err(format!(
+                        "`--jit` ARM64 extern fn `{callee}` return ABI mismatch with built-in runtime symbol"
+                    ));
+                }
             }
-        }
+            rf
+        } else if self.obj_mode {
+            expected_ret_f64.unwrap_or(false)
+        } else {
+            return Err(format!(
+                "`--jit` ARM64 does not support runtime symbol `{callee}` — use `axiom build`"
+            ));
+        };
         let mut xi = 0u32;
         let mut di = 0u32;
         for &av in args {
@@ -48,12 +53,7 @@ impl Arm64Emitter {
                 xi += 1;
             }
         }
-        let rt_site = self.words.len();
-        for w in encode_imm64_fixed4(16, addr) {
-            self.emit(w);
-        }
-        self.jit_rt_patches.push((rt_site, callee.to_string()));
-        self.emit(0xd63f_0200); // BLR X16
+        self.emit_ext_rt_call(callee)?;
         if ret_f64 {
             self.emit(enc_fmov_x_from_d(0, 0));
         } else if i8_bool_ret {
@@ -176,29 +176,7 @@ impl Arm64Emitter {
                 // Pre-loop bounds check: BOTH `start < len` (unsigned — catches negative signed
                 // start!) AND `end <= len` (unsigned) before touching `data + start*8`!
                 if *checked {
-                    if let Some((oob_addr, _)) =
-                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")
-                    {
-                        self.cur_fn_used_abs_addr = true;
-                        self.emit(0xf940_058d); // LDR X13, [X12, #8] (AxVec.len)
-                        self.emit(enc_cmp_reg(10, 13)); // unsigned start < len
-                        let j_start_ok = self.emit(0); // B.LO .check_end
-                        self.emit(enc_mov_reg(0, 12));
-                        self.emit(enc_mov_reg(1, 10));
-                        self.emit_imm64_reg(16, oob_addr);
-                        self.emit(0xd63f_0200);
-                        let check_end = self.words.len();
-                        self.words[j_start_ok] = enc_b_cond(j_start_ok, check_end, COND_LO);
-
-                        self.emit(enc_cmp_reg(11, 13)); // unsigned end <= len
-                        let j_inb = self.emit(0);
-                        self.emit(enc_mov_reg(0, 12));
-                        self.emit(enc_sub_imm(1, 11, 1));
-                        self.emit_imm64_reg(16, oob_addr);
-                        self.emit(0xd63f_0200);
-                        let inb = self.words.len();
-                        self.words[j_inb] = enc_b_cond(j_inb, inb, COND_LS);
-                    }
+                    self.emit_arm64_vec_range_check(12);
                 }
 
                 // X12 = AxVec.data + start*8
@@ -686,19 +664,13 @@ impl Arm64Emitter {
     /// Pre-loop hoisted bounds check for `AxVec*` in `handle_reg` against `start` (X10) and `end` (X11).
     /// Preserves X10..X14 on the in-bounds path.
     fn emit_arm64_vec_range_check(&mut self, handle_reg: u32) {
-        let Some((oob_addr, _)) =
-            crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_vec_get")
-        else {
-            return;
-        };
         self.cur_fn_used_abs_addr = true;
         self.emit(0xf940_0400 | (handle_reg << 5) | 15); // LDR X15, [X{handle_reg}, #8] (AxVec.len)
         self.emit(enc_cmp_reg(10, 15)); // unsigned start < len
         let j_start_ok = self.emit(0);
         self.emit(enc_mov_reg(0, handle_reg));
         self.emit(enc_mov_reg(1, 10));
-        self.emit_imm64_reg(16, oob_addr);
-        self.emit(0xd63f_0200);
+        let _ = self.emit_ext_rt_call("axiom_vec_get");
         let check_end = self.words.len();
         self.words[j_start_ok] = enc_b_cond(j_start_ok, check_end, COND_LO);
 
@@ -706,8 +678,7 @@ impl Arm64Emitter {
         let j_inb = self.emit(0);
         self.emit(enc_mov_reg(0, handle_reg));
         self.emit(enc_sub_imm(1, 11, 1));
-        self.emit_imm64_reg(16, oob_addr);
-        self.emit(0xd63f_0200);
+        let _ = self.emit_ext_rt_call("axiom_vec_get");
         let inb = self.words.len();
         self.words[j_inb] = enc_b_cond(j_inb, inb, COND_LS);
     }

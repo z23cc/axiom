@@ -424,7 +424,7 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
                                 | "with_capacity_str"
                                 | "with_capacity_u8"
                                 | "with_capacity_f32"
-                        ) | ("Map", "new_str")
+                        ) | ("Map", "new_str" | "with_capacity_str")
                             | ("Tensor", "zeros" | "fill" | "arange" | "load_gguf")
                     )
                     || matches!(

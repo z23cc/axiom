@@ -85,6 +85,7 @@ impl SsaFn {
             );
             self.run_sccp();
             self.run_gvn();
+            self.run_value_range_propagation();
             self.run_licm();
             self.run_ssa_bounds_elision();
             self.run_proven_capacity_push_elision();
@@ -124,6 +125,7 @@ impl SsaFn {
             );
             self.run_sccp();
             self.run_gvn();
+            self.run_value_range_propagation();
             if self.blocks.len() > 1 {
                 self.run_licm();
                 self.run_ssa_bounds_elision();
@@ -680,6 +682,362 @@ impl SsaFn {
         }
         remap_region_vals(&mut self.region, &remap);
         self.stats.gvn_eliminated += gvn_hits;
+    }
+
+    // ========================================================================
+    // PASS 2b: UNSIGNED VALUE-RANGE PROPAGATION (VRP) & POW2 STRENGTH REDUCTION
+    // ========================================================================
+
+    /// Track `[lo, hi]` `u64` value intervals across constants, bitmasks (`&`), shifts,
+    /// remainders, interval arithmetic, and locally populated `Vec` element bounds.
+    /// Proves overflow/underflow/div-by-zero impossible (`proven_ops`) so `if_convert_diamonds`
+    /// flattens filtered iterator loops into branchless `Select`/`CSEL` and LLVM auto-vectorizes!
+    pub fn run_value_range_propagation(&mut self) {
+        // Phase 1: Strength-reduce unsigned `x % (2^k)` -> `x & (2^k - 1)` and `x / (2^k)` -> `x >> k`.
+        let mut const_u64: HashMap<ValueId, u64> = HashMap::new();
+        let mut max_vid: ValueId = 0;
+        for &(_, _, pid) in &self.params {
+            max_vid = max_vid.max(pid);
+        }
+        for bb in &self.blocks {
+            for phi in &bb.phis {
+                max_vid = max_vid.max(phi.id);
+            }
+            for inst in &bb.insts {
+                max_vid = max_vid.max(inst.id);
+                if inst.ty == SsaType::U64 {
+                    if let SsaOp::ConstInt(c) = inst.op {
+                        if c >= 0 && c <= u64::MAX as i128 {
+                            const_u64.insert(inst.id, c as u64);
+                        }
+                    }
+                }
+            }
+        }
+        let mut next_vid = max_vid + 1;
+        for bb in &mut self.blocks {
+            let mut rewritten = Vec::with_capacity(bb.insts.len());
+            for mut inst in std::mem::take(&mut bb.insts) {
+                if inst.ty == SsaType::U64 {
+                    if let SsaOp::BinOp {
+                        op: BinOp::Mod,
+                        lhs,
+                        rhs,
+                    } = inst.op
+                    {
+                        if let Some(&c) = const_u64.get(&rhs) {
+                            if c > 0 && c.is_power_of_two() {
+                                let mask_id = next_vid;
+                                next_vid += 1;
+                                const_u64.insert(mask_id, c - 1);
+                                rewritten.push(SsaInst {
+                                    id: mask_id,
+                                    ty: SsaType::U64,
+                                    op: SsaOp::ConstInt((c - 1) as i128),
+                                    span: inst.span,
+                                });
+                                inst.op = SsaOp::BinOp {
+                                    op: BinOp::BitAnd,
+                                    lhs,
+                                    rhs: mask_id,
+                                };
+                                self.stats.constants_folded += 1;
+                            }
+                        }
+                    } else if let SsaOp::BinOp {
+                        op: BinOp::Div,
+                        lhs,
+                        rhs,
+                    } = inst.op
+                    {
+                        if let Some(&c) = const_u64.get(&rhs) {
+                            if c > 0 && c.is_power_of_two() {
+                                let sh = c.trailing_zeros() as u64;
+                                let sh_id = next_vid;
+                                next_vid += 1;
+                                const_u64.insert(sh_id, sh);
+                                rewritten.push(SsaInst {
+                                    id: sh_id,
+                                    ty: SsaType::U64,
+                                    op: SsaOp::ConstInt(sh as i128),
+                                    span: inst.span,
+                                });
+                                inst.op = SsaOp::BinOp {
+                                    op: BinOp::Shr,
+                                    lhs,
+                                    rhs: sh_id,
+                                };
+                                self.stats.constants_folded += 1;
+                            }
+                        }
+                    }
+                }
+                rewritten.push(inst);
+            }
+            bb.insts = rewritten;
+        }
+        if next_vid > self.next_val {
+            self.next_val = next_vid;
+        }
+
+        // Phase 2: Identify locally created `Vec` handles whose elements are ONLY written inside
+        // this function via `push`/`push_unchecked`/`VecSet` (never escaped to mutating calls).
+        let mut local_vecs: BTreeSet<ValueId> = BTreeSet::new();
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                match &inst.op {
+                    SsaOp::MethodCall {
+                        receiver_val: None,
+                        receiver_name,
+                        method,
+                        ..
+                    } if receiver_name == "Vec"
+                        && matches!(method.as_str(), "new" | "with_capacity") =>
+                    {
+                        local_vecs.insert(inst.id);
+                    }
+                    SsaOp::RuntimeCall { callee, .. }
+                        if matches!(
+                            callee.as_str(),
+                            "axiom_vec_new" | "axiom_vec_with_capacity"
+                        ) && inst.ty == SsaType::Ptr("Vec".into()) =>
+                    {
+                        local_vecs.insert(inst.id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut vec_writes: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        let mut escaped_vecs: BTreeSet<ValueId> = BTreeSet::new();
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                match &inst.op {
+                    SsaOp::MethodCall {
+                        receiver_val: Some(rv),
+                        method,
+                        args,
+                        ..
+                    } if local_vecs.contains(rv) => {
+                        if matches!(method.as_str(), "push" | "push_unchecked") && args.len() == 1 {
+                            vec_writes.entry(*rv).or_default().push(args[0].1);
+                        } else if !matches!(
+                            method.as_str(),
+                            "len" | "get" | "get_unchecked" | "sum" | "reserve" | "__drop"
+                        ) {
+                            escaped_vecs.insert(*rv);
+                        }
+                    }
+                    SsaOp::VecSet { vec_val, val, .. } if local_vecs.contains(vec_val) => {
+                        vec_writes.entry(*vec_val).or_default().push(*val);
+                    }
+                    SsaOp::VecGet { .. } | SsaOp::VecLen { .. } => {}
+                    SsaOp::RuntimeCall { callee, args }
+                        if !args.is_empty()
+                            && local_vecs.contains(&args[0].1)
+                            && matches!(
+                                callee.as_str(),
+                                "axiom_vec_len"
+                                    | "axiom_vec_sum"
+                                    | "axiom_vec_bytes"
+                                    | "axiom_vec_reserve"
+                                    | "axiom_vec_drop"
+                            ) => {}
+                    _ => {
+                        for op in inst.op.operands() {
+                            if local_vecs.contains(&op) {
+                                escaped_vecs.insert(op);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ev in escaped_vecs {
+            local_vecs.remove(&ev);
+        }
+
+        // Phase 3: Fixpoint interval propagation `[lo, hi]` for `U64` values + tracked `Vec` elements.
+        let rpo = self.compute_rpo();
+        let mut ranges: HashMap<ValueId, (u64, u64)> = HashMap::new();
+        let mut vec_elem_ranges: HashMap<ValueId, (u64, u64)> = HashMap::new();
+
+        let join = |a: Option<(u64, u64)>, b: Option<(u64, u64)>| -> Option<(u64, u64)> {
+            match (a, b) {
+                (None, x) | (x, None) => x,
+                (Some((l1, h1)), Some((l2, h2))) => Some((l1.min(l2), h1.max(h2))),
+            }
+        };
+
+        for round in 0..4 {
+            let mut changed = false;
+            // Update tracked Vec element ranges from current write value ranges.
+            for &vv in &local_vecs {
+                let mut acc: Option<(u64, u64)> = None;
+                let mut unknown = false;
+                if let Some(ws) = vec_writes.get(&vv) {
+                    for &w in ws {
+                        if let Some(&r) = ranges.get(&w) {
+                            acc = join(acc, Some(r));
+                        } else {
+                            unknown = true;
+                            break;
+                        }
+                    }
+                }
+                let next = if unknown {
+                    (0, u64::MAX)
+                } else {
+                    acc.unwrap_or((0, 0))
+                };
+                if vec_elem_ranges.get(&vv) != Some(&next) {
+                    vec_elem_ranges.insert(vv, next);
+                    changed = true;
+                }
+            }
+
+            for &bid in &rpo {
+                for phi in &self.blocks[bid].phis {
+                    if phi.ty != SsaType::U64 {
+                        continue;
+                    }
+                    let mut acc: Option<(u64, u64)> = None;
+                    let mut any_top = false;
+                    for &(_, inv) in &phi.incoming {
+                        if inv == phi.id {
+                            continue;
+                        }
+                        if let Some(&r) = ranges.get(&inv) {
+                            acc = join(acc, Some(r));
+                        } else if round >= 1 {
+                            any_top = true;
+                        }
+                    }
+                    let mut next = if any_top {
+                        (0, u64::MAX)
+                    } else if let Some(r) = acc {
+                        r
+                    } else {
+                        continue;
+                    };
+                    // Sound widening for loop-carried Phis: if a Phi's interval strictly grows
+                    // on a subsequent fixpoint round, immediately widen the growing endpoint(s).
+                    if let Some(&(old_lo, old_hi)) = ranges.get(&phi.id) {
+                        if next.0 < old_lo {
+                            next.0 = 0;
+                        }
+                        if next.1 > old_hi {
+                            next.1 = u64::MAX;
+                        }
+                    }
+                    if ranges.get(&phi.id) != Some(&next) {
+                        ranges.insert(phi.id, next);
+                        changed = true;
+                    }
+                }
+
+                for inst in &self.blocks[bid].insts {
+                    if inst.ty != SsaType::U64 {
+                        continue;
+                    }
+                    let get_r = |v: ValueId| -> (u64, u64) {
+                        ranges.get(&v).copied().unwrap_or((0, u64::MAX))
+                    };
+                    let next = match &inst.op {
+                        SsaOp::ConstInt(c) if *c >= 0 && *c <= u64::MAX as i128 => {
+                            let v = *c as u64;
+                            (v, v)
+                        }
+                        SsaOp::Copy(v) => get_r(*v),
+                        SsaOp::Coerce { val, .. } => get_r(*val),
+                        SsaOp::Select {
+                            then_val, else_val, ..
+                        } => {
+                            let (l1, h1) = get_r(*then_val);
+                            let (l2, h2) = get_r(*else_val);
+                            (l1.min(l2), h1.max(h2))
+                        }
+                        SsaOp::VecGet { vec_val, .. } if local_vecs.contains(vec_val) => {
+                            vec_elem_ranges
+                                .get(vec_val)
+                                .copied()
+                                .unwrap_or((0, u64::MAX))
+                        }
+                        SsaOp::BinOp { op, lhs, rhs } => {
+                            let (l1, h1) = get_r(*lhs);
+                            let (l2, h2) = get_r(*rhs);
+                            match op {
+                                BinOp::BitAnd => (0, h1.min(h2)),
+                                BinOp::BitOr => (l1.max(l2), u64::MAX),
+                                BinOp::Shr if l2 == h2 && l2 < 64 => (l1 >> l2, h1 >> l2),
+                                BinOp::Shl
+                                    if l2 == h2
+                                        && l2 < 64
+                                        && ((h1 as u128) << l2) <= u64::MAX as u128 =>
+                                {
+                                    (l1 << l2, h1 << l2)
+                                }
+                                BinOp::Add | BinOp::WrapAdd => {
+                                    if (h1 as u128) + (h2 as u128) <= u64::MAX as u128 {
+                                        (l1 + l2, h1 + h2)
+                                    } else {
+                                        (0, u64::MAX)
+                                    }
+                                }
+                                BinOp::Sub | BinOp::WrapSub => {
+                                    if l1 >= h2 {
+                                        (l1 - h2, h1 - l2)
+                                    } else {
+                                        (0, u64::MAX)
+                                    }
+                                }
+                                BinOp::Mul | BinOp::WrapMul => {
+                                    if (h1 as u128) * (h2 as u128) <= u64::MAX as u128 {
+                                        (l1 * l2, h1 * h2)
+                                    } else {
+                                        (0, u64::MAX)
+                                    }
+                                }
+                                BinOp::Div if l2 >= 1 => (l1 / h2.max(1), h1 / l2),
+                                BinOp::Mod if h2 >= 1 => (0, h1.min(h2.saturating_sub(1))),
+                                _ => (0, u64::MAX),
+                            }
+                        }
+                        _ => (0, u64::MAX),
+                    };
+                    if ranges.get(&inst.id) != Some(&next) {
+                        ranges.insert(inst.id, next);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Phase 4: Mark all statically proven overflow/underflow/div0-free `U64` ops in `proven_ops`.
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                if inst.ty != SsaType::U64 || self.proven_ops.contains(&inst.id) {
+                    continue;
+                }
+                if let SsaOp::BinOp { op, lhs, rhs } = inst.op {
+                    let (l1, h1) = ranges.get(&lhs).copied().unwrap_or((0, u64::MAX));
+                    let (l2, h2) = ranges.get(&rhs).copied().unwrap_or((0, u64::MAX));
+                    let safe = match op {
+                        BinOp::Add => (h1 as u128) + (h2 as u128) <= u64::MAX as u128,
+                        BinOp::Sub => l1 >= h2,
+                        BinOp::Mul => (h1 as u128) * (h2 as u128) <= u64::MAX as u128,
+                        BinOp::Div | BinOp::Mod => l2 >= 1,
+                        _ => false,
+                    };
+                    if safe {
+                        self.proven_ops.insert(inst.id);
+                    }
+                }
+            }
+        }
     }
 
     // ========================================================================
@@ -1402,7 +1760,7 @@ impl SsaFn {
                 | SsaOp::Select { .. }
                 | SsaOp::Crc32Byte { .. } => true,
                 SsaOp::BinOp { op, .. } => {
-                    if matches!(op, BinOp::Div | BinOp::Mod) {
+                    if matches!(op, BinOp::Div | BinOp::Mod) && !proven_ops.contains(&inst.id) {
                         return false;
                     }
                     // In Full-SSA, non-wrapping u64 Add/Sub/Mul may emit runtime overflow traps
@@ -1450,8 +1808,8 @@ impl SsaFn {
                             && self.blocks[m1].preds.len() == 2
                             && self.blocks[m1].preds.contains(&then_bb)
                             && self.blocks[m1].preds.contains(&else_bb)
-                            && self.blocks[then_bb].insts.len() <= 6
-                            && self.blocks[else_bb].insts.len() <= 6
+                            && self.blocks[then_bb].insts.len() <= 8
+                            && self.blocks[else_bb].insts.len() <= 8
                             && self.blocks[then_bb].insts.iter().all(is_speculable_inst)
                             && self.blocks[else_bb].insts.iter().all(is_speculable_inst) =>
                     {
@@ -1532,7 +1890,7 @@ impl SsaFn {
                     && self.blocks[else_bb].preds.len() == 2
                     && self.blocks[else_bb].preds.contains(&cond_bb)
                     && self.blocks[else_bb].preds.contains(&then_bb)
-                    && self.blocks[then_bb].insts.len() <= 6
+                    && self.blocks[then_bb].insts.len() <= 8
                     && self.blocks[then_bb].insts.iter().all(is_speculable_inst);
 
                 if tri_then {

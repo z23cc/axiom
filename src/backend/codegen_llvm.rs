@@ -231,7 +231,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare double @axiom_gpu_transformer_block_f16(i64)\n");
     header.push_str("declare double @axiom_gpu_gemv_q4_f16(i64, i64)\n");
     header.push_str("declare double @axiom_vec_sum_f64(ptr)\n");
-    header.push_str("declare ptr @axiom_smap_new()\n");
+    header.push_str("declare noalias ptr @axiom_smap_new()\n");
+    header.push_str("declare noalias ptr @axiom_smap_with_capacity(i64)\n");
+    header.push_str("declare void @axiom_smap_reserve(ptr, i64)\n");
     header.push_str("declare void @axiom_smap_set(ptr, ptr, i64)\n");
     header.push_str("declare i64 @axiom_smap_get(ptr, ptr)\n");
     header.push_str("declare i64 @axiom_smap_has(ptr, ptr)\n");
@@ -247,6 +249,7 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare i64 @axiom_ctx_get(ptr, i64)\n");
     header.push_str("declare void @axiom_ctx_free(ptr)\n");
     header.push_str("declare void @axiom_spawn_task(ptr, ptr)\n");
+    header.push_str("declare void @axiom_spawn_task_inline(ptr, i64, i64, i64, i64)\n");
     header.push_str("declare void @axiom_spawn_wait_all()\n");
     header.push_str("declare i64 @axiom_net_http_serve_bg(i64, ptr)\n");
     header.push_str("declare ptr @axiom_net_http_get(ptr, i64, ptr)\n");
@@ -343,7 +346,9 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare double @axiom_vec_f32_pop(ptr)\n");
     header.push_str("declare double @axiom_vec_f32_sum(ptr)\n");
     header.push_str("declare i64 @axiom_vec_f32_bytes(ptr)\n");
-    header.push_str("declare ptr @axiom_map_new()\n");
+    header.push_str("declare noalias ptr @axiom_map_new()\n");
+    header.push_str("declare noalias ptr @axiom_map_with_capacity(i64)\n");
+    header.push_str("declare void @axiom_map_reserve(ptr, i64)\n");
     header.push_str("declare void @axiom_map_set(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_map_get(ptr, i64)\n");
     header.push_str("declare i8 @axiom_map_has(ptr, i64)\n");
@@ -507,6 +512,35 @@ pub fn emit_llvm_ir_with_debug(
     ))
 }
 
+/// Return a persistent content-addressed on-disk path to the embedded `libaxiom_rt.a` archive,
+/// avoiding redundant archive writes on every native/fast build.
+pub fn cached_runtime_archive_path() -> Result<PathBuf, String> {
+    static RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libaxiom_rt.a"));
+    static CACHED_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(p) = CACHED_PATH.get() {
+        if p.exists() {
+            return Ok(p.clone());
+        }
+    }
+    let hash = crate::util::sha256::sha256_hex(RUNTIME);
+    let target = std::env::temp_dir().join(format!("axiom_rt_cache_{}.a", &hash[..16]));
+    if !target.exists() {
+        static WRITE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = WRITE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = std::env::temp_dir().join(format!("axiom_rt_tmp_{}_{id}.a", std::process::id()));
+        fs::write(&tmp, RUNTIME).map_err(|e| format!("writing runtime archive failed: {e}"))?;
+        if fs::rename(&tmp, &target).is_err() {
+            let _ = fs::remove_file(&tmp);
+            if !target.exists() {
+                fs::write(&target, RUNTIME)
+                    .map_err(|e| format!("writing runtime archive failed: {e}"))?;
+            }
+        }
+    }
+    let _ = CACHED_PATH.set(target.clone());
+    Ok(target)
+}
+
 pub fn link_llvm_ir_with_runtime(ll_path: &Path, out_bin: &Path) -> Result<(), String> {
     link_llvm_ir_with_runtime_opts(ll_path, out_bin, false)
 }
@@ -528,19 +562,7 @@ pub fn link_llvm_ir_with_runtime_opts(
         "clang"
     };
 
-    // Ship the exact same core and platform objects as the JIT, even outside the build tree.
-    static RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libaxiom_rt.a"));
-    static LINK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = LINK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let archive = std::env::temp_dir().join(format!("axiom_rt_{}_{id}.a", std::process::id()));
-    let mut file = fs::File::create_new(&archive)
-        .map_err(|e| format!("creating runtime archive failed: {e}"))?;
-    let written = std::io::Write::write_all(&mut file, RUNTIME);
-    drop(file);
-    if let Err(e) = written {
-        let _ = fs::remove_file(&archive);
-        return Err(format!("writing runtime archive failed: {e}"));
-    }
+    let archive = cached_runtime_archive_path()?;
     let mut cmd = Command::new(clang_bin);
     if debug_info {
         cmd.args(["-O2", "-g"]);
@@ -560,7 +582,6 @@ pub fn link_llvm_ir_with_runtime_opts(
     cmd.arg("-o").arg(out_bin);
 
     let output = cmd.output();
-    let _ = fs::remove_file(&archive);
     let output = output.map_err(|e| format!("failed invoking clang ({}): {}", clang_bin, e))?;
 
     if !output.status.success() {

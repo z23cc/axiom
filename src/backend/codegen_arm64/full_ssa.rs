@@ -29,7 +29,7 @@ impl Arm64Emitter {
         ssa: &SsaFn,
         memo_idx: Option<usize>,
     ) -> Result<(), String> {
-        let simd_loops = detect_ssa_simd_loops(ssa, self.jit_mode);
+        let simd_loops = detect_ssa_simd_loops(ssa, self.jit_mode || self.obj_mode);
         let skip_blocks: BTreeSet<BlockId> = simd_loops.values().map(|s| s.body_bb).collect();
         let layout = self.build_full_ssa_layout(ssa, memo_idx.is_some());
 

@@ -459,6 +459,8 @@ struct Arm64Emitter {
     needs_print_i64: bool,
     needs_print_f64: bool,
     jit_mode: bool,
+    obj_mode: bool,
+    obj_ext_calls: Vec<(usize, String)>,
     cur_fn_used_abs_addr: bool,
     pinned_strings: Vec<std::ffi::CString>,
     jit_str_patches: Vec<(usize, Vec<u8>)>,
@@ -503,6 +505,8 @@ impl Arm64Emitter {
             needs_print_i64: false,
             needs_print_f64: false,
             jit_mode: false,
+            obj_mode: false,
+            obj_ext_calls: Vec::new(),
             cur_fn_used_abs_addr: false,
             pinned_strings: Vec::new(),
             jit_str_patches: Vec::new(),
@@ -745,6 +749,8 @@ impl Arm64Emitter {
             needs_print_i64: false,
             needs_print_f64: false,
             jit_mode,
+            obj_mode: false,
+            obj_ext_calls: Vec::new(),
             cur_fn_used_abs_addr: false,
             pinned_strings: Vec::new(),
             jit_str_patches: Vec::new(),
@@ -834,11 +840,13 @@ impl Arm64Emitter {
             .unwrap_or(1)
             .min(8);
 
-        if eligible.len() < 16 || max_threads <= 1 {
+        if self.obj_mode || eligible.len() < 16 || max_threads <= 1 {
             for (f, key) in eligible {
                 self.emit_function(f, &lowering, key)?;
             }
-            fn_cache::store(&self.new_cache_entries);
+            if !self.obj_mode {
+                fn_cache::store(&self.new_cache_entries);
+            }
             return Ok(());
         }
 
@@ -1026,8 +1034,8 @@ impl Arm64Emitter {
 
         let is_proven = self.proven_fns.contains(&f.name);
         // Look up before lowering: a hit skips all per-function work (skip disk cache for
-        // proof-guided elided builds so unverified callers cannot inherit unchecked code).
-        if !is_proven {
+        // proof-guided elided builds and relocatable `.o` builds).
+        if !is_proven && !self.obj_mode {
             if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
                 self.append_cached(f_off, memo_idx, hit);
                 return Ok(());
@@ -1050,7 +1058,8 @@ impl Arm64Emitter {
         // Fast-path BEFORE `lower_full`: when `f` has no memo, no self-recursion, and no SIMD
         // reduction candidate, try SSA-Direct immediately and skip `lower_full` completely!
         let mut tried_direct = false;
-        if memo_idx.is_none()
+        if !self.obj_mode
+            && memo_idx.is_none()
             && !crate::opt::ssa::simd::fn_has_direct_self_call(f)
             && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
         {
@@ -1108,12 +1117,14 @@ impl Arm64Emitter {
         let (full_ssa, extra_workers) = lowering.lower_full(f, is_proven, &mut self.par_counter)?;
 
         let use_fn_cache = !is_proven
+            && !self.obj_mode
             && (!self.jit_mode || !ssa_uses_jit_trampoline(&full_ssa))
             && extra_workers.is_empty();
 
         // Fast-path for SIMD-candidate functions that turned out not to vectorize
-        let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode).is_empty();
-        let direct_ssa = if !tried_direct
+        let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode).is_empty();
+        let direct_ssa = if !self.obj_mode
+            && !tried_direct
             && memo_idx.is_none()
             && !ssa_is_self_recursive(&full_ssa)
             && !has_simd
@@ -1269,24 +1280,51 @@ impl Arm64Emitter {
         let base_off: usize = if self.jit_mode { 0 } else { 1024 };
         let mut pool_map: HashMap<Vec<u8>, usize> = HashMap::new();
         let patches = std::mem::take(&mut self.str_patches);
-        for (adr_idx, raw) in patches {
-            let word_pos = if let Some(&existing) = pool_map.get(&raw) {
-                existing
-            } else {
-                let start_word = self.words.len();
-                for chunk in raw.chunks(4) {
-                    let mut b = [0u8; 4];
-                    for (i, &ch) in chunk.iter().enumerate() {
-                        b[i] = ch;
+        if self.obj_mode {
+            for (adr_idx, raw) in patches {
+                let word_pos = if let Some(&existing) = pool_map.get(&raw) {
+                    existing
+                } else {
+                    let start_word = self.words.len();
+                    for chunk in raw.chunks(4) {
+                        let mut b = [0u8; 4];
+                        for (i, &ch) in chunk.iter().enumerate() {
+                            b[i] = ch;
+                        }
+                        self.emit(u32::from_le_bytes(b));
                     }
-                    self.emit(u32::from_le_bytes(b));
+                    pool_map.insert(raw, start_word);
+                    start_word
+                };
+                let delta_bytes = (word_pos as i64 - adr_idx as i64) * 4;
+                if !(-(1 << 20)..(1 << 20)).contains(&delta_bytes) {
+                    return Err("fast object string literal exceeded +/-1MiB ADR range".into());
                 }
-                pool_map.insert(raw, start_word);
-                start_word
-            };
-            let (adrp, add) = checked_enc_adrp_add(1, base_off, adr_idx, word_pos)?;
-            self.words[adr_idx] = adrp;
-            self.words[adr_idx + 1] = add;
+                let immlo = (delta_bytes as u32) & 3;
+                let immhi = ((delta_bytes as u32) >> 2) & 0x7ffff;
+                self.words[adr_idx] = 0x1000_0000 | (immlo << 29) | (immhi << 5) | 1; // ADR X1, #delta
+                self.words[adr_idx + 1] = 0xd503_201f; // NOP
+            }
+        } else {
+            for (adr_idx, raw) in patches {
+                let word_pos = if let Some(&existing) = pool_map.get(&raw) {
+                    existing
+                } else {
+                    let start_word = self.words.len();
+                    for chunk in raw.chunks(4) {
+                        let mut b = [0u8; 4];
+                        for (i, &ch) in chunk.iter().enumerate() {
+                            b[i] = ch;
+                        }
+                        self.emit(u32::from_le_bytes(b));
+                    }
+                    pool_map.insert(raw, start_word);
+                    start_word
+                };
+                let (adrp, add) = checked_enc_adrp_add(1, base_off, adr_idx, word_pos)?;
+                self.words[adr_idx] = adrp;
+                self.words[adr_idx + 1] = add;
+            }
         }
 
         for (site, callee) in &self.call_patches {
@@ -1302,10 +1340,69 @@ impl Arm64Emitter {
                 .fn_offsets
                 .get(callee)
                 .ok_or_else(|| format!("unresolved handler function `{}`", callee))?;
-            let (adrp, add) = checked_enc_adrp_add(0, base_off, *site, tgt)?;
-            self.words[*site] = adrp;
-            self.words[*site + 1] = add;
+            if self.obj_mode {
+                let delta_bytes = (tgt as i64 - *site as i64) * 4;
+                if !(-(1 << 20)..(1 << 20)).contains(&delta_bytes) {
+                    return Err("fast object fn_addr exceeded +/-1MiB ADR range".into());
+                }
+                let immlo = (delta_bytes as u32) & 3;
+                let immhi = ((delta_bytes as u32) >> 2) & 0x7ffff;
+                self.words[*site] = 0x1000_0000 | (immlo << 29) | (immhi << 5); // ADR X0, #delta
+                self.words[*site + 1] = 0xd503_201f; // NOP
+            } else {
+                let (adrp, add) = checked_enc_adrp_add(0, base_off, *site, tgt)?;
+                self.words[*site] = adrp;
+                self.words[*site + 1] = add;
+            }
         }
+        Ok(())
+    }
+
+    fn emit_obj_entry_stub(&mut self, main_kind: ValKind, is_unit: bool) {
+        // C entry `_main(int argc, char** argv)`:
+        //   STP X29, X30, [SP, #-16]!; MOV X29, SP
+        //   BL _axiom_io_set_args
+        //   BL main
+        //   BL _axiom_print_ret_{u64,i64,f64} (unless unit)
+        //   MOV W0, #0; LDP X29, X30, [SP], #16; RET
+        self.emit(0xa9bf_7bfd);
+        self.emit(0x9100_03fd);
+        let io_site = self.emit(0x9400_0000);
+        self.obj_ext_calls
+            .push((io_site, "_axiom_io_set_args".into()));
+        let main_site = self.emit(0);
+        self.call_patches.push((main_site, "main".into()));
+        if !is_unit {
+            let helper = match main_kind {
+                ValKind::Signed => "_axiom_print_ret_i64",
+                ValKind::Float => {
+                    self.emit(enc_fmov_d_from_x(0, 0));
+                    "_axiom_print_ret_f64"
+                }
+                _ => "_axiom_print_ret_u64",
+            };
+            let pr_site = self.emit(0x9400_0000);
+            self.obj_ext_calls.push((pr_site, helper.into()));
+        }
+        self.emit(0x5280_0000); // MOV W0, #0
+        self.emit(0xa8c1_7bfd); // LDP X29, X30, [SP], #16
+        self.emit(0xd65f_03c0); // RET
+    }
+
+    pub(super) fn emit_ext_rt_call(&mut self, sym: &str) -> Result<(), String> {
+        if self.obj_mode {
+            let site = self.emit(0x9400_0000); // BL #0 (ARM64_RELOC_BRANCH26)
+            self.obj_ext_calls.push((site, format!("_{sym}")));
+            return Ok(());
+        }
+        let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(sym)
+            .ok_or_else(|| format!("missing ARM64 JIT runtime symbol `{sym}`"))?;
+        let rt_site = self.words.len();
+        for w in full_ssa::encode_imm64_fixed4(16, addr) {
+            self.emit(w);
+        }
+        self.jit_rt_patches.push((rt_site, sym.to_string()));
+        self.emit(0xd63f_0200); // BLR X16
         Ok(())
     }
 }
@@ -1393,6 +1490,74 @@ pub fn compile_to_arm64_fast(
         insn_count: emitter.words.len(),
         macho_bytes: macho.len(),
         compile_us,
+        opt_stats,
+        memo_fn_count: emitter.memo_fn_count,
+        inlined_calls,
+        fn_cache_hits: emitter.fn_cache_hits,
+        simd_loops_vectorized: emitter.simd_loops_vectorized,
+        regalloc_reused_regs: emitter.regalloc_reused_regs,
+        stack_spills_avoided: emitter.stack_spills_avoided,
+        ssa_direct_fns: emitter.ssa_direct_fns,
+        ssa_loops_unrolled: emitter.ssa_loops_unrolled,
+        ssa_spills_used: emitter.ssa_spills_used,
+        ssa_f64_ops: emitter.ssa_f64_ops,
+        fn_pc_ranges,
+    })
+}
+
+/// Compile ANY full-runtime Axiom module (`Vec`, `Map`, `SoA`, `spawn`, `Time`, `Http`, `Json`)
+/// directly to a relocatable ARM64 Mach-O `.o` (ZERO LLVM!) and link against cached `libaxiom_rt.a`.
+pub fn compile_to_arm64_fast_linked(
+    module: &Module,
+    proven_fns: &BTreeSet<String>,
+    out_bin: &Path,
+) -> Result<Arm64FastBuildResult, String> {
+    let t0 = Instant::now();
+    let mut m = module.clone();
+    let _mono_stats = specialize_module(&mut m);
+    crate::stdlib::prune_unused_stdlib_fns(&mut m);
+    let mut opt_stats = optimize_module_for_codegen(&mut m);
+    let inlined_calls = opt_stats.ssa_fns_inlined;
+
+    let mut emitter = Arm64Emitter::new(&m)?;
+    emitter.obj_mode = true;
+    emitter.proven_fns = proven_fns.clone();
+
+    let main_fn = m
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Item::Fn(f) if f.name == "main" => Some(f),
+            _ => None,
+        })
+        .ok_or_else(|| "`--fast` backend requires a `fn main()` entry point".to_string())?;
+    let main_kind = ValKind::from_type(&main_fn.ret_ty);
+    let is_unit = main_fn.ret_ty == TypeExpr::Unit;
+
+    emitter.emit_obj_entry_stub(main_kind, is_unit);
+    emitter.emit_functions(&m)?;
+    if emitter.memo_fn_count > 0 {
+        return Err("`@memo` in `--fast` linked mode requires default LLVM build".into());
+    }
+    emitter.finalize_code()?;
+    opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
+
+    let obj = crate::backend::native_obj::emit_arm64_macho_object(
+        &emitter.words,
+        "_main",
+        &emitter.obj_ext_calls,
+    );
+    crate::backend::native_obj::link_native_object_with_runtime(&obj, out_bin)?;
+    let bin_len = fs::metadata(out_bin)
+        .map(|md| md.len() as usize)
+        .unwrap_or(obj.len());
+    let fn_pc_ranges = compute_arm64_macho_pc_ranges(&emitter.fn_offsets, emitter.words.len());
+
+    Ok(Arm64FastBuildResult {
+        bin_path: out_bin.to_path_buf(),
+        insn_count: emitter.words.len(),
+        macho_bytes: bin_len,
+        compile_us: t0.elapsed().as_micros(),
         opt_stats,
         memo_fn_count: emitter.memo_fn_count,
         inlined_calls,

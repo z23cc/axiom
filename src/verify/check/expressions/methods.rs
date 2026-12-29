@@ -180,7 +180,7 @@ impl Checker {
                 for a in args {
                     self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                 }
-                if method == "new_str" {
+                if matches!(method.as_str(), "new_str" | "with_capacity_str") {
                     TypeExpr::Named("Map<str,u64>".into())
                 } else if let Some(TypeExpr::Named(n)) = expected {
                     if n.starts_with("Map<") || n == "StrMap" {
@@ -315,7 +315,8 @@ impl Checker {
                                 in_contract,
                             );
                         }
-                        if matches!(method.as_str(), "set" | "remove") && !vinfo.mutable {
+                        if matches!(method.as_str(), "set" | "remove" | "reserve") && !vinfo.mutable
+                        {
                             self.error(
                                 "IMMUTABLE_MUTATION",
                                 &f.name,
@@ -500,6 +501,17 @@ impl Checker {
                                         );
                                     }
                                 }
+                            } else if method == "reserve" {
+                                for a in args {
+                                    self.check_expr(
+                                        &a.expr,
+                                        f,
+                                        active_tier,
+                                        env,
+                                        Some(&TypeExpr::U64),
+                                        in_contract,
+                                    );
+                                }
                             } else {
                                 for a in args {
                                     self.check_expr(
@@ -512,7 +524,9 @@ impl Checker {
                                     );
                                 }
                             }
-                            if matches!(method.as_str(), "set" | "remove") && !vinfo.mutable {
+                            if matches!(method.as_str(), "set" | "remove" | "reserve")
+                                && !vinfo.mutable
+                            {
                                 self.error(
                                     "IMMUTABLE_MUTATION",
                                     &f.name,
@@ -984,7 +998,10 @@ impl Checker {
                     } else {
                         TypeExpr::Named(other.to_string())
                     }
-                } else if other.starts_with("Map<") && other.ends_with('>') && method == "new" {
+                } else if other.starts_with("Map<")
+                    && other.ends_with('>')
+                    && matches!(method.as_str(), "new" | "with_capacity")
+                {
                     for a in args {
                         self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                     }
@@ -1088,7 +1105,7 @@ impl Checker {
                 for a in args {
                     self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                 }
-                if matches!(method.as_str(), "set" | "remove") && !root_mut {
+                if matches!(method.as_str(), "set" | "remove" | "reserve") && !root_mut {
                     self.error(
                         "IMMUTABLE_MUTATION",
                         &f.name,

@@ -235,6 +235,32 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let ctx = self.lower_expr(&args[1].expr, env)?;
                 return Ok(self.emit_rt("axiom_spawn_task", &[faddr, ctx], TypeExpr::Unit, span));
             }
+            ("Task", "spawn_inline") => {
+                let Some(Expr::Var(wname, _)) = args.first().map(|a| &a.expr) else {
+                    return Err("ssa lower: Task.spawn_inline expects worker fn name".into());
+                };
+                let faddr = self.emit_ty(
+                    TypeExpr::Named("HttpHandler".into()),
+                    SsaOp::FnAddr(wname.clone()),
+                    span,
+                );
+                let mut call_args = Vec::with_capacity(5);
+                call_args.push(faddr);
+                for a in args.iter().skip(1).take(4) {
+                    let v = self.lower_expr(&a.expr, env)?;
+                    let boxed = self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(v), span);
+                    call_args.push(boxed);
+                }
+                while call_args.len() < 5 {
+                    call_args.push(self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(0), span));
+                }
+                return Ok(self.emit_rt(
+                    "axiom_spawn_task_inline",
+                    &call_args,
+                    TypeExpr::Unit,
+                    span,
+                ));
+            }
             ("Task", "join_all") => {
                 return Ok(self.emit_rt("axiom_spawn_wait_all", &[], TypeExpr::Unit, span));
             }
@@ -503,12 +529,30 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Map", "new") => {
                 Some(self.emit_rt("axiom_map_new", &[], TypeExpr::Named("Map".into()), span))
             }
+            ("Map", "with_capacity") => {
+                let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_map_with_capacity",
+                    &[cap],
+                    TypeExpr::Named("Map".into()),
+                    span,
+                ))
+            }
             ("Map", "new_str") | ("StrMap", "new") => Some(self.emit_rt(
                 "axiom_smap_new",
                 &[],
                 TypeExpr::Named("Map<str,u64>".into()),
                 span,
             )),
+            ("Map", "with_capacity_str") | ("StrMap", "with_capacity") => {
+                let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_smap_with_capacity",
+                    &[cap],
+                    TypeExpr::Named("Map<str,u64>".into()),
+                    span,
+                ))
+            }
             ("Channel", "new") => Some(self.emit_rt(
                 "axiom_chan_new",
                 &[],
@@ -525,6 +569,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     "axiom_map_new"
                 };
                 Some(self.emit_rt(sym, &[], TypeExpr::Named(r.to_string()), span))
+            }
+            (r, "with_capacity") if r.starts_with("Map<") && r.ends_with('>') => {
+                let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                let sym = if r.starts_with("Map<str,") {
+                    "axiom_smap_with_capacity"
+                } else {
+                    "axiom_map_with_capacity"
+                };
+                Some(self.emit_rt(sym, &[cap], TypeExpr::Named(r.to_string()), span))
             }
             ("Ctx", "alloc") => Some(self.emit_rt(
                 "axiom_ctx_alloc",
@@ -934,6 +987,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         "remove" => {
                             Ok(self.emit_rt_bool_i8("axiom_map_remove", &[h, eval_args[0]], span))
                         }
+                        "reserve" => {
+                            let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            Ok(self.emit_rt("axiom_map_reserve", &[h, cap], TypeExpr::Unit, span))
+                        }
                         _ => Err(format!("ssa lower: unknown Map method '{method}'")),
                     };
                 }
@@ -1106,6 +1163,15 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             "axiom_map_len"
                         };
                         Ok(self.emit_rt(sym, &[h], TypeExpr::U64, span))
+                    }
+                    "reserve" => {
+                        let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                        let sym = if is_str_key {
+                            "axiom_smap_reserve"
+                        } else {
+                            "axiom_map_reserve"
+                        };
+                        Ok(self.emit_rt(sym, &[h, cap], TypeExpr::Unit, span))
                     }
                     _ => Err(format!("ssa lower: unknown Map method '{method}'")),
                 };

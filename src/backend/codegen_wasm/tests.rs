@@ -19,16 +19,30 @@ fn signed_leb_preserves_values_at_the_sign_bit_boundary() {
 fn division_opcode_follows_parameter_signedness() {
     for (ty, opcode) in [("i64", 0x7f), ("u64", 0x80)] {
         let module = parse_module(&format!(
-            "module arithmetic fn half(x: {ty}) -> {ty} {{ x / 2 }}"
+            "module arithmetic fn third(x: {ty}) -> {ty} {{ x / 3 }}"
         ))
         .unwrap();
         let wasm = emit_wasm_module(&module, &BTreeMap::new()).unwrap();
-        // local.get 0, i64.const 2, i64.div_s or i64.div_u, end
+        // local.get 0, i64.const 3, i64.div_s or i64.div_u, end
         assert!(
-            wasm.bytes.ends_with(&[0x20, 0, 0x42, 2, opcode, 0x0b]),
+            wasm.bytes.ends_with(&[0x20, 0, 0x42, 3, opcode, 0x0b]),
             "{ty}"
         );
     }
+    // Power-of-two unsigned division is strength-reduced by SSA VRP to `i64.shr_u` (0x88),
+    // while signed division keeps `i64.div_s` (0x7f) to preserve truncation toward zero.
+    let u_half = emit_wasm_module(
+        &parse_module("module a fn half(x: u64) -> u64 { x / 2 }").unwrap(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(u_half.bytes.ends_with(&[0x20, 0, 0x42, 1, 0x88, 0x0b]));
+    let i_half = emit_wasm_module(
+        &parse_module("module a fn half(x: i64) -> i64 { x / 2 }").unwrap(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(i_half.bytes.ends_with(&[0x20, 0, 0x42, 2, 0x7f, 0x0b]));
 }
 
 #[test]

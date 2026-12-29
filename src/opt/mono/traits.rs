@@ -137,7 +137,7 @@ fn infer_named_ty(
         Expr::MethodCall {
             receiver, method, ..
         } => {
-            if method == "new"
+            if matches!(method.as_str(), "new" | "with_capacity")
                 && (receiver.starts_with("Channel<")
                     || receiver.starts_with("Map<")
                     || receiver.starts_with("Vec<")

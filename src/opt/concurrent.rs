@@ -888,19 +888,22 @@ fn outline_spawns_in_block(
                     });
                     slot_idx += 1;
                 }
-                w_stmts.push(Stmt::ExprStmt {
-                    expr: Expr::MethodCall {
-                        receiver: "Ctx".into(),
-                        method: "free".into(),
-                        args: vec![CallArg {
-                            mode: ParamMode::Read,
-                            expr: Expr::Var("__ctx".into(), sp),
+                let inline_eligible = total_words <= 4;
+                if !inline_eligible {
+                    w_stmts.push(Stmt::ExprStmt {
+                        expr: Expr::MethodCall {
+                            receiver: "Ctx".into(),
+                            method: "free".into(),
+                            args: vec![CallArg {
+                                mode: ParamMode::Read,
+                                expr: Expr::Var("__ctx".into(), sp),
+                                span: sp,
+                            }],
                             span: sp,
-                        }],
+                        },
                         span: sp,
-                    },
-                    span: sp,
-                });
+                    });
+                }
                 w_stmts.extend(body.stmts.clone());
                 if let Some(t) = &body.tail {
                     w_stmts.push(Stmt::ExprStmt {
@@ -939,80 +942,152 @@ fn outline_spawns_in_block(
                     span: sp,
                 });
 
-                // Emit parent-side context pack & `Task.spawn(wname, ctx)`!
-                out.push(Stmt::Let {
-                    mutable: false,
-                    name: ctx_var.clone(),
-                    ty: Some(TypeExpr::Named("Ctx".into())),
-                    value: Expr::MethodCall {
-                        receiver: "Ctx".into(),
-                        method: "alloc".into(),
-                        args: vec![CallArg {
-                            mode: ParamMode::Read,
-                            expr: Expr::IntLit(total_words.max(1) as i128, sp),
-                            span: sp,
-                        }],
+                if inline_eligible {
+                    // Wave 10 zero-malloc fast path: pass up to 4 capture words inline inside
+                    // `AxWsTask.inline_ctx[4]` via `Task.spawn_inline(wname, w0, w1, w2, w3)` —
+                    // zero `Ctx.alloc` / `calloc` and zero `Ctx.free`!
+                    let mut inline_args = Vec::with_capacity(5);
+                    inline_args.push(CallArg {
+                        mode: ParamMode::Read,
+                        expr: Expr::Var(wname, sp),
                         span: sp,
-                    },
-                    span: sp,
-                });
-                let mut p_idx = 0usize;
-                for (vn, ty) in &captured {
-                    if let TypeExpr::Named(sn) = ty {
-                        if let Some(flds) = struct_defs.get(sn) {
-                            for (fname, _) in flds {
-                                out.push(Stmt::ExprStmt {
-                                    expr: Expr::MethodCall {
-                                        receiver: "Ctx".into(),
-                                        method: "set".into(),
-                                        args: vec![
-                                            CallArg {
-                                                mode: ParamMode::Read,
-                                                expr: Expr::Var(ctx_var.clone(), sp),
-                                                span: sp,
-                                            },
-                                            CallArg {
-                                                mode: ParamMode::Read,
-                                                expr: Expr::IntLit(p_idx as i128, sp),
-                                                span: sp,
-                                            },
-                                            CallArg {
-                                                mode: ParamMode::Read,
-                                                expr: Expr::FieldAccess {
-                                                    expr: Box::new(Expr::Var(vn.clone(), sp)),
-                                                    field: fname.clone(),
-                                                    span: sp,
-                                                },
-                                                span: sp,
-                                            },
-                                        ],
+                    });
+                    for (vn, ty) in &captured {
+                        if let TypeExpr::Named(sn) = ty {
+                            if let Some(flds) = struct_defs.get(sn) {
+                                for (fname, _) in flds {
+                                    inline_args.push(CallArg {
+                                        mode: ParamMode::Read,
+                                        expr: Expr::FieldAccess {
+                                            expr: Box::new(Expr::Var(vn.clone(), sp)),
+                                            field: fname.clone(),
+                                            span: sp,
+                                        },
                                         span: sp,
-                                    },
-                                    span: sp,
-                                });
-                                p_idx += 1;
+                                    });
+                                }
+                                continue;
                             }
-                            continue;
                         }
+                        inline_args.push(CallArg {
+                            mode: ParamMode::Read,
+                            expr: Expr::Var(vn.clone(), sp),
+                            span: sp,
+                        });
+                    }
+                    while inline_args.len() < 5 {
+                        inline_args.push(CallArg {
+                            mode: ParamMode::Read,
+                            expr: Expr::IntLit(0, sp),
+                            span: sp,
+                        });
                     }
                     out.push(Stmt::ExprStmt {
                         expr: Expr::MethodCall {
+                            receiver: "Task".into(),
+                            method: "spawn_inline".into(),
+                            args: inline_args,
+                            span: sp,
+                        },
+                        span: sp,
+                    });
+                } else {
+                    // Emit parent-side heap context pack & `Task.spawn(wname, ctx)` (> 4 words).
+                    out.push(Stmt::Let {
+                        mutable: false,
+                        name: ctx_var.clone(),
+                        ty: Some(TypeExpr::Named("Ctx".into())),
+                        value: Expr::MethodCall {
                             receiver: "Ctx".into(),
-                            method: "set".into(),
+                            method: "alloc".into(),
+                            args: vec![CallArg {
+                                mode: ParamMode::Read,
+                                expr: Expr::IntLit(total_words.max(1) as i128, sp),
+                                span: sp,
+                            }],
+                            span: sp,
+                        },
+                        span: sp,
+                    });
+                    let mut p_idx = 0usize;
+                    for (vn, ty) in &captured {
+                        if let TypeExpr::Named(sn) = ty {
+                            if let Some(flds) = struct_defs.get(sn) {
+                                for (fname, _) in flds {
+                                    out.push(Stmt::ExprStmt {
+                                        expr: Expr::MethodCall {
+                                            receiver: "Ctx".into(),
+                                            method: "set".into(),
+                                            args: vec![
+                                                CallArg {
+                                                    mode: ParamMode::Read,
+                                                    expr: Expr::Var(ctx_var.clone(), sp),
+                                                    span: sp,
+                                                },
+                                                CallArg {
+                                                    mode: ParamMode::Read,
+                                                    expr: Expr::IntLit(p_idx as i128, sp),
+                                                    span: sp,
+                                                },
+                                                CallArg {
+                                                    mode: ParamMode::Read,
+                                                    expr: Expr::FieldAccess {
+                                                        expr: Box::new(Expr::Var(vn.clone(), sp)),
+                                                        field: fname.clone(),
+                                                        span: sp,
+                                                    },
+                                                    span: sp,
+                                                },
+                                            ],
+                                            span: sp,
+                                        },
+                                        span: sp,
+                                    });
+                                    p_idx += 1;
+                                }
+                                continue;
+                            }
+                        }
+                        out.push(Stmt::ExprStmt {
+                            expr: Expr::MethodCall {
+                                receiver: "Ctx".into(),
+                                method: "set".into(),
+                                args: vec![
+                                    CallArg {
+                                        mode: ParamMode::Read,
+                                        expr: Expr::Var(ctx_var.clone(), sp),
+                                        span: sp,
+                                    },
+                                    CallArg {
+                                        mode: ParamMode::Read,
+                                        expr: Expr::IntLit(p_idx as i128, sp),
+                                        span: sp,
+                                    },
+                                    CallArg {
+                                        mode: ParamMode::Read,
+                                        expr: Expr::Var(vn.clone(), sp),
+                                        span: sp,
+                                    },
+                                ],
+                                span: sp,
+                            },
+                            span: sp,
+                        });
+                        p_idx += 1;
+                    }
+                    out.push(Stmt::ExprStmt {
+                        expr: Expr::MethodCall {
+                            receiver: "Task".into(),
+                            method: "spawn".into(),
                             args: vec![
                                 CallArg {
                                     mode: ParamMode::Read,
-                                    expr: Expr::Var(ctx_var.clone(), sp),
+                                    expr: Expr::Var(wname, sp),
                                     span: sp,
                                 },
                                 CallArg {
                                     mode: ParamMode::Read,
-                                    expr: Expr::IntLit(p_idx as i128, sp),
-                                    span: sp,
-                                },
-                                CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: Expr::Var(vn.clone(), sp),
+                                    expr: Expr::Var(ctx_var, sp),
                                     span: sp,
                                 },
                             ],
@@ -1020,28 +1095,7 @@ fn outline_spawns_in_block(
                         },
                         span: sp,
                     });
-                    p_idx += 1;
                 }
-                out.push(Stmt::ExprStmt {
-                    expr: Expr::MethodCall {
-                        receiver: "Task".into(),
-                        method: "spawn".into(),
-                        args: vec![
-                            CallArg {
-                                mode: ParamMode::Read,
-                                expr: Expr::Var(wname, sp),
-                                span: sp,
-                            },
-                            CallArg {
-                                mode: ParamMode::Read,
-                                expr: Expr::Var(ctx_var, sp),
-                                span: sp,
-                            },
-                        ],
-                        span: sp,
-                    },
-                    span: sp,
-                });
             }
             _ => out.push(stmt),
         }

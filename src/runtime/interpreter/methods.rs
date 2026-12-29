@@ -952,12 +952,17 @@ impl<'a> Interpreter<'a> {
                 self.world.maps.push(BTreeMap::new());
                 Ok(Value::MapHandle(id))
             }
-            ("Map", "new_str") | ("StrMap", "new") => {
+            ("Map", "with_capacity") => {
+                let id = self.world.maps.len();
+                self.world.maps.push(BTreeMap::new());
+                Ok(Value::MapHandle(id))
+            }
+            ("Map", "new_str" | "with_capacity_str") | ("StrMap", "new" | "with_capacity") => {
                 let id = self.world.smaps.len();
                 self.world.smaps.push(BTreeMap::new());
                 Ok(Value::StrMapHandle(id))
             }
-            (recv, "new") if recv.starts_with("Map<") && recv.ends_with('>') => {
+            (recv, "new" | "with_capacity") if recv.starts_with("Map<") && recv.ends_with('>') => {
                 let map = if recv.starts_with("Map<str,") {
                     let id = self.world.smaps.len();
                     self.world.smaps.push(BTreeMap::new());
@@ -1108,6 +1113,7 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Bool(map.contains_key(&k)))
                         }
                         "len" => Ok(Value::U64(map.len() as u64)),
+                        "reserve" => Ok(Value::Unit),
                         "remove" => {
                             let k = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
                             Ok(Value::Bool(map.remove(&k).is_some()))
@@ -1411,6 +1417,7 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Bool(map.remove(k).is_some()))
                         }
                         "len" => Ok(Value::U64(map.len() as u64)),
+                        "reserve" => Ok(Value::Unit),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Map<str,V> method '{}'",
                             method

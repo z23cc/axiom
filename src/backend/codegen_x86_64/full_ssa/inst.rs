@@ -959,16 +959,42 @@ impl X86Emitter {
                         self.emit(&[0x48, 0x89, 0x84, 0x24]); // MOV [RSP + ci*8], RAX
                         self.emit_i32((ci * 8) as i32);
                     }
-                    self.emit(&[0x48, 0x89, 0xe2]); // MOV RDX, RSP
-                } else {
-                    self.emit(&[0x31, 0xd2]); // XOR EDX, EDX
                 }
-                self.emit_load_val_word_argreg(layout, *start, 0, 0); // RDI = start
-                self.emit_load_val_word_argreg(layout, *end, 0, 1); // RSI = end
-                self.emit(&[0xe8]);
-                let p = self.code.len();
-                self.emit_i32(0);
-                self.call_patches.push((p, worker.clone()));
+                if self.jit_mode {
+                    let (pf_addr, _) =
+                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_ws_parallel_for")
+                            .ok_or_else(|| {
+                                "missing x86_64 JIT symbol `axiom_ws_parallel_for`".to_string()
+                            })?;
+                    self.cur_fn_used_abs_addr = true;
+                    // SysV AMD64: RDI=start, RSI=end, RDX=worker_fn, RCX=ctx
+                    self.emit_load_val_word_argreg(layout, *start, 0, 0); // RDI
+                    self.emit_load_val_word_argreg(layout, *end, 0, 1); // RSI
+                    self.emit(&[0x48, 0x8d, 0x15]); // LEA RDX, [RIP + rel32]
+                    let rel_pos = self.code.len();
+                    self.emit_i32(0);
+                    self.fn_addr_patches.push((rel_pos, worker.clone()));
+                    if cap_bytes > 0 {
+                        self.emit(&[0x48, 0x89, 0xe1]); // MOV RCX, RSP
+                    } else {
+                        self.emit(&[0x31, 0xc9]); // XOR ECX, ECX
+                    }
+                    self.emit(&[0x49, 0xbb]); // MOV R11, imm64
+                    self.emit_u64(pf_addr);
+                    self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+                } else {
+                    if cap_bytes > 0 {
+                        self.emit(&[0x48, 0x89, 0xe2]); // MOV RDX, RSP
+                    } else {
+                        self.emit(&[0x31, 0xd2]); // XOR EDX, EDX
+                    }
+                    self.emit_load_val_word_argreg(layout, *start, 0, 0); // RDI = start
+                    self.emit_load_val_word_argreg(layout, *end, 0, 1); // RSI = end
+                    self.emit(&[0xe8]);
+                    let p = self.code.len();
+                    self.emit_i32(0);
+                    self.call_patches.push((p, worker.clone()));
+                }
                 if cap_bytes > 0 {
                     self.emit(&[0x48, 0x81, 0xc4]);
                     self.emit_u32(cap_bytes as u32);
@@ -1023,6 +1049,33 @@ impl X86Emitter {
                     self.emit(&[0x31, 0xf6]); // XOR ESI, ESI
                     self.emit(&[0x49, 0xbb]);
                     self.emit_u64(spawn_addr);
+                    self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+                } else if captures.len() <= 4 {
+                    // Zero-malloc inline 4-word capture: axiom_spawn_task_inline(RDI=worker, RSI=w0, RDX=w1, RCX=w2, R8=w3)
+                    let (inline_addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(
+                        "axiom_spawn_task_inline",
+                    )
+                    .ok_or_else(|| {
+                        "missing x86_64 JIT symbol `axiom_spawn_task_inline`".to_string()
+                    })?;
+                    for i in 0..4 {
+                        if let Some(&cv) = captures.get(i) {
+                            self.emit_load_val_word_argreg(layout, cv, 0, i + 1);
+                        } else {
+                            match i + 1 {
+                                1 => self.emit(&[0x31, 0xf6]),       // XOR ESI, ESI
+                                2 => self.emit(&[0x31, 0xd2]),       // XOR EDX, EDX
+                                3 => self.emit(&[0x31, 0xc9]),       // XOR ECX, ECX
+                                _ => self.emit(&[0x45, 0x31, 0xc0]), // XOR R8D, R8D
+                            }
+                        }
+                    }
+                    self.emit(&[0x48, 0x8d, 0x3d]); // LEA RDI, [RIP + rel32]
+                    let rel_pos = self.code.len();
+                    self.emit_i32(0);
+                    self.fn_addr_patches.push((rel_pos, worker.clone()));
+                    self.emit(&[0x49, 0xbb]);
+                    self.emit_u64(inline_addr);
                     self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
                 } else {
                     let (malloc_addr, _) =

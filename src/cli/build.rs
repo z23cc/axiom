@@ -248,7 +248,24 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     .unwrap_or_else(|| PathBuf::from(format!("./{}", ws.merged.name)));
                 let run_after = args.iter().any(|a| a == "--run");
                 let embed_debug = args.iter().any(|a| a == "--debug");
-                match compile_to_arm64_fast(&ws.merged, &out_bin) {
+                let proven_fns: BTreeSet<String> = report
+                    .tier1
+                    .iter()
+                    .filter(|v| v.status == VerifyStatus::Proven)
+                    .map(|v| v.fn_name.clone())
+                    .collect();
+                let (built_res, used_obj_link) = match compile_to_arm64_fast(&ws.merged, &out_bin) {
+                    Ok(res) => (Ok(res), false),
+                    Err(_) => (
+                        crate::backend::codegen_arm64::compile_to_arm64_fast_linked(
+                            &ws.merged,
+                            &proven_fns,
+                            &out_bin,
+                        ),
+                        true,
+                    ),
+                };
+                match built_res {
                     Ok(res) => {
                         if embed_debug {
                             let dmap = crate::ai::debug_map::build_debug_map_with_pcs(
@@ -262,11 +279,19 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                                 &dmap,
                             );
                         }
-                        println!(
-                            "⚡ Built Direct ARM64 Mach-O `{}` in {:.3} ms (ZERO LLVM/clang/ld/codesign!)",
-                            res.bin_path.display(),
-                            res.compile_us as f64 / 1000.0
-                        );
+                        if used_obj_link {
+                            println!(
+                                "⚡ Built Direct ARM64 Mach-O `.o` + libaxiom_rt `{}` in {:.3} ms (ZERO LLVM!)",
+                                res.bin_path.display(),
+                                res.compile_us as f64 / 1000.0
+                            );
+                        } else {
+                            println!(
+                                "⚡ Built Direct ARM64 Mach-O `{}` in {:.3} ms (ZERO LLVM/clang/ld/codesign!)",
+                                res.bin_path.display(),
+                                res.compile_us as f64 / 1000.0
+                            );
+                        }
                         println!(
                             "  Instructions: {} | Mach-O: {} bytes | Z3 O(1) loops: {} | O(log n) fast-pow: {} | auto-@memo: {} | inlined: {} | NEON SIMD loops: {} | fn-cache hits: {}",
                             res.insn_count,
