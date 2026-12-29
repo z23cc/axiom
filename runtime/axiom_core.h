@@ -67,6 +67,8 @@ void ax_arena_return(void* arena);
 // Room for a string of `len` characters: the terminator is added here, never by the caller.
 char* ax_alloc_str_buf(size_t len);
 char* ax_strdup(const char* s);
+// The strings in this memory are released or rewritten: their length is not known any more.
+void ax_str_len_forget(const void* from, size_t bytes);
 AxMemScope* ax_cur_mem_scope(void);
 void ax_mem_track_alloc(void);
 void ax_mem_track_free(void);

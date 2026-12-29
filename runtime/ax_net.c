@@ -288,6 +288,14 @@ static void ax_render_route_body(
     out_buf[oi] = '\0';
 }
 
+// Both strings are on the stack, where the next request on this thread has its own.
+static const char* ax_http_call(AxHttpHandlerFn handler, const char* param, const char* body) {
+    const char* reply = handler(param, body);
+    ax_str_len_forget(param, strlen(param) + 1);
+    ax_str_len_forget(body, strlen(body) + 1);
+    return reply ? reply : "";
+}
+
 typedef struct {
     int cfd;
     AxHttpRouter* router;
@@ -332,9 +340,7 @@ static void* ax_http_router_worker(void* raw) {
         if (router->methods[i][0] != '\0' && strcmp(router->methods[i], req_method) != 0) continue;
         if (ax_match_route_params(router->paths[i], req_path, pkeys, pvals, &pcnt)) {
             if (router->handlers[i] != NULL) {
-                const char* p0 = pcnt > 0 ? pvals[0] : "";
-                const char* dyn = router->handlers[i](p0, req_body);
-                body = dyn ? dyn : "";
+                body = ax_http_call(router->handlers[i], pcnt > 0 ? pvals[0] : "", req_body);
             } else {
                 ax_render_route_body(router->bodies[i], pkeys, pvals, pcnt, req_body, rendered, sizeof(rendered));
                 body = rendered;
@@ -516,9 +522,7 @@ static void ax_http_dispatch_buffer(AxHttpRouter* router, int cfd, const char* r
         if (router->methods[i][0] != '\0' && strcmp(router->methods[i], req_method) != 0) continue;
         if (ax_match_route_params(router->paths[i], req_path, pkeys, pvals, &pcnt)) {
             if (router->handlers[i] != NULL) {
-                const char* p0 = pcnt > 0 ? pvals[0] : "";
-                const char* dyn = router->handlers[i](p0, req_body);
-                body = dyn ? dyn : "";
+                body = ax_http_call(router->handlers[i], pcnt > 0 ? pvals[0] : "", req_body);
             } else {
                 ax_render_route_body(router->bodies[i], pkeys, pvals, pcnt, req_body, rendered, sizeof(rendered));
                 body = rendered;

@@ -1,0 +1,284 @@
+//! A string has its own length and characters, also at an address where another string was before.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+use engines::{runs, ENGINES};
+
+const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
+const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefgh";
+
+fn gives(source: &str, value: &str) {
+    let source = format!("module m\n{source}");
+    runs(&source, ENGINES, value);
+    runs(&source, &[LLVM], value);
+}
+
+/// For programs with more steps than the interpreter allows.
+fn gives_compiled(source: &str, value: &str) {
+    runs(source, &ENGINES[1..], value);
+    runs(source, &[LLVM], value);
+}
+
+#[test]
+fn a_string_where_an_arena_was_has_its_own_length() {
+    // The lengths are the digits of a number to base 3: 10 of one digit, 2 of two.
+    gives(
+        r#"fn main() -> u64 {
+             let mut n = 0;
+             for i in 0..12 { arena { let t = f"{i}"; n = n * 3 + Str.len(t); } }
+             n
+           }"#,
+        "265724",
+    );
+    gives(
+        r#"fn main() -> u64 {
+             let mut n = 0;
+             for i in 0..12 { arena {
+               let mut sb = StrBuf.new();
+               for _j in 0..i { sb.push_str("ab"); }
+               let t = sb.as_str();
+               n = n + Str.len(t) * 1000 + Str.byte_at(t, 2);
+             } }
+             n
+           }"#,
+        "132970",
+    );
+}
+
+#[test]
+fn a_buffer_that_changes_has_the_length_of_its_text() {
+    gives(
+        r#"fn main() -> u64 {
+             let mut sb = StrBuf.new();
+             let mut sum = 0;
+             for _i in 0..10 { sb.push_str("ab"); sum = sum + Str.len(sb.as_str()); }
+             for _i in 0..10 { sb.push_byte(97); sum = sum + Str.len(sb.as_str()); }
+             for _i in 0..10 { sb.push_u64(123); sum = sum + Str.len(sb.as_str()); }
+             sum
+           }"#,
+        "830",
+    );
+    gives(
+        r#"fn main() -> u64 {
+             let mut sb = StrBuf.new();
+             sb.push_str("abcdefghij");
+             let mut sum = 0;
+             for _i in 0..10 {
+               let s = sb.as_str();
+               sum = sum + Str.len(s) + Str.byte_at(s, 9);
+               sb.clear();
+               sb.push_str("xy");
+             }
+             sum
+           }"#,
+        "134",
+    );
+}
+
+#[test]
+fn a_string_where_a_buffer_was_has_its_own_length() {
+    // The buffer grows out of its first memory, which is as large as that of the string.
+    gives(
+        &format!(
+            r#"fn main() -> u64 {{
+                 let mut sum = 0;
+                 for i in 0..20 {{
+                   let mut sb = StrBuf.new();
+                   sb.push_str("abc");
+                   sum = sum + Str.len(sb.as_str());
+                   for _j in 0..100 {{ sb.push_str("0123456789"); }}
+                   let t = Str.slice("{LETTERS}", 0, 50 + i % 9);
+                   sum = sum + Str.len(t);
+                 }}
+                 sum
+               }}"#
+        ),
+        "1133",
+    );
+    // The buffer of one call of `held` gets the memory of the call before.
+    let held = "fn held(text: str) -> u64 {
+        let mut sb = StrBuf.new();
+        sb.push_str(text);
+        let n = Str.len(sb.as_str());
+        n
+    }";
+    gives(
+        &format!(
+            r#"{held}
+               fn main() -> u64 {{
+                 let mut sum = 0;
+                 for i in 0..20 {{
+                   let t = Str.slice("{LETTERS}", 0, 50 + i % 9);
+                   sum = sum + Str.len(t) + held("abc") + held(t);
+                 }}
+                 sum
+               }}"#
+        ),
+        "2206",
+    );
+    // These calls are compiled inline. Their buffers are on the heap, and not in an arena.
+    gives(
+        &format!(
+            r#"{held}
+               fn main() -> u64 {{ let a = held("{LETTERS}"); let b = held("abcd"); a * 100 + b }}"#
+        ),
+        "6004",
+    );
+}
+
+#[test]
+fn a_task_measures_the_string_that_it_gets() {
+    // Each task has a buffer of its own.
+    gives(
+        r#"fn size(i: u64) -> u64 {
+             let mut sb = StrBuf.new();
+             for _j in 0..(i % 13) { sb.push_str("ab"); }
+             Str.len(sb.as_str())
+           }
+           fn main() -> u64 {
+             let q = Channel<u64>.new();
+             for i in 0..200 { spawn { q.send(size(i)); } }
+             Task.join_all();
+             let mut sum = 0;
+             for _i in 0..200 { sum = sum + q.recv(); }
+             sum
+           }"#,
+        "2360",
+    );
+    // New tasks get the text of the same buffer, on threads that measured it before.
+    gives(
+        r#"fn main() -> u64 {
+             let q = Channel<u64>.new();
+             let mut sb = StrBuf.new();
+             let mut sum = 0;
+             for i in 0..50 {
+               sb.clear();
+               for _j in 0..(i % 13) { sb.push_str("xy"); }
+               let t = sb.as_str();
+               spawn { q.send(Str.len(t)); }
+               Task.join_all();
+               sum = sum + q.recv();
+             }
+             sum
+           }"#,
+        "578",
+    );
+    // One task gets it again and again.
+    gives(
+        r#"fn main() -> u64 {
+             let q = Channel<str>.new();
+             let r = Channel<u64>.new();
+             spawn { for _i in 0..9 { let t = q.recv(); r.send(Str.len(t)); } }
+             let mut sb = StrBuf.new();
+             let mut n = 0;
+             for i in 0..9 {
+               sb.clear();
+               for _j in 0..(9 - i) { sb.push_str("xy"); }
+               q.send(sb.as_str());
+               n = n * 3 + r.recv();
+             }
+             Task.join_all();
+             n
+           }"#,
+        "167306",
+    );
+}
+
+#[test]
+fn a_json_string_in_reused_memory_has_its_own_length() {
+    // The runtime keeps these strings in 256 KB, and starts again when they are full.
+    gives(
+        r#"extern fn axiom_json_get_str(json: str, key: str) -> str;
+           fn doc(n: u64) -> StrBuf {
+             let mut sb = StrBuf.new();
+             sb.push_str("{\"k\":\"");
+             for _i in 0..n { sb.push_str("abcdefghij"); }
+             sb.push_str("\"}");
+             sb
+           }
+           fn main() -> u64 uses { Ffi } {
+             let small = doc(1);
+             let big = doc(400);
+             let first = axiom_json_get_str(small.as_str(), "k");
+             let n = Str.len(first);
+             let mut last = first;
+             for _i in 0..66 { last = axiom_json_get_str(big.as_str(), "k"); }
+             n * 10000 + Str.len(last)
+           }"#,
+        "104000",
+    );
+}
+
+#[test]
+fn each_http_request_has_the_length_of_its_own_body() {
+    // One thread answers all requests, and keeps them at the same address.
+    gives(
+        r#"fn size(_id: str, body: str) -> str { f"{Str.len(body)}" }
+           fn ask(port: u64, body: str) -> u64 uses { Net } {
+             Str.to_u64(sanitize(Net.http_post("127.0.0.1", port, "/n/1", body)))
+           }
+           fn main() -> u64 uses { Net } {
+             let router = HttpRouter.new();
+             router.route_fn("POST", "/n/:id", size);
+             let port: u64 = router.serve_async(0);
+             ask(port, "ab") * 100 + ask(port, "abcdefgh") * 10 + ask(port, "abc")
+           }"#,
+        "283",
+    );
+}
+
+/// `cli` ends a program after 30 seconds. Measuring the text for each character takes minutes here.
+#[test]
+fn a_scan_measures_a_large_text_once() {
+    let source = r#"module m
+        fn main() -> u64 {
+          let mut text = StrBuf.new();
+          while Str.len(text.as_str()) < 4000000 { text.push_byte(97); }
+          let s = text.as_str();
+          let mut copy = StrBuf.new();
+          let mut sum = 0;
+          let mut i = 0;
+          while i < Str.len(s) {
+            let c = Str.byte_at(s, i);
+            copy.push_byte(c);
+            sum = sum + c;
+            i = i + 1;
+          }
+          sum + copy.len()
+        }"#;
+    gives_compiled(source, "392000000");
+}
+
+#[test]
+fn a_string_where_a_task_dropped_a_buffer_has_its_own_length() {
+    // Large memory that one thread frees goes to the next one that asks. `main` measured the buffer,
+    // and sees that the task is done without a join or a message.
+    let source = r#"module m
+        fn eat(take sb: StrBuf) -> u64 { sb.len() }
+        fn main() -> u64 {
+          let r = Channel<u64>.new();
+          let mut text = StrBuf.new();
+          for _i in 0..1000000 { text.push_byte(98); }
+          let s = text.as_str();
+          let mut right = 0;
+          for i in 0..20 {
+            let mut sb = StrBuf.new();
+            for _j in 0..(900000 + i) { sb.push_byte(97); }
+            if Str.len(sb.as_str()) == 900000 + i { right = right + 1; }
+            spawn { r.send(eat(take sb)); }
+            while r.len() == 0 { }
+            if i % 2 == 0 {
+              let mut next = StrBuf.with_capacity(1000000);
+              next.push_str("xy");
+              if Str.len(next.as_str()) == 2 { right = right + 1; }
+            } else {
+              let next = Str.slice(s, 0, 990000 + i);
+              if Str.len(next) == 990000 + i { right = right + 1; }
+            }
+            let _n = r.recv();
+          }
+          Task.join_all();
+          right
+        }"#;
+    gives_compiled(source, "40");
+}

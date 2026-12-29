@@ -46,6 +46,54 @@ static __thread AxArenaSlab* tl_arena_slab_cache = NULL;
 static __thread AxArenaFrame* tl_arena_frame_cache = NULL;
 static uint64_t g_arena_freed_bytes = 0;
 
+/* The length of the string that this thread measured last, so that a scan with `Str.byte_at` stays
+   linear. Whoever releases or rewrites a string forgets it here, or the next string at the address
+   gets its length. What other threads release is forgotten where this one hands them work or learns
+   of it: when it starts a task, at the start of a task, after a join and with a message. */
+typedef struct {
+    const char* ptr;
+    size_t len;
+} AxStrLen;
+
+static __thread AxStrLen tl_str_len;
+
+#if defined(__APPLE__) && defined(__aarch64__)
+// `__thread` is a function call on macOS, and makes a scan half as slow again. So the main thread
+// has a static one, and knows itself by its thread register.
+static AxStrLen g_main_str_len;
+static uintptr_t g_main_thread;
+
+static inline uintptr_t ax_thread_register(void) {
+    uintptr_t self;
+    __asm__("mrs %0, tpidrro_el0" : "=r"(self));
+    return self & ~(uintptr_t)7;  // Some versions keep the number of the core in the low bits.
+}
+
+__attribute__((constructor)) static void ax_main_thread_init(void) {
+    g_main_thread = ax_thread_register();
+}
+
+static inline AxStrLen* ax_str_len_cheap(void) {
+    return ax_thread_register() == g_main_thread ? &g_main_str_len : NULL;
+}
+#else
+static inline AxStrLen* ax_str_len_cheap(void) { return &tl_str_len; }
+#endif
+
+static inline AxStrLen* ax_str_len(void) {
+    AxStrLen* known = ax_str_len_cheap();
+    return known ? known : &tl_str_len;
+}
+
+void ax_str_len_forget(const void* from, size_t bytes) {
+    AxStrLen* known = ax_str_len();
+    if ((uintptr_t)known->ptr - (uintptr_t)from < bytes) known->ptr = NULL;
+}
+
+static inline void ax_str_len_forget_all(void) {
+    ax_str_len()->ptr = NULL;
+}
+
 static AxArenaSlab* ax_arena_new_slab(size_t min_cap) {
     size_t cap = min_cap > (4 * 1024 * 1024) ? align_page(min_cap) : (4 * 1024 * 1024);
     if (cap == (4 * 1024 * 1024) && tl_arena_slab_cache != NULL) {
@@ -116,6 +164,7 @@ void axiom_arena_exit(void) {
     while (s) {
         AxArenaSlab* nxt = s->next;
         reclaimed += (uint64_t)s->off;
+        ax_str_len_forget(s->base, s->off);
         if (s->cap == (4 * 1024 * 1024) && tl_arena_slab_cache == NULL) {
             s->off = 0;
             s->next = NULL;
@@ -367,6 +416,7 @@ static void ax_strbuf_reserve_impl(AxStrBuf* sb, uint64_t need) {
     if (need <= sb->cap) return;
     uint64_t ncap = sb->cap < 64 ? 64 : sb->cap;
     while (ncap < need) ncap *= 2;
+    ax_str_len_forget(sb->data, sb->cap);
     char* nd;
     if (sb->arena) {
         nd = (char*)ax_arena_alloc_in(sb->arena, (size_t)ncap, 8);
@@ -486,19 +536,33 @@ uint64_t axiom_strbuf_len(void* sbp) {
 void axiom_strbuf_clear(void* sbp) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
     if (!sb) return;
+    ax_str_len_forget(sb->data, sb->cap);
     sb->len = 0;
     if (sb->data) sb->data[0] = '\0';
+}
+
+// Compiled code appends without a call to the runtime. The text before the known end is the same.
+static __attribute__((noinline)) const char* ax_str_len_extend(const AxStrBuf* sb) {
+    AxStrLen* known = ax_str_len();
+    if (known->ptr == sb->data) {
+        if (known->len <= sb->len) known->len += strlen(sb->data + known->len);
+        else known->ptr = NULL;
+    }
+    return sb->data;
 }
 
 const char* axiom_strbuf_as_str(void* sbp) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
     if (!sb || !sb->data) return "";
-    return sb->data;
+    const AxStrLen* known = ax_str_len_cheap();
+    if (known && (known->ptr != sb->data || known->len == sb->len)) return sb->data;
+    return ax_str_len_extend(sb);
 }
 
 void axiom_strbuf_drop(void* sbp) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
     if (!sb || sb->arena) return;
+    ax_str_len_forget(sb->data, sb->cap);
     free(sb->data);
     free(sb);
     ax_mem_track_free();
@@ -1581,16 +1645,11 @@ void axiom_io_exit(uint64_t code) {
 }
 
 // O(1) cached strlen for immutable Axiom source/snapshot strings (eliminates O(N^2) byte scanning!)
-static const char* g_str_cache_ptr = NULL;
-static size_t g_str_cache_len = 0;
-
 static inline size_t ax_strlen_fast(const char* s) {
     if (!s) return 0;
-    if (s == g_str_cache_ptr) return g_str_cache_len;
-    size_t n = strlen(s);
-    g_str_cache_ptr = s;
-    g_str_cache_len = n;
-    return n;
+    AxStrLen* known = ax_str_len();
+    if (s != known->ptr) *known = (AxStrLen){ s, strlen(s) };
+    return known->len;
 }
 
 const char* axiom_io_read_file(const char* path) {
@@ -1606,20 +1665,32 @@ const char* axiom_io_read_file(const char* path) {
     size_t n = fread(buf, 1, (size_t)sz, f);
     buf[n] = '\0';
     fclose(f);
-    g_str_cache_ptr = buf;
-    g_str_cache_len = n;
+    *ax_str_len() = (AxStrLen){ buf, n };
     return buf;
 }
 
-uint64_t axiom_str_len(const char* s) {
+// These two run for every character of a scan. They do the rest in a tail call, which spares them a
+// stack frame.
+static __attribute__((noinline)) uint64_t ax_str_len_slow(const char* s) {
     return (uint64_t)ax_strlen_fast(s);
+}
+
+static __attribute__((noinline)) uint64_t ax_str_byte_at_slow(const char* s, uint64_t idx) {
+    return idx < ax_strlen_fast(s) ? (uint64_t)(unsigned char)s[idx] : 0;
+}
+
+uint64_t axiom_str_len(const char* s) {
+    if (!s) return 0;
+    const AxStrLen* known = ax_str_len_cheap();
+    if (known && known->ptr == s) return (uint64_t)known->len;
+    return ax_str_len_slow(s);
 }
 
 uint64_t axiom_str_byte_at(const char* s, uint64_t idx) {
     if (!s) return 0;
-    size_t n = ax_strlen_fast(s);
-    if (idx >= n) return 0;
-    return (uint64_t)(unsigned char)s[idx];
+    const AxStrLen* known = ax_str_len_cheap();
+    if (known && known->ptr == s) return idx < known->len ? (uint64_t)(unsigned char)s[idx] : 0;
+    return ax_str_byte_at_slow(s, idx);
 }
 
 int8_t axiom_str_eq_slice(const char* src, uint64_t start, uint64_t len, const char* lit) {
@@ -1717,8 +1788,7 @@ const char* axiom_out_snapshot(void) {
         memcpy(copy, g_out_buf, g_out_len);
     }
     copy[g_out_len] = '\0';
-    g_str_cache_ptr = copy;
-    g_str_cache_len = g_out_len;
+    *ax_str_len() = (AxStrLen){ copy, g_out_len };
     return copy;
 }
 
@@ -2839,6 +2909,7 @@ uint64_t axiom_chan_recv(void* cp) {
     if (atomic_fetch_add_explicit(&seg->consumed, 1, memory_order_acq_rel) == AX_CHAN_SEG_SIZE - 1) {
         ax_chan_retire_seg(ch, sid, seg);
     }
+    ax_str_len_forget_all();
     return v;
 }
 
@@ -3110,6 +3181,7 @@ void axiom_atomic_add_f64(void* ptr, double val) {
 }
 
 static void ax_ws_exec_task(AxWsTask* t) {
+    ax_str_len_forget_all();
     AxMemScope* prev_scope = g_ax_mem_scope;
     if (t->scope != NULL) {
         g_ax_mem_scope = t->scope;
@@ -3329,6 +3401,7 @@ typedef struct {
 } AxGcdChunk;
 
 static void ax_gcd_run_chunk(void* raw) {
+    ax_str_len_forget_all();
     AxGcdChunk* c = (AxGcdChunk*)raw;
     AxGcdParForCtx* p = c->loop;
     AxMemScope* prev = g_ax_mem_scope;
@@ -3382,7 +3455,6 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
     }
     AxGcdParForCtx pctx = { fn, ctx, g_ax_mem_scope, start, end, chunk_sz, pthread_self() };
     dispatch_apply_f((size_t)actual, DISPATCH_APPLY_AUTO, &pctx, ax_gcd_parfor_cb);
-    return;
 #else
     ax_ws_ensure_init();
     int w = g_ws_pool.num_workers;
@@ -3432,6 +3504,7 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
         }
     }
 #endif
+    ax_str_len_forget_all();
 }
 
 void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs) {
@@ -3464,6 +3537,7 @@ void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs
             ax_cpu_relax();
         }
     }
+    ax_str_len_forget_all();
 }
 
 #ifdef AX_USE_GCD
@@ -3476,6 +3550,7 @@ typedef struct {
 } AxGcdSpawnCtx;
 
 static void ax_gcd_run_spawn(void* raw) {
+    ax_str_len_forget_all();
     AxGcdSpawnCtx* g = (AxGcdSpawnCtx*)raw;
     AxMemScope* prev = g_ax_mem_scope;
     g_ax_mem_scope = g->scope;
@@ -3508,6 +3583,7 @@ static void ax_gcd_spawn_cb(void* raw) {
 
 void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
     if (!fn) return;
+    ax_str_len_forget_all();
     AxMemScope* scope = ax_cur_mem_scope();
     if (scope) {
         __atomic_add_fetch(&scope->active_spawns, 1, __ATOMIC_SEQ_CST);
@@ -3536,6 +3612,7 @@ void axiom_spawn_task(axiom_par_task_fn fn, void* ctx) {
 
 void axiom_spawn_task_inline(axiom_par_task_fn fn, uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) {
     if (!fn) return;
+    ax_str_len_forget_all();
     AxMemScope* scope = ax_cur_mem_scope();
     if (scope) {
         __atomic_add_fetch(&scope->active_spawns, 1, __ATOMIC_SEQ_CST);
@@ -3589,7 +3666,6 @@ void axiom_spawn_wait_all(void) {
         __atomic_sub_fetch(&scope->join_waiters, 1, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&scope->spawn_mu);
     }
-    return;
 #else
     AxWsTask work;
     for (;;) {
@@ -3623,6 +3699,7 @@ void axiom_spawn_wait_all(void) {
         pthread_mutex_unlock(&scope->spawn_mu);
     }
 #endif
+    ax_str_len_forget_all();
 }
 
 #ifdef __APPLE__

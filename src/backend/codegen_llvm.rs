@@ -518,6 +518,8 @@ pub fn emit_llvm_ir_with_debug(
          }\n\n",
     );
 
+    // `volatile` keeps the load of `cap` apart. Merged with that of `len`, it is a load of 16 bytes
+    // that has to wait for the store of 8 bytes to `len` by the push before.
     header.push_str(
         "@__ax_digits200 = private unnamed_addr constant [200 x i8] c\"\
 0001020304050607080910111213141516171819\
@@ -533,7 +535,7 @@ chk:\n\
   %lp = getelementptr inbounds i8, ptr %sb, i64 8\n\
   %len = load i64, ptr %lp, align 8, !tbaa !9\n\
   %cp = getelementptr inbounds i8, ptr %sb, i64 16\n\
-  %cap = load i64, ptr %cp, align 8, !tbaa !9\n\
+  %cap = load volatile i64, ptr %cp, align 8, !tbaa !9\n\
   %avail = sub i64 %cap, %len\n\
   %ok = icmp ugt i64 %avail, %n\n\
   br i1 %ok, label %fast, label %slow\n\
@@ -557,7 +559,7 @@ entry:\n\
   %lp = getelementptr inbounds i8, ptr %sb, i64 8\n\
   %len = load i64, ptr %lp, align 8, !tbaa !9\n\
   %cp = getelementptr inbounds i8, ptr %sb, i64 16\n\
-  %cap = load i64, ptr %cp, align 8, !tbaa !9\n\
+  %cap = load volatile i64, ptr %cp, align 8, !tbaa !9\n\
   %avail = sub i64 %cap, %len\n\
   %ok = icmp ugt i64 %avail, 1\n\
   br i1 %ok, label %fast, label %slow\n\
@@ -580,7 +582,7 @@ entry:\n\
   %lp = getelementptr inbounds i8, ptr %sb, i64 8\n\
   %len = load i64, ptr %lp, align 8, !tbaa !9\n\
   %cp = getelementptr inbounds i8, ptr %sb, i64 16\n\
-  %cap = load i64, ptr %cp, align 8, !tbaa !9\n\
+  %cap = load volatile i64, ptr %cp, align 8, !tbaa !9\n\
   %avail = sub i64 %cap, %len\n\
   %ok = icmp uge i64 %avail, 21\n\
   br i1 %ok, label %fast, label %slow\n\

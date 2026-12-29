@@ -23,6 +23,7 @@ static inline char* ax_json_alloc_str(size_t n) {
         }
         char* p = g_ax_json_slab + g_ax_json_slab_pos;
         g_ax_json_slab_pos += n + 1;
+        ax_str_len_forget(p, n + 1);
         return p;
     }
     return (char*)malloc(n + 1);
