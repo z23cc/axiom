@@ -1,9 +1,11 @@
+mod support;
 use axiom::check::{check_module, CheckResult};
 use axiom::incremental::IncrementalDb;
 use axiom::mono::specialize_module;
 use axiom::parser::parse_module;
 use axiom::synth::diff_verify_modules;
 use std::{sync::mpsc, thread, time::Duration};
+use support::cli;
 
 const GROWING_BOX: &str = "struct Box<T> { v: T, w: Vec<Box<Box<T>>> }";
 const BOX_PATH: &str = "Box<T> -> Box<Box<T>>";
@@ -237,4 +239,87 @@ fn incremental_check_skips_proofs_on_endless_growth() {
         assert_growth(&report.tier0, 2, "field `w`", BOX_PATH);
         assert!(report.verifications.is_empty(), "{report:?}");
     });
+}
+
+#[test]
+fn growing_calls_in_generic_struct_modules_are_rejected() {
+    for source in [
+        "module m
+         struct Box<T> { v: T }
+         fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { g(Box<T> { v: x }, n - 1) } }
+         fn g<U>(x: U, n: u64) -> u64 { if n == 0 { 0 } else { f(x, n - 1) } }
+         fn main() -> u64 { f(1, 3) }",
+        "module m
+         struct Box<T> { v: T }
+         struct Opt<T> { v: T }
+         fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { let a = Box<T> { v: x }; let b = Vec<T>.new(); f(a, n - 1) + f(b, n - 1) } }
+         fn main() -> u64 { f(1, 3) }",
+        r#"module m
+         struct Box<T> { v: T }
+         fn f<A, B, C>(a: A, b: B, c: C, n: u64) -> u64 { if n == 0 { 0 } else { f(b, a, c, n - 1) + f(b, c, a, n - 1) + f(Box<A> { v: a }, b, c, n - 1) } }
+         fn main() -> u64 { f(1, "a", true, 3) }"#,
+        "module m
+         struct Duo<A, B> { a: A, b: B }
+         fn f<T>(x: T, y: T, n: u64) -> u64 { if n == 0 { 0 } else { f(Duo<T, T> { a: x, b: y }, Duo<T, T> { a: x, b: y }, n - 1) } }
+         fn main() -> u64 { f(1, 2, 3) }",
+        r#"module m
+         struct Box<T> { v: T }
+         fn f<A, B, C, D, E>(a: A, b: B, c: C, d: D, e: E, n: u64) -> u64 { if n == 0 { 0 } else { f(b, a, c, d, e, n - 1) + f(b, c, d, e, a, n - 1) + f(Box<A> { v: a }, b, c, d, e, n - 1) } }
+         fn main() -> u64 { f(1, "a", true, 1.5, Vec<str>.new(), 3) }"#,
+        "module m
+         struct Box<T> { v: T }
+         struct Two<A, B> { a: A, b: B }
+         fn div<T>(v: T, c: T) -> T { v / c }
+         fn f0<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 2) } else { f1(taint(a), b, y + (4), n - 1) + f2([a], b, y + (9), n - 1) + f2(Box<B> { v: b }, taint([a]), y + (3), n - 1) } }
+         fn f1<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 3) } else { f0(Box<B> { v: b }, a, y + (7), n - 1) } }
+         fn f2<A, B>(a: A, b: B, y: i64, n: u64) -> i64 { if n == 0 { div(y, 5) } else { f2([b], Two<A, u64> { a: a, b: 1 }, y + (-3), n - 1) + f0(taint([b]), taint([a]), y + (-2), n - 1) + f2(Two<B, u64> { a: b, b: 1 }, taint([a]), y + (4), n - 1) } }
+         fn main() -> i64 { f0(1, true, 24, 5) }",
+    ] {
+        let (out, _) = cli(source, &["check"], 2);
+        assert!(out.contains("[ENDLESS_GENERIC_FN]"), "{source}\n{out}");
+    }
+}
+
+#[test]
+fn growing_calls_can_run_without_native_specialization() {
+    for source in [
+        "module m
+         fn f<T>(x: T, n: u64) -> u64 { let v: Vec<T> = Vec.new(); if n == 0 { 0 } else { f(v, n - 1) } }
+         fn main() -> u64 { f(1, 3) }",
+        "module m
+         fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { let y: T | str = x; f(y, n - 1) } }
+         fn main() -> u64 { f(1, 3) }",
+    ] {
+        let (out, _) = cli(source, &["run"], 0);
+        assert!(out.trim_end().ends_with("=> 0"), "{out}");
+        #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let (_, err) = cli(source, &["run", "--jit"], 1);
+            assert!(err.contains("unknown fn 'f'"), "{err}");
+        }
+    }
+    for (source, value) in [
+        (r#"module m
+          struct Box<T> { v: T }
+          fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { f(Box<u64> { v: 1 }, n - 1) } }
+          fn s<A, B>(a: A, b: B, n: u64) -> u64 { if n == 0 { 7 } else { s(b, a, n - 1) } }
+          fn main() -> u64 { f("a", 3) + s(1, "x", 3) }"#, 7),
+        ("module m
+          struct Box<T> { v: T }
+          fn f<T>(x: T, n: u64) -> u64 { if n == 0 { 0 } else { f(Box<T> { v: x }, n - 1) } }
+          fn main() -> u64 { 5 }", 5),
+        (r#"module m
+          struct Box<T> { v: T }
+          fn f<A, B, C, D, E>(a: A, b: B, c: C, d: D, e: E, n: u64) -> u64 { if n == 0 { 0 } else { f(b, a, c, d, e, n - 1) + f(b, c, d, e, a, n - 1) } }
+          fn main() -> u64 { f(1, "a", true, 1.5, Vec<str>.new(), 3) }"#, 0),
+        ("module m
+          fn half<T>(v: T) -> T { v / 2 }
+          fn rec<T>(x: T, y: i64, n: u64) -> i64 {
+              if n == 0 { half(y) } else { if n % 2 == 0 { rec(taint(x), y, n - 1) } else { rec([x], y, n - 1) } }
+          }
+          fn main() -> i64 { rec(7, -9, 45) + half(-7) }", -7),
+    ] {
+        let (out, _) = cli(source, &["run"], 0);
+        assert!(out.trim_end().ends_with(&format!("=> {value}")), "{source}\n{out}");
+    }
 }
