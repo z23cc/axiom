@@ -407,6 +407,15 @@ impl Encoder {
             Kind::Unsigned,
             format!("(bvlshr (bvmul {m} (bvsub {m} (_ bv1 64))) (_ bv1 64))"),
         );
+        // The optimizer writes this number as a product that is no larger than it. That both are the
+        // same for every m up to 2^32 is true, but too hard to find by looking at the bits.
+        let odd = format!("(bvadd (bvsub {m} (_ bv1 64)) (bvurem {m} (_ bv2 64)))");
+        writeln!(
+            self.smt,
+            "(assert (=> (bvule {m} (_ bv4294967296 64)) (= {} (bvmul (bvudiv {m} (_ bv2 64)) {odd}))))",
+            delta.term
+        )
+        .unwrap();
         let result = self.binary(BinOp::Add, acc, delta, state)?;
         state.vars.insert(sum.clone(), result);
         state.vars.insert(i.clone(), limit);

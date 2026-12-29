@@ -969,80 +969,84 @@ fn collect_pure_scalar_fns(m: &Module) -> BTreeMap<String, TypeExpr> {
 
 fn collect_loop_mutated_vars(blk: &Block, mutated: &mut BTreeSet<String>) {
     for s in &blk.stmts {
-        match s {
-            Stmt::Let { name, value, .. } => {
-                mutated.insert(name.clone());
-                collect_expr_mutated_vars(value, mutated);
-            }
-            Stmt::Assign { target, value, .. } => {
-                match target {
-                    LValue::Var(v, _)
-                    | LValue::Field { base: v, .. }
-                    | LValue::Index { base: v, .. } => {
-                        mutated.insert(v.clone());
-                    }
-                    LValue::TableField { key, .. } => collect_expr_mutated_vars(key, mutated),
-                }
-                if let LValue::Index { index, .. } = target {
-                    collect_expr_mutated_vars(index, mutated);
-                }
-                collect_expr_mutated_vars(value, mutated);
-            }
-            Stmt::ExprStmt { expr, .. } => collect_expr_mutated_vars(expr, mutated),
-            Stmt::Return { value: Some(v), .. }
-            | Stmt::Fail {
-                message: Some(v), ..
-            } => collect_expr_mutated_vars(v, mutated),
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                collect_expr_mutated_vars(cond, mutated);
-                collect_loop_mutated_vars(then_blk, mutated);
-                if let Some(eb) = else_blk {
-                    collect_loop_mutated_vars(eb, mutated);
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                collect_expr_mutated_vars(cond, mutated);
-                collect_loop_mutated_vars(body, mutated);
-            }
-            Stmt::ForRange {
-                var,
-                start,
-                end,
-                body,
-                ..
-            }
-            | Stmt::ParFor {
-                var,
-                start,
-                end,
-                body,
-                ..
-            } => {
-                mutated.insert(var.clone());
-                collect_expr_mutated_vars(start, mutated);
-                collect_expr_mutated_vars(end, mutated);
-                collect_loop_mutated_vars(body, mutated);
-            }
-            Stmt::ForIn {
-                var, iter, body, ..
-            } => {
-                mutated.insert(var.clone());
-                collect_expr_mutated_vars(iter, mutated);
-                collect_loop_mutated_vars(body, mutated);
-            }
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-                collect_loop_mutated_vars(body, mutated);
-            }
-            _ => {}
-        }
+        collect_stmt_mutated_vars(s, mutated);
     }
     if let Some(t) = &blk.tail {
         collect_expr_mutated_vars(t, mutated);
+    }
+}
+
+fn collect_stmt_mutated_vars(s: &Stmt, mutated: &mut BTreeSet<String>) {
+    match s {
+        Stmt::Let { name, value, .. } => {
+            mutated.insert(name.clone());
+            collect_expr_mutated_vars(value, mutated);
+        }
+        Stmt::Assign { target, value, .. } => {
+            match target {
+                LValue::Var(v, _)
+                | LValue::Field { base: v, .. }
+                | LValue::Index { base: v, .. } => {
+                    mutated.insert(v.clone());
+                }
+                LValue::TableField { key, .. } => collect_expr_mutated_vars(key, mutated),
+            }
+            if let LValue::Index { index, .. } = target {
+                collect_expr_mutated_vars(index, mutated);
+            }
+            collect_expr_mutated_vars(value, mutated);
+        }
+        Stmt::ExprStmt { expr, .. } => collect_expr_mutated_vars(expr, mutated),
+        Stmt::Return { value: Some(v), .. }
+        | Stmt::Fail {
+            message: Some(v), ..
+        } => collect_expr_mutated_vars(v, mutated),
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_expr_mutated_vars(cond, mutated);
+            collect_loop_mutated_vars(then_blk, mutated);
+            if let Some(eb) = else_blk {
+                collect_loop_mutated_vars(eb, mutated);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_expr_mutated_vars(cond, mutated);
+            collect_loop_mutated_vars(body, mutated);
+        }
+        Stmt::ForRange {
+            var,
+            start,
+            end,
+            body,
+            ..
+        }
+        | Stmt::ParFor {
+            var,
+            start,
+            end,
+            body,
+            ..
+        } => {
+            mutated.insert(var.clone());
+            collect_expr_mutated_vars(start, mutated);
+            collect_expr_mutated_vars(end, mutated);
+            collect_loop_mutated_vars(body, mutated);
+        }
+        Stmt::ForIn {
+            var, iter, body, ..
+        } => {
+            mutated.insert(var.clone());
+            collect_expr_mutated_vars(iter, mutated);
+            collect_loop_mutated_vars(body, mutated);
+        }
+        Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+            collect_loop_mutated_vars(body, mutated);
+        }
+        _ => {}
     }
 }
 

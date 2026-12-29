@@ -9,7 +9,9 @@ use super::*;
 ///   2. Nested O(n^2) triangular & rectangular loops (after inner loop synthesis):
 ///      `while i < n { let mut j = 0; <synthesized inner if j_lim > 0 { acc += ...; j = ... }>; i += 1; }`
 ///
-/// Every closed-form polynomial is inductively verified by Z3 before replacing the loop!
+/// Every closed-form polynomial is inductively verified by Z3 before replacing the loop! Z3 only sees
+/// the polynomial. That the loop adds up this polynomial, from 0, and does nothing else is for the
+/// matching here to make sure of.
 pub(super) fn try_synthesize_closed_form_loop(
     stmt: &Stmt,
     prev_stmts: &[Stmt],
@@ -57,13 +59,11 @@ pub(super) fn try_synthesize_closed_form_loop(
             }
             AssignOp::SubAssign => return None,
         };
-        if acc_var == var || expr_mentions_var(end, var) || expr_mentions_var(end, acc_var) {
+        if acc_var == var || !is_fixed(end, &[var, acc_var]) {
             return None;
         }
-        if let Some((a3, a2, a1, a0)) = match_poly3_in_var(term_expr, var) {
-            return build_poly3_closed_form(acc_var, None, end, false, a3, a2, a1, a0, *span);
-        }
-        return None;
+        let term = match_poly3_in_var(term_expr, var)?;
+        return build_poly3_closed_form(acc_var, None, end, false, term, *span);
     }
 
     let Stmt::While {
@@ -104,38 +104,23 @@ pub(super) fn try_synthesize_closed_form_loop(
         _ => return None,
     };
 
-    let mut init_zero = false;
-    for ps in prev_stmts.iter().rev() {
-        match ps {
-            Stmt::Let {
-                name,
-                value: Expr::IntLit(0, _),
-                ..
-            } if name == &i_var => {
-                init_zero = true;
-                break;
-            }
-            Stmt::Let { name, .. } if name == &i_var => return None,
-            Stmt::Assign {
-                target: LValue::Var(name, _),
-                ..
-            } if name == &i_var => return None,
-            _ => {}
-        }
-    }
-    if !init_zero {
+    if !starts_at_zero(&i_var, prev_stmts) {
         return None;
     }
 
     // Case A: Single-level linear/quadratic/cubic loop with arbitrary constant step `i += s` (`body.stmts.len() == 2`)
     if body.stmts.len() == 2 {
-        let (acc_var, a3, a2, a1, a0, step) =
-            extract_poly3_accum_step(&body.stmts[0], &body.stmts[1], &i_var)
-                .or_else(|| extract_poly3_accum_step(&body.stmts[1], &body.stmts[0], &i_var))?;
-        if acc_var == i_var
-            || expr_mentions_var(&limit_expr, &i_var)
-            || expr_mentions_var(&limit_expr, &acc_var)
-        {
+        let add_then_step = extract_poly3_accum_step(&body.stmts[0], &body.stmts[1], &i_var);
+        let (acc_var, term, step) = match add_then_step {
+            Some(found) => found,
+            None => {
+                let (acc_var, term, step) =
+                    extract_poly3_accum_step(&body.stmts[1], &body.stmts[0], &i_var)?;
+                // It adds the term of the next `i`.
+                (acc_var, shifted(term, step)?, step)
+            }
+        };
+        if acc_var == i_var || !is_fixed(&limit_expr, &[&i_var, &acc_var]) {
             return None;
         }
         if step == 1 {
@@ -144,18 +129,16 @@ pub(super) fn try_synthesize_closed_form_loop(
                 Some(&i_var),
                 &limit_expr,
                 inclusive,
-                a3,
-                a2,
-                a1,
-                a0,
+                term,
                 *span,
             );
         }
         // Step-s (s >= 2) affine closed-form synthesis:
         // Visits i = 0, s, 2s, ..., (t-1)s where t = ceil(m / s) = (m + s - 1) / s.
         // Sum_{j=0}^{t-1} (a1 * s * j + a0) = (a1 * s) * t*(t-1)/2 + a0 * t, final i = t * s!
+        let (a3, a2, a1, a0) = term;
         if a3 == 0 && a2 == 0 && step >= 2 {
-            let ks = a1.checked_mul(step).filter(|&v| v <= u64::MAX as i128)?;
+            let (_, _, ks, _) = u64_factors((0, 0, a1 * step, 0))?;
             // Pure polynomial inductive divisibility + recurrence proof over Real (Z ⊂ R),
             // complete and decidable across all Z3 versions (4.8.x – 5.x):
             //   P1(0)=0 ∧ P1(t+1)=P1(t)+2t => 2 | P1(t) ∀t∈Z>=0 (exact shift >> 1)
@@ -184,13 +167,7 @@ pub(super) fn try_synthesize_closed_form_loop(
             );
             let mut terms = Vec::new();
             if ks != 0 {
-                let t1 = bin(BinOp::Sub, t_expr.clone(), Expr::IntLit(1, s), s);
-                let half = bin(
-                    BinOp::Shr,
-                    bin(BinOp::Mul, t_expr.clone(), t1, s),
-                    Expr::IntLit(1, s),
-                    s,
-                );
+                let half = triangular(&t_expr, s);
                 terms.push(if ks == 1 {
                     half
                 } else {
@@ -271,50 +248,53 @@ pub(super) fn try_synthesize_closed_form_loop(
         else {
             return None;
         };
-        if !is_inc
-            || !matches!(inner_zero.as_ref(), Expr::IntLit(0, _))
-            || then_blk.stmts.len() != 2
+        if !is_inc || !matches!(inner_zero.as_ref(), Expr::IntLit(0, _)) || then_blk.tail.is_some()
         {
             return None;
         }
-        let Stmt::Assign {
+        let [Stmt::Assign {
             target: LValue::Var(acc_var, _),
             op: AssignOp::AddAssign,
             value: delta_expr,
             ..
-        } = &then_blk.stmts[0]
+        }, Stmt::Assign {
+            target: LValue::Var(counter, _),
+            op: AssignOp::Assign,
+            value: counter_end,
+            ..
+        }] = &then_blk.stmts[..]
         else {
             return None;
         };
+        // The same form can be in the source, too, with something else in the place of `j`.
+        if counter != j_var || !is_same(counter_end, inner_lim) {
+            return None;
+        }
         if acc_var == &i_var
             || acc_var == j_var
-            || expr_mentions_var(&limit_expr, &i_var)
-            || expr_mentions_var(&limit_expr, acc_var)
+            || !is_fixed(&limit_expr, &[&i_var, acc_var, j_var])
         {
             return None;
         }
 
         // B1: Triangular nested loop `j < i` with `delta = c * i` (i.e. inner `acc += c`) -> poly3!
         if matches!(inner_lim.as_ref(), Expr::Var(v, _) if v == &i_var) {
-            if let Some((a3, a2, a1, a0)) = match_poly3_in_var(delta_expr, &i_var) {
-                if a0 == 0 {
+            if let Some(term) = match_poly3_in_var(delta_expr, &i_var) {
+                if term.3 == 0 {
                     // Since delta(0) == 0, `if i > 0 { acc += delta(i) }` holds for i=0 too!
                     return build_poly3_closed_form(
                         acc_var,
                         Some(&i_var),
                         &limit_expr,
                         inclusive,
-                        a3,
-                        a2,
-                        a1,
-                        0,
+                        term,
                         *span,
                     );
                 }
             }
-            // B2: Triangular nested loop `j < i` with `delta = ((i * (i - 1)) >> 1)` (inner `acc += j`)!
+            // B2: Triangular nested loop `j < i` with `delta = i * (i - 1) / 2` (inner `acc += j`)!
             // Sum_{i=0}^{m-1} i*(i-1)/2 = m*(m-1)*(m-2)/6!
-            if is_triangular_in_var(delta_expr, &i_var) {
+            if is_same(delta_expr, &triangular(inner_lim, *span)) {
                 // Pure polynomial inductive divisibility + recurrence proof over Real (Z ⊂ R):
                 //   P1(0)=0 ∧ P1(m+1)=P1(m)+2m => 2 | P1(m) ∀m∈Z>=0
                 //   P3(0)=0 ∧ P3(m+1)=P3(m)+3*P1(m) => 6 | P3(m) ∧ P3(m+1)/6 = P3(m)/6 + P1(m)/2!
@@ -330,14 +310,8 @@ pub(super) fn try_synthesize_closed_form_loop(
                 }
                 let s = *span;
                 let m_expr = make_m_expr(&limit_expr, inclusive, s);
-                let m1 = bin(BinOp::Sub, m_expr.clone(), Expr::IntLit(1, s), s);
                 let m2 = bin(BinOp::Sub, m_expr.clone(), Expr::IntLit(2, s), s);
-                let cubic = bin(
-                    BinOp::Div,
-                    bin(BinOp::Mul, bin(BinOp::Mul, m_expr.clone(), m1, s), m2, s),
-                    Expr::IntLit(6, s),
-                    s,
-                );
+                let cubic = third_of_product(triangular(&m_expr, s), m2, s);
                 return Some(vec![
                     Stmt::If {
                         cond: bin(BinOp::Gt, m_expr.clone(), Expr::IntLit(2, s), s),
@@ -375,12 +349,8 @@ pub(super) fn try_synthesize_closed_form_loop(
 
         // B3: Rectangular nested loop where `inner_lim` & `delta_expr` are independent of `i` and `acc`:
         // Sum_{i=0}^{m-1} delta = m * delta (guarded by `m > 0 && inner_lim > 0`)!
-        if !expr_mentions_var(inner_lim, &i_var)
-            && !expr_mentions_var(inner_lim, acc_var)
-            && !expr_mentions_var(delta_expr, &i_var)
-            && !expr_mentions_var(delta_expr, acc_var)
-            && !expr_mentions_var(delta_expr, j_var)
-        {
+        let changed = [i_var.as_str(), acc_var, j_var];
+        if is_fixed(inner_lim, &changed) && is_fixed(delta_expr, &changed) {
             let z3_script = "(declare-const m Int)\n\
                 (declare-const d Int)\n\
                 (assert (>= m 0))\n\
@@ -448,16 +418,40 @@ fn make_m_expr(limit_expr: &Expr, inclusive: bool, s: Span) -> Expr {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `a * b / 3`, if 3 divides `a * b`, and so one of them. Unlike `a * b`, nothing in it is larger than
+/// the result, so it overflows only if that does not fit.
+fn third_of_product(a: Expr, b: Expr, s: Span) -> Expr {
+    let three = || Expr::IntLit(3, s);
+    let whole = bin(
+        BinOp::Mul,
+        bin(BinOp::Div, a.clone(), three(), s),
+        b.clone(),
+        s,
+    );
+    let rest = bin(
+        BinOp::Mul,
+        bin(BinOp::Mod, a, three(), s),
+        bin(BinOp::Div, b, three(), s),
+        s,
+    );
+    bin(BinOp::Add, whole, rest, s)
+}
+
+/// `0 + 1 + .. + (m - 1)`, for `m > 0`. It is `m / 2` times the odd one of `m - 1` and `m`, for the
+/// same reason. Z3 can also prove it for a source with a contract.
+fn triangular(m: &Expr, s: Span) -> Expr {
+    let two = || Expr::IntLit(2, s);
+    let last = bin(BinOp::Sub, m.clone(), Expr::IntLit(1, s), s);
+    let odd = bin(BinOp::Add, last, bin(BinOp::Mod, m.clone(), two(), s), s);
+    bin(BinOp::Mul, bin(BinOp::Div, m.clone(), two(), s), odd, s)
+}
+
 fn build_poly3_closed_form(
     acc_var: &str,
     i_var_opt: Option<&str>,
     limit_expr: &Expr,
     inclusive: bool,
-    a3: i128,
-    a2: i128,
-    a1: i128,
-    a0: i128,
+    (a3, a2, a1, a0): Poly3,
     s: Span,
 ) -> Option<Vec<Stmt>> {
     // Inductive Exact-Division + Hoare Recurrence Proof in Z3 (pure polynomial identity over
@@ -518,13 +512,7 @@ fn build_poly3_closed_form(
     let mut terms: Vec<Expr> = Vec::new();
 
     if a3 != 0 {
-        let m1 = bin(BinOp::Sub, m_expr.clone(), Expr::IntLit(1, s), s);
-        let tri = bin(
-            BinOp::Shr,
-            bin(BinOp::Mul, m_expr.clone(), m1, s),
-            Expr::IntLit(1, s),
-            s,
-        );
+        let tri = triangular(&m_expr, s);
         let sum_cubes = bin(BinOp::Mul, tri.clone(), tri, s);
         terms.push(if a3 == 1 {
             sum_cubes
@@ -534,24 +522,13 @@ fn build_poly3_closed_form(
     }
 
     if a2 != 0 {
-        let m1 = bin(BinOp::Sub, m_expr.clone(), Expr::IntLit(1, s), s);
         let two_m_1 = bin(
             BinOp::Sub,
             bin(BinOp::Mul, Expr::IntLit(2, s), m_expr.clone(), s),
             Expr::IntLit(1, s),
             s,
         );
-        let sum_sq = bin(
-            BinOp::Div,
-            bin(
-                BinOp::Mul,
-                bin(BinOp::Mul, m_expr.clone(), m1, s),
-                two_m_1,
-                s,
-            ),
-            Expr::IntLit(6, s),
-            s,
-        );
+        let sum_sq = third_of_product(triangular(&m_expr, s), two_m_1, s);
         terms.push(if a2 == 1 {
             sum_sq
         } else {
@@ -560,9 +537,7 @@ fn build_poly3_closed_form(
     }
 
     if a1 != 0 {
-        let m1 = bin(BinOp::Sub, m_expr.clone(), Expr::IntLit(1, s), s);
-        let prod = bin(BinOp::Mul, m_expr.clone(), m1, s);
-        let half = bin(BinOp::Shr, prod, Expr::IntLit(1, s), s);
+        let half = triangular(&m_expr, s);
         terms.push(if a1 == 1 {
             half
         } else {
@@ -610,46 +585,85 @@ fn build_poly3_closed_form(
     }])
 }
 
-fn is_triangular_in_var(e: &Expr, var: &str) -> bool {
-    // Matches `((var * (var - 1)) >> 1)` emitted by inner closed-form synthesis!
-    let Expr::Binary {
-        op: BinOp::Shr,
-        lhs,
-        rhs,
-        ..
-    } = e
-    else {
-        return false;
-    };
-    if !matches!(rhs.as_ref(), Expr::IntLit(1, _)) {
-        return false;
+/// The factors of `x^3`, `x^2`, `x` and `1`.
+type Poly3 = (i128, i128, i128, i128);
+
+/// The factors become `u64` literals in the generated program.
+fn u64_factors((a3, a2, a1, a0): Poly3) -> Option<Poly3> {
+    let fits = [a3, a2, a1, a0].iter().all(|a| u64::try_from(*a).is_ok());
+    fits.then_some((a3, a2, a1, a0))
+}
+
+/// The polynomial of `x` that is `p` of `x + step`.
+fn shifted((a3, a2, a1, a0): Poly3, step: i128) -> Option<Poly3> {
+    u64_factors((
+        a3,
+        a2 + 3 * a3 * step,
+        a1 + (2 * a2 + 3 * a3 * step) * step,
+        a0 + (a1 + (a2 + a3 * step) * step) * step,
+    ))
+}
+
+/// Whether `var` is 0 after `stmts`, which are in the same block as the loop.
+fn starts_at_zero(var: &str, stmts: &[Stmt]) -> bool {
+    for stmt in stmts.iter().rev() {
+        if let Stmt::Let { name, value, .. } = stmt {
+            if name == var {
+                return matches!(value, Expr::IntLit(0, _));
+            }
+        }
+        let mut changed = BTreeSet::new();
+        collect_stmt_mutated_vars(stmt, &mut changed);
+        if changed.contains(var) {
+            return false;
+        }
     }
-    let Expr::Binary {
-        op: BinOp::Mul,
-        lhs: ml,
-        rhs: mr,
-        ..
-    } = lhs.as_ref()
-    else {
-        return false;
-    };
-    matches!(ml.as_ref(), Expr::Var(v, _) if v == var)
-        && matches!(
-            mr.as_ref(),
+    false
+}
+
+/// Whether `e` has the same value each time, and does nothing else, while a loop changes the
+/// variables in `changed`. The closed form has copies of it.
+fn is_fixed(e: &Expr, changed: &[&str]) -> bool {
+    match e {
+        Expr::IntLit(..) => true,
+        Expr::Var(name, _) => !changed.contains(&name.as_str()),
+        Expr::Binary { lhs, rhs, .. } => is_fixed(lhs, changed) && is_fixed(rhs, changed),
+        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => is_fixed(expr, changed),
+        _ => false,
+    }
+}
+
+/// Whether these are the same numbers, variables and operators, wherever they are in the source.
+fn is_same(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::IntLit(a, _), Expr::IntLit(b, _)) => a == b,
+        (Expr::Var(a, _), Expr::Var(b, _)) => a == b,
+        (
+            Expr::Binary { op, lhs, rhs, .. },
             Expr::Binary {
-                op: BinOp::Sub,
-                lhs: sl,
-                rhs: sr,
+                op: op_b,
+                lhs: lhs_b,
+                rhs: rhs_b,
                 ..
-            } if matches!(sl.as_ref(), Expr::Var(v, _) if v == var) && matches!(sr.as_ref(), Expr::IntLit(1, _))
-        )
+            },
+        ) => op == op_b && is_same(lhs, lhs_b) && is_same(rhs, rhs_b),
+        (
+            Expr::FieldAccess { expr, field, .. },
+            Expr::FieldAccess {
+                expr: expr_b,
+                field: field_b,
+                ..
+            },
+        ) => field == field_b && is_same(expr, expr_b),
+        _ => false,
+    }
 }
 
 fn extract_poly3_accum_step(
     acc_stmt: &Stmt,
     inc_stmt: &Stmt,
     i_var: &str,
-) -> Option<(String, i128, i128, i128, i128, i128)> {
+) -> Option<(String, Poly3, i128)> {
     let step = match inc_stmt {
         Stmt::Assign {
             target: LValue::Var(v, _),
@@ -668,17 +682,11 @@ fn extract_poly3_accum_step(
     else {
         return None;
     };
-    let (a3, a2, a1, a0) = match_poly3_in_var(value, i_var)?;
-    if a3 < 0 || a2 < 0 || a1 < 0 || a0 < 0 {
-        return None;
-    }
-    Some((acc_var.clone(), a3, a2, a1, a0, step))
+    Some((acc_var.clone(), match_poly3_in_var(value, i_var)?, step))
 }
 
-fn match_poly3_in_var(e: &Expr, var: &str) -> Option<(i128, i128, i128, i128)> {
-    // Coefficients become u64 literals in the generated program. Reject
-    // overflowing subexpressions even if a later term would cancel them.
-    let result = match e {
+fn match_poly3_in_var(e: &Expr, var: &str) -> Option<Poly3> {
+    let factors = match e {
         Expr::Var(v, _) if v == var => Some((0, 0, 1, 0)),
         Expr::IntLit(c, _) => Some((0, 0, 0, *c)),
         Expr::Binary {
@@ -726,17 +734,6 @@ fn match_poly3_in_var(e: &Expr, var: &str) -> Option<(i128, i128, i128, i128)> {
         }
         _ => None,
     }?;
-    [result.0, result.1, result.2, result.3]
-        .into_iter()
-        .all(|n| u64::try_from(n).is_ok())
-        .then_some(result)
-}
-
-fn expr_mentions_var(e: &Expr, var: &str) -> bool {
-    match e {
-        Expr::Var(v, _) => v == var,
-        Expr::Binary { lhs, rhs, .. } => expr_mentions_var(lhs, var) || expr_mentions_var(rhs, var),
-        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => expr_mentions_var(expr, var),
-        _ => false,
-    }
+    // Reject overflowing subexpressions even if a later term would cancel them.
+    u64_factors(factors)
 }
