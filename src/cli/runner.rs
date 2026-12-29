@@ -3,7 +3,8 @@
 use crate::acp;
 use crate::ast::Item;
 use crate::codegen_llvm::{compile_to_native, link_llvm_ir_with_runtime};
-use crate::codegen_x86_64::jit_run_native;
+use crate::inc_jit::IncrementalJitEngine;
+use crate::incremental::IncrementalDb;
 use crate::runtime::Interpreter;
 use crate::sha256::sha256_hex;
 use crate::smt::VerifyStatus;
@@ -205,7 +206,11 @@ fn rewrite_asserts_to_return_err(blk: &crate::ast::Block) -> crate::ast::Block {
     }
 }
 
-fn try_run_test_jit(m: &crate::ast::Module, t: &crate::ast::TestDef) -> Option<bool> {
+fn try_run_test_jit(
+    engine: &mut IncrementalJitEngine,
+    m: &crate::ast::Module,
+    t: &crate::ast::TestDef,
+) -> Option<bool> {
     if m.items.iter().any(|it| matches!(it, Item::Table(_))) {
         return None;
     }
@@ -243,7 +248,7 @@ fn try_run_test_jit(m: &crate::ast::Module, t: &crate::ast::TestDef) -> Option<b
         span: t.span,
     }));
     let _hal = crate::backend::jit_rt::VirtualHalGuard::enter(0xA10_7E57);
-    match jit_run_native(&test_mod) {
+    match engine.run_incremental(&test_mod) {
         Ok(res) => match res.value {
             crate::codegen_arm64::JitValue::U64(0) | crate::codegen_arm64::JitValue::I64(0) => {
                 Some(true)
@@ -254,11 +259,25 @@ fn try_run_test_jit(m: &crate::ast::Module, t: &crate::ast::TestDef) -> Option<b
     }
 }
 
-pub(super) fn run_axiom_tests(path: &Path, jit_flag: bool) -> Result<(), String> {
+pub(super) fn run_axiom_tests(
+    path: &Path,
+    jit_flag: bool,
+    incremental: bool,
+) -> Result<(), String> {
     use std::time::Instant;
     let t0 = Instant::now();
     let ws = load_workspace(path)?;
-    let rep = acp::analyze_module(&ws.merged);
+    let (rep, inc_note) = if incremental {
+        let mut db = IncrementalDb::load_from_dir(&ws.root_dir);
+        let (rep, hits, z3_calls, cutoffs) = acp::analyze_module_incremental(&mut db, &ws.merged);
+        let _ = db.save_to_dir(&ws.root_dir);
+        (
+            rep,
+            format!(" | Z3 cache hits: {hits}, runs: {z3_calls}, cutoffs: {cutoffs}"),
+        )
+    } else {
+        (acp::analyze_module(&ws.merged), String::new())
+    };
     if rep.tier0.has_errors() {
         return Err(format!(
             "Tier 0 check failed:\n{}",
@@ -283,18 +302,20 @@ pub(super) fn run_axiom_tests(path: &Path, jit_flag: bool) -> Result<(), String>
         .count();
 
     println!(
-        "=== Axiom Test Runner: `{}` (Tier 0 PASSED | {} Z3 Proven{}) ===",
+        "=== Axiom Test Runner: `{}` (Tier 0 PASSED | {} Z3 Proven{}{}) ===",
         ws.merged.name,
         proven_cnt,
-        if jit_flag { " | JIT" } else { "" }
+        if jit_flag { " | JIT" } else { "" },
+        inc_note
     );
+    let mut jit_engine = IncrementalJitEngine::new();
     let mut passed = 0usize;
     let mut failed = 0usize;
     for item in &ws.merged.items {
         if let Item::Test(t) = item {
             let tt = Instant::now();
             if jit_flag {
-                if let Some(true) = try_run_test_jit(&ws.merged, t) {
+                if let Some(true) = try_run_test_jit(&mut jit_engine, &ws.merged, t) {
                     passed += 1;
                     println!(
                         "  ✓ test \"{}\" [JIT] ... ok ({:.2} ms)",

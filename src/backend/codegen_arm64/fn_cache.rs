@@ -20,6 +20,8 @@ pub(super) struct CachedFnCode {
     pub call_patches: Vec<(usize, String)>,
     pub adrp_patches: Vec<usize>,
     pub str_patches: Vec<(usize, Vec<u8>)>,
+    pub jit_str_patches: Vec<(usize, Vec<u8>)>,
+    pub jit_rt_patches: Vec<(usize, String)>,
     pub needs_print_u64: bool,
     pub needs_print_i64: bool,
     pub needs_print_f64: bool,
@@ -202,12 +204,16 @@ fn encode(out: &mut Vec<u8>, c: &CachedFnCode) {
         c.call_patches.len() as u32,
         c.adrp_patches.len() as u32,
         c.str_patches.len() as u32,
+        c.jit_str_patches.len() as u32,
+        c.jit_rt_patches.len() as u32,
     ]);
     u32s(&c.words);
     c.adrp_patches.iter().for_each(|&at| u32s(&[at as u32]));
     let calls = c.call_patches.iter().map(|(at, s)| (*at, s.as_bytes()));
     let strings = c.str_patches.iter().map(|(at, s)| (*at, s.as_slice()));
-    for (at, bytes) in calls.chain(strings) {
+    let jit_strs = c.jit_str_patches.iter().map(|(at, s)| (*at, s.as_slice()));
+    let jit_rts = c.jit_rt_patches.iter().map(|(at, s)| (*at, s.as_bytes()));
+    for (at, bytes) in calls.chain(strings).chain(jit_strs).chain(jit_rts) {
         out.extend_from_slice(&(at as u32).to_le_bytes());
         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(bytes);
@@ -218,7 +224,7 @@ fn decode(code: &[u8]) -> Option<CachedFnCode> {
     let mut r = Reader(code);
     let [flags, simd_loops, regalloc_reused, spills_avoided, ssa_loops_unrolled, ssa_spills_used, ssa_f64_ops] =
         r.array()?;
-    let [words, calls, adrps, strings]: [u32; 4] = r.array()?;
+    let [words, calls, adrps, strings, jit_strs, jit_rts]: [u32; 6] = r.array()?;
     let c = CachedFnCode {
         words: r.u32s(words)?,
         adrp_patches: r.u32s(adrps)?.into_iter().map(|at| at as usize).collect(),
@@ -229,6 +235,13 @@ fn decode(code: &[u8]) -> Option<CachedFnCode> {
             })
             .collect::<Option<_>>()?,
         str_patches: (0..strings).map(|_| r.patch()).collect::<Option<_>>()?,
+        jit_str_patches: (0..jit_strs).map(|_| r.patch()).collect::<Option<_>>()?,
+        jit_rt_patches: (0..jit_rts)
+            .map(|_| {
+                let (at, name) = r.patch()?;
+                Some((at, String::from_utf8(name).ok()?))
+            })
+            .collect::<Option<_>>()?,
         needs_print_u64: flags & 1 != 0,
         needs_print_i64: flags & 2 != 0,
         needs_print_f64: flags & 4 != 0,
@@ -284,6 +297,8 @@ mod tests {
             call_patches: vec![(1, "callee".into())],
             adrp_patches: vec![3],
             str_patches: vec![(4, vec![0, 255])],
+            jit_str_patches: vec![(0, b"hello".to_vec())],
+            jit_rt_patches: vec![(1, "axiom_vec_new".into())],
             needs_print_u64: true,
             needs_print_i64: false,
             needs_print_f64: true,

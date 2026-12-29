@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum RtHelper {
     BumpAlloc,
+    StrAlloc,
+    StrPtr,
+    StrByteLen,
     StrEqI32,
     StrHashI32,
     StrContains,
@@ -33,6 +36,8 @@ impl RtHelper {
     pub(super) fn signature(self) -> (Vec<u8>, Vec<u8>) {
         match self {
             RtHelper::BumpAlloc => (vec![VAL_I32], vec![VAL_I32]),
+            RtHelper::StrAlloc => (vec![VAL_I32], vec![VAL_I64]),
+            RtHelper::StrPtr | RtHelper::StrByteLen => (vec![VAL_I64], vec![VAL_I32]),
             RtHelper::StrEqI32 => (vec![VAL_I64, VAL_I64], vec![VAL_I32]),
             RtHelper::StrHashI32 => (vec![VAL_I64], vec![VAL_I32]),
             RtHelper::StrContains => (vec![VAL_I64, VAL_I64], vec![VAL_I64]),
@@ -78,7 +83,11 @@ impl WasmRtHelpers {
             RtHelper::BumpAlloc => {
                 mem_pool.uses_heap = true;
             }
-            RtHelper::StrTrim | RtHelper::StrReplace | RtHelper::MapNew | RtHelper::MapSet => {
+            RtHelper::StrAlloc
+            | RtHelper::StrTrim
+            | RtHelper::StrReplace
+            | RtHelper::MapNew
+            | RtHelper::MapSet => {
                 self.require(RtHelper::BumpAlloc, mem_pool);
             }
             RtHelper::SMapSet => {
@@ -90,7 +99,9 @@ impl WasmRtHelpers {
                 self.require(RtHelper::StrHashI32, mem_pool);
                 self.require(RtHelper::StrEqI32, mem_pool);
             }
-            RtHelper::StrEqI32
+            RtHelper::StrPtr
+            | RtHelper::StrByteLen
+            | RtHelper::StrEqI32
             | RtHelper::StrHashI32
             | RtHelper::StrContains
             | RtHelper::StrToU64
@@ -134,6 +145,9 @@ impl WasmRtHelpers {
     fn emit_body(&self, helper: RtHelper) -> Vec<u8> {
         match helper {
             RtHelper::BumpAlloc => emit_bump_alloc(),
+            RtHelper::StrAlloc => emit_str_alloc(self.idx(RtHelper::BumpAlloc)),
+            RtHelper::StrPtr => emit_str_ptr(),
+            RtHelper::StrByteLen => emit_str_byte_len(),
             RtHelper::StrEqI32 => emit_str_eq_i32(),
             RtHelper::StrHashI32 => emit_str_hash_i32(),
             RtHelper::StrContains => emit_str_contains(),
@@ -426,6 +440,46 @@ fn emit_bump_alloc() -> Vec<u8> {
     a.global_set(0);
     a.local_get(1);
     a.finish(&[VAL_I32, VAL_I32])
+}
+
+/// `(len: i32) -> (str_handle: i64)` allocates `[len: u32][len bytes][0]` in linear memory.
+fn emit_str_alloc(bump_alloc_idx: u32) -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    // params: 0=len; locals: 1=dst
+    a.local_get(0);
+    a.i32_const(5);
+    a.i32_add();
+    a.call(bump_alloc_idx);
+    a.local_tee(1);
+    a.local_get(0);
+    a.i32_store(0);
+    a.local_get(1);
+    a.local_get(0);
+    a.i32_add();
+    a.i32_const(0);
+    a.i32_store8(4);
+    a.local_get(1);
+    a.i64_extend_i32_u();
+    a.finish(&[VAL_I32])
+}
+
+/// `(s: i64) -> (utf8_byte_ptr: i32)` returns linear-memory offset of the first UTF-8 byte.
+fn emit_str_ptr() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.i32_const(4);
+    a.i32_add();
+    a.finish(&[])
+}
+
+/// `(s: i64) -> (byte_len: i32)` returns the UTF-8 byte length stored at `[s + 0]`.
+fn emit_str_byte_len() -> Vec<u8> {
+    let mut a = WasmAsm::new();
+    a.local_get(0);
+    a.i32_wrap_i64();
+    a.i32_load(0);
+    a.finish(&[])
 }
 
 /// `(a: i64, b: i64) -> (eq: i32)`

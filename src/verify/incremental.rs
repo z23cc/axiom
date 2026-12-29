@@ -63,6 +63,10 @@ impl IncrementalDb {
         Self::default()
     }
 
+    pub fn cache_len(&self) -> usize {
+        self.proof_cache.len()
+    }
+
     pub fn load_from_dir(root_dir: &Path) -> Self {
         let mut db = Self::new();
         let cache_file = root_dir.join(".axiom").join(PROOF_CACHE_FILE);

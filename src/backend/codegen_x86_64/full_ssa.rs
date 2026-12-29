@@ -427,7 +427,7 @@ impl X86Emitter {
             self.emit_u32(layout.frame_bytes as u32);
         }
         self.emit_save_x86_callee_regs();
-        let max_pins = if simd_loops.is_empty() { 2 } else { 0 };
+        let max_pins = if simd_loops.is_empty() { 4 } else { 0 };
         self.reg_cache
             .configure_function_pins(ssa, &layout.val_words, max_pins);
         let hits_before = self.reg_cache.hits;
@@ -669,6 +669,16 @@ impl X86Emitter {
         for step in crate::backend::layout::plan_parallel_phi_moves(moves) {
             match step {
                 crate::backend::layout::PhiCopyStep::Move { src, dst, word } => {
+                    if word == 0 {
+                        if let (Some(rs), Some(rd)) = (
+                            self.reg_cache.pinned_reg(src),
+                            self.reg_cache.pinned_reg(dst),
+                        ) {
+                            self.emit_mov_rr(rd, rs);
+                            self.reg_cache.hits += 1;
+                            continue;
+                        }
+                    }
                     self.emit_load_val_word_rax(layout, src, word);
                     self.emit_store_val_word_rax(layout, dst, word);
                 }
@@ -813,8 +823,10 @@ impl X86Emitter {
                         .map_err(|_| "string literal contains interior NUL byte".to_string())?;
                     let ptr = cs.as_ptr() as usize as u64;
                     self.pinned_strings.push(cs);
-                    self.cur_fn_used_abs_addr = true;
-                    self.emit_imm64_rax(ptr);
+                    self.emit(&[0x48, 0xb8]); // MOV RAX, imm64
+                    let site = self.code.len();
+                    self.emit_u64(ptr);
+                    self.jit_str_patches.push((site, s.as_bytes().to_vec()));
                 } else {
                     let mut raw = s.as_bytes().to_vec();
                     raw.push(0);
@@ -1779,7 +1791,6 @@ impl X86Emitter {
                     "`x86_64` JIT does not support runtime symbol `{callee}` — use `axiom build`"
                 )
             })?;
-        self.cur_fn_used_abs_addr = true;
         if let Some(exp) = expected_ret_f64 {
             if exp != ret_f64 {
                 return Err(format!(
@@ -1807,7 +1818,9 @@ impl X86Emitter {
             }
         }
         self.emit(&[0x49, 0xbb]); // MOV R11, imm64
+        let rt_site = self.code.len();
         self.emit_u64(addr);
+        self.jit_rt_patches.push((rt_site, callee.to_string()));
         self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
         if ret_f64 {
             self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0

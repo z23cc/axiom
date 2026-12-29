@@ -114,11 +114,11 @@ pub(super) fn lower_fn_to_full_ssa(
     };
     ssa.rebuild_cfg_edges();
     ssa.compute_dominators();
-    optimize_full_ssa(&mut ssa);
+    optimize_full_ssa(&mut ssa, &module.structs, !f.memo);
     for w in &mut extra {
         w.rebuild_cfg_edges();
         w.compute_dominators();
-        optimize_full_ssa(w);
+        optimize_full_ssa(w, &module.structs, false);
     }
     Ok((ssa, extra))
 }

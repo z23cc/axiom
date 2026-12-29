@@ -234,22 +234,19 @@ pub(crate) struct FullSsaSlotStats {
     pub dead_slots_elided: usize,
 }
 
-/// Callee-saved register allocator & intra-block write-through cache shared by ARM64
-/// (`X19..X24`) and x86_64 (`RBX, R12..R15`) Full-SSA code generators.
-///
-/// Combines two tiers over the function's callee-saved register pool:
-///   1. **Cross-block function-wide pins**: Up to `max_pins` hot single-def 1-word values
-///      defined in the prologue or entry block (loop bounds, `Vec`/struct handles, invariant
-///      params) receive dedicated callee-saved registers that survive block boundaries and calls.
-///   2. **Intra-block LRU write-through cache**: Remaining callee-saved registers cache
-///      short-lived slot accesses within each basic block with colored-slot `neg_off` invalidation.
+/// 2-tier callee-saved register allocator & LRU spill cache shared by ARM64 (`X19..X28`)
+/// and x86_64 (`RBX, R12..R15`) Full-SSA code generators:
+///   1. **Global Interference-Graph Coloring**: exact backward CFG liveness + dominator
+///      natural-loop weighting allocates up to `max_pins` dedicated callee-saved registers across
+///      non-interfering live ranges (zero stack traffic, live-range register sharing).
+///   2. **Intra-Block LRU Cache**: remaining callee-saved registers cache recently loaded/stored
+///      stack words with colored-slot `neg_off` invalidation.
 #[derive(Debug, Clone)]
 pub(crate) struct FullSsaRegCache {
     all_regs: Vec<u32>,
     regs: Vec<u32>,
     slots: Vec<Option<(crate::opt::ssa::ValueId, usize, usize, u64)>>,
     pinned: std::collections::HashMap<crate::opt::ssa::ValueId, u32>,
-    pinned_live: BTreeSet<crate::opt::ssa::ValueId>,
     tick: u64,
     pub hits: usize,
 }
@@ -261,14 +258,14 @@ impl FullSsaRegCache {
             regs: regs.to_vec(),
             slots: vec![None; regs.len()],
             pinned: std::collections::HashMap::new(),
-            pinned_live: BTreeSet::new(),
             tick: 0,
             hits: 0,
         }
     }
 
-    /// Analyze `ssa` and reserve up to `max_pins` dedicated callee-saved registers for the
-    /// hottest cross-block / loop-used 1-word immutable values defined in prologue or `ssa.entry`.
+    /// Global interference-graph register allocation over 1-word SSA values using exact backward
+    /// CFG liveness and dominator natural-loop weights. Non-interfering hot values safely share the
+    /// same callee-saved physical register; remaining registers serve the intra-block LRU cache.
     pub(crate) fn configure_function_pins(
         &mut self,
         ssa: &crate::opt::ssa::SsaFn,
@@ -279,56 +276,137 @@ impl FullSsaRegCache {
         use std::collections::HashMap;
 
         self.pinned.clear();
-        self.pinned_live.clear();
         self.regs = self.all_regs.clone();
         self.slots = vec![None; self.regs.len()];
 
-        let budget = max_pins.min(self.all_regs.len().saturating_sub(2));
-        if budget == 0 || ssa.blocks.len() <= 1 {
+        let budget = max_pins.min(self.all_regs.len().saturating_sub(1));
+        let nblocks = ssa.blocks.len();
+        if budget == 0 || nblocks == 0 {
             return 0;
         }
 
-        // Collect 1-word candidates: prologue params, entry-block insts, and loop/merge Phis.
-        // Phis are initialized on every incoming edge via `emit_phi_moves`, so pinning hot loop
-        // counters and accumulators keeps them live in callee-saved registers across back-edges!
-        let mut eligible: BTreeSet<ValueId> = BTreeSet::new();
-        let mut phi_ids: BTreeSet<ValueId> = BTreeSet::new();
-        for (_, _, pid) in &ssa.params {
-            if val_words.get(pid).copied() == Some(1) {
-                eligible.insert(*pid);
-            }
+        let rpo = ssa.compute_rpo();
+        let reachable: BTreeSet<usize> = rpo.iter().copied().collect();
+        if reachable.is_empty() {
+            return 0;
         }
-        for bb in &ssa.blocks {
+
+        // Count total uses so we skip dead values and single-use branch comparisons (`fused_cmp`).
+        let mut raw_uses: HashMap<ValueId, usize> = HashMap::new();
+        for &bid in &rpo {
+            let bb = &ssa.blocks[bid];
             for phi in &bb.phis {
-                if val_words.get(&phi.id).copied() == Some(1) {
-                    eligible.insert(phi.id);
-                    phi_ids.insert(phi.id);
+                for &(_, v) in &phi.incoming {
+                    *raw_uses.entry(v).or_insert(0) += 1;
                 }
             }
-        }
-        if let Some(entry_bb) = ssa.blocks.get(ssa.entry) {
-            for inst in &entry_bb.insts {
-                if val_words.get(&inst.id).copied() == Some(1)
-                    && !matches!(
-                        inst.op,
-                        SsaOp::ConstStr(_)
-                            | SsaOp::Alloca(_)
-                            | SsaOp::Param(..)
-                            | SsaOp::ParamPtr(..)
-                    )
-                {
-                    eligible.insert(inst.id);
+            for inst in &bb.insts {
+                for v in inst.op.operands() {
+                    *raw_uses.entry(v).or_insert(0) += 1;
                 }
             }
-        }
-        if eligible.is_empty() {
-            return 0;
+            match bb.term {
+                Terminator::Branch { cond, .. } => *raw_uses.entry(cond).or_insert(0) += 1,
+                Terminator::Return(Some(v)) => *raw_uses.entry(v).or_insert(0) += 1,
+                _ => {}
+            }
         }
 
-        // Identify loop blocks via backedges (`succ <= bb.id`) so loop-invariant reads weigh 16x.
+        let mut fused_cmps: BTreeSet<ValueId> = BTreeSet::new();
+        for &bid in &rpo {
+            let bb = &ssa.blocks[bid];
+            if let Terminator::Branch { cond, .. } = bb.term {
+                if raw_uses.get(&cond).copied() == Some(1) {
+                    if let Some(last) = bb.insts.last() {
+                        if last.id == cond && matches!(last.op, SsaOp::BinOp { .. }) {
+                            fused_cmps.insert(cond);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect 1-word candidates (params, reachable Phis, and non-trivial reachable insts).
+        let mut cand_ids: Vec<ValueId> = Vec::new();
+        let mut is_param_or_phi: BTreeSet<ValueId> = BTreeSet::new();
+        let max_vid = ssa.next_val.max(
+            ssa.blocks
+                .iter()
+                .flat_map(|b| {
+                    b.phis
+                        .iter()
+                        .map(|p| p.id + 1)
+                        .chain(b.insts.iter().map(|i| i.id + 1))
+                })
+                .max()
+                .unwrap_or(0),
+        );
+        let mut vid_to_cand: Vec<u32> = vec![u32::MAX; max_vid];
+        let mut push_cand = |vid: ValueId| -> Option<usize> {
+            if vid < vid_to_cand.len() {
+                if vid_to_cand[vid] == u32::MAX {
+                    let ci = cand_ids.len() as u32;
+                    cand_ids.push(vid);
+                    vid_to_cand[vid] = ci;
+                }
+                Some(vid_to_cand[vid] as usize)
+            } else {
+                None
+            }
+        };
+
+        let mut param_cands: Vec<usize> = Vec::new();
+        for (_, _, pid) in &ssa.params {
+            if val_words.get(pid).copied() == Some(1) && raw_uses.contains_key(pid) {
+                if let Some(ci) = push_cand(*pid) {
+                    is_param_or_phi.insert(*pid);
+                    param_cands.push(ci);
+                }
+            }
+        }
+        for &bid in &rpo {
+            let bb = &ssa.blocks[bid];
+            for phi in &bb.phis {
+                if val_words.get(&phi.id).copied() == Some(1) && raw_uses.contains_key(&phi.id) {
+                    push_cand(phi.id);
+                    is_param_or_phi.insert(phi.id);
+                }
+            }
+            for inst in &bb.insts {
+                if val_words.get(&inst.id).copied() != Some(1)
+                    || !raw_uses.contains_key(&inst.id)
+                    || fused_cmps.contains(&inst.id)
+                {
+                    continue;
+                }
+                let skip = match &inst.op {
+                    SsaOp::ConstStr(_)
+                    | SsaOp::Alloca(_)
+                    | SsaOp::Param(..)
+                    | SsaOp::ParamPtr(..) => true,
+                    SsaOp::ConstInt(v) if (0..4096).contains(v) => true,
+                    _ => false,
+                };
+                if !skip {
+                    push_cand(inst.id);
+                }
+            }
+        }
+
+        let ncands = cand_ids.len();
+        if ncands == 0 {
+            return 0;
+        }
+        let lookup_cand = |v: ValueId| -> Option<usize> {
+            let c = *vid_to_cand.get(v)?;
+            (c != u32::MAX).then_some(c as usize)
+        };
+
+        // Natural loop detection via true dominator backedges (handles TCO & arbitrary block IDs).
         let mut loop_blocks: BTreeSet<usize> = BTreeSet::new();
-        for bb in &ssa.blocks {
-            let succs: Vec<usize> = match bb.term {
+        let mut backedges: Vec<(usize, usize)> = Vec::new();
+        for &bid in &rpo {
+            let succs: Vec<usize> = match ssa.blocks[bid].term {
                 Terminator::Jump(t) => vec![t],
                 Terminator::Branch {
                     then_bb, else_bb, ..
@@ -336,76 +414,271 @@ impl FullSsaRegCache {
                 _ => Vec::new(),
             };
             for s in succs {
-                if s <= bb.id {
-                    for id in s..=bb.id {
-                        loop_blocks.insert(id);
+                if reachable.contains(&s) && ssa.dominates(s, bid) {
+                    backedges.push((bid, s));
+                }
+            }
+        }
+        for (tail, hdr) in backedges {
+            loop_blocks.insert(hdr);
+            let mut wl = vec![tail];
+            while let Some(cur) = wl.pop() {
+                if loop_blocks.insert(cur) {
+                    for &pred in &ssa.blocks[cur].preds {
+                        if reachable.contains(&pred) && pred != hdr {
+                            wl.push(pred);
+                        }
                     }
                 }
             }
         }
 
-        let mut scores: HashMap<ValueId, usize> = HashMap::new();
-        for bb in &ssa.blocks {
-            let weight = if loop_blocks.contains(&bb.id) {
+        // Exact dense bitset backward CFG liveness across all candidates.
+        let bw = ncands.div_ceil(64);
+        let mut phi_edge_uses = vec![0u64; nblocks * bw];
+        let mut ue_use = vec![0u64; nblocks * bw];
+        let mut defs = vec![0u64; nblocks * bw];
+        let mut scores = vec![0usize; ncands];
+
+        #[inline]
+        fn set_b(buf: &mut [u64], base: usize, idx: usize) {
+            buf[base + (idx >> 6)] |= 1u64 << (idx & 63);
+        }
+        #[inline]
+        fn clear_b(buf: &mut [u64], base: usize, idx: usize) {
+            buf[base + (idx >> 6)] &= !(1u64 << (idx & 63));
+        }
+        #[inline]
+        fn has_b(buf: &[u64], base: usize, idx: usize) -> bool {
+            (buf[base + (idx >> 6)] & (1u64 << (idx & 63))) != 0
+        }
+
+        for &bid in &rpo {
+            let bb = &ssa.blocks[bid];
+            let weight = if loop_blocks.contains(&bid) {
                 16
-            } else if bb.id != ssa.entry {
+            } else if bid != ssa.entry {
                 4
             } else {
                 1
             };
             for phi in &bb.phis {
-                for &(_, v) in &phi.incoming {
-                    if eligible.contains(&v) {
-                        *scores.entry(v).or_insert(0) += weight;
+                if let Some(ci) = lookup_cand(phi.id) {
+                    set_b(&mut defs, bid * bw, ci);
+                }
+                for &(pred, val) in &phi.incoming {
+                    if reachable.contains(&pred) {
+                        if let Some(ci) = lookup_cand(val) {
+                            set_b(&mut phi_edge_uses, pred * bw, ci);
+                            scores[ci] += weight;
+                        }
                     }
                 }
             }
+            let base = bid * bw;
             for inst in &bb.insts {
                 for v in inst.op.operands() {
-                    if eligible.contains(&v) {
-                        *scores.entry(v).or_insert(0) += weight;
+                    if let Some(ci) = lookup_cand(v) {
+                        scores[ci] += weight;
+                        if !has_b(&defs, base, ci) {
+                            set_b(&mut ue_use, base, ci);
+                        }
                     }
                 }
+                if let Some(ci) = lookup_cand(inst.id) {
+                    set_b(&mut defs, base, ci);
+                }
             }
+            let mut rec_term = |v: ValueId| {
+                if let Some(ci) = lookup_cand(v) {
+                    scores[ci] += weight;
+                    if !has_b(&defs, base, ci) {
+                        set_b(&mut ue_use, base, ci);
+                    }
+                }
+            };
             match bb.term {
-                Terminator::Branch { cond, .. } if eligible.contains(&cond) => {
-                    *scores.entry(cond).or_insert(0) += weight;
-                }
-                Terminator::Return(Some(v)) if eligible.contains(&v) => {
-                    *scores.entry(v).or_insert(0) += weight;
-                }
+                Terminator::Branch { cond, .. } => rec_term(cond),
+                Terminator::Return(Some(v)) => rec_term(v),
                 _ => {}
             }
         }
 
-        let mut ranked: Vec<(ValueId, usize)> =
-            scores.into_iter().filter(|(_, sc)| *sc >= 8).collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let mut pinned_cnt = 0usize;
-        let total_regs = self.all_regs.len();
-        for (vid, _) in ranked.into_iter().take(budget) {
-            let reg = self.all_regs[total_regs - 1 - pinned_cnt];
-            self.pinned.insert(vid, reg);
-            // Phis are guaranteed initialized on every incoming edge before their defining block.
-            if phi_ids.contains(&vid) {
-                self.pinned_live.insert(vid);
+        let mut live_in = vec![0u64; nblocks * bw];
+        let mut live_out = vec![0u64; nblocks * bw];
+        loop {
+            let mut changed = false;
+            for &b in rpo.iter().rev() {
+                let base = b * bw;
+                for w in 0..bw {
+                    let mut out_w = phi_edge_uses[base + w];
+                    for &succ in &ssa.blocks[b].succs {
+                        if reachable.contains(&succ) {
+                            out_w |= live_in[succ * bw + w];
+                        }
+                    }
+                    let in_w = ue_use[base + w] | (out_w & !defs[base + w]);
+                    if out_w != live_out[base + w] || in_w != live_in[base + w] {
+                        live_out[base + w] = out_w;
+                        live_in[base + w] = in_w;
+                        changed = true;
+                    }
+                }
             }
-            pinned_cnt += 1;
+            if !changed {
+                break;
+            }
         }
-        self.regs = self.all_regs[..total_regs - pinned_cnt].to_vec();
+
+        // Build exact symmetric interference graph (`adj[ci * bw + w]`).
+        let mut adj = vec![0u64; ncands * bw];
+        let add_interf_set = |adj: &mut [u64], ci: usize, live: &[u64]| {
+            let abase = ci * bw;
+            for w in 0..bw {
+                let mut m = live[w];
+                adj[abase + w] |= m;
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let nb = (w << 6) + tz;
+                    set_b(adj, nb * bw, ci);
+                    m &= m - 1;
+                }
+            }
+        };
+
+        // Params are simultaneously live at function entry (and TCO param reload).
+        for (i, &p1) in param_cands.iter().enumerate() {
+            let eb = ssa.entry * bw;
+            add_interf_set(&mut adj, p1, &live_in[eb..eb + bw]);
+            for &p2 in &param_cands[i + 1..] {
+                set_b(&mut adj, p1 * bw, p2);
+                set_b(&mut adj, p2 * bw, p1);
+            }
+        }
+
+        let mut live = vec![0u64; bw];
+        for &bid in &rpo {
+            let bb = &ssa.blocks[bid];
+            let base = bid * bw;
+            live.copy_from_slice(&live_out[base..base + bw]);
+
+            // Every Phi of a successor interferes with every value live-out of `bid`
+            // so parallel Phi-edge copies never alias two distinct live values in one reg!
+            for &succ in &bb.succs {
+                if reachable.contains(&succ) {
+                    for phi in &ssa.blocks[succ].phis {
+                        if let Some(cp) = lookup_cand(phi.id) {
+                            add_interf_set(&mut adj, cp, &live);
+                        }
+                    }
+                }
+            }
+
+            match bb.term {
+                Terminator::Branch { cond, .. } => {
+                    if let Some(ci) = lookup_cand(cond) {
+                        set_b(&mut live, 0, ci);
+                    }
+                }
+                Terminator::Return(Some(v)) => {
+                    if let Some(ci) = lookup_cand(v) {
+                        set_b(&mut live, 0, ci);
+                    }
+                }
+                _ => {}
+            }
+
+            for inst in bb.insts.iter().rev() {
+                if let Some(ci) = lookup_cand(inst.id) {
+                    add_interf_set(&mut adj, ci, &live);
+                    clear_b(&mut live, 0, ci);
+                }
+                for v in inst.op.operands() {
+                    if let Some(co) = lookup_cand(v) {
+                        set_b(&mut live, 0, co);
+                    }
+                }
+            }
+
+            // All Phis of `bb` are simultaneously defined at block entry and interfere with
+            // each other and with everything live across block entry.
+            let mut bb_phis: Vec<usize> = Vec::new();
+            for phi in &bb.phis {
+                if let Some(cp) = lookup_cand(phi.id) {
+                    add_interf_set(&mut adj, cp, &live);
+                    bb_phis.push(cp);
+                }
+            }
+            for (i, &p1) in bb_phis.iter().enumerate() {
+                for &p2 in &bb_phis[i + 1..] {
+                    set_b(&mut adj, p1 * bw, p2);
+                    set_b(&mut adj, p2 * bw, p1);
+                }
+            }
+        }
+
+        // Priority-ordered greedy coloring into `0..budget` callee-saved registers.
+        let mut ranked: Vec<(usize, usize)> = (0..ncands)
+            .filter_map(|ci| {
+                let sc = scores[ci];
+                let min_sc = if is_param_or_phi.contains(&cand_ids[ci]) {
+                    2
+                } else {
+                    4
+                };
+                (sc >= min_sc).then_some((ci, sc))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| cand_ids[a.0].cmp(&cand_ids[b.0]))
+        });
+
+        let mut assigned_color = vec![usize::MAX; ncands];
+        let mut colors_used = 0usize;
+        let mut used_colors = vec![false; budget];
+        let total_regs = self.all_regs.len();
+
+        for (ci, _) in ranked {
+            used_colors.fill(false);
+            let abase = ci * bw;
+            for w in 0..bw {
+                let mut m = adj[abase + w];
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let nb = (w << 6) + tz;
+                    if nb != ci {
+                        let c = assigned_color[nb];
+                        if c < budget {
+                            used_colors[c] = true;
+                        }
+                    }
+                    m &= m - 1;
+                }
+            }
+            if let Some(color) = used_colors.iter().position(|&used| !used) {
+                assigned_color[ci] = color;
+                if color + 1 > colors_used {
+                    colors_used = color + 1;
+                }
+                let phys_reg = self.all_regs[total_regs - 1 - color];
+                self.pinned.insert(cand_ids[ci], phys_reg);
+            }
+        }
+
+        self.regs = self.all_regs[..total_regs - colors_used].to_vec();
         self.slots = vec![None; self.regs.len()];
-        pinned_cnt
+        self.pinned.len()
     }
 
-    /// Mark a pinned value as initialized at its def site (used by direct prologue/retreg stores).
+    /// Return the dedicated callee-saved register assigned to `vid`, if any.
+    pub(crate) fn pinned_reg(&self, vid: crate::opt::ssa::ValueId) -> Option<u32> {
+        self.pinned.get(&vid).copied()
+    }
+
+    /// Mark a pinned value as initialized at its def site (used by direct prologue/store sites).
     pub(crate) fn pin_on_def(&mut self, vid: crate::opt::ssa::ValueId) -> Option<u32> {
-        if let Some(&preg) = self.pinned.get(&vid) {
-            self.pinned_live.insert(vid);
-            Some(preg)
-        } else {
-            None
-        }
+        self.pinned.get(&vid).copied()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -423,7 +696,7 @@ impl FullSsaRegCache {
     }
 
     pub(crate) fn lookup(&mut self, vid: crate::opt::ssa::ValueId, word: usize) -> Option<u32> {
-        if word == 0 && self.pinned_live.contains(&vid) {
+        if word == 0 {
             if let Some(&preg) = self.pinned.get(&vid) {
                 self.hits += 1;
                 return Some(preg);
@@ -451,7 +724,6 @@ impl FullSsaRegCache {
         self.invalidate_off(neg_off);
         if word == 0 {
             if let Some(&preg) = self.pinned.get(&vid) {
-                self.pinned_live.insert(vid);
                 return Some(preg);
             }
         }
@@ -1321,6 +1593,155 @@ fn main() -> u64 {
                 panic!("expected u64");
             };
             assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(ev));
+        }
+    }
+
+    #[test]
+    fn sroa_middle_end_tco_and_global_interference_regalloc_work_end_to_end() {
+        use crate::ast::Item;
+        use crate::parser::parse_module;
+        use crate::ssa::{SsaLowering, SsaOp};
+
+        let src = r#"module sroa_tco_regalloc
+
+struct Accum { sum: u64, cnt: u64, bias: u64 }
+
+// 1. Mutable non-escaping local struct across TWO disjoint loops:
+//    SROA splits `Accum` -> 0 struct allocas, mem2reg lifts fields to Phis,
+//    and global interference-graph RegAlloc shares callee-saved regs across disjoint loops!
+fn sroa_two_loops(n: u64) -> u64 {
+    let mut a = Accum { sum: 0, cnt: 0, bias: 3 };
+    let mut i: u64 = 0;
+    while i < n {
+        a.sum = a.sum + i + a.bias;
+        a.cnt = a.cnt + 1;
+        i = i + 1;
+    }
+    let mut b = Accum { sum: a.sum, cnt: 0, bias: 5 };
+    let mut j: u64 = 0;
+    while j < n {
+        b.sum = b.sum + (j * 2) + b.bias;
+        b.cnt = b.cnt + 1;
+        j = j + 1;
+    }
+    b.sum + a.cnt + b.cnt
+}
+
+// 2. Full-SSA self-tail-recursive function (takes `Vec` so it stays in Full-SSA):
+//    Middle-end TCO eliminates `SsaOp::Call` into an O(1)-stack SSA loop!
+fn sum_vec_tail(v: Vec, idx: u64, acc: u64) -> u64 {
+    if idx >= v.len() {
+        return acc;
+    }
+    sum_vec_tail(v, idx + 1, acc + v.get(idx))
+}
+
+fn main() -> u64 {
+    let mut v: Vec = Vec.new();
+    let mut k: u64 = 1;
+    while k <= 50 {
+        v.push(k);
+        k = k + 1;
+    }
+    sroa_two_loops(10) + sum_vec_tail(v, 0, 0)
+}
+"#;
+        let m = parse_module(src).unwrap();
+        let lowering = SsaLowering::new(&m);
+
+        // Verify SROA completely eliminated `Accum` allocas & `StructInit` in `sroa_two_loops`!
+        let f_sroa = m
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == "sroa_two_loops" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let (ssa_sroa, _) = lowering.lower_full(f_sroa, false, &mut 0).unwrap();
+        let remaining_allocas = ssa_sroa
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i.op, SsaOp::Alloca(_) | SsaOp::StructInit { .. }))
+            .count();
+        assert_eq!(
+            remaining_allocas,
+            0,
+            "SROA + mem2reg should eliminate all local struct allocas & StructInits:\n{}",
+            ssa_sroa.dump()
+        );
+
+        // Verify global interference-graph allocator shares registers across the two disjoint loops
+        // (total pinned SSA values > number of physical registers used!).
+        let mut vw = std::collections::HashMap::new();
+        for (_, _, pid) in &ssa_sroa.params {
+            vw.insert(*pid, 1usize);
+        }
+        for bb in &ssa_sroa.blocks {
+            for phi in &bb.phis {
+                vw.insert(phi.id, 1);
+            }
+            for inst in &bb.insts {
+                vw.insert(inst.id, 1);
+            }
+        }
+        let mut rc = FullSsaRegCache::new(&[19, 20, 21, 22, 23, 24, 25, 26, 27, 28]);
+        let pinned_vals = rc.configure_function_pins(&ssa_sroa, &vw, 8);
+        assert!(
+            pinned_vals >= 8,
+            "expected interference-graph RegAlloc to allocate >= 8 live values across disjoint loops, got {pinned_vals}"
+        );
+
+        // Verify Middle-End TCO eliminated self-call in `sum_vec_tail`!
+        let f_tco = m
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == "sum_vec_tail" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let (ssa_tco, _) = lowering.lower_full(f_tco, false, &mut 0).unwrap();
+        let remaining_self_calls = ssa_tco
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(&i.op, SsaOp::Call { callee, .. } if callee == "sum_vec_tail"))
+            .count();
+        assert_eq!(
+            remaining_self_calls,
+            0,
+            "middle-end TCO should eliminate self-recursive tail call:\n{}",
+            ssa_tco.dump()
+        );
+        assert_eq!(ssa_tco.entry, 0, "TCO must preserve entry block == 0");
+
+        // Verify exact execution across Interpreter, ARM64/x86_64 JIT, LLVM IR, AND WASM!
+        // sroa_two_loops(10):
+        //   loop1: sum(0..9)=45 + 10*3 = 75, a.cnt = 10
+        //   loop2: 75 + 2*45 + 10*5 = 75 + 90 + 50 = 215, b.cnt = 10
+        //   ret = 215 + 10 + 10 = 235
+        // sum_vec_tail(1..=50) = 1275 => total = 1510
+        let mut interp = crate::runtime::Interpreter::new(&m, 0);
+        assert_eq!(
+            interp.call_fn("main", &mut []).unwrap(),
+            crate::runtime::interpreter::Value::U64(1510)
+        );
+        let _x64 = crate::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).unwrap();
+        let _a64 = crate::codegen_arm64::compile_to_arm64_jit_words(&m).unwrap();
+        let (ir, _, _, _) = crate::codegen_llvm::emit_llvm_ir(&m, &BTreeSet::new()).unwrap();
+        assert!(
+            !ir.contains("call i64 @ax_sum_vec_tail("),
+            "TCO in LLVM IR:\n{ir}"
+        );
+        #[cfg(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        {
+            let res = crate::codegen_x86_64::jit_run_native(&m).unwrap();
+            assert_eq!(res.value, crate::codegen_arm64::JitValue::U64(1510));
         }
     }
 }

@@ -127,8 +127,16 @@ pub fn run() {
         #[cfg(unix)]
         {
             let sock = flag_val(&args, "--socket").unwrap_or_else(|| "/tmp/axiomd.sock".into());
+            let cache_dir = flag_val(&args, "--cache-dir").map(PathBuf::from);
             let mut daemon = crate::inc_jit::AxiomDaemonEngine::new();
-            if let Err(e) = daemon.serve_unix_socket(Path::new(&sock)) {
+            if let Some(ref dir) = cache_dir {
+                daemon.load_cache_from_dir(dir);
+            }
+            let res = daemon.serve_unix_socket(Path::new(&sock));
+            if let Some(ref dir) = cache_dir {
+                let _ = daemon.save_cache_to_dir(dir);
+            }
+            if let Err(e) = res {
                 eprintln!("daemon error: {}", e);
                 process::exit(1);
             }
@@ -220,7 +228,8 @@ pub fn run() {
     }
     if cmd == "test" {
         let jit_flag = args.iter().any(|a| a == "--jit");
-        if let Err(e) = runner::run_axiom_tests(path, jit_flag) {
+        let incremental_flag = args.iter().any(|a| a == "--incremental");
+        if let Err(e) = runner::run_axiom_tests(path, jit_flag, incremental_flag) {
             eprintln!("{}", e);
             process::exit(1);
         }

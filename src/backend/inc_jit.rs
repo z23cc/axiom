@@ -195,7 +195,7 @@ impl IncrementalJitEngine {
             recompiled,
             parallel_threads,
         }) = refresh(&mut self.arm64_cache, module, |m, lowering, f, key| {
-            let Some(c) = compile_single_fn_arm64_jit(m, lowering, f)? else {
+            let Some(c) = compile_single_fn_arm64_jit(m, lowering, f, &key)? else {
                 return Ok(None);
             };
             Ok(Some(CachedFn {
@@ -279,7 +279,7 @@ impl IncrementalJitEngine {
             recompiled,
             parallel_threads,
         }) = refresh(&mut self.x86_cache, module, |m, lowering, f, key| {
-            let Some(c) = compile_single_fn_x86_64_jit(m, lowering, f)? else {
+            let Some(c) = compile_single_fn_x86_64_jit(m, lowering, f, &key)? else {
                 return Ok(None);
             };
             Ok(Some(CachedFn {
@@ -569,6 +569,14 @@ impl AxiomDaemonEngine {
         }
     }
 
+    pub fn load_cache_from_dir(&mut self, dir: &std::path::Path) {
+        self.verify_db = crate::verify::incremental::IncrementalDb::load_from_dir(dir);
+    }
+
+    pub fn save_cache_to_dir(&self, dir: &std::path::Path) -> Result<(), String> {
+        self.verify_db.save_to_dir(dir)
+    }
+
     pub fn run_source(&mut self, source: &str) -> Result<IncrementalRunResult, String> {
         let m = crate::frontend::parser::parse_module(source).map_err(|e| e.message)?;
         let report = self.verify_db.check_incremental(&m);
@@ -593,6 +601,219 @@ impl AxiomDaemonEngine {
         Ok(self.verify_db.check_incremental(&m))
     }
 
+    fn load_module_from_request(&self, line: &str) -> Result<Module, String> {
+        if let Some(path) = crate::util::json::get_str(line, "path") {
+            let ws = crate::frontend::workspace::load_workspace(std::path::Path::new(&path))?;
+            Ok(ws.merged)
+        } else {
+            let src = crate::util::json::get_str(line, "source").unwrap_or_default();
+            crate::frontend::parser::parse_module(&src).map_err(|e| e.message)
+        }
+    }
+
+    /// Dispatch a single JSON-line daemon request (`run` | `check` | `test` | `repo_map` | `stats` | `shutdown`).
+    /// Returns `(json_line_with_newline, should_shutdown)`.
+    pub fn handle_request_line(&mut self, line: &str) -> (String, bool) {
+        let cmd = crate::util::json::get_str(line, "cmd").unwrap_or_default();
+        match cmd.as_str() {
+            "run" => match self.load_module_from_request(line) {
+                Ok(m) => {
+                    let report = self.verify_db.check_incremental(&m);
+                    if report.tier0.has_errors() {
+                        return (
+                            format!(
+                                "{{\"ok\":false,\"error\":{}}}\n",
+                                crate::util::json::esc(&format!(
+                                    "Tier 0 errors: {:?}",
+                                    report.tier0.diagnostics
+                                ))
+                            ),
+                            false,
+                        );
+                    }
+                    if let Some(v) = report
+                        .verifications
+                        .iter()
+                        .find(|v| v.status.blocks_codegen())
+                    {
+                        return (
+                            format!(
+                                "{{\"ok\":false,\"error\":{}}}\n",
+                                crate::util::json::esc(&format!(
+                                    "{}: {}",
+                                    v.fn_name,
+                                    v.status.as_str()
+                                ))
+                            ),
+                            false,
+                        );
+                    }
+                    match self.jit.run_incremental(&m) {
+                        Ok(r) => (
+                            format!(
+                                "{{\"ok\":true,\"value\":{},\"compile_us\":{},\"exec_ns\":{},\"cache_hits\":{},\"recompiled_fns\":{},\"parallel_threads\":{},\"z3_cache_hits\":{},\"z3_invocations\":{}}}\n",
+                                crate::util::json::esc(&r.value.display()),
+                                r.compile_us,
+                                r.exec_ns,
+                                r.cache_hits,
+                                r.recompiled_fns,
+                                r.parallel_threads,
+                                report.cache_hits,
+                                report.z3_invocations
+                            ),
+                            false,
+                        ),
+                        Err(e) => (
+                            format!(
+                                "{{\"ok\":false,\"error\":{}}}\n",
+                                crate::util::json::esc(&e)
+                            ),
+                            false,
+                        ),
+                    }
+                }
+                Err(e) => (
+                    format!(
+                        "{{\"ok\":false,\"error\":{}}}\n",
+                        crate::util::json::esc(&e)
+                    ),
+                    false,
+                ),
+            },
+            "check" => match self.load_module_from_request(line) {
+                Ok(m) => {
+                    let rep = self.verify_db.check_incremental(&m);
+                    let proven = rep
+                        .verifications
+                        .iter()
+                        .filter(|v| v.status == crate::verify::smt::VerifyStatus::Proven)
+                        .count();
+                    let failed = rep
+                        .verifications
+                        .iter()
+                        .filter(|v| v.status.blocks_codegen())
+                        .count();
+                    let ok = !rep.tier0.has_errors() && failed == 0;
+                    (
+                        format!(
+                            "{{\"ok\":{},\"module\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}\n",
+                            ok,
+                            crate::util::json::esc(&rep.module_name),
+                            rep.tier0.diagnostics.len(),
+                            proven,
+                            failed,
+                            rep.cache_hits,
+                            rep.z3_invocations,
+                            rep.early_cutoffs,
+                            rep.elapsed_us
+                        ),
+                        false,
+                    )
+                }
+                Err(e) => (
+                    format!(
+                        "{{\"ok\":false,\"error\":{}}}\n",
+                        crate::util::json::esc(&e)
+                    ),
+                    false,
+                ),
+            },
+            "test" => match self.load_module_from_request(line) {
+                Ok(m) => {
+                    let t0 = Instant::now();
+                    let rep = self.verify_db.check_incremental(&m);
+                    let z3_failed = rep
+                        .verifications
+                        .iter()
+                        .filter(|v| v.status.blocks_codegen())
+                        .count();
+                    if rep.tier0.has_errors() || z3_failed > 0 {
+                        return (
+                            format!(
+                                "{{\"ok\":false,\"tier0_errors\":{},\"z3_failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"elapsed_us\":{}}}\n",
+                                rep.tier0.diagnostics.len(),
+                                z3_failed,
+                                rep.cache_hits,
+                                rep.z3_invocations,
+                                t0.elapsed().as_micros()
+                            ),
+                            false,
+                        );
+                    }
+                    let mut passed = 0usize;
+                    let mut failed = 0usize;
+                    for item in &m.items {
+                        if let Item::Test(t) = item {
+                            let mut interp =
+                                crate::runtime::Interpreter::new(&m, 0xA10_7E57);
+                            if interp.run_test(t).is_ok() {
+                                passed += 1;
+                            } else {
+                                failed += 1;
+                            }
+                        }
+                    }
+                    (
+                        format!(
+                            "{{\"ok\":{},\"passed\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}\n",
+                            failed == 0,
+                            passed,
+                            failed,
+                            rep.cache_hits,
+                            rep.z3_invocations,
+                            rep.early_cutoffs,
+                            t0.elapsed().as_micros()
+                        ),
+                        false,
+                    )
+                }
+                Err(e) => (
+                    format!(
+                        "{{\"ok\":false,\"error\":{}}}\n",
+                        crate::util::json::esc(&e)
+                    ),
+                    false,
+                ),
+            },
+            "repo_map" => {
+                let path = crate::util::json::get_str(line, "path").unwrap_or_else(|| ".".into());
+                match crate::ai::superopt::build_repo_spec_index(std::path::Path::new(&path)) {
+                    Ok(idx) => {
+                        let body = crate::ai::superopt::render_repo_spec_json(&idx)
+                            .replace('\n', " ");
+                        (format!("{{\"ok\":true,\"repo_map\":{body}}}\n"), false)
+                    }
+                    Err(e) => (
+                        format!(
+                            "{{\"ok\":false,\"error\":{}}}\n",
+                            crate::util::json::esc(&e)
+                        ),
+                        false,
+                    ),
+                }
+            }
+            "stats" => (
+                format!(
+                    "{{\"ok\":true,\"total_runs\":{},\"cumulative_cache_hits\":{},\"cumulative_recompiles\":{},\"verify_cache_entries\":{}}}\n",
+                    self.jit.total_runs,
+                    self.jit.cumulative_cache_hits,
+                    self.jit.cumulative_recompiles,
+                    self.verify_db.cache_len()
+                ),
+                false,
+            ),
+            "shutdown" => (
+                "{\"ok\":true,\"status\":\"shutting_down\"}\n".to_string(),
+                true,
+            ),
+            _ => (
+                "{\"ok\":false,\"error\":\"unknown axiomd cmd (use run|check|test|repo_map|stats|shutdown)\"}\n"
+                    .to_string(),
+                false,
+            ),
+        }
+    }
+
     /// Run a local Unix Domain Socket JSON-line server (`axiom daemon --socket <path>`).
     #[cfg(unix)]
     pub fn serve_unix_socket(&mut self, socket_path: &std::path::Path) -> Result<(), String> {
@@ -608,7 +829,7 @@ impl AxiomDaemonEngine {
             )
         })?;
         eprintln!(
-            "⚡ axiomd v3.0 resident engine listening on {}",
+            "⚡ axiomd v3.2 resident engine listening on {}",
             socket_path.display()
         );
         for stream in listener.incoming() {
@@ -620,42 +841,34 @@ impl AxiomDaemonEngine {
             if reader.read_line(&mut line).is_err() {
                 continue;
             }
-            let cmd = crate::util::json::get_str(&line, "cmd").unwrap_or_default();
-            let resp = match cmd.as_str() {
-                "run" => {
-                    let src = crate::util::json::get_str(&line, "source").unwrap_or_default();
-                    match self.run_source(&src) {
-                        Ok(r) => format!(
-                            "{{\"ok\":true,\"value\":{},\"compile_us\":{},\"exec_ns\":{},\"cache_hits\":{},\"recompiled_fns\":{},\"parallel_threads\":{}}}\n",
-                            crate::util::json::esc(&r.value.display()),
-                            r.compile_us,
-                            r.exec_ns,
-                            r.cache_hits,
-                            r.recompiled_fns,
-                            r.parallel_threads
-                        ),
-                        Err(e) => format!(
-                            "{{\"ok\":false,\"error\":{}}}\n",
-                            crate::util::json::esc(&e)
-                        ),
-                    }
-                }
-                "stats" => format!(
-                    "{{\"ok\":true,\"total_runs\":{},\"cumulative_cache_hits\":{},\"cumulative_recompiles\":{}}}\n",
-                    self.jit.total_runs,
-                    self.jit.cumulative_cache_hits,
-                    self.jit.cumulative_recompiles
-                ),
-                "shutdown" => {
-                    let _ = stream.write_all(b"{\"ok\":true,\"status\":\"shutting_down\"}\n");
-                    break;
-                }
-                _ => "{\"ok\":false,\"error\":\"unknown axiomd cmd (use run|stats|shutdown)\"}\n"
-                    .to_string(),
-            };
+            let (resp, shutdown) = self.handle_request_line(&line);
             let _ = stream.write_all(resp.as_bytes());
+            if shutdown {
+                break;
+            }
         }
         let _ = std::fs::remove_file(socket_path);
         Ok(())
     }
+}
+
+/// Send a single JSON-line request to a running `axiomd` Unix socket, returning the reply line.
+#[cfg(unix)]
+pub fn try_query_daemon(socket_path: &std::path::Path, request_json: &str) -> Option<String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let mut stream = UnixStream::connect(socket_path).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    stream.write_all(request_json.as_bytes()).ok()?;
+    if !request_json.ends_with('\n') {
+        stream.write_all(b"\n").ok()?;
+    }
+    let _ = stream.flush();
+    let mut reply = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut reply).ok()?;
+    (!reply.is_empty()).then_some(reply)
 }

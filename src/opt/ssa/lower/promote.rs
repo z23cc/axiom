@@ -3,15 +3,28 @@
 
 use super::*;
 
-/// Optimize a Full-SSA function uniformly across LLVM, ARM64, and x86_64:
+/// Optimize a Full-SSA function uniformly across LLVM, ARM64, x86_64, and WASM:
 ///   1. Promote non-escaping single-store `Alloca`s (any type) directly to their stored SSA value.
-///   2. Promote non-escaping multi-store scalar `Alloca`s (`u64`/`i64`/`f64`/`bool`) into real
-///      SSA `Phi` nodes (Cytron mem2reg), while preserving allocas matched by `detect_ssa_simd_loops`.
-///   3. Run `run_full_ssa_pipeline` (SCCP / GVN / LICM / CopyProp+DCE) on non-SIMD functions.
-pub(super) fn optimize_full_ssa(ssa: &mut SsaFn) {
+///   2. SROA: split non-escaping local scalar-field `struct` `Alloca`s into per-field scalar allocas.
+///   3. Eliminate direct self-tail calls into SSA entry-header loops (when `allow_tco`).
+///   4. Promote non-escaping multi-store scalar `Alloca`s (`u64`/`i64`/`f64`/`bool`) into Pruned
+///      SSA `Phi` nodes (while preserving allocas matched by `detect_ssa_simd_loops`).
+///   5. Run `run_full_ssa_pipeline` (SCCP / GVN / LICM / bounds elision / Select / CopyProp+DCE).
+pub(super) fn optimize_full_ssa(
+    ssa: &mut SsaFn,
+    structs: &HashMap<&str, &StructDef>,
+    allow_tco: bool,
+) {
     promote_single_store_allocas(ssa);
+    let sroa_fired = sroa_local_structs(ssa, structs);
+    if sroa_fired {
+        promote_single_store_allocas(ssa);
+    }
+    if allow_tco {
+        ssa.eliminate_self_tail_calls();
+    }
     if ssa.blocks.len() <= 1 {
-        if ssa.blocks.first().is_some_and(|b| b.insts.len() > 8) {
+        if sroa_fired || ssa.blocks.first().is_some_and(|b| b.insts.len() > 8) {
             ssa.run_full_ssa_pipeline();
         }
         return;
@@ -31,7 +44,368 @@ pub(super) fn optimize_full_ssa(ssa: &mut SsaFn) {
     promote_multi_store_scalar_allocas(ssa, &simd_protected);
     if simd_loops.is_empty() {
         ssa.run_full_ssa_pipeline();
+        ssa.merge_linear_blocks();
     }
+}
+
+/// Scalar Replacement of Aggregates (SROA) for non-escaping local structs whose fields are all
+/// 1-word scalars (`u64`/`i64`/`f64`/`bool`, up to 8 fields). Splits the aggregate `Alloca` into
+/// per-field scalar `Alloca`s so `promote_single_store_allocas` & `promote_multi_store_scalar_allocas`
+/// lift hot mutable local structs completely into registers / loop Phi nodes with zero stack traffic.
+fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> bool {
+    let scalar_ssa_ty = |ty: &TypeExpr| -> Option<(TypeExpr, SsaType)> {
+        let u = unwrap_ty(ty);
+        match u {
+            TypeExpr::U64 => Some((u, SsaType::U64)),
+            TypeExpr::I64 => Some((u, SsaType::I64)),
+            TypeExpr::F64 => Some((u, SsaType::F64)),
+            TypeExpr::Bool => Some((u, SsaType::Bool)),
+            _ => None,
+        }
+    };
+
+    // 1. Collect candidate struct allocas.
+    let mut cands: BTreeMap<ValueId, (String, Vec<(TypeExpr, SsaType)>)> = BTreeMap::new();
+    let mut struct_init_fields: HashMap<ValueId, (String, Vec<ValueId>)> = HashMap::new();
+    for bb in &ssa.blocks {
+        for inst in &bb.insts {
+            if let SsaOp::StructInit { name, fields } = &inst.op {
+                struct_init_fields.insert(inst.id, (name.clone(), fields.clone()));
+            }
+            if let SsaOp::Alloca(aty) = &inst.op {
+                if let TypeExpr::Named(sname) = unwrap_ty(aty) {
+                    if let Some(sdef) = structs.get(sname.as_str()) {
+                        if !sdef.fields.is_empty() && sdef.fields.len() <= 8 {
+                            let mut f_tys = Vec::with_capacity(sdef.fields.len());
+                            let mut ok = true;
+                            for f in &sdef.fields {
+                                if let Some(pair) = scalar_ssa_ty(&f.ty) {
+                                    f_tys.push(pair);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                cands.insert(inst.id, (sname, f_tys));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+
+    // 2. Escape & usage analysis across all blocks.
+    let mut escaped: BTreeSet<ValueId> = BTreeSet::new();
+    let mut loads_of: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut field_addrs: HashMap<ValueId, (ValueId, usize)> = HashMap::new();
+    for bb in &ssa.blocks {
+        for inst in &bb.insts {
+            match &inst.op {
+                SsaOp::Load { ptr, .. } if cands.contains_key(ptr) => {
+                    loads_of.insert(inst.id, *ptr);
+                }
+                SsaOp::FieldAddr {
+                    ptr,
+                    struct_name,
+                    field_idx,
+                    ..
+                } if cands.contains_key(ptr) => {
+                    let (sname, ftys) = &cands[ptr];
+                    if struct_name == sname && *field_idx < ftys.len() {
+                        field_addrs.insert(inst.id, (*ptr, *field_idx));
+                    } else {
+                        escaped.insert(*ptr);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut load_fields_used: HashMap<ValueId, BTreeSet<usize>> = HashMap::new();
+    for bb in &ssa.blocks {
+        for phi in &bb.phis {
+            for &(_, v) in &phi.incoming {
+                if cands.contains_key(&v) {
+                    escaped.insert(v);
+                }
+                if let Some(&aid) = loads_of.get(&v) {
+                    escaped.insert(aid);
+                }
+                if let Some(&(aid, _)) = field_addrs.get(&v) {
+                    escaped.insert(aid);
+                }
+            }
+        }
+        for inst in &bb.insts {
+            match &inst.op {
+                SsaOp::Store { ptr, val } => {
+                    if cands.contains_key(val) {
+                        escaped.insert(*val);
+                    }
+                    if let Some(&aid) = loads_of.get(val) {
+                        escaped.insert(aid);
+                    }
+                    if let Some(&(aid, _)) = field_addrs.get(val) {
+                        escaped.insert(aid);
+                    }
+                    if let Some(&aid) = loads_of.get(ptr) {
+                        escaped.insert(aid);
+                    }
+                }
+                SsaOp::Load { ptr, .. } => {
+                    if let Some(&aid) = loads_of.get(ptr) {
+                        escaped.insert(aid);
+                    }
+                }
+                SsaOp::FieldAddr { ptr, .. } => {
+                    if let Some(&aid) = loads_of.get(ptr) {
+                        escaped.insert(aid);
+                    }
+                    if let Some(&(aid, _)) = field_addrs.get(ptr) {
+                        escaped.insert(aid);
+                    }
+                }
+                SsaOp::FieldGet {
+                    base,
+                    struct_name,
+                    field_idx,
+                } => {
+                    if cands.contains_key(base) {
+                        escaped.insert(*base);
+                    }
+                    if let Some(&(aid, _)) = field_addrs.get(base) {
+                        escaped.insert(aid);
+                    }
+                    if let Some(&aid) = loads_of.get(base) {
+                        let (sname, ftys) = &cands[&aid];
+                        if struct_name == sname && *field_idx < ftys.len() {
+                            load_fields_used
+                                .entry(*base)
+                                .or_default()
+                                .insert(*field_idx);
+                        } else {
+                            escaped.insert(aid);
+                        }
+                    }
+                }
+                other => {
+                    for opnd in other.operands() {
+                        if cands.contains_key(&opnd) {
+                            escaped.insert(opnd);
+                        }
+                        if let Some(&aid) = loads_of.get(&opnd) {
+                            escaped.insert(aid);
+                        }
+                        if let Some(&(aid, _)) = field_addrs.get(&opnd) {
+                            escaped.insert(aid);
+                        }
+                    }
+                }
+            }
+        }
+        let check_term = |v: ValueId, escaped: &mut BTreeSet<ValueId>| {
+            if cands.contains_key(&v) {
+                escaped.insert(v);
+            }
+            if let Some(&aid) = loads_of.get(&v) {
+                escaped.insert(aid);
+            }
+            if let Some(&(aid, _)) = field_addrs.get(&v) {
+                escaped.insert(aid);
+            }
+        };
+        match bb.term {
+            Terminator::Branch { cond, .. } => check_term(cond, &mut escaped),
+            Terminator::Return(Some(v)) => check_term(v, &mut escaped),
+            _ => {}
+        }
+    }
+
+    let eligible: BTreeMap<ValueId, (String, Vec<(TypeExpr, SsaType)>)> = cands
+        .into_iter()
+        .filter(|(aid, _)| !escaped.contains(aid))
+        .collect();
+    if eligible.is_empty() {
+        return false;
+    }
+
+    // 3. Allocate fresh per-field scalar alloca IDs for each eligible struct alloca.
+    let mut field_allocas: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    for (&aid, (_, ftys)) in &eligible {
+        let mut slots = Vec::with_capacity(ftys.len());
+        for _ in 0..ftys.len() {
+            let id = ssa.next_val;
+            ssa.next_val += 1;
+            slots.push(id);
+        }
+        field_allocas.insert(aid, slots);
+    }
+
+    // 4. Rewrite instructions in one pass, snapshotting field loads at the exact `Load(aid)` point.
+    let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut load_snaps: HashMap<(ValueId, usize), ValueId> = HashMap::new();
+
+    for bb in &mut ssa.blocks {
+        let old_insts = std::mem::take(&mut bb.insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len() + 4);
+        for inst in old_insts {
+            if let Some((_, ftys)) = eligible.get(&inst.id) {
+                let slots = &field_allocas[&inst.id];
+                for (i, (fty, _)) in ftys.iter().enumerate() {
+                    new_insts.push(SsaInst {
+                        id: slots[i],
+                        ty: SsaType::Ptr("__slot".into()),
+                        op: SsaOp::Alloca(fty.clone()),
+                        span: inst.span,
+                    });
+                }
+                continue;
+            }
+            if let Some(&(aid, fidx)) = field_addrs.get(&inst.id) {
+                if eligible.contains_key(&aid) {
+                    remap.insert(inst.id, field_allocas[&aid][fidx]);
+                    continue;
+                }
+            }
+            if let SsaOp::Store { ptr, val } = &inst.op {
+                if let Some((sname, ftys)) = eligible.get(ptr) {
+                    let slots = &field_allocas[ptr];
+                    if let Some((init_name, init_fields)) = struct_init_fields.get(val) {
+                        if init_name == sname && init_fields.len() == ftys.len() {
+                            for (i, &fv) in init_fields.iter().enumerate() {
+                                let sid = ssa.next_val;
+                                ssa.next_val += 1;
+                                new_insts.push(SsaInst {
+                                    id: sid,
+                                    ty: SsaType::Unit,
+                                    op: SsaOp::Store {
+                                        ptr: slots[i],
+                                        val: fv,
+                                    },
+                                    span: inst.span,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    for (i, (_, sty)) in ftys.iter().enumerate() {
+                        let fg_id = ssa.next_val;
+                        ssa.next_val += 1;
+                        new_insts.push(SsaInst {
+                            id: fg_id,
+                            ty: sty.clone(),
+                            op: SsaOp::FieldGet {
+                                base: *val,
+                                struct_name: sname.clone(),
+                                field_idx: i,
+                            },
+                            span: inst.span,
+                        });
+                        let sid = ssa.next_val;
+                        ssa.next_val += 1;
+                        new_insts.push(SsaInst {
+                            id: sid,
+                            ty: SsaType::Unit,
+                            op: SsaOp::Store {
+                                ptr: slots[i],
+                                val: fg_id,
+                            },
+                            span: inst.span,
+                        });
+                    }
+                    continue;
+                }
+            }
+            if let Some(&aid) = loads_of.get(&inst.id) {
+                if let Some((_, ftys)) = eligible.get(&aid) {
+                    let slots = &field_allocas[&aid];
+                    if let Some(used_fields) = load_fields_used.get(&inst.id) {
+                        for &fidx in used_fields {
+                            let snap_id = ssa.next_val;
+                            ssa.next_val += 1;
+                            let (fty, sty) = &ftys[fidx];
+                            new_insts.push(SsaInst {
+                                id: snap_id,
+                                ty: sty.clone(),
+                                op: SsaOp::Load {
+                                    ptr: slots[fidx],
+                                    ty: fty.clone(),
+                                },
+                                span: inst.span,
+                            });
+                            load_snaps.insert((inst.id, fidx), snap_id);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if let SsaOp::FieldGet {
+                base, field_idx, ..
+            } = &inst.op
+            {
+                if let Some(&snap) = load_snaps.get(&(*base, *field_idx)) {
+                    remap.insert(inst.id, snap);
+                    continue;
+                }
+            }
+            new_insts.push(inst);
+        }
+        bb.insts = new_insts;
+    }
+
+    // Resolve any remaining `FieldGet`s that appeared in blocks iterated before their `Load`
+    // (rare CFG orders where block ID of use < block ID of def) and apply full operand remap.
+    for bb in &mut ssa.blocks {
+        bb.insts.retain(|inst| {
+            if let SsaOp::FieldGet {
+                base, field_idx, ..
+            } = &inst.op
+            {
+                if let Some(&snap) = load_snaps.get(&(*base, *field_idx)) {
+                    remap.insert(inst.id, snap);
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    if !remap.is_empty() {
+        let resolve = |mut v: ValueId| -> ValueId {
+            for _ in 0..32 {
+                match remap.get(&v) {
+                    Some(&next) if next != v => v = next,
+                    _ => break,
+                }
+            }
+            v
+        };
+        let flat_remap: HashMap<ValueId, ValueId> =
+            remap.keys().map(|&k| (k, resolve(k))).collect();
+        for bb in &mut ssa.blocks {
+            for phi in &mut bb.phis {
+                for (_, v) in &mut phi.incoming {
+                    *v = resolve(*v);
+                }
+            }
+            for inst in &mut bb.insts {
+                inst.op.remap_operands(&flat_remap);
+            }
+            match &mut bb.term {
+                Terminator::Branch { cond, .. } => *cond = resolve(*cond),
+                Terminator::Return(Some(v)) => *v = resolve(*v),
+                _ => {}
+            }
+        }
+    }
+
+    true
 }
 
 /// Cytron et al. SSA promotion (`mem2reg`) for non-escaping multi-store scalar `Alloca`s

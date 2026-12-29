@@ -7,7 +7,7 @@ use crate::cluster_sim::{
 };
 use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::codegen_llvm::compile_to_native_with_debug;
-use crate::codegen_wasm::emit_wasm_module;
+use crate::codegen_wasm::{emit_wasm_module, emit_wasm_module_with_str_abi};
 use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native};
 use crate::durable_sqlite::SqliteStore;
 use crate::incremental::IncrementalDb;
@@ -25,6 +25,21 @@ use std::process::{self, Command};
 pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag: bool) -> bool {
     match cmd {
         "check" => {
+            #[cfg(unix)]
+            if let Some(sock) = flag_val(args, "--daemon") {
+                let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                let req = format!(
+                    "{{\"cmd\":\"check\",\"path\":{}}}",
+                    crate::util::json::esc(&abs.to_string_lossy())
+                );
+                if let Some(reply) = crate::inc_jit::try_query_daemon(Path::new(&sock), &req) {
+                    print!("{reply}");
+                    if reply.contains("\"ok\":false") {
+                        process::exit(2);
+                    }
+                    return true;
+                }
+            }
             let ws = match load_workspace(path) {
                 Ok(w) => w,
                 Err(e) => {
@@ -37,6 +52,36 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 let mut db = IncrementalDb::load_from_dir(&ws.root_dir);
                 let rep = db.check_incremental(&ws.merged);
                 let _ = db.save_to_dir(&ws.root_dir);
+                let proven = rep
+                    .verifications
+                    .iter()
+                    .filter(|v| v.status == VerifyStatus::Proven)
+                    .count();
+                let failed_cnt = rep
+                    .verifications
+                    .iter()
+                    .filter(|v| v.status.blocks_codegen())
+                    .count();
+                let failed = rep.tier0.has_errors() || failed_cnt > 0;
+                if json_flag {
+                    println!(
+                        "{{\"ok\":{},\"module\":{},\"files\":{},\"tier0_errors\":{},\"proven\":{},\"failed\":{},\"z3_cache_hits\":{},\"z3_invocations\":{},\"early_cutoffs\":{},\"elapsed_us\":{}}}",
+                        !failed,
+                        crate::util::json::esc(&rep.module_name),
+                        ws.files.len(),
+                        rep.tier0.diagnostics.len(),
+                        proven,
+                        failed_cnt,
+                        rep.cache_hits,
+                        rep.z3_invocations,
+                        rep.early_cutoffs,
+                        rep.elapsed_us
+                    );
+                    if failed {
+                        process::exit(2);
+                    }
+                    return true;
+                }
                 println!(
                     "=== Axiom Incremental Check: module `{}` ({} files) ===",
                     rep.module_name,
@@ -55,7 +100,6 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     }
                     process::exit(2);
                 }
-                let mut failed = false;
                 for v in &rep.verifications {
                     println!(
                         "  {}  {} ({}/{} obligations) — {}",
@@ -65,9 +109,6 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         v.obligations_checked,
                         v.note.as_deref().unwrap_or("")
                     );
-                    if v.status.blocks_codegen() {
-                        failed = true;
-                    }
                 }
                 if failed {
                     process::exit(2);
@@ -246,10 +287,16 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 return true;
             }
             if target == "wasm" {
+                let str_abi = args.iter().any(|a| a == "--str-abi");
                 let out_wasm = flag_val(args, "-o")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(format!("./{}.wasm", ws.merged.name)));
-                match emit_wasm_module(&ws.merged, &BTreeMap::new()) {
+                let wasm_res = if str_abi {
+                    emit_wasm_module_with_str_abi(&ws.merged, &BTreeMap::new())
+                } else {
+                    emit_wasm_module(&ws.merged, &BTreeMap::new())
+                };
+                match wasm_res {
                     Ok(res) => {
                         if let Err(e) = fs::write(&out_wasm, &res.bytes) {
                             eprintln!("failed writing wasm: {}", e);

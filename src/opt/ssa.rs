@@ -884,6 +884,9 @@ impl<'a> SsaLowering<'a> {
     /// SSA bounds elision, DCE) without target-specific if-conversion or CRC32 lowering.
     pub(crate) fn promoted_optimized(&self, f: &FnDef) -> Option<SsaFn> {
         let mut ssa_fn = self.promoted(f)?;
+        if !f.memo {
+            ssa_fn.eliminate_self_tail_calls();
+        }
         ssa_fn.run_pipeline();
         ssa_fn.verify_ssa().is_ok().then_some(ssa_fn)
     }
@@ -891,6 +894,9 @@ impl<'a> SsaLowering<'a> {
     /// `promoted` plus the optimization pipeline both native emitters expect.
     pub(crate) fn for_codegen(&self, f: &FnDef) -> Option<SsaFn> {
         let mut ssa_fn = self.promoted(f)?;
+        if !f.memo {
+            ssa_fn.eliminate_self_tail_calls();
+        }
         ssa_fn.run_pipeline();
         ssa_fn.if_convert_diamonds();
         ssa_fn.recognize_crc32_idioms();

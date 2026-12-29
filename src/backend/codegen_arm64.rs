@@ -461,6 +461,8 @@ struct Arm64Emitter {
     jit_mode: bool,
     cur_fn_used_abs_addr: bool,
     pinned_strings: Vec<std::ffi::CString>,
+    jit_str_patches: Vec<(usize, Vec<u8>)>,
+    jit_rt_patches: Vec<(usize, String)>,
     reg_cache: crate::backend::layout::FullSsaRegCache,
     ssa_opt_stats: OptStats,
 }
@@ -502,7 +504,11 @@ impl Arm64Emitter {
             jit_mode: false,
             cur_fn_used_abs_addr: false,
             pinned_strings: Vec::new(),
-            reg_cache: crate::backend::layout::FullSsaRegCache::new(&[19, 20, 21, 22, 23, 24]),
+            jit_str_patches: Vec::new(),
+            jit_rt_patches: Vec::new(),
+            reg_cache: crate::backend::layout::FullSsaRegCache::new(&[
+                19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+            ]),
             ssa_opt_stats: OptStats::default(),
         })
     }
@@ -739,7 +745,11 @@ impl Arm64Emitter {
             jit_mode,
             cur_fn_used_abs_addr: false,
             pinned_strings: Vec::new(),
-            reg_cache: crate::backend::layout::FullSsaRegCache::new(&[19, 20, 21, 22, 23, 24]),
+            jit_str_patches: Vec::new(),
+            jit_rt_patches: Vec::new(),
+            reg_cache: crate::backend::layout::FullSsaRegCache::new(&[
+                19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+            ]),
             ssa_opt_stats: OptStats::default(),
         }
     }
@@ -942,7 +952,19 @@ impl Arm64Emitter {
         Ok(())
     }
 
-    fn append_cached(&mut self, f_off: usize, memo_idx: Option<usize>, hit: CachedFnCode) {
+    fn append_cached(&mut self, f_off: usize, memo_idx: Option<usize>, mut hit: CachedFnCode) {
+        let mut local_pins = Vec::new();
+        if relocate_arm64_jit_patches(
+            &mut hit.words,
+            &hit.jit_str_patches,
+            &hit.jit_rt_patches,
+            &mut local_pins,
+        )
+        .is_none()
+        {
+            return;
+        }
+        self.pinned_strings.extend(local_pins);
         self.words.extend(hit.words);
         self.call_patches.extend(
             hit.call_patches
@@ -1073,6 +1095,8 @@ impl Arm64Emitter {
                             call_patches: ssa_code.call_patches,
                             adrp_patches: Vec::new(),
                             str_patches: Vec::new(),
+                            jit_str_patches: Vec::new(),
+                            jit_rt_patches: Vec::new(),
                             needs_print_u64: false,
                             needs_print_i64: false,
                             needs_print_f64: false,
@@ -1137,6 +1161,8 @@ impl Arm64Emitter {
                         call_patches: ssa_code.call_patches,
                         adrp_patches: Vec::new(),
                         str_patches: Vec::new(),
+                        jit_str_patches: Vec::new(),
+                        jit_rt_patches: Vec::new(),
                         needs_print_u64: false,
                         needs_print_i64: false,
                         needs_print_f64: false,
@@ -1159,8 +1185,11 @@ impl Arm64Emitter {
         let fn_addr_start = self.fn_addr_patches.len();
         let adrp_start = self.adrp_patches.len();
         let str_start = self.str_patches.len();
-        let pinned_str_start = self.pinned_strings.len();
+        let jit_str_start = self.jit_str_patches.len();
+        let jit_rt_start = self.jit_rt_patches.len();
         let simd_start = self.simd_loops_vectorized;
+        let reg_start = self.regalloc_reused_regs;
+        let spill_start = self.stack_spills_avoided;
         let f64_start = self.ssa_f64_ops;
         let prev_u64 = self.needs_print_u64;
         let prev_i64 = self.needs_print_i64;
@@ -1193,23 +1222,36 @@ impl Arm64Emitter {
                 .iter()
                 .map(|(w, b)| (*w - f_off, b.clone()))
                 .collect(),
+            jit_str_patches: self.jit_str_patches[jit_str_start..]
+                .iter()
+                .map(|(w, b)| (*w - f_off, b.clone()))
+                .collect(),
+            jit_rt_patches: self.jit_rt_patches[jit_rt_start..]
+                .iter()
+                .map(|(w, c)| (*w - f_off, c.clone()))
+                .collect(),
             needs_print_u64: fn_needs_u64,
             needs_print_i64: fn_needs_i64,
             needs_print_f64: fn_needs_f64,
             simd_loops: (self.simd_loops_vectorized - simd_start) as u32,
-            regalloc_reused: 0,
-            spills_avoided: 0,
+            regalloc_reused: (self.regalloc_reused_regs - reg_start) as u32,
+            spills_avoided: (self.stack_spills_avoided - spill_start) as u32,
             ssa_direct: true,
             ssa_loops_unrolled: 0,
             ssa_spills_used: 0,
             ssa_f64_ops: (self.ssa_f64_ops - f64_start) as u32,
         };
-        let no_pinned_strs = self.pinned_strings.len() == pinned_str_start;
-        if extra_workers.is_empty() && self.fn_addr_patches.len() == fn_addr_start && no_pinned_strs
-        {
-            if use_fn_cache && !self.cur_fn_used_abs_addr {
-                self.new_cache_entries.push((*key, cache_mode, cached));
-            } else if self.jit_mode && memo_idx.is_none() {
+        if extra_workers.is_empty() && self.fn_addr_patches.len() == fn_addr_start {
+            let has_jit_relocs =
+                !cached.jit_str_patches.is_empty() || !cached.jit_rt_patches.is_empty();
+            if !self.cur_fn_used_abs_addr && (use_fn_cache || (self.jit_mode && has_jit_relocs)) {
+                let mode = if has_jit_relocs {
+                    Mode::Jit
+                } else {
+                    cache_mode
+                };
+                self.new_cache_entries.push((*key, mode, cached));
+            } else if self.jit_mode && memo_idx.is_none() && !has_jit_relocs {
                 self.new_cache_entries.push((*key, Mode::JitMem, cached));
             }
         }
@@ -1409,29 +1451,97 @@ pub(crate) struct SingleArm64JitFn {
     pub pinned_strings: Vec<std::ffi::CString>,
 }
 
+fn relocate_arm64_jit_patches(
+    words: &mut [u32],
+    jit_str_patches: &[(usize, Vec<u8>)],
+    jit_rt_patches: &[(usize, String)],
+    pinned_strings: &mut Vec<std::ffi::CString>,
+) -> Option<()> {
+    for (site, raw) in jit_str_patches {
+        if *site + 4 > words.len() {
+            return None;
+        }
+        let cs = std::ffi::CString::new(raw.as_slice()).ok()?;
+        let ptr = cs.as_ptr() as usize as u64;
+        words[*site..*site + 4].copy_from_slice(&full_ssa::encode_imm64_fixed4(0, ptr));
+        pinned_strings.push(cs);
+    }
+    for (site, callee) in jit_rt_patches {
+        if *site + 4 > words.len() {
+            return None;
+        }
+        let (addr, _) = crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)?;
+        words[*site..*site + 4].copy_from_slice(&full_ssa::encode_imm64_fixed4(16, addr));
+    }
+    Some(())
+}
+
 /// Compile one function in isolation for in-process `IncrementalJitEngine` caching & parallel
-/// builds. Tries SSA-Direct first (preserving bit-for-bit identical output for scalar functions)
-/// and seamlessly handles Full-SSA functions (structs, Vec, Map, Bytes, str, extern calls) that
-/// require no `@memo` tables, outlined parallel workers, or standalone print helpers.
+/// builds. Checks the warm disk `fn_cache` first (including relocatable Full-SSA JIT functions
+/// with `ConstStr` and runtime calls), then tries SSA-Direct and Full-SSA, persisting cacheable
+/// entries back to disk on miss.
 pub(crate) fn compile_single_fn_arm64_jit(
     module: &Module,
     lowering: &SsaLowering,
     f: &FnDef,
+    key: &Digest,
 ) -> Result<Option<SingleArm64JitFn>, String> {
-    if !f.memo {
-        if let Some(ssa_fn) = lowering.for_codegen(f) {
-            if let Some(c) = crate::codegen_ssa_arm64::emit_ssa_fn_arm64(&ssa_fn) {
+    if f.memo {
+        return Ok(None);
+    }
+    if let Some(mut hit) = fn_cache::lookup(key, true) {
+        if hit.adrp_patches.is_empty()
+            && hit.str_patches.is_empty()
+            && !hit.needs_print_u64
+            && !hit.needs_print_i64
+            && !hit.needs_print_f64
+        {
+            let mut pinned_strings = Vec::new();
+            if relocate_arm64_jit_patches(
+                &mut hit.words,
+                &hit.jit_str_patches,
+                &hit.jit_rt_patches,
+                &mut pinned_strings,
+            )
+            .is_some()
+            {
                 return Ok(Some(SingleArm64JitFn {
-                    words: c.words,
-                    call_patches: c.call_patches,
-                    loops_unrolled: c.loops_unrolled,
-                    pinned_strings: Vec::new(),
+                    words: hit.words,
+                    call_patches: hit.call_patches,
+                    loops_unrolled: hit.ssa_loops_unrolled as usize,
+                    pinned_strings,
                 }));
             }
         }
     }
-    if f.memo {
-        return Ok(None);
+    if let Some(ssa_fn) = lowering.for_codegen(f) {
+        if let Some(c) = crate::codegen_ssa_arm64::emit_ssa_fn_arm64(&ssa_fn) {
+            let entry = CachedFnCode {
+                words: c.words.clone(),
+                call_patches: c.call_patches.clone(),
+                adrp_patches: Vec::new(),
+                str_patches: Vec::new(),
+                jit_str_patches: Vec::new(),
+                jit_rt_patches: Vec::new(),
+                needs_print_u64: false,
+                needs_print_i64: false,
+                needs_print_f64: false,
+                simd_loops: 0,
+                regalloc_reused: c.reused_regs as u32,
+                spills_avoided: c.spills_avoided as u32,
+                ssa_direct: true,
+                ssa_loops_unrolled: c.loops_unrolled as u32,
+                ssa_spills_used: c.spills_used as u32,
+                ssa_f64_ops: c.f64_ops as u32,
+            };
+            fn_cache::store(&[(*key, Mode::Jit, entry)]);
+            return Ok(Some(SingleArm64JitFn {
+                words: c.words,
+                call_patches: c.call_patches,
+                loops_unrolled: c.loops_unrolled,
+                pinned_strings: Vec::new(),
+            }));
+        }
     }
     let mut par_counter = 0usize;
     let (full_ssa, extra_workers) = lowering.lower_full(f, false, &mut par_counter)?;
@@ -1449,6 +1559,27 @@ pub(crate) fn compile_single_fn_arm64_jit(
         || emitter.needs_print_f64
     {
         return Ok(None);
+    }
+    if !emitter.cur_fn_used_abs_addr {
+        let entry = CachedFnCode {
+            words: emitter.words.clone(),
+            call_patches: emitter.call_patches.clone(),
+            adrp_patches: Vec::new(),
+            str_patches: Vec::new(),
+            jit_str_patches: emitter.jit_str_patches.clone(),
+            jit_rt_patches: emitter.jit_rt_patches.clone(),
+            needs_print_u64: false,
+            needs_print_i64: false,
+            needs_print_f64: false,
+            simd_loops: emitter.simd_loops_vectorized as u32,
+            regalloc_reused: emitter.regalloc_reused_regs as u32,
+            spills_avoided: emitter.stack_spills_avoided as u32,
+            ssa_direct: true,
+            ssa_loops_unrolled: emitter.ssa_loops_unrolled as u32,
+            ssa_spills_used: 0,
+            ssa_f64_ops: emitter.ssa_f64_ops as u32,
+        };
+        fn_cache::store(&[(*key, Mode::Jit, entry)]);
     }
     Ok(Some(SingleArm64JitFn {
         words: emitter.words,

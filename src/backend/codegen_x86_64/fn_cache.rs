@@ -19,6 +19,8 @@ pub(super) struct CachedX86FnCode {
     pub bytes: Vec<u8>,
     pub call_patches: Vec<(usize, String)>,
     pub str_patches: Vec<(usize, Vec<u8>)>,
+    pub jit_str_patches: Vec<(usize, Vec<u8>)>,
+    pub jit_rt_patches: Vec<(usize, String)>,
     pub needs_print_u64: bool,
     pub needs_print_i64: bool,
     pub simd_loops: u32,
@@ -187,11 +189,15 @@ fn encode(out: &mut Vec<u8>, c: &CachedX86FnCode) {
         c.bytes.len() as u32,
         c.call_patches.len() as u32,
         c.str_patches.len() as u32,
+        c.jit_str_patches.len() as u32,
+        c.jit_rt_patches.len() as u32,
     ]);
     out.extend_from_slice(&c.bytes);
     let calls = c.call_patches.iter().map(|(at, s)| (*at, s.as_bytes()));
     let strings = c.str_patches.iter().map(|(at, s)| (*at, s.as_slice()));
-    for (at, bytes) in calls.chain(strings) {
+    let jit_strs = c.jit_str_patches.iter().map(|(at, s)| (*at, s.as_slice()));
+    let jit_rts = c.jit_rt_patches.iter().map(|(at, s)| (*at, s.as_bytes()));
+    for (at, bytes) in calls.chain(strings).chain(jit_strs).chain(jit_rts) {
         out.extend_from_slice(&(at as u32).to_le_bytes());
         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(bytes);
@@ -202,7 +208,7 @@ fn decode(code: &[u8]) -> Option<CachedX86FnCode> {
     let mut r = Reader(code);
     let [flags, simd_loops, regalloc_reused, spills_avoided, ssa_loops_unrolled, ssa_spills_used, ssa_f64_ops] =
         r.array()?;
-    let [nbytes, calls, strings]: [u32; 3] = r.array()?;
+    let [nbytes, calls, strings, jit_strs, jit_rts]: [u32; 5] = r.array()?;
     let bytes = r.take(nbytes as usize)?.to_vec();
     let call_patches = (0..calls)
         .map(|_| {
@@ -211,10 +217,19 @@ fn decode(code: &[u8]) -> Option<CachedX86FnCode> {
         })
         .collect::<Option<_>>()?;
     let str_patches = (0..strings).map(|_| r.patch()).collect::<Option<_>>()?;
+    let jit_str_patches = (0..jit_strs).map(|_| r.patch()).collect::<Option<_>>()?;
+    let jit_rt_patches = (0..jit_rts)
+        .map(|_| {
+            let (at, name) = r.patch()?;
+            Some((at, String::from_utf8(name).ok()?))
+        })
+        .collect::<Option<_>>()?;
     let c = CachedX86FnCode {
         bytes,
         call_patches,
         str_patches,
+        jit_str_patches,
+        jit_rt_patches,
         needs_print_u64: flags & 1 != 0,
         needs_print_i64: flags & 2 != 0,
         ssa_direct: flags & 4 != 0,
@@ -268,6 +283,8 @@ mod tests {
             bytes: vec![0x55, byte, 0xc3],
             call_patches: vec![(1, "helper".into())],
             str_patches: vec![(2, b"hi\0".to_vec())],
+            jit_str_patches: vec![(0, b"cached".to_vec())],
+            jit_rt_patches: vec![(2, "axiom_str_len".into())],
             needs_print_u64: true,
             needs_print_i64: false,
             simd_loops: 1,

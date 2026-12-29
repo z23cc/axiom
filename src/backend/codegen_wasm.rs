@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 mod collections;
 mod linear_mem;
-use collections::WasmRtHelpers;
+use collections::{RtHelper, WasmRtHelpers};
 use linear_mem::{
     collect_reachable_internal_helpers, emit_wasm_body_from_full_ssa, wasm_param_val_ty,
 };
@@ -73,6 +73,43 @@ pub fn emit_wasm_module(
     m_in: &Module,
     rpc_bindings: &BTreeMap<(String, usize), RpcSiteBinding>,
 ) -> Result<WasmBuildResult, String> {
+    emit_wasm_module_impl(m_in, rpc_bindings, false)
+}
+
+/// Compile an Axiom module to standalone WebAssembly 1.0 with full UTF-8 linear-memory
+/// string ABI exports (`axiom_alloc`, `axiom_str_alloc`, `axiom_str_ptr`, `axiom_str_byte_len`),
+/// exporting both scalar functions and functions with `str` parameters or return values.
+pub fn emit_wasm_module_with_str_abi(
+    m_in: &Module,
+    rpc_bindings: &BTreeMap<(String, usize), RpcSiteBinding>,
+) -> Result<WasmBuildResult, String> {
+    emit_wasm_module_impl(m_in, rpc_bindings, true)
+}
+
+/// Minimal zero-dependency JS helper for passing UTF-8 strings to/from a WASM module
+/// compiled with `emit_wasm_module_with_str_abi`.
+pub fn wasm_js_string_bridge_snippet() -> &'static str {
+    r#"const __axEnc = new TextEncoder();
+const __axDec = new TextDecoder();
+function writeAxiomStr(exports, str) {
+  const bytes = __axEnc.encode(str);
+  const handle = exports.axiom_str_alloc(bytes.length);
+  const ptr = exports.axiom_str_ptr(handle);
+  new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
+  return handle;
+}
+function readAxiomStr(exports, handle) {
+  const ptr = exports.axiom_str_ptr(handle);
+  const len = exports.axiom_str_byte_len(handle);
+  return __axDec.decode(new Uint8Array(exports.memory.buffer, ptr, len));
+}"#
+}
+
+fn emit_wasm_module_impl(
+    m_in: &Module,
+    rpc_bindings: &BTreeMap<(String, usize), RpcSiteBinding>,
+    export_str_abi: bool,
+) -> Result<WasmBuildResult, String> {
     let mut m_spec = m_in.clone();
     let _ = crate::mono::specialize_module(&mut m_spec);
     let m = &m_spec;
@@ -80,7 +117,12 @@ pub fn emit_wasm_module(
         .items
         .iter()
         .filter_map(|it| match it {
-            Item::Fn(f) if is_wasm_compilable_fn(f) => Some(f),
+            Item::Fn(f)
+                if (export_str_abi && is_wasm_str_abi_fn(f))
+                    || (!export_str_abi && is_wasm_compilable_fn(f)) =>
+            {
+                Some(f)
+            }
             _ => None,
         })
         .collect();
@@ -110,6 +152,7 @@ pub fn emit_wasm_module(
         total_rpc_calls,
         ssa_compiled_fns,
         exported_fns,
+        abi_exports,
     ) = 'compile: {
         for include_helpers in [true, false] {
             if include_helpers && candidate_helpers.is_empty() {
@@ -165,7 +208,9 @@ pub fn emit_wasm_module(
                 let has_rpc = block_has_tier_rpc(&f.body);
                 if !has_rpc {
                     if is_export {
-                        if let Some(ssa_fn) = lowering.promoted_optimized(f) {
+                        if let Some(mut ssa_fn) = lowering.promoted_optimized(f) {
+                            ssa_fn.if_convert_diamonds();
+                            ssa_fn.merge_linear_blocks();
                             if let Some(body) =
                                 emit_wasm_body_from_ssa(f, &ssa_fn, &fn_indices, &fn_defs_map)
                             {
@@ -246,6 +291,25 @@ pub fn emit_wasm_module(
             }
 
             if helpers_ok {
+                let mut abi_exports: Vec<(&'static str, u32)> = Vec::new();
+                if export_str_abi {
+                    abi_exports.push((
+                        "axiom_alloc",
+                        rt_helpers.require(RtHelper::BumpAlloc, &mut mem_pool),
+                    ));
+                    abi_exports.push((
+                        "axiom_str_alloc",
+                        rt_helpers.require(RtHelper::StrAlloc, &mut mem_pool),
+                    ));
+                    abi_exports.push((
+                        "axiom_str_ptr",
+                        rt_helpers.require(RtHelper::StrPtr, &mut mem_pool),
+                    ));
+                    abi_exports.push((
+                        "axiom_str_byte_len",
+                        rt_helpers.require(RtHelper::StrByteLen, &mut mem_pool),
+                    ));
+                }
                 rt_helpers.emit_into(&mut types, &mut fn_type_indices, &mut code_bodies);
                 break 'compile (
                     types,
@@ -255,6 +319,7 @@ pub fn emit_wasm_module(
                     total_rpc_calls,
                     ssa_compiled_fns,
                     exported_fns,
+                    abi_exports,
                 );
             }
         }
@@ -313,12 +378,15 @@ pub fn emit_wasm_module(
         write_section(&mut wasm, 6, &sec6);
     }
 
-    // Section 7: Export ("memory" + exported scalar functions only)
+    // Section 7: Export ("memory" + exported user functions + optional linear-memory ABI helpers)
     let mut sec7 = Vec::new();
-    write_u32_leb(&mut sec7, (1 + export_count) as u32);
+    write_u32_leb(&mut sec7, (1 + export_count + abi_exports.len()) as u32);
     write_export(&mut sec7, "memory", 0x02, 0);
     for (i, f) in exported_candidates.iter().enumerate() {
         write_export(&mut sec7, &f.name, 0x00, (3 + i) as u32);
+    }
+    for (name, fidx) in &abi_exports {
+        write_export(&mut sec7, name, 0x00, *fidx);
     }
     write_section(&mut wasm, 7, &sec7);
 
@@ -444,7 +512,12 @@ fn emit_wasm_body_from_ssa(
         return None;
     }
 
-    // Validate all ops & collect ValueId -> SsaType
+    let rpo = ssa.compute_rpo();
+    if rpo.is_empty() {
+        return None;
+    }
+
+    // Validate all reachable ops & collect ValueId -> SsaType
     let mut val_tys: BTreeMap<ValueId, SsaType> = BTreeMap::new();
     let mut param_map: BTreeMap<ValueId, u32> = BTreeMap::new();
     for (idx, (_, pty, pid)) in ssa.params.iter().enumerate() {
@@ -452,7 +525,8 @@ fn emit_wasm_body_from_ssa(
         val_tys.insert(*pid, pty.clone());
         param_map.insert(*pid, idx as u32);
     }
-    for bb in &ssa.blocks {
+    for &bid in &rpo {
+        let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
             ssa_wasm_val_ty(&phi.ty)?;
             val_tys.insert(phi.id, phi.ty.clone());
@@ -491,11 +565,11 @@ fn emit_wasm_body_from_ssa(
 
     let ret_wty = wasm_val_ty(&f.ret_ty);
 
-    // Fast path for single-block SSA functions: emit directly onto the WASM value stack
+    // Fast path for single-reachable-block SSA functions: emit directly onto the WASM value stack
     // when the block has no phis and cleanly evaluates the return expression!
-    if ssa.blocks.len() == 1 && ssa.blocks[0].phis.is_empty() {
-        if let Terminator::Return(ret_opt) = ssa.blocks[0].term {
-            let bb = &ssa.blocks[0];
+    if rpo.len() == 1 && ssa.blocks[rpo[0]].phis.is_empty() {
+        if let Terminator::Return(ret_opt) = ssa.blocks[rpo[0]].term {
+            let bb = &ssa.blocks[rpo[0]];
             let mut use_counts: BTreeMap<ValueId, usize> = BTreeMap::new();
             for inst in &bb.insts {
                 for opnd in inst.op.operands() {
@@ -534,7 +608,7 @@ fn emit_wasm_body_from_ssa(
     let mut extra_local_types: Vec<u8> = Vec::new();
     let mut next_local = f.params.len() as u32;
 
-    let pc_local = if ssa.blocks.len() > 1 {
+    let pc_local = if rpo.len() > 1 {
         let idx = next_local;
         next_local += 1;
         extra_local_types.push(VAL_I32);
@@ -543,7 +617,8 @@ fn emit_wasm_body_from_ssa(
         None
     };
 
-    for bb in &ssa.blocks {
+    for &bid in &rpo {
+        let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
             if let std::collections::btree_map::Entry::Vacant(e) = val_locals.entry(phi.id) {
                 let wty = ssa_wasm_val_ty(&phi.ty)?;
@@ -576,7 +651,8 @@ fn emit_wasm_body_from_ssa(
         code.push(0x40);
     }
 
-    for bb in &ssa.blocks {
+    for &bid in &rpo {
+        let bb = &ssa.blocks[bid];
         if let Some(pc) = pc_local {
             code.push(0x20); // local.get $pc
             write_u32_leb(&mut code, pc);
@@ -1047,6 +1123,28 @@ fn is_wasm_compilable_fn(f: &FnDef) -> bool {
         .iter()
         .all(|p| p.mode != ParamMode::Mut && is_wasm_scalar_ty(&p.ty));
     params_ok && is_wasm_scalar_ty(&f.ret_ty)
+}
+
+fn is_wasm_str_abi_fn(f: &FnDef) -> bool {
+    if f.origin_module
+        .as_deref()
+        .is_some_and(|o| o.starts_with("<stdlib>/"))
+    {
+        return false;
+    }
+    let params_ok = f
+        .params
+        .iter()
+        .all(|p| p.mode != ParamMode::Mut && is_wasm_str_abi_ty(&p.ty));
+    params_ok && is_wasm_str_abi_ty(&f.ret_ty)
+}
+
+fn is_wasm_str_abi_ty(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Str => true,
+        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_wasm_str_abi_ty(inner),
+        _ => is_wasm_scalar_ty(ty),
+    }
 }
 
 fn is_wasm_scalar_ty(ty: &TypeExpr) -> bool {

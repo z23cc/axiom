@@ -916,21 +916,43 @@ impl SsaFn {
     // ========================================================================
 
     fn run_copy_prop_and_dce(&mut self) {
-        // 1. Copy propagation
+        // 1. Copy propagation + StructInit/FieldGet scalar forwarding
         let i64_vals = self.i64_values();
         let val_tys = self.value_types_map();
+        let mut struct_inits: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                if let SsaOp::StructInit { fields, .. } = &inst.op {
+                    struct_inits.insert(inst.id, fields.clone());
+                }
+            }
+        }
         let mut copies: HashMap<ValueId, ValueId> = HashMap::new();
         for bb in &self.blocks {
             for inst in &bb.insts {
-                if let SsaOp::Copy(src) = inst.op {
-                    let ok = if self.is_full_ssa {
-                        val_tys.get(&inst.id) == val_tys.get(&src)
-                    } else {
-                        i64_vals.contains(&inst.id) == i64_vals.contains(&src)
-                    };
-                    if ok {
-                        copies.insert(inst.id, src);
+                match &inst.op {
+                    SsaOp::Copy(src) => {
+                        let ok = if self.is_full_ssa {
+                            val_tys.get(&inst.id) == val_tys.get(src)
+                        } else {
+                            i64_vals.contains(&inst.id) == i64_vals.contains(src)
+                        };
+                        if ok {
+                            copies.insert(inst.id, *src);
+                        }
                     }
+                    SsaOp::FieldGet {
+                        base, field_idx, ..
+                    } if self.is_full_ssa => {
+                        if let Some(fields) = struct_inits.get(base) {
+                            if let Some(&fv) = fields.get(*field_idx) {
+                                if val_tys.get(&inst.id) == val_tys.get(&fv) {
+                                    copies.insert(inst.id, fv);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1620,6 +1642,194 @@ impl SsaFn {
             self.rebuild_cfg_edges();
             self.compute_dominators();
         }
+    }
+
+    /// Eliminate direct self-recursive tail calls in Full-SSA by splitting the entry block
+    /// in place (keeping `self.entry == 0` for backend fallthrough & LLVM entry-alloca rules)
+    /// into a preheader (`Param`/`Alloca`) jumping to a loop header with parameter `PhiNode`s.
+    /// Converts arbitrary tail recursion into O(1)-stack SSA loops across LLVM, ARM64, x86_64,
+    /// and WebAssembly 1.0!
+    pub fn eliminate_self_tail_calls(&mut self) -> bool {
+        if self.worker_kind.is_some()
+            || self.params.is_empty()
+            || self.param_modes.contains(&ParamMode::Mut)
+            || self.blocks.is_empty()
+            || !self.blocks[self.entry].phis.is_empty()
+            || !self.blocks[self.entry].preds.is_empty()
+        {
+            return false;
+        }
+        let val_tys = self.value_types_map();
+        let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                if matches!(inst.op, SsaOp::Alloca(_)) {
+                    alloca_ids.insert(inst.id);
+                }
+            }
+        }
+
+        // Collect all blocks ending in a direct self tail call with matching parameter types.
+        let mut tco_sites: Vec<(BlockId, Vec<ValueId>)> = Vec::new();
+        for bb in &self.blocks {
+            let Some(last) = bb.insts.last() else {
+                continue;
+            };
+            let SsaOp::Call { callee, args, .. } = &last.op else {
+                continue;
+            };
+            if callee != &self.name || args.len() != self.params.len() {
+                continue;
+            }
+            if args
+                .iter()
+                .any(|(m, v)| *m == ParamMode::Mut || alloca_ids.contains(v))
+            {
+                continue;
+            }
+            let ret_matches = match bb.term {
+                Terminator::Return(Some(rv)) => rv == last.id,
+                Terminator::Return(None) => self.ret_ty == SsaType::Unit,
+                _ => false,
+            };
+            if !ret_matches {
+                continue;
+            }
+            let tys_match = args
+                .iter()
+                .zip(self.params.iter())
+                .all(|((_, av), (_, pty, _))| val_tys.get(av) == Some(pty));
+            if !tys_match {
+                continue;
+            }
+            tco_sites.push((bb.id, args.iter().map(|(_, v)| *v).collect()));
+        }
+        if tco_sites.is_empty() {
+            return false;
+        }
+
+        // Split `self.entry` (index 0) in place:
+        //   - `entry` keeps ONLY `Param`/`Alloca` insts and jumps to `loop_hdr`.
+        //   - `loop_hdr` (appended at `self.blocks.len()`) receives the remaining entry insts,
+        //     original entry terminator, and one `PhiNode` per parameter.
+        let entry_id = self.entry;
+        let loop_hdr_id = self.blocks.len();
+
+        let old_entry_insts = std::mem::take(&mut self.blocks[entry_id].insts);
+        let old_entry_term = self.blocks[entry_id].term;
+        let mut preheader_insts = Vec::new();
+        let mut hdr_insts = Vec::new();
+        for inst in old_entry_insts {
+            if matches!(
+                inst.op,
+                SsaOp::Param(..) | SsaOp::ParamPtr(..) | SsaOp::Alloca(_)
+            ) {
+                preheader_insts.push(inst);
+            } else {
+                hdr_insts.push(inst);
+            }
+        }
+        self.blocks[entry_id].insts = preheader_insts;
+        self.blocks[entry_id].term = Terminator::Jump(loop_hdr_id);
+
+        // Allocate parameter Phis and remap table (`param_vid -> phi_id`).
+        let mut param_remap: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut hdr_phis = Vec::with_capacity(self.params.len());
+        for (pname, pty, pvid) in &self.params {
+            let pid = self.next_val;
+            self.next_val += 1;
+            param_remap.insert(*pvid, pid);
+            hdr_phis.push(PhiNode {
+                id: pid,
+                var_name: pname.clone(),
+                ty: pty.clone(),
+                incoming: vec![(entry_id, *pvid)],
+            });
+        }
+
+        // Remap any existing Phi predecessors pointing to `entry_id` -> `loop_hdr_id`,
+        // and rewrite uses of original `param_vid` -> `phi_id` across all body blocks.
+        let mut loop_hdr = BasicBlock {
+            id: loop_hdr_id,
+            label: format!("{}_tco_hdr", self.name),
+            phis: hdr_phis,
+            insts: hdr_insts,
+            term: old_entry_term,
+            preds: Vec::new(),
+            succs: Vec::new(),
+        };
+        for inst in &mut loop_hdr.insts {
+            inst.op.remap_operands(&param_remap);
+        }
+        match &mut loop_hdr.term {
+            Terminator::Branch { cond, .. } => {
+                if let Some(&mapped) = param_remap.get(cond) {
+                    *cond = mapped;
+                }
+            }
+            Terminator::Return(Some(v)) => {
+                if let Some(&mapped) = param_remap.get(v) {
+                    *v = mapped;
+                }
+            }
+            _ => {}
+        }
+        self.blocks.push(loop_hdr);
+
+        for bb in &mut self.blocks {
+            if bb.id == entry_id || bb.id == loop_hdr_id {
+                continue;
+            }
+            for phi in &mut bb.phis {
+                for (p, v) in &mut phi.incoming {
+                    if *p == entry_id {
+                        *p = loop_hdr_id;
+                    }
+                    if let Some(&mapped) = param_remap.get(v) {
+                        *v = mapped;
+                    }
+                }
+            }
+            for inst in &mut bb.insts {
+                inst.op.remap_operands(&param_remap);
+            }
+            match &mut bb.term {
+                Terminator::Branch { cond, .. } => {
+                    if let Some(&mapped) = param_remap.get(cond) {
+                        *cond = mapped;
+                    }
+                }
+                Terminator::Return(Some(v)) => {
+                    if let Some(&mapped) = param_remap.get(v) {
+                        *v = mapped;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Wire each tail-call block to jump to `loop_hdr_id` and supply Phi incoming edges.
+        for (orig_bb, args) in tco_sites {
+            let site_bb = if orig_bb == entry_id {
+                loop_hdr_id
+            } else {
+                orig_bb
+            };
+            self.blocks[site_bb].insts.pop();
+            self.blocks[site_bb].term = Terminator::Jump(loop_hdr_id);
+            for (i, av) in args.into_iter().enumerate() {
+                let mapped = param_remap.get(&av).copied().unwrap_or(av);
+                self.blocks[loop_hdr_id].phis[i]
+                    .incoming
+                    .push((site_bb, mapped));
+            }
+        }
+
+        self.rebuild_cfg_edges();
+        self.compute_dominators();
+        self.compute_dominance_frontiers();
+        self.modified = true;
+        true
     }
 
     /// Merge trivial linear jump chains `A -> B` (`B.preds == [A]` and `B.phis.is_empty()`)

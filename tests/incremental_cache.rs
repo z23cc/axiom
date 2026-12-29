@@ -644,3 +644,165 @@ fn main() -> u64 {
         c2.fn_cache_hits
     );
 }
+
+#[test]
+fn full_ssa_jit_fn_cache_persists_strings_and_runtime_calls_across_engines() {
+    let m = module(
+        r#"module full_ssa_disk_cache
+fn score_payload(n: u64) -> u64 {
+    let mut v: Vec = Vec.new();
+    let mut i: u64 = 0;
+    while i < n {
+        v.push(i + 1);
+        i = i + 1;
+    }
+    let label: str = "axiom-disk-cached";
+    let mut mp: Map<str, u64> = Map<str, u64>.new();
+    mp.set(label, v.sum());
+    mp.get(label) + Str.len(label)
+}
+fn main() -> u64 {
+    score_payload(10)
+}
+"#,
+    );
+
+    // 1. Both ARM64 and x86_64 Full-SSA JIT functions with `ConstStr` + runtime calls
+    //    must hit the relocatable disk `fn_cache` on the 2nd compile!
+    let _a1 = axiom::codegen_arm64::compile_to_arm64_jit_words(&m).unwrap();
+    let a2 = axiom::codegen_arm64::compile_to_arm64_jit_words(&m).unwrap();
+    assert!(
+        a2.fn_cache_hits >= 2,
+        "expected ARM64 Full-SSA JIT fn_cache hits for ConstStr + Vec/Map/Str calls, got {}",
+        a2.fn_cache_hits
+    );
+    let _x1 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).unwrap();
+    let x2 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).unwrap();
+    assert!(
+        x2.fn_cache_hits >= 2,
+        "expected x86_64 Full-SSA JIT fn_cache hits for ConstStr + Vec/Map/Str calls, got {}",
+        x2.fn_cache_hits
+    );
+
+    // 2. A fresh cold `IncrementalJitEngine` must relocate & execute the disk-cached Full-SSA code!
+    //    sum(1..=10)=55 + len("axiom-disk-cached")=17 => 72
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let mut eng = IncrementalJitEngine::new();
+        let res = eng.run_incremental(&m).unwrap();
+        assert_eq!(res.value, axiom::codegen_arm64::JitValue::U64(72));
+    }
+}
+
+#[test]
+fn axiomd_shared_incremental_db_and_cli_incremental_check_test() {
+    let src = r#"module daemon_inc_demo
+fn double_safe(x: u64) -> u64
+    requires { x < 10000 }
+    ensures |r| { r == x * 2 }
+{
+    x + x
+}
+fn main() -> u64 { double_safe(21) }
+test "double_safe works" {
+    assert(double_safe(15) == 30);
+}
+test "double_safe zero" {
+    assert(double_safe(0) == 0);
+}
+"#;
+    let root = test_dir("daemon-inc-cli");
+    let file = root.join("main.ax");
+    fs::write(&file, src).unwrap();
+
+    // 1. In-process AxiomDaemonEngine: 1st check proves via Z3, 2nd check & test hit warm IncrementalDb!
+    let mut daemon = AxiomDaemonEngine::new();
+    let (r1, sd1) = daemon.handle_request_line(&format!(
+        "{{\"cmd\":\"check\",\"path\":{}}}",
+        axiom::util::json::esc(&file.to_string_lossy())
+    ));
+    assert!(
+        !sd1 && r1.contains("\"ok\":true") && r1.contains("\"proven\":1"),
+        "{r1}"
+    );
+    let (r2, _) = daemon.handle_request_line(&format!(
+        "{{\"cmd\":\"check\",\"path\":{}}}",
+        axiom::util::json::esc(&file.to_string_lossy())
+    ));
+    assert!(
+        r2.contains("\"ok\":true")
+            && r2.contains("\"z3_invocations\":0")
+            && r2.contains("\"z3_cache_hits\":2"),
+        "expected warm daemon check cache hit: {r2}"
+    );
+    let (rt, _) = daemon.handle_request_line(&format!(
+        "{{\"cmd\":\"test\",\"path\":{}}}",
+        axiom::util::json::esc(&file.to_string_lossy())
+    ));
+    assert!(
+        rt.contains("\"ok\":true")
+            && rt.contains("\"passed\":2")
+            && rt.contains("\"z3_invocations\":0"),
+        "expected warm daemon test run with 0 Z3 invocations: {rt}"
+    );
+    let (st, _) = daemon.handle_request_line(r#"{"cmd":"stats"}"#);
+    assert!(st.contains("\"verify_cache_entries\":2"), "{st}");
+
+    // 2. Live Unix socket roundtrip with `try_query_daemon`!
+    #[cfg(unix)]
+    {
+        let sock = root.join("axiomd.sock");
+        let sock_bg = sock.clone();
+        let cache_bg = root.clone();
+        let handle = std::thread::spawn(move || {
+            let mut srv = AxiomDaemonEngine::new();
+            srv.load_cache_from_dir(&cache_bg);
+            let _ = srv.serve_unix_socket(&sock_bg);
+            let _ = srv.save_cache_to_dir(&cache_bg);
+        });
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let req = format!(
+            "{{\"cmd\":\"check\",\"path\":{}}}",
+            axiom::util::json::esc(&file.to_string_lossy())
+        );
+        let q1 = axiom::inc_jit::try_query_daemon(&sock, &req).expect("daemon check 1");
+        assert!(q1.contains("\"ok\":true"), "{q1}");
+        let q2 = axiom::inc_jit::try_query_daemon(&sock, &req).expect("daemon check 2");
+        assert!(q2.contains("\"z3_invocations\":0"), "{q2}");
+        let _ = axiom::inc_jit::try_query_daemon(&sock, r#"{"cmd":"shutdown"}"#);
+        let _ = handle.join();
+    }
+
+    // 3. CLI `axiom check --incremental --json` & `axiom test --incremental --jit` reuse `.axiom/proof_cache.tsv`!
+    let bin = env!("CARGO_BIN_EXE_axiom");
+    let chk = std::process::Command::new(bin)
+        .args(["check", file.to_str().unwrap(), "--incremental", "--json"])
+        .output()
+        .unwrap();
+    assert!(chk.status.success(), "{:?}", chk);
+    let chk_out = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        chk_out.contains("\"ok\":true") && chk_out.contains("\"z3_invocations\":0"),
+        "CLI incremental check should reuse saved proof_cache.tsv: {chk_out}"
+    );
+    let tst = std::process::Command::new(bin)
+        .args(["test", file.to_str().unwrap(), "--incremental", "--jit"])
+        .output()
+        .unwrap();
+    assert!(tst.status.success(), "{:?}", tst);
+    let tst_out = String::from_utf8_lossy(&tst.stdout);
+    assert!(
+        tst_out.contains("2 passed; 0 failed") && tst_out.contains("runs: 0"),
+        "CLI incremental --jit test should pass both tests with 0 Z3 runs: {tst_out}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

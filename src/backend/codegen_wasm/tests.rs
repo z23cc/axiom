@@ -463,3 +463,92 @@ WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
         );
     }
 }
+
+#[test]
+fn wasm_str_abi_bridge_and_tco_100k_recursion_run_in_v8() {
+    let src = r#"module wasm_str_abi
+
+struct Accum { sum: u64, bonus: u64 }
+
+// Direct JS <-> WASM UTF-8 string entrypoint powered by pure-Axiom Http stdlib!
+fn route_echo(raw_req: str) -> str {
+    let path: str = Http.parse_path(raw_req);
+    let uid: str = Http.route_param("/users/:id/profile", path, "id");
+    let role: str = Http.parse_header(raw_req, "x-role");
+    let body: str = Str.concat(Str.concat(uid, ":"), role);
+    Http.response("200 OK", "text/plain", body)
+}
+
+// 100,000-deep tail recursion: requires Middle-End TCO to run in O(1) WASM stack!
+fn deep_tail_sum(n: u64, acc: u64) -> u64 {
+    if n == 0 {
+        return acc;
+    }
+    deep_tail_sum(n - 1, acc + n)
+}
+
+// SROA + branchless if-conversion reduces this to a single reachable block (no $pc loop!).
+fn sroa_branchless(x: u64) -> u64 {
+    let mut a = Accum { sum: x, bonus: 10 };
+    let add: u64 = if (x & 1) == 0 { a.bonus +% 5 } else { a.bonus +% 2 };
+    a.sum = a.sum +% add;
+    a.sum
+}
+"#;
+    let m = parse_module(src).unwrap();
+    let check = crate::check::check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+
+    let res = emit_wasm_module_with_str_abi(&m, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        res.exported_fns,
+        ["route_echo", "deep_tail_sum", "sroa_branchless"]
+    );
+    assert!(res.ssa_compiled_fns >= 3);
+
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let dir = std::env::temp_dir().join(format!("axiom-wasm-strabi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm_path = dir.join("strabi.wasm");
+        std::fs::write(&wasm_path, &res.bytes).unwrap();
+        let bridge = wasm_js_string_bridge_snippet();
+        let js = format!(
+            r#"const fs = require('fs');
+{bridge}
+const bytes = fs.readFileSync({:?});
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
+  const e = instance.exports;
+  const req = "GET /users/42/profile?v=1 HTTP/1.1\r\nX-Role: admin \r\n\r\n";
+  const reqPtr = writeAxiomStr(e, req);
+  const respPtr = e.route_echo(reqPtr);
+  const resp = readAxiomStr(e, respPtr);
+  const tco = e.deep_tail_sum(100000n, 0n).toString();
+  const sroa = e.sroa_branchless(6n).toString() + "," + e.sroa_branchless(7n).toString();
+  console.log(JSON.stringify({{ hasBody: resp.endsWith("\r\n\r\n42:admin"), hasLen: resp.includes("Content-Length: 8\r\n"), tco, sroa }}));
+}});"#,
+            wasm_path.to_str().unwrap()
+        );
+        let out = std::process::Command::new("node")
+            .args(["-e", &js])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "V8 WebAssembly str-abi / TCO exec failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // deep_tail_sum(100_000, 0) = 100000 * 100001 / 2 = 5000050000
+        // sroa_branchless(6) = 6 + 15 = 21; sroa_branchless(7) = 7 + 12 = 19
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            r#"{"hasBody":true,"hasLen":true,"tco":"5000050000","sroa":"21,19"}"#,
+            "unexpected live V8 str-ABI / TCO / SROA results"
+        );
+    }
+}

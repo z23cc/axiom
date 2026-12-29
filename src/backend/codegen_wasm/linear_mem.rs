@@ -388,8 +388,14 @@ pub(super) fn emit_wasm_body_from_full_ssa(
         param_map.insert(*pid, idx as u32);
     }
 
-    // Pass 1: Validate every instruction BEFORE mutating `mem_pool`.
-    for bb in &ssa.blocks {
+    let rpo = ssa.compute_rpo();
+    if rpo.is_empty() {
+        return None;
+    }
+
+    // Pass 1: Validate every reachable instruction BEFORE mutating `mem_pool`.
+    for &bid in &rpo {
+        let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
             full_ssa_wasm_val_ty(&phi.ty)?;
             val_tys.insert(phi.id, phi.ty.clone());
@@ -533,7 +539,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
         id
     };
 
-    let pc_local = if ssa.blocks.len() > 1 {
+    let pc_local = if rpo.len() > 1 {
         Some(alloc_local(
             VAL_I32,
             &mut next_local,
@@ -554,7 +560,8 @@ pub(super) fn emit_wasm_body_from_full_ssa(
         f64a: alloc_local(VAL_F64, &mut next_local, &mut extra_local_types),
     };
 
-    for bb in &ssa.blocks {
+    for &bid in &rpo {
+        let bb = &ssa.blocks[bid];
         for phi in &bb.phis {
             if let std::collections::btree_map::Entry::Vacant(e) = val_locals.entry(phi.id) {
                 let wty = full_ssa_wasm_val_ty(&phi.ty)?;
@@ -590,7 +597,8 @@ pub(super) fn emit_wasm_body_from_full_ssa(
         code.push(0x40);
     }
 
-    for bb in &ssa.blocks {
+    for &bid in &rpo {
+        let bb = &ssa.blocks[bid];
         if let Some(pc) = pc_local {
             code.push(0x20);
             write_u32_leb(&mut code, pc);

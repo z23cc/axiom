@@ -22,7 +22,7 @@ enum BranchPatchKind {
     BCond(u32),
 }
 
-const ARM64_CALLEE_SAVE_BYTES: usize = 48; // X19..X24 saved at [X29 - 16/-32/-48]
+const ARM64_CALLEE_SAVE_BYTES: usize = 80; // X19..X28 saved at [X29 - 16/-32/-48/-64/-80]
 
 #[inline]
 fn enc_stp_fp_neg(rt1: u32, rt2: u32, neg_off: usize) -> u32 {
@@ -57,6 +57,17 @@ fn enc_asr_imm_x(rd: u32, rn: u32, shift: u32) -> u32 {
 fn enc_and_lowmask_x(rd: u32, rn: u32, bits: u32) -> u32 {
     // 64-bit contiguous low bitmask (1..=63 ones): N=1, immr=0, imms=bits-1
     0x9240_0000 | (((bits - 1) & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+pub(super) fn encode_imm64_fixed4(rd: u32, val: u64) -> [u32; 4] {
+    let r = rd & 31;
+    [
+        0xd280_0000 | (((val & 0xffff) as u32) << 5) | r,
+        0xf2a0_0000 | ((((val >> 16) & 0xffff) as u32) << 5) | r,
+        0xf2c0_0000 | ((((val >> 32) & 0xffff) as u32) << 5) | r,
+        0xf2e0_0000 | ((((val >> 48) & 0xffff) as u32) << 5) | r,
+    ]
 }
 
 #[inline]
@@ -292,6 +303,8 @@ impl Arm64Emitter {
     }
 
     fn emit_full_ssa_raw_epilogue(&mut self) {
+        self.emit(enc_ldp_fp_neg(27, 28, 80));
+        self.emit(enc_ldp_fp_neg(25, 26, 64));
         self.emit(enc_ldp_fp_neg(23, 24, 48));
         self.emit(enc_ldp_fp_neg(21, 22, 32));
         self.emit(enc_ldp_fp_neg(19, 20, 16));
@@ -329,14 +342,16 @@ impl Arm64Emitter {
         let skip_blocks: BTreeSet<BlockId> = simd_loops.values().map(|s| s.body_bb).collect();
         let layout = self.build_full_ssa_layout(ssa, memo_idx.is_some());
 
-        // Prologue: STP X29, X30, [SP, #-16]!; MOV X29, SP; SUB SP, SP, #frame_bytes; save X19..X24
+        // Prologue: STP X29, X30, [SP, #-16]!; MOV X29, SP; SUB SP, SP, #frame_bytes; save X19..X28
         self.emit(0xa9bf_7bfd);
         self.emit(0x9100_03fd);
         self.emit_sub_sp_imm(layout.frame_bytes);
         self.emit(enc_stp_fp_neg(19, 20, 16));
         self.emit(enc_stp_fp_neg(21, 22, 32));
         self.emit(enc_stp_fp_neg(23, 24, 48));
-        let max_pins = if simd_loops.is_empty() { 3 } else { 0 };
+        self.emit(enc_stp_fp_neg(25, 26, 64));
+        self.emit(enc_stp_fp_neg(27, 28, 80));
+        let max_pins = if simd_loops.is_empty() { 8 } else { 0 };
         self.reg_cache
             .configure_function_pins(ssa, &layout.val_words, max_pins);
         let hits_before = self.reg_cache.hits;
@@ -570,6 +585,18 @@ impl Arm64Emitter {
         for step in crate::backend::layout::plan_parallel_phi_moves(moves) {
             match step {
                 crate::backend::layout::PhiCopyStep::Move { src, dst, word } => {
+                    if word == 0 {
+                        if let (Some(rs), Some(rd)) = (
+                            self.reg_cache.pinned_reg(src),
+                            self.reg_cache.pinned_reg(dst),
+                        ) {
+                            if rd != rs {
+                                self.emit(enc_mov_reg(rd, rs));
+                            }
+                            self.reg_cache.hits += 1;
+                            continue;
+                        }
+                    }
                     self.emit_load_val_word(layout, src, word, 0);
                     self.emit_store_val_word(layout, dst, word, 0);
                 }
@@ -709,12 +736,15 @@ impl Arm64Emitter {
             }
             SsaOp::ConstStr(s) => {
                 if self.jit_mode {
-                    self.cur_fn_used_abs_addr = true;
                     let cs = std::ffi::CString::new(s.as_str())
                         .map_err(|_| "string literal contains interior NUL byte".to_string())?;
                     let ptr = cs.as_ptr() as usize as u64;
                     self.pinned_strings.push(cs);
-                    self.emit_imm64(ptr);
+                    let site = self.words.len();
+                    for w in encode_imm64_fixed4(0, ptr) {
+                        self.emit(w);
+                    }
+                    self.jit_str_patches.push((site, s.as_bytes().to_vec()));
                 } else {
                     let mut raw = s.as_bytes().to_vec();
                     raw.push(0);
@@ -1615,7 +1645,6 @@ impl Arm64Emitter {
                 ));
             }
         }
-        self.cur_fn_used_abs_addr = true;
         let mut xi = 0u32;
         let mut di = 0u32;
         for &av in args {
@@ -1635,7 +1664,11 @@ impl Arm64Emitter {
                 xi += 1;
             }
         }
-        self.emit_imm64_reg(16, addr);
+        let rt_site = self.words.len();
+        for w in encode_imm64_fixed4(16, addr) {
+            self.emit(w);
+        }
+        self.jit_rt_patches.push((rt_site, callee.to_string()));
         self.emit(0xd63f_0200); // BLR X16
         if ret_f64 {
             self.emit(enc_fmov_x_from_d(0, 0));
