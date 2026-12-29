@@ -647,11 +647,6 @@ fn smt_preserves_signedness_across_bindings_calls_and_joins() {
 fn smt_does_not_assume_signed_reads_are_nonnegative() {
     for (items, result, body) in [
         (
-            "",
-            "i64",
-            "let mut m: Map<u64, i64> = Map<u64, i64>.new(); m.set(1, -5); m.get(1)",
-        ),
-        (
             "struct P { a: i64 }
           trait D { fn delta(self: P) -> i64; }
           impl D for P { fn delta(self: P) -> i64 { self.a } }",
@@ -670,6 +665,9 @@ fn smt_does_not_assume_signed_reads_are_nonnegative() {
         "fn f(x: i64) -> i64 ensures |r| { r >= 0 } { x }",
         "table T { v: i64 }
          fn f(k: Key<T>) -> i64 uses { T } ensures |r| { r >= 0 } { T[k].v }",
+        "fn f() -> i64 ensures |r| { r >= 0 } {
+             let mut m: Map<u64, i64> = Map<u64, i64>.new(); m.set(1, -5); m.get(1)
+         }",
     ] {
         assert_contract(source, VerifyStatus::ProofFailed);
     }

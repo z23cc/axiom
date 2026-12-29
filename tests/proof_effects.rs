@@ -130,10 +130,22 @@ fn float_vector_reads_allow_negative_values_and_bounded_branches() {
 
 #[test]
 fn local_map_value_type_determines_match_range() {
-    for (ty, status) in [("u64", Proven), ("i64", FallbackSim)] {
+    // Empty local maps return 0 on missing keys for both u64 and i64.
+    for ty in ["u64", "i64"] {
         let source = format!(
             "fn f(x: u64) -> {ty} CLAIM {{
                  let mut m = Map<u64,{ty}>.new();
+                 let n = match x {{ 0 => m.get(1), _ => 1 }};
+                 n
+             }}"
+        );
+        assert_claim(&source, "r >= 0", Proven);
+    }
+    // Parameter maps preserve element signedness via SMT Array theory: u64 is always >= 0,
+    // while i64 may contain negative values (exact counterexample).
+    for (ty, status) in [("u64", Proven), ("i64", ProofFailed)] {
+        let source = format!(
+            "fn f(x: u64, m: Map<u64,{ty}>) -> {ty} CLAIM {{
                  let n = match x {{ 0 => m.get(1), _ => 1 }};
                  n
              }}"
@@ -477,6 +489,7 @@ fn repeated_short_circuits_and_matches_prove_within_ten_seconds() {
 
 #[test]
 fn untracked_container_and_operator_results_need_simulation() {
+    // Tracked scalar Vec and Map<u64, u64> now prove directly in SMT Array theory.
     for (source, claim) in [
         (
             "fn f() -> u64 CLAIM {
@@ -488,6 +501,18 @@ fn untracked_container_and_operator_results_need_simulation() {
         (
             "fn f() -> u64 CLAIM { let mut v = Vec.new(); v.push(3); v[0] }",
             "r == 3",
+        ),
+    ] {
+        assert_claim(source, claim, Proven);
+    }
+    // Untracked containers (str-keyed maps, f64 vecs) and opaque str/f64 operators defer to Tier 2.
+    for (source, claim) in [
+        (
+            "fn f() -> u64 CLAIM {
+                let mut m = Map<str,u64>.new(); m.set(\"k\", 5);
+                if m.has(\"k\") { 1 } else { 2 }
+            }",
+            "r == 1",
         ),
         (
             r#"fn f() -> u64 CLAIM { if "abc" == "abc" { 1 } else { 2 } }"#,
@@ -622,6 +647,12 @@ fn generated_names_do_not_alias_parameters() {
     for (source, status) in [
         (
             "fn f(v: Vec, len_1: u64) -> u64 CLAIM {
+                 let n = v.len(); if n == len_1 { 1 } else { 2 }
+             }",
+            ProofFailed,
+        ),
+        (
+            "fn f(v: Vec<f64>, len_1: u64) -> u64 CLAIM {
                  let n = v.len(); if n == len_1 { 1 } else { 2 }
              }",
             FallbackSim,

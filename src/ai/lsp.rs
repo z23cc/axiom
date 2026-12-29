@@ -8,10 +8,10 @@ use crate::json::{self, esc, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 
-mod features;
-mod hierarchy;
+pub(crate) mod features;
+pub(crate) mod hierarchy;
 mod intellisense;
-mod navigation;
+pub(crate) mod navigation;
 #[cfg(test)]
 mod tests;
 

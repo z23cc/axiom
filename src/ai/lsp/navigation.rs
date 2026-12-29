@@ -24,7 +24,7 @@ pub(super) fn extract_position(params: &Value) -> (usize, usize) {
     (line0, char0)
 }
 
-pub(super) fn format_lsp_range(line1: usize, col1: usize, len: usize) -> String {
+pub(crate) fn format_lsp_range(line1: usize, col1: usize, len: usize) -> String {
     let l = line1.saturating_sub(1);
     let c = col1.saturating_sub(1);
     format!(
@@ -55,7 +55,7 @@ pub(super) fn format_doc_symbol(
     )
 }
 
-pub(super) fn build_document_symbols(src: &str) -> Vec<String> {
+pub(crate) fn build_document_symbols(src: &str) -> Vec<String> {
     let Ok(m) = parse_module(src) else {
         return Vec::new();
     };
@@ -304,7 +304,7 @@ pub(super) fn file_uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     uri.strip_prefix("file://").map(std::path::PathBuf::from)
 }
 
-pub(super) fn path_to_file_uri(p: &std::path::Path) -> String {
+pub(crate) fn path_to_file_uri(p: &std::path::Path) -> String {
     format!("file://{}", p.to_string_lossy())
 }
 
@@ -338,7 +338,7 @@ pub(super) fn collect_workspace_docs(
     out.into_iter().collect()
 }
 
-pub(super) fn find_top_level_def_in_module(
+pub(crate) fn find_top_level_def_in_module(
     uri: &str,
     src: &str,
     m: &Module,
@@ -420,7 +420,7 @@ pub(super) fn find_top_level_def_in_module(
     None
 }
 
-pub(super) fn build_definition(
+pub(crate) fn build_definition(
     state: &LspState,
     uri: &str,
     src: &str,
@@ -467,7 +467,7 @@ pub(super) fn build_definition(
     None
 }
 
-pub(super) fn build_references(
+pub(crate) fn build_references(
     state: &LspState,
     uri: &str,
     src: &str,

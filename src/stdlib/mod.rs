@@ -101,7 +101,7 @@ pub fn link_referenced_stdlib(m: &mut Module) {
     let wanted = [
         (
             "std_json",
-            refs.contains("Json") || refs.contains("JsonDoc"),
+            refs.contains("Json") || refs.contains("JsonDoc") || refs.contains("JsonObj"),
             "JsonDoc",
         ),
         (

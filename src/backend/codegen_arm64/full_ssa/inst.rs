@@ -1,0 +1,924 @@
+//! Instruction lowering for ARM64 Full-SSA (`SsaInst` -> AArch64 machine words).
+
+use super::*;
+
+impl Arm64Emitter {
+    pub(super) fn emit_full_ssa_inst(
+        &mut self,
+        inst: &SsaInst,
+        layout: &FullSsaLayout,
+    ) -> Result<(), String> {
+        self.emit_full_ssa_inst_with_fp(inst, layout, None)
+    }
+
+    pub(super) fn emit_full_ssa_inst_with_fp(
+        &mut self,
+        inst: &SsaInst,
+        layout: &FullSsaLayout,
+        mut fp_state: Option<(&mut Vec<(ValueId, u32)>, &mut usize)>,
+    ) -> Result<(), String> {
+        match &inst.op {
+            SsaOp::Param(_, _) | SsaOp::ParamPtr(_, _) | SsaOp::ConstUnit => {}
+            SsaOp::ConstInt(v) => {
+                if layout.val_offs.contains_key(&inst.id) {
+                    self.emit_imm64(*v as u64);
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                }
+            }
+            SsaOp::ConstFloat(f) => {
+                if layout.val_offs.contains_key(&inst.id) {
+                    self.emit_imm64(f.to_bits());
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                }
+            }
+            SsaOp::ConstBool(b) => {
+                if layout.val_offs.contains_key(&inst.id) {
+                    self.emit_imm64(u64::from(*b));
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                }
+            }
+            SsaOp::ConstStr(s) => {
+                if self.jit_mode {
+                    let cs = std::ffi::CString::new(s.as_str())
+                        .map_err(|_| "string literal contains interior NUL byte".to_string())?;
+                    let ptr = cs.as_ptr() as usize as u64;
+                    self.pinned_strings.push(cs);
+                    let site = self.words.len();
+                    for w in encode_imm64_fixed4(0, ptr) {
+                        self.emit(w);
+                    }
+                    self.jit_str_patches.push((site, s.as_bytes().to_vec()));
+                } else {
+                    let mut raw = s.as_bytes().to_vec();
+                    raw.push(0);
+                    let site = self.emit(0);
+                    self.emit(0);
+                    self.str_patches.push((site, raw));
+                    self.emit(enc_mov_reg(0, 1));
+                }
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::FnAddr(name) => {
+                self.cur_fn_used_abs_addr = true;
+                let site = self.emit(0);
+                self.emit(0);
+                self.fn_addr_patches.push((site, name.clone()));
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::Alloca(_) => {
+                let aoff = layout.alloca_offs[&inst.id];
+                self.emit_addr_fp_neg(0, aoff);
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::Load { ptr, ty } => {
+                let w = self.type_expr_word_width(ty);
+                if let Some(&aoff) = layout.alloca_offs.get(ptr) {
+                    for k in 0..w {
+                        self.emit_load_fp_neg(0, aoff - k * 8);
+                        self.emit_store_val_word(layout, inst.id, k, 0);
+                    }
+                } else {
+                    self.emit_load_val_word(layout, *ptr, 0, 9);
+                    for k in 0..w {
+                        self.emit_ldr_base_word(0, 9, k);
+                        self.emit_store_val_word(layout, inst.id, k, 0);
+                    }
+                }
+            }
+            SsaOp::Store { ptr, val } => {
+                let w = layout.val_words.get(val).copied().unwrap_or(0);
+                if let Some(&aoff) = layout.alloca_offs.get(ptr) {
+                    for k in 0..w {
+                        self.emit_load_val_word(layout, *val, k, 0);
+                        self.emit_store_fp_neg(0, aoff - k * 8);
+                    }
+                } else {
+                    self.emit_load_val_word(layout, *ptr, 0, 9);
+                    for k in 0..w {
+                        self.emit_load_val_word(layout, *val, k, 0);
+                        self.emit_str_base_word(0, 9, k);
+                    }
+                }
+            }
+            SsaOp::FieldAddr {
+                ptr,
+                struct_name,
+                field_idx,
+                ..
+            } => {
+                let off_words = self
+                    .layout
+                    .struct_field_layouts
+                    .get(struct_name)
+                    .and_then(|l| l.get(*field_idx))
+                    .map(|(_, _, off, _)| *off)
+                    .ok_or_else(|| {
+                        format!("`--fast` ARM64 unknown struct field {struct_name}[{field_idx}]")
+                    })?;
+                self.emit_load_val_word(layout, *ptr, 0, 0);
+                let byte_off = (off_words * 8) as u64;
+                if byte_off > 0 {
+                    if byte_off < 4096 {
+                        self.emit(enc_add_imm(0, 0, byte_off as u32));
+                    } else {
+                        self.emit_imm64_reg(1, byte_off);
+                        self.emit(enc_add_reg(0, 0, 1));
+                    }
+                }
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::StructInit { name, fields } => {
+                let flayout = self
+                    .layout
+                    .struct_field_layouts
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("`--fast` ARM64 unknown struct `{name}`"))?;
+                for (fi, &fv) in fields.iter().enumerate() {
+                    let (_, _, foff, fw) = flayout[fi];
+                    for k in 0..fw {
+                        self.emit_load_val_word(layout, fv, k, 0);
+                        self.emit_store_val_word(layout, inst.id, foff + k, 0);
+                    }
+                }
+            }
+            SsaOp::FieldGet {
+                base,
+                struct_name,
+                field_idx,
+            } => {
+                let (_, _, foff, fw) = self
+                    .layout
+                    .struct_field_layouts
+                    .get(struct_name)
+                    .and_then(|l| l.get(*field_idx))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!("`--fast` ARM64 unknown struct field {struct_name}[{field_idx}]")
+                    })?;
+                for k in 0..fw {
+                    self.emit_load_val_word(layout, *base, foff + k, 0);
+                    self.emit_store_val_word(layout, inst.id, k, 0);
+                }
+            }
+            SsaOp::VariantInit {
+                typestate,
+                variant_idx,
+                fields,
+            } => {
+                let total_w = self.layout.enum_widths.get(typestate).copied().unwrap_or(1);
+                self.emit_imm64(*variant_idx as u64);
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+                let mut written = 1usize;
+                if let Some(&pfv) = fields.first() {
+                    let pw = self
+                        .layout
+                        .variant_payload_widths
+                        .get(&(typestate.clone(), *variant_idx))
+                        .copied()
+                        .unwrap_or_else(|| layout.val_words.get(&pfv).copied().unwrap_or(1));
+                    for k in 0..pw {
+                        self.emit_load_val_word(layout, pfv, k, 0);
+                        self.emit_store_val_word(layout, inst.id, 1 + k, 0);
+                    }
+                    written = 1 + pw;
+                }
+                if written < total_w {
+                    self.emit_imm64(0);
+                    for k in written..total_w {
+                        self.emit_store_val_word(layout, inst.id, k, 0);
+                    }
+                }
+            }
+            SsaOp::VariantTag { base, .. } => {
+                self.emit_load_val_word(layout, *base, 0, 0);
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::VariantField { base, field_ty, .. } => {
+                let fw = self.type_expr_word_width(field_ty);
+                for k in 0..fw {
+                    self.emit_load_val_word(layout, *base, 1 + k, 0);
+                    self.emit_store_val_word(layout, inst.id, k, 0);
+                }
+            }
+            SsaOp::Copy(v) => {
+                let w = layout.val_words.get(&inst.id).copied().unwrap_or(1);
+                for k in 0..w {
+                    self.emit_load_val_word(layout, *v, k, 0);
+                    self.emit_store_val_word(layout, inst.id, k, 0);
+                }
+            }
+            SsaOp::IntToBool(v) => {
+                self.emit_load_val_word(layout, *v, 0, 0);
+                self.emit(enc_cmp_imm(0, 0));
+                self.emit(enc_cset(0, COND_NE));
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::ByteToBool(v) => {
+                self.emit_load_val_word(layout, *v, 0, 0);
+                self.emit(0x9240_1c00); // AND X0, X0, #0xff
+                self.emit(enc_cmp_imm(0, 0));
+                self.emit(enc_cset(0, COND_NE));
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::BoxI64(v) | SsaOp::UnboxI64 { val: v, .. } => {
+                self.emit_load_val_word(layout, *v, 0, 0);
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::Coerce { val, to_ty } => {
+                let src_ty = layout.val_types.get(val).cloned().unwrap_or(SsaType::U64);
+                let src_w = layout.val_words.get(val).copied().unwrap_or(1);
+                let dst_w = layout.val_words.get(&inst.id).copied().unwrap_or(0);
+                if dst_w == 0 {
+                    return Ok(());
+                }
+                match (&src_ty, to_ty) {
+                    (SsaType::I64, TypeExpr::F64) => {
+                        self.emit_load_val_word(layout, *val, 0, 0);
+                        self.emit(0x9e62_0000); // SCVTF D0, X0
+                        self.emit(enc_fmov_x_from_d(0, 0));
+                        self.emit_store_val_word(layout, inst.id, 0, 0);
+                    }
+                    (SsaType::U64 | SsaType::Bool, TypeExpr::F64) => {
+                        self.emit_load_val_word(layout, *val, 0, 0);
+                        self.emit(0x9e63_0000); // UCVTF D0, X0
+                        self.emit(enc_fmov_x_from_d(0, 0));
+                        self.emit_store_val_word(layout, inst.id, 0, 0);
+                    }
+                    (SsaType::F64, TypeExpr::I64) => {
+                        self.emit_load_val_word(layout, *val, 0, 0);
+                        self.emit(enc_fmov_d_from_x(0, 0));
+                        self.emit(0x9e78_0000); // FCVTZS X0, D0
+                        self.emit_store_val_word(layout, inst.id, 0, 0);
+                    }
+                    (SsaType::F64, TypeExpr::U64) => {
+                        self.emit_load_val_word(layout, *val, 0, 0);
+                        self.emit(enc_fmov_d_from_x(0, 0));
+                        self.emit(0x9e79_0000); // FCVTZU X0, D0
+                        self.emit_store_val_word(layout, inst.id, 0, 0);
+                    }
+                    (_, TypeExpr::Bool) if src_ty != SsaType::Bool => {
+                        self.emit_load_val_word(layout, *val, 0, 0);
+                        self.emit(enc_cmp_imm(0, 0));
+                        self.emit(enc_cset(0, COND_NE));
+                        self.emit_store_val_word(layout, inst.id, 0, 0);
+                    }
+                    _ => {
+                        let copy_w = src_w.min(dst_w);
+                        for k in 0..copy_w {
+                            self.emit_load_val_word(layout, *val, k, 0);
+                            self.emit_store_val_word(layout, inst.id, k, 0);
+                        }
+                        if dst_w > copy_w {
+                            self.emit_imm64(0);
+                            for k in copy_w..dst_w {
+                                self.emit_store_val_word(layout, inst.id, k, 0);
+                            }
+                        }
+                    }
+                }
+            }
+            SsaOp::UnaryOp { op, val } => {
+                let vty = layout.val_types.get(val).cloned().unwrap_or(SsaType::U64);
+                self.emit_load_val_word(layout, *val, 0, 0);
+                match op {
+                    UnaryOp::Not => {
+                        self.emit(enc_cmp_imm(0, 0));
+                        self.emit(enc_cset(0, COND_EQ));
+                    }
+                    UnaryOp::Neg if vty == SsaType::F64 => {
+                        self.emit(enc_fmov_d_from_x(0, 0));
+                        self.emit(0x1e61_4000); // FNEG D0, D0
+                        self.emit(enc_fmov_x_from_d(0, 0));
+                        self.ssa_f64_ops += 1;
+                    }
+                    UnaryOp::Neg => {
+                        self.emit(enc_neg_reg(0, 0));
+                    }
+                }
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::BinOp { op, lhs, rhs } => {
+                let lty = layout.val_types.get(lhs).cloned().unwrap_or(SsaType::U64);
+                let rty = layout.val_types.get(rhs).cloned().unwrap_or(SsaType::U64);
+                if (lty == SsaType::Str || rty == SsaType::Str)
+                    && matches!(op, BinOp::Eq | BinOp::Ne)
+                {
+                    if let Some((ref mut fc, _)) = fp_state {
+                        fc.clear();
+                    }
+                    self.emit_arm64_c_runtime_call(
+                        "axiom_str_eq",
+                        &[*lhs, *rhs],
+                        layout,
+                        false,
+                        None,
+                    )?;
+                    if *op == BinOp::Ne {
+                        self.emit(enc_cmp_imm(0, 0));
+                        self.emit(enc_cset(0, COND_EQ));
+                    } else {
+                        self.emit(enc_cmp_imm(0, 0));
+                        self.emit(enc_cset(0, COND_NE));
+                    }
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                    return Ok(());
+                }
+
+                let is_fp = lty == SsaType::F64 || rty == SsaType::F64 || inst.ty == SsaType::F64;
+                let signed = lty == SsaType::I64 || rty == SsaType::I64 || inst.ty == SsaType::I64;
+
+                // Fast immediate & power-of-2 strength-reduction path for integer BinOps
+                if !is_fp {
+                    let lc = layout.const_ints.get(lhs).copied();
+                    let rc = layout.const_ints.get(rhs).copied();
+                    match (op, lc, rc) {
+                        (BinOp::Add | BinOp::WrapAdd, _, Some(c)) if (0..4096).contains(&c) => {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            if c != 0 {
+                                self.emit(enc_add_imm(0, 0, c as u32));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Add | BinOp::WrapAdd, Some(c), _) if (0..4096).contains(&c) => {
+                            self.emit_load_val_word(layout, *rhs, 0, 0);
+                            if c != 0 {
+                                self.emit(enc_add_imm(0, 0, c as u32));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Sub | BinOp::WrapSub, _, Some(c)) if (0..4096).contains(&c) => {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            if c != 0 {
+                                self.emit(enc_sub_imm(0, 0, c as u32));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Mul | BinOp::WrapMul, _, Some(c))
+                            if c > 0
+                                && (c as u64).is_power_of_two()
+                                && (c as u64) <= (1u64 << 62) =>
+                        {
+                            let k = (c as u64).trailing_zeros();
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            if k > 0 {
+                                self.emit(enc_lsl_imm_x(0, 0, k));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Mul | BinOp::WrapMul, Some(c), _)
+                            if c > 0
+                                && (c as u64).is_power_of_two()
+                                && (c as u64) <= (1u64 << 62) =>
+                        {
+                            let k = (c as u64).trailing_zeros();
+                            self.emit_load_val_word(layout, *rhs, 0, 0);
+                            if k > 0 {
+                                self.emit(enc_lsl_imm_x(0, 0, k));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Div, _, Some(c))
+                            if !signed && c > 0 && (c as u64).is_power_of_two() =>
+                        {
+                            let k = (c as u64).trailing_zeros();
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            if k > 0 {
+                                self.emit(enc_lsr_imm_x(0, 0, k));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Mod, _, Some(c))
+                            if !signed && c > 0 && (c as u64).is_power_of_two() =>
+                        {
+                            let k = (c as u64).trailing_zeros();
+                            if k == 0 {
+                                self.emit_imm64(0);
+                            } else {
+                                self.emit_load_val_word(layout, *lhs, 0, 0);
+                                self.emit(enc_and_lowmask_x(0, 0, k));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Shl, _, Some(c)) if (0..64).contains(&c) => {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            if c > 0 {
+                                self.emit(enc_lsl_imm_x(0, 0, c as u32));
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::Shr, _, Some(c)) if (0..64).contains(&c) => {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            if c > 0 {
+                                if signed {
+                                    self.emit(enc_asr_imm_x(0, 0, c as u32));
+                                } else {
+                                    self.emit(enc_lsr_imm_x(0, 0, c as u32));
+                                }
+                            }
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (BinOp::BitAnd, _, Some(c))
+                            if c > 0
+                                && ((c as u64) & (c as u64).wrapping_add(1)) == 0
+                                && (c as u64) < u64::MAX =>
+                        {
+                            let bits = (c as u64).count_ones();
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            self.emit(enc_and_lowmask_x(0, 0, bits));
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        (
+                            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                            _,
+                            Some(c),
+                        ) if (0..4096).contains(&c) => {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            self.emit(enc_cmp_imm(0, c as u32));
+                            self.emit(enc_cset(0, cmp_cond_true(*op, signed)));
+                            self.emit_store_val_word(layout, inst.id, 0, 0);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+
+                if is_fp {
+                    if lty == SsaType::F64 {
+                        let cached = fp_state
+                            .as_ref()
+                            .and_then(|(fc, _)| fc.iter().find(|(v, _)| v == lhs).map(|&(_, r)| r));
+                        if let Some(dreg) = cached {
+                            self.emit(enc_fmov_d_reg(0, dreg));
+                            self.reg_cache.hits += 1;
+                        } else {
+                            self.emit_load_val_word(layout, *lhs, 0, 0);
+                            self.emit(enc_fmov_d_from_x(0, 0));
+                        }
+                    } else if lty == SsaType::I64 {
+                        self.emit_load_val_word(layout, *lhs, 0, 0);
+                        self.emit(0x9e62_0000); // SCVTF D0, X0
+                    } else {
+                        self.emit_load_val_word(layout, *lhs, 0, 0);
+                        self.emit(0x9e63_0000); // UCVTF D0, X0
+                    }
+                    if rty == SsaType::F64 {
+                        let cached = fp_state
+                            .as_ref()
+                            .and_then(|(fc, _)| fc.iter().find(|(v, _)| v == rhs).map(|&(_, r)| r));
+                        if let Some(dreg) = cached {
+                            self.emit(enc_fmov_d_reg(1, dreg));
+                            self.reg_cache.hits += 1;
+                        } else {
+                            self.emit_load_val_word(layout, *rhs, 0, 1);
+                            self.emit(enc_fmov_d_from_x(1, 1));
+                        }
+                    } else if rty == SsaType::I64 {
+                        self.emit_load_val_word(layout, *rhs, 0, 1);
+                        self.emit(0x9e62_0021); // SCVTF D1, X1
+                    } else {
+                        self.emit_load_val_word(layout, *rhs, 0, 1);
+                        self.emit(0x9e63_0021); // UCVTF D1, X1
+                    }
+                    self.ssa_f64_ops += 1;
+                    let mut produced_f64 = false;
+                    match op {
+                        BinOp::Add | BinOp::WrapAdd => {
+                            self.emit(0x1e61_2800); // FADD D0, D0, D1
+                            self.emit(enc_fmov_x_from_d(0, 0));
+                            produced_f64 = true;
+                        }
+                        BinOp::Sub | BinOp::WrapSub => {
+                            self.emit(0x1e61_3800); // FSUB D0, D0, D1
+                            self.emit(enc_fmov_x_from_d(0, 0));
+                            produced_f64 = true;
+                        }
+                        BinOp::Mul | BinOp::WrapMul => {
+                            self.emit(0x1e61_0800); // FMUL D0, D0, D1
+                            self.emit(enc_fmov_x_from_d(0, 0));
+                            produced_f64 = true;
+                        }
+                        BinOp::Div => {
+                            self.emit(0x1e61_1800); // FDIV D0, D0, D1
+                            self.emit(enc_fmov_x_from_d(0, 0));
+                            produced_f64 = true;
+                        }
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            self.emit(0x1e61_2000); // FCMP D0, D1
+                            let cond = match op {
+                                BinOp::Eq => COND_EQ,
+                                BinOp::Ne => COND_NE,
+                                BinOp::Lt => 4, // MI
+                                BinOp::Le => COND_LS,
+                                BinOp::Gt => COND_GT,
+                                BinOp::Ge => COND_GE,
+                                _ => unreachable!(),
+                            };
+                            self.emit(enc_cset(0, cond));
+                        }
+                        _ => {
+                            return Err(format!(
+                                "`--fast` ARM64 unsupported float binary op `{:?}`",
+                                op
+                            ));
+                        }
+                    }
+                    if produced_f64 {
+                        if let Some((fc, rr)) = fp_state {
+                            let dreg = 16u32 + (*rr % 6) as u32;
+                            *rr += 1;
+                            self.emit(enc_fmov_d_reg(dreg, 0));
+                            fc.retain(|&(v, r)| v != inst.id && r != dreg);
+                            fc.push((inst.id, dreg));
+                        }
+                    }
+                } else {
+                    self.emit_load_val_word(layout, *lhs, 0, 0);
+                    self.emit_load_val_word(layout, *rhs, 0, 1);
+                    match op {
+                        BinOp::Add | BinOp::WrapAdd => {
+                            self.emit(enc_add_reg(0, 0, 1));
+                        }
+                        BinOp::Sub | BinOp::WrapSub => {
+                            self.emit(enc_sub_reg(0, 0, 1));
+                        }
+                        BinOp::Mul | BinOp::WrapMul => {
+                            self.emit(enc_mul(0, 0, 1));
+                        }
+                        BinOp::Div => {
+                            if signed {
+                                self.emit(enc_sdiv(0, 0, 1));
+                            } else {
+                                self.emit(enc_udiv(0, 0, 1));
+                            }
+                        }
+                        BinOp::Mod => {
+                            if signed {
+                                self.emit(enc_sdiv(2, 0, 1));
+                            } else {
+                                self.emit(enc_udiv(2, 0, 1));
+                            }
+                            self.emit(enc_msub(0, 2, 1, 0));
+                        }
+                        BinOp::BitAnd | BinOp::And => {
+                            self.emit(enc_and_reg(0, 0, 1));
+                        }
+                        BinOp::BitOr | BinOp::Or => {
+                            self.emit(enc_orr_reg(0, 0, 1));
+                        }
+                        BinOp::BitXor => {
+                            self.emit(enc_eor_reg(0, 0, 1));
+                        }
+                        BinOp::Shl => {
+                            self.emit(enc_lslv(0, 0, 1));
+                        }
+                        BinOp::Shr => {
+                            if signed {
+                                self.emit(enc_asrv(0, 0, 1));
+                            } else {
+                                self.emit(enc_lsrv(0, 0, 1));
+                            }
+                        }
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            self.emit(enc_cmp_reg(0, 1));
+                            self.emit(enc_cset(0, cmp_cond_true(*op, signed)));
+                        }
+                    }
+                }
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let w = layout.val_words.get(&inst.id).copied().unwrap_or(1);
+                self.emit_load_val_word(layout, *cond, 0, 2);
+                self.emit(enc_cmp_imm(2, 0));
+                for k in 0..w {
+                    self.emit_load_val_word(layout, *then_val, k, 0);
+                    self.emit_load_val_word(layout, *else_val, k, 1);
+                    self.emit(enc_csel(0, 0, 1, COND_NE));
+                    self.emit_store_val_word(layout, inst.id, k, 0);
+                }
+            }
+            SsaOp::Crc32Byte { val } => {
+                self.emit_load_val_word(layout, *val, 0, 0);
+                self.emit(0x1adf_4000); // CRC32B W0, W0, WZR
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::Call { callee, args, .. } => {
+                let ret_w = layout.val_words.get(&inst.id).copied().unwrap_or(0);
+                if ret_w > 4 {
+                    return Err(format!(
+                        "`--fast` ARM64 backend supports returning up to 4 flattened fields (`{callee}` returns {ret_w})"
+                    ));
+                }
+                let mut reg_idx = 0u32;
+                for (mode, av) in args {
+                    let w = if *mode == ParamMode::Mut {
+                        1
+                    } else {
+                        layout.val_words.get(av).copied().unwrap_or(0)
+                    };
+                    if reg_idx as usize + w > 8 {
+                        return Err(format!(
+                            "`--fast` ARM64 call `{callee}` exceeds 8 flattened argument registers"
+                        ));
+                    }
+                    for k in 0..w {
+                        self.emit_load_val_word(layout, *av, k, reg_idx);
+                        reg_idx += 1;
+                    }
+                }
+                let site = self.emit(0);
+                self.call_patches.push((site, callee.clone()));
+                for k in 0..ret_w {
+                    self.emit_store_val_word(layout, inst.id, k, k as u32);
+                }
+            }
+            SsaOp::ExternCall {
+                callee,
+                args,
+                ret_ty,
+            } => {
+                let expect_f64 = *ret_ty == TypeExpr::F64;
+                let is_bool_ret = *ret_ty == TypeExpr::Bool;
+                self.emit_arm64_c_runtime_call(
+                    callee,
+                    args,
+                    layout,
+                    is_bool_ret,
+                    Some(expect_f64),
+                )?;
+                if layout.val_words.get(&inst.id).copied().unwrap_or(0) > 0 {
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                }
+            }
+            SsaOp::RuntimeCall { callee, args } => {
+                if !self.jit_mode
+                    && matches!(callee.as_str(), "axiom_arena_enter" | "axiom_arena_exit")
+                {
+                    return Ok(());
+                }
+                let arg_ids: Vec<ValueId> = args.iter().map(|(_, v)| *v).collect();
+                let is_i8_bool = inst.ty == SsaType::Bool;
+                self.emit_arm64_c_runtime_call(callee, &arg_ids, layout, is_i8_bool, None)?;
+                if layout.val_words.get(&inst.id).copied().unwrap_or(0) > 0 {
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                }
+            }
+            SsaOp::VecGet {
+                vec_val,
+                idx,
+                unchecked,
+                ..
+            } => {
+                if *unchecked {
+                    self.emit_load_val_word(layout, *vec_val, 0, 9);
+                    self.emit_load_val_word(layout, *idx, 0, 10);
+                    self.emit(0xf940_0129); // LDR X9, [X9] (AxVec.data)
+                    self.emit(0xf86a_7920); // LDR X0, [X9, X10, LSL #3]
+                } else {
+                    self.emit_arm64_c_runtime_call(
+                        "axiom_vec_get",
+                        &[*vec_val, *idx],
+                        layout,
+                        false,
+                        None,
+                    )?;
+                }
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::VecSet {
+                vec_val,
+                idx,
+                val,
+                unchecked,
+                ..
+            } => {
+                if *unchecked {
+                    self.emit_load_val_word(layout, *vec_val, 0, 9);
+                    self.emit_load_val_word(layout, *idx, 0, 10);
+                    self.emit_load_val_word(layout, *val, 0, 0);
+                    self.emit(0xf940_0129); // LDR X9, [X9]
+                    self.emit(0xf82a_7920); // STR X0, [X9, X10, LSL #3]
+                } else {
+                    self.emit_arm64_c_runtime_call(
+                        "axiom_vec_set",
+                        &[*vec_val, *idx, *val],
+                        layout,
+                        false,
+                        None,
+                    )?;
+                }
+            }
+            SsaOp::VecLen { vec_val, .. } => {
+                self.emit_load_val_word(layout, *vec_val, 0, 9);
+                self.emit(0xf940_0520); // LDR X0, [X9, #8] (AxVec.len)
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::MethodCall {
+                receiver_val: Some(rv),
+                method,
+                args,
+                ..
+            } if method == "push" && args.len() == 1 => {
+                self.emit_arm64_c_runtime_call(
+                    "axiom_vec_push",
+                    &[*rv, args[0].1],
+                    layout,
+                    false,
+                    None,
+                )?;
+            }
+            SsaOp::Print { args } => {
+                for (idx, a) in args.iter().enumerate() {
+                    if idx > 0 {
+                        self.emit_write_literal(b" ");
+                    }
+                    if let Some(lit) = layout.const_strs.get(a) {
+                        self.emit_write_literal(lit.as_bytes());
+                    } else {
+                        let ty = layout.val_types.get(a).cloned().unwrap_or(SsaType::U64);
+                        if ty == SsaType::Str {
+                            // Inline NUL-terminated strlen + macOS SVC #0x80 write (works in both --fast and --jit!)
+                            self.emit_load_val_word(layout, *a, 0, 1); // X1 = ptr
+                            self.emit(0xd280_0002); // MOVZ X2, #0 (len)
+                            let sl_top = self.words.len();
+                            self.emit(0x3862_6823); // LDRB W3, [X1, X2]
+                            self.emit(0x3400_0063); // CBZ W3, +12 (skip ADD + B)
+                            self.emit(0x9100_0442); // ADD X2, X2, #1
+                            let back = self.words.len();
+                            self.emit(enc_b(back, sl_top));
+                            self.emit(0xd280_0020); // MOVZ X0, #1 (stdout)
+                            self.emit(0xd280_0090); // MOVZ X16, #4 (SYS_write)
+                            self.emit(0xd400_1001); // SVC #0x80
+                        } else {
+                            self.emit_load_val_word(layout, *a, 0, 0);
+                            let helper = match ty {
+                                SsaType::F64 => {
+                                    self.needs_print_f64 = true;
+                                    "__axiom_print_f64"
+                                }
+                                SsaType::I64 => {
+                                    self.needs_print_i64 = true;
+                                    "__axiom_print_i64"
+                                }
+                                _ => {
+                                    self.needs_print_u64 = true;
+                                    "__axiom_print_u64"
+                                }
+                            };
+                            let site = self.emit(0);
+                            self.call_patches.push((site, helper.to_string()));
+                        }
+                    }
+                }
+                self.emit_write_literal(b"\n");
+            }
+            SsaOp::Assert { cond } => {
+                self.emit_load_val_word(layout, *cond, 0, 0);
+                let j_ok = self.emit(0);
+                self.emit(0xd280_0cc0); // MOVZ X0, #102
+                self.emit(0xd280_0030); // MOVZ X16, #1 (SYS_exit)
+                self.emit(0xd400_1001); // SVC #0x80
+                let ok_pos = self.words.len();
+                self.words[j_ok] = enc_cbnz(0, j_ok, ok_pos);
+            }
+            SsaOp::Trap => {
+                self.emit(0xd280_0cc0); // MOVZ X0, #102
+                self.emit(0xd280_0030); // MOVZ X16, #1 (SYS_exit)
+                self.emit(0xd400_1001); // SVC #0x80
+            }
+            SsaOp::CtxLoad { ctx_ptr, idx, .. } => {
+                self.emit_load_val_word(layout, *ctx_ptr, 0, 9);
+                self.emit(0xf940_0000 | (((*idx as u32) & 0xfff) << 10) | (9 << 5));
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::ParForCall {
+                start,
+                end,
+                worker,
+                captures,
+            } => {
+                let cap_bytes = (captures.len() * 8).div_ceil(16) * 16;
+                if cap_bytes > 0 {
+                    self.emit_sub_sp_imm(cap_bytes);
+                    for (ci, &cv) in captures.iter().enumerate() {
+                        self.emit_load_val_word(layout, cv, 0, 0);
+                        self.emit_str_base_word(0, 31, ci);
+                    }
+                    self.emit(0x9100_03e2); // MOV X2, SP
+                } else {
+                    self.emit_imm64_reg(2, 0);
+                }
+                self.emit_load_val_word(layout, *start, 0, 0);
+                self.emit_load_val_word(layout, *end, 0, 1);
+                let site = self.emit(0);
+                self.call_patches.push((site, worker.clone()));
+                if cap_bytes > 0 {
+                    self.emit_add_sp_imm(cap_bytes);
+                }
+            }
+            SsaOp::ParallelCall { workers, captures } => {
+                let cap_bytes = (captures.len() * 8).div_ceil(16) * 16;
+                if cap_bytes > 0 {
+                    self.emit_sub_sp_imm(cap_bytes);
+                    for (ci, &cv) in captures.iter().enumerate() {
+                        self.emit_load_val_word(layout, cv, 0, 0);
+                        self.emit_str_base_word(0, 31, ci);
+                    }
+                }
+                for w in workers {
+                    if cap_bytes > 0 {
+                        self.emit(0x9100_03e0); // MOV X0, SP
+                    } else {
+                        self.emit_imm64_reg(0, 0);
+                    }
+                    let site = self.emit(0);
+                    self.call_patches.push((site, w.clone()));
+                }
+                if cap_bytes > 0 {
+                    self.emit_add_sp_imm(cap_bytes);
+                }
+            }
+            SsaOp::SpawnCall { worker, captures } => {
+                if !self.jit_mode {
+                    return Err(
+                        "`--fast` standalone ARM64 does not support `spawn` — use `--jit` or `axiom build`"
+                            .into(),
+                    );
+                }
+                self.cur_fn_used_abs_addr = true;
+                if captures.is_empty() {
+                    let site = self.emit(0);
+                    self.emit(0);
+                    self.fn_addr_patches.push((site, worker.clone()));
+                    self.emit_imm64_reg(1, 0);
+                    let (addr, _) =
+                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_spawn_task")
+                            .ok_or_else(|| "missing JIT symbol `axiom_spawn_task`".to_string())?;
+                    self.emit_imm64_reg(16, addr);
+                    self.emit(0xd63f_0200);
+                } else {
+                    let (malloc_addr, _) =
+                        crate::backend::jit_rt::lookup_jit_runtime_symbol("malloc")
+                            .ok_or_else(|| "missing JIT symbol `malloc`".to_string())?;
+                    let (spawn_addr, _) =
+                        crate::backend::jit_rt::lookup_jit_runtime_symbol("axiom_spawn_task")
+                            .ok_or_else(|| "missing JIT symbol `axiom_spawn_task`".to_string())?;
+                    self.emit_imm64((captures.len() * 8) as u64);
+                    self.emit_imm64_reg(16, malloc_addr);
+                    self.emit(0xd63f_0200); // X0 = heap ctx
+                    self.emit(enc_mov_reg(9, 0));
+                    for (ci, &cv) in captures.iter().enumerate() {
+                        self.emit_load_val_word(layout, cv, 0, 1);
+                        self.emit(0xf900_0001 | (((ci as u32) & 0xfff) << 10) | (9 << 5));
+                    }
+                    self.emit(enc_mov_reg(1, 9));
+                    let site = self.emit(0);
+                    self.emit(0);
+                    self.fn_addr_patches.push((site, worker.clone()));
+                    self.emit_imm64_reg(16, spawn_addr);
+                    self.emit(0xd63f_0200);
+                }
+            }
+            SsaOp::GlobalClockNow => {
+                self.emit_arm64_c_runtime_call("axiom_clock_now", &[], layout, false, Some(false))?;
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::GlobalRandNext => {
+                self.emit_arm64_c_runtime_call(
+                    "axiom_rand_next_u64",
+                    &[],
+                    layout,
+                    false,
+                    Some(false),
+                )?;
+                self.emit_store_val_word(layout, inst.id, 0, 0);
+            }
+            SsaOp::TableOp(_)
+            | SsaOp::GlobalAuditRecord
+            | SsaOp::MethodCall { .. }
+            | SsaOp::LoadVar(_)
+            | SsaOp::StoreVar(_, _) => {
+                return Err(format!(
+                    "`--fast` ARM64 backend does not support SSA op `{:?}` — use `axiom build`",
+                    inst.op
+                ));
+            }
+        }
+        Ok(())
+    }
+}

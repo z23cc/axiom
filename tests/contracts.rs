@@ -396,3 +396,138 @@ fn unrolled_for_bug(base: u64) -> u64
     );
     assert!(v_bug.counterexample.is_some());
 }
+
+#[test]
+fn smt_array_theory_for_vec_map_const_while_unroll_and_accumulator_synthesis() {
+    let src = r#"module smt_track3
+
+fn vec_array_ops(x: u64) -> u64
+    requires { x <= 1000 }
+    ensures |r| { r == x * 2 + 15 }
+{
+    let mut v = Vec.new();
+    v.push(10);
+    v.push(x);
+    v[0] = 15;
+    v.push(x);
+    let last = v.pop();
+    v.get(0) + v[1] + last
+}
+
+fn vec_oob_bug() -> u64
+    ensures |r| { r >= 0 }
+{
+    let mut v = Vec.new();
+    v.push(42);
+    v[2]
+}
+
+fn map_array_ops(k1: u64, k2: u64, val: u64) -> u64
+    requires { k1 != k2, val <= 500 }
+    ensures |r| { r == val + 7 }
+{
+    let mut m: Map<u64, u64> = Map.new();
+    m.set(k1, val);
+    m.set(k2, 99);
+    m.set(k1, val + 5);
+    let had_k2 = m.remove(k2);
+    let bonus: u64 = if had_k2 && !m.has(k2) && m.len() == 1 && m.get(k2) == 0 { 2 } else { 0 };
+    m.get(k1) + bonus
+}
+
+fn const_while_vec_unroll() -> u64
+    ensures |r| { r == 10 }
+{
+    let mut v = Vec.new();
+    let mut i: u64 = 0;
+    while i < 5 {
+        v.push(i);
+        i = i + 1;
+    }
+    v[0] + v[1] + v[2] + v[3] + v[4]
+}
+
+fn auto_inv_linear_acc(n: u64, k: u64) -> u64
+    requires { n <= 1000, k <= 1000 }
+    ensures |r| { r == n * k }
+{
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc = acc + k;
+        i = i + 1;
+    }
+    acc
+}
+
+fn auto_inv_triangular(n: u64) -> u64
+    requires { n <= 1000 }
+    ensures |r| { r * 2 + n == n * n }
+{
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc = acc + i;
+        i = i + 1;
+    }
+    acc
+}
+
+fn auto_inv_vec_fill(n: u64) -> u64
+    requires { n <= 1000 }
+    ensures |r| { r == n }
+{
+    let mut v = Vec.new();
+    let mut i: u64 = 0;
+    while i < n {
+        v.push(i);
+        i = i + 1;
+    }
+    v.len()
+}
+
+fn auto_inv_countdown(n: u64) -> u64
+    requires { n <= 1000 }
+    ensures |r| { r == n * 3 }
+{
+    let mut acc: u64 = 0;
+    let mut k: u64 = n;
+    while k > 0 {
+        acc = acc + 3;
+        k = k - 1;
+    }
+    acc
+}
+
+fn auto_inv_buggy_post(n: u64) -> u64
+    requires { n <= 1000 }
+    ensures |r| { r == n * 3 + 1 }
+{
+    let mut acc: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        acc = acc + 3;
+        i = i + 1;
+    }
+    acc
+}
+"#;
+    let m = parse_module(src).unwrap();
+    let chk = axiom::check::check_module(&m);
+    assert!(!chk.has_errors(), "{:?}", chk.diagnostics);
+
+    for (name, expected) in [
+        ("vec_array_ops", VerifyStatus::Proven),
+        ("vec_oob_bug", VerifyStatus::ProofFailed),
+        ("map_array_ops", VerifyStatus::Proven),
+        ("const_while_vec_unroll", VerifyStatus::Proven),
+        ("auto_inv_linear_acc", VerifyStatus::Proven),
+        ("auto_inv_triangular", VerifyStatus::Proven),
+        ("auto_inv_vec_fill", VerifyStatus::Proven),
+        ("auto_inv_countdown", VerifyStatus::Proven),
+        ("auto_inv_buggy_post", VerifyStatus::ProofFailed),
+    ] {
+        let v = smt::verify_single_fn(&m, name).unwrap();
+        assert_eq!(v.status, expected, "fn `{name}`: {v:?}");
+    }
+}

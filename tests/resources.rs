@@ -929,3 +929,187 @@ fn main() -> u64 {
         axiom::runtime::interpreter::Value::U64(968)
     );
 }
+
+#[test]
+fn pure_axiom_json_obj_and_bytes_codecs_execute_across_interpreter_jit_llvm_and_wasm() {
+    let src = r#"module pure_json_bytes
+
+fn run_json_bytes() -> u64 {
+    let payload: str = "{\"name\":\"ada \\\"lovelace\\\"\",\"age\":36,\"active\":true,\"nested\":[1,2,{\"k\":3}],\"empty\":null}";
+    let valid_ok: u64 = if Json.is_valid(payload)
+        && !Json.is_valid("{\"bad\":01}")
+        && !Json.is_valid("{\"unterminated")
+        && !Json.is_valid("{\"x\":1} trailing")
+    {
+        1000
+    } else {
+        0
+    };
+
+    let mut obj = Json.parse_obj(payload);
+    let parse_ok: u64 = if obj.is_valid()
+        && obj.len() == 5
+        && obj.has("name")
+        && obj.kind("name") == 2
+        && obj.kind("age") == 1
+        && obj.kind("active") == 3
+        && obj.kind("empty") == 4
+        && obj.kind("nested") == 5
+        && Str.eq(obj.get_str("name"), "ada \"lovelace\"")
+        && obj.get_bool("active")
+    {
+        100
+    } else {
+        0
+    };
+    let age: u64 = obj.get_u64("age");
+
+    // Mutate + roundtrip serialize & re-parse
+    obj.set_u64("age", 42);
+    obj.set_str("lang", "axiom");
+    let ser: str = obj.to_json();
+    let reparsed = Json.parse_obj(ser);
+    let rt_ok: u64 = if reparsed.is_valid()
+        && reparsed.get_u64("age") == 42
+        && Str.eq(reparsed.get_str("lang"), "axiom")
+        && Str.eq(reparsed.get_str("name"), "ada \"lovelace\"")
+        && reparsed.get_bool("active")
+    {
+        50
+    } else {
+        0
+    };
+
+    // Pure-Axiom Bytes LE/BE integer + Hex + Base64 codecs
+    let mut b = Bytes.new();
+    b.push_u16_le(0x1234);
+    b.push_u16_be(0xABCD);
+    b.push_u32_le(0x11223344);
+    b.push_u32_be(0x55667788);
+    b.push_u64_le(0x0102030405060708);
+    b.push_u64_be(0x0807060504030201);
+    let int_ok: u64 = if b.len() == 28
+        && b.read_u16_le(0) == 0x1234
+        && b.read_u16_be(2) == 0xABCD
+        && b.read_u32_le(4) == 0x11223344
+        && b.read_u32_be(8) == 0x55667788
+        && b.read_u64_le(12) == 0x0102030405060708
+        && b.read_u64_be(20) == 0x0807060504030201
+    {
+        20
+    } else {
+        0
+    };
+
+    let msg = Bytes.from_str("Axiom!");
+    let hex_s: str = msg.to_hex();
+    let from_h = Bytes.from_hex(hex_s);
+    let b64_s: str = msg.to_base64();
+    let from_b = Bytes.from_base64(b64_s);
+    let b1 = Bytes.from_str("A");
+    let b2 = Bytes.from_str("AB");
+    let codec_ok: u64 = if Str.eq(hex_s, "4178696f6d21")
+        && from_h.eq(msg)
+        && Str.eq(b64_s, "QXhpb20h")
+        && from_b.eq(msg)
+        && Str.eq(b1.to_base64(), "QQ==")
+        && Bytes.from_base64("QQ==").eq(b1)
+        && Str.eq(b2.to_base64(), "QUI=")
+        && Bytes.from_base64("QUI=").eq(b2)
+    {
+        10
+    } else {
+        0
+    };
+
+    // 1000 + 100 + 36 + 50 + 20 + 10 = 1216
+    valid_ok + parse_ok + age + rt_ok + int_ok + codec_ok
+}
+
+fn main() -> u64 {
+    run_json_bytes()
+}
+"#;
+    let m = axiom::parser::parse_module(src).unwrap();
+    let check = axiom::check::check_module(&m);
+    assert!(!check.has_errors(), "{:?}", check.diagnostics);
+
+    // 1. Interpreter
+    let mut interp = axiom::runtime::Interpreter::new(&m, 0);
+    assert_eq!(
+        interp.call_fn("main", &mut []).unwrap(),
+        axiom::runtime::interpreter::Value::U64(1216)
+    );
+
+    // 2. Native JIT (with 0-leak check on JsonObj + Bytes recursive drop glue!)
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let leak_src = src.replace(
+            "fn main() -> u64 {\n    run_json_bytes()\n}",
+            "fn main() -> u64 {\n    let l0: u64 = Mem.live_allocs();\n    let r: u64 = run_json_bytes();\n    let l1: u64 = Mem.live_allocs();\n    if l1 == l0 { r + 5000 } else { r }\n}",
+        );
+        let lm = axiom::parser::parse_module(&leak_src).unwrap();
+        let res = axiom::codegen_x86_64::jit_run_native(&lm).unwrap();
+        assert_eq!(
+            res.value,
+            axiom::codegen_arm64::JitValue::U64(6216),
+            "pure-Axiom JsonObj + Bytes recursive drop glue must leave 0 live allocs"
+        );
+    }
+
+    // 3. LLVM Native
+    if Path::new("/opt/homebrew/opt/llvm/bin/clang").is_file()
+        || Command::new("clang").arg("--version").output().is_ok()
+    {
+        let llvm_out = cli(
+            "pure-json-bytes-llvm",
+            src,
+            &[
+                "build",
+                "main.ax",
+                "--target",
+                "native",
+                "-o",
+                "./program",
+                "--run",
+            ],
+            0,
+        );
+        assert!(
+            llvm_out.trim_end().ends_with("[Axiom Native] 1216"),
+            "{llvm_out}"
+        );
+    }
+
+    // 4. WebAssembly (V8 execution — pure Axiom JsonObj + Bytes codecs, zero C FFI!)
+    let wasm = axiom::codegen_wasm::emit_wasm_module(&m, &std::collections::BTreeMap::new())
+        .expect("emit wasm for pure JsonObj + Bytes");
+    assert!(wasm.exported_fns.contains(&"main".to_string()));
+    if Command::new("node").arg("--version").output().is_ok() {
+        let dir =
+            std::env::temp_dir().join(format!("axiom-pure-json-bytes-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let wasm_path = dir.join("json_bytes.wasm");
+        fs::write(&wasm_path, &wasm.bytes).unwrap();
+        let js = format!(
+            r#"const fs = require('fs');
+const bytes = fs.readFileSync({:?});
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
+  console.log(instance.exports.main().toString());
+}});"#,
+            wasm_path.to_str().unwrap()
+        );
+        let out = Command::new("node").args(["-e", &js]).output().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "V8 exec failed for pure JsonObj + Bytes: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1216");
+    }
+}

@@ -167,12 +167,33 @@ fn studio_http_api_serves_ui_check_and_autofix() {
 
 #[test]
 fn autofix_infers_and_z3_proves_loop_invariant_automatically() {
-    // Input has ZERO `invariant { ... }` annotations!
-    let src = include_str!("../../examples/auto_invariant_loop.ax");
-    let before = acp::analyze_source(src).unwrap();
+    // 1. Triangular loop (`examples/auto_invariant_loop.ax`) has ZERO manual `invariant { ... }`
+    //    annotations and is now proven directly by SMT's built-in accumulator synthesis!
+    let tri_src = include_str!("../../examples/auto_invariant_loop.ax");
+    let tri_check = acp::analyze_source(tri_src).unwrap();
+    assert_eq!(tri_check.tier1[0].status, VerifyStatus::Proven);
+
+    // 2. Higher-order sum-of-squares loop (quadratic body `acc += i * i`) defers to Tier 2,
+    //    and `auto_fix_source` generalizes the cubic postcondition into an explicit `invariant { ... }`
+    //    and proves it mathematically in Z3!
+    let sq_src = r#"module auto_invariant_squares
+fn sum_squares(n: u64) -> u64
+    requires { n <= 1000 }
+    ensures |res| { res * 6 == n * (n + 1) * (2 * n + 1) }
+{
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < n {
+        i += 1;
+        acc += i * i;
+    }
+    acc
+}
+"#;
+    let before = acp::analyze_source(sq_src).unwrap();
     assert_eq!(before.tier1[0].status, VerifyStatus::FallbackSim);
 
-    let rep = auto_fix_source(src).expect("auto_fix loop invariant");
+    let rep = auto_fix_source(sq_src).expect("auto_fix loop invariant");
     assert!(
         rep.fully_proven,
         "auto_fix must infer & prove loop invariant in Z3: {:?}\n{}",

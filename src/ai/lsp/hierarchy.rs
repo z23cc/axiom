@@ -7,7 +7,7 @@ use crate::json::esc;
 use crate::parser::parse_module;
 use std::collections::BTreeMap;
 
-pub(super) fn format_call_hierarchy_item(uri: &str, f: &FnDef) -> String {
+pub(crate) fn format_call_hierarchy_item(uri: &str, f: &FnDef) -> String {
     let sig = format!(
         "fn {}({}) -> {}",
         f.name,
@@ -29,7 +29,7 @@ pub(super) fn format_call_hierarchy_item(uri: &str, f: &FnDef) -> String {
     )
 }
 
-pub(super) fn find_fn_def_in_workspace(
+pub(crate) fn find_fn_def_in_workspace(
     state: &LspState,
     prefer_uri: &str,
     fn_name: &str,
@@ -188,7 +188,7 @@ pub(super) fn collect_call_sites_in_expr(e: &crate::ast::Expr, out: &mut Vec<(St
     }
 }
 
-pub(super) fn build_prepare_call_hierarchy(
+pub(crate) fn build_prepare_call_hierarchy(
     state: &LspState,
     uri: &str,
     src: &str,
@@ -204,7 +204,7 @@ pub(super) fn build_prepare_call_hierarchy(
     Vec::new()
 }
 
-pub(super) fn build_incoming_calls(state: &LspState, target_name: &str) -> Vec<String> {
+pub(crate) fn build_incoming_calls(state: &LspState, target_name: &str) -> Vec<String> {
     let mut out = Vec::new();
     if target_name.is_empty() {
         return out;
@@ -235,7 +235,7 @@ pub(super) fn build_incoming_calls(state: &LspState, target_name: &str) -> Vec<S
     out
 }
 
-pub(super) fn build_outgoing_calls(state: &LspState, item_uri: &str, fn_name: &str) -> Vec<String> {
+pub(crate) fn build_outgoing_calls(state: &LspState, item_uri: &str, fn_name: &str) -> Vec<String> {
     let mut out = Vec::new();
     let Some((_, f)) = find_fn_def_in_workspace(state, item_uri, fn_name) else {
         return out;

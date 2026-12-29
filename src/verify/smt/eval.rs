@@ -38,6 +38,23 @@ impl<'a> SmtBuilder<'a> {
         match v {
             SymVal::Int(s, ty) => SymVal::Int(self.symbols.short("Int", s), ty),
             SymVal::Bool(s) => SymVal::Bool(self.symbols.short("Bool", s)),
+            SymVal::Vec { arr, len } => SymVal::Vec {
+                arr: self.symbols.short("(Array Int Int)", arr),
+                len: self.symbols.short("Int", len),
+            },
+            SymVal::Map {
+                vals,
+                has,
+                len,
+                ty_name,
+                val_ty,
+            } => SymVal::Map {
+                vals: self.symbols.short("(Array Int Int)", vals),
+                has: self.symbols.short("(Array Int Bool)", has),
+                len: self.symbols.short("Int", len),
+                ty_name,
+                val_ty,
+            },
             v => v,
         }
     }
@@ -56,6 +73,58 @@ impl<'a> SmtBuilder<'a> {
             }
             (SymVal::Variant(ts, v, a), SymVal::Variant(us, w, b)) if ts == us && v == w => {
                 SymVal::Variant(ts, v, self.either_fields(cond, a, b)?)
+            }
+            (SymVal::Vec { arr: a1, len: l1 }, SymVal::Vec { arr: a2, len: l2 }) => {
+                let arr = if a1 == a2 {
+                    a1
+                } else {
+                    self.symbols.short("(Array Int Int)", ite(&a1, &a2))
+                };
+                let len = if l1 == l2 {
+                    l1
+                } else {
+                    self.symbols.short("Int", ite(&l1, &l2))
+                };
+                SymVal::Vec { arr, len }
+            }
+            (
+                SymVal::Map {
+                    vals: v1,
+                    has: h1,
+                    len: l1,
+                    ty_name: t1,
+                    val_ty: vt1,
+                },
+                SymVal::Map {
+                    vals: v2,
+                    has: h2,
+                    len: l2,
+                    val_ty: vt2,
+                    ..
+                },
+            ) if vt1 == vt2 => {
+                let vals = if v1 == v2 {
+                    v1
+                } else {
+                    self.symbols.short("(Array Int Int)", ite(&v1, &v2))
+                };
+                let has = if h1 == h2 {
+                    h1
+                } else {
+                    self.symbols.short("(Array Int Bool)", ite(&h1, &h2))
+                };
+                let len = if l1 == l2 {
+                    l1
+                } else {
+                    self.symbols.short("Int", ite(&l1, &l2))
+                };
+                SymVal::Map {
+                    vals,
+                    has,
+                    len,
+                    ty_name: t1,
+                    val_ty: vt1,
+                }
             }
             _ => return None,
         })
@@ -113,10 +182,25 @@ impl<'a> SmtBuilder<'a> {
             TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.conform(v, inner),
             TypeExpr::Named(name) => match self.refinements.get(name) {
                 Some(alias) => self.conform(v, &alias.base_ty),
-                // `let m: Map<u64, i64> = Map.new()` gives the elements their type.
-                None if container_method_ty(name, "len").is_some() => {
-                    SymVal::Struct(name.clone(), BTreeMap::new())
-                }
+                // `let m: Map<u64, i64> = Map.new()` gives the elements their type while preserving
+                // SMT Array theory state for tracked `Vec` and integer-keyed `Map`.
+                None if container_method_ty(name, "len").is_some() => match v {
+                    SymVal::Vec { arr, len } if name == "Vec" => SymVal::Vec { arr, len },
+                    SymVal::Map { vals, has, len, .. } => {
+                        if let Some(val_ty) = tracked_map_val_ty(name) {
+                            SymVal::Map {
+                                vals,
+                                has,
+                                len,
+                                ty_name: name.clone(),
+                                val_ty,
+                            }
+                        } else {
+                            SymVal::Struct(name.clone(), BTreeMap::new())
+                        }
+                    }
+                    _ => SymVal::Struct(name.clone(), BTreeMap::new()),
+                },
                 None => v,
             },
             _ => v,
@@ -181,6 +265,32 @@ impl<'a> SmtBuilder<'a> {
                         assumptions,
                         inspect,
                     );
+                }
+                if sname == "Vec" {
+                    let arr = format!("{prefix}!arr");
+                    let len = format!("{prefix}!len");
+                    self.symbols.declare(&arr, "(Array Int Int)");
+                    self.symbols.declare(&len, "Int");
+                    assumptions.push(format!("(and (>= {len} 0) (<= {len} {U64_MAX_STR}))"));
+                    inspect.push((format!("{human_prefix}.len"), len.clone()));
+                    return SymVal::Vec { arr, len };
+                }
+                if let Some(val_ty) = tracked_map_val_ty(sname) {
+                    let vals = format!("{prefix}!vals");
+                    let has = format!("{prefix}!has");
+                    let len = format!("{prefix}!len");
+                    self.symbols.declare(&vals, "(Array Int Int)");
+                    self.symbols.declare(&has, "(Array Int Bool)");
+                    self.symbols.declare(&len, "Int");
+                    assumptions.push(format!("(and (>= {len} 0) (<= {len} {U64_MAX_STR}))"));
+                    inspect.push((format!("{human_prefix}.len"), len.clone()));
+                    return SymVal::Map {
+                        vals,
+                        has,
+                        len,
+                        ty_name: sname.clone(),
+                        val_ty,
+                    };
                 }
                 let mut fields = BTreeMap::new();
                 if let Some(sdef) = self.structs.get(sname) {
@@ -1240,6 +1350,41 @@ impl<'a> SmtBuilder<'a> {
                 args,
                 ..
             } => {
+                if !state.vars.contains_key(receiver) && args.is_empty() && method == "new" {
+                    if receiver == "Vec" {
+                        return Some(SymVal::Vec {
+                            arr: "((as const (Array Int Int)) 0)".into(),
+                            len: "0".into(),
+                        });
+                    }
+                    if let Some(val_ty) = tracked_map_val_ty(receiver) {
+                        return Some(SymVal::Map {
+                            vals: "((as const (Array Int Int)) 0)".into(),
+                            has: "((as const (Array Int Bool)) false)".into(),
+                            len: "0".into(),
+                            ty_name: receiver.clone(),
+                            val_ty,
+                        });
+                    }
+                }
+                if let Some(recv_val @ (SymVal::Vec { .. } | SymVal::Map { .. })) =
+                    state.vars.get(receiver).cloned()
+                {
+                    if let Some((ret_val, updated)) = self.eval_tracked_container_method(
+                        recv_val,
+                        receiver,
+                        method,
+                        args,
+                        state,
+                        initial,
+                        check_safety,
+                    ) {
+                        if let Some(next_recv) = updated {
+                            state.vars.insert(receiver.clone(), next_recv);
+                        }
+                        return Some(ret_val);
+                    }
+                }
                 for a in args {
                     let _ = self.eval_expr(&a.expr, state, initial, check_safety);
                 }
@@ -1268,6 +1413,23 @@ impl<'a> SmtBuilder<'a> {
                 ..
             } => {
                 let recv_val = self.eval_expr(receiver, state, initial, check_safety)?;
+                if matches!(recv_val, SymVal::Vec { .. } | SymVal::Map { .. }) {
+                    let label = fmt::format_expr(receiver);
+                    if let Some((ret_val, updated)) = self.eval_tracked_container_method(
+                        recv_val.clone(),
+                        &label,
+                        method,
+                        args,
+                        state,
+                        initial,
+                        check_safety,
+                    ) {
+                        if let Some(next_recv) = updated {
+                            update_place_val(state, receiver, next_recv);
+                        }
+                        return Some(ret_val);
+                    }
+                }
                 for a in args {
                     let _ = self.eval_expr(&a.expr, state, initial, check_safety);
                 }
@@ -1299,9 +1461,54 @@ impl<'a> SmtBuilder<'a> {
                 self.untracked(|this| this.havoc(&effects, method, state));
                 self.fresh_val_of(method, expr, state)
             }
+            Expr::VecLit { elems, .. } => {
+                let lit_ty = self.types.expr_ty(expr, &state.var_tys());
+                if let Some(TypeExpr::Named(n)) = lit_ty {
+                    if n != "Vec" {
+                        for e in elems {
+                            let _ = self.eval_expr(e, state, initial, check_safety);
+                        }
+                        return Some(SymVal::Struct(n, BTreeMap::new()));
+                    }
+                }
+                let mut arr = "((as const (Array Int Int)) 0)".to_string();
+                for (i, e) in elems.iter().enumerate() {
+                    let ev = self.eval_expr(e, state, initial, check_safety)?;
+                    let Some(esmt) = self.conform(ev, &TypeExpr::U64).smt_expr() else {
+                        return Some(SymVal::Struct("Vec".into(), BTreeMap::new()));
+                    };
+                    arr = self
+                        .symbols
+                        .short("(Array Int Int)", format!("(store {arr} {i} {esmt})"));
+                }
+                Some(SymVal::Vec {
+                    arr,
+                    len: elems.len().to_string(),
+                })
+            }
             Expr::TableIndex { table, key, .. } if !self.tables.contains_key(table) => {
-                self.eval_expr(key, state, initial, check_safety)?;
-                self.fresh_val_of("element", expr, state)
+                let kv = self.eval_expr(key, state, initial, check_safety)?;
+                match state.vars.get(table).cloned() {
+                    Some(SymVal::Vec { arr, len }) => {
+                        let ksmt = kv.smt_expr()?;
+                        Some(self.eval_vec_index(
+                            table,
+                            &arr,
+                            &len,
+                            key,
+                            &ksmt,
+                            state,
+                            check_safety,
+                        ))
+                    }
+                    Some(SymVal::Map {
+                        vals, has, val_ty, ..
+                    }) => {
+                        let ksmt = kv.smt_expr()?;
+                        Some(self.eval_map_get(&vals, &has, &ksmt, &val_ty, state))
+                    }
+                    _ => self.fresh_val_of("element", expr, state),
+                }
             }
             Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
                 self.eval_expr(inner, state, initial, check_safety)
@@ -1348,5 +1555,303 @@ impl<'a> SmtBuilder<'a> {
                 None
             }
         }
+    }
+
+    pub(super) fn assume_int_domain(&self, term: &str, ty: &TypeExpr, state: &mut SymState) {
+        let (lo, hi) = match ty {
+            TypeExpr::U64 | TypeExpr::Key(_) => ("0", U64_MAX_STR),
+            TypeExpr::I64 => (I64_MIN_STR, I64_MAX_STR),
+            _ => return,
+        };
+        let domain = format!("(and (>= {term} {lo}) (<= {term} {hi}))");
+        if !state.assumptions.contains(&domain) {
+            state.assumptions.push(domain);
+        }
+    }
+
+    fn assume_has_implies_nonempty(&self, present: &str, len: &str, state: &mut SymState) {
+        let imp = format!("(=> {present} (>= {len} 1))");
+        if !state.assumptions.contains(&imp) {
+            state.assumptions.push(imp);
+        }
+    }
+
+    pub(super) fn emit_vec_bounds_obligation(
+        &mut self,
+        label: &str,
+        len: &str,
+        idx_expr: &Expr,
+        idx_smt: &str,
+        state: &SymState,
+    ) {
+        self.obligations.push(Obligation {
+            clause_label: format!("vec bounds safety: {label}[{}]", fmt::format_expr(idx_expr)),
+            fault_kind: "vec_index_out_of_bounds".into(),
+            path_conds: state.path_conds.clone(),
+            assertion: format!("(and (>= {idx_smt} 0) (< {idx_smt} {len}))"),
+            extra_assumptions: state.assumptions.clone(),
+            suggestions: vec![format!(
+                "ensure 0 <= {} < {label}.len() before indexing",
+                fmt::format_expr(idx_expr)
+            )],
+            inspect_exprs: state.inspect_exprs.clone(),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_vec_index(
+        &mut self,
+        label: &str,
+        arr: &str,
+        len: &str,
+        idx_expr: &Expr,
+        idx_smt: &str,
+        state: &mut SymState,
+        check_safety: bool,
+    ) -> SymVal {
+        if check_safety {
+            self.emit_vec_bounds_obligation(label, len, idx_expr, idx_smt, state);
+        }
+        let elem = format!("(select {arr} {idx_smt})");
+        self.assume_int_domain(&elem, &TypeExpr::U64, state);
+        SymVal::Int(elem, TypeExpr::U64)
+    }
+
+    pub(super) fn eval_map_get(
+        &mut self,
+        vals: &str,
+        has: &str,
+        k_smt: &str,
+        val_ty: &TypeExpr,
+        state: &mut SymState,
+    ) -> SymVal {
+        let raw = format!("(select {vals} {k_smt})");
+        self.assume_int_domain(&raw, val_ty, state);
+        let val = format!("(ite (select {has} {k_smt}) {raw} 0)");
+        SymVal::Int(val, val_ty.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_tracked_container_method(
+        &mut self,
+        recv: SymVal,
+        label: &str,
+        method: &str,
+        args: &[CallArg],
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<(SymVal, Option<SymVal>)> {
+        match recv {
+            SymVal::Vec { arr, len } => match method {
+                "len" if args.is_empty() => Some((SymVal::Int(len, TypeExpr::U64), None)),
+                "push" if args.len() == 1 => {
+                    let v = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let v_smt = self.conform(v, &TypeExpr::U64).smt_expr()?;
+                    let new_arr = self
+                        .symbols
+                        .short("(Array Int Int)", format!("(store {arr} {len} {v_smt})"));
+                    let new_len = self.symbols.short("Int", format!("(+ {len} 1)"));
+                    Some((
+                        SymVal::Unit,
+                        Some(SymVal::Vec {
+                            arr: new_arr,
+                            len: new_len,
+                        }),
+                    ))
+                }
+                "get" | "get_unchecked" if args.len() == 1 => {
+                    let iv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let ismt = iv.smt_expr()?;
+                    let res = self.eval_vec_index(
+                        label,
+                        &arr,
+                        &len,
+                        &args[0].expr,
+                        &ismt,
+                        state,
+                        check_safety,
+                    );
+                    Some((res, None))
+                }
+                "set" | "set_unchecked" if args.len() == 2 => {
+                    let iv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let ismt = iv.smt_expr()?;
+                    let vv = self.eval_expr(&args[1].expr, state, initial, check_safety)?;
+                    let vsmt = self.conform(vv, &TypeExpr::U64).smt_expr()?;
+                    if check_safety {
+                        self.emit_vec_bounds_obligation(label, &len, &args[0].expr, &ismt, state);
+                    }
+                    let new_arr = self
+                        .symbols
+                        .short("(Array Int Int)", format!("(store {arr} {ismt} {vsmt})"));
+                    Some((SymVal::Unit, Some(SymVal::Vec { arr: new_arr, len })))
+                }
+                "pop" if args.is_empty() => {
+                    let last = format!("(select {arr} (- {len} 1))");
+                    self.assume_int_domain(&last, &TypeExpr::U64, state);
+                    let ret = self
+                        .symbols
+                        .short("Int", format!("(ite (= {len} 0) 0 {last})"));
+                    let new_len = self
+                        .symbols
+                        .short("Int", format!("(ite (= {len} 0) 0 (- {len} 1))"));
+                    Some((
+                        SymVal::Int(ret, TypeExpr::U64),
+                        Some(SymVal::Vec { arr, len: new_len }),
+                    ))
+                }
+                "sum" if args.is_empty() => {
+                    if let Ok(n) = len.trim().parse::<usize>() {
+                        if n == 0 {
+                            return Some((SymVal::Int("0".into(), TypeExpr::U64), None));
+                        }
+                        if n <= 16 {
+                            let mut parts = Vec::with_capacity(n);
+                            for i in 0..n {
+                                let el = format!("(select {arr} {i})");
+                                self.assume_int_domain(&el, &TypeExpr::U64, state);
+                                parts.push(el);
+                            }
+                            let sum = if n == 1 {
+                                SymVal::Int(parts.remove(0), TypeExpr::U64)
+                            } else {
+                                SymVal::wrapped(TypeExpr::U64, &format!("(+ {})", parts.join(" ")))
+                            };
+                            return Some((sum, None));
+                        }
+                    }
+                    let fresh = self.untracked(|this| {
+                        this.fresh_val_for_type("sum", &TypeExpr::U64, &mut state.assumptions)
+                    });
+                    Some((fresh, None))
+                }
+                _ => None,
+            },
+            SymVal::Map {
+                vals,
+                has,
+                len,
+                ty_name,
+                val_ty,
+            } => match method {
+                "len" if args.is_empty() => Some((SymVal::Int(len, TypeExpr::U64), None)),
+                "has" if args.len() == 1 => {
+                    let kv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let ksmt = kv.smt_expr()?;
+                    let present = format!("(select {has} {ksmt})");
+                    self.assume_has_implies_nonempty(&present, &len, state);
+                    Some((SymVal::Bool(present), None))
+                }
+                "get" if args.len() == 1 => {
+                    let kv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let ksmt = kv.smt_expr()?;
+                    let res = self.eval_map_get(&vals, &has, &ksmt, &val_ty, state);
+                    Some((res, None))
+                }
+                "set" if args.len() == 2 => {
+                    let kv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let ksmt = kv.smt_expr()?;
+                    let vv = self.eval_expr(&args[1].expr, state, initial, check_safety)?;
+                    let vsmt = self.conform(vv, &val_ty).smt_expr()?;
+                    let was_present = format!("(select {has} {ksmt})");
+                    self.assume_has_implies_nonempty(&was_present, &len, state);
+                    let new_vals = self
+                        .symbols
+                        .short("(Array Int Int)", format!("(store {vals} {ksmt} {vsmt})"));
+                    let new_has = self
+                        .symbols
+                        .short("(Array Int Bool)", format!("(store {has} {ksmt} true)"));
+                    let new_len = self
+                        .symbols
+                        .short("Int", format!("(ite {was_present} {len} (+ {len} 1))"));
+                    Some((
+                        SymVal::Unit,
+                        Some(SymVal::Map {
+                            vals: new_vals,
+                            has: new_has,
+                            len: new_len,
+                            ty_name,
+                            val_ty,
+                        }),
+                    ))
+                }
+                "remove" if args.len() == 1 => {
+                    let kv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let ksmt = kv.smt_expr()?;
+                    let was_present = format!("(select {has} {ksmt})");
+                    self.assume_has_implies_nonempty(&was_present, &len, state);
+                    let new_vals = self
+                        .symbols
+                        .short("(Array Int Int)", format!("(store {vals} {ksmt} 0)"));
+                    let new_has = self
+                        .symbols
+                        .short("(Array Int Bool)", format!("(store {has} {ksmt} false)"));
+                    let new_len = self
+                        .symbols
+                        .short("Int", format!("(ite {was_present} (- {len} 1) {len})"));
+                    Some((
+                        SymVal::Bool(was_present),
+                        Some(SymVal::Map {
+                            vals: new_vals,
+                            has: new_has,
+                            len: new_len,
+                            ty_name,
+                            val_ty,
+                        }),
+                    ))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn tracked_map_val_ty(name: &str) -> Option<TypeExpr> {
+    let (kty, vty) = crate::verify::check::parse_map_kv_tys(name)?;
+    if kty == TypeExpr::U64 && matches!(vty, TypeExpr::U64 | TypeExpr::I64) {
+        Some(vty)
+    } else {
+        None
+    }
+}
+
+fn update_place_val(state: &mut SymState, place: &Expr, new_val: SymVal) -> bool {
+    fn set_in_fields(val: &mut SymVal, path: &[&str], new_val: SymVal) -> bool {
+        let Some((first, rest)) = path.split_first() else {
+            *val = new_val;
+            return true;
+        };
+        let fields = match val {
+            SymVal::Struct(_, fs) | SymVal::Variant(_, _, fs) => fs,
+            _ => return false,
+        };
+        if rest.is_empty() {
+            fields.insert((*first).to_string(), new_val);
+            true
+        } else if let Some(inner) = fields.get_mut(*first) {
+            set_in_fields(inner, rest, new_val)
+        } else {
+            false
+        }
+    }
+    let mut fields_rev = Vec::new();
+    let mut cur = place;
+    while let Expr::FieldAccess { expr, field, .. } = cur {
+        fields_rev.push(field.as_str());
+        cur = expr;
+    }
+    let Expr::Var(root, _) = cur else {
+        return false;
+    };
+    fields_rev.reverse();
+    if fields_rev.is_empty() {
+        state.vars.insert(root.clone(), new_val);
+        true
+    } else if let Some(root_val) = state.vars.get_mut(root) {
+        set_in_fields(root_val, &fields_rev, new_val)
+    } else {
+        false
     }
 }

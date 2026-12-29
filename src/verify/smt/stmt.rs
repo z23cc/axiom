@@ -148,8 +148,89 @@ impl<'a> SmtBuilder<'a> {
                             cur.tables.insert((table.clone(), field.clone()), updated);
                         }
                     }
-                    LValue::Index { index, .. } => {
-                        self.eval_expr(index, &mut cur, initial, true)?;
+                    LValue::Index { base, index, .. } => {
+                        let iv = self.eval_expr(index, &mut cur, initial, true)?;
+                        match cur.vars.get(base).cloned() {
+                            Some(SymVal::Vec { arr, len }) => {
+                                let ismt = iv.smt_expr()?;
+                                let label = format!("{base}[{}]", fmt::format_expr(index));
+                                self.emit_vec_bounds_obligation(base, &len, index, &ismt, &cur);
+                                let old = {
+                                    let el = format!("(select {arr} {ismt})");
+                                    self.assume_int_domain(&el, &TypeExpr::U64, &mut cur);
+                                    SymVal::Int(el, TypeExpr::U64)
+                                };
+                                let new_val = match op {
+                                    AssignOp::Assign => self.conform(rhs_val, &TypeExpr::U64),
+                                    AssignOp::AddAssign | AssignOp::SubAssign => self
+                                        .apply_compound_assign(
+                                            &label,
+                                            Some(&old),
+                                            *op,
+                                            &rhs_val,
+                                            value,
+                                            &cur,
+                                        )?,
+                                };
+                                if let Some(nsmt) = new_val.smt_expr() {
+                                    let new_arr = self.symbols.short(
+                                        "(Array Int Int)",
+                                        format!("(store {arr} {ismt} {nsmt})"),
+                                    );
+                                    cur.vars
+                                        .insert(base.clone(), SymVal::Vec { arr: new_arr, len });
+                                }
+                            }
+                            Some(SymVal::Map {
+                                vals,
+                                has,
+                                len,
+                                ty_name,
+                                val_ty,
+                            }) => {
+                                let ksmt = iv.smt_expr()?;
+                                let label = format!("{base}[{}]", fmt::format_expr(index));
+                                let old = self.eval_map_get(&vals, &has, &ksmt, &val_ty, &mut cur);
+                                let new_val = match op {
+                                    AssignOp::Assign => self.conform(rhs_val, &val_ty),
+                                    AssignOp::AddAssign | AssignOp::SubAssign => self
+                                        .apply_compound_assign(
+                                            &label,
+                                            Some(&old),
+                                            *op,
+                                            &rhs_val,
+                                            value,
+                                            &cur,
+                                        )?,
+                                };
+                                if let Some(nsmt) = new_val.smt_expr() {
+                                    let was_present = format!("(select {has} {ksmt})");
+                                    let new_vals = self.symbols.short(
+                                        "(Array Int Int)",
+                                        format!("(store {vals} {ksmt} {nsmt})"),
+                                    );
+                                    let new_has = self.symbols.short(
+                                        "(Array Int Bool)",
+                                        format!("(store {has} {ksmt} true)"),
+                                    );
+                                    let new_len = self.symbols.short(
+                                        "Int",
+                                        format!("(ite {was_present} {len} (+ {len} 1))"),
+                                    );
+                                    cur.vars.insert(
+                                        base.clone(),
+                                        SymVal::Map {
+                                            vals: new_vals,
+                                            has: new_has,
+                                            len: new_len,
+                                            ty_name,
+                                            val_ty,
+                                        },
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 self.exec_stmts(rest, tail, cur, initial, out_paths)
@@ -202,111 +283,72 @@ impl<'a> SmtBuilder<'a> {
                 ..
             } => {
                 if invariants.is_empty() && decreases.is_none() {
+                    // 1. Try bounded constant `while` unrolling (up to 16 iterations, exact!).
+                    if let Some(unrolled_states) =
+                        self.try_unroll_const_while(cond, body, &cur, initial, out_paths)
+                    {
+                        for st in unrolled_states {
+                            self.exec_stmts(rest, tail, st, initial, out_paths)?;
+                        }
+                        return Some(());
+                    }
+                    // 2. Try automatic inductive accumulator/induction invariant synthesis,
+                    // committing ONLY when every base/step/termination obligation is Z3-proven.
+                    let effects = self.effects.of_loop(cond, body);
+                    if let Some((synth_invs, synth_dec)) =
+                        synthesize_while_invariants(cond, body, &cur, &effects, &self.symbols)
+                    {
+                        let saved_obs = self.obligations.len();
+                        let saved_out = out_paths.len();
+                        let saved_unsup = self.unsupported_reason.clone();
+                        let mut loop_escapes = Vec::new();
+                        let ok = self
+                            .verify_inductive_while(
+                                cond,
+                                &synth_invs,
+                                synth_dec.as_ref(),
+                                body,
+                                &effects,
+                                cur.clone(),
+                                initial,
+                                &mut loop_escapes,
+                            )
+                            .and_then(|post_loop| {
+                                let new_obs = &self.obligations[saved_obs..];
+                                if self.unsupported_reason.is_none()
+                                    && !new_obs.is_empty()
+                                    && all_obligations_unsat(&self.symbols, new_obs)
+                                {
+                                    Some(post_loop)
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(post_loop) = ok {
+                            out_paths.extend(loop_escapes);
+                            return self.exec_stmts(rest, tail, post_loop, initial, out_paths);
+                        }
+                        self.obligations.truncate(saved_obs);
+                        out_paths.truncate(saved_out);
+                        self.unsupported_reason = saved_unsup;
+                    }
                     self.unsupported_reason = Some(
                         "loop without `invariant { ... }` or `decreases` deferred to Tier 2 Deterministic Simulation"
                             .into(),
                     );
                     return None;
                 }
-                // Inductive Hoare Logic Loop Verification + Z3 Termination Proof (`decreases`)!
-                for (iidx, inv) in invariants.iter().enumerate() {
-                    if let Some(ismt) = self.eval_scalar(inv, &mut cur, initial, false) {
-                        self.obligations.push(Obligation {
-                            clause_label: format!(
-                                "loop invariant base[{}]: {}",
-                                iidx,
-                                fmt::format_expr(inv)
-                            ),
-                            fault_kind: "loop_invariant_entry_violated".into(),
-                            path_conds: cur.path_conds.clone(),
-                            assertion: ismt,
-                            extra_assumptions: cur.assumptions.clone(),
-                            suggestions: vec![
-                                "ensure loop invariant holds before entering the loop".into(),
-                            ],
-                            inspect_exprs: cur.inspect_exprs.clone(),
-                        });
-                    }
-                }
-
                 let effects = self.effects.of_loop(cond, body);
-                let mut ind_state = cur.clone();
-                self.havoc(&effects, "inv", &mut ind_state);
-                for inv in invariants {
-                    if let Some(ismt) = self.eval_scalar(inv, &mut ind_state, initial, false) {
-                        ind_state.assumptions.push(ismt);
-                    }
-                }
-                if let Some(csmt) = self.eval_scalar(cond, &mut ind_state, initial, true) {
-                    ind_state.path_conds.push(csmt);
-                }
-
-                // Evaluate loop termination measure BEFORE body execution!
-                let dec_before_smt = decreases.as_ref().and_then(|dec| {
-                    let mut ds = ind_state.clone();
-                    let snap = ds.clone();
-                    self.eval_measure(dec, &mut ds, &snap)
-                });
-
-                for mut sp in self.exec_block(body, ind_state, initial)? {
-                    if sp.has_left() {
-                        out_paths.push(sp);
-                        continue;
-                    }
-                    if let (Some(dec), Some(ref before_smt)) = (decreases.as_ref(), &dec_before_smt)
-                    {
-                        if let Some(after_smt) = self.eval_measure(dec, &mut sp, initial) {
-                            self.obligations.push(Obligation {
-                                clause_label: format!(
-                                    "loop termination `decreases {}`",
-                                    fmt::format_expr(dec)
-                                ),
-                                fault_kind: "loop_termination_not_decreasing".into(),
-                                path_conds: sp.path_conds.clone(),
-                                assertion: format!(
-                                    "(and (>= {} 0) (>= {} 0) (< {} {}))",
-                                    before_smt, after_smt, after_smt, before_smt
-                                ),
-                                extra_assumptions: sp.assumptions.clone(),
-                                suggestions: vec![format!(
-                                    "ensure every loop iteration strictly decreases `{}`",
-                                    fmt::format_expr(dec)
-                                )],
-                                inspect_exprs: sp.inspect_exprs.clone(),
-                            });
-                        }
-                    }
-                    for (iidx, inv) in invariants.iter().enumerate() {
-                        if let Some(ismt) = self.eval_scalar(inv, &mut sp, initial, false) {
-                            self.obligations.push(Obligation {
-                                    clause_label: format!(
-                                        "loop invariant step[{}]: {}",
-                                        iidx,
-                                        fmt::format_expr(inv)
-                                    ),
-                                    fault_kind: "loop_invariant_not_preserved".into(),
-                                    path_conds: sp.path_conds.clone(),
-                                    assertion: ismt,
-                                    extra_assumptions: sp.assumptions.clone(),
-                                    suggestions: vec![
-                                        "strengthen or correct loop invariant so one iteration preserves it".into(),
-                                    ],
-                                    inspect_exprs: sp.inspect_exprs.clone(),
-                                });
-                        }
-                    }
-                }
-
-                let mut post_loop = cur;
-                self.havoc(&effects, "postloop", &mut post_loop);
-                for inv in invariants {
-                    if let Some(ismt) = self.eval_scalar(inv, &mut post_loop, initial, false) {
-                        post_loop.assumptions.push(ismt);
-                    }
-                }
-                if let Some(csmt) = self.eval_scalar(cond, &mut post_loop, initial, false) {
-                    post_loop.path_conds.push(format!("(not {})", csmt));
-                }
+                let post_loop = self.verify_inductive_while(
+                    cond,
+                    invariants,
+                    decreases.as_ref(),
+                    body,
+                    &effects,
+                    cur,
+                    initial,
+                    out_paths,
+                )?;
                 self.exec_stmts(rest, tail, post_loop, initial, out_paths)
             }
             Stmt::ForRange {
@@ -416,6 +458,200 @@ impl<'a> SmtBuilder<'a> {
         Some(paths)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn verify_inductive_while(
+        &mut self,
+        cond: &Expr,
+        invariants: &[Expr],
+        decreases: Option<&Expr>,
+        body: &Block,
+        effects: &Effects,
+        mut cur: SymState,
+        initial: &SymState,
+        out_paths: &mut Vec<SymState>,
+    ) -> Option<SymState> {
+        // Inductive Hoare Logic Loop Verification + Z3 Termination Proof (`decreases`)!
+        for (iidx, inv) in invariants.iter().enumerate() {
+            if let Some(ismt) = self.eval_scalar(inv, &mut cur, initial, false) {
+                self.obligations.push(Obligation {
+                    clause_label: format!(
+                        "loop invariant base[{}]: {}",
+                        iidx,
+                        fmt::format_expr(inv)
+                    ),
+                    fault_kind: "loop_invariant_entry_violated".into(),
+                    path_conds: cur.path_conds.clone(),
+                    assertion: ismt,
+                    extra_assumptions: cur.assumptions.clone(),
+                    suggestions: vec![
+                        "ensure loop invariant holds before entering the loop".into(),
+                    ],
+                    inspect_exprs: cur.inspect_exprs.clone(),
+                });
+            }
+        }
+
+        let mut ind_state = cur.clone();
+        self.havoc(effects, "inv", &mut ind_state);
+        for inv in invariants {
+            if let Some(ismt) = self.eval_scalar(inv, &mut ind_state, initial, false) {
+                ind_state.assumptions.push(ismt);
+            }
+        }
+        if let Some(csmt) = self.eval_scalar(cond, &mut ind_state, initial, true) {
+            ind_state.path_conds.push(csmt);
+        }
+
+        let dec_before_smt = decreases.and_then(|dec| {
+            let mut ds = ind_state.clone();
+            let snap = ds.clone();
+            self.eval_measure(dec, &mut ds, &snap)
+        });
+
+        for mut sp in self.exec_block(body, ind_state, initial)? {
+            if sp.has_left() {
+                out_paths.push(sp);
+                continue;
+            }
+            if let (Some(dec), Some(ref before_smt)) = (decreases, &dec_before_smt) {
+                if let Some(after_smt) = self.eval_measure(dec, &mut sp, initial) {
+                    self.obligations.push(Obligation {
+                        clause_label: format!(
+                            "loop termination `decreases {}`",
+                            fmt::format_expr(dec)
+                        ),
+                        fault_kind: "loop_termination_not_decreasing".into(),
+                        path_conds: sp.path_conds.clone(),
+                        assertion: format!(
+                            "(and (>= {} 0) (>= {} 0) (< {} {}))",
+                            before_smt, after_smt, after_smt, before_smt
+                        ),
+                        extra_assumptions: sp.assumptions.clone(),
+                        suggestions: vec![format!(
+                            "ensure every loop iteration strictly decreases `{}`",
+                            fmt::format_expr(dec)
+                        )],
+                        inspect_exprs: sp.inspect_exprs.clone(),
+                    });
+                }
+            }
+            for (iidx, inv) in invariants.iter().enumerate() {
+                if let Some(ismt) = self.eval_scalar(inv, &mut sp, initial, false) {
+                    self.obligations.push(Obligation {
+                        clause_label: format!(
+                            "loop invariant step[{}]: {}",
+                            iidx,
+                            fmt::format_expr(inv)
+                        ),
+                        fault_kind: "loop_invariant_not_preserved".into(),
+                        path_conds: sp.path_conds.clone(),
+                        assertion: ismt,
+                        extra_assumptions: sp.assumptions.clone(),
+                        suggestions: vec![
+                            "strengthen or correct loop invariant so one iteration preserves it"
+                                .into(),
+                        ],
+                        inspect_exprs: sp.inspect_exprs.clone(),
+                    });
+                }
+            }
+        }
+
+        let mut post_loop = cur;
+        self.havoc(effects, "postloop", &mut post_loop);
+        for inv in invariants {
+            if let Some(ismt) = self.eval_scalar(inv, &mut post_loop, initial, false) {
+                post_loop.assumptions.push(ismt);
+            }
+        }
+        if let Some(csmt) = self.eval_scalar(cond, &mut post_loop, initial, false) {
+            post_loop.path_conds.push(format!("(not {})", csmt));
+        }
+        Some(post_loop)
+    }
+
+    fn try_unroll_const_while(
+        &mut self,
+        cond: &Expr,
+        body: &Block,
+        cur: &SymState,
+        initial: &SymState,
+        out_paths: &mut Vec<SymState>,
+    ) -> Option<Vec<SymState>> {
+        // Quick guard: initial condition must already evaluate concretely.
+        eval_const_bool(cond, cur, &self.symbols)?;
+
+        let saved_obs = self.obligations.len();
+        let saved_unsup = self.unsupported_reason.clone();
+        let mut active = vec![cur.clone()];
+        let mut exited = Vec::new();
+        let mut escaped = Vec::new();
+
+        for step in 0..=16 {
+            if active.is_empty() {
+                out_paths.extend(escaped);
+                return Some(exited);
+            }
+            if step == 16 {
+                break;
+            }
+            let mut next_active = Vec::new();
+            let mut aborted = false;
+            for mut st in active {
+                match eval_const_bool(cond, &st, &self.symbols) {
+                    Some(false) => {
+                        if self.eval_scalar(cond, &mut st, initial, true).is_none()
+                            || self.unsupported_reason.is_some()
+                        {
+                            aborted = true;
+                            break;
+                        }
+                        exited.push(st);
+                    }
+                    Some(true) => {
+                        if self.eval_scalar(cond, &mut st, initial, true).is_none()
+                            || self.unsupported_reason.is_some()
+                        {
+                            aborted = true;
+                            break;
+                        }
+                        let Some(afters) = self.exec_block(body, st, initial) else {
+                            aborted = true;
+                            break;
+                        };
+                        if self.unsupported_reason.is_some() {
+                            aborted = true;
+                            break;
+                        }
+                        for after in afters {
+                            if after.has_left() {
+                                escaped.push(after);
+                            } else {
+                                next_active.push(after);
+                            }
+                        }
+                        if next_active.len() + exited.len() > 32 {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                    None => {
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+            if aborted {
+                break;
+            }
+            active = next_active;
+        }
+
+        self.obligations.truncate(saved_obs);
+        self.unsupported_reason = saved_unsup;
+        None
+    }
+
     fn apply_compound_assign(
         &mut self,
         lhs_label: &str,
@@ -503,4 +739,518 @@ impl<'a> SmtBuilder<'a> {
             AssignOp::Assign => Some(rhs_val),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum ConstVal {
+    Int(i128),
+    Bool(bool),
+}
+
+fn split_smt_args(inner: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let mut depth = 0i32;
+    let mut start: Option<usize> = None;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => {
+                if depth == 0 && start.is_none() {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(st) = start.take() {
+                        args.push(&inner[st..=i]);
+                    }
+                }
+            }
+            c if c.is_whitespace() => {
+                if depth == 0 {
+                    if let Some(st) = start.take() {
+                        args.push(&inner[st..i]);
+                    }
+                }
+            }
+            _ => {
+                if depth == 0 && start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(st) = start {
+        args.push(&inner[st..]);
+    }
+    args
+}
+
+fn parse_const_i128(s: &str, symbols: &Symbols) -> Option<i128> {
+    fn eval_smt(s: &str, symbols: &Symbols, depth: usize) -> Option<i128> {
+        if depth > 32 {
+            return None;
+        }
+        let tr = s.trim();
+        if let Ok(n) = tr.parse::<i128>() {
+            return Some(n);
+        }
+        if let Some(&idx) = symbols.by_name.get(tr) {
+            let term = symbols.list[idx].term.as_deref()?;
+            return eval_smt(term, symbols, depth + 1);
+        }
+        let inner = tr.strip_prefix('(')?.strip_suffix(')')?.trim();
+        let parts = split_smt_args(inner);
+        match parts.as_slice() {
+            ["-", a] => eval_smt(a, symbols, depth + 1)?.checked_neg(),
+            ["+", a, b] => {
+                eval_smt(a, symbols, depth + 1)?.checked_add(eval_smt(b, symbols, depth + 1)?)
+            }
+            ["-", a, b] => {
+                eval_smt(a, symbols, depth + 1)?.checked_sub(eval_smt(b, symbols, depth + 1)?)
+            }
+            ["*", a, b] => {
+                eval_smt(a, symbols, depth + 1)?.checked_mul(eval_smt(b, symbols, depth + 1)?)
+            }
+            _ => None,
+        }
+    }
+    eval_smt(s, symbols, 0)
+}
+
+fn eval_const_expr(expr: &Expr, state: &SymState, symbols: &Symbols) -> Option<ConstVal> {
+    match expr {
+        Expr::IntLit(n, _) => Some(ConstVal::Int(*n)),
+        Expr::BoolLit(b, _) => Some(ConstVal::Bool(*b)),
+        Expr::Var(name, _) => match state.vars.get(name)? {
+            SymVal::Int(s, _) => parse_const_i128(s, symbols).map(ConstVal::Int),
+            SymVal::Bool(s) if s == "true" => Some(ConstVal::Bool(true)),
+            SymVal::Bool(s) if s == "false" => Some(ConstVal::Bool(false)),
+            _ => None,
+        },
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if method == "len" && args.is_empty() => match state.vars.get(receiver)? {
+            SymVal::Vec { len, .. } | SymVal::Map { len, .. } => {
+                parse_const_i128(len, symbols).map(ConstVal::Int)
+            }
+            _ => None,
+        },
+        Expr::Unary { op, expr, .. } => match (op, eval_const_expr(expr, state, symbols)?) {
+            (UnaryOp::Not, ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
+            (UnaryOp::Neg, ConstVal::Int(n)) => n.checked_neg().map(ConstVal::Int),
+            _ => None,
+        },
+        Expr::Binary { op, lhs, rhs, .. } => match op {
+            BinOp::And => {
+                let ConstVal::Bool(l) = eval_const_expr(lhs, state, symbols)? else {
+                    return None;
+                };
+                if !l {
+                    return Some(ConstVal::Bool(false));
+                }
+                eval_const_expr(rhs, state, symbols)
+            }
+            BinOp::Or => {
+                let ConstVal::Bool(l) = eval_const_expr(lhs, state, symbols)? else {
+                    return None;
+                };
+                if l {
+                    return Some(ConstVal::Bool(true));
+                }
+                eval_const_expr(rhs, state, symbols)
+            }
+            _ => match (
+                eval_const_expr(lhs, state, symbols)?,
+                eval_const_expr(rhs, state, symbols)?,
+            ) {
+                (ConstVal::Int(a), ConstVal::Int(b)) => match op {
+                    BinOp::Add => a.checked_add(b).map(ConstVal::Int),
+                    BinOp::Sub => a.checked_sub(b).map(ConstVal::Int),
+                    BinOp::Mul => a.checked_mul(b).map(ConstVal::Int),
+                    BinOp::Div if b != 0 => a.checked_div(b).map(ConstVal::Int),
+                    BinOp::Mod if b != 0 => a.checked_rem(b).map(ConstVal::Int),
+                    BinOp::Eq => Some(ConstVal::Bool(a == b)),
+                    BinOp::Ne => Some(ConstVal::Bool(a != b)),
+                    BinOp::Lt => Some(ConstVal::Bool(a < b)),
+                    BinOp::Le => Some(ConstVal::Bool(a <= b)),
+                    BinOp::Gt => Some(ConstVal::Bool(a > b)),
+                    BinOp::Ge => Some(ConstVal::Bool(a >= b)),
+                    _ => None,
+                },
+                (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
+                    BinOp::Eq => Some(ConstVal::Bool(a == b)),
+                    BinOp::Ne => Some(ConstVal::Bool(a != b)),
+                    _ => None,
+                },
+                _ => None,
+            },
+        },
+        _ => None,
+    }
+}
+
+fn eval_const_bool(expr: &Expr, state: &SymState, symbols: &Symbols) -> Option<bool> {
+    match eval_const_expr(expr, state, symbols)? {
+        ConstVal::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn expr_mentions_any(e: &Expr, vars: &BTreeSet<String>) -> bool {
+    match e {
+        Expr::Var(n, _) => vars.contains(n),
+        Expr::Unary { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::TableIndex { key: expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Old(expr, _) => expr_mentions_any(expr, vars),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_mentions_any(lhs, vars) || expr_mentions_any(rhs, vars)
+        }
+        Expr::Call { args, .. } => args.iter().any(|a| expr_mentions_any(&a.expr, vars)),
+        Expr::MethodCall { receiver, args, .. } => {
+            vars.contains(receiver) || args.iter().any(|a| expr_mentions_any(&a.expr, vars))
+        }
+        Expr::MethodCallExpr { receiver, args, .. } => {
+            expr_mentions_any(receiver, vars)
+                || args.iter().any(|a| expr_mentions_any(&a.expr, vars))
+        }
+        _ => false,
+    }
+}
+
+fn syn_var(name: &str) -> Expr {
+    Expr::Var(name.to_string(), Span::default())
+}
+
+fn syn_int(v: i128) -> Expr {
+    Expr::IntLit(v, Span::default())
+}
+
+fn syn_bin(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
+    Expr::Binary {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        span: Span::default(),
+    }
+}
+
+fn is_unit_step_stmt(stmt: &Stmt, iv: &str, delta: i64) -> bool {
+    let Stmt::Assign {
+        target: LValue::Var(name, _),
+        op,
+        value,
+        ..
+    } = stmt
+    else {
+        return false;
+    };
+    if name != iv {
+        return false;
+    }
+    match (op, delta) {
+        (AssignOp::AddAssign, 1) | (AssignOp::SubAssign, -1) => {
+            matches!(value, Expr::IntLit(1, _))
+        }
+        (AssignOp::Assign, 1) => matches!(
+            value,
+            Expr::Binary {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+                ..
+            } if (matches!(lhs.as_ref(), Expr::Var(v, _) if v == iv)
+                && matches!(rhs.as_ref(), Expr::IntLit(1, _)))
+                || (matches!(rhs.as_ref(), Expr::Var(v, _) if v == iv)
+                    && matches!(lhs.as_ref(), Expr::IntLit(1, _)))
+        ),
+        (AssignOp::Assign, -1) => matches!(
+            value,
+            Expr::Binary {
+                op: BinOp::Sub,
+                lhs,
+                rhs,
+                ..
+            } if matches!(lhs.as_ref(), Expr::Var(v, _) if v == iv)
+                && matches!(rhs.as_ref(), Expr::IntLit(1, _))
+        ),
+        _ => false,
+    }
+}
+
+/// Extract an additive update `acc += rhs` or `acc = acc + rhs` (or `rhs + acc`) from a statement.
+fn extract_add_update<'s>(stmt: &'s Stmt, acc: &str) -> Option<&'s Expr> {
+    let Stmt::Assign {
+        target: LValue::Var(name, _),
+        op,
+        value,
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    if name != acc {
+        return None;
+    }
+    match op {
+        AssignOp::AddAssign => Some(value),
+        AssignOp::Assign => match value {
+            Expr::Binary {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc) {
+                    Some(rhs)
+                } else if matches!(rhs.as_ref(), Expr::Var(v, _) if v == acc) {
+                    Some(lhs)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Synthesize candidate inductive `(invariants, decreases)` for simple counting-up/down `while`
+/// loops with linear/triangular scalar accumulators and `Vec.push` length tracking.
+/// Soundness is guaranteed because the caller verifies every base/step/decreases obligation in Z3.
+fn synthesize_while_invariants(
+    cond: &Expr,
+    body: &Block,
+    cur: &SymState,
+    effects: &Effects,
+    symbols: &Symbols,
+) -> Option<(Vec<Expr>, Option<Expr>)> {
+    // Only synthesize for straight-line top-level loop updates (no nested loops or control escapes).
+    if body.stmts.iter().any(|s| {
+        matches!(
+            s,
+            Stmt::While { .. }
+                | Stmt::ForRange { .. }
+                | Stmt::ForIn { .. }
+                | Stmt::Return { .. }
+                | Stmt::Fail { .. }
+        )
+    }) {
+        return None;
+    }
+
+    let Expr::Binary { op, lhs, rhs, .. } = cond else {
+        return None;
+    };
+
+    // Case 1: Counting up `while iv < bound` with `iv += 1` / `iv = iv + 1`
+    if *op == BinOp::Lt {
+        let Expr::Var(iv, _) = lhs.as_ref() else {
+            return None;
+        };
+        if expr_mentions_any(rhs, &effects.vars) {
+            return None;
+        }
+        let Some(SymVal::Int(iv_init_smt, TypeExpr::U64)) = cur.vars.get(iv) else {
+            return None;
+        };
+        let step_positions: Vec<usize> = body
+            .stmts
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| is_unit_step_stmt(s, iv, 1))
+            .map(|(idx, _)| idx)
+            .collect();
+        if step_positions.len() != 1 {
+            return None;
+        }
+        let iv_step_pos = step_positions[0];
+
+        let mut invs = vec![syn_bin(BinOp::Le, syn_var(iv), rhs.as_ref().clone())];
+        let dec = Some(syn_bin(BinOp::Sub, rhs.as_ref().clone(), syn_var(iv)));
+        let iv_init_const = parse_const_i128(iv_init_smt, symbols);
+
+        if iv_init_const == Some(0) {
+            for var in &effects.vars {
+                if var == iv {
+                    continue;
+                }
+                match cur.vars.get(var) {
+                    Some(SymVal::Int(init_smt, TypeExpr::U64)) => {
+                        let Some(a0) = parse_const_i128(init_smt, symbols) else {
+                            continue;
+                        };
+                        let updates: Vec<(usize, &Expr)> = body
+                            .stmts
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, s)| extract_add_update(s, var).map(|e| (idx, e)))
+                            .collect();
+                        if updates.len() != 1 {
+                            continue;
+                        }
+                        let (upd_pos, delta_expr) = updates[0];
+                        if !expr_mentions_any(delta_expr, &effects.vars) {
+                            let prod = if matches!(delta_expr, Expr::IntLit(1, _)) {
+                                syn_var(iv)
+                            } else {
+                                syn_bin(BinOp::Mul, syn_var(iv), delta_expr.clone())
+                            };
+                            let rhs_inv = if a0 == 0 {
+                                prod
+                            } else {
+                                syn_bin(BinOp::Add, syn_int(a0), prod)
+                            };
+                            invs.push(syn_bin(BinOp::Eq, syn_var(var), rhs_inv));
+                        } else if a0 == 0 && matches!(delta_expr, Expr::Var(v, _) if v == iv) {
+                            // Triangular accumulator:
+                            // - `acc += i; i += 1;` -> `acc * 2 + i == i * i`
+                            // - `i += 1; acc += i;` -> `acc * 2 == i * (i + 1)`
+                            let two_acc = syn_bin(BinOp::Mul, syn_var(var), syn_int(2));
+                            if upd_pos < iv_step_pos {
+                                invs.push(syn_bin(
+                                    BinOp::Eq,
+                                    syn_bin(BinOp::Add, two_acc, syn_var(iv)),
+                                    syn_bin(BinOp::Mul, syn_var(iv), syn_var(iv)),
+                                ));
+                            } else {
+                                invs.push(syn_bin(
+                                    BinOp::Eq,
+                                    two_acc,
+                                    syn_bin(
+                                        BinOp::Mul,
+                                        syn_var(iv),
+                                        syn_bin(BinOp::Add, syn_var(iv), syn_int(1)),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Some(SymVal::Vec { len, .. }) => {
+                        let Some(l0) = parse_const_i128(len, symbols) else {
+                            continue;
+                        };
+                        let push_count = body
+                            .stmts
+                            .iter()
+                            .filter(|s| {
+                                matches!(
+                                    s,
+                                    Stmt::ExprStmt {
+                                        expr: Expr::MethodCall {
+                                            receiver,
+                                            method,
+                                            args,
+                                            ..
+                                        },
+                                        ..
+                                    } if receiver == var && method == "push" && args.len() == 1
+                                )
+                            })
+                            .count();
+                        let other_mut = body.stmts.iter().any(|s| {
+                            matches!(
+                                s,
+                                Stmt::ExprStmt {
+                                    expr: Expr::MethodCall {
+                                        receiver,
+                                        method,
+                                        ..
+                                    },
+                                    ..
+                                } if receiver == var && method == "pop"
+                            )
+                        });
+                        if push_count == 1 && !other_mut {
+                            let v_len = Expr::MethodCall {
+                                receiver: var.clone(),
+                                method: "len".into(),
+                                args: Vec::new(),
+                                span: Span::default(),
+                            };
+                            let rhs_len = if l0 == 0 {
+                                syn_var(iv)
+                            } else {
+                                syn_bin(BinOp::Add, syn_int(l0), syn_var(iv))
+                            };
+                            invs.push(syn_bin(BinOp::Eq, v_len, rhs_len));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return Some((invs, dec));
+    }
+
+    // Case 2: Counting down `while iv > 0` with `iv -= 1` / `iv = iv - 1`
+    if *op == BinOp::Gt && matches!(rhs.as_ref(), Expr::IntLit(0, _)) {
+        let Expr::Var(iv, _) = lhs.as_ref() else {
+            return None;
+        };
+        let Some(SymVal::Int(iv_init_smt, TypeExpr::U64)) = cur.vars.get(iv) else {
+            return None;
+        };
+        let step_count = body
+            .stmts
+            .iter()
+            .filter(|s| is_unit_step_stmt(s, iv, -1))
+            .count();
+        if step_count != 1 {
+            return None;
+        }
+        // Check if `iv`'s entry value matches a non-mutated variable or integer literal
+        let init_bound_expr = if let Some(c) = parse_const_i128(iv_init_smt, symbols) {
+            Some(syn_int(c))
+        } else {
+            cur.vars.iter().find_map(|(k, v)| {
+                if k != iv && !effects.vars.contains(k) {
+                    if let SymVal::Int(s, TypeExpr::U64) = v {
+                        if s == iv_init_smt {
+                            return Some(syn_var(k));
+                        }
+                    }
+                }
+                None
+            })
+        };
+        let mut invs = Vec::new();
+        if let Some(ref init_b) = init_bound_expr {
+            invs.push(syn_bin(BinOp::Le, syn_var(iv), init_b.clone()));
+            for var in &effects.vars {
+                if var == iv {
+                    continue;
+                }
+                if let Some(SymVal::Int(init_smt, TypeExpr::U64)) = cur.vars.get(var) {
+                    if parse_const_i128(init_smt, symbols) == Some(0) {
+                        let updates: Vec<&Expr> = body
+                            .stmts
+                            .iter()
+                            .filter_map(|s| extract_add_update(s, var))
+                            .collect();
+                        if updates.len() == 1 && !expr_mentions_any(updates[0], &effects.vars) {
+                            let done_steps = syn_bin(BinOp::Sub, init_b.clone(), syn_var(iv));
+                            let rhs_inv = if matches!(updates[0], Expr::IntLit(1, _)) {
+                                done_steps
+                            } else {
+                                syn_bin(BinOp::Mul, done_steps, updates[0].clone())
+                            };
+                            invs.push(syn_bin(BinOp::Eq, syn_var(var), rhs_inv));
+                        }
+                    }
+                }
+            }
+        }
+        let dec = Some(syn_var(iv));
+        return Some((invs, dec));
+    }
+
+    None
 }

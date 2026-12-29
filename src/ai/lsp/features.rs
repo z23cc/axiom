@@ -382,7 +382,7 @@ pub(super) fn build_inlay_hints(src: &str, start_line0: usize, end_line0: usize)
     hints
 }
 
-pub(super) fn build_workspace_symbols(state: &LspState, query: &str) -> Vec<String> {
+pub(crate) fn build_workspace_symbols(state: &LspState, query: &str) -> Vec<String> {
     let q = query.to_ascii_lowercase();
     let mut docs: BTreeMap<String, String> = state.docs.clone();
     let open_uris: Vec<(String, String)> = state

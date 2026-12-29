@@ -12,6 +12,19 @@ pub(super) enum SymVal {
     Unit,
     Struct(String, BTreeMap<String, SymVal>),
     Variant(String, String, BTreeMap<String, SymVal>),
+    /// Tracked scalar `Vec` (`u64` elements) modeled in SMT Array theory (`(Array Int Int)` + `len`).
+    Vec {
+        arr: String,
+        len: String,
+    },
+    /// Tracked integer-keyed `Map` (`Map`, `Map<u64, u64>`, `Map<u64, i64>`) modeled in SMT Array theory.
+    Map {
+        vals: String,
+        has: String,
+        len: String,
+        ty_name: String,
+        val_ty: TypeExpr,
+    },
 }
 
 impl SymVal {
@@ -29,6 +42,8 @@ impl SymVal {
             SymVal::Unit => TypeExpr::Unit,
             SymVal::Struct(n, _) => TypeExpr::Named(n.clone()),
             SymVal::Variant(ts, v, _) => TypeExpr::Typestate(ts.clone(), v.clone()),
+            SymVal::Vec { .. } => TypeExpr::Named("Vec".into()),
+            SymVal::Map { ty_name, .. } => TypeExpr::Named(ty_name.clone()),
         }
     }
 

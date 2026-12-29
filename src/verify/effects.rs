@@ -126,6 +126,12 @@ impl EffectScan<'_> {
             _ => None,
         });
         let known = owner.and_then(|o| self.methods.get(&(o.to_string(), method.to_string())));
+        if known.is_none()
+            && !receiver.is_empty()
+            && matches!(method, "push" | "pop" | "set" | "set_unchecked" | "remove")
+        {
+            out.vars.insert(receiver.to_string());
+        }
         // Without the type of the receiver it can be any method of this name.
         let same_name = self.methods.iter().filter(|((_, name), _)| name == method);
         let candidates: Vec<&MethodEffects> = match known {

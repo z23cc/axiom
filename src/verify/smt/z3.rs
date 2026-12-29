@@ -50,6 +50,22 @@ pub(super) fn batch_precheck_obligations(
     z3_pool::query_z3_batch_statuses(&header, &checks).ok()
 }
 
+/// Returns `true` iff every obligation in `obs` is mathematically proven (`unsat`) by Z3.
+pub(super) fn all_obligations_unsat(symbols: &Symbols, obs: &[Obligation]) -> bool {
+    if obs.is_empty() {
+        return true;
+    }
+    if obs.len() == 1 {
+        return matches!(check_obligation_with_z3(symbols, &obs[0]), Z3Outcome::Unsat);
+    }
+    match batch_precheck_obligations(symbols, obs) {
+        Some(statuses) if statuses.len() == obs.len() => statuses.iter().all(|s| s == "unsat"),
+        _ => obs
+            .iter()
+            .all(|ob| matches!(check_obligation_with_z3(symbols, ob), Z3Outcome::Unsat)),
+    }
+}
+
 pub(super) fn check_obligation_with_z3(symbols: &Symbols, ob: &Obligation) -> Z3Outcome {
     let mut script = String::new();
     script.push_str("(set-option :produce-models true)\n");
