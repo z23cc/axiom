@@ -1,0 +1,524 @@
+//! `arena { ... }` frees what was allocated in it. A program that could use such memory later is
+//! refused, and every other program has the same value on every engine.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+use engines::{refused, runs, ENGINES};
+
+const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
+
+/// `junk()` writes over the memory that the last arena freed.
+const JUNK: &str =
+    "fn junk() { arena { for i in 0..40 { let s = f\"{99999}{i}\"; let v = [i, 9, 9, 9]; } } }\n";
+
+fn program(items: &str, body: &str) -> String {
+    let uses = if items.contains("table T") {
+        "uses { T } "
+    } else if items.contains("extern fn") {
+        "uses { Ffi } "
+    } else {
+        ""
+    };
+    format!("module m\n{items}\nfn main() -> u64 {uses}{{ {body} }}")
+}
+
+/// Checks that each program, by its items and the body of `main`, has only this error, and that
+/// the report has the text.
+fn all_escape(cases: &[(&str, &str, &str)]) {
+    for (items, body, text) in cases {
+        let source = program(items, body);
+        let out = refused(&source, "ARENA_ESCAPE_VIOLATION");
+        assert!(out.contains(text), "{text}: {source}\n{out}");
+        assert_eq!(out.matches("✗ [").count(), 1, "{source}\n{out}");
+    }
+}
+
+/// In one program, checks that each body, which can call the functions `fns`, has the value.
+fn all_give(fns: &str, cases: &[(&str, u64)]) {
+    let bodies: String = (cases.iter().enumerate())
+        .map(|(nth, (body, _))| format!("fn case_{nth}() -> u64 {{ {body} }}\n"))
+        .collect();
+    let checks: String = (cases.iter().enumerate())
+        .map(|(nth, (_, value))| {
+            format!("if case_{nth}() == {value} {{ ok = ok + 1; }} else {{ return {nth}000; }}\n")
+        })
+        .collect();
+    let items = format!("{JUNK}{fns}{bodies}");
+    let source = program(&items, &format!("let mut ok = 0; {checks} ok"));
+    let ok = cases.len().to_string();
+    runs(&source, ENGINES, &ok);
+    runs(&source, &[LLVM], &ok);
+}
+
+#[test]
+fn arena_memory_cannot_be_kept_in_an_older_value() {
+    let p = "struct P { s: str, n: u64 }";
+    let e = "enum E { A { s: str }, B }";
+    all_escape(&[
+        (
+            "",
+            "let mut s = \"1\"; arena { s = f\"{6}\"; } Str.to_u64(s)",
+            "3:47: main — cannot assign arena-scoped value (str) to outer variable 's'",
+        ),
+        (
+            "",
+            "let mut s = \"1\"; arena { let t = Str.slice(\"a5b\", 1, 2); s = t; } Str.to_u64(s)",
+            "outer variable 's'",
+        ),
+        (
+            "",
+            "let mut v = [1]; arena { v = [5, 6]; } v.sum()",
+            "outer variable 'v'",
+        ),
+        // An arena is an outer place for the arenas in it.
+        (
+            "",
+            "let mut n = 0; arena { let mut s = \"\"; arena { s = f\"{6}\"; } n = Str.to_u64(s); } n",
+            "outer variable 's'",
+        ),
+        (
+            p,
+            "let mut p = P { s: \"1\", n: 1 }; arena { p = P { s: f\"{6}\", n: 2 }; } p.n",
+            "outer variable 'p'",
+        ),
+        (
+            e,
+            "let mut e: E = E.B; arena { e = E.A { s: f\"{6}\" }; } 1",
+            "outer variable 'e'",
+        ),
+        (
+            p,
+            "let mut p = P { s: \"1\", n: 1 }; arena { p.s = f\"{6}\"; } p.n",
+            "cannot store arena-scoped value (str) in 'p'",
+        ),
+        (
+            "",
+            "let mut v = [\"1\"]; arena { v[0] = f\"{6}\"; } v.len()",
+            "in 'v'",
+        ),
+        (
+            "",
+            "let mut v = Vec<str>.new(); arena { v.push(f\"{6}\"); } v.len()",
+            "in 'v'",
+        ),
+        (
+            "",
+            "let mut v = [\"1\"]; arena { v.set(0, f\"{6}\"); } v.len()",
+            "in 'v'",
+        ),
+        // Another name for the same container.
+        (
+            "",
+            "let mut v = Vec<str>.new(); arena { let mut w = v; w.push(f\"{6}\"); } v.len()",
+            "in 'w'",
+        ),
+        (
+            "",
+            "let mut o = Vec<Vec<u64>>.new(); arena { o.push([1, 2]); } o.len()",
+            "in 'o'",
+        ),
+        (
+            "",
+            "let mut m = Map<u64, str>.new(); arena { m.set(1, f\"{6}\"); } m.len()",
+            "in 'm'",
+        ),
+        (
+            "",
+            "let mut m = Map<str, str>.new(); arena { m.set(\"1\", f\"{6}\"); } m.len()",
+            "in 'm'",
+        ),
+        // The slice is new, but not the vector.
+        (
+            "",
+            "let v = [1, 2, 3, 4]; let mut o = [0]; arena { o = v.slice(1, 3); } o.sum()",
+            "outer variable 'o'",
+        ),
+        (
+            e,
+            "let mut o = \"\"; arena { let e = E.A { s: f\"{42}\" }; o = match e { E.A(a) => a.s, E.B => \"\" }; } Str.to_u64(o)",
+            "outer variable 'o'",
+        ),
+        // The second time, `s` has the string that the loop made last.
+        (
+            "",
+            "let mut o = Vec<str>.new(); for i in 0..3 { arena { let mut s = \"1\"; for j in 0..2 { o.push(s); s = f\"{i}{j}\"; } } } o.len()",
+            "in 'o'",
+        ),
+    ]);
+}
+
+#[test]
+fn arena_memory_cannot_be_shared_or_returned() {
+    all_escape(&[
+        (
+            "table T { s: str }",
+            "arena { T.insert(f\"{6}\"); } T.len()",
+            "in table 'T'",
+        ),
+        (
+            "table T { s: str }",
+            "let k = T.insert(\"1\"); arena { T[k].s = f\"{6}\"; } T.len()",
+            "in table 'T'",
+        ),
+        (
+            "",
+            "let c = Channel<str>.new(2); arena { c.send(f\"{6}\"); } Str.to_u64(c.recv())",
+            "3:57: main — cannot send arena-scoped value (str)",
+        ),
+        (
+            "struct P { s: str, n: u64 }",
+            "let c: Channel<P> = Channel.new(); arena { c.send(P { s: f\"{6}\", n: 1 }); } let p: P = c.recv(); p.n",
+            "cannot send arena-scoped value (P)",
+        ),
+        (
+            "",
+            "let c = Channel<u64>.new(2); arena { let s = f\"{6}\"; spawn { c.send(Str.to_u64(s)); } } c.recv()",
+            "a task cannot use arena-scoped value 's' (str)",
+        ),
+        (
+            "fn f() -> str { arena { return f\"{6}\"; } \"0\" }",
+            "Str.to_u64(f())",
+            "2:25: f — cannot return arena-scoped value (str)",
+        ),
+        (
+            "struct P { s: str, n: u64 }
+             fn f() -> P { arena { return P { s: f\"{6}\", n: 1 }; } P { s: \"\", n: 0 } }",
+            "f().n",
+            "cannot return arena-scoped value (P)",
+        ),
+        // The text of the error is in the arena.
+        (
+            "fn bad(n: u64) -> Result<u64, str> { if n > 1 { return Result<u64, str>.Err { error: f\"{n}\" }; } Result<u64, str>.Ok { value: n } }
+             fn f(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = bad(n)?; } Result<u64, str>.Ok { value: s } }",
+            "match f(3) { Result<u64, str>.Ok(o) => o.value, Result<u64, str>.Err(e) => Str.to_u64(e.error) }",
+            "f — cannot return arena-scoped value (str)",
+        ),
+    ]);
+}
+
+#[test]
+fn a_call_cannot_keep_arena_memory() {
+    let text = "cannot call 'keep' here: it can store arena-scoped values in 'v'";
+    let shared = "cannot call 'keep' with or for arena-scoped values";
+    all_escape(&[
+        (
+            "fn keep(mut v: Vec<str>, s: str) { v.push(s); }",
+            "let mut v = Vec<str>.new(); arena { keep(mut v, f\"{6}\"); } v.len()",
+            text,
+        ),
+        // It makes the string itself, in the arena of its caller.
+        (
+            "fn keep(mut v: Vec<str>, n: u64) { v.push(f\"{n}\"); }",
+            "let mut v = Vec<str>.new(); arena { keep(mut v, 6); } v.len()",
+            text,
+        ),
+        (
+            "fn add(mut v: Vec<str>, s: str) { v.push(s); }
+             fn keep(mut v: Vec<str>, s: str) { add(mut v, s); }",
+            "let mut v = Vec<str>.new(); arena { keep(mut v, f\"{6}\"); } v.len()",
+            text,
+        ),
+        (
+            "struct Q { v: Vec<str> }
+             impl Q { fn put(mut self, s: str) { self.v.push(s); } }",
+            "let mut q = Q { v: Vec<str>.new() }; arena { q.put(f\"{6}\"); } q.v.len()",
+            "in 'q'",
+        ),
+        (
+            "struct B<T> { v: T }
+             fn keep<T>(mut b: B<T>, x: T) { b.v = x; }",
+            "let mut b = B<str> { v: \"1\" }; arena { keep(mut b, f\"{6}\"); } Str.to_u64(b.v)",
+            "in 'b'",
+        ),
+        (
+            "fn same<T>(x: T) -> T { x }",
+            "let mut s = \"1\"; arena { s = same(f\"{6}\"); } Str.to_u64(s)",
+            "outer variable 's'",
+        ),
+        (
+            "table T { s: str }
+             fn keep(s: str) uses { T } { T.insert(s); }",
+            "arena { keep(f\"{6}\"); } T.len()",
+            shared,
+        ),
+        (
+            "fn keep(c: Channel<str>, s: str) { c.send(s); }",
+            "let c = Channel<str>.new(2); arena { keep(c, f\"{6}\"); } Str.to_u64(c.recv())",
+            shared,
+        ),
+        (
+            "fn keep(s: str, c: Channel<u64>) { spawn { c.send(Str.to_u64(s)); } }",
+            "let c = Channel<u64>.new(2); arena { keep(f\"{6}\", c); } c.recv()",
+            shared,
+        ),
+        // `drop` runs at the end of the arena, for a string that `p` had from the start or got later.
+        (
+            "table T { s: str }
+             struct P { s: str, n: u64 }
+             struct Q { p: P }
+             impl Drop for P { fn drop(self) uses { T } { T.insert(self.s); } }",
+            "arena { let q = Q { p: P { s: f\"{6}\", n: 1 } }; } T.len()",
+            "cannot call 'drop' with or for arena-scoped values",
+        ),
+        (
+            "table T { s: str }
+             struct P { s: str, n: u64 }
+             impl Drop for P { fn drop(self) uses { T } { T.insert(self.s); } }",
+            "arena { let mut p = P { s: \"1\", n: 1 }; p.s = f\"{6}\"; } T.len()",
+            "cannot call 'drop' with or for arena-scoped values",
+        ),
+        // Foreign code can give back what it gets.
+        (
+            "extern fn strstr(a: str, b: str) -> str;
+             fn find(a: str) -> str uses { Ffi } { sanitize(strstr(a, \"1\")) }",
+            "let mut s = \"3\"; arena { s = find(f\"{12}\"); } Str.to_u64(s)",
+            "outer variable 's'",
+        ),
+        // Any handler of the operation can run.
+        (
+            "table T { s: str }
+             effect Log { fn put(s: str) -> u64; }
+             fn save(s: str) -> u64 uses { T } { T.insert(s); 1 }
+             fn work() -> u64 uses { Log } { let mut k = 0; arena { k = Log.put(f\"{6}\"); } k }",
+            "handle work() with Log { put(s) => save(s), }",
+            "work — cannot call 'put' with or for arena-scoped values",
+        ),
+    ]);
+}
+
+#[test]
+fn a_closure_cannot_keep_arena_memory() {
+    all_escape(&[
+        (
+            "",
+            "let mut v = Vec<str>.new(); let g = |x| v.push(f\"{x}\"); arena { g(5); } v.len()",
+            "in 'v'",
+        ),
+        // The arena is in the function that runs the closure.
+        (
+            "fn each(n: u64, f: fn(u64) -> u64) -> u64 { let mut t = 0; for i in 0..n { arena { t = t + f(i); } } t }",
+            "let mut v = Vec<str>.new(); each(4, |x| if true { v.push(f\"{x}\"); 1 } else { 0 })",
+            "in 'v', which lives on after `arena { ... }` ('each' runs this closure in an arena",
+        ),
+        (
+            "fn fill(f: fn(u64) -> str) -> u64 { let mut v = Vec<str>.new(); arena { v.push(f(1)); } v.len() }",
+            "fill(|x| f\"{x}\")",
+            "fill — cannot store arena-scoped value (str) in 'v'",
+        ),
+        (
+            "fn pick(f: fn(u64) -> str) -> str { f(1) }",
+            "let mut s = \"\"; arena { s = pick(|x| f\"{x}5\"); } Str.to_u64(s)",
+            "outer variable 's'",
+        ),
+        (
+            "fn put(v: Vec<str>, f: fn(Vec<str>) -> u64) -> u64 { arena { f(v); } v.len() }",
+            "let mut v = Vec<str>.new(); put(v, |a| if true { let mut w = a; w.push(f\"{12}\"); 1 } else { 0 })",
+            "",
+        ),
+        // The closure gives back a vector that is not in the arena.
+        (
+            "fn keep(f: fn(u64) -> Vec<str>) -> u64 { arena { let mut w = f(1); w.push(f\"{6}\"); } 1 }",
+            "let mut v = Vec<str>.new(); keep(|x| v)",
+            "keep — cannot store arena-scoped value (str) in 'w'",
+        ),
+        (
+            "table T { s: str }
+             fn note(x: u64) -> u64 uses { T } { T.insert(f\"{x}\"); x }",
+            "let v = [1, 2, 3]; let mut n = 0; arena { n = v.map(note).sum(); } n",
+            "'note'",
+        ),
+        // The task can still run when the arena is gone.
+        (
+            "fn run(f: fn(u64) -> u64) -> u64 { let c = Channel<u64>.new(1); parallel { spawn { c.send(f(4)); } } c.recv() }",
+            "let mut n = 0; arena { let k = f\"{33}\"; n = run(|x| x + Str.to_u64(k)); } n",
+            "a task cannot use arena-scoped value 'k'",
+        ),
+    ]);
+}
+
+/// Its type is not known, so it could point into the arena, but that is no second error.
+#[test]
+fn a_value_with_an_error_is_not_reported_again() {
+    let source = program(
+        "",
+        "let mut n = 0; arena { let w = [f\"{6}\"]; n = w.nothing(); } n",
+    );
+    let out = refused(&source, "UNKNOWN_METHOD");
+    assert!(!out.contains("ARENA_ESCAPE_VIOLATION"), "{out}");
+}
+
+#[test]
+fn what_does_not_point_into_the_arena_can_leave_it() {
+    all_give(
+        "struct P { a: u64, b: u64 }
+         enum Opt { Som { v: str }, Non }
+         fn mk() -> P { arena { let v = [4, 5]; return P { a: v[0], b: v[1] }; } P { a: 0, b: 0 } }
+         fn pick(a: str, b: str) -> str { if Str.to_u64(a) > Str.to_u64(b) { a } else { b } }
+         fn check(n: u64) -> Result<u64, str> { if n > 9 { return Result<u64, str>.Err { error: \"404\" }; } Result<u64, str>.Ok { value: n } }
+         fn work(n: u64) -> Result<u64, str> { let mut s = 0; arena { s = check(n)?; } Result<u64, str>.Ok { value: s } }
+         fn same<T>(x: T) -> T { x }
+         struct R { s: str, n: u64 }
+         fn read(s: str) -> Result<u64, str> { Result<u64, str>.Ok { value: Str.to_u64(s) } }
+         fn look(m: Map<str, str>, k: str) -> str { m.get(k) }\n",
+        &[
+            // Numbers.
+            ("let mut n = 0; arena { let v = [1, 2, 3]; n = v.sum(); } junk(); n", 6),
+            ("let mut v = Vec<u64>.new(); for i in 0..4 { arena { let s = f\"{i + 5}\"; v.push(Str.to_u64(s)); } } junk(); v.sum()", 26),
+            ("let p = mk(); junk(); p.a * 10 + p.b", 45),
+            ("let mut p = P { a: 1, b: 2 }; arena { p = P { a: 6, b: 7 }; } junk(); p.a * 10 + p.b", 67),
+            ("let c: Channel<P> = Channel.new(); arena { c.send(P { a: 6, b: 7 }); } junk(); let p: P = c.recv(); p.a * 10 + p.b", 67),
+            // A number that was read from a string in the arena.
+            ("let mut r = R { s: \"4\", n: 1 }; arena { let t = f\"{12}\"; r = R { s: \"13\", n: Str.to_u64(t) }; } junk(); r.n * 100 + Str.to_u64(r.s)", 1213),
+            ("let mut o: Result<u64, str> = Result<u64, str>.Ok { value: 1 }; arena { o = read(f\"{12}\"); } junk(); match o { Result<u64, str>.Ok(o) => o.value, Result<u64, str>.Err(e) => 0 }", 12),
+            // Only the key was made in the arena, and the result is not from it.
+            ("let mut m = Map<str, str>.new(); m.set(\"k1\", \"12\"); let mut s = \"0\"; arena { s = look(m, f\"k{1}\"); } junk(); Str.to_u64(s)", 12),
+            // A string builder and the keys of a map copy the text.
+            ("let mut b = StrBuf.new(); for i in 0..4 { arena { b.push_str(f\"{i + 5}\"); } } junk(); Str.to_u64(b.as_str())", 5678),
+            ("let mut m = Map<str, u64>.new(); for i in 0..3 { arena { m.set(f\"k{i}\", i + 5); } } junk(); m.get(\"k0\") * 100 + m.get(\"k1\") * 10 + m.get(\"k2\")", 567),
+            // Literals.
+            ("let mut m = Map<str, str>.new(); arena { m.set(f\"{1}\", if true { \"6\" } else { \"7\" }); } junk(); Str.to_u64(m.get(\"1\"))", 6),
+            ("let k = 3; let mut s = \"0\"; arena { s = match k { 1 | 2 => \"1\", 3..=5 => \"44\", _ => \"2\" }; } junk(); Str.to_u64(s)", 44),
+            ("let mut v = Vec<str>.new(); for i in 0..3 { arena { let mut s = \"1\"; for j in 0..2 { v.push(s); s = \"2\"; } } } junk(); v.len() * 100 + Str.to_u64(v.get(1))", 602),
+            ("match work(30) { Result<u64, str>.Ok(o) => o.value, Result<u64, str>.Err(e) => Str.to_u64(e.error) }", 404),
+            ("let mut s = \"1\"; let mut n = 0; arena { s = same(\"6\"); n = same(4); } junk(); n * 10 + Str.to_u64(s)", 46),
+            // What is older than the arena.
+            ("let mut s = \"\"; let w = f\"{123}\"; arena { s = pick(w, \"45\"); } junk(); Str.to_u64(s)", 123),
+            ("let w = [f\"{4}\", f\"{5}\"]; let mut v = Vec<str>.new(); arena { for s in w { v.push(s); } v.push(w[0]); v.push(w.get(1)); } junk(); let mut n = 0; for s in v { n = n * 10 + Str.to_u64(s); } n", 4545),
+            ("let w = [\"4\", \"5\", \"6\"]; let mut v = Vec<str>.new(); arena { for (i, s) in w.enumerate() { if i > 0 { v.push(s); } } } junk(); v.len() * 10 + Str.to_u64(v.get(1))", 26),
+            ("let w = [f\"{4}\", f\"{5}\"]; let mut s = \"\"; arena { let e = Opt.Som { v: w[1] }; s = match e { Opt.Som(b) => b.v, Opt.Non => \"\" }; } junk(); Str.to_u64(s)", 5),
+            ("let mut m = Map<u64, str>.new(); m.set(1, f\"{42}\"); let mut s = \"\"; arena { s = m.get_or(1, \"7\"); } let mut t = \"\"; arena { t = m.get_or(2, \"7\"); } junk(); Str.to_u64(s) * 10 + Str.to_u64(t)", 427),
+            // What a task allocates is not in the arena, and neither is a channel.
+            ("let c = Channel<str>.new(2); arena { spawn { c.send(f\"{6}\"); } } junk(); Str.to_u64(c.recv())", 6),
+            ("let mut c = Channel<u64>.new(1); arena { let d = Channel<u64>.new(4); c = d; } junk(); c.send(7); c.recv()", 7),
+            // Another variable with the same name.
+            ("let mut s = \"7\"; let mut n = 0; arena { if n == 0 { let s = f\"{5}\"; n = Str.to_u64(s); } s = \"8\"; } junk(); n * 10 + Str.to_u64(s)", 58),
+            ("let mut s = \"7\"; let mut n = 0; arena { let mut s = f\"{5}\"; s = f\"{6}\"; n = Str.to_u64(s); } junk(); n * 10 + Str.to_u64(s)", 67),
+        ],
+    );
+}
+
+#[test]
+fn a_closure_can_run_in_an_arena() {
+    all_give(
+        "fn fill(n: u64, f: fn(u64) -> str) -> u64 { let mut v = Vec<str>.new(); for i in 0..n { v.push(f(i + 10)); } let mut t = 0; for s in v { t = t * 100 + Str.to_u64(s); } t }
+         fn give(n: u64, f: fn(str) -> u64) -> u64 { let mut t = 0; for i in 0..n { arena { t = t * 100 + f(f\"{i + 10}\"); } } t }
+         fn pick(b: bool, f: fn(u64) -> str) -> str { if b { f(1) } else { \"0\" } }
+         fn inner(f: fn(u64) -> u64) -> u64 { f(1) }
+         fn go(f: fn(u64) -> u64, c: Channel) -> u64 { spawn { c.send(f(1)); } c.recv() }
+         fn run(f: fn(u64) -> u64) -> u64 { let c = Channel<u64>.new(1); parallel { spawn { c.send(f(4)); } } c.recv() }\n",
+        &[
+            ("let mut n = 0; arena { n = fill(4, |x| f\"{x}\"); } n", 10111213),
+            ("let k = 3; give(3, |s| Str.to_u64(s) + k)", 131415),
+            ("let mut n = 0; arena { n = Str.to_u64(pick(true, |x| f\"{x}5\")); } n", 15),
+            ("let mut n = 0; let g = |x| x + 5; arena { n = inner(g); } n", 6),
+            ("let mut n = 0; let c = Channel.new(2); arena { let k = 4; n = go(|x| x + k, c); } n", 5),
+            ("let mut n = 0; arena { let k = 3; n = run(|x| x + k); } n", 7),
+        ],
+    );
+    // Native code cannot call an effect operation in an arena.
+    let source = program(
+        "effect Log { fn put(s: str) -> u64; }
+         fn work() -> u64 uses { Log } { let mut k = 0; arena { k = Log.put(f\"{6}\"); } k }",
+        "handle work() with Log { put(s) => Str.to_u64(s) * 2, }",
+    );
+    runs(&source, &[&["run"]], "12");
+}
+
+/// The archive has a copy of the tensor, which must not be in the arena of the caller.
+#[test]
+fn an_archive_keeps_its_tensors() {
+    let archive = |add: &str, is_right: &str| {
+        program(
+            "",
+            &format!(
+                "let g = Gguf.new(); arena {{ let t = Tensor.fill(8, 8, 3.0); g.{add}(\"a\", t); }}
+                 arena {{ let j = Tensor.fill(8, 8, 9.0); let k = Tensor.fill(8, 8, 9.0); }}
+                 let t = g.get_tensor(\"a\"); if {is_right} {{ 1 }} else {{ 0 }}"
+            ),
+        )
+    };
+    let copied = archive("add_tensor", "t.sum() == 192.0");
+    let packed = archive("add_q4_tensor", "t.sum() > 180.0 && t.sum() < 200.0");
+    for source in [copied, packed] {
+        runs(&source, ENGINES, "1");
+        runs(&source, &[LLVM], "1");
+    }
+}
+
+#[test]
+fn a_container_grows_where_it_was_made() {
+    // The type, how to add to `v` and to another one, and how to add up `v` in `s`.
+    let containers = [
+        (
+            "Vec<u64>",
+            "v.push(i);",
+            "w.push(7777);",
+            "s = v.sum();",
+            4950,
+        ),
+        (
+            "Vec<u8>",
+            "v.push(i % 7);",
+            "w.push(99);",
+            "s = v.sum();",
+            295,
+        ),
+        (
+            "Vec<f32>",
+            "v.push(0.5);",
+            "w.push(9.5);",
+            "if v.sum() == 50.0 { s = v.len(); }",
+            100,
+        ),
+        (
+            "Vec<str>",
+            "v.push(\"7\");",
+            "w.push(\"99999\");",
+            "for x in v { s = s + Str.to_u64(x); }",
+            700,
+        ),
+        (
+            "Map<u64, u64>",
+            "v.set(i, i * 2);",
+            "w.set(i, 7777);",
+            "for i in 0..100 { s = s + v.get_or(i, 5); }",
+            9900,
+        ),
+        (
+            "Map<str, u64>",
+            "v.set(f\"k{i}\", i * 2);",
+            "w.set(f\"j{i}\", 7777);",
+            "for i in 0..100 { s = s + v.get_or(f\"k{i}\", 5); }",
+            9900,
+        ),
+        (
+            "StrBuf",
+            "v.push_str(\"abc\");",
+            "w.push_str(\"zzzzz\");",
+            "s = Str.count_byte(v.as_str(), 98);",
+            100,
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (ty, add, add_other, total, value) in containers {
+        let body = format!(
+            "let mut v = {ty}.new(); for i in 0..3 {{ {add} }}
+             arena {{ for i in 3..100 {{ {add} }} }}
+             arena {{ let mut w = {ty}.new(); for i in 0..300 {{ {add_other} }} }}
+             {total}"
+        );
+        cases.push((format!("let mut s = 0; arena {{ {body} }} s"), value));
+        cases.push((format!("let mut s = 0; {body} s"), value));
+    }
+    // A function grows it in its own arena.
+    let body = "let mut s = 0; arena { let mut v = Vec<u64>.new(); v.push(1); grow(mut v);
+         arena { let mut w = Vec<u64>.new(); for i in 0..300 { w.push(7777); } } s = v.sum(); } s";
+    cases.push((body.into(), 4951));
+    let cases: Vec<_> = (cases.iter())
+        .map(|(body, n)| (body.as_str(), *n))
+        .collect();
+    all_give(
+        "fn grow(mut v: Vec<u64>) { arena { for i in 0..100 { v.push(i); } } }\n",
+        &cases,
+    );
+}

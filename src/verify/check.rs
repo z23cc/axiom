@@ -1,3 +1,4 @@
+mod arenas;
 mod concurrency;
 mod conditions;
 mod expressions;
@@ -13,6 +14,7 @@ use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns,
 use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
 use crate::opt::generic_types::alias_cycles;
 use crate::verify::expr_ty::builtin_method_ty;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Machine-executable auto-patch emitted directly by the Tier 0 compiler alongside a diagnostic.
@@ -243,28 +245,23 @@ fn check_module_linked(m: &Module) -> CheckResult {
         }
         return res;
     }
-    let mut res = check_items(m);
+    let (mut res, has_arena) = check_items(m);
     // Whether a value is owned, or can be the key of a map, depends on its type. So a generic
     // function can break a rule that only its copies show.
-    if !m
-        .items
-        .iter()
-        .any(|it| matches!(it, Item::Fn(f) if !f.type_params.is_empty()))
+    let is_generic = |it: &Item| matches!(it, Item::Fn(f) if !f.type_params.is_empty());
+    let mut copies = Cow::Borrowed(m);
+    if m.items.iter().any(is_generic)
+        && monomorphize_generic_fns(copies.to_mut(), OnUnknownType::AssumeU64).instances > 0
     {
-        return res;
-    }
-    let mut copies = m.clone();
-    if monomorphize_generic_fns(&mut copies, OnUnknownType::AssumeU64).instances > 0 {
         let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
         let mut reported: BTreeSet<_> = res.diagnostics.iter().map(place).collect();
-        for mut d in check_items(&copies).diagnostics {
+        for mut d in check_items(&copies).0.diagnostics {
             let depends_on_type = [
                 "MVS_",
                 "DROP_",
                 "AFFINE_",
                 "LINEAR_",
                 "CONCURRENT_",
-                "ARENA_",
                 "IMMUTABLE_",
                 "UNSUPPORTED_MAP_KEY",
             ]
@@ -277,12 +274,16 @@ fn check_module_linked(m: &Module) -> CheckResult {
             }
         }
     }
+    if has_arena {
+        let has_errors = res.has_errors();
+        res.diagnostics.extend(arenas::escapes(&copies, has_errors));
+    }
     res
 }
 
-/// Checks each item as it is written. A generic function is checked for a type `T` that is not
-/// known.
-fn check_items(m: &Module) -> CheckResult {
+/// Checks each item as it is written, and says whether one has an `arena` block. A generic
+/// function is checked for a type `T` that is not known.
+fn check_items(m: &Module) -> (CheckResult, bool) {
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut tables: BTreeMap<String, TableDef> = BTreeMap::new();
     let mut typestates: BTreeMap<String, TypestateDef> = BTreeMap::new();
@@ -347,9 +348,8 @@ fn check_items(m: &Module) -> CheckResult {
         handled_effects: Vec::new(),
         active_type_params: BTreeSet::new(),
         active_type_bounds: BTreeMap::new(),
-        arena_depth: 0,
+        has_arena: false,
         loop_depth: 0,
-        arena_vars: BTreeMap::new(),
         next_binding_id: 1,
         moved_bindings: BTreeMap::new(),
         diagnostics: Vec::new(),
@@ -686,11 +686,12 @@ fn check_items(m: &Module) -> CheckResult {
         }
     }
 
-    CheckResult {
+    let res = CheckResult {
         diagnostics: checker.diagnostics,
         holes: checker.holes,
         stopped: false,
-    }
+    };
+    (res, checker.has_arena)
 }
 
 struct Checker {
@@ -707,9 +708,8 @@ struct Checker {
     handled_effects: Vec<String>,
     active_type_params: BTreeSet<String>,
     active_type_bounds: BTreeMap<String, Vec<String>>,
-    arena_depth: usize,
+    has_arena: bool,
     loop_depth: usize,
-    arena_vars: BTreeMap<String, usize>,
     next_binding_id: usize,
     moved_bindings: BTreeMap<usize, usize>,
     diagnostics: Vec<Diagnostic>,
@@ -1279,34 +1279,6 @@ impl Checker {
         }
     }
 
-    fn expr_arena_depth(&self, e: &Expr) -> usize {
-        match e.transparent() {
-            Expr::Var(n, _) => self.arena_vars.get(n).copied().unwrap_or(0),
-            Expr::FormatStr { .. } | Expr::VecLit { .. } => self.arena_depth,
-            Expr::MethodCall {
-                receiver, method, ..
-            } => {
-                let is_owned_ctor = self
-                    .impl_methods
-                    .get(&(receiver.clone(), method.clone()))
-                    .is_some_and(|mf| self.type_needs_drop(&mf.ret_ty));
-                if matches!(
-                    receiver.as_str(),
-                    "Vec" | "Map" | "StrMap" | "Tensor" | "StrBuf"
-                ) || is_owned_ctor
-                    || (receiver == "Str" && method == "concat")
-                {
-                    self.arena_depth
-                } else {
-                    self.arena_vars.get(receiver).copied().unwrap_or(0)
-                }
-            }
-            Expr::MethodCallExpr { receiver, .. } => self.expr_arena_depth(receiver),
-            Expr::Try { expr, .. } => self.expr_arena_depth(expr),
-            _ => 0,
-        }
-    }
-
     fn require_effect(&mut self, eff: &str, f: &FnDef, span: Span) {
         if !f.uses.iter().any(|u| u == eff) && !self.handled_effects.iter().any(|h| h == eff) {
             self.error(
@@ -1798,14 +1770,6 @@ impl Checker {
             }
             resolved @ TypeExpr::Typestate(_, _) => self.type_needs_drop(resolved),
             _ => false,
-        }
-    }
-
-    fn is_heap_handle_ty(&self, ty: &TypeExpr) -> bool {
-        match ty {
-            TypeExpr::Str => true,
-            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.is_heap_handle_ty(inner),
-            _ => self.is_owned_heap_handle_ty(ty),
         }
     }
 }

@@ -68,16 +68,18 @@ static AxArenaSlab* ax_arena_new_slab(size_t min_cap) {
     return s;
 }
 
-void* ax_arena_alloc_uninit(size_t bytes, size_t align) {
-    if (!tl_arena) return NULL;
+/* A container allocates in the arena that it was made in, and not in the innermost one, which can
+   end before the container does. */
+static void* ax_arena_alloc_in(AxArenaFrame* arena, size_t bytes, size_t align) {
+    if (!arena) return NULL;
     if (align < 8) align = 8;
-    AxArenaSlab* s = tl_arena->head;
+    AxArenaSlab* s = arena->head;
     size_t aligned_off = (s->off + align - 1) & ~(align - 1);
     if (aligned_off + bytes > s->cap) {
         AxArenaSlab* ns = ax_arena_new_slab(bytes + align);
         if (!ns) return NULL;
         ns->next = s;
-        tl_arena->head = ns;
+        arena->head = ns;
         s = ns;
         aligned_off = 0;
     }
@@ -87,7 +89,7 @@ void* ax_arena_alloc_uninit(size_t bytes, size_t align) {
 }
 
 void* ax_arena_alloc_aligned(size_t bytes, size_t align) {
-    void* out = ax_arena_alloc_uninit(bytes, align);
+    void* out = ax_arena_alloc_in(tl_arena, bytes, align);
     if (out) memset(out, 0, bytes);
     return out;
 }
@@ -132,6 +134,16 @@ void axiom_arena_exit(void) {
     } else {
         free(f);
     }
+}
+
+void* ax_arena_leave(void) {
+    AxArenaFrame* arena = tl_arena;
+    tl_arena = NULL;
+    return arena;
+}
+
+void ax_arena_return(void* arena) {
+    tl_arena = (AxArenaFrame*)arena;
 }
 
 uint64_t axiom_arena_freed_bytes(void) {
@@ -348,33 +360,30 @@ typedef struct {
     char* data;
     uint64_t len;
     uint64_t cap;
-    uint8_t is_arena;
+    AxArenaFrame* arena;
 } AxStrBuf;
 
 static void ax_strbuf_reserve_impl(AxStrBuf* sb, uint64_t need) {
     if (need <= sb->cap) return;
     uint64_t ncap = sb->cap < 64 ? 64 : sb->cap;
     while (ncap < need) ncap *= 2;
-    if (sb->is_arena && tl_arena != NULL) {
-        char* nd = (char*)ax_arena_alloc_uninit((size_t)ncap, 8);
-        if (!nd) return;
-        if (sb->data && sb->len > 0) memcpy(nd, sb->data, (size_t)sb->len);
-        nd[sb->len] = '\0';
-        sb->data = nd;
-        sb->cap = ncap;
+    char* nd;
+    if (sb->arena) {
+        nd = (char*)ax_arena_alloc_in(sb->arena, (size_t)ncap, 8);
+        if (nd && sb->len > 0) memcpy(nd, sb->data, (size_t)sb->len);
     } else {
-        char* nd = (char*)realloc(sb->data, (size_t)ncap);
-        if (!nd) return;
-        nd[sb->len] = '\0';
-        sb->data = nd;
-        sb->cap = ncap;
+        nd = (char*)realloc(sb->data, (size_t)ncap);
     }
+    if (!nd) return;
+    nd[sb->len] = '\0';
+    sb->data = nd;
+    sb->cap = ncap;
 }
 
 void* axiom_strbuf_new(void) {
     AxStrBuf* sb = (AxStrBuf*)ax_arena_alloc_aligned(sizeof(AxStrBuf), 8);
     if (sb) {
-        sb->is_arena = 1;
+        sb->arena = tl_arena;
         return sb;
     }
     AxStrBuf* h = (AxStrBuf*)calloc(1, sizeof(AxStrBuf));
@@ -489,7 +498,7 @@ const char* axiom_strbuf_as_str(void* sbp) {
 
 void axiom_strbuf_drop(void* sbp) {
     AxStrBuf* sb = (AxStrBuf*)sbp;
-    if (!sb || sb->is_arena) return;
+    if (!sb || sb->arena) return;
     free(sb->data);
     free(sb);
     ax_mem_track_free();
@@ -553,7 +562,7 @@ typedef struct {
     uint64_t* data;
     uint64_t len;
     uint64_t cap;
-    uint8_t is_arena;
+    AxArenaFrame* arena;
 } AxVec;
 
 static _Noreturn void ax_vec_alloc_failed(void) {
@@ -564,7 +573,7 @@ static _Noreturn void ax_vec_alloc_failed(void) {
 // Grow the data buffer only. A tail allocation can use the rest of the current
 // slab in place. Interleaved allocations and slab changes require a copy.
 static void* ax_vec_grow(void* data, uint64_t len, uint64_t cap, uint64_t new_cap,
-                         size_t elem_size, uint8_t is_arena) {
+                         size_t elem_size, AxArenaFrame* arena) {
     // Leave room for slab alignment and keep doubling representable in uint64_t.
     if (new_cap > PTRDIFF_MAX / elem_size) {
         fprintf(stderr, "[Axiom Panic] Vec capacity overflow\n");
@@ -572,16 +581,16 @@ static void* ax_vec_grow(void* data, uint64_t len, uint64_t cap, uint64_t new_ca
     }
     size_t bytes = (size_t)new_cap * elem_size;
     void* next;
-    if (is_arena) {
-        AxArenaSlab* s = tl_arena ? tl_arena->head : NULL;
+    if (arena) {
+        AxArenaSlab* s = arena->head;
         size_t old_bytes = (size_t)cap * elem_size;
-        if (data && s && old_bytes <= s->off && data == s->base + (s->off - old_bytes)
+        if (data && old_bytes <= s->off && data == s->base + (s->off - old_bytes)
             && bytes - old_bytes <= s->cap - s->off) {
             s->off += bytes - old_bytes;
             return data;
         }
         // Vec reads only initialized elements below len, never the spare capacity.
-        next = s ? ax_arena_alloc_uninit(bytes, 8) : NULL;
+        next = ax_arena_alloc_in(arena, bytes, 8);
         if (next && len) memcpy(next, data, (size_t)len * elem_size);
     } else {
         next = data ? realloc(data, bytes) : malloc(bytes);
@@ -593,7 +602,7 @@ static void* ax_vec_grow(void* data, uint64_t len, uint64_t cap, uint64_t new_ca
 void* axiom_vec_new(void) {
     AxVec* v = (AxVec*)ax_arena_alloc_aligned(sizeof(AxVec), 8);
     if (v) {
-        v->is_arena = 1;
+        v->arena = tl_arena;
         return v;
     }
     AxVec* hv = (AxVec*)calloc(1, sizeof(AxVec));
@@ -605,7 +614,7 @@ void* axiom_vec_new(void) {
 void axiom_vec_reserve(void* vp, uint64_t cap) {
     AxVec* v = (AxVec*)vp;
     if (!v || cap <= v->cap) return;
-    v->data = ax_vec_grow(v->data, v->len, v->cap, cap, sizeof(*v->data), v->is_arena);
+    v->data = ax_vec_grow(v->data, v->len, v->cap, cap, sizeof(*v->data), v->arena);
     v->cap = cap;
 }
 
@@ -617,7 +626,7 @@ void* axiom_vec_with_capacity(uint64_t cap) {
 
 void axiom_vec_drop(void* vp) {
     AxVec* v = (AxVec*)vp;
-    if (!v || v->is_arena) return;
+    if (!v || v->arena) return;
     free(v->data);
     free(v);
     ax_mem_track_free();
@@ -998,13 +1007,13 @@ typedef struct {
     uint8_t* data;
     uint64_t len;
     uint64_t cap;
-    uint8_t is_arena;
+    AxArenaFrame* arena;
 } AxVecU8;
 
 void* axiom_vec_u8_new(void) {
     AxVecU8* v = (AxVecU8*)ax_arena_alloc_aligned(sizeof(AxVecU8), 8);
     if (v) {
-        v->is_arena = 1;
+        v->arena = tl_arena;
         return v;
     }
     AxVecU8* hv = (AxVecU8*)calloc(1, sizeof(AxVecU8));
@@ -1016,7 +1025,7 @@ void* axiom_vec_u8_new(void) {
 void axiom_vec_u8_reserve(void* vp, uint64_t cap) {
     AxVecU8* v = (AxVecU8*)vp;
     if (!v || cap <= v->cap) return;
-    v->data = ax_vec_grow(v->data, v->len, v->cap, cap, sizeof(*v->data), v->is_arena);
+    v->data = ax_vec_grow(v->data, v->len, v->cap, cap, sizeof(*v->data), v->arena);
     v->cap = cap;
 }
 
@@ -1028,7 +1037,7 @@ void* axiom_vec_u8_with_capacity(uint64_t cap) {
 
 void axiom_vec_u8_drop(void* vp) {
     AxVecU8* v = (AxVecU8*)vp;
-    if (!v || v->is_arena) return;
+    if (!v || v->arena) return;
     free(v->data);
     free(v);
     ax_mem_track_free();
@@ -1102,13 +1111,13 @@ typedef struct {
     float* data;
     uint64_t len;
     uint64_t cap;
-    uint8_t is_arena;
+    AxArenaFrame* arena;
 } AxVecF32;
 
 void* axiom_vec_f32_new(void) {
     AxVecF32* v = (AxVecF32*)ax_arena_alloc_aligned(sizeof(AxVecF32), 8);
     if (v) {
-        v->is_arena = 1;
+        v->arena = tl_arena;
         return v;
     }
     AxVecF32* hv = (AxVecF32*)calloc(1, sizeof(AxVecF32));
@@ -1120,7 +1129,7 @@ void* axiom_vec_f32_new(void) {
 void axiom_vec_f32_reserve(void* vp, uint64_t cap) {
     AxVecF32* v = (AxVecF32*)vp;
     if (!v || cap <= v->cap) return;
-    v->data = ax_vec_grow(v->data, v->len, v->cap, cap, sizeof(*v->data), v->is_arena);
+    v->data = ax_vec_grow(v->data, v->len, v->cap, cap, sizeof(*v->data), v->arena);
     v->cap = cap;
 }
 
@@ -1132,7 +1141,7 @@ void* axiom_vec_f32_with_capacity(uint64_t cap) {
 
 void axiom_vec_f32_drop(void* vp) {
     AxVecF32* v = (AxVecF32*)vp;
-    if (!v || v->is_arena) return;
+    if (!v || v->arena) return;
     free(v->data);
     free(v);
     ax_mem_track_free();
@@ -1284,7 +1293,7 @@ typedef struct {
     uint64_t len;
     uint64_t growth_left;
     uint64_t cap;
-    uint8_t is_arena;
+    AxArenaFrame* arena;
 } AxMap;
 
 static inline void ax_map_set_ctrl(AxMap* m, uint64_t idx, uint8_t tag) {
@@ -1298,16 +1307,16 @@ static void ax_map_alloc_table(AxMap* m, uint64_t new_cap) {
     size_t ent_bytes = (size_t)new_cap * sizeof(AxMapEntry);
     uint8_t* nc = NULL;
     AxMapEntry* ne = NULL;
-    if (m->is_arena && tl_arena != NULL) {
+    if (m->arena) {
         // Control bytes are filled below. Only occupied slots have initialized payloads.
-        nc = (uint8_t*)ax_arena_alloc_uninit(ctrl_bytes, 16);
-        ne = (AxMapEntry*)ax_arena_alloc_uninit(ent_bytes, 16);
+        nc = (uint8_t*)ax_arena_alloc_in(m->arena, ctrl_bytes, 16);
+        ne = (AxMapEntry*)ax_arena_alloc_in(m->arena, ent_bytes, 16);
     } else {
         nc = (uint8_t*)malloc(ctrl_bytes);
         ne = (AxMapEntry*)malloc(ent_bytes);
     }
     if (!nc || !ne) {
-        if (!m->is_arena) { free(nc); free(ne); }
+        if (!m->arena) { free(nc); free(ne); }
         ax_map_alloc_failed();
     }
     memset(nc, AX_CTRL_EMPTY, ctrl_bytes);
@@ -1339,7 +1348,7 @@ static void ax_map_alloc_table(AxMap* m, uint64_t new_cap) {
                 }
             }
         }
-        if (!m->is_arena) {
+        if (!m->arena) {
             free(old_ctrl);
             free(old_entries);
         }
@@ -1349,7 +1358,7 @@ static void ax_map_alloc_table(AxMap* m, uint64_t new_cap) {
 void* axiom_map_with_capacity(uint64_t cap_elems) {
     AxMap* m = (AxMap*)ax_arena_alloc_aligned(sizeof(AxMap), 8);
     if (m) {
-        m->is_arena = 1;
+        m->arena = tl_arena;
     } else {
         m = (AxMap*)calloc(1, sizeof(AxMap));
         if (!m) ax_map_alloc_failed();
@@ -1376,7 +1385,7 @@ void axiom_map_reserve(void* mp, uint64_t cap_elems) {
 void axiom_map_drop(void* mp) {
     AxMap* m = (AxMap*)mp;
     if (!m) return;
-    if (m->is_arena) return;
+    if (m->arena) return;
     free(m->ctrl);
     free(m->entries);
     free(m);
@@ -2271,7 +2280,7 @@ typedef struct {
     uint64_t len;
     uint64_t growth_left;
     uint64_t cap;
-    uint8_t is_arena;
+    AxArenaFrame* arena;
 } AxStrMap;
 
 static uint64_t ax_fnv1a_str(const char* s) {
@@ -2303,18 +2312,18 @@ static void ax_smap_alloc_table(AxStrMap* m, uint64_t new_cap) {
     uint8_t* nc = NULL;
     char** nk = NULL;
     uint64_t* nv = NULL;
-    if (m->is_arena && tl_arena != NULL) {
+    if (m->arena) {
         // Control bytes are filled below. Only occupied slots have initialized payloads.
-        nc = (uint8_t*)ax_arena_alloc_uninit(ctrl_bytes, 16);
-        nk = (char**)ax_arena_alloc_uninit((size_t)new_cap * sizeof(char*), 16);
-        nv = (uint64_t*)ax_arena_alloc_uninit((size_t)new_cap * sizeof(uint64_t), 16);
+        nc = (uint8_t*)ax_arena_alloc_in(m->arena, ctrl_bytes, 16);
+        nk = (char**)ax_arena_alloc_in(m->arena, (size_t)new_cap * sizeof(char*), 16);
+        nv = (uint64_t*)ax_arena_alloc_in(m->arena, (size_t)new_cap * sizeof(uint64_t), 16);
     } else {
         nc = (uint8_t*)malloc(ctrl_bytes);
         nk = (char**)malloc((size_t)new_cap * sizeof(char*));
         nv = (uint64_t*)malloc((size_t)new_cap * sizeof(uint64_t));
     }
     if (!nc || !nk || !nv) {
-        if (!m->is_arena) { free(nc); free(nk); free(nv); }
+        if (!m->arena) { free(nc); free(nk); free(nv); }
         ax_map_alloc_failed();
     }
     memset(nc, AX_CTRL_EMPTY, ctrl_bytes);
@@ -2348,7 +2357,7 @@ static void ax_smap_alloc_table(AxStrMap* m, uint64_t new_cap) {
                 }
             }
         }
-        if (!m->is_arena) {
+        if (!m->arena) {
             free(oc); free(ok); free(ov);
         }
     }
@@ -2357,7 +2366,7 @@ static void ax_smap_alloc_table(AxStrMap* m, uint64_t new_cap) {
 void* axiom_smap_with_capacity(uint64_t cap_elems) {
     AxStrMap* m = (AxStrMap*)ax_arena_alloc_aligned(sizeof(AxStrMap), 8);
     if (m) {
-        m->is_arena = 1;
+        m->arena = tl_arena;
     } else {
         m = (AxStrMap*)calloc(1, sizeof(AxStrMap));
         if (!m) ax_map_alloc_failed();
@@ -2384,7 +2393,7 @@ void axiom_smap_reserve(void* mp, uint64_t cap_elems) {
 void axiom_smap_drop(void* mp) {
     AxStrMap* m = (AxStrMap*)mp;
     if (!m) return;
-    if (m->is_arena) return;
+    if (m->arena) return;
     for (uint64_t i = 0; i < m->cap; i++) {
         if ((m->ctrl[i] & 0x80u) == 0) free(m->keys[i]);
     }
@@ -2435,7 +2444,7 @@ void axiom_smap_set(void* mp, const char* key, uint64_t val) {
                 m->growth_left--;
             }
             size_t kn = strlen(key) + 1;
-            char* kp = m->is_arena ? (char*)ax_arena_alloc_uninit(kn, 1) : (char*)malloc(kn);
+            char* kp = (char*)(m->arena ? ax_arena_alloc_in(m->arena, kn, 1) : malloc(kn));
             if (!kp) ax_map_alloc_failed();
             memcpy(kp, key, kn);
             m->keys[dst] = kp;
@@ -2536,7 +2545,7 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
         while (match) {
             uint64_t idx = (pos + (uint64_t)ax_swiss_first(match)) & mask;
             if (strcmp(m->keys[idx], key) == 0) {
-                if (!m->is_arena) free(m->keys[idx]);
+                if (!m->arena) free(m->keys[idx]);
                 m->keys[idx] = NULL;
                 m->vals[idx] = 0;
                 ax_smap_set_ctrl(m, idx, AX_CTRL_DELETED);
@@ -2553,7 +2562,7 @@ uint64_t axiom_smap_remove(void* mp, const char* key) {
 void axiom_smap_clear(void* mp) {
     AxStrMap* m = (AxStrMap*)mp;
     if (!m || m->cap == 0) return;
-    if (!m->is_arena) {
+    if (!m->arena) {
         for (uint64_t i = 0; i < m->cap; i++) {
             if ((m->ctrl[i] & 0x80u) == 0) free(m->keys[i]);
         }

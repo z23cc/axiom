@@ -60,6 +60,10 @@ typedef struct {
 } AxMemScope;
 
 void* ax_arena_alloc_aligned(size_t bytes, size_t align);
+// What is allocated between these two is on the heap. The arena of a call can end before an object
+// that keeps the memory.
+void* ax_arena_leave(void);
+void ax_arena_return(void* arena);
 // Room for a string of `len` characters: the terminator is added here, never by the caller.
 char* ax_alloc_str_buf(size_t len);
 char* ax_strdup(const char* s);

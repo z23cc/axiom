@@ -481,8 +481,10 @@ void axiom_gguf_add_tensor(void* gp, const char* name, void* tp) {
     AxGguf* g = (AxGguf*)gp;
     AxTensor* t = (AxTensor*)tp;
     if (!g || !name || !t || g->count >= 64) return;
-    g->names[g->count] = ax_strdup(name);
+    void* arena = ax_arena_leave();
     g->tensors[g->count] = ax_tensor_clone(t);
+    ax_arena_return(arena);
+    g->names[g->count] = ax_strdup(name);
     g->is_q4[g->count] = 0;
     g->owns_tensor[g->count] = 1;
     g->count++;
@@ -492,7 +494,9 @@ void axiom_gguf_add_q4_tensor(void* gp, const char* name, void* tp) {
     AxGguf* g = (AxGguf*)gp;
     AxTensor* t = (AxTensor*)tp;
     if (!g || !name || !t || g->count >= 64) return;
+    void* arena = ax_arena_leave();
     AxTensor* qt = t->q4_data ? ax_tensor_clone(t) : (AxTensor*)axiom_tensor_quantize_q4(t);
+    ax_arena_return(arena);
     g->names[g->count] = ax_strdup(name);
     g->tensors[g->count] = qt;
     g->is_q4[g->count] = 1;

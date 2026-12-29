@@ -327,7 +327,7 @@ impl LlvmCodegen<'_> {
         out
     }
 
-    /// Inline `AxVec { uint64_t* data; uint64_t len; uint64_t cap; uint8_t is_arena; }`
+    /// Inline `AxVec { uint64_t* data; uint64_t len; uint64_t cap; AxArenaFrame* arena; }`
     /// memory operations directly into LLVM IR with `!tbaa !9` (header) vs `!tbaa !10` (elements)
     /// so LLVM proves `data[i]` never aliases `AxVec` header fields, hoists `data`/`len` out of
     /// loops, and vectorizes `Vec` fills & reductions into NEON/SSE2!

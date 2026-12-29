@@ -69,10 +69,6 @@ impl Checker {
                     );
                 }
                 let linear = self.is_linear_type(&final_ty);
-                if self.arena_depth > 0 && self.is_heap_handle_ty(&final_ty) {
-                    let src_depth = self.expr_arena_depth(value).max(self.arena_depth);
-                    self.arena_vars.insert(name.clone(), src_depth);
-                }
                 let owned = !(self.is_owned_heap_handle_ty(&final_ty)
                     && self.expr_may_borrow_handle(value, env));
                 let vi = self.new_var(final_ty, *mutable, linear, owned);
@@ -262,25 +258,6 @@ impl Checker {
                     }
                 };
                 let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
-                if self.arena_depth > 0 && self.is_heap_handle_ty(&vty) {
-                    if let LValue::Var(tname, _) = target {
-                        let t_depth = self.arena_vars.get(tname).copied().unwrap_or(0);
-                        let v_depth = self.expr_arena_depth(value);
-                        if v_depth > t_depth {
-                            self.error(
-                                "ARENA_ESCAPE_VIOLATION",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot assign arena-scoped value ({}) to outer variable '{}' (compile-time escape rejected!)",
-                                    vty.display(),
-                                    tname
-                                ),
-                                vec!["extract scalar values before exiting `arena { ... }` or allocate outside the arena".into()],
-                            );
-                        }
-                    }
-                }
                 if vty.is_tainted() && !target_ty.is_tainted() {
                     self.error(
                         "INFO_FLOW_TAINTED_SINK",
@@ -359,22 +336,6 @@ impl Checker {
                             ),
                             vec![],
                         );
-                    }
-                }
-                if self.arena_depth > 0 && self.is_heap_handle_ty(&rty) {
-                    if let Some(v) = value {
-                        if self.expr_arena_depth(v) > 0 {
-                            self.error(
-                                "ARENA_ESCAPE_VIOLATION",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot return arena-scoped value ({}) out of `arena {{ ... }}` (prevents dangling pointer!)",
-                                    rty.display()
-                                ),
-                                vec!["return a scalar/copy value or allocate outside the arena block".into()],
-                            );
-                        }
                     }
                 }
                 if !self.type_assignable(&rty, &f.ret_ty) {
@@ -725,12 +686,9 @@ impl Checker {
                 }
             }
             Stmt::Arena { body, .. } => {
-                let saved_vars = self.arena_vars.clone();
-                self.arena_depth += 1;
+                self.has_arena = true;
                 let mut arena_env = env.clone();
                 self.check_block(body, f, active_tier, &mut arena_env, None);
-                self.arena_depth -= 1;
-                self.arena_vars = saved_vars;
                 self.sync_env_moved(env);
             }
             Stmt::Break(span) => {

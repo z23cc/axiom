@@ -329,6 +329,48 @@ impl DeclaredTypes {
         self.resolve(ty) == &TypeExpr::I64
     }
 
+    /// Whether `is` holds for `ty`, or for the type of a value that a struct or an enum of this
+    /// type has in itself.
+    pub(super) fn has_part(&self, ty: &TypeExpr, is: &dyn Fn(&TypeExpr) -> bool) -> bool {
+        self.find_part(ty, is, &mut BTreeSet::new())
+    }
+
+    fn find_part(
+        &self,
+        ty: &TypeExpr,
+        is: &dyn Fn(&TypeExpr) -> bool,
+        seen: &mut BTreeSet<String>,
+    ) -> bool {
+        let ty = self.resolve(ty);
+        if is(ty) {
+            return true;
+        }
+        let name = match ty {
+            TypeExpr::Union(types) => return types.iter().any(|ty| self.find_part(ty, is, seen)),
+            TypeExpr::Named(name) => name.clone(),
+            // `Payment<Pending>`, or `Box<Point>`, which parses like it.
+            TypeExpr::Typestate(name, _) if instance(&self.variants, name).is_some() => {
+                name.clone()
+            }
+            TypeExpr::Typestate(name, arg) => format!("{name}<{arg}>"),
+            _ => return false,
+        };
+        if !seen.insert(name.clone()) {
+            return false;
+        }
+        let mut in_fields = |fields: &[FieldDef], subst: &Subst| {
+            let mut types = fields.iter().map(|f| subst_type_expr(&f.ty, subst));
+            types.any(|ty| self.find_part(&ty, is, seen))
+        };
+        if let Some((fields, subst)) = instance(&self.fields, &name) {
+            return in_fields(fields, &subst);
+        }
+        instance(&self.variants, &name).is_some_and(|(variants, subst)| {
+            let mut fields = variants.iter().map(|v| &v.fields);
+            fields.any(|fields| in_fields(fields, &subst))
+        })
+    }
+
     pub(crate) fn classify_try_ty(&self, ty: &TypeExpr) -> Option<TryKind> {
         let by_name = |name: &str| {
             let (variants, subst) = instance(&self.variants, name)?;
@@ -521,6 +563,19 @@ impl DeclaredTypes {
         outer: &dyn Fn(&str) -> VarTy,
     ) -> Option<(&'p str, Option<TypeExpr>)> {
         self.typer(outer).bound(pattern, scrutinee)
+    }
+
+    /// All names that `pattern` binds in a `match` on `scrutinee`, and their types.
+    pub(super) fn pattern_vars<'p>(
+        &self,
+        pattern: &'p Pattern,
+        scrutinee: &'p Expr,
+        outer: &dyn Fn(&str) -> VarTy,
+    ) -> Vec<(&'p str, Option<TypeExpr>)> {
+        let mut typer = self.typer(outer);
+        let ty = typer.expr(scrutinee);
+        typer.push_pattern_bindings(pattern, ty, scrutinee);
+        typer.locals
     }
 
     /// The type of an `if` or `match` with these branches, which leaves out the ones that never
@@ -936,6 +991,11 @@ impl<'e> Typer<'_, 'e> {
                         .as_ref()
                         .and_then(|t| self.types.member(t, &format!("_{i}")));
                     self.push_pattern_bindings(sub, elem_ty, scrutinee);
+                }
+            }
+            Pattern::Or(pats) => {
+                for sub in pats {
+                    self.push_pattern_bindings(sub, pat_ty.clone(), scrutinee);
                 }
             }
             Pattern::Bind(name) => self.locals.push((name, pat_ty)),
