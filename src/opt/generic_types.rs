@@ -60,7 +60,7 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
         aliases: Aliases::of(m),
         gen_structs,
         gen_enums,
-        gen_impls: copied_impls(m).into_iter().cloned().collect(),
+        gen_impls: generic_impls(m).cloned().collect(),
         instantiated_names: BTreeSet::new(),
         new_items: Vec::new(),
     };
@@ -102,18 +102,12 @@ pub fn monomorphize_generic_types(m: &mut Module) -> usize {
     created
 }
 
-/// The generic impls that the copies of their types get: for each type and trait, the first one.
-pub(super) fn copied_impls(m: &Module) -> Vec<&ImplDef> {
-    let mut seen = BTreeSet::new();
-    let copied = m.items.iter().filter_map(|item| match item {
-        Item::Impl(im) if !im.type_params.is_empty() => {
-            let (base, args) = parse_generic_inst_str(&im.target_ty)?;
-            seen.insert((&im.trait_name, base, args.len()))
-                .then_some(im)
-        }
+/// The generic impls. The copies of their types get a copy of each.
+pub(super) fn generic_impls(m: &Module) -> impl Iterator<Item = &ImplDef> {
+    m.items.iter().filter_map(|item| match item {
+        Item::Impl(im) if !im.type_params.is_empty() => Some(im),
         _ => None,
-    });
-    copied.collect()
+    })
 }
 
 struct GenericMonoCtx {

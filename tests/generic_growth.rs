@@ -138,32 +138,38 @@ fn finite_generic_types_are_checked_and_specialized() {
 }
 
 #[test]
-fn growth_checks_follow_only_the_impls_that_are_copied() {
+fn growth_checks_follow_the_last_place_of_a_type_parameter() {
     use axiom::runtime::{Interpreter, Value};
 
     within_minute(|| {
-        for source in [
-            "module m
+        let source = "module m
              struct Duo<A, B> { x: A, y: B }
              impl<T> Duo<T, T> {
                  fn f(self) -> u64 { let z: Vec<Duo<Vec<T>, u64>> = Vec.new(); 1 }
              }
-             fn main() -> u64 { let d = Duo<u64,u64>{x: 1, y: 2}; d.f() }",
-            "module m
-             trait Tr { fn m(self) -> u64; }
-             struct Box<T> { v: T }
-             impl<T> Tr for Box<T> { fn m(self) -> u64 { 1 } }
-             impl<T> Tr for Box<Vec<T>> {
-                 fn m(self) -> u64 { let x: Vec<Box<Vec<Vec<T>>>> = Vec.new(); 2 }
+             fn main() -> u64 { let d = Duo<u64,u64>{x: 1, y: 2}; d.f() }";
+        let m = parse_module(source).unwrap();
+        let check = check_module(&m);
+        assert!(!check.has_errors(), "{source}\n{check:?}");
+        let result = Interpreter::new(&m, 0).call_fn("main", &mut []).unwrap();
+        assert_eq!(result, Value::U64(1), "{source}");
+    });
+}
+
+#[test]
+fn growth_checks_follow_every_impl_of_a_type() {
+    within_minute(|| {
+        let source = program(
+            "struct Box<T> { v: T }
+             impl<T> Box<T> { fn a(self) -> u64 { 1 } }
+             impl<T> Box<T> {
+                 fn b(self) -> u64 { let x: Vec<Box<Vec<T>>> = Vec.new(); 2 }
              }
-             fn main() -> u64 { let b = Box<u64>{v: 3}; b.m() }",
-        ] {
-            let m = parse_module(source).unwrap();
-            let check = check_module(&m);
-            assert!(!check.has_errors(), "{source}\n{check:?}");
-            let result = Interpreter::new(&m, 0).call_fn("main", &mut []).unwrap();
-            assert_eq!(result, Value::U64(1), "{source}");
-        }
+             fn f(b: Box<u64>) -> u64 { b.a() }",
+        );
+        let check = check_module(&parse_module(&source).unwrap());
+        let codes: Vec<_> = check.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, ["ENDLESS_GENERIC_TYPE"], "{check:?}");
     });
 }
 

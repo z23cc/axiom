@@ -7,7 +7,7 @@
 
 use crate::ast::*;
 use crate::opt::generic_types::{
-    copied_impls, map_fn_types, parse_generic_inst_str, subst_type_expr, Brackets,
+    generic_impls, map_fn_types, parse_generic_inst_str, subst_type_expr, Brackets,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -192,7 +192,7 @@ impl<'m> Mentions<'m> {
                 _ => {}
             }
         }
-        for im in copied_impls(m) {
+        for im in generic_impls(m) {
             mentions.record_impl(im);
         }
         mentions

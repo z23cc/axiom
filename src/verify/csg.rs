@@ -186,7 +186,12 @@ impl SemanticGraph {
                         collect_block_deps(&mf.body, &all_names, &mut deps);
                     }
                     let key = format!("impl::{}", im.target_ty);
-                    let canon = fmt::format_item(item);
+                    let mut canon = fmt::format_item(item);
+                    // The impls of a type are one symbol.
+                    if let Some((_, _, others, other_deps)) = raw_nodes.remove(&key) {
+                        canon = format!("{others}\n\n{canon}");
+                        deps.extend(other_deps);
+                    }
                     raw_nodes.insert(key, ("impl".into(), canon.clone(), canon, deps));
                 }
             }

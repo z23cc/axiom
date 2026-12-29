@@ -1,5 +1,6 @@
 mod concurrency;
 mod expressions;
+mod impls;
 mod statements;
 
 use crate::ast::*;
@@ -73,7 +74,9 @@ struct VarInfo {
 pub fn check_module(m: &Module) -> CheckResult {
     let mut linked = m.clone();
     crate::stdlib::link_referenced_stdlib(&mut linked);
-    check_module_linked(&linked)
+    let mut res = check_module_linked(&linked);
+    res.diagnostics.extend(impls::duplicate_impls(m));
+    res
 }
 
 fn endless_generic_type(growth: &EndlessGrowth) -> Diagnostic {
@@ -284,7 +287,6 @@ fn check_items(m: &Module) -> CheckResult {
         }
     }
 
-    let mut drop_targets = BTreeSet::new();
     let mut checker = Checker {
         structs,
         tables,
@@ -407,10 +409,7 @@ fn check_items(m: &Module) -> CheckResult {
                         if method.name == "drop" && method.ret_ty == TypeExpr::Unit &&
                         matches!(method.params.as_slice(), [p] if p.name == "self" &&
                           p.mode == ParamMode::Read && p.ty == TypeExpr::Named(im.target_ty.clone())));
-                    if !valid
-                        || !checker.structs.contains_key(&im.target_ty)
-                        || !drop_targets.insert(im.target_ty.clone())
-                    {
+                    if !valid || !checker.structs.contains_key(&im.target_ty) {
                         checker.error(
                             "INVALID_DROP_IMPL",
                             &im.target_ty,

@@ -105,8 +105,9 @@ pub fn merge_namespaced_modules(
         let local_map = per_mod_local_map.get(mname).cloned().unwrap_or_default();
         rewrite_module_items(&mut cloned.items, &local_map, &global_qual_map);
         for it in cloned.items {
-            let iname = crate::frontend::workspace::item_name(&it);
-            if seen_names.insert(iname) {
+            // A type can have any number of impls.
+            let is_impl = matches!(it, Item::Impl(_));
+            if is_impl || seen_names.insert(crate::frontend::workspace::item_name(&it)) {
                 items.push(it);
             }
         }
