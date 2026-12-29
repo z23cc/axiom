@@ -96,6 +96,8 @@ extern "C" {
     pub fn axiom_ws_pool_workers() -> u64;
     pub fn axiom_ws_pool_executed() -> u64;
     pub fn axiom_ws_pool_steals() -> u64;
+    pub(crate) fn axiom_thread_work_get(work: *mut *mut c_void);
+    pub(crate) fn axiom_thread_work_set(work: *const *mut c_void);
     pub fn axiom_net_http_serve_bg(port: u64, body: *const i8) -> u64;
     pub fn axiom_net_http_get(host: *const i8, port: u64, path: *const i8) -> *const i8;
     pub fn axiom_net_http_post(
@@ -135,6 +137,8 @@ extern "C" {
     // Zero-Leak Deterministic MVS Memory Telemetry & Destructors (v2.0)
     pub fn axiom_mem_live_allocs() -> u64;
     pub fn axiom_mem_freed_allocs() -> u64;
+    pub(crate) fn ax_mem_track_alloc();
+    pub(crate) fn ax_mem_track_free();
     pub fn axiom_vec_drop(v: *mut c_void);
     pub fn axiom_map_drop(m: *mut c_void);
     pub fn axiom_smap_drop(m: *mut c_void);

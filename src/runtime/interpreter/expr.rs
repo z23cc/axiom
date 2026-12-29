@@ -312,24 +312,12 @@ impl<'a> Interpreter<'a> {
                     Ok(val)
                 }
                 Value::MapHandle(mid) => {
-                    let k = kv.as_i128().unwrap_or(0) as u64;
+                    let k = MapKey::new(kv)?;
                     let m =
                         self.world.maps.get(mid).ok_or_else(|| {
                             RuntimeFault::RuntimeError("invalid Map handle".into())
                         })?;
                     Ok(self.world.element(Container::Map(mid), m.get(&k).cloned()))
-                }
-                Value::StrMapHandle(mid) => {
-                    let k = match kv {
-                        Value::Str(s) => s,
-                        o => o.display(),
-                    };
-                    let m = self.world.smaps.get(mid).ok_or_else(|| {
-                        RuntimeFault::RuntimeError("invalid Map<str,V> handle".into())
-                    })?;
-                    Ok(self
-                        .world
-                        .element(Container::StrMap(mid), m.get(&k).cloned()))
                 }
                 other => Err(RuntimeFault::RuntimeError(format!(
                     "cannot index {}",
@@ -454,7 +442,7 @@ impl<'a> Interpreter<'a> {
         for el in elems {
             vals.push(self.eval_expr(el, env, old_env, old_tables)?);
         }
-        match vals.first() {
+        let vec = match vals.first() {
             Some(Value::F64(_)) => {
                 let id = self.world.vec_f64s.len();
                 self.world.vec_f64s.push(
@@ -462,7 +450,7 @@ impl<'a> Interpreter<'a> {
                         .map(|v| v.as_f64().unwrap_or(0.0))
                         .collect(),
                 );
-                Ok(Value::VecF64Handle(id))
+                Value::VecF64Handle(id)
             }
             Some(Value::Str(_)) => {
                 let id = self.world.vec_strs.len();
@@ -474,12 +462,12 @@ impl<'a> Interpreter<'a> {
                         })
                         .collect(),
                 );
-                Ok(Value::VecStrHandle(id))
+                Value::VecStrHandle(id)
             }
             Some(Value::Struct(_, _)) | Some(Value::Variant(_, _, _)) => {
                 let id = self.world.vec_structs.len();
                 self.world.vec_structs.push(vals);
-                Ok(Value::VecStructHandle(id))
+                Value::VecStructHandle(id)
             }
             _ => {
                 let id = self.world.vecs.len();
@@ -488,9 +476,10 @@ impl<'a> Interpreter<'a> {
                         .map(|v| v.as_i128().unwrap_or(0) as u64)
                         .collect(),
                 );
-                Ok(Value::VecHandle(id))
+                Value::VecHandle(id)
             }
-        }
+        };
+        Ok(self.world.own(vec))
     }
 
     #[inline(never)]
@@ -614,9 +603,6 @@ impl<'a> Interpreter<'a> {
         old_env: Option<&BTreeMap<String, Value>>,
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
-        if (callee == "secret" || callee == "taint") && args.len() == 1 {
-            return self.eval_expr(&args[0].expr, env, old_env, old_tables);
-        }
         if let Some(Value::ClosureVal(cparams, cbody, captured)) = env.get(callee).cloned() {
             let mut eval_args = Vec::with_capacity(args.len());
             for a in args {
@@ -668,7 +654,7 @@ impl<'a> Interpreter<'a> {
             if let Some(res) = crate::stdlib::call_extern_runtime(
                 callee,
                 &evaluated,
-                self.module,
+                self.module.module(),
                 &mut self.world,
                 &mut self.resources,
             ) {

@@ -363,7 +363,7 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
         | Expr::Hole { .. }
         | Expr::Closure { .. } => false,
         Expr::StructLit { name, fields, .. } => {
-            ip.custom_kind(name).is_some_and(|k| ip.owns(k))
+            ip.custom_kind(name).is_some()
                 || fields
                     .iter()
                     .any(|(_, v)| expr_may_produce_owned_temp(v, ip))
@@ -372,13 +372,13 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
             .iter()
             .any(|(_, v)| expr_may_produce_owned_temp(v, ip)),
         Expr::Call { callee, args, .. } => {
-            if (!ip.interpreter
-                && (callee.starts_with("__ax_vec_map_") || callee.starts_with("__ax_vec_filter_")))
+            if callee.starts_with("__ax_vec_map_")
+                || callee.starts_with("__ax_vec_filter_")
                 || ip
                     .fn_ret_types
                     .get(callee)
                     .and_then(|rt| ip.kind_from_type(rt))
-                    .is_some_and(|k| ip.owns(k))
+                    .is_some()
             {
                 return true;
             }
@@ -391,9 +391,10 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
             args,
             ..
         } => {
-            let owned_ret = ip.impl_method_ret_types.iter().any(|((_, m), rt)| {
-                m == method && ip.kind_from_type(rt).is_some_and(|k| ip.owns(k))
-            });
+            let owned_ret = ip
+                .impl_method_ret_types
+                .iter()
+                .any(|((_, m), rt)| m == method && ip.kind_from_type(rt).is_some());
             owned_ret
                 || expr_may_produce_owned_temp(receiver, ip)
                 || args
@@ -406,47 +407,47 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
             args,
             ..
         } => {
-            let static_owned = !ip.interpreter
-                && ((matches!(method.as_str(), "new" | "with_capacity")
-                    && (matches!(receiver.as_str(), "Vec" | "Map" | "StrMap" | "Channel")
-                        || receiver.starts_with("Vec<")
-                        || receiver.starts_with("Map<")
-                        || receiver.starts_with("Channel<")))
-                    || matches!(
-                        (receiver.as_str(), method.as_str()),
-                        (
-                            "Vec",
-                            "new_f64"
-                                | "new_str"
-                                | "new_u8"
-                                | "new_f32"
-                                | "with_capacity_f64"
-                                | "with_capacity_str"
-                                | "with_capacity_u8"
-                                | "with_capacity_f32"
-                        ) | ("Map", "new_str")
-                            | ("Tensor", "zeros" | "fill" | "arange" | "load_gguf")
-                    )
-                    || matches!(
-                        method.as_str(),
-                        "add"
-                            | "matmul"
-                            | "gelu"
-                            | "softmax"
-                            | "rmsnorm"
-                            | "backward_mse"
-                            | "linear_backward_w"
-                            | "quantize_q4"
-                            | "matmul_q4"
-                            | "transpose"
-                            | "silu"
-                            | "rope"
-                    ));
+            let static_owned = (matches!(method.as_str(), "new" | "with_capacity")
+                && (matches!(receiver.as_str(), "Vec" | "Map" | "StrMap" | "Channel")
+                    || receiver.starts_with("Vec<")
+                    || receiver.starts_with("Map<")
+                    || receiver.starts_with("Channel<")))
+                || matches!(
+                    (receiver.as_str(), method.as_str()),
+                    (
+                        "Vec",
+                        "new_f64"
+                            | "new_str"
+                            | "new_u8"
+                            | "new_f32"
+                            | "with_capacity_f64"
+                            | "with_capacity_str"
+                            | "with_capacity_u8"
+                            | "with_capacity_f32"
+                    ) | ("Map", "new_str")
+                        | ("Tensor", "zeros" | "fill" | "arange" | "load_gguf")
+                )
+                || matches!(
+                    method.as_str(),
+                    "add"
+                        | "matmul"
+                        | "gelu"
+                        | "softmax"
+                        | "rmsnorm"
+                        | "backward_mse"
+                        | "linear_backward_w"
+                        | "quantize_q4"
+                        | "matmul_q4"
+                        | "transpose"
+                        | "silu"
+                        | "rope"
+                );
             if static_owned
                 || method == "recv"
-                || ip.impl_method_ret_types.iter().any(|((_, m), rt)| {
-                    m == method && ip.kind_from_type(rt).is_some_and(|k| ip.owns(k))
-                })
+                || ip
+                    .impl_method_ret_types
+                    .iter()
+                    .any(|((_, m), rt)| m == method && ip.kind_from_type(rt).is_some())
             {
                 return true;
             }

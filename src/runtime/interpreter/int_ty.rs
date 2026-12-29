@@ -7,17 +7,9 @@
 
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
-use crate::verify::expr_ty::VarTy;
+use crate::verify::expr_ty::{vec_elem_ty, VarTy};
 
 type Env = BTreeMap<String, Value>;
-
-/// Containers hold untyped handles; the ones declared with `i64` elements are recorded here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Container {
-    Map(usize),
-    StrMap(usize),
-    Chan(usize),
-}
 
 impl VirtualWorld {
     /// An element read from `container`, or the zero that a missing one reads as.
@@ -38,23 +30,23 @@ impl VirtualWorld {
                 self.i64_containers.insert(to);
             }
         }
-        match (old, new) {
-            (Some(Value::I64(_)), Value::U64(n)) => Value::I64(n as i64),
-            (_, new) => new,
+        let vec_ty = match old {
+            Some(Value::VecF64Handle(_)) => Some("Vec<f64>"),
+            Some(Value::VecStrHandle(_)) => Some("Vec<str>"),
+            Some(Value::VecU8Handle(_)) => Some("Vec<u8>"),
+            Some(Value::VecF32Handle(_)) => Some("Vec<f32>"),
+            Some(Value::VecStructHandle(_)) => Some("Vec<_>"),
+            _ => None,
+        };
+        match (old, new, vec_ty) {
+            (Some(Value::I64(_)), Value::U64(n), _) => Value::I64(n as i64),
+            (_, new, Some(ty)) if self.is_untyped_vec(&new, ty) => self.retype_vec(&new, ty),
+            (_, new, _) => new,
         }
     }
 }
 
 impl Value {
-    fn container(&self) -> Option<Container> {
-        match self {
-            Value::MapHandle(id) => Some(Container::Map(*id)),
-            Value::StrMapHandle(id) => Some(Container::StrMap(*id)),
-            Value::ChanHandle(id) => Some(Container::Chan(*id)),
-            _ => None,
-        }
-    }
-
     /// Applies a two's-complement update to an integer, keeping its type. Returns the new bits.
     pub(super) fn update_bits(&mut self, f: impl FnOnce(u64) -> u64) -> u64 {
         match self {
@@ -132,6 +124,15 @@ impl Interpreter<'_> {
         match (v, self.types.resolve(ty)) {
             (Value::U64(n), TypeExpr::I64) => Value::I64(n as i64),
             (Value::I64(n), TypeExpr::U64) => Value::U64(n as u64),
+            (v, TypeExpr::Named(name))
+                if self.world.is_untyped_vec(&v, name)
+                    && (name == "Vec<u8>"
+                        || vec_elem_ty(name)
+                            .is_some_and(|elem| *self.types.resolve(&elem) != TypeExpr::U64)) =>
+            {
+                let name = name.clone();
+                self.world.retype_vec(&v, &name)
+            }
             (v, TypeExpr::Named(name)) => {
                 if let Some(container) = v.container() {
                     if element_ty(name).is_some_and(|t| self.types.is_i64(&t)) {
@@ -212,7 +213,6 @@ impl Interpreter<'_> {
             Value::VecU8Handle(_) => named("Vec<u8>"),
             Value::VecF32Handle(_) => named("Vec<f32>"),
             Value::MapHandle(id) => named(&format!("Map<u64,{}>", int(Container::Map(*id)))),
-            Value::StrMapHandle(id) => named(&format!("Map<str,{}>", int(Container::StrMap(*id)))),
             Value::ChanHandle(id) => named(&format!("Channel<{}>", int(Container::Chan(*id)))),
             Value::TensorPtr(_) => named("Tensor"),
             Value::VecStructHandle(_) | Value::FnRef(_) | Value::Ptr(_) | Value::ClosureVal(..) => {

@@ -1,0 +1,150 @@
+use super::*;
+use crate::opt::generic_types::unlabelled;
+
+/// What an operation does with a key.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum KeyUse {
+    Stored,
+    LookedUp,
+}
+
+impl Checker {
+    /// The type of the map that `receiver.method()` makes. Every map comes from here, so no engine
+    /// sees a key that it cannot compare.
+    pub(super) fn new_map_ty(
+        &mut self,
+        receiver: &str,
+        method: &str,
+        expected: Option<&TypeExpr>,
+        f: &FnDef,
+        span: Span,
+    ) -> TypeExpr {
+        let name = match (receiver, method, expected) {
+            ("StrMap", ..) | ("Map", "new_str", _) => "Map<str,u64>",
+            ("Map", _, Some(TypeExpr::Named(n))) if n.starts_with("Map<") || n == "StrMap" => n,
+            ("Map<u64,u64>", ..) => "Map",
+            _ => receiver,
+        };
+        let Some((key, _)) = parse_map_kv_tys(name) else {
+            return TypeExpr::Named(name.into());
+        };
+        match unlabelled(self.resolve_alias(&key)) {
+            // The engines make a map of integers for `Map.new()`.
+            TypeExpr::Str if receiver == "Map" && method == "new" => self.error(
+                "UNSUPPORTED_MAP_KEY",
+                &f.name,
+                span,
+                format!("`Map.new()` makes a map with integer keys, not a {name}"),
+                vec![format!("write `{name}.new()`")],
+            ),
+            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Str | TypeExpr::Key(_) => {}
+            // The copies of a generic function are checked with the types it gets.
+            TypeExpr::Named(n) if self.active_type_params.contains(&n) => {}
+            _ => self.error(
+                "UNSUPPORTED_MAP_KEY",
+                &f.name,
+                span,
+                format!("the keys of a Map cannot have the type {}", key.display()),
+                vec!["use u64, i64, bool, str or Key<T>".into()],
+            ),
+        }
+        TypeExpr::Named(name.into())
+    }
+
+    /// Checks `index` in `container[index]`.
+    pub(super) fn check_index(
+        &mut self,
+        (index, key_use): (&Expr, KeyUse),
+        container: Option<&TypeExpr>,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        in_contract: bool,
+    ) {
+        let map = match container {
+            Some(TypeExpr::Named(n)) => parse_map_kv_tys(n),
+            _ => None,
+        };
+        match map {
+            Some((key_ty, _)) => {
+                let key = (index, key_use);
+                self.check_map_key(key, &key_ty, f, active_tier, env, in_contract);
+            }
+            None => {
+                self.check_expr(index, f, active_tier, env, None, in_contract);
+            }
+        }
+    }
+
+    /// Checks `key` as the key of a map with keys of type `key_ty`.
+    fn check_map_key(
+        &mut self,
+        (key, key_use): (&Expr, KeyUse),
+        key_ty: &TypeExpr,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        in_contract: bool,
+    ) {
+        let found = self.check_expr(key, f, active_tier, env, Some(key_ty), in_contract);
+        let fits = match key_use {
+            KeyUse::Stored => self.type_assignable(&found, key_ty),
+            // No label gets into the map.
+            KeyUse::LookedUp => {
+                let found = unlabelled(self.resolve_alias(&found));
+                self.type_assignable(&found, &unlabelled(self.resolve_alias(key_ty)))
+            }
+        };
+        if !fits {
+            self.error(
+                "TYPE_MISMATCH",
+                &f.name,
+                key.span(),
+                format!(
+                    "Map key type mismatch: expected {}, found {}",
+                    key_ty.display(),
+                    found.display()
+                ),
+                vec![],
+            );
+        }
+    }
+
+    /// Checks the arguments of `method` on a map from `key_ty` to `value_ty`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_map_args(
+        &mut self,
+        method: &str,
+        args: &[CallArg],
+        (key_ty, value_ty): (&TypeExpr, &TypeExpr),
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        in_contract: bool,
+    ) {
+        let key_use = match method {
+            "set" => KeyUse::Stored,
+            _ => KeyUse::LookedUp,
+        };
+        if let Some(a) = args.first() {
+            let key = (&a.expr, key_use);
+            self.check_map_key(key, key_ty, f, active_tier, env, in_contract);
+        }
+        for a in args.iter().skip(1) {
+            let found = self.check_expr(&a.expr, f, active_tier, env, Some(value_ty), in_contract);
+            if key_use == KeyUse::Stored && !self.type_assignable(&found, value_ty) {
+                self.error(
+                    "TYPE_MISMATCH",
+                    &f.name,
+                    a.span,
+                    format!(
+                        "Map value type mismatch: expected {}, found {}",
+                        value_ty.display(),
+                        found.display()
+                    ),
+                    vec![],
+                );
+            }
+        }
+    }
+}

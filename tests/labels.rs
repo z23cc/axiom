@@ -1,34 +1,19 @@
 //! `Secret` and `Tainted` guard values in the checker, and change nothing when a program runs.
+#[path = "support/engines.rs"]
+mod engines;
 mod support;
-use support::cli;
+use engines::ENGINES;
 
 const DECLS: &str = "module m
 struct P<T> { v: T }
 struct Pair { v: u64, w: u64 }";
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-))]
-const ENGINES: &[&[&str]] = &[&["run"], &["run", "--jit"]];
-#[cfg(not(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-)))]
-const ENGINES: &[&[&str]] = &[&["run"]];
 
 fn runs(items: &str, engines: &[&[&str]], value: &str) {
-    for args in engines {
-        let (out, _) = cli(&format!("{DECLS}\n{items}"), args, 0);
-        assert!(
-            out.trim_end().ends_with(&format!(" {value}")),
-            "{args:?}: {items}\n{out}"
-        );
-    }
+    engines::runs(&format!("{DECLS}\n{items}"), engines, value);
 }
 
 fn refused(items: &str, code: &str) {
-    let (out, _) = cli(&format!("{DECLS}\n{items}"), &["check"], 2);
-    assert!(out.contains(&format!("[{code}]")), "{items}\n{out}");
+    engines::refused(&format!("{DECLS}\n{items}"), code);
 }
 
 #[test]
@@ -91,10 +76,48 @@ fn containers_of_labelled_values_run_like_plain_ones() {
         ENGINES,
         "5678",
     );
-    refused(
-        "fn main() -> u64 { let mut v = Map<str | u64, u64>.new(); v.set(\"a\", 1); v.len() }",
-        "TYPE_MISMATCH",
-    );
+}
+
+#[test]
+fn a_labelled_vector_runs_like_a_plain_one() {
+    for (items, value) in [
+        (
+            "fn g(v: Tainted<Vec<u64>>) -> u64 { 1 } fn main() -> u64 { g(taint([1])) }",
+            "1",
+        ),
+        (
+            "fn main() -> u64 { let w = [1, 2]; let t = taint(w); let s = sanitize(t); s.len() }",
+            "2",
+        ),
+        (
+            "fn f<A, B>(a: A, b: B, n: u64) -> i64 { if n == 0 { 1 } else { f(taint([b]), a, n - 1) } }
+             fn main() -> i64 { f(1, true, 3) }",
+            "1",
+        ),
+    ] {
+        runs(items, ENGINES, value);
+    }
+}
+
+#[test]
+fn a_label_does_not_hide_who_owns_a_value() {
+    for (items, code) in [
+        (
+            "struct R { v: u64 } impl Drop for R { fn drop(self) { let _v = self.v; } }
+             fn main() -> u64 { let r = R { v: 1 }; let s = taint(r); 1 }",
+            "DROP_ALIAS",
+        ),
+        (
+            "fn f(v: Vec<u64>) -> Tainted<Vec<u64>> { taint(v) } fn main() -> u64 { 1 }",
+            "MVS_BORROW_ESCAPE_RETURN",
+        ),
+        (
+            "fn main() -> u64 { let mut o = Vec.new(); arena { let v = [1]; o = taint(v); } o.len() }",
+            "ARENA_ESCAPE_VIOLATION",
+        ),
+    ] {
+        refused(items, code);
+    }
 }
 
 #[test]

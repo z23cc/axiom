@@ -1,3 +1,4 @@
+use super::maps::KeyUse;
 use super::*;
 use crate::verify::expr_ty::{container_elem_ty, vec_elem_ty};
 
@@ -218,7 +219,9 @@ impl Checker {
                         index,
                         span: ispan,
                     } => {
-                        let _ = self.check_expr(index, f, active_tier, env, None, false);
+                        let container = env.get(base).map(|v| v.ty.clone());
+                        let key = (index.as_ref(), KeyUse::Stored);
+                        self.check_index(key, container.as_ref(), f, active_tier, env, false);
                         if let Some(vinfo) = env.get(base).cloned() {
                             if vinfo.moved {
                                 self.error(

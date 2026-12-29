@@ -213,7 +213,7 @@ impl<'m> Mentions<'m> {
         let params: Vec<_> = args.iter().map(TypeExpr::display).collect();
         for method in im.methods.iter().filter(|f| f.type_params.is_empty()) {
             let types = RefCell::new(Vec::new());
-            map_fn_types(&mut method.clone(), &|ty| {
+            map_fn_types(&mut method.clone(), &|ty: &TypeExpr| {
                 types.borrow_mut().push(ty.clone());
                 ty.clone()
             });

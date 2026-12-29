@@ -1,5 +1,4 @@
 use super::super::*;
-use crate::opt::generic_types::unlabelled;
 use crate::verify::expr_ty::{builtin_method_ty, table_method_ty};
 
 impl Checker {
@@ -176,27 +175,11 @@ impl Checker {
                     }
                 }
             }
-            "Map" => {
+            "Map" | "StrMap" => {
                 for a in args {
                     self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                 }
-                if method == "new_str" {
-                    TypeExpr::Named("Map<str,u64>".into())
-                } else if let Some(TypeExpr::Named(n)) = expected {
-                    if n.starts_with("Map<") || n == "StrMap" {
-                        TypeExpr::Named(n.clone())
-                    } else {
-                        TypeExpr::Named("Map".into())
-                    }
-                } else {
-                    TypeExpr::Named("Map".into())
-                }
-            }
-            "StrMap" => {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
-                TypeExpr::Named("Map<str,u64>".into())
+                self.new_map_ty(receiver, method, expected, f, *span)
             }
             "Channel" => {
                 for a in args {
@@ -303,31 +286,6 @@ impl Checker {
                             );
                         }
                         return self.container_method_ty("Vec", method, &f.name, *span);
-                    }
-                    if vinfo.ty == TypeExpr::Named("Map".into()) {
-                        for a in args {
-                            self.check_expr(
-                                &a.expr,
-                                f,
-                                active_tier,
-                                env,
-                                Some(&TypeExpr::U64),
-                                in_contract,
-                            );
-                        }
-                        if matches!(method.as_str(), "set" | "remove") && !vinfo.mutable {
-                            self.error(
-                                "IMMUTABLE_MUTATION",
-                                &f.name,
-                                *span,
-                                format!(
-                                    "cannot call mutating method '{}.{}' on immutable Map",
-                                    other, method
-                                ),
-                                vec![format!("declare `let mut {} = Map.new();`", other)],
-                            );
-                        }
-                        return self.container_method_ty("Map", method, &f.name, *span);
                     }
                     if vinfo.ty == TypeExpr::Named("Vec<f64>".into()) {
                         for a in args {
@@ -441,77 +399,15 @@ impl Checker {
                     }
                     if let TypeExpr::Named(ref mn) = vinfo.ty {
                         if let Some((kty, vty)) = parse_map_kv_tys(mn) {
-                            if method == "set" {
-                                if let Some(ka) = args.first() {
-                                    let kt = self.check_expr(
-                                        &ka.expr,
-                                        f,
-                                        active_tier,
-                                        env,
-                                        Some(&kty),
-                                        in_contract,
-                                    );
-                                    let key = unlabelled(self.resolve_alias(&kty));
-                                    if matches!(key, TypeExpr::Union(_)) {
-                                        self.error(
-                                            "TYPE_MISMATCH",
-                                            &f.name,
-                                            ka.span,
-                                            format!(
-                                                "the keys of a Map cannot have the union type {}",
-                                                kty.display()
-                                            ),
-                                            vec![],
-                                        );
-                                    } else if !self.type_assignable(&kt, &kty) {
-                                        self.error(
-                                            "TYPE_MISMATCH",
-                                            &f.name,
-                                            ka.span,
-                                            format!(
-                                                "Map key type mismatch: expected {}, found {}",
-                                                kty.display(),
-                                                kt.display()
-                                            ),
-                                            vec![],
-                                        );
-                                    }
-                                }
-                                if let Some(va) = args.get(1) {
-                                    let vt = self.check_expr(
-                                        &va.expr,
-                                        f,
-                                        active_tier,
-                                        env,
-                                        Some(&vty),
-                                        in_contract,
-                                    );
-                                    if !self.type_assignable(&vt, &vty) {
-                                        self.error(
-                                            "TYPE_MISMATCH",
-                                            &f.name,
-                                            va.span,
-                                            format!(
-                                                "Map value type mismatch: expected {}, found {}",
-                                                vty.display(),
-                                                vt.display()
-                                            ),
-                                            vec![],
-                                        );
-                                    }
-                                }
-                            } else {
-                                for a in args {
-                                    self.check_expr(
-                                        &a.expr,
-                                        f,
-                                        active_tier,
-                                        env,
-                                        Some(&kty),
-                                        in_contract,
-                                    );
-                                }
-                            }
+                            self.check_map_args(
+                                method,
+                                args,
+                                (&kty, &vty),
+                                f,
+                                active_tier,
+                                env,
+                                in_contract,
+                            );
                             if matches!(method.as_str(), "set" | "remove") && !vinfo.mutable {
                                 self.error(
                                     "IMMUTABLE_MUTATION",
@@ -988,11 +884,7 @@ impl Checker {
                     for a in args {
                         self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                     }
-                    if other == "Map<u64,u64>" {
-                        TypeExpr::Named("Map".into())
-                    } else {
-                        TypeExpr::Named(other.to_string())
-                    }
+                    self.new_map_ty(other, method, expected, f, *span)
                 } else {
                     self.error(
                         "UNKNOWN_RECEIVER",
@@ -1084,10 +976,8 @@ impl Checker {
                 }
                 return self.container_method_ty(n, method, &f.name, *span);
             }
-            if n == "Map" || parse_map_kv_tys(n).is_some() {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
+            if let Some((kty, vty)) = parse_map_kv_tys(n) {
+                self.check_map_args(method, args, (&kty, &vty), f, active_tier, env, in_contract);
                 if matches!(method.as_str(), "set" | "remove") && !root_mut {
                     self.error(
                         "IMMUTABLE_MUTATION",

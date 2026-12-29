@@ -52,14 +52,8 @@ pub(super) fn kind_from_type_name(n: &str) -> Option<OwnedKind> {
     }
 }
 
-pub(super) fn peel_transparent(mut e: &Expr) -> &Expr {
-    while let Expr::Sanitize { expr, .. }
-    | Expr::Declassify { expr, .. }
-    | Expr::Comptime { expr, .. } = e
-    {
-        e = expr;
-    }
-    e
+pub(super) fn peel_transparent(e: &Expr) -> &Expr {
+    e.transparent()
 }
 
 pub(super) fn resolve_alias_map<'a>(
@@ -93,7 +87,6 @@ pub(super) struct InterprocInfo {
     pub(super) enum_owned_fields: BTreeMap<(String, String), BTreeSet<String>>,
     pub(super) type_aliases: BTreeMap<String, TypeExpr>,
     pub(super) declared_types: DeclaredTypes,
-    pub(super) interpreter: bool,
     pub(super) fn_ret_types: BTreeMap<String, TypeExpr>,
     pub(super) impl_method_ret_types: BTreeMap<(String, String), TypeExpr>,
     pub(super) fn_take_params: BTreeMap<String, Vec<bool>>,
@@ -123,10 +116,6 @@ impl InterprocInfo {
             TypeExpr::Typestate(n, _) => self.custom_kind(n),
             _ => None,
         }
-    }
-
-    pub(super) fn owns(&self, kind: OwnedKind) -> bool {
-        !self.interpreter || matches!(kind, OwnedKind::Custom(_))
     }
 
     pub(super) fn method_take_params(
@@ -216,10 +205,6 @@ pub(super) fn infer_expr_type(
 /// tracking interprocedural `take` ownership moves, nested struct ownership, and conditional moves.
 /// Returns `(auto_drops_inserted, ownership_moves_tracked)`.
 pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
-    lower_drops(m, false)
-}
-
-pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut enums: BTreeMap<String, TypestateDef> = BTreeMap::new();
     let mut type_aliases: BTreeMap<String, TypeExpr> = BTreeMap::new();
@@ -256,8 +241,6 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
         }
     }
 
-    let owns_kind = |k: OwnedKind| !interpreter || matches!(k, OwnedKind::Custom(_));
-
     // Fixed-point discovery of all structs AND enums needing drop (explicit `impl Drop` OR
     // transitively owning any heap-handle / `Drop` field).
     let mut needs_drop_set: BTreeSet<String> = explicit_drop_uses.keys().cloned().collect();
@@ -266,9 +249,7 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
         let mut changed = false;
         let field_needs_drop =
             |ty: &TypeExpr, set: &BTreeSet<String>| match resolve_alias_map(ty, &type_aliases) {
-                TypeExpr::Named(fnm) => {
-                    set.contains(fnm) || kind_from_type_name(fnm).is_some_and(owns_kind)
-                }
+                TypeExpr::Named(fnm) => set.contains(fnm) || kind_from_type_name(fnm).is_some(),
                 TypeExpr::Typestate(enm, _) => set.contains(enm),
                 _ => false,
             };
@@ -329,10 +310,8 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
                     _ => None,
                 };
                 if let Some(k) = kind {
-                    if owns_kind(k) {
-                        owned_names.insert(fd.name.clone());
-                        owned_flds.push((fd.name.clone(), resolved.clone(), k));
-                    }
+                    owned_names.insert(fd.name.clone());
+                    owned_flds.push((fd.name.clone(), resolved.clone(), k));
                 }
             }
             let fn_name = if owned_flds.is_empty() {
@@ -359,10 +338,8 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
                         _ => None,
                     };
                     if let Some(k) = kind {
-                        if owns_kind(k) {
-                            owned_names.insert(fd.name.clone());
-                            owned_flds.push((fd.name.clone(), resolved.clone(), k));
-                        }
+                        owned_names.insert(fd.name.clone());
+                        owned_flds.push((fd.name.clone(), resolved.clone(), k));
                     }
                 }
                 if !owned_names.is_empty() {
@@ -713,7 +690,6 @@ pub(crate) fn lower_drops(m: &mut Module, interpreter: bool) -> (usize, usize) {
         enum_owned_fields,
         type_aliases,
         declared_types,
-        interpreter,
         fn_ret_types,
         impl_method_ret_types,
         fn_take_params,
@@ -794,7 +770,7 @@ pub(super) fn run_drop_pass_on_fn(
             var_kinds.insert(p.name.clone(), k);
             // `take` parameters transfer ownership into this function: callee MUST auto-drop them
             // unless callee moves them onward via `take`, struct packing, or return!
-            if p.mode == ParamMode::Take && ip.owns(k) {
+            if p.mode == ParamMode::Take {
                 initial_owned.push((p.name.clone(), p.span));
             } else if p.mode != ParamMode::Take {
                 borrowed_vars.insert(p.name.clone());

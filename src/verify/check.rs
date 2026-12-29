@@ -2,6 +2,8 @@ mod concurrency;
 mod conditions;
 mod expressions;
 mod impls;
+mod maps;
+mod names;
 mod statements;
 
 use crate::ast::*;
@@ -86,6 +88,9 @@ pub fn check_module(m: &Module) -> CheckResult {
     let mut linked = m.clone();
     crate::stdlib::link_referenced_stdlib(&mut linked);
     let mut res = check_module_linked(&linked);
+    // Not in `linked`: a program can have its own `Option`. First, because more errors follow from
+    // the wrong one of the two.
+    res.diagnostics.splice(0..0, names::duplicate_names(m));
     res.diagnostics.extend(impls::duplicate_impls(&linked));
     res.diagnostics.extend(conditions::circular_conditions(m));
     res
@@ -239,14 +244,14 @@ fn check_module_linked(m: &Module) -> CheckResult {
         return res;
     }
     let mut res = check_items(m);
-    // Whether a value is owned depends on its type, so a generic function can break an
-    // ownership rule that only its copies show.
+    // Whether a value is owned, or can be the key of a map, depends on its type. So a generic
+    // function can break a rule that only its copies show.
     let mut copies = m.clone();
     if monomorphize_generic_fns(&mut copies, OnUnknownType::AssumeU64).instances > 0 {
         let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
         let mut reported: BTreeSet<_> = res.diagnostics.iter().map(place).collect();
         for mut d in check_items(&copies).diagnostics {
-            let of_ownership = [
+            let depends_on_type = [
                 "MVS_",
                 "DROP_",
                 "AFFINE_",
@@ -254,10 +259,11 @@ fn check_module_linked(m: &Module) -> CheckResult {
                 "CONCURRENT_",
                 "ARENA_",
                 "IMMUTABLE_",
+                "UNSUPPORTED_MAP_KEY",
             ]
             .iter()
             .any(|family| d.code.starts_with(family));
-            if of_ownership && reported.insert(place(&d)) {
+            if depends_on_type && reported.insert(place(&d)) {
                 // A patch would look for the types of the copy in the source.
                 d.auto_patches.clear();
                 res.diagnostics.push(d);
@@ -706,14 +712,8 @@ impl Checker {
         target.is_none() || caller == target
     }
 
-    pub(super) fn peel_transparent_expr(mut e: &Expr) -> &Expr {
-        while let Expr::Sanitize { expr, .. }
-        | Expr::Declassify { expr, .. }
-        | Expr::Comptime { expr, .. } = e
-        {
-            e = expr;
-        }
-        e
+    pub(super) fn peel_transparent_expr(e: &Expr) -> &Expr {
+        e.transparent()
     }
 
     pub(super) fn new_var(
@@ -1253,7 +1253,7 @@ impl Checker {
     }
 
     fn expr_arena_depth(&self, e: &Expr) -> usize {
-        match e {
+        match e.transparent() {
             Expr::Var(n, _) => self.arena_vars.get(n).copied().unwrap_or(0),
             Expr::FormatStr { .. } | Expr::VecLit { .. } => self.arena_depth,
             Expr::MethodCall {
@@ -1273,9 +1273,7 @@ impl Checker {
                 }
             }
             Expr::MethodCallExpr { receiver, .. } => self.expr_arena_depth(receiver),
-            Expr::Declassify { expr, .. }
-            | Expr::Sanitize { expr, .. }
-            | Expr::Try { expr, .. } => self.expr_arena_depth(expr),
+            Expr::Try { expr, .. } => self.expr_arena_depth(expr),
             _ => 0,
         }
     }
@@ -1923,6 +1921,19 @@ fn derive_auto_patches(
                         break;
                     }
                 }
+            }
+        }
+        "UNSUPPORTED_MAP_KEY" => {
+            let constructor = suggestions.first().and_then(|s| s.strip_prefix("write `"));
+            if let Some(constructor) = constructor.and_then(|s| s.strip_suffix('`')) {
+                out.push(AutoPatch {
+                    op: "replace_in_line".into(),
+                    fn_name: sym.into(),
+                    line,
+                    find: "Map.new()".into(),
+                    replace: constructor.into(),
+                    description: format!("make the map with `{constructor}`"),
+                });
             }
         }
         "AFFINE_MISSING_TAKE" => {
