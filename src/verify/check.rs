@@ -160,9 +160,17 @@ fn check_module_linked(m: &Module) -> CheckResult {
         let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
         let mut reported: BTreeSet<_> = res.diagnostics.iter().map(place).collect();
         for mut d in check_items(&copies).diagnostics {
-            let of_ownership = ["MVS_", "DROP_", "AFFINE_", "LINEAR_"]
-                .iter()
-                .any(|family| d.code.starts_with(family));
+            let of_ownership = [
+                "MVS_",
+                "DROP_",
+                "AFFINE_",
+                "LINEAR_",
+                "CONCURRENT_",
+                "ARENA_",
+                "IMMUTABLE_",
+            ]
+            .iter()
+            .any(|family| d.code.starts_with(family));
             if of_ownership && reported.insert(place(&d)) {
                 // A patch would look for the types of the copy in the source.
                 d.auto_patches.clear();

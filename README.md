@@ -19,7 +19,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the complete architecture manifesto.
 
 ## Ownership and native execution
 
-A concrete struct can implement `Drop`. The compiler checks the destructor signature and effects, evaluates the return value, and inserts cleanup in reverse order for owned locals and `take` parameters. Moving a value with `take` transfers cleanup to the receiver. A conditional branch that moves an outer Drop owner must exit explicitly. When a function returns one of two owners through a tail `if`, each branch releases the unused owner. The checker rejects Drop owners stored inside struct fields (`DROP_FIELD`) and conditional transfers that would require cleanup after a join (`DROP_CONDITIONAL_MOVE`).
+A concrete struct can implement `Drop`, and structs containing owned or `Drop` fields receive synthesized recursive drop glue (`__ax_drop_glue_<Struct>`). The compiler tracks 3-state ownership (`Owned`/`Borrowed`/`Mixed`), checks destructor signatures and effects, evaluates return values, and inserts cleanup in reverse order for owned locals, `take` parameters, and conditionally-moved owners via per-owner drop flags (`__ax_live_*`). Moving a value with `take` transfers cleanup to the receiver. When a function returns one of two owners through a tail `if` or `match`, each branch releases the unused owner.
 
 ```axiom
 module resources
@@ -381,7 +381,8 @@ cargo run --release -- bindgen path/to/header.h -o bindings.ax
 # This example needs the interpreter for a multi-path refinement call.
 cargo run --release -- run examples/v16_singularity.ax
 
-# Z3 Mathematical Equivalence Diff Verification (proves ∀x: old(x) == new(x)) & Spec-Driven Synthesis (`axiom synth`)
+# Axiom Lock PR Gate (`axiom audit-diff`: verify 0 axiom/capability/proof regressions), Z3 Equivalence Diff (`axiom diff-verify`) & Spec Synthesis (`axiom synth`)
+cargo run --release -- audit-diff old.ax new.ax --json
 cargo run --release -- diff-verify old.ax new.ax
 cargo run --release -- synth spec_only.ax
 

@@ -19,7 +19,7 @@ use crate::patch::{apply_transactional_patch, render_patch_json, PatchOp};
 use crate::runtime::Interpreter;
 use crate::sim::{simulate_module, FnSimReport};
 use crate::smt::{verify_module, FnVerification, VerifyStatus};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 
 #[derive(Debug, Clone)]
@@ -489,6 +489,572 @@ fn sim_to_json(r: &FnSimReport) -> String {
     )
 }
 
+/// One detected violation of the 5% Human Axiom surface between an old and new revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxiomViolation {
+    pub symbol: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Machine-auditable Axiom Lock diff report comparing two revisions of a module.
+/// Passes ONLY when zero axioms were weakened/escalated, Tier 0 is clean, no Tier 1
+/// proof fails, and no previously `PROVEN` function regressed in proof status.
+#[derive(Debug, Clone)]
+pub struct AuditDiffReport {
+    pub old_module: String,
+    pub new_module: String,
+    pub passed: bool,
+    pub verdict: String, // "AXIOM_LOCK_PASS" | "AXIOM_LOCK_VIOLATED"
+    pub axiom_violations: Vec<AxiomViolation>,
+    pub proof_regressions: Vec<String>,
+    pub fns_body_changed: Vec<String>,
+    pub tier0_errors: usize,
+    pub tier1_proven: usize,
+    pub tier1_failed: usize,
+    pub tier1_fallback: usize,
+    pub tier1_unchecked: usize,
+}
+
+fn canonical_sig(f: &FnDef) -> String {
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| format!("{}{}: {}", p.mode.prefix(), p.name, p.ty.display()))
+        .collect();
+    let tps = if f.type_params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", f.type_params.join(", "))
+    };
+    format!(
+        "fn {}{}({}) -> {}",
+        f.name,
+        tps,
+        params.join(", "),
+        f.ret_ty.display()
+    )
+}
+
+fn canonical_fields(fields: &[FieldDef]) -> Vec<String> {
+    fields
+        .iter()
+        .map(|f| format!("{}: {}", f.name, f.ty.display()))
+        .collect()
+}
+
+pub fn audit_diff_modules(old_src: &str, new_src: &str) -> Result<AuditDiffReport, String> {
+    let old_mod =
+        parse_module(old_src).map_err(|e| format!("old module parse error: {}", e.message))?;
+    let new_mod =
+        parse_module(new_src).map_err(|e| format!("new module parse error: {}", e.message))?;
+
+    let mut violations: Vec<AxiomViolation> = Vec::new();
+    let mut fns_body_changed: Vec<String> = Vec::new();
+
+    let mut old_tables: BTreeMap<String, &TableDef> = BTreeMap::new();
+    let mut new_tables: BTreeMap<String, &TableDef> = BTreeMap::new();
+    let mut old_typestates: BTreeMap<String, &TypestateDef> = BTreeMap::new();
+    let mut new_typestates: BTreeMap<String, &TypestateDef> = BTreeMap::new();
+    let mut old_refinements: BTreeMap<String, &RefinementTypeDef> = BTreeMap::new();
+    let mut new_refinements: BTreeMap<String, &RefinementTypeDef> = BTreeMap::new();
+    let mut old_effects: BTreeMap<String, &EffectDef> = BTreeMap::new();
+    let mut new_effects: BTreeMap<String, &EffectDef> = BTreeMap::new();
+    let mut old_externs: BTreeMap<String, &ExternFnDef> = BTreeMap::new();
+    let mut new_externs: BTreeMap<String, &ExternFnDef> = BTreeMap::new();
+    let mut old_fns: BTreeMap<String, &FnDef> = BTreeMap::new();
+    let mut new_fns: BTreeMap<String, &FnDef> = BTreeMap::new();
+    let mut old_module_caps: BTreeSet<String> = BTreeSet::new();
+
+    for it in &old_mod.items {
+        match it {
+            Item::Table(t) => {
+                old_tables.insert(t.name.clone(), t);
+            }
+            Item::Typestate(ts) => {
+                old_typestates.insert(ts.name.clone(), ts);
+            }
+            Item::TypeAlias(ta) => {
+                old_refinements.insert(ta.name.clone(), ta);
+            }
+            Item::Effect(e) => {
+                old_effects.insert(e.name.clone(), e);
+            }
+            Item::ExternFn(ef) => {
+                old_externs.insert(ef.name.clone(), ef);
+            }
+            Item::Fn(f) => {
+                for u in &f.uses {
+                    old_module_caps.insert(u.clone());
+                }
+                old_fns.insert(f.name.clone(), f);
+            }
+            _ => {}
+        }
+    }
+    for it in &new_mod.items {
+        match it {
+            Item::Table(t) => {
+                new_tables.insert(t.name.clone(), t);
+            }
+            Item::Typestate(ts) => {
+                new_typestates.insert(ts.name.clone(), ts);
+            }
+            Item::TypeAlias(ta) => {
+                new_refinements.insert(ta.name.clone(), ta);
+            }
+            Item::Effect(e) => {
+                new_effects.insert(e.name.clone(), e);
+            }
+            Item::ExternFn(ef) => {
+                new_externs.insert(ef.name.clone(), ef);
+            }
+            Item::Fn(f) => {
+                new_fns.insert(f.name.clone(), f);
+            }
+            _ => {}
+        }
+    }
+
+    // 1. Table schemas, tiers, durability, and Secret/Tainted column policies
+    for (name, ot) in &old_tables {
+        match new_tables.get(name) {
+            None => violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "TABLE_REMOVED".into(),
+                detail: format!("table `{}` was removed", name),
+            }),
+            Some(nt) => {
+                if ot.tier != nt.tier
+                    || ot.durable != nt.durable
+                    || canonical_fields(&ot.fields) != canonical_fields(&nt.fields)
+                {
+                    violations.push(AxiomViolation {
+                        symbol: name.clone(),
+                        kind: "TABLE_SCHEMA_CHANGED".into(),
+                        detail: format!(
+                            "table `{}` tier/durability/columns changed (may alter Secret/policy guarantees)",
+                            name
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Linear typestates / sum types
+    for (name, ots) in &old_typestates {
+        match new_typestates.get(name) {
+            None => violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "TYPESTATE_REMOVED".into(),
+                detail: format!("typestate/enum `{}` was removed", name),
+            }),
+            Some(nts) => {
+                let ov: Vec<_> = ots
+                    .variants
+                    .iter()
+                    .map(|v| (v.name.clone(), canonical_fields(&v.fields)))
+                    .collect();
+                let nv: Vec<_> = nts
+                    .variants
+                    .iter()
+                    .map(|v| (v.name.clone(), canonical_fields(&v.fields)))
+                    .collect();
+                if ots.is_linear != nts.is_linear || ov != nv {
+                    violations.push(AxiomViolation {
+                        symbol: name.clone(),
+                        kind: "TYPESTATE_CHANGED".into(),
+                        detail: format!("typestate/enum `{}` linearity or variants changed", name),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Refinement types
+    for (name, ota) in &old_refinements {
+        match new_refinements.get(name) {
+            None => violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "REFINEMENT_REMOVED".into(),
+                detail: format!("refinement type `{}` was removed", name),
+            }),
+            Some(nta) => {
+                if ota.base_ty != nta.base_ty
+                    || fmt::format_expr(&ota.predicate) != fmt::format_expr(&nta.predicate)
+                {
+                    violations.push(AxiomViolation {
+                        symbol: name.clone(),
+                        kind: "REFINEMENT_CHANGED".into(),
+                        detail: format!(
+                            "refinement `{}` changed from `where {}` to `where {}`",
+                            name,
+                            fmt::format_expr(&ota.predicate),
+                            fmt::format_expr(&nta.predicate)
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Effects & Extern FFI attack surface
+    for (name, oe) in &old_effects {
+        match new_effects.get(name) {
+            None => violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "EFFECT_REMOVED".into(),
+                detail: format!("effect `{}` was removed", name),
+            }),
+            Some(ne) => {
+                let oops: Vec<_> = oe
+                    .ops
+                    .iter()
+                    .map(|op| {
+                        (
+                            op.name.clone(),
+                            op.params.iter().map(|p| p.ty.display()).collect::<Vec<_>>(),
+                            op.ret_ty.display(),
+                        )
+                    })
+                    .collect();
+                let nops: Vec<_> = ne
+                    .ops
+                    .iter()
+                    .map(|op| {
+                        (
+                            op.name.clone(),
+                            op.params.iter().map(|p| p.ty.display()).collect::<Vec<_>>(),
+                            op.ret_ty.display(),
+                        )
+                    })
+                    .collect();
+                if oops != nops {
+                    violations.push(AxiomViolation {
+                        symbol: name.clone(),
+                        kind: "EFFECT_CHANGED".into(),
+                        detail: format!("effect `{}` operation signatures changed", name),
+                    });
+                }
+            }
+        }
+    }
+    for (name, nef) in &new_externs {
+        match old_externs.get(name) {
+            None => violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "FFI_SURFACE_ADDED".into(),
+                detail: format!(
+                    "new `extern fn {}` added (requires human zero-trust audit)",
+                    name
+                ),
+            }),
+            Some(oef) => {
+                let op: Vec<_> = oef.params.iter().map(|p| p.ty.display()).collect();
+                let np: Vec<_> = nef.params.iter().map(|p| p.ty.display()).collect();
+                if op != np || oef.ret_ty != nef.ret_ty || oef.uses != nef.uses {
+                    violations.push(AxiomViolation {
+                        symbol: name.clone(),
+                        kind: "FFI_SURFACE_CHANGED".into(),
+                        detail: format!("`extern fn {}` signature or effects changed", name),
+                    });
+                }
+            }
+        }
+    }
+
+    // 5. Function axioms (signatures, tiers, visibility, capabilities, fails, contracts, decreases)
+    for (name, of) in &old_fns {
+        let Some(nf) = new_fns.get(name) else {
+            if !of.is_priv {
+                violations.push(AxiomViolation {
+                    symbol: name.clone(),
+                    kind: "PUBLIC_FN_REMOVED".into(),
+                    detail: format!("public function `{}` was removed", name),
+                });
+            }
+            continue;
+        };
+
+        if of.tier != nf.tier {
+            violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "TIER_CHANGED".into(),
+                detail: format!(
+                    "execution tier changed from `{}` to `{}`",
+                    of.tier.as_str(),
+                    nf.tier.as_str()
+                ),
+            });
+        }
+        if of.is_priv != nf.is_priv {
+            violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "VISIBILITY_CHANGED".into(),
+                detail: format!(
+                    "visibility changed ({} -> {})",
+                    if of.is_priv { "priv" } else { "pub" },
+                    if nf.is_priv { "priv" } else { "pub" }
+                ),
+            });
+        }
+        let osig = canonical_sig(of);
+        let nsig = canonical_sig(nf);
+        if osig != nsig {
+            violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "SIGNATURE_CHANGED".into(),
+                detail: format!("signature changed: `{}` -> `{}`", osig, nsig),
+            });
+        }
+
+        let old_uses: BTreeSet<&String> = of.uses.iter().collect();
+        let added_uses: Vec<String> = nf
+            .uses
+            .iter()
+            .filter(|u| !old_uses.contains(u))
+            .cloned()
+            .collect();
+        if !added_uses.is_empty() {
+            violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "CAPABILITY_ESCALATED".into(),
+                detail: format!("added undeclared capabilities: {}", added_uses.join(", ")),
+            });
+        }
+
+        let old_fails: BTreeSet<&String> = of.fails.iter().collect();
+        let added_fails: Vec<String> = nf
+            .fails
+            .iter()
+            .filter(|fl| !old_fails.contains(fl))
+            .cloned()
+            .collect();
+        if !added_fails.is_empty() {
+            violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "FAILURE_SURFACE_EXPANDED".into(),
+                detail: format!("added new error modes: {}", added_fails.join(", ")),
+            });
+        }
+
+        let old_req: BTreeSet<String> = of.requires.iter().map(fmt::format_expr).collect();
+        let new_req: BTreeSet<String> = nf.requires.iter().map(fmt::format_expr).collect();
+        if !new_req.is_subset(&old_req) {
+            let added: Vec<_> = new_req.difference(&old_req).cloned().collect();
+            violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "REQUIRES_STRENGTHENED".into(),
+                detail: format!(
+                    "added stricter precondition(s) that may break callers: {}",
+                    added.join("; ")
+                ),
+            });
+        }
+
+        let old_ens: BTreeSet<String> = of.ensures.iter().map(fmt::format_expr).collect();
+        let new_ens: BTreeSet<String> = nf.ensures.iter().map(fmt::format_expr).collect();
+        if !old_ens.is_subset(&new_ens) || of.ensures_bind != nf.ensures_bind {
+            let dropped: Vec<_> = old_ens.difference(&new_ens).cloned().collect();
+            violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "ENSURES_WEAKENED".into(),
+                detail: if dropped.is_empty() {
+                    "changed `ensures` result binding".into()
+                } else {
+                    format!(
+                        "dropped or altered postcondition(s): {}",
+                        dropped.join("; ")
+                    )
+                },
+            });
+        }
+
+        let old_dec = of.decreases.as_ref().map(fmt::format_expr);
+        let new_dec = nf.decreases.as_ref().map(fmt::format_expr);
+        if old_dec.is_some() && old_dec != new_dec {
+            violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "DECREASES_CHANGED".into(),
+                detail: format!(
+                    "termination measure changed ({:?} -> {:?})",
+                    old_dec, new_dec
+                ),
+            });
+        }
+
+        if fmt::format_block(&of.body, 0) != fmt::format_block(&nf.body, 0) {
+            fns_body_changed.push(name.clone());
+        }
+    }
+
+    // Check newly added functions for brand-new module capabilities
+    for (name, nf) in &new_fns {
+        if old_fns.contains_key(name) {
+            continue;
+        }
+        let brand_new_caps: Vec<String> = nf
+            .uses
+            .iter()
+            .filter(|u| !old_module_caps.contains(*u))
+            .cloned()
+            .collect();
+        if !brand_new_caps.is_empty() {
+            violations.push(AxiomViolation {
+                symbol: name.clone(),
+                kind: "NEW_MODULE_CAPABILITY".into(),
+                detail: format!(
+                    "new function `{}` introduces module-level capabilities: {}",
+                    name,
+                    brand_new_caps.join(", ")
+                ),
+            });
+        }
+    }
+
+    // 6. Run full Tier 0 + Tier 1 verification on old and new to catch any proof regression!
+    let old_rep = analyze_module(&old_mod);
+    let new_rep = analyze_module(&new_mod);
+    let old_proven: BTreeSet<String> = old_rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+
+    let new_statuses: BTreeMap<&str, VerifyStatus> = new_rep
+        .tier1
+        .iter()
+        .map(|v| (v.fn_name.as_str(), v.status.clone()))
+        .collect();
+    let mut proof_regressions = Vec::new();
+    for fname in &old_proven {
+        match new_statuses.get(fname.as_str()) {
+            Some(VerifyStatus::Proven) => {}
+            Some(st) => {
+                proof_regressions.push(format!("{}: PROVEN -> {}", fname, st.as_str()));
+            }
+            None => {
+                proof_regressions.push(format!("{}: PROVEN -> UNVERIFIED", fname));
+            }
+        }
+    }
+
+    let tier0_errors = new_rep
+        .tier0
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == "ERROR")
+        .count();
+    let tier1_proven = new_rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .count();
+    let tier1_failed = new_rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::ProofFailed)
+        .count();
+    let tier1_fallback = new_rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::FallbackSim)
+        .count();
+    let tier1_unchecked = new_rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Unchecked)
+        .count();
+
+    let passed = violations.is_empty()
+        && proof_regressions.is_empty()
+        && tier0_errors == 0
+        && tier1_failed == 0;
+
+    Ok(AuditDiffReport {
+        old_module: old_mod.name,
+        new_module: new_mod.name,
+        passed,
+        verdict: if passed {
+            "AXIOM_LOCK_PASS".into()
+        } else {
+            "AXIOM_LOCK_VIOLATED".into()
+        },
+        axiom_violations: violations,
+        proof_regressions,
+        fns_body_changed,
+        tier0_errors,
+        tier1_proven,
+        tier1_failed,
+        tier1_fallback,
+        tier1_unchecked,
+    })
+}
+
+pub fn render_audit_diff_json(rep: &AuditDiffReport) -> String {
+    let viols: Vec<String> = rep
+        .axiom_violations
+        .iter()
+        .map(|v| {
+            format!(
+                "{{\"symbol\": {}, \"kind\": {}, \"detail\": {}}}",
+                json::esc(&v.symbol),
+                json::esc(&v.kind),
+                json::esc(&v.detail)
+            )
+        })
+        .collect();
+    format!(
+        "{{\n  \"old_module\": {},\n  \"new_module\": {},\n  \"verdict\": {},\n  \"passed\": {},\n  \"axiom_violations\": {},\n  \"proof_regressions\": {},\n  \"fns_body_changed\": {},\n  \"tier0_errors\": {},\n  \"tier1_proven\": {},\n  \"tier1_failed\": {},\n  \"tier1_fallback\": {},\n  \"tier1_unchecked\": {}\n}}",
+        json::esc(&rep.old_module),
+        json::esc(&rep.new_module),
+        json::esc(&rep.verdict),
+        rep.passed,
+        json::raw_array(&viols),
+        json::str_array(&rep.proof_regressions),
+        json::str_array(&rep.fns_body_changed),
+        rep.tier0_errors,
+        rep.tier1_proven,
+        rep.tier1_failed,
+        rep.tier1_fallback,
+        rep.tier1_unchecked
+    )
+}
+
+pub fn render_audit_diff_human(rep: &AuditDiffReport) -> String {
+    let mut out = format!(
+        "=== Axiom Lock Audit Diff: `{}` -> `{}` ===\n",
+        rep.old_module, rep.new_module
+    );
+    out.push_str(&format!(
+        "  Verdict:           {} (tier0_errors={}, proven={}, failed={}, fallback={}, unchecked={})\n",
+        rep.verdict,
+        rep.tier0_errors,
+        rep.tier1_proven,
+        rep.tier1_failed,
+        rep.tier1_fallback,
+        rep.tier1_unchecked
+    ));
+    if !rep.fns_body_changed.is_empty() {
+        out.push_str(&format!(
+            "  Bodies Refactored: {}\n",
+            rep.fns_body_changed.join(", ")
+        ));
+    }
+    for v in &rep.axiom_violations {
+        out.push_str(&format!(
+            "  ✗ AXIOM VIOLATION [{} @ {}]: {}\n",
+            v.kind, v.symbol, v.detail
+        ));
+    }
+    for r in &rep.proof_regressions {
+        out.push_str(&format!("  ✗ PROOF REGRESSION: {}\n", r));
+    }
+    out
+}
+
 /// Native MCP JSON-RPC 2.0 stdio server for AI Coding Agents!
 pub fn run_mcp_stdio_server() {
     fn checked_jit_run(module: &Module) -> Result<crate::codegen_arm64::Arm64JitResult, String> {
@@ -520,7 +1086,7 @@ pub fn run_mcp_stdio_server() {
             )),
             "notifications/initialized" => None,
             "tools/list" => Some(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 multi-core Z3 formal proofs and return structured counterexamples & typed holes\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Auto-normalize AI cross-language syntax slips, repair effects/failures, run Z3 CEGIS branched hole synthesis & loop invariants to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_synth\",\"description\":\"Spec-driven whole-module synthesis: takes requires/ensures/test + ?synth holes and synthesizes a Z3-proven, test-passing implementation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_verify\",\"description\":\"Z3 mathematical equivalence & Axiom-Lock diff prover: proves ∀x old(x)==new(x) across refactors/optimizations or returns exact diverging counterexample\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}},{{\"name\":\"axiom_migrate\",\"description\":\"Migrate Python/Go/Rust/Blood source code directly into Z3-verified, optimized Axiom with performance report\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"from\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_debug_trace\",\"description\":\"Time-travel counterexample debugger: replays Z3 ProofFailed counterexamples and failing tests step-by-step and returns line-by-line branch/variable JSON traces\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_jit_run\",\"description\":\"Zero-disk in-process native JIT compile+execute (Apple Silicon MAP_JIT + Linux x86_64 mmap) returning exact value and microsecond timings\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_perf_explain\",\"description\":\"AI Performance Oracle: explain which optimizations fired (Z3 O(1) loops, k-order O(log n) matrix fast-pow, auto-@memo, Metal 3 GPU fusion) and give actionable hints\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_tournament\",\"description\":\"Speculative Parallel Patch Tournament: evaluate K candidate bodies in parallel with Axiom Lock + Z3 + sub-ms ARM64 codegen and return the mathematically proven fastest winner\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"candidates\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"source\",\"fn_name\",\"candidates\"]}}}},{{\"name\":\"axiom_context_pack\",\"description\":\"Zero-redundancy AI workspace pack (supports single-file `source` or multi-file `root` + optional `focus` symbol blast-radius slicing; saves 85-99% tokens)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"focus\":{{\"type\":\"string\"}},\"hops\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_build_fast\",\"description\":\"Sub-millisecond direct ARM64 Mach-O compilation (ZERO LLVM/clang/ld/codesign) returning instruction count, compile_us & optimization stats\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_test\",\"description\":\"Run Tier 0 + Z3 proofs + all embedded `test` blocks deterministically\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole, replace_body, add_fn, add_test) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\",\"add_fn\",\"add_test\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay and input shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_cluster_sim\",\"description\":\"Run multi-node deterministic distributed chaos simulation (drops, duplicates, reorders) with automatic trace shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"nodes\":{{\"type\":\"integer\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fuzz\",\"description\":\"In-process --jit million-exec/s concolic fuzzer with delta shrinking and regression test generation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_bindgen\",\"description\":\"Zero-Trust C header (.h) bindgen into Tainted/uses{{Ffi}} Axiom extern fn declarations\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"header\":{{\"type\":\"string\"}},\"module_name\":{{\"type\":\"string\"}}}},\"required\":[\"header\"]}}}},{{\"name\":\"axiom_verify_loop\",\"description\":\"Single-call Autonomous AI Verification Loop: Auto-Fix + Spec Synth + Tier 0 + Multi-Core Z3 + Tests + --jit Concolic Fuzzer + Perf Oracle + Proof Certificate metadata\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_verify_bin\",\"description\":\"Check binary and certificate integrity only. Use the CLI with --trusted-key to authenticate a signer.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"binary_path\":{{\"type\":\"string\"}}}},\"required\":[\"binary_path\"]}}}},{{\"name\":\"axiom_ship\",\"description\":\"One-command autonomous shipping: Auto-Fix + Spec Synth + Z3 Safety/Termination + --jit Concolic Fuzz-Heal + Native Build + SHA-256 AXCERT01 Certified Binary\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"out_path\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}},\"fast\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_impact\",\"description\":\"Whole-repository semantic blast-radius analyzer: computes direct & transitive callers, affected files, affected Z3 theorems, affected tests, capabilities & token savings\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}}}},\"required\":[\"symbol\"]}}}},{{\"name\":\"axiom_repo_map\",\"description\":\"Spec-First Whole-Repo Semantic Index: strips 100% of function bodies to emit types, contracts, effects & CSG hashes (85-99% token savings)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_superopt\",\"description\":\"Z3-Verified Auto-Superoptimizer & Live JIT Microbenchmark Tournament: proves ∀x equivalence and races SSA-Direct 4x Unrolled JIT & Z3 O(1) rewrites on bare metal\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_apply_patches\",\"description\":\"Apply all compiler-emitted Tier 0 AutoPatches (ownership take, mutability, effects, impl stubs) in 1 deterministic round\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_fuzz\",\"description\":\"Zero-Miscompilation Differential Compiler Fuzzer: generates random stress programs (spilling, 4x unroll, IEEE-754 f64, signed i64, nested calls) and cross-verifies Interpreter vs SSA vs ARM64/x86_64 Native JIT\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"seeds\":{{\"type\":\"integer\"}},\"seed\":{{\"type\":\"integer\"}}}}}}}}]}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 multi-core Z3 formal proofs and return structured counterexamples & typed holes\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Auto-normalize AI cross-language syntax slips, repair effects/failures, run Z3 CEGIS branched hole synthesis & loop invariants to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_synth\",\"description\":\"Spec-driven whole-module synthesis: takes requires/ensures/test + ?synth holes and synthesizes a Z3-proven, test-passing implementation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_verify\",\"description\":\"Z3 mathematical equivalence & Axiom-Lock diff prover: proves ∀x old(x)==new(x) across refactors/optimizations or returns exact diverging counterexample\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}},{{\"name\":\"axiom_migrate\",\"description\":\"Migrate Python/Go/Rust/Blood source code directly into Z3-verified, optimized Axiom with performance report\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"from\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_debug_trace\",\"description\":\"Time-travel counterexample debugger: replays Z3 ProofFailed counterexamples and failing tests step-by-step and returns line-by-line branch/variable JSON traces\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_jit_run\",\"description\":\"Zero-disk in-process native JIT compile+execute (Apple Silicon MAP_JIT + Linux x86_64 mmap) returning exact value and microsecond timings\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_perf_explain\",\"description\":\"AI Performance Oracle: explain which optimizations fired (Z3 O(1) loops, k-order O(log n) matrix fast-pow, auto-@memo, Metal 3 GPU fusion) and give actionable hints\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_tournament\",\"description\":\"Speculative Parallel Patch Tournament: evaluate K candidate bodies in parallel with Axiom Lock + Z3 + sub-ms ARM64 codegen and return the mathematically proven fastest winner\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"candidates\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"source\",\"fn_name\",\"candidates\"]}}}},{{\"name\":\"axiom_context_pack\",\"description\":\"Zero-redundancy AI workspace pack (supports single-file `source` or multi-file `root` + optional `focus` symbol blast-radius slicing; saves 85-99% tokens)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"focus\":{{\"type\":\"string\"}},\"hops\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_build_fast\",\"description\":\"Sub-millisecond direct ARM64 Mach-O compilation (ZERO LLVM/clang/ld/codesign) returning instruction count, compile_us & optimization stats\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_test\",\"description\":\"Run Tier 0 + Z3 proofs + all embedded `test` blocks deterministically\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole, replace_body, add_fn, add_test) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\",\"add_fn\",\"add_test\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay and input shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_cluster_sim\",\"description\":\"Run multi-node deterministic distributed chaos simulation (drops, duplicates, reorders) with automatic trace shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"nodes\":{{\"type\":\"integer\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fuzz\",\"description\":\"In-process --jit million-exec/s concolic fuzzer with delta shrinking and regression test generation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_bindgen\",\"description\":\"Zero-Trust C header (.h) bindgen into Tainted/uses{{Ffi}} Axiom extern fn declarations\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"header\":{{\"type\":\"string\"}},\"module_name\":{{\"type\":\"string\"}}}},\"required\":[\"header\"]}}}},{{\"name\":\"axiom_verify_loop\",\"description\":\"Single-call Autonomous AI Verification Loop: Auto-Fix + Spec Synth + Tier 0 + Multi-Core Z3 + Tests + --jit Concolic Fuzzer + Perf Oracle + Proof Certificate metadata\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_verify_bin\",\"description\":\"Check binary and certificate integrity only. Use the CLI with --trusted-key to authenticate a signer.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"binary_path\":{{\"type\":\"string\"}}}},\"required\":[\"binary_path\"]}}}},{{\"name\":\"axiom_ship\",\"description\":\"One-command autonomous shipping: Auto-Fix + Spec Synth + Z3 Safety/Termination + --jit Concolic Fuzz-Heal + Native Build + SHA-256 AXCERT01 Certified Binary\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"out_path\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}},\"fast\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_impact\",\"description\":\"Whole-repository semantic blast-radius analyzer: computes direct & transitive callers, affected files, affected Z3 theorems, affected tests, capabilities & token savings\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}}}},\"required\":[\"symbol\"]}}}},{{\"name\":\"axiom_repo_map\",\"description\":\"Spec-First Whole-Repo Semantic Index: strips 100% of function bodies to emit types, contracts, effects & CSG hashes (85-99% token savings)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_superopt\",\"description\":\"Z3-Verified Auto-Superoptimizer & Live JIT Microbenchmark Tournament: proves ∀x equivalence and races SSA-Direct 4x Unrolled JIT & Z3 O(1) rewrites on bare metal\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_apply_patches\",\"description\":\"Apply all compiler-emitted Tier 0 AutoPatches (ownership take, mutability, effects, impl stubs) in 1 deterministic round\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_fuzz\",\"description\":\"Zero-Miscompilation Differential Compiler Fuzzer: generates random stress programs across 9 families (spilling, 4x unroll, IEEE-754 f64, signed i64, nested calls, structs/mut, payload enums, Vec/take/Drop, generics) and cross-verifies Interpreter vs SSA vs ARM64/x86_64 Native JIT\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"seeds\":{{\"type\":\"integer\"}},\"seed\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_audit_diff\",\"description\":\"Axiom Lock PR/Agent hard gate: verifies 0 axiom violations (contracts, capabilities, Secret/Tainted, refinements, FFI surface, schemas) and 0 Z3 proof regressions across revisions\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}}]}}}}",
                 id
             )),
             "tools/call" => {
@@ -804,6 +1370,14 @@ pub fn run_mcp_stdio_server() {
                             .unwrap_or(0x0310_0A10);
                         let rep = crate::ai::diff_fuzz::run_differential_fuzz(count, base_seed);
                         crate::ai::diff_fuzz::render_diff_fuzz_json(&rep)
+                    }
+                    "axiom_audit_diff" => {
+                        let old_s = string("old_source").unwrap_or_default();
+                        let new_s = string("new_source").unwrap_or_default();
+                        match audit_diff_modules(&old_s, &new_s) {
+                            Ok(rep) => render_audit_diff_json(&rep),
+                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
+                        }
                     }
                     other => format!("{{\"error\": \"unknown tool {}\"}}", other),
                 };

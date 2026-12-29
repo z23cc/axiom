@@ -90,7 +90,7 @@ impl Arm64Emitter {
         }
     }
 
-    fn build_full_ssa_layout(&self, ssa: &SsaFn, has_memo: bool) -> FullSsaLayout {
+    fn build_full_ssa_layout(&mut self, ssa: &SsaFn, has_memo: bool) -> FullSsaLayout {
         let mut val_types: HashMap<ValueId, SsaType> = HashMap::new();
         let mut val_words: HashMap<ValueId, usize> = HashMap::new();
         let mut val_offs: HashMap<ValueId, usize> = HashMap::new();
@@ -143,13 +143,21 @@ impl Arm64Emitter {
                     let w = self.ssa_type_word_width(&inst.ty);
                     e.insert(inst.ty.clone());
                     val_words.insert(inst.id, w);
-                    if w > 0 {
+                    if w > 1 {
                         frame_bytes += w * 8;
                         val_offs.insert(inst.id, frame_bytes);
                     }
                 }
             }
         }
+
+        let slot_stats = crate::backend::layout::assign_full_ssa_1word_slots(
+            ssa,
+            &val_words,
+            &mut val_offs,
+            &mut frame_bytes,
+        );
+        self.stack_spills_avoided += slot_stats.slots_reused + slot_stats.dead_slots_elided;
 
         frame_bytes = frame_bytes.div_ceil(16) * 16;
         FullSsaLayout {
@@ -462,16 +470,22 @@ impl Arm64Emitter {
         match &inst.op {
             SsaOp::Param(_, _) | SsaOp::ParamPtr(_, _) | SsaOp::ConstUnit => {}
             SsaOp::ConstInt(v) => {
-                self.emit_imm64(*v as u64);
-                self.emit_store_val_word(layout, inst.id, 0, 0);
+                if layout.val_offs.contains_key(&inst.id) {
+                    self.emit_imm64(*v as u64);
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                }
             }
             SsaOp::ConstFloat(f) => {
-                self.emit_imm64(f.to_bits());
-                self.emit_store_val_word(layout, inst.id, 0, 0);
+                if layout.val_offs.contains_key(&inst.id) {
+                    self.emit_imm64(f.to_bits());
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                }
             }
             SsaOp::ConstBool(b) => {
-                self.emit_imm64(u64::from(*b));
-                self.emit_store_val_word(layout, inst.id, 0, 0);
+                if layout.val_offs.contains_key(&inst.id) {
+                    self.emit_imm64(u64::from(*b));
+                    self.emit_store_val_word(layout, inst.id, 0, 0);
+                }
             }
             SsaOp::ConstStr(s) => {
                 if self.jit_mode {

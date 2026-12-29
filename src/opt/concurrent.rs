@@ -10,7 +10,8 @@
 //!    AND Linux x86_64 `mmap` JIT from a single shared lowering pass!
 
 use crate::ast::*;
-use crate::verify::check::{parse_channel_elem_ty, parse_map_kv_tys};
+use crate::verify::check::parse_channel_elem_ty;
+use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn ctx_get_method_for_ty(ty: &TypeExpr) -> &'static str {
@@ -29,134 +30,28 @@ fn infer_local_ty(
     e: &Expr,
     ty_ann: Option<&TypeExpr>,
     vars: &BTreeMap<String, TypeExpr>,
-    fn_rets: &BTreeMap<String, TypeExpr>,
+    types: &DeclaredTypes,
 ) -> TypeExpr {
     if let Some(t) = ty_ann {
         return t.clone();
     }
-    match e {
-        Expr::IntLit(v, _) => {
-            if *v < 0 {
-                TypeExpr::I64
-            } else {
-                TypeExpr::U64
-            }
+    if let Expr::MethodCall {
+        receiver, method, ..
+    } = e
+    {
+        if receiver == "Ctx" {
+            return match method.as_str() {
+                "alloc" | "get_ptr" => TypeExpr::Named("Ctx".into()),
+                "get_f64" => TypeExpr::F64,
+                "get_i64" => TypeExpr::I64,
+                "get_bool" => TypeExpr::Bool,
+                _ => TypeExpr::U64,
+            };
         }
-        Expr::FloatLit(_, _) => TypeExpr::F64,
-        Expr::BoolLit(_, _) => TypeExpr::Bool,
-        Expr::StrLit(_, _) | Expr::FormatStr { .. } => TypeExpr::Str,
-        Expr::Var(n, _) => vars.get(n).cloned().unwrap_or(TypeExpr::U64),
-        Expr::StructLit { name, .. } => TypeExpr::Named(name.clone()),
-        Expr::VariantLit { typestate, .. } => TypeExpr::Named(typestate.clone()),
-        Expr::Call { callee, .. } => fn_rets.get(callee).cloned().unwrap_or(TypeExpr::U64),
-        Expr::Sanitize { expr, .. }
-        | Expr::Declassify { expr, .. }
-        | Expr::Try { expr, .. }
-        | Expr::Comptime { expr, .. } => infer_local_ty(expr, None, vars, fn_rets),
-        Expr::MethodCall {
-            receiver, method, ..
-        } => {
-            if method == "new" {
-                if receiver == "Vec" {
-                    return TypeExpr::Named("Vec".into());
-                }
-                if receiver == "Map" {
-                    return TypeExpr::Named("Map".into());
-                }
-                if receiver == "StrMap" {
-                    return TypeExpr::Named("Map<str,u64>".into());
-                }
-                if receiver == "Channel" {
-                    return TypeExpr::Named("Channel".into());
-                }
-                if receiver.starts_with("Channel<")
-                    || receiver.starts_with("Map<")
-                    || receiver.starts_with("Vec<")
-                {
-                    return TypeExpr::Named(receiver.clone());
-                }
-            }
-            match (receiver.as_str(), method.as_str()) {
-                ("Vec", "new_f64") => return TypeExpr::Named("Vec<f64>".into()),
-                ("Vec", "new_str") => return TypeExpr::Named("Vec<str>".into()),
-                ("Map", "new_str") => return TypeExpr::Named("Map<str,u64>".into()),
-                ("Tensor", _) => return TypeExpr::Named("Tensor".into()),
-                ("Ctx", "alloc") => return TypeExpr::Named("Ctx".into()),
-                ("Ctx", "get_f64") => return TypeExpr::F64,
-                ("Ctx", "get_i64") => return TypeExpr::I64,
-                ("Ctx", "get_bool") => return TypeExpr::Bool,
-                ("Ctx", "get_ptr") => return TypeExpr::Named("Ctx".into()),
-                ("Str", "concat") | ("Fs", "read_text") | ("Net", "http_get" | "http_post") => {
-                    return TypeExpr::Str
-                }
-                _ => {}
-            }
-            if let Some(TypeExpr::Named(rn)) = vars.get(receiver) {
-                if method == "recv" {
-                    if let Some(et) = parse_channel_elem_ty(rn) {
-                        return et;
-                    }
-                }
-                if method == "get" {
-                    if let Some((_, vt)) = parse_map_kv_tys(rn) {
-                        return vt;
-                    }
-                }
-                if rn == "Tensor"
-                    && matches!(
-                        method.as_str(),
-                        "add"
-                            | "matmul"
-                            | "gelu"
-                            | "softmax"
-                            | "rmsnorm"
-                            | "backward_mse"
-                            | "linear_backward_w"
-                            | "quantize_q4"
-                            | "matmul_q4"
-                            | "transpose"
-                            | "silu"
-                            | "rope"
-                    )
-                {
-                    return TypeExpr::Named("Tensor".into());
-                }
-                if rn == "Tensor" && matches!(method.as_str(), "get" | "sum" | "mse_loss") {
-                    return TypeExpr::F64;
-                }
-                if rn == "Vec<f64>" && matches!(method.as_str(), "get" | "get_unchecked" | "sum") {
-                    return TypeExpr::F64;
-                }
-                if rn == "Vec<str>" && matches!(method.as_str(), "get" | "get_unchecked") {
-                    return TypeExpr::Str;
-                }
-            }
-            TypeExpr::U64
-        }
-        Expr::Binary { op, lhs, rhs, .. } => {
-            if matches!(
-                op,
-                BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge
-                    | BinOp::And
-                    | BinOp::Or
-            ) {
-                TypeExpr::Bool
-            } else {
-                let lt = infer_local_ty(lhs, None, vars, fn_rets);
-                if lt == TypeExpr::F64 {
-                    TypeExpr::F64
-                } else {
-                    infer_local_ty(rhs, None, vars, fn_rets)
-                }
-            }
-        }
-        _ => TypeExpr::U64,
     }
+    types
+        .expr_ty(e, &|name| vars.get(name).cloned().map(Some))
+        .unwrap_or(TypeExpr::U64)
 }
 
 // ============================================================================
@@ -749,14 +644,11 @@ fn name_received(
 /// `fn __ax_spawn_worker_K(__ctx: Ctx) -> u64` + `Task.spawn(worker, ctx)`.
 /// Returns the number of `spawn` workers outlined.
 pub fn outline_spawns(m: &mut Module) -> usize {
-    let mut fn_rets: BTreeMap<String, TypeExpr> = BTreeMap::new();
+    let types = DeclaredTypes::of(m);
     let mut struct_defs: BTreeMap<String, Vec<(String, TypeExpr)>> = BTreeMap::new();
     let mut table_names: BTreeSet<String> = BTreeSet::new();
     for item in &m.items {
         match item {
-            Item::Fn(f) if f.type_params.is_empty() => {
-                fn_rets.insert(f.name.clone(), f.ret_ty.clone());
-            }
             Item::Struct(sd) if sd.type_params.is_empty() => {
                 struct_defs.insert(
                     sd.name.clone(),
@@ -788,7 +680,7 @@ pub fn outline_spawns(m: &mut Module) -> usize {
             outline_spawns_in_block(
                 &mut f.body,
                 &mut vars,
-                &fn_rets,
+                &types,
                 &struct_defs,
                 &table_names,
                 &mut workers,
@@ -808,7 +700,7 @@ pub fn outline_spawns(m: &mut Module) -> usize {
 fn outline_spawns_in_block(
     blk: &mut Block,
     vars: &mut BTreeMap<String, TypeExpr>,
-    fn_rets: &BTreeMap<String, TypeExpr>,
+    types: &DeclaredTypes,
     struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
     table_names: &BTreeSet<String>,
     workers: &mut Vec<FnDef>,
@@ -822,7 +714,7 @@ fn outline_spawns_in_block(
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                let vty = infer_local_ty(value, ty.as_ref(), vars, fn_rets);
+                let vty = infer_local_ty(value, ty.as_ref(), vars, types);
                 vars.insert(name.clone(), vty);
                 out.push(stmt);
             }
@@ -833,7 +725,7 @@ fn outline_spawns_in_block(
                 outline_spawns_in_block(
                     then_blk,
                     &mut v1,
-                    fn_rets,
+                    types,
                     struct_defs,
                     table_names,
                     workers,
@@ -844,7 +736,7 @@ fn outline_spawns_in_block(
                     outline_spawns_in_block(
                         eb,
                         &mut v2,
-                        fn_rets,
+                        types,
                         struct_defs,
                         table_names,
                         workers,
@@ -858,7 +750,7 @@ fn outline_spawns_in_block(
                 outline_spawns_in_block(
                     body,
                     &mut vb,
-                    fn_rets,
+                    types,
                     struct_defs,
                     table_names,
                     workers,
@@ -872,7 +764,7 @@ fn outline_spawns_in_block(
                 outline_spawns_in_block(
                     body,
                     &mut vb,
-                    fn_rets,
+                    types,
                     struct_defs,
                     table_names,
                     workers,
@@ -887,7 +779,7 @@ fn outline_spawns_in_block(
                 outline_spawns_in_block(
                     body,
                     &mut vb,
-                    fn_rets,
+                    types,
                     struct_defs,
                     table_names,
                     workers,

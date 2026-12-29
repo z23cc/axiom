@@ -1,0 +1,1181 @@
+//! Owned-temporary hoisting, left-to-right prefix binding, and drop/retain statement builders.
+
+use super::*;
+
+pub(super) fn make_retain_stmt(var: &str, span: Span) -> Stmt {
+    Stmt::ExprStmt {
+        expr: Expr::MethodCall {
+            receiver: var.to_string(),
+            method: "__retain".into(),
+            args: Vec::new(),
+            span,
+        },
+        span,
+    }
+}
+
+pub(super) fn make_drop_stmt(
+    var: &str,
+    span: Span,
+    kinds: &BTreeMap<String, OwnedKind>,
+    ip: &InterprocInfo,
+) -> Stmt {
+    if let Some(OwnedKind::Custom(idx)) = kinds.get(var) {
+        return Stmt::ExprStmt {
+            expr: Expr::Call {
+                callee: ip.drop_fn_names[*idx].clone(),
+                args: vec![CallArg {
+                    mode: ParamMode::Read,
+                    expr: Expr::Var(var.into(), span),
+                    span,
+                }],
+                span,
+            },
+            span,
+        };
+    }
+    Stmt::ExprStmt {
+        expr: Expr::MethodCall {
+            receiver: var.to_string(),
+            method: "__drop".into(),
+            args: Vec::new(),
+            span,
+        },
+        span,
+    }
+}
+
+pub(super) fn make_guarded_drop_stmt(
+    var: &str,
+    span: Span,
+    kinds: &BTreeMap<String, OwnedKind>,
+    flags: &BTreeMap<String, String>,
+    ip: &InterprocInfo,
+) -> Stmt {
+    let drop_stmt = make_drop_stmt(var, span, kinds, ip);
+    if let Some(flag_name) = flags.get(var) {
+        Stmt::If {
+            cond: Expr::Var(flag_name.clone(), span),
+            then_blk: Block {
+                stmts: vec![drop_stmt],
+                tail: None,
+                span,
+            },
+            else_blk: None,
+            span,
+        }
+    } else {
+        drop_stmt
+    }
+}
+
+pub(super) fn make_clear_flag_stmt(flag_name: &str, span: Span) -> Stmt {
+    Stmt::Assign {
+        target: LValue::Var(flag_name.to_string(), span),
+        op: AssignOp::Assign,
+        value: Expr::BoolLit(false, span),
+        span,
+    }
+}
+
+pub(super) fn expr_mentions_any(e: &Expr, names: &[(String, Span)]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let mut used = BTreeSet::new();
+    collect_all_vars_in_expr(e, &mut used);
+    names.iter().any(|(n, _)| used.contains(n))
+}
+
+pub(super) fn wrap_arm_expr_in_block(
+    expr: &mut Expr,
+    val_branch: bool,
+    visit: &mut impl FnMut(&mut Block, bool),
+) {
+    let sp = expr.span();
+    let orig = std::mem::replace(expr, Expr::UnitLit(sp));
+    let mut blk = Block {
+        stmts: Vec::new(),
+        tail: Some(Box::new(orig)),
+        span: sp,
+    };
+    visit(&mut blk, val_branch);
+    if blk.stmts.is_empty() {
+        *expr = *blk.tail.unwrap();
+    } else {
+        *expr = Expr::IfExpr {
+            cond: Box::new(Expr::BoolLit(true, sp)),
+            then_blk: blk,
+            else_blk: Block {
+                stmts: Vec::new(),
+                tail: None,
+                span: sp,
+            },
+            span: sp,
+        };
+    }
+}
+
+// Descend into expressions, giving every branch block (including `Match` arms & guards)
+// its own scoped `process_block` traversal so branch-local moves and drops stay isolated.
+pub(super) fn visit_expr_blocks(
+    expr: &mut Expr,
+    match_is_value: bool,
+    visit: &mut impl FnMut(&mut Block, bool),
+) {
+    match expr {
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            visit_expr_blocks(cond, true, visit);
+            visit(then_blk, true);
+            visit(else_blk, true);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            visit_expr_blocks(lhs, true, visit);
+            visit_expr_blocks(rhs, true, visit);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::Sanitize { expr, .. }
+        | Expr::Declassify { expr, .. }
+        | Expr::Comptime { expr, .. }
+        | Expr::FieldAccess { expr, .. }
+        | Expr::TableIndex { key: expr, .. } => visit_expr_blocks(expr, match_is_value, visit),
+        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
+            for a in args {
+                visit_expr_blocks(&mut a.expr, true, visit);
+            }
+        }
+        Expr::FormatStr { parts, .. } => {
+            for part in parts {
+                if let FormatPart::Expr(e) = part {
+                    visit_expr_blocks(e, true, visit);
+                }
+            }
+        }
+        Expr::VecLit { elems, .. } => {
+            for e in elems {
+                visit_expr_blocks(e, true, visit);
+            }
+        }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            for (_, e) in fields {
+                visit_expr_blocks(e, true, visit);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            visit_expr_blocks(scrutinee, true, visit);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    wrap_arm_expr_in_block(g, false, visit);
+                }
+                wrap_arm_expr_in_block(&mut arm.body, match_is_value, visit);
+            }
+        }
+        Expr::Handle { body, arms, .. } => {
+            visit_expr_blocks(body, match_is_value, visit);
+            for arm in arms {
+                visit_expr_blocks(&mut arm.body, true, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn expr_will_hoist_temp(
+    e: &Expr,
+    var_types: &BTreeMap<String, TypeExpr>,
+    borrowed_vars: &BTreeSet<String>,
+    soa_ret_vars: &BTreeSet<String>,
+    ip: &InterprocInfo,
+) -> bool {
+    match e {
+        Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::BoolLit(_, _)
+        | Expr::StrLit(_, _)
+        | Expr::UnitLit(_)
+        | Expr::Var(_, _)
+        | Expr::Old(_, _)
+        | Expr::Hole { .. }
+        | Expr::Closure { .. }
+        | Expr::Handle { .. }
+        | Expr::TierRpc { .. } => false,
+        Expr::Call { callee, args, .. } => {
+            if callee.ends_with("__drop") || callee.starts_with("__ax_drop_glue_") {
+                return false;
+            }
+            let takes = ip.fn_take_params.get(callee);
+            args.iter().enumerate().any(|(idx, arg)| {
+                if expr_will_hoist_temp(&arg.expr, var_types, borrowed_vars, soa_ret_vars, ip) {
+                    return true;
+                }
+                let is_take = arg.mode == ParamMode::Take
+                    || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false));
+                !is_take
+                    && infer_owned_ctor(&arg.expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
+                        .is_some_and(|(_, k, _)| ip.owns(k))
+            })
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            if matches!(method.as_str(), "__drop" | "__retain" | "send") {
+                return false;
+            }
+            let takes = ip.method_take_params(receiver, method, var_types);
+            args.iter().enumerate().any(|(idx, arg)| {
+                if expr_will_hoist_temp(&arg.expr, var_types, borrowed_vars, soa_ret_vars, ip) {
+                    return true;
+                }
+                let is_take = arg.mode == ParamMode::Take
+                    || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false))
+                    || is_container_store_arg(receiver, method, idx, var_types, ip);
+                !is_take
+                    && infer_owned_ctor(&arg.expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
+                        .is_some_and(|(_, k, _)| ip.owns(k))
+            })
+        }
+        Expr::FieldAccess { expr, .. } => {
+            expr_will_hoist_temp(expr, var_types, borrowed_vars, soa_ret_vars, ip)
+                || infer_owned_ctor(expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
+                    .is_some_and(|(_, k, _)| ip.owns(k))
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            if matches!(op, BinOp::And | BinOp::Or) {
+                expr_will_hoist_temp(lhs, var_types, borrowed_vars, soa_ret_vars, ip)
+            } else {
+                expr_will_hoist_temp(lhs, var_types, borrowed_vars, soa_ret_vars, ip)
+                    || expr_will_hoist_temp(rhs, var_types, borrowed_vars, soa_ret_vars, ip)
+            }
+        }
+        Expr::Unary { expr: x, .. }
+        | Expr::TableIndex { key: x, .. }
+        | Expr::Declassify { expr: x, .. }
+        | Expr::Sanitize { expr: x, .. }
+        | Expr::Comptime { expr: x, .. }
+        | Expr::Try { expr: x, .. }
+        | Expr::IfExpr { cond: x, .. }
+        | Expr::Match { scrutinee: x, .. } => {
+            expr_will_hoist_temp(x, var_types, borrowed_vars, soa_ret_vars, ip)
+        }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => fields
+            .iter()
+            .any(|(_, v)| expr_will_hoist_temp(v, var_types, borrowed_vars, soa_ret_vars, ip)),
+        Expr::VecLit { elems, .. } => elems
+            .iter()
+            .any(|el| expr_will_hoist_temp(el, var_types, borrowed_vars, soa_ret_vars, ip)),
+        Expr::FormatStr { parts, .. } => parts.iter().any(|p| match p {
+            FormatPart::Expr(ex) => {
+                expr_will_hoist_temp(ex, var_types, borrowed_vars, soa_ret_vars, ip)
+            }
+            FormatPart::Lit(_) => false,
+        }),
+    }
+}
+
+pub(super) fn should_bind_ord_prefix(
+    e: &Expr,
+    mode: ParamMode,
+    is_owned_transfer: bool,
+    var_types: &BTreeMap<String, TypeExpr>,
+    ip: &InterprocInfo,
+) -> bool {
+    if mode == ParamMode::Mut {
+        return false;
+    }
+    match e {
+        Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::BoolLit(_, _)
+        | Expr::StrLit(_, _)
+        | Expr::UnitLit(_) => false,
+        Expr::Var(vn, _) => {
+            if is_owned_transfer
+                || mode == ParamMode::Take
+                || vn.starts_with("__ax_tmp_")
+                || vn.starts_with("__ax_ord_")
+            {
+                return false;
+            }
+            // Do not rebind owned-handle variables (would create a duplicate handle alias).
+            // Scalar/copy variables MUST be bound so later hoisted operands cannot observe
+            // or overwrite their pre-mutation value.
+            var_types
+                .get(vn)
+                .and_then(|ty| ip.kind_from_type(ty))
+                .is_none()
+        }
+        _ => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bind_ord_prefix_expr(
+    slot: &mut Expr,
+    is_owned_transfer: bool,
+    in_arena: bool,
+    ip: &InterprocInfo,
+    var_kinds: &mut BTreeMap<String, OwnedKind>,
+    var_types: &mut BTreeMap<String, TypeExpr>,
+    borrowed_vars: &mut BTreeSet<String>,
+    soa_ret_vars: &BTreeSet<String>,
+    out: &mut Vec<Stmt>,
+    local_owned: &mut Vec<(String, Span)>,
+    outer_live: &mut Vec<(String, Span)>,
+    flags: &mut BTreeMap<String, String>,
+    counter: &mut usize,
+    inserted: &mut usize,
+    moves_tracked: &mut usize,
+) {
+    let sp = slot.span();
+    let inferred_ty = infer_expr_type(slot, None, var_types, soa_ret_vars, ip);
+    let owned_ctor = infer_owned_ctor(
+        slot,
+        inferred_ty.as_ref(),
+        var_types,
+        borrowed_vars,
+        soa_ret_vars,
+        ip,
+    );
+    let is_unit = matches!(inferred_ty, Some(TypeExpr::Unit));
+    let mut val = if is_unit {
+        std::mem::replace(slot, Expr::UnitLit(sp))
+    } else {
+        *counter += 1;
+        let ord = format!("__ax_ord_{}", *counter);
+        std::mem::replace(slot, Expr::Var(ord, sp))
+    };
+    {
+        let mut live = outer_live.to_vec();
+        live.extend(local_owned.iter().cloned());
+        let mut nested = |body: &mut Block, val_branch: bool| {
+            process_block(
+                body,
+                in_arena,
+                val_branch,
+                ip,
+                &mut var_kinds.clone(),
+                &mut var_types.clone(),
+                &mut borrowed_vars.clone(),
+                &mut soa_ret_vars.clone(),
+                Vec::new(),
+                &live,
+                flags,
+                counter,
+                inserted,
+                moves_tracked,
+            );
+        };
+        visit_expr_blocks(&mut val, true, &mut nested);
+    }
+    disarm_moved_expr(
+        &val,
+        sp,
+        ip,
+        var_types,
+        out,
+        local_owned,
+        outer_live,
+        flags,
+        moves_tracked,
+    );
+    if is_unit {
+        out.push(Stmt::ExprStmt {
+            expr: val,
+            span: sp,
+        });
+        return;
+    }
+    let ord = match slot {
+        Expr::Var(name, _) => name.clone(),
+        _ => unreachable!(),
+    };
+    out.push(Stmt::Let {
+        mutable: false,
+        name: ord.clone(),
+        ty: inferred_ty.clone(),
+        value: val,
+        span: sp,
+    });
+    if let Some(t) = inferred_ty {
+        var_types.insert(ord.clone(), t);
+    }
+    if let Some((owned_ty, kind, prov)) = owned_ctor {
+        var_kinds.insert(ord.clone(), kind);
+        var_types.entry(ord.clone()).or_insert(owned_ty);
+        if is_owned_transfer
+            && prov == Provenance::Owned
+            && ip.owns(kind)
+            && (!in_arena || matches!(kind, OwnedKind::Custom(_)))
+        {
+            local_owned.push((ord, sp));
+        }
+    } else {
+        borrowed_vars.insert(ord);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hoist_single_owned_temp(
+    slot: &mut Expr,
+    sp: Span,
+    ty: TypeExpr,
+    kind: OwnedKind,
+    prov: Provenance,
+    in_arena: bool,
+    ip: &InterprocInfo,
+    var_kinds: &mut BTreeMap<String, OwnedKind>,
+    var_types: &mut BTreeMap<String, TypeExpr>,
+    borrowed_vars: &BTreeSet<String>,
+    soa_ret_vars: &BTreeSet<String>,
+    out: &mut Vec<Stmt>,
+    stmt_temps: &mut Vec<(String, Span)>,
+    local_owned: &mut Vec<(String, Span)>,
+    outer_live: &mut Vec<(String, Span)>,
+    flags: &mut BTreeMap<String, String>,
+    counter: &mut usize,
+    inserted: &mut usize,
+    moves_tracked: &mut usize,
+) {
+    *counter += 1;
+    let tmp = format!("__ax_tmp_{}", *counter);
+    let mut val = std::mem::replace(slot, Expr::Var(tmp.clone(), sp));
+    if prov == Provenance::Mixed {
+        *counter += 1;
+        let flag = format!("__ax_live_{}_{}", tmp, *counter);
+        out.push(Stmt::Let {
+            mutable: true,
+            name: flag.clone(),
+            ty: Some(TypeExpr::Bool),
+            value: Expr::BoolLit(false, sp),
+            span: sp,
+        });
+        mark_owned_arms_set_flag_expr(&mut val, &flag, var_types, borrowed_vars, soa_ret_vars, ip);
+        flags.insert(tmp.clone(), flag);
+    }
+    {
+        let mut live = outer_live.to_vec();
+        live.extend(local_owned.iter().cloned());
+        let mut nested = |body: &mut Block, val_branch: bool| {
+            process_block(
+                body,
+                in_arena,
+                val_branch,
+                ip,
+                &mut var_kinds.clone(),
+                &mut var_types.clone(),
+                &mut borrowed_vars.clone(),
+                &mut soa_ret_vars.clone(),
+                Vec::new(),
+                &live,
+                flags,
+                counter,
+                inserted,
+                moves_tracked,
+            );
+        };
+        visit_expr_blocks(&mut val, true, &mut nested);
+    }
+    disarm_moved_expr(
+        &val,
+        sp,
+        ip,
+        var_types,
+        out,
+        local_owned,
+        outer_live,
+        flags,
+        moves_tracked,
+    );
+    out.push(Stmt::Let {
+        mutable: false,
+        name: tmp.clone(),
+        ty: Some(ty.clone()),
+        value: val,
+        span: sp,
+    });
+    var_kinds.insert(tmp.clone(), kind);
+    var_types.insert(tmp.clone(), ty);
+    stmt_temps.push((tmp, sp));
+}
+
+/// Hoist fresh owned temporaries passed as non-`take` call arguments or projected through
+/// field access so they are deterministically dropped immediately after the enclosing statement,
+/// while binding earlier operands left-to-right so evaluation order never changes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hoist_owned_temps_in_expr(
+    e: &mut Expr,
+    in_arena: bool,
+    ip: &InterprocInfo,
+    var_kinds: &mut BTreeMap<String, OwnedKind>,
+    var_types: &mut BTreeMap<String, TypeExpr>,
+    borrowed_vars: &mut BTreeSet<String>,
+    soa_ret_vars: &BTreeSet<String>,
+    out: &mut Vec<Stmt>,
+    stmt_temps: &mut Vec<(String, Span)>,
+    local_owned: &mut Vec<(String, Span)>,
+    outer_live: &mut Vec<(String, Span)>,
+    flags: &mut BTreeMap<String, String>,
+    counter: &mut usize,
+    inserted: &mut usize,
+    moves_tracked: &mut usize,
+) {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            if callee.ends_with("__drop") || callee.starts_with("__ax_drop_glue_") {
+                return;
+            }
+            let takes = ip.fn_take_params.get(callee);
+            let last_hoist = args.iter().enumerate().rev().find_map(|(idx, arg)| {
+                let is_take = arg.mode == ParamMode::Take
+                    || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false));
+                let will_hoist =
+                    expr_will_hoist_temp(&arg.expr, var_types, borrowed_vars, soa_ret_vars, ip)
+                        || (!is_take
+                            && infer_owned_ctor(
+                                &arg.expr,
+                                None,
+                                var_types,
+                                borrowed_vars,
+                                soa_ret_vars,
+                                ip,
+                            )
+                            .is_some_and(|(_, k, _)| ip.owns(k)));
+                will_hoist.then_some(idx)
+            });
+            let Some(lh) = last_hoist else {
+                return;
+            };
+            for (idx, arg) in args.iter_mut().enumerate() {
+                if idx > lh {
+                    break;
+                }
+                hoist_owned_temps_in_expr(
+                    &mut arg.expr,
+                    in_arena,
+                    ip,
+                    var_kinds,
+                    var_types,
+                    borrowed_vars,
+                    soa_ret_vars,
+                    out,
+                    stmt_temps,
+                    local_owned,
+                    outer_live,
+                    flags,
+                    counter,
+                    inserted,
+                    moves_tracked,
+                );
+                let is_take = arg.mode == ParamMode::Take
+                    || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false));
+                let mut hoisted_self = false;
+                if !is_take {
+                    if let Some((ty, kind, prov)) = infer_owned_ctor(
+                        &arg.expr,
+                        None,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        ip,
+                    ) {
+                        if ip.owns(kind) {
+                            hoist_single_owned_temp(
+                                &mut arg.expr,
+                                arg.span,
+                                ty,
+                                kind,
+                                prov,
+                                in_arena,
+                                ip,
+                                var_kinds,
+                                var_types,
+                                borrowed_vars,
+                                soa_ret_vars,
+                                out,
+                                stmt_temps,
+                                local_owned,
+                                outer_live,
+                                flags,
+                                counter,
+                                inserted,
+                                moves_tracked,
+                            );
+                            hoisted_self = true;
+                        }
+                    }
+                }
+                if !hoisted_self
+                    && idx < lh
+                    && should_bind_ord_prefix(&arg.expr, arg.mode, is_take, var_types, ip)
+                {
+                    bind_ord_prefix_expr(
+                        &mut arg.expr,
+                        is_take,
+                        in_arena,
+                        ip,
+                        var_kinds,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        out,
+                        local_owned,
+                        outer_live,
+                        flags,
+                        counter,
+                        inserted,
+                        moves_tracked,
+                    );
+                }
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            if matches!(method.as_str(), "__drop" | "__retain" | "send") {
+                return;
+            }
+            let takes = ip.method_take_params(receiver, method, var_types).cloned();
+            let last_hoist = args.iter().enumerate().rev().find_map(|(idx, arg)| {
+                let is_take = arg.mode == ParamMode::Take
+                    || takes
+                        .as_ref()
+                        .is_some_and(|tv| tv.get(idx).copied().unwrap_or(false))
+                    || is_container_store_arg(receiver, method, idx, var_types, ip);
+                let will_hoist =
+                    expr_will_hoist_temp(&arg.expr, var_types, borrowed_vars, soa_ret_vars, ip)
+                        || (!is_take
+                            && infer_owned_ctor(
+                                &arg.expr,
+                                None,
+                                var_types,
+                                borrowed_vars,
+                                soa_ret_vars,
+                                ip,
+                            )
+                            .is_some_and(|(_, k, _)| ip.owns(k)));
+                will_hoist.then_some(idx)
+            });
+            let Some(lh) = last_hoist else {
+                return;
+            };
+            for (idx, arg) in args.iter_mut().enumerate() {
+                if idx > lh {
+                    break;
+                }
+                hoist_owned_temps_in_expr(
+                    &mut arg.expr,
+                    in_arena,
+                    ip,
+                    var_kinds,
+                    var_types,
+                    borrowed_vars,
+                    soa_ret_vars,
+                    out,
+                    stmt_temps,
+                    local_owned,
+                    outer_live,
+                    flags,
+                    counter,
+                    inserted,
+                    moves_tracked,
+                );
+                let is_container_store =
+                    is_container_store_arg(receiver, method, idx, var_types, ip);
+                let is_take = arg.mode == ParamMode::Take
+                    || takes
+                        .as_ref()
+                        .is_some_and(|tv| tv.get(idx).copied().unwrap_or(false));
+                let mut hoisted_self = false;
+                if !is_take && !is_container_store {
+                    if let Some((ty, kind, prov)) = infer_owned_ctor(
+                        &arg.expr,
+                        None,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        ip,
+                    ) {
+                        if ip.owns(kind) {
+                            hoist_single_owned_temp(
+                                &mut arg.expr,
+                                arg.span,
+                                ty,
+                                kind,
+                                prov,
+                                in_arena,
+                                ip,
+                                var_kinds,
+                                var_types,
+                                borrowed_vars,
+                                soa_ret_vars,
+                                out,
+                                stmt_temps,
+                                local_owned,
+                                outer_live,
+                                flags,
+                                counter,
+                                inserted,
+                                moves_tracked,
+                            );
+                            hoisted_self = true;
+                        }
+                    }
+                }
+                if !hoisted_self
+                    && idx < lh
+                    && should_bind_ord_prefix(
+                        &arg.expr,
+                        arg.mode,
+                        is_take || is_container_store,
+                        var_types,
+                        ip,
+                    )
+                {
+                    bind_ord_prefix_expr(
+                        &mut arg.expr,
+                        is_take,
+                        in_arena,
+                        ip,
+                        var_kinds,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        out,
+                        local_owned,
+                        outer_live,
+                        flags,
+                        counter,
+                        inserted,
+                        moves_tracked,
+                    );
+                }
+            }
+        }
+        Expr::FieldAccess { expr, span, .. } => {
+            hoist_owned_temps_in_expr(
+                expr,
+                in_arena,
+                ip,
+                var_kinds,
+                var_types,
+                borrowed_vars,
+                soa_ret_vars,
+                out,
+                stmt_temps,
+                local_owned,
+                outer_live,
+                flags,
+                counter,
+                inserted,
+                moves_tracked,
+            );
+            if let Some((ty, kind, prov)) =
+                infer_owned_ctor(expr, None, var_types, borrowed_vars, soa_ret_vars, ip)
+            {
+                if ip.owns(kind) {
+                    hoist_single_owned_temp(
+                        expr.as_mut(),
+                        *span,
+                        ty,
+                        kind,
+                        prov,
+                        in_arena,
+                        ip,
+                        var_kinds,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        out,
+                        stmt_temps,
+                        local_owned,
+                        outer_live,
+                        flags,
+                        counter,
+                        inserted,
+                        moves_tracked,
+                    );
+                }
+            }
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            if matches!(op, BinOp::And | BinOp::Or) {
+                // Never hoist temporaries out of a short-circuit RHS; desugar_short_circuit_expr
+                // already converts short-circuit operators with RHS temporaries/moves into `if`.
+                hoist_owned_temps_in_expr(
+                    lhs,
+                    in_arena,
+                    ip,
+                    var_kinds,
+                    var_types,
+                    borrowed_vars,
+                    soa_ret_vars,
+                    out,
+                    stmt_temps,
+                    local_owned,
+                    outer_live,
+                    flags,
+                    counter,
+                    inserted,
+                    moves_tracked,
+                );
+                return;
+            }
+            let rhs_hoists = expr_will_hoist_temp(rhs, var_types, borrowed_vars, soa_ret_vars, ip);
+            hoist_owned_temps_in_expr(
+                lhs,
+                in_arena,
+                ip,
+                var_kinds,
+                var_types,
+                borrowed_vars,
+                soa_ret_vars,
+                out,
+                stmt_temps,
+                local_owned,
+                outer_live,
+                flags,
+                counter,
+                inserted,
+                moves_tracked,
+            );
+            if rhs_hoists {
+                if should_bind_ord_prefix(lhs, ParamMode::Read, false, var_types, ip) {
+                    bind_ord_prefix_expr(
+                        lhs.as_mut(),
+                        false,
+                        in_arena,
+                        ip,
+                        var_kinds,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        out,
+                        local_owned,
+                        outer_live,
+                        flags,
+                        counter,
+                        inserted,
+                        moves_tracked,
+                    );
+                }
+                hoist_owned_temps_in_expr(
+                    rhs,
+                    in_arena,
+                    ip,
+                    var_kinds,
+                    var_types,
+                    borrowed_vars,
+                    soa_ret_vars,
+                    out,
+                    stmt_temps,
+                    local_owned,
+                    outer_live,
+                    flags,
+                    counter,
+                    inserted,
+                    moves_tracked,
+                );
+            }
+        }
+        Expr::Unary { expr: x, .. }
+        | Expr::TableIndex { key: x, .. }
+        | Expr::Declassify { expr: x, .. }
+        | Expr::Sanitize { expr: x, .. }
+        | Expr::Comptime { expr: x, .. }
+        | Expr::Try { expr: x, .. }
+        | Expr::IfExpr { cond: x, .. }
+        | Expr::Match { scrutinee: x, .. } => hoist_owned_temps_in_expr(
+            x,
+            in_arena,
+            ip,
+            var_kinds,
+            var_types,
+            borrowed_vars,
+            soa_ret_vars,
+            out,
+            stmt_temps,
+            local_owned,
+            outer_live,
+            flags,
+            counter,
+            inserted,
+            moves_tracked,
+        ),
+        Expr::StructLit { name, fields, .. } => {
+            let owned_fields = ip.struct_owned_fields.get(name);
+            let Some(lh) = fields.iter().enumerate().rev().find_map(|(idx, (_, v))| {
+                expr_will_hoist_temp(v, var_types, borrowed_vars, soa_ret_vars, ip).then_some(idx)
+            }) else {
+                return;
+            };
+            for (idx, (fname, v)) in fields.iter_mut().enumerate() {
+                if idx > lh {
+                    break;
+                }
+                hoist_owned_temps_in_expr(
+                    v,
+                    in_arena,
+                    ip,
+                    var_kinds,
+                    var_types,
+                    borrowed_vars,
+                    soa_ret_vars,
+                    out,
+                    stmt_temps,
+                    local_owned,
+                    outer_live,
+                    flags,
+                    counter,
+                    inserted,
+                    moves_tracked,
+                );
+                let is_owned_field = owned_fields.is_some_and(|of| of.contains(fname));
+                if idx < lh
+                    && should_bind_ord_prefix(v, ParamMode::Read, is_owned_field, var_types, ip)
+                {
+                    bind_ord_prefix_expr(
+                        v,
+                        is_owned_field,
+                        in_arena,
+                        ip,
+                        var_kinds,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        out,
+                        local_owned,
+                        outer_live,
+                        flags,
+                        counter,
+                        inserted,
+                        moves_tracked,
+                    );
+                }
+            }
+        }
+        Expr::VariantLit { fields, .. } => {
+            let Some(lh) = fields.iter().enumerate().rev().find_map(|(idx, (_, v))| {
+                expr_will_hoist_temp(v, var_types, borrowed_vars, soa_ret_vars, ip).then_some(idx)
+            }) else {
+                return;
+            };
+            for (idx, (_, v)) in fields.iter_mut().enumerate() {
+                if idx > lh {
+                    break;
+                }
+                hoist_owned_temps_in_expr(
+                    v,
+                    in_arena,
+                    ip,
+                    var_kinds,
+                    var_types,
+                    borrowed_vars,
+                    soa_ret_vars,
+                    out,
+                    stmt_temps,
+                    local_owned,
+                    outer_live,
+                    flags,
+                    counter,
+                    inserted,
+                    moves_tracked,
+                );
+                if idx < lh && should_bind_ord_prefix(v, ParamMode::Read, false, var_types, ip) {
+                    bind_ord_prefix_expr(
+                        v,
+                        false,
+                        in_arena,
+                        ip,
+                        var_kinds,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        out,
+                        local_owned,
+                        outer_live,
+                        flags,
+                        counter,
+                        inserted,
+                        moves_tracked,
+                    );
+                }
+            }
+        }
+        Expr::VecLit { elems, .. } => {
+            let Some(lh) = elems.iter().enumerate().rev().find_map(|(idx, el)| {
+                expr_will_hoist_temp(el, var_types, borrowed_vars, soa_ret_vars, ip).then_some(idx)
+            }) else {
+                return;
+            };
+            for (idx, el) in elems.iter_mut().enumerate() {
+                if idx > lh {
+                    break;
+                }
+                hoist_owned_temps_in_expr(
+                    el,
+                    in_arena,
+                    ip,
+                    var_kinds,
+                    var_types,
+                    borrowed_vars,
+                    soa_ret_vars,
+                    out,
+                    stmt_temps,
+                    local_owned,
+                    outer_live,
+                    flags,
+                    counter,
+                    inserted,
+                    moves_tracked,
+                );
+                if idx < lh && should_bind_ord_prefix(el, ParamMode::Read, false, var_types, ip) {
+                    bind_ord_prefix_expr(
+                        el,
+                        false,
+                        in_arena,
+                        ip,
+                        var_kinds,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        out,
+                        local_owned,
+                        outer_live,
+                        flags,
+                        counter,
+                        inserted,
+                        moves_tracked,
+                    );
+                }
+            }
+        }
+        Expr::FormatStr { parts, .. } => {
+            let Some(lh) = parts.iter().enumerate().rev().find_map(|(idx, p)| match p {
+                FormatPart::Expr(ex) => {
+                    expr_will_hoist_temp(ex, var_types, borrowed_vars, soa_ret_vars, ip)
+                        .then_some(idx)
+                }
+                FormatPart::Lit(_) => None,
+            }) else {
+                return;
+            };
+            for (idx, p) in parts.iter_mut().enumerate() {
+                if idx > lh {
+                    break;
+                }
+                if let FormatPart::Expr(ex) = p {
+                    hoist_owned_temps_in_expr(
+                        ex,
+                        in_arena,
+                        ip,
+                        var_kinds,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        out,
+                        stmt_temps,
+                        local_owned,
+                        outer_live,
+                        flags,
+                        counter,
+                        inserted,
+                        moves_tracked,
+                    );
+                    if idx < lh && should_bind_ord_prefix(ex, ParamMode::Read, false, var_types, ip)
+                    {
+                        bind_ord_prefix_expr(
+                            ex,
+                            false,
+                            in_arena,
+                            ip,
+                            var_kinds,
+                            var_types,
+                            borrowed_vars,
+                            soa_ret_vars,
+                            out,
+                            local_owned,
+                            outer_live,
+                            flags,
+                            counter,
+                            inserted,
+                            moves_tracked,
+                        );
+                    }
+                }
+            }
+        }
+        Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::BoolLit(_, _)
+        | Expr::StrLit(_, _)
+        | Expr::UnitLit(_)
+        | Expr::Var(_, _)
+        | Expr::Old(_, _)
+        | Expr::Hole { .. }
+        | Expr::Handle { .. }
+        | Expr::Closure { .. }
+        | Expr::TierRpc { .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn disarm_var_name(
+    vn: &str,
+    span: Span,
+    out: &mut Vec<Stmt>,
+    local_owned: &mut Vec<(String, Span)>,
+    inherited: &mut Vec<(String, Span)>,
+    flags: &BTreeMap<String, String>,
+    moves_tracked: &mut usize,
+) {
+    if let Some(flag_name) = flags.get(vn) {
+        out.push(make_clear_flag_stmt(flag_name, span));
+    }
+    for live in [local_owned, inherited] {
+        let before = live.len();
+        live.retain(|(n, _)| n != vn);
+        *moves_tracked += before - live.len();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn disarm_moved_expr(
+    e: &Expr,
+    span: Span,
+    ip: &InterprocInfo,
+    var_types: &BTreeMap<String, TypeExpr>,
+    out: &mut Vec<Stmt>,
+    local_owned: &mut Vec<(String, Span)>,
+    inherited: &mut Vec<(String, Span)>,
+    flags: &BTreeMap<String, String>,
+    moves_tracked: &mut usize,
+) {
+    let mut moved_now = BTreeSet::new();
+    collect_moved_in_expr(e, ip, var_types, &mut moved_now);
+    if !moved_now.is_empty() {
+        for vn in &moved_now {
+            if let Some(flag_name) = flags.get(vn) {
+                out.push(make_clear_flag_stmt(flag_name, span));
+            }
+        }
+        for live in [local_owned, inherited] {
+            let before = live.len();
+            live.retain(|(vn, _)| !moved_now.contains(vn));
+            *moves_tracked += before - live.len();
+        }
+    }
+}

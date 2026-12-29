@@ -635,3 +635,103 @@ fn generated_names_do_not_alias_parameters() {
         assert_claim(source, "r == 1", status);
     }
 }
+
+#[test]
+fn mutual_recursion_through_contracted_callee_does_not_falsely_prove_decreases() {
+    assert_statuses(
+        "fn g(n: u64) -> u64 ensures |r| { r == 0 } { f(n) }
+         fn f(n: u64) -> u64 decreases n ensures |r| { r == 0 } {
+             if n == 0 { 0 } else { g(n) }
+         }",
+        &[("f", FallbackSim)],
+    );
+    // Non-cyclic contracted helper still proves termination cleanly.
+    assert_statuses(
+        "fn dec1(n: u64) -> u64 requires { n > 0 } ensures |r| { r == n - 1 } { n - 1 }
+         fn f(n: u64) -> u64 decreases n ensures |r| { r == 0 } {
+             if n == 0 { 0 } else { f(dec1(n)) }
+         }",
+        &[("dec1", Proven), ("f", Proven)],
+    );
+}
+
+#[test]
+fn proof_failed_is_not_masked_by_earlier_untracked_fallback() {
+    // `v.len() + 1` triggers an untracked overflow obligation (FallbackSim),
+    // but the postcondition `r == 0` is deterministically false (ProofFailed).
+    assert_claim(
+        "fn f(v: Vec) -> u64 CLAIM {
+             let tmp = v.len() + 1;
+             1
+         }",
+        "r == 0",
+        ProofFailed,
+    );
+}
+
+#[test]
+fn generic_copies_enforce_concurrent_and_arena_ownership() {
+    let send_src = "module m
+        fn forward<T>(x: T, ch: Channel<Vec>) {
+            ch.send(x);
+        }
+        fn main() -> u64 {
+            let v = Vec.new();
+            let ch = Channel<Vec>.new();
+            forward(v, ch);
+            0
+        }";
+    let m = axiom::parser::parse_module(send_src).unwrap();
+    let res = axiom::check::check_module(&m);
+    assert!(
+        res.diagnostics
+            .iter()
+            .any(|d| d.code == "CONCURRENT_SEND_REQUIRES_TAKE"),
+        "expected CONCURRENT_SEND_REQUIRES_TAKE, got: {:?}",
+        res.diagnostics
+    );
+
+    let spawn_src = "module m
+        fn share_in_spawn<T>(x: T) -> u64 {
+            spawn {
+                let copy_v = x;
+            }
+            0
+        }
+        fn main() -> u64 {
+            let v = Vec.new();
+            share_in_spawn(v)
+        }";
+    let m2 = axiom::parser::parse_module(spawn_src).unwrap();
+    let res2 = axiom::check::check_module(&m2);
+    assert!(
+        res2.diagnostics
+            .iter()
+            .any(|d| d.code == "CONCURRENT_SHARED_OWNED_HANDLE"),
+        "expected CONCURRENT_SHARED_OWNED_HANDLE on generic copy, got: {:?}",
+        res2.diagnostics
+    );
+
+    let arena_src = "module m
+        fn leak_arena<T>(x: T) -> u64 {
+            let mut out: T = x;
+            arena {
+                let inner: T = out;
+                out = inner;
+            }
+            0
+        }
+        fn main() -> u64 {
+            let v = Vec.new();
+            leak_arena(v)
+        }";
+    let m3 = axiom::parser::parse_module(arena_src).unwrap();
+    let res3 = axiom::check::check_module(&m3);
+    assert!(
+        res3.diagnostics
+            .iter()
+            .any(|d| d.code == "ARENA_ESCAPE_VIOLATION"),
+        "expected ARENA_ESCAPE_VIOLATION on generic copy, got: {:?}",
+        res3.diagnostics
+    );
+}

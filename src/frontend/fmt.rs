@@ -242,7 +242,7 @@ fn indent(level: usize) -> String {
     "    ".repeat(level)
 }
 
-fn format_block(b: &Block, level: usize) -> String {
+pub fn format_block(b: &Block, level: usize) -> String {
     let mut out = String::from("{\n");
     for stmt in &b.stmts {
         out.push_str(&indent(level + 1));

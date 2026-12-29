@@ -1,0 +1,113 @@
+//! Z3 SMT-LIB2 script emission, query execution, and model counterexample parsing.
+
+use super::*;
+
+pub(super) enum Z3Outcome {
+    Unsat,
+    Sat(BTreeMap<String, String>),
+    Unknown(String),
+}
+
+pub(super) fn check_obligation_with_z3(symbols: &Symbols, ob: &Obligation) -> Z3Outcome {
+    let mut script = String::new();
+    script.push_str("(set-option :produce-models true)\n");
+    script.push_str("(set-option :rlimit 5000000)\n");
+    let terms = (ob.extra_assumptions.iter().chain(&ob.path_conds))
+        .chain([&ob.assertion])
+        .chain(ob.inspect_exprs.iter().map(|(_, term)| term));
+    // A symbol comes after those in its own term.
+    for i in symbols.reached_by(terms) {
+        let Symbol {
+            name, sort, term, ..
+        } = &symbols.list[i];
+        script.push_str(&match term {
+            Some(term) => format!("(define-fun {name} () {sort} {term})\n"),
+            None => format!("(declare-const {name} {sort})\n"),
+        });
+    }
+    for a in &ob.extra_assumptions {
+        script.push_str(&format!("(assert {})\n", a));
+    }
+    for pc in &ob.path_conds {
+        script.push_str(&format!("(assert {})\n", pc));
+    }
+    // Check negation of the obligation: UNSAT => Proven! SAT => Counterexample found!
+    script.push_str(&format!("(assert (not {}))\n", ob.assertion));
+    script.push_str("(check-sat)\n");
+    let gv_cmd = if !ob.inspect_exprs.is_empty() {
+        let exprs: Vec<&str> = ob.inspect_exprs.iter().map(|(_, e)| e.as_str()).collect();
+        Some(format!("(get-value ({}))\n", exprs.join(" ")))
+    } else {
+        None
+    };
+
+    match z3_pool::query_z3(&script, gv_cmd.as_deref()) {
+        Ok(reply) => match reply.status.as_str() {
+            "unsat" => Z3Outcome::Unsat,
+            "sat" => {
+                let vals = parse_z3_get_value(&reply.model_raw, &ob.inspect_exprs);
+                Z3Outcome::Sat(vals)
+            }
+            other => Z3Outcome::Unknown(other.to_string()),
+        },
+        Err(e) => Z3Outcome::Unknown(e),
+    }
+}
+
+pub(super) fn parse_z3_get_value(
+    raw: &str,
+    inspect: &[(String, String)],
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    // Parse top-level `( (expr val) (expr val) ... )`
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+
+    let mut pairs = Vec::new();
+    let mut depth = 0i32;
+    let mut start = None;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(st) = start {
+                        pairs.push(&inner[st + 1..i]);
+                    }
+                    start = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (idx, pair) in pairs.iter().enumerate() {
+        if let Some((label, expr_smt)) = inspect.get(idx) {
+            let val_raw = pair
+                .trim()
+                .strip_prefix(expr_smt.as_str())
+                .unwrap_or(pair)
+                .trim();
+            // Clean negative numbers like `(- 5)` -> `-5`
+            let cleaned = if let Some(neg) = val_raw
+                .strip_prefix("(- ")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                format!("-{}", neg.trim())
+            } else {
+                val_raw.to_string()
+            };
+            map.insert(label.clone(), cleaned);
+        }
+    }
+    map
+}

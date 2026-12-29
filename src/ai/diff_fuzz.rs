@@ -97,7 +97,18 @@ fn jit_to_canonical_bits(v: &JitValue) -> (u8, u64) {
 /// Generate a deterministic, valid, terminating, overflow-safe Axiom stress program for `seed`.
 pub fn generate_stress_program(case_idx: usize, seed: u64) -> (&'static str, String) {
     let mut rng = Rng::new(seed ^ ((case_idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95)));
-    match case_idx % 5 {
+    let family_id = match case_idx % 16 {
+        0 | 5 | 10 => 0,
+        1 | 6 | 11 => 1,
+        2 | 7 => 2,
+        3 | 8 => 3,
+        4 | 9 => 4,
+        12 => 5,
+        13 => 6,
+        14 => 7,
+        _ => 8,
+    };
+    match family_id {
         0 => (
             "high_reg_pressure_spill",
             gen_high_pressure_spill(&mut rng, case_idx),
@@ -114,9 +125,25 @@ pub fn generate_stress_program(case_idx: usize, seed: u64) -> (&'static str, Str
             "signed_i64_diamond_phis",
             gen_signed_i64_diamond(&mut rng, case_idx),
         ),
-        _ => (
+        4 => (
             "nested_calls_callee_saved_spills",
             gen_nested_calls_spill(&mut rng, case_idx),
+        ),
+        5 => (
+            "full_ssa_nested_struct_and_mut",
+            gen_nested_struct_mut(&mut rng, case_idx),
+        ),
+        6 => (
+            "full_ssa_payload_enum_match_guards",
+            gen_payload_enum_match(&mut rng, case_idx),
+        ),
+        7 => (
+            "full_ssa_vec_cond_take_and_drop",
+            gen_vec_cond_take_drop(&mut rng, case_idx),
+        ),
+        _ => (
+            "full_ssa_generics_mixed_signedness",
+            gen_generics_mixed_signedness(&mut rng, case_idx),
         ),
     }
 }
@@ -331,6 +358,170 @@ fn gen_nested_calls_spill(rng: &mut Rng, idx: usize) -> String {
     s
 }
 
+/// Family 5: Full-SSA Nested Structs + `mut` Param Write-Back + Loop + IEEE-754 f64.
+fn gen_nested_struct_mut(rng: &mut Rng, idx: usize) -> String {
+    let n = rng.range(4, 15);
+    let init_a = rng.range(5, 80) as i64 - 40;
+    let step_a = rng.range(1, 9) as i64;
+    let init_tag = rng.range(1, 50);
+    let scale = rng.range(1, 7) as f64 * 0.5;
+    format!(
+        "module fuzz_f5_{idx}\n\
+         struct Inner {{ a: i64, b: f64 }}\n\
+         struct Outer {{ inner: Inner, tag: u64 }}\n\
+         fn step_outer(mut o: Outer, k: u64) -> i64 {{\n\
+             let mut next_a: i64 = o.inner.a + {step_a};\n\
+             if (k & 1) == 0 {{\n\
+                 next_a = next_a - 3;\n\
+             }} else {{\n\
+                 next_a = next_a + 2;\n\
+             }}\n\
+             let next_b: f64 = o.inner.b + {scale:.1};\n\
+             o.inner = Inner {{ a: next_a, b: next_b }};\n\
+             o.tag = o.tag + k + 1;\n\
+             o.inner.a\n\
+         }}\n\
+         fn main() -> i64 {{\n\
+             let mut o = Outer {{ inner: Inner {{ a: {init_a}, b: 1.5 }}, tag: {init_tag} }};\n\
+             let mut acc: i64 = 0;\n\
+             let mut i: u64 = 0;\n\
+             while i < {n} {{\n\
+                 acc = acc + step_outer(mut o, i);\n\
+                 i = i + 1;\n\
+             }}\n\
+             let bonus: i64 = if o.inner.b > 3.0 {{ 17 }} else {{ -11 }};\n\
+             acc + o.inner.a + bonus + (o.tag % 97)\n\
+         }}\n"
+    )
+}
+
+/// Family 6: Full-SSA Payload Enum + Match Guards + Variable Binding + Early Return.
+fn gen_payload_enum_match(rng: &mut Rng, idx: usize) -> String {
+    let n = rng.range(5, 16);
+    let thresh = rng.range(3, 12) as i64;
+    let bias = rng.range(1, 25) as i64;
+    format!(
+        "module fuzz_f6_{idx}\n\
+         enum Packet {{\n\
+             Signed {{ v: i64 }},\n\
+             Raw {{ u: u64 }},\n\
+             Empty,\n\
+         }}\n\
+         fn eval_pkt(p: Packet, k: i64) -> i64 {{\n\
+             if k == 0 {{\n\
+                 return {bias} + 3;\n\
+             }}\n\
+             match p {{\n\
+                 Packet.Signed(s) if s.v < -{thresh} => s.v / 2 - k,\n\
+                 Packet.Signed(s) => s.v * 3 + {bias},\n\
+                 Packet.Raw(r) if r.u > 20 => (r.u % 19) - k,\n\
+                 Packet.Raw(r) => r.u + 5,\n\
+                 Packet.Empty => -7,\n\
+             }}\n\
+         }}\n\
+         fn main() -> i64 {{\n\
+             let mut sum: i64 = 0;\n\
+             let mut i: i64 = 0;\n\
+             while i < {n} {{\n\
+                 let rem: i64 = i % 3;\n\
+                 let p: Packet = if rem == 0 {{\n\
+                     Packet.Signed {{ v: (i * 5) - 30 }}\n\
+                 }} else {{\n\
+                     if rem == 1 {{\n\
+                         let uval: u64 = 4;\n\
+                         Packet.Raw {{ u: uval + (i * 7) }}\n\
+                     }} else {{\n\
+                         Packet.Empty\n\
+                     }}\n\
+                 }};\n\
+                 sum = sum + eval_pkt(p, i - 4);\n\
+                 i = i + 1;\n\
+             }}\n\
+             sum\n\
+         }}\n"
+    )
+}
+
+/// Family 7: Full-SSA `Vec` + Conditional `take` Ownership Moves + Zero-Leak Telemetry Check.
+fn gen_vec_cond_take_drop(rng: &mut Rng, idx: usize) -> String {
+    let n = rng.range(4, 14);
+    let take_bit = rng.range(0, 2);
+    let seed_mul = rng.range(3, 19);
+    format!(
+        "module fuzz_f7_{idx}\n\
+         fn consume_vec(take v: Vec) -> u64 {{\n\
+             let mut s: u64 = 0;\n\
+             let mut i: u64 = 0;\n\
+             let len: u64 = v.len();\n\
+             while i < len {{\n\
+                 s = s + v.get(i);\n\
+                 i = i + 1;\n\
+             }}\n\
+             s + len\n\
+         }}\n\
+         fn run_once(k: u64) -> u64 {{\n\
+             let mut v = Vec.new();\n\
+             let mut i: u64 = 0;\n\
+             while i < {n} {{\n\
+                 v.push((i * {seed_mul} + k) & 255);\n\
+                 i = i + 1;\n\
+             }}\n\
+             let mut out: u64 = 0;\n\
+             if (k & 1) == {take_bit} {{\n\
+                 out = consume_vec(take v);\n\
+             }} else {{\n\
+                 out = v.get(0) + v.get(v.len() - 1) + v.len();\n\
+             }}\n\
+             out\n\
+         }}\n\
+         fn main() -> u64 {{\n\
+             let before: u64 = Mem.live_allocs();\n\
+             let mut total: u64 = 0;\n\
+             let mut k: u64 = 0;\n\
+             while k < 6 {{\n\
+                 total = total + run_once(k);\n\
+                 k = k + 1;\n\
+             }}\n\
+             let after: u64 = Mem.live_allocs();\n\
+             if after == before {{ total }} else {{ 999999999 }}\n\
+         }}\n"
+    )
+}
+
+/// Family 8: Full-SSA Generic Functions + Signed `i64` / Unsigned `u64` / `f64` Exact Typing.
+fn gen_generics_mixed_signedness(rng: &mut Rng, idx: usize) -> String {
+    let neg_a = -(rng.range(10, 200) as i64);
+    let neg_b = -(rng.range(3, 17) as i64);
+    let u_a = rng.range(10, 300);
+    let u_b = rng.range(2, 13);
+    let fl = rng.range(1, 9) as f64 * 0.5;
+    let pick_flag = if rng.range(0, 2) == 0 {
+        "true"
+    } else {
+        "false"
+    };
+    format!(
+        "module fuzz_f8_{idx}\n\
+         fn id<T>(x: T) -> T {{ x }}\n\
+         fn pick<T>(flag: bool, a: T, b: T) -> T {{\n\
+             if flag {{ a }} else {{ b }}\n\
+         }}\n\
+         fn signed_mix(a: i64, b: i64) -> i64 {{\n\
+             let chosen = pick({pick_flag}, a, a - 15);\n\
+             let q = id(chosen) / b;\n\
+             let r = id(chosen) % b;\n\
+             q * 10 + r\n\
+         }}\n\
+         fn main() -> i64 {{\n\
+             let s = signed_mix({neg_a}, {neg_b});\n\
+             let u = id({u_a}) / id({u_b});\n\
+             let f = pick(true, {fl:.1}, 2.5) + id(1.5);\n\
+             let f_tag: i64 = if f > 3.0 {{ 100 }} else {{ -100 }};\n\
+             s + u + f_tag\n\
+         }}\n"
+    )
+}
+
 /// Run `count` randomized multi-family compiler differential fuzzing cases across
 /// AST Interpreter, Post-SSA Optimized AST, Live Native JIT, and Cross-Target ARM64+x86_64 codegen!
 pub fn run_differential_fuzz(count: usize, base_seed: u64) -> DiffFuzzReport {
@@ -531,8 +722,9 @@ pub fn render_diff_fuzz_json(rep: &DiffFuzzReport) -> String {
 }
 
 pub fn render_diff_fuzz_human(rep: &DiffFuzzReport) -> String {
-    let mut out =
-        String::from("=== Axiom v3.1 Zero-Miscompilation Differential Compiler Fuzzer ===\n");
+    let mut out = String::from(
+        "=== Axiom v3.2 Zero-Miscompilation Differential Compiler Fuzzer (9 Families) ===\n",
+    );
     out.push_str(&format!(
         "  Programs Verified:  {}/{} ({:.2} ms)\n  SSA-Direct Fns:     ARM64={} | x86_64={}\n  Spill Slots Proven: ARM64={} | x86_64={}\n  4× Unrolled Loops:  {}\n  IEEE-754 f64 Ops:   {}\n  Divergences Found:  {}\n",
         rep.programs_passed,

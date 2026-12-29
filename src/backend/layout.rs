@@ -228,3 +228,323 @@ impl NativeTypeLayout {
         }
     }
 }
+
+pub(crate) struct FullSsaSlotStats {
+    pub slots_reused: usize,
+    pub dead_slots_elided: usize,
+}
+
+/// Assign stack offsets for all remaining 1-word non-dedicated `SsaInst` values using exact
+/// backward CFG liveness:
+///   1. Dead 1-word values get no stack slot (`dead_slots_elided`).
+///   2. Block-local 1-word temporaries share a tiny linear-scan scratch pool across all blocks.
+///   3. Cross-block 1-word values are packed via greedy interference-graph coloring.
+///
+/// Dedicated values (params, phis, allocas, multi-word aggregates) keep their own offsets in
+/// `val_offs`, guaranteeing TCO param stores, address-taken allocas, and sequential phi moves
+/// are never aliased.
+pub(crate) fn assign_full_ssa_1word_slots(
+    ssa: &crate::opt::ssa::SsaFn,
+    val_words: &std::collections::HashMap<crate::opt::ssa::ValueId, usize>,
+    val_offs: &mut std::collections::HashMap<crate::opt::ssa::ValueId, usize>,
+    frame_bytes: &mut usize,
+) -> FullSsaSlotStats {
+    use crate::opt::ssa::{BlockId, Terminator, ValueId};
+    use std::collections::HashMap;
+
+    let nblocks = ssa.blocks.len();
+    if nblocks == 0 {
+        return FullSsaSlotStats {
+            slots_reused: 0,
+            dead_slots_elided: 0,
+        };
+    }
+
+    // Collect candidate 1-word non-dedicated instruction values and their definition sites.
+    let mut candidates: BTreeSet<ValueId> = BTreeSet::new();
+    let mut def_site: HashMap<ValueId, (BlockId, usize)> = HashMap::new();
+    for bb in &ssa.blocks {
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            if !val_offs.contains_key(&inst.id) && val_words.get(&inst.id).copied() == Some(1) {
+                candidates.insert(inst.id);
+                def_site.insert(inst.id, (bb.id, idx));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return FullSsaSlotStats {
+            slots_reused: 0,
+            dead_slots_elided: 0,
+        };
+    }
+
+    // Precompute outgoing phi-edge uses per predecessor block.
+    let mut phi_edge_uses: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); nblocks];
+    for bb in &ssa.blocks {
+        for phi in &bb.phis {
+            for &(pred, val) in &phi.incoming {
+                if pred < nblocks && candidates.contains(&val) {
+                    phi_edge_uses[pred].insert(val);
+                }
+            }
+        }
+    }
+
+    // Compute per-block upward-exposed uses (`ue_use`), definitions (`defs`), and last local use.
+    let mut ue_use: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); nblocks];
+    let mut defs: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); nblocks];
+    let mut last_use_in_def_bb: HashMap<ValueId, usize> = HashMap::new();
+
+    for bb in &ssa.blocks {
+        let mut defined_here: BTreeSet<ValueId> = BTreeSet::new();
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            for opnd in inst.op.operands() {
+                if candidates.contains(&opnd) {
+                    if defined_here.contains(&opnd) {
+                        last_use_in_def_bb.insert(opnd, idx);
+                    } else {
+                        ue_use[bb.id].insert(opnd);
+                    }
+                }
+            }
+            if candidates.contains(&inst.id) {
+                defined_here.insert(inst.id);
+                defs[bb.id].insert(inst.id);
+            }
+        }
+        let term_pt = bb.insts.len();
+        let mut record_term = |v: ValueId| {
+            if candidates.contains(&v) {
+                if defined_here.contains(&v) {
+                    last_use_in_def_bb.insert(v, term_pt);
+                } else {
+                    ue_use[bb.id].insert(v);
+                }
+            }
+        };
+        match bb.term {
+            Terminator::Branch { cond, .. } => record_term(cond),
+            Terminator::Return(Some(v)) => record_term(v),
+            _ => {}
+        }
+    }
+
+    // Standard iterative backward dataflow liveness over the CFG.
+    let mut live_in: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); nblocks];
+    let mut live_out: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); nblocks];
+    loop {
+        let mut changed = false;
+        for b in (0..nblocks).rev() {
+            let mut out_set = phi_edge_uses[b].clone();
+            for &succ in &ssa.blocks[b].succs {
+                if succ < nblocks {
+                    out_set.extend(live_in[succ].iter().copied());
+                }
+            }
+            let mut in_set = ue_use[b].clone();
+            for &v in &out_set {
+                if !defs[b].contains(&v) {
+                    in_set.insert(v);
+                }
+            }
+            if out_set != live_out[b] || in_set != live_in[b] {
+                live_out[b] = out_set;
+                live_in[b] = in_set;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Partition candidates into dead, block-local, and cross-block values.
+    let mut dead_slots_elided = 0usize;
+    let mut local_by_bb: Vec<Vec<(ValueId, usize, usize)>> = vec![Vec::new(); nblocks];
+    let mut cross_block: BTreeSet<ValueId> = BTreeSet::new();
+
+    for &v in &candidates {
+        let (bb, def_idx) = def_site[&v];
+        let escapes_bb = live_out[bb].contains(&v);
+        if escapes_bb {
+            cross_block.insert(v);
+        } else if let Some(&last_use) = last_use_in_def_bb.get(&v) {
+            local_by_bb[bb].push((v, def_idx, last_use));
+        } else {
+            dead_slots_elided += 1;
+        }
+    }
+
+    let mut slots_reused = 0usize;
+
+    // 1. Pack block-local 1-word temporaries into one shared scratch slot pool across all blocks.
+    let mut local_pool: Vec<usize> = Vec::new();
+    for intervals in &mut local_by_bb {
+        if intervals.is_empty() {
+            continue;
+        }
+        intervals.sort_by_key(|&(_, start, _)| start);
+        // Active intervals: `(last_use_idx, slot_idx)`. Free strictly AFTER `last_use_idx` so
+        // an instruction never aliases its destination slot with any of its source slots!
+        let mut active: Vec<(usize, usize)> = Vec::new();
+        let mut free_slots: Vec<usize> = (0..local_pool.len()).rev().collect();
+
+        for &(vid, start, end) in intervals.iter() {
+            let mut i = 0;
+            while i < active.len() {
+                if active[i].0 < start {
+                    let (_, freed) = active.swap_remove(i);
+                    free_slots.push(freed);
+                } else {
+                    i += 1;
+                }
+            }
+            let slot_idx = if let Some(s) = free_slots.pop() {
+                slots_reused += 1;
+                s
+            } else {
+                *frame_bytes += 8;
+                let off = *frame_bytes;
+                local_pool.push(off);
+                local_pool.len() - 1
+            };
+            val_offs.insert(vid, local_pool[slot_idx]);
+            active.push((end, slot_idx));
+        }
+    }
+
+    // 2. Pack cross-block 1-word values via conservative per-block interference graph coloring.
+    if !cross_block.is_empty() {
+        let mut adj: BTreeMap<ValueId, BTreeSet<ValueId>> =
+            cross_block.iter().map(|&v| (v, BTreeSet::new())).collect();
+        for bb in 0..nblocks {
+            let mut present: Vec<ValueId> = live_in[bb]
+                .iter()
+                .chain(live_out[bb].iter())
+                .chain(defs[bb].iter())
+                .copied()
+                .filter(|v| cross_block.contains(v))
+                .collect();
+            present.sort_unstable();
+            present.dedup();
+            for i in 0..present.len() {
+                for j in (i + 1)..present.len() {
+                    let a = present[i];
+                    let b = present[j];
+                    adj.get_mut(&a).unwrap().insert(b);
+                    adj.get_mut(&b).unwrap().insert(a);
+                }
+            }
+        }
+
+        let mut cross_pool: Vec<usize> = Vec::new();
+        let mut assigned_color: HashMap<ValueId, usize> = HashMap::new();
+        for (&vid, neighbors) in &adj {
+            let mut used_colors: BTreeSet<usize> = BTreeSet::new();
+            for nb in neighbors {
+                if let Some(&c) = assigned_color.get(nb) {
+                    used_colors.insert(c);
+                }
+            }
+            let color = (0..cross_pool.len())
+                .find(|c| !used_colors.contains(c))
+                .unwrap_or_else(|| {
+                    *frame_bytes += 8;
+                    cross_pool.push(*frame_bytes);
+                    cross_pool.len() - 1
+                });
+            if color < cross_pool.len() && assigned_color.values().any(|&c| c == color) {
+                slots_reused += 1;
+            }
+            assigned_color.insert(vid, color);
+            val_offs.insert(vid, cross_pool[color]);
+        }
+    }
+
+    FullSsaSlotStats {
+        slots_reused,
+        dead_slots_elided,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_module;
+    use crate::ssa::SsaLowering;
+
+    #[test]
+    fn full_ssa_slot_coloring_and_alloca_promotion_shrink_frames() {
+        let src = r#"
+module m
+struct Box2 { a: u64, b: u64 }
+fn compute(x: u64, y: u64) -> u64 {
+    let b = Box2 { a: x, b: y };
+    let t0 = b.a + 1;
+    let t1 = t0 * 3;
+    let t2 = t1 ^ 7;
+    let t3 = t2 + b.b;
+    let t4 = t3 * 5;
+    let t5 = t4 + 11;
+    let t6 = t5 ^ 13;
+    let t7 = t6 + 17;
+    let t8 = t7 * 9;
+    t8 + 1
+}
+"#;
+        let m = parse_module(src).unwrap();
+        let lowering = SsaLowering::new(&m);
+        let f = m
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == "compute" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let (ssa, _) = lowering.lower_full(f, false, &mut 0).unwrap();
+        // Immutable params & `let` locals should have their single-store allocas promoted away!
+        let remaining_allocas = ssa
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i.op, crate::ssa::SsaOp::Alloca(_)))
+            .count();
+        assert_eq!(
+            remaining_allocas, 0,
+            "all immutable single-store allocas should be promoted"
+        );
+
+        let layout = NativeTypeLayout::from_module(&m, "test").unwrap();
+        let mut val_words = std::collections::HashMap::new();
+        let mut val_offs = std::collections::HashMap::new();
+        let mut frame_bytes = 0usize;
+        for (_, pty, pid) in &ssa.params {
+            let w = layout.ssa_type_word_width(pty);
+            val_words.insert(*pid, w);
+            frame_bytes += w * 8;
+            val_offs.insert(*pid, frame_bytes);
+        }
+        for bb in &ssa.blocks {
+            for inst in &bb.insts {
+                let w = layout.ssa_type_word_width(&inst.ty);
+                val_words.insert(inst.id, w);
+                if w > 1 {
+                    frame_bytes += w * 8;
+                    val_offs.insert(inst.id, frame_bytes);
+                }
+            }
+        }
+        let stats = assign_full_ssa_1word_slots(&ssa, &val_words, &mut val_offs, &mut frame_bytes);
+        assert!(
+            stats.slots_reused >= 8,
+            "expected substantial 1-word temporary slot reuse, got {}",
+            stats.slots_reused
+        );
+        assert!(
+            frame_bytes <= 128,
+            "expected compact frame <= 128 bytes after slot coloring, got {} bytes",
+            frame_bytes
+        );
+    }
+}

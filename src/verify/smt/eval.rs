@@ -1,0 +1,1169 @@
+//! Symbolic expression, contract, and interprocedural call evaluation for SMT proofs.
+
+use super::*;
+
+pub(super) struct SmtBuilder<'a> {
+    pub(super) structs: &'a BTreeMap<String, StructDef>,
+    pub(super) tables: &'a BTreeMap<String, TableDef>,
+    pub(super) typestates: &'a BTreeMap<String, TypestateDef>,
+    pub(super) fns: &'a BTreeMap<String, FnDef>,
+    pub(super) refinements: &'a BTreeMap<String, RefinementTypeDef>,
+    pub(super) types: &'a DeclaredTypes,
+    pub(super) effects: EffectScan<'a>,
+    pub(super) call_graph: &'a CallGraph,
+    pub(super) drop_writers: &'a BTreeSet<String>,
+    pub(super) symbols: Symbols,
+    pub(super) fresh_counter: usize,
+    pub(super) inline_depth: usize,
+    pub(super) obligations: Vec<Obligation>,
+    pub(super) unsupported_reason: Option<String>,
+    pub(super) cur_fn_name: String,
+    pub(super) cur_fn_decreases: Option<Expr>,
+    pub(super) entry_decreases_smt: Option<String>,
+    pub(super) in_measure: bool,
+}
+
+impl<'a> SmtBuilder<'a> {
+    /// Marks every constant that `make` creates as untracked.
+    pub(super) fn untracked<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
+        let first = self.symbols.list.len();
+        let made = make(self);
+        for symbol in &mut self.symbols.list[first..] {
+            symbol.untracked = true;
+        }
+        made
+    }
+
+    pub(super) fn short(&mut self, v: SymVal) -> SymVal {
+        match v {
+            SymVal::Int(s, ty) => SymVal::Int(self.symbols.short("Int", s), ty),
+            SymVal::Bool(s) => SymVal::Bool(self.symbols.short("Bool", s)),
+            v => v,
+        }
+    }
+
+    /// The value that is `then` if `cond` holds, else `other`. `None` if no term can say so.
+    pub(super) fn either(&mut self, cond: &str, then: SymVal, other: SymVal) -> Option<SymVal> {
+        if then == other {
+            return Some(then);
+        }
+        let ite = |a: &str, b: &str| format!("(ite {cond} {a} {b})");
+        Some(match SymVal::same_int_ty(then, other) {
+            (SymVal::Int(a, ty), SymVal::Int(b, _)) => self.short(SymVal::Int(ite(&a, &b), ty)),
+            (SymVal::Bool(a), SymVal::Bool(b)) => self.short(SymVal::Bool(ite(&a, &b))),
+            (SymVal::Struct(n, a), SymVal::Struct(m, b)) if n == m => {
+                SymVal::Struct(n, self.either_fields(cond, a, b)?)
+            }
+            (SymVal::Variant(ts, v, a), SymVal::Variant(us, w, b)) if ts == us && v == w => {
+                SymVal::Variant(ts, v, self.either_fields(cond, a, b)?)
+            }
+            _ => return None,
+        })
+    }
+
+    pub(super) fn either_fields(
+        &mut self,
+        cond: &str,
+        then: BTreeMap<String, SymVal>,
+        mut other: BTreeMap<String, SymVal>,
+    ) -> Option<BTreeMap<String, SymVal>> {
+        then.into_iter()
+            .map(|(name, v)| {
+                let merged = self.either(cond, v, other.remove(&name)?)?;
+                Some((name, merged))
+            })
+            .collect()
+    }
+
+    /// The result of a checked operator. A `u64` result is in range, because that is an
+    /// obligation of its own. There is none for `i64`, so there the result wraps, as it does
+    /// in compiled code. `s` may leave the range by at most 2^64, which needs no `mod`.
+    pub(super) fn checked(&self, ty: TypeExpr, s: String) -> SymVal {
+        if ty != TypeExpr::I64 || self.in_measure {
+            return SymVal::Int(s, ty);
+        }
+        SymVal::Int(
+            format!(
+                "(let ((r! {s})) (ite (>= r! {TWO_63}) (- r! {TWO_64}) \
+                 (ite (< r! (- {TWO_63})) (+ r! {TWO_64}) r!)))"
+            ),
+            ty,
+        )
+    }
+
+    /// A `decreases` measure. It never runs, so it counts in unbounded integers: `x + 1`
+    /// stays a valid measure for an `i64` `x`.
+    pub(super) fn eval_measure(
+        &mut self,
+        measure: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<String> {
+        self.in_measure = true;
+        let term = self.eval_scalar(measure, state, initial, false);
+        self.in_measure = false;
+        term
+    }
+
+    /// `v` stored under the declared type `ty`. An integer literal reads as `u64`, so without
+    /// this a signed value would be wrapped, divided and joined as an unsigned one.
+    pub(super) fn conform(&self, v: SymVal, ty: &TypeExpr) -> SymVal {
+        match ty {
+            TypeExpr::I64 => v.into_i64(),
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => self.conform(v, inner),
+            TypeExpr::Named(name) => match self.refinements.get(name) {
+                Some(alias) => self.conform(v, &alias.base_ty),
+                // `let m: Map<u64, i64> = Map.new()` gives the elements their type.
+                None if container_method_ty(name, "len").is_some() => {
+                    SymVal::Struct(name.clone(), BTreeMap::new())
+                }
+                None => v,
+            },
+            _ => v,
+        }
+    }
+
+    pub(super) fn conform_fields(
+        &self,
+        fields: &mut BTreeMap<String, SymVal>,
+        declared: Option<&Vec<FieldDef>>,
+    ) {
+        for f in declared.into_iter().flatten() {
+            if let Some(v) = fields.remove(&f.name) {
+                fields.insert(f.name.clone(), self.conform(v, &f.ty));
+            }
+        }
+    }
+
+    pub(super) fn make_param_val(
+        &mut self,
+        prefix: &str,
+        human_prefix: &str,
+        ty: &TypeExpr,
+        assumptions: &mut Vec<String>,
+        inspect: &mut Vec<(String, String)>,
+    ) -> SymVal {
+        match ty {
+            TypeExpr::U64 | TypeExpr::Key(_) => {
+                self.symbols.declare(prefix, "Int");
+                assumptions.push(format!(
+                    "(and (>= {} 0) (<= {} {}))",
+                    prefix, prefix, U64_MAX_STR
+                ));
+                inspect.push((human_prefix.to_string(), prefix.to_string()));
+                SymVal::Int(prefix.to_string(), ty.clone())
+            }
+            TypeExpr::I64 => {
+                self.symbols.declare(prefix, "Int");
+                assumptions.push(format!(
+                    "(and (>= {} {}) (<= {} {}))",
+                    prefix, I64_MIN_STR, prefix, I64_MAX_STR
+                ));
+                inspect.push((human_prefix.to_string(), prefix.to_string()));
+                SymVal::Int(prefix.to_string(), TypeExpr::I64)
+            }
+            TypeExpr::Bool => {
+                self.symbols.declare(prefix, "Bool");
+                inspect.push((human_prefix.to_string(), prefix.to_string()));
+                SymVal::Bool(prefix.to_string())
+            }
+            TypeExpr::F64 | TypeExpr::Str => SymVal::Opaque(ty.clone()),
+            TypeExpr::Unit => SymVal::Unit,
+            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
+                self.make_param_val(prefix, human_prefix, inner, assumptions, inspect)
+            }
+            TypeExpr::Named(sname) => {
+                if let Some(td) = self.refinements.get(sname) {
+                    return self.make_param_val(
+                        prefix,
+                        human_prefix,
+                        &td.base_ty,
+                        assumptions,
+                        inspect,
+                    );
+                }
+                let mut fields = BTreeMap::new();
+                if let Some(sdef) = self.structs.get(sname) {
+                    for f in &sdef.fields {
+                        let f_smt = format!("{}.{}", prefix, f.name);
+                        let f_human = format!("{}.{}", human_prefix, f.name);
+                        let v = self.make_param_val(&f_smt, &f_human, &f.ty, assumptions, inspect);
+                        fields.insert(f.name.clone(), v);
+                    }
+                }
+                SymVal::Struct(sname.clone(), fields)
+            }
+            TypeExpr::Typestate(ts_name, var_name) => {
+                let mut fields = BTreeMap::new();
+                if let Some(ts) = self.typestates.get(ts_name) {
+                    if let Some(vdef) = ts.variants.iter().find(|v| &v.name == var_name) {
+                        for f in &vdef.fields {
+                            let f_smt = format!("{}.{}", prefix, f.name);
+                            let f_human = format!("{}.{}", human_prefix, f.name);
+                            let v =
+                                self.make_param_val(&f_smt, &f_human, &f.ty, assumptions, inspect);
+                            fields.insert(f.name.clone(), v);
+                        }
+                    }
+                }
+                SymVal::Variant(ts_name.clone(), var_name.clone(), fields)
+            }
+            TypeExpr::Union(_) => SymVal::Unit,
+        }
+    }
+
+    /// The type of the values in a column, without aliases.
+    pub(super) fn column_ty(&self, table: &str, field: &str) -> Option<TypeExpr> {
+        Some(self.types.resolve(self.types.field(table, field)?).clone())
+    }
+
+    /// Reads a table cell. Every cell holds a value of the type of its column.
+    pub(super) fn select_cell(
+        &mut self,
+        table: &str,
+        field: &str,
+        key: &str,
+        human_key: &str,
+        state: &mut SymState,
+    ) -> Option<SymVal> {
+        let ty = self.column_ty(table, field)?;
+        let cell = format!("(select {} {key})", state.column(table, field));
+        let initial_cell = format!("(select {} {key})", initial_column(table, field));
+        let (lo, hi) = match ty {
+            TypeExpr::U64 | TypeExpr::Key(_) => ("0", U64_MAX_STR),
+            TypeExpr::I64 => (I64_MIN_STR, I64_MAX_STR),
+            TypeExpr::Bool => return Some(SymVal::Bool(cell)),
+            _ => return Some(SymVal::Opaque(ty)),
+        };
+        for cell in [&initial_cell, &cell] {
+            let domain = format!("(and (>= {cell} {lo}) (<= {cell} {hi}))");
+            if !state.assumptions.contains(&domain) {
+                state.assumptions.push(domain);
+            }
+        }
+        if ty != TypeExpr::I64 {
+            let label = format!("old({table}[{human_key}].{field})");
+            if !state.inspect_exprs.iter().any(|(l, _)| l == &label) {
+                state.inspect_exprs.push((label, initial_cell));
+            }
+        }
+        Some(SymVal::Int(cell, ty))
+    }
+
+    pub(super) fn havoc_column(
+        &mut self,
+        table: &str,
+        field: &str,
+        prefix: &str,
+        state: &mut SymState,
+    ) {
+        let Some(ty) = self.column_ty(table, field) else {
+            return;
+        };
+        self.fresh_counter += 1;
+        let arr = format!("{prefix}!{table}.{field}!{}", self.fresh_counter);
+        self.symbols.declare(&arr, column_sort(&ty));
+        state
+            .tables
+            .insert((table.to_string(), field.to_string()), arr);
+    }
+
+    /// Forgets what `effects` may have changed.
+    pub(super) fn havoc(&mut self, effects: &Effects, prefix: &str, state: &mut SymState) {
+        for name in &effects.vars {
+            let Some(old) = state.vars.get(name) else {
+                continue;
+            };
+            let ty = match old.ty() {
+                // The variable may hold another variant now.
+                TypeExpr::Typestate(typestate, _) => TypeExpr::Named(typestate),
+                ty => ty,
+            };
+            let fresh =
+                self.fresh_val_for_type(&format!("{prefix}_{name}"), &ty, &mut state.assumptions);
+            state.vars.insert(name.clone(), fresh);
+        }
+        for (table, field) in &effects.columns {
+            self.havoc_column(table, field, prefix, state);
+        }
+        if effects.runs_handler {
+            let tables = self.tables;
+            self.untracked(|this| {
+                for table in tables.values() {
+                    for field in &table.fields {
+                        this.havoc_column(&table.name, &field.name, prefix, state);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Evaluates `then` where `cond` holds and `other` where it does not, and leaves `state`
+    /// as either of them does. What one side learned is known only if that side ran.
+    pub(super) fn fork<T, O>(
+        &mut self,
+        cond: &str,
+        state: &mut SymState,
+        then: impl FnOnce(&mut Self, &mut SymState) -> Option<T>,
+        other: impl FnOnce(&mut Self, &mut SymState) -> Option<O>,
+    ) -> Option<(T, O)> {
+        let not_cond = format!("(not {cond})");
+        let known = state.assumptions.len();
+        let (mut then_state, mut other_state) = state.clone().split(cond);
+
+        let then_val = then(self, &mut then_state)?;
+        let other_val = other(self, &mut other_state)?;
+
+        for (name, v) in &mut state.vars {
+            let (Some(a), Some(b)) = (then_state.vars.remove(name), other_state.vars.remove(name))
+            else {
+                continue;
+            };
+            let Some(merged) = self.either(cond, a, b) else {
+                self.unsupported_reason = Some(format!(
+                    "`{name}` gets values without a common SMT form in two branches"
+                ));
+                return None;
+            };
+            *v = merged;
+        }
+        let columns: BTreeSet<_> = then_state
+            .tables
+            .keys()
+            .chain(other_state.tables.keys())
+            .cloned()
+            .collect();
+        for (table, field) in columns {
+            let a = then_state.column(&table, &field);
+            let b = other_state.column(&table, &field);
+            let merged = if a == b {
+                a
+            } else {
+                let sort = column_sort(&self.column_ty(&table, &field)?);
+                self.symbols.short(sort, format!("(ite {cond} {a} {b})"))
+            };
+            state.tables.insert((table, field), merged);
+        }
+        for (side, guard) in [(&mut then_state, cond), (&mut other_state, &not_cond)] {
+            for learned in side.assumptions.drain(known..) {
+                state.assumptions.push(format!("(=> {guard} {learned})"));
+            }
+            for inspect in side.inspect_exprs.drain(..) {
+                if !state.inspect_exprs.contains(&inspect) {
+                    state.inspect_exprs.push(inspect);
+                }
+            }
+        }
+        Some((then_val, other_val))
+    }
+
+    /// The value of a `match` whose earlier arms did not match.
+    pub(super) fn eval_arms(
+        &mut self,
+        scrutinee: &SymVal,
+        arms: &[MatchArm],
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<SymVal> {
+        let (arm, rest) = arms.split_first()?;
+        let (pattern_cond, bound) = match (&arm.pattern, scrutinee) {
+            (Pattern::Wildcard, _) => (None, None),
+            (Pattern::Bind(name), _) => (None, Some(name)),
+            (Pattern::Bool(want), SymVal::Bool(b)) => {
+                let cond = if *want {
+                    b.clone()
+                } else {
+                    format!("(not {b})")
+                };
+                (Some(cond), None)
+            }
+            (Pattern::Int(n), SymVal::Int(s, _)) => (Some(format!("(= {s} {n})")), None),
+            (
+                Pattern::Variant {
+                    typestate,
+                    variant,
+                    bind,
+                },
+                SymVal::Variant(ts, held, _),
+            ) if typestate == ts => {
+                if variant != held {
+                    return self.eval_arms(scrutinee, rest, state, initial, check_safety);
+                }
+                (None, bind.as_ref())
+            }
+            _ => return None,
+        };
+        let with_bound = |this: &mut Self, e: &Expr, state: &mut SymState| {
+            let depth = state.shadowed.len();
+            if let Some(name) = bound {
+                state.bind(name, scrutinee.clone());
+            }
+            let v = this.eval_expr(e, state, initial, check_safety);
+            state.leave_scope(depth);
+            v
+        };
+        let cond = match (pattern_cond, &arm.guard) {
+            (None, None) => return with_bound(self, &arm.body, state),
+            (Some(pattern), None) => pattern,
+            (None, Some(guard)) => with_bound(self, guard, state)?.smt_expr()?,
+            (Some(pattern), Some(guard)) => {
+                let (guard, ()) = self.fork(
+                    &pattern,
+                    state,
+                    |this, state| with_bound(this, guard, state),
+                    |_, _| Some(()),
+                )?;
+                format!("(and {pattern} {})", guard.smt_expr()?)
+            }
+        };
+        if rest.is_empty() {
+            // A value that no arm matches is a fault at run time.
+            self.obligations.push(Obligation {
+                clause_label: format!(
+                    "match covers every value: last arm `{}`",
+                    fmt::format_pattern(&arm.pattern)
+                ),
+                fault_kind: "non_exhaustive_match".into(),
+                path_conds: state.path_conds.clone(),
+                assertion: cond.clone(),
+                extra_assumptions: state.assumptions.clone(),
+                suggestions: vec!["add a final `_ => ...` arm".into()],
+                inspect_exprs: state.inspect_exprs.clone(),
+            });
+            return with_bound(self, &arm.body, state);
+        }
+        let (then, other) = self.fork(
+            &cond,
+            state,
+            |this, state| with_bound(this, &arm.body, state),
+            |this, state| this.eval_arms(scrutinee, rest, state, initial, check_safety),
+        )?;
+        self.either(&cond, then, other)
+    }
+
+    /// The value of `expr`, of which only the type is known.
+    pub(super) fn fresh_val_of(
+        &mut self,
+        prefix: &str,
+        expr: &Expr,
+        state: &mut SymState,
+    ) -> Option<SymVal> {
+        let ty = self.types.expr_ty(expr, &state.var_tys())?;
+        let assumptions = &mut state.assumptions;
+        Some(self.untracked(|this| this.fresh_val_for_type(prefix, &ty, assumptions)))
+    }
+
+    pub(super) fn fresh_val_for_type(
+        &mut self,
+        prefix: &str,
+        ty: &TypeExpr,
+        assumptions: &mut Vec<String>,
+    ) -> SymVal {
+        self.fresh_counter += 1;
+        let sym_prefix = format!("{}!{}", prefix, self.fresh_counter);
+        let mut dummy_inspect = Vec::new();
+        self.make_param_val(
+            &sym_prefix,
+            &sym_prefix,
+            ty,
+            assumptions,
+            &mut dummy_inspect,
+        )
+    }
+
+    pub(super) fn eval_call_interprocedural(
+        &mut self,
+        callee: &str,
+        args: &[CallArg],
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<SymVal> {
+        if (callee == "secret" || callee == "taint") && args.len() == 1 {
+            return self.eval_expr(&args[0].expr, state, initial, check_safety);
+        }
+        let callee_fn = self.fns.get(callee)?.clone();
+        let mut eval_args = Vec::with_capacity(args.len());
+        for (p, a) in callee_fn.params.iter().zip(args) {
+            let v = self.eval_expr(&a.expr, state, initial, check_safety)?;
+            eval_args.push(self.conform(v, &p.ty));
+        }
+
+        // What the callee needs from this call, if that is not an obligation. A call in a contract
+        // never runs, so nothing says that its arguments are allowed.
+        let mut needs = Vec::new();
+
+        // Verify every refined parameter type at EVERY call site (both contracted and pure inlined)!
+        for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
+            if let TypeExpr::Named(aname) = &p.ty {
+                if let Some(td) = self.refinements.get(aname) {
+                    let mut rstate = state.clone();
+                    rstate.vars.insert("self".into(), v.clone());
+                    let rsnap = rstate.clone();
+                    let rsmt = self.eval_scalar(&td.predicate, &mut rstate, &rsnap, false)?;
+                    if !check_safety {
+                        needs.push(rsmt);
+                        continue;
+                    }
+                    self.obligations.push(Obligation {
+                        clause_label: format!(
+                            "refinement `{}` on `{}({})`: {}",
+                            aname,
+                            callee,
+                            p.name,
+                            fmt::format_expr(&td.predicate)
+                        ),
+                        fault_kind: format!("refinement_violated({})", aname),
+                        path_conds: state.path_conds.clone(),
+                        assertion: rsmt,
+                        extra_assumptions: state.assumptions.clone(),
+                        suggestions: vec![format!(
+                            "ensure `{}` satisfies `{}` before calling `{}`",
+                            p.name,
+                            fmt::format_expr(&td.predicate),
+                            callee
+                        )],
+                        inspect_exprs: state.inspect_exprs.clone(),
+                    });
+                }
+            }
+        }
+
+        // Verify termination measure (`decreases`) on recursive self-calls!
+        let mut recursion_ends = false;
+        if check_safety && callee == self.cur_fn_name {
+            if let (Some(dec_expr), Some(entry_dec)) = (
+                self.cur_fn_decreases.clone(),
+                self.entry_decreases_smt.clone(),
+            ) {
+                let mut rec_state = state.clone();
+                for (p, v) in callee_fn.params.iter().zip(eval_args.iter()) {
+                    rec_state.vars.insert(p.name.clone(), v.clone());
+                }
+                let rec_snap = rec_state.clone();
+                if let Some(dsmt) = self.eval_measure(&dec_expr, &mut rec_state, &rec_snap) {
+                    self.obligations.push(Obligation {
+                            clause_label: format!(
+                                "termination `decreases {}` at recursive call `{}`",
+                                fmt::format_expr(&dec_expr),
+                                callee
+                            ),
+                            fault_kind: format!("termination_not_decreasing({})", callee),
+                            path_conds: state.path_conds.clone(),
+                            assertion: format!(
+                                "(and (>= {} 0) (< {} {}))",
+                                dsmt, dsmt, entry_dec
+                            ),
+                            extra_assumptions: state.assumptions.clone(),
+                            suggestions: vec![format!(
+                                "ensure recursive call to `{}` strictly decreases `{}` while keeping it >= 0",
+                                callee,
+                                fmt::format_expr(&dec_expr)
+                            )],
+                            inspect_exprs: state.inspect_exprs.clone(),
+                        });
+                }
+                recursion_ends = true;
+            }
+        }
+        let params = callee_fn.params.iter().map(|p| p.name.clone());
+        let entry_vars: BTreeMap<_, _> = params.zip(eval_args).collect();
+
+        // Case 1: Contract-bearing callee -> Modular Hoare-logic verification!
+        if !callee_fn.requires.is_empty() || !callee_fn.ensures.is_empty() || recursion_ends {
+            if check_safety
+                && self.cur_fn_decreases.is_some()
+                && callee != self.cur_fn_name
+                && self.call_graph.fn_can_reach(callee, &self.cur_fn_name)
+            {
+                self.unsupported_reason = Some(format!(
+                    "mutual recursion through `{}` cannot be proven terminating by single-function `decreases`; falling back to Tier 2 simulation",
+                    callee
+                ));
+                return None;
+            }
+            let effects = self.effects.of_signature(&callee_fn);
+            let mut pre_state = state.enter(entry_vars);
+
+            // 1a. Verify every `requires` precondition of callee at this call site!
+            let pre_snap = pre_state.clone();
+            for (ridx, req) in callee_fn.requires.iter().enumerate() {
+                let rsmt = self.eval_scalar(req, &mut pre_state, &pre_snap, false)?;
+                if !check_safety {
+                    needs.push(rsmt);
+                    continue;
+                }
+                self.obligations.push(Obligation {
+                    clause_label: format!(
+                        "call precondition `{}::requires[{}]`: {}",
+                        callee,
+                        ridx,
+                        fmt::format_expr(req)
+                    ),
+                    fault_kind: format!("callee_precondition_violated({})", callee),
+                    path_conds: pre_state.path_conds.clone(),
+                    assertion: rsmt,
+                    extra_assumptions: pre_state.assumptions.clone(),
+                    suggestions: vec![format!(
+                        "ensure `{}` holds before calling `{}`",
+                        fmt::format_expr(req),
+                        callee
+                    )],
+                    inspect_exprs: pre_state.inspect_exprs.clone(),
+                });
+            }
+
+            // 1b. Construct post-call symbolic state constrained by callee's `ensures`
+            let mut post_state = pre_state.clone();
+            let pre_snap = pre_state.clone();
+            self.havoc(&effects, &format!("post_{callee}"), &mut post_state);
+            self.write_back(&callee_fn.params, args, &post_state, state)?;
+
+            let ret_val = self.fresh_val_for_type(
+                &format!("ret_{}", callee),
+                &callee_fn.ret_ty,
+                &mut post_state.assumptions,
+            );
+            if let Some(ref bind) = callee_fn.ensures_bind {
+                post_state.vars.insert(bind.clone(), ret_val.clone());
+            }
+
+            for ens in &callee_fn.ensures {
+                let esmt = self.eval_scalar(ens, &mut post_state, &pre_snap, false)?;
+                post_state.assumptions.push(if needs.is_empty() {
+                    esmt
+                } else {
+                    format!("(=> (and {}) {esmt})", needs.join(" "))
+                });
+            }
+
+            for a in post_state.assumptions {
+                if !state.assumptions.contains(&a) {
+                    state.assumptions.push(a);
+                }
+            }
+            for (k, v) in post_state.tables {
+                state.tables.insert(k, v);
+            }
+            return Some(ret_val);
+        }
+
+        // Case 2: Pure contract-less helper -> bounded symbolic inlining
+        if self.inline_depth < 4 {
+            self.inline_depth += 1;
+            let sub_state = state.enter(entry_vars);
+            let sub_init = sub_state.clone();
+            let mut sub_paths = Vec::new();
+            let complete = self.exec_stmts(
+                &callee_fn.body.stmts,
+                callee_fn.body.tail.as_deref(),
+                sub_state,
+                &sub_init,
+                &mut sub_paths,
+            );
+            self.inline_depth -= 1;
+            complete?;
+
+            if sub_paths.len() == 1 && !sub_paths[0].failed {
+                let mut done = sub_paths.remove(0);
+                done.leave_scope(0);
+                self.write_back(&callee_fn.params, args, &done, state)?;
+                state.tables = done.tables;
+                state.assumptions = done.assumptions;
+                state.inspect_exprs = done.inspect_exprs;
+                return done.return_val.map(|v| self.conform(v, &callee_fn.ret_ty));
+            }
+        }
+
+        self.unsupported_reason = Some(format!(
+            "multi-path uncontracted call `{}` requires contract or Tier 2 simulation",
+            callee
+        ));
+        None
+    }
+
+    /// Copies the `mut` parameters of a finished call from `done` to the caller's variables.
+    pub(super) fn write_back(
+        &mut self,
+        params: &[Param],
+        args: &[CallArg],
+        done: &SymState,
+        state: &mut SymState,
+    ) -> Option<()> {
+        for (p, arg) in params.iter().zip(args) {
+            if p.mode != ParamMode::Mut {
+                continue;
+            }
+            let Expr::Var(name, _) = &arg.expr else {
+                self.unsupported_reason = Some(format!(
+                    "`mut {}` is not a variable",
+                    fmt::format_expr(&arg.expr)
+                ));
+                return None;
+            };
+            let v = done.vars.get(&p.name)?.clone();
+            let v = v.stored_over(state.vars.get(name));
+            state.vars.insert(name.clone(), v);
+        }
+        Some(())
+    }
+
+    // A missing translation must invalidate the whole proof, even if other
+    // clauses on the same path generated valid obligations.
+    pub(super) fn eval_scalar(
+        &mut self,
+        expr: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<String> {
+        let term = self
+            .eval_expr(expr, state, initial, check_safety)?
+            .smt_expr();
+        if term.is_none() {
+            self.unsupported_reason = Some(format!(
+                "expected an SMT scalar for `{}`",
+                fmt::format_expr(expr)
+            ));
+        }
+        term
+    }
+
+    pub(super) fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<SymVal> {
+        let value = self.try_eval_expr(expr, state, initial, check_safety);
+        let Some(value) = value else {
+            if self.unsupported_reason.is_none() {
+                self.unsupported_reason = Some(format!(
+                    "cannot translate `{}` to SMT",
+                    fmt::format_expr(expr)
+                ));
+            }
+            return None;
+        };
+        // A variable or a field was there before, but any other expression makes a new owner.
+        let is_place = matches!(expr, Expr::Var(..) | Expr::FieldAccess { .. });
+        if !self.drop_writers.is_empty() && !is_place {
+            self.own(&value.ty())?;
+        }
+        Some(self.short(value))
+    }
+
+    /// Notes that the function owns a value of type `ty`. A proof does not follow when values
+    /// are dropped, so a `drop` must not change what the proof knows.
+    pub(super) fn own(&mut self, ty: &TypeExpr) -> Option<()> {
+        if !mentions_any(ty, self.drop_writers) {
+            return Some(());
+        }
+        self.unsupported_reason = Some(format!(
+            "dropping a `{}` can change a table, which needs Tier 2 simulation",
+            ty.display()
+        ));
+        None
+    }
+
+    pub(super) fn try_eval_expr(
+        &mut self,
+        expr: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<SymVal> {
+        match expr {
+            Expr::IntLit(v, _) => {
+                let s = if *v < 0 {
+                    format!("(- {})", v.unsigned_abs())
+                } else {
+                    v.to_string()
+                };
+                let ty = if *v >= 0 {
+                    TypeExpr::U64
+                } else {
+                    TypeExpr::I64
+                };
+                Some(SymVal::Int(s, ty))
+            }
+            Expr::BoolLit(b, _) => Some(SymVal::Bool(if *b { "true" } else { "false" }.into())),
+            Expr::StrLit(_, _) => Some(SymVal::Opaque(TypeExpr::Str)),
+            Expr::UnitLit(_) => Some(SymVal::Unit),
+            Expr::Hole { .. } => {
+                self.unsupported_reason =
+                    Some("function contains incomplete typed hole `?`".into());
+                None
+            }
+            Expr::Var(name, _) => state.vars.get(name).cloned(),
+            Expr::Old(inner, _) => {
+                let mut old_snap = initial.clone();
+                let val = self.eval_expr(inner, &mut old_snap, initial, false)?;
+                for a in old_snap.assumptions {
+                    if !state.assumptions.contains(&a) {
+                        state.assumptions.push(a);
+                    }
+                }
+                for ins in old_snap.inspect_exprs {
+                    if !state.inspect_exprs.contains(&ins) {
+                        state.inspect_exprs.push(ins);
+                    }
+                }
+                Some(val)
+            }
+            Expr::Unary {
+                op, expr: inner, ..
+            } => {
+                let v = self.eval_expr(inner, state, initial, check_safety)?;
+                match op {
+                    UnaryOp::Not => Some(SymVal::Bool(format!("(not {})", v.smt_expr()?))),
+                    UnaryOp::Neg if check_safety && v.is_float_or_str() => {
+                        self.fresh_val_of("opaque", expr, state)
+                    }
+                    UnaryOp::Neg => {
+                        let s = v.into_i64().smt_expr()?;
+                        let negated = format!("(- {s})");
+                        Some(if s.parse::<i64>().is_ok() {
+                            SymVal::Int(negated, TypeExpr::I64)
+                        } else {
+                            self.checked(TypeExpr::I64, negated)
+                        })
+                    }
+                }
+            }
+            Expr::Binary {
+                op: op @ (BinOp::And | BinOp::Or),
+                lhs,
+                rhs,
+                ..
+            } => {
+                let l = self
+                    .eval_expr(lhs, state, initial, check_safety)?
+                    .smt_expr()?;
+                // The right side runs only if the left one leaves the result open.
+                let (name, open) = if *op == BinOp::And {
+                    ("and", l.clone())
+                } else {
+                    ("or", format!("(not {l})"))
+                };
+                let (r, ()) = self.fork(
+                    &open,
+                    state,
+                    |this, state| this.eval_expr(rhs, state, initial, check_safety),
+                    |_, _| Some(()),
+                )?;
+                Some(SymVal::Bool(format!("({name} {l} {})", r.smt_expr()?)))
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let lv = self.eval_expr(lhs, state, initial, check_safety)?;
+                let rv = self.eval_expr(rhs, state, initial, check_safety)?;
+                // Code can go on with any result. A contract about it is not provable.
+                if check_safety && (lv.is_float_or_str() || rv.is_float_or_str()) {
+                    return self.fresh_val_of("opaque", expr, state);
+                }
+                let (lv, rv) = SymVal::same_int_ty(lv, rv);
+                let ls = lv.smt_expr()?;
+                let rs = rv.smt_expr()?;
+                let num_ty = if lv.ty() == TypeExpr::I64 {
+                    TypeExpr::I64
+                } else {
+                    TypeExpr::U64
+                };
+                match op {
+                    BinOp::Add => {
+                        let res = format!("(+ {} {})", ls, rs);
+                        if check_safety && num_ty == TypeExpr::U64 {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "arithmetic safety: {}",
+                                    fmt::format_expr(expr)
+                                ),
+                                fault_kind: format!("u64_overflow on {}", fmt::format_expr(expr)),
+                                path_conds: state.path_conds.clone(),
+                                assertion: format!("(<= {} {})", res, U64_MAX_STR),
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![
+                                    format!(
+                                        "add guard or precondition: {} <= {} - {}",
+                                        fmt::format_expr(lhs),
+                                        U64_MAX_STR,
+                                        fmt::format_expr(rhs)
+                                    ),
+                                    "or widen type to checked/arbitrary precision arithmetic"
+                                        .into(),
+                                ],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
+                        }
+                        Some(self.checked(num_ty, res))
+                    }
+                    BinOp::Sub => {
+                        let res = format!("(- {} {})", ls, rs);
+                        if check_safety && num_ty == TypeExpr::U64 {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "arithmetic safety: {}",
+                                    fmt::format_expr(expr)
+                                ),
+                                fault_kind: format!("u64_underflow on {}", fmt::format_expr(expr)),
+                                path_conds: state.path_conds.clone(),
+                                assertion: format!("(>= {} 0)", res),
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![format!(
+                                    "ensure {} >= {} before subtracting",
+                                    fmt::format_expr(lhs),
+                                    fmt::format_expr(rhs)
+                                )],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
+                        }
+                        Some(self.checked(num_ty, res))
+                    }
+                    BinOp::Mul => {
+                        let res = format!("(* {} {})", ls, rs);
+                        if check_safety && num_ty == TypeExpr::U64 {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "arithmetic safety: {}",
+                                    fmt::format_expr(expr)
+                                ),
+                                fault_kind: format!("u64_overflow on {}", fmt::format_expr(expr)),
+                                path_conds: state.path_conds.clone(),
+                                assertion: format!("(<= {} {})", res, U64_MAX_STR),
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![
+                                    "bound multiplicands to prevent u64 overflow".into()
+                                ],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
+                        }
+                        Some(if num_ty == TypeExpr::I64 && !self.in_measure {
+                            SymVal::wrapped(num_ty, &res)
+                        } else {
+                            SymVal::Int(res, num_ty)
+                        })
+                    }
+                    BinOp::WrapAdd => Some(SymVal::wrapped(num_ty, &format!("(+ {ls} {rs})"))),
+                    BinOp::WrapSub => Some(SymVal::wrapped(num_ty, &format!("(- {ls} {rs})"))),
+                    BinOp::WrapMul => Some(SymVal::wrapped(num_ty, &format!("(* {ls} {rs})"))),
+                    BinOp::Div => {
+                        if check_safety {
+                            self.obligations.push(Obligation {
+                                clause_label: format!(
+                                    "division safety: {}",
+                                    fmt::format_expr(expr)
+                                ),
+                                fault_kind: format!("div_by_zero on {}", fmt::format_expr(expr)),
+                                path_conds: state.path_conds.clone(),
+                                assertion: format!("(not (= {} 0))", rs),
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![format!(
+                                    "add precondition: {} != 0",
+                                    fmt::format_expr(rhs)
+                                )],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
+                        }
+                        let res = truncating("div", &num_ty, &ls, &rs);
+                        Some(self.checked(num_ty, res))
+                    }
+                    BinOp::Mod => {
+                        if check_safety {
+                            self.obligations.push(Obligation {
+                                clause_label: format!("modulo safety: {}", fmt::format_expr(expr)),
+                                fault_kind: format!("mod_by_zero on {}", fmt::format_expr(expr)),
+                                path_conds: state.path_conds.clone(),
+                                assertion: format!("(not (= {} 0))", rs),
+                                extra_assumptions: state.assumptions.clone(),
+                                suggestions: vec![format!(
+                                    "add precondition: {} != 0",
+                                    fmt::format_expr(rhs)
+                                )],
+                                inspect_exprs: state.inspect_exprs.clone(),
+                            });
+                        }
+                        Some(SymVal::Int(truncating("mod", &num_ty, &ls, &rs), num_ty))
+                    }
+                    BinOp::Shl => {
+                        if let Expr::IntLit(k, _) = rhs.as_ref() {
+                            if (0..=60).contains(k) {
+                                let factor = 1u64 << (*k as u32);
+                                return Some(SymVal::wrapped(
+                                    num_ty,
+                                    &format!("(* {ls} {factor})"),
+                                ));
+                            }
+                        }
+                        None
+                    }
+                    BinOp::Shr => {
+                        if let Expr::IntLit(k, _) = rhs.as_ref() {
+                            if (0..=60).contains(k) {
+                                let factor = 1u64 << (*k as u32);
+                                return Some(SymVal::Int(
+                                    format!("(div {} {})", ls, factor),
+                                    num_ty,
+                                ));
+                            }
+                        }
+                        None
+                    }
+                    BinOp::BitAnd => {
+                        if let Expr::IntLit(mask, _) = rhs.as_ref() {
+                            if *mask > 0 && (*mask & (*mask + 1)) == 0 {
+                                let bits = format!("(mod {} {})", ls, *mask + 1);
+                                return Some(self.checked(num_ty, bits));
+                            }
+                        }
+                        None
+                    }
+                    BinOp::BitOr | BinOp::BitXor if num_ty == TypeExpr::U64 => {
+                        let op = if *op == BinOp::BitOr { "bvor" } else { "bvxor" };
+                        Some(SymVal::Int(
+                            format!("(bv2int ({op} ((_ int2bv 64) {ls}) ((_ int2bv 64) {rs})))"),
+                            num_ty,
+                        ))
+                    }
+                    BinOp::BitOr | BinOp::BitXor => None,
+                    BinOp::Eq => Some(SymVal::Bool(format!("(= {} {})", ls, rs))),
+                    BinOp::Ne => Some(SymVal::Bool(format!("(not (= {} {}))", ls, rs))),
+                    BinOp::Lt => Some(SymVal::Bool(format!("(< {} {})", ls, rs))),
+                    BinOp::Le => Some(SymVal::Bool(format!("(<= {} {})", ls, rs))),
+                    BinOp::Gt => Some(SymVal::Bool(format!("(> {} {})", ls, rs))),
+                    BinOp::Ge => Some(SymVal::Bool(format!("(>= {} {})", ls, rs))),
+                    BinOp::And | BinOp::Or => unreachable!("handled by the arm above"),
+                }
+            }
+            Expr::FieldAccess {
+                expr: inner, field, ..
+            } => {
+                // Handle TableIndex.field directly via SMT Array theory!
+                if let Expr::TableIndex { table, key, .. } = inner.as_ref() {
+                    if self.tables.contains_key(table) {
+                        let kval = self.eval_expr(key, state, initial, check_safety)?;
+                        let ksmt = kval.smt_expr()?;
+                        let human_key = fmt::format_expr(key);
+                        return self.select_cell(table, field, &ksmt, &human_key, state);
+                    }
+                }
+                let base = self.eval_expr(inner, state, initial, check_safety)?;
+                match base {
+                    SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields) => {
+                        fields.get(field).cloned()
+                    }
+                    _ => None,
+                }
+            }
+            Expr::StructLit { name, fields, .. } => {
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.eval_expr(v, state, initial, check_safety)?);
+                }
+                self.conform_fields(&mut map, self.structs.get(name).map(|s| &s.fields));
+                Some(SymVal::Struct(name.clone(), map))
+            }
+            Expr::VariantLit {
+                typestate,
+                variant,
+                fields,
+                ..
+            } => {
+                let mut map = BTreeMap::new();
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.eval_expr(v, state, initial, check_safety)?);
+                }
+                let declared = self
+                    .typestates
+                    .get(typestate)
+                    .and_then(|ts| ts.variants.iter().find(|v| &v.name == variant));
+                self.conform_fields(&mut map, declared.map(|v| &v.fields));
+                Some(SymVal::Variant(typestate.clone(), variant.clone(), map))
+            }
+            Expr::Call { callee, args, .. } => {
+                // The callee works on machine integers, also when a measure calls it.
+                let in_measure = std::mem::take(&mut self.in_measure);
+                let result =
+                    self.eval_call_interprocedural(callee, args, state, initial, check_safety);
+                self.in_measure = in_measure;
+                result
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                for a in args {
+                    let _ = self.eval_expr(&a.expr, state, initial, check_safety);
+                }
+                let receiver_ty = state.vars.get(receiver).map(SymVal::ty);
+                let effects =
+                    self.effects
+                        .of_method_call(receiver, receiver_ty.as_ref(), method, args);
+                if check_safety
+                    && self.cur_fn_decreases.is_some()
+                    && (effects.runs_handler
+                        || self.call_graph.method_can_reach(method, &self.cur_fn_name))
+                {
+                    self.unsupported_reason = Some(format!(
+                        "indirect call `{}.{}` may re-enter `{}` and cannot be proven terminating by single-function `decreases`; falling back to Tier 2 simulation",
+                        receiver, method, self.cur_fn_name
+                    ));
+                    return None;
+                }
+                self.untracked(|this| this.havoc(&effects, method, state));
+                self.fresh_val_of(method, expr, state)
+            }
+            Expr::TableIndex { table, key, .. } if !self.tables.contains_key(table) => {
+                self.eval_expr(key, state, initial, check_safety)?;
+                self.fresh_val_of("element", expr, state)
+            }
+            Expr::Declassify { expr: inner, .. } | Expr::Sanitize { expr: inner, .. } => {
+                self.eval_expr(inner, state, initial, check_safety)
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let held = self.eval_expr(scrutinee, state, initial, check_safety)?;
+                let v = self.eval_arms(&held, arms, state, initial, check_safety)?;
+                if v.ty() != TypeExpr::U64 {
+                    return Some(v);
+                }
+                // An arm that cannot run was not evaluated, but it can make the result `i64`.
+                let ty = self.types.match_ty(scrutinee, arms, &state.var_tys())?;
+                Some(self.conform(v, &ty))
+            }
+            Expr::IfExpr {
+                cond,
+                then_blk,
+                else_blk,
+                ..
+            } => {
+                // Only the tails are translated. A statement could return, assign or fail.
+                if !then_blk.stmts.is_empty() || !else_blk.stmts.is_empty() {
+                    return None;
+                }
+                let c = self
+                    .eval_expr(cond, state, initial, check_safety)?
+                    .smt_expr()?;
+                let (then_tail, else_tail) = (then_blk.tail.as_ref()?, else_blk.tail.as_ref()?);
+                let (then, other) = self.fork(
+                    &c,
+                    state,
+                    |this, state| this.eval_expr(then_tail, state, initial, check_safety),
+                    |this, state| this.eval_expr(else_tail, state, initial, check_safety),
+                )?;
+                self.either(&c, then, other)
+            }
+            _ => {
+                self.unsupported_reason = Some(format!(
+                    "expression '{}' requires Tier 2 simulation",
+                    fmt::format_expr(expr)
+                ));
+                None
+            }
+        }
+    }
+}

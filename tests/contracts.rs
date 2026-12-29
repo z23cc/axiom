@@ -137,3 +137,135 @@ fn mcp_parse_error_keeps_stream_usable() {
     assert!(replies[0]["id"].is_null());
     assert_eq!(replies[1]["id"], 23);
 }
+
+#[test]
+fn audit_diff_passes_safe_refactors_and_blocks_axiom_violations() {
+    let base = r#"
+module ledger
+table Accounts {
+    owner: u64,
+    balance: u64,
+    ssn: Secret<owner, str>,
+}
+fn fee(amount: u64) -> u64
+    requires { amount <= 1000000 }
+    ensures |r| { r <= amount }
+{
+    amount / 100
+}
+"#;
+    // 1. Safe body refactor preserving every axiom and Z3 proof -> AXIOM_LOCK_PASS
+    let safe_refactor = r#"
+module ledger
+table Accounts {
+    owner: u64,
+    balance: u64,
+    ssn: Secret<owner, str>,
+}
+fn fee(amount: u64) -> u64
+    requires { amount <= 1000000 }
+    ensures |r| { r <= amount }
+{
+    if amount < 100 { 0 } else { amount / 100 }
+}
+"#;
+    let pass_rep = axiom::acp::audit_diff_modules(base, safe_refactor).unwrap();
+    assert!(pass_rep.passed, "{:?}", pass_rep);
+    assert_eq!(pass_rep.verdict, "AXIOM_LOCK_PASS");
+    assert_eq!(pass_rep.fns_body_changed, vec!["fee"]);
+    assert_eq!(pass_rep.tier1_proven, 1);
+
+    // 2. Sneaky AI escalates capability (`uses { Fs }`), weakens `ensures`, drops `Secret`, adds `extern fn`
+    let sneaky = r#"
+module ledger
+extern fn raw_leak(x: u64) -> u64;
+table Accounts {
+    owner: u64,
+    balance: u64,
+    ssn: str,
+}
+fn fee(amount: u64) -> u64
+    uses { Fs }
+    requires { amount <= 1000000 }
+{
+    amount / 100
+}
+"#;
+    let fail_rep = axiom::acp::audit_diff_modules(base, sneaky).unwrap();
+    assert!(!fail_rep.passed);
+    assert_eq!(fail_rep.verdict, "AXIOM_LOCK_VIOLATED");
+    let kinds: Vec<&str> = fail_rep
+        .axiom_violations
+        .iter()
+        .map(|v| v.kind.as_str())
+        .collect();
+    assert!(kinds.contains(&"TABLE_SCHEMA_CHANGED"), "{:?}", kinds);
+    assert!(kinds.contains(&"FFI_SURFACE_ADDED"), "{:?}", kinds);
+    assert!(kinds.contains(&"CAPABILITY_ESCALATED"), "{:?}", kinds);
+    assert!(kinds.contains(&"ENSURES_WEAKENED"), "{:?}", kinds);
+
+    // 2b. Same axioms, but buggy body breaks Z3 proof -> catches proof regression!
+    let regressed = r#"
+module ledger
+table Accounts {
+    owner: u64,
+    balance: u64,
+    ssn: Secret<owner, str>,
+}
+fn fee(amount: u64) -> u64
+    requires { amount <= 1000000 }
+    ensures |r| { r <= amount }
+{
+    amount + 1
+}
+"#;
+    let reg_rep = axiom::acp::audit_diff_modules(base, regressed).unwrap();
+    assert!(!reg_rep.passed);
+    assert!(reg_rep.axiom_violations.is_empty());
+    assert!(
+        reg_rep
+            .proof_regressions
+            .iter()
+            .any(|r| r.contains("fee: PROVEN -> PROOF_FAILED")),
+        "{:?}",
+        reg_rep.proof_regressions
+    );
+
+    // 3. CLI exit code verification: 0 on pass, 2 on violation
+    let dir = std::env::temp_dir().join(format!("axiom-audit-diff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let old_p = dir.join("old.ax");
+    let ok_p = dir.join("ok.ax");
+    let bad_p = dir.join("bad.ax");
+    std::fs::write(&old_p, base).unwrap();
+    std::fs::write(&ok_p, safe_refactor).unwrap();
+    std::fs::write(&bad_p, sneaky).unwrap();
+
+    let ok_out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args([
+            "audit-diff",
+            old_p.to_str().unwrap(),
+            ok_p.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_out.status.success(), "{ok_out:?}");
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["verdict"], "AXIOM_LOCK_PASS");
+
+    let bad_out = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .args([
+            "audit-diff",
+            old_p.to_str().unwrap(),
+            bad_p.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(2), "{bad_out:?}");
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bad_json["verdict"], "AXIOM_LOCK_VIOLATED");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

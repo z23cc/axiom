@@ -266,7 +266,7 @@ impl X86Emitter {
     }
 
     fn build_full_ssa_layout(
-        &self,
+        &mut self,
         ssa: &SsaFn,
         has_memo: bool,
         has_simd: bool,
@@ -329,13 +329,21 @@ impl X86Emitter {
                     let w = self.ssa_type_word_width(&inst.ty);
                     e.insert(inst.ty.clone());
                     val_words.insert(inst.id, w);
-                    if w > 0 {
+                    if w > 1 {
                         frame_bytes += w * 8;
                         val_offs.insert(inst.id, frame_bytes);
                     }
                 }
             }
         }
+
+        let slot_stats = crate::backend::layout::assign_full_ssa_1word_slots(
+            ssa,
+            &val_words,
+            &mut val_offs,
+            &mut frame_bytes,
+        );
+        self.stack_spills_avoided += slot_stats.slots_reused + slot_stats.dead_slots_elided;
 
         frame_bytes = frame_bytes.div_ceil(16) * 16;
         X86FullSsaLayout {
@@ -350,75 +358,87 @@ impl X86Emitter {
         }
     }
 
+    // Compact `[RBP - neg_off]` encoding: 4-byte disp8 when `neg_off <= 128`, else 7-byte disp32.
+    #[inline]
+    fn emit_rbp_disp(&mut self, rex: u8, opcode: u8, modrm_disp32: u8, neg_off: usize) {
+        if neg_off <= 128 {
+            self.emit(&[
+                rex,
+                opcode,
+                modrm_disp32 - 0x40,
+                (-(neg_off as i32)) as i8 as u8,
+            ]);
+        } else {
+            self.emit(&[rex, opcode, modrm_disp32]);
+            self.emit_i32(-(neg_off as i32));
+        }
+    }
+
     // Frame load/store helpers: `[RBP - neg_off]`
     fn emit_load_rbp_neg_rax(&mut self, neg_off: usize) {
-        self.emit(&[0x48, 0x8b, 0x85]);
-        self.emit_i32(-(neg_off as i32));
+        self.emit_rbp_disp(0x48, 0x8b, 0x85, neg_off);
     }
 
     fn emit_load_rbp_neg_rcx(&mut self, neg_off: usize) {
-        self.emit(&[0x48, 0x8b, 0x8d]);
-        self.emit_i32(-(neg_off as i32));
+        self.emit_rbp_disp(0x48, 0x8b, 0x8d, neg_off);
     }
 
     fn emit_load_rbp_neg_r11(&mut self, neg_off: usize) {
-        self.emit(&[0x4c, 0x8b, 0x9d]);
-        self.emit_i32(-(neg_off as i32));
+        self.emit_rbp_disp(0x4c, 0x8b, 0x9d, neg_off);
     }
 
     fn emit_store_rbp_neg_rax(&mut self, neg_off: usize) {
-        self.emit(&[0x48, 0x89, 0x85]);
-        self.emit_i32(-(neg_off as i32));
+        self.emit_rbp_disp(0x48, 0x89, 0x85, neg_off);
     }
 
     fn emit_load_rbp_neg_argreg(&mut self, neg_off: usize, idx: usize) {
         // SysV AMD64 arg regs: 0=RDI, 1=RSI, 2=RDX, 3=RCX, 4=R8, 5=R9
-        match idx {
-            0 => self.emit(&[0x48, 0x8b, 0xbd]),
-            1 => self.emit(&[0x48, 0x8b, 0xb5]),
-            2 => self.emit(&[0x48, 0x8b, 0x95]),
-            3 => self.emit(&[0x48, 0x8b, 0x8d]),
-            4 => self.emit(&[0x4c, 0x8b, 0x85]),
-            5 => self.emit(&[0x4c, 0x8b, 0x8d]),
+        let (rex, modrm) = match idx {
+            0 => (0x48, 0xbd),
+            1 => (0x48, 0xb5),
+            2 => (0x48, 0x95),
+            3 => (0x48, 0x8d),
+            4 => (0x4c, 0x85),
+            5 => (0x4c, 0x8d),
             _ => unreachable!(),
-        }
-        self.emit_i32(-(neg_off as i32));
+        };
+        self.emit_rbp_disp(rex, 0x8b, modrm, neg_off);
     }
 
     fn emit_store_rbp_neg_argreg(&mut self, neg_off: usize, idx: usize) {
-        match idx {
-            0 => self.emit(&[0x48, 0x89, 0xbd]),
-            1 => self.emit(&[0x48, 0x89, 0xb5]),
-            2 => self.emit(&[0x48, 0x89, 0x95]),
-            3 => self.emit(&[0x48, 0x89, 0x8d]),
-            4 => self.emit(&[0x4c, 0x89, 0x85]),
-            5 => self.emit(&[0x4c, 0x89, 0x8d]),
+        let (rex, modrm) = match idx {
+            0 => (0x48, 0xbd),
+            1 => (0x48, 0xb5),
+            2 => (0x48, 0x95),
+            3 => (0x48, 0x8d),
+            4 => (0x4c, 0x85),
+            5 => (0x4c, 0x8d),
             _ => unreachable!(),
-        }
-        self.emit_i32(-(neg_off as i32));
+        };
+        self.emit_rbp_disp(rex, 0x89, modrm, neg_off);
     }
 
     fn emit_load_rbp_neg_retreg(&mut self, neg_off: usize, idx: usize) {
         // Axiom x86_64 multi-word return regs: 0=RAX, 1=RDX, 2=RCX, 3=R8
-        match idx {
-            0 => self.emit(&[0x48, 0x8b, 0x85]),
-            1 => self.emit(&[0x48, 0x8b, 0x95]),
-            2 => self.emit(&[0x48, 0x8b, 0x8d]),
-            3 => self.emit(&[0x4c, 0x8b, 0x85]),
+        let (rex, modrm) = match idx {
+            0 => (0x48, 0x85),
+            1 => (0x48, 0x95),
+            2 => (0x48, 0x8d),
+            3 => (0x4c, 0x85),
             _ => unreachable!(),
-        }
-        self.emit_i32(-(neg_off as i32));
+        };
+        self.emit_rbp_disp(rex, 0x8b, modrm, neg_off);
     }
 
     fn emit_store_rbp_neg_retreg(&mut self, neg_off: usize, idx: usize) {
-        match idx {
-            0 => self.emit(&[0x48, 0x89, 0x85]),
-            1 => self.emit(&[0x48, 0x89, 0x95]),
-            2 => self.emit(&[0x48, 0x89, 0x8d]),
-            3 => self.emit(&[0x4c, 0x89, 0x85]),
+        let (rex, modrm) = match idx {
+            0 => (0x48, 0x85),
+            1 => (0x48, 0x95),
+            2 => (0x48, 0x8d),
+            3 => (0x4c, 0x85),
             _ => unreachable!(),
-        }
-        self.emit_i32(-(neg_off as i32));
+        };
+        self.emit_rbp_disp(rex, 0x89, modrm, neg_off);
     }
 
     fn emit_load_val_word_rax(&mut self, layout: &X86FullSsaLayout, vid: ValueId, word: usize) {
@@ -887,16 +907,22 @@ impl X86Emitter {
         match &inst.op {
             SsaOp::Param(_, _) | SsaOp::ParamPtr(_, _) | SsaOp::ConstUnit => {}
             SsaOp::ConstInt(v) => {
-                self.emit_imm64_rax(*v as u64);
-                self.emit_store_val_word_rax(layout, inst.id, 0);
+                if layout.val_offs.contains_key(&inst.id) {
+                    self.emit_imm64_rax(*v as u64);
+                    self.emit_store_val_word_rax(layout, inst.id, 0);
+                }
             }
             SsaOp::ConstFloat(f) => {
-                self.emit_imm64_rax(f.to_bits());
-                self.emit_store_val_word_rax(layout, inst.id, 0);
+                if layout.val_offs.contains_key(&inst.id) {
+                    self.emit_imm64_rax(f.to_bits());
+                    self.emit_store_val_word_rax(layout, inst.id, 0);
+                }
             }
             SsaOp::ConstBool(b) => {
-                self.emit_imm64_rax(u64::from(*b));
-                self.emit_store_val_word_rax(layout, inst.id, 0);
+                if layout.val_offs.contains_key(&inst.id) {
+                    self.emit_imm64_rax(u64::from(*b));
+                    self.emit_store_val_word_rax(layout, inst.id, 0);
+                }
             }
             SsaOp::ConstStr(s) => {
                 if self.jit_mode {
@@ -1363,9 +1389,10 @@ impl X86Emitter {
                 self.emit_i32(0);
                 self.call_patches.push((p, callee.clone()));
                 if ret_w > 0 {
-                    let base = layout.val_offs[&inst.id];
-                    for k in 0..ret_w {
-                        self.emit_store_rbp_neg_retreg(base - k * 8, k);
+                    if let Some(&base) = layout.val_offs.get(&inst.id) {
+                        for k in 0..ret_w {
+                            self.emit_store_rbp_neg_retreg(base - k * 8, k);
+                        }
                     }
                 }
             }

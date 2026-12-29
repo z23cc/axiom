@@ -362,6 +362,7 @@ impl DeclaredTypes {
             joined = match (joined, branch) {
                 (Some(first), Some(next)) => {
                     Some(match (self.resolve(&first), self.resolve(&next)) {
+                        (TypeExpr::U64 | TypeExpr::I64, TypeExpr::F64) => next,
                         (TypeExpr::U64, TypeExpr::I64) => next,
                         (TypeExpr::Typestate(a, v), TypeExpr::Typestate(b, w))
                             if a == b && v != w =>

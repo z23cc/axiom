@@ -85,7 +85,7 @@ pub(super) fn lower_fn_to_full_ssa(
         ctx.set_term(ctx.cur_bb, Terminator::Return(rv));
     }
 
-    let extra = std::mem::take(&mut ctx.extra_workers);
+    let mut extra = std::mem::take(&mut ctx.extra_workers);
     let mut ssa = SsaFn {
         name: f.name.clone(),
         params: ssa_params,
@@ -108,7 +108,171 @@ pub(super) fn lower_fn_to_full_ssa(
     };
     ssa.rebuild_cfg_edges();
     ssa.compute_dominators();
+    promote_single_store_allocas(&mut ssa);
+    for w in &mut extra {
+        w.rebuild_cfg_edges();
+        w.compute_dominators();
+        promote_single_store_allocas(w);
+    }
     Ok((ssa, extra))
+}
+
+/// Promote non-escaping single-store `Alloca`s (immutable parameters and `let` bindings)
+/// directly to their stored SSA `ValueId`, eliminating redundant `alloca`/`store`/`load`
+/// traffic across LLVM, ARM64 Full-SSA, and x86_64 Full-SSA uniformly.
+fn promote_single_store_allocas(ssa: &mut SsaFn) {
+    let mut alloca_ids: BTreeSet<ValueId> = BTreeSet::new();
+    let mut val_tys: HashMap<ValueId, SsaType> = HashMap::new();
+    for (_, pty, pid) in &ssa.params {
+        val_tys.insert(*pid, pty.clone());
+    }
+    for bb in &ssa.blocks {
+        for phi in &bb.phis {
+            val_tys.insert(phi.id, phi.ty.clone());
+        }
+        for inst in &bb.insts {
+            val_tys.insert(inst.id, inst.ty.clone());
+            if matches!(inst.op, SsaOp::Alloca(_)) {
+                alloca_ids.insert(inst.id);
+            }
+        }
+    }
+    if alloca_ids.is_empty() {
+        return;
+    }
+
+    let mut escaped: BTreeSet<ValueId> = BTreeSet::new();
+    let mut stores: HashMap<ValueId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
+    let mut loads: HashMap<ValueId, Vec<(BlockId, usize, ValueId, SsaType)>> = HashMap::new();
+
+    for bb in &ssa.blocks {
+        for phi in &bb.phis {
+            for &(_, v) in &phi.incoming {
+                if alloca_ids.contains(&v) {
+                    escaped.insert(v);
+                }
+            }
+        }
+        for (idx, inst) in bb.insts.iter().enumerate() {
+            match &inst.op {
+                SsaOp::Store { ptr, val } => {
+                    if alloca_ids.contains(val) {
+                        escaped.insert(*val);
+                    }
+                    if alloca_ids.contains(ptr) {
+                        stores.entry(*ptr).or_default().push((bb.id, idx, *val));
+                    }
+                }
+                SsaOp::Load { ptr, .. } => {
+                    if alloca_ids.contains(ptr) {
+                        loads
+                            .entry(*ptr)
+                            .or_default()
+                            .push((bb.id, idx, inst.id, inst.ty.clone()));
+                    }
+                }
+                other => {
+                    for opnd in other.operands() {
+                        if alloca_ids.contains(&opnd) {
+                            escaped.insert(opnd);
+                        }
+                    }
+                }
+            }
+        }
+        match bb.term {
+            Terminator::Branch { cond, .. } if alloca_ids.contains(&cond) => {
+                escaped.insert(cond);
+            }
+            Terminator::Return(Some(v)) if alloca_ids.contains(&v) => {
+                escaped.insert(v);
+            }
+            _ => {}
+        }
+    }
+
+    let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut dead_insts: BTreeSet<ValueId> = BTreeSet::new();
+    let mut dead_stores: BTreeSet<(BlockId, usize)> = BTreeSet::new();
+
+    for &aid in &alloca_ids {
+        if escaped.contains(&aid) {
+            continue;
+        }
+        let Some(st_list) = stores.get(&aid) else {
+            continue;
+        };
+        if st_list.len() != 1 {
+            continue;
+        }
+        let (sbb, sidx, sval) = st_list[0];
+        if sbb != ssa.entry && ssa.idom.get(sbb).copied().flatten().is_none() {
+            continue;
+        }
+        let Some(sty) = val_tys.get(&sval) else {
+            continue;
+        };
+        let empty = Vec::new();
+        let ld_list = loads.get(&aid).unwrap_or(&empty);
+        let all_dominated_and_same_ty = ld_list.iter().all(|(lbb, lidx, _, lty)| {
+            if lty != sty {
+                return false;
+            }
+            if *lbb != ssa.entry && ssa.idom.get(*lbb).copied().flatten().is_none() {
+                return false;
+            }
+            if *lbb == sbb {
+                sidx < *lidx
+            } else {
+                ssa.dominates(sbb, *lbb)
+            }
+        });
+        if !all_dominated_and_same_ty {
+            continue;
+        }
+        dead_insts.insert(aid);
+        dead_stores.insert((sbb, sidx));
+        for &(_, _, lid, _) in ld_list {
+            remap.insert(lid, sval);
+            dead_insts.insert(lid);
+        }
+    }
+
+    if dead_insts.is_empty() {
+        return;
+    }
+
+    let resolve = |mut v: ValueId| -> ValueId {
+        for _ in 0..32 {
+            match remap.get(&v) {
+                Some(&next) if next != v => v = next,
+                _ => break,
+            }
+        }
+        v
+    };
+
+    for bb in &mut ssa.blocks {
+        for phi in &mut bb.phis {
+            for (_, v) in &mut phi.incoming {
+                *v = resolve(*v);
+            }
+        }
+        let mut kept = Vec::with_capacity(bb.insts.len());
+        for (idx, mut inst) in bb.insts.drain(..).enumerate() {
+            if dead_insts.contains(&inst.id) || dead_stores.contains(&(bb.id, idx)) {
+                continue;
+            }
+            inst.op.remap_operands(&remap);
+            kept.push(inst);
+        }
+        bb.insts = kept;
+        match &mut bb.term {
+            Terminator::Branch { cond, .. } => *cond = resolve(*cond),
+            Terminator::Return(Some(v)) => *v = resolve(*v),
+            _ => {}
+        }
+    }
 }
 
 fn unwrap_ty(mut ty: &TypeExpr) -> TypeExpr {

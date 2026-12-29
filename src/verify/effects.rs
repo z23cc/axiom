@@ -332,3 +332,207 @@ impl EffectScan<'_> {
         }
     }
 }
+
+/// Static call graph across top-level functions and `impl` methods, used to detect indirect
+/// (mutual) recursion that single-function `decreases` proofs cannot verify modularly.
+#[derive(Debug, Default)]
+pub(super) struct CallGraph {
+    edges: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl CallGraph {
+    pub(super) fn build(m: &Module) -> Self {
+        let mut graph = Self::default();
+        for item in &m.items {
+            match item {
+                Item::Fn(f) => {
+                    let key = format!("fn:{}", f.name);
+                    let entry = graph.edges.entry(key).or_default();
+                    collect_block_calls(&f.body, entry);
+                }
+                Item::Impl(im) => {
+                    for f in &im.methods {
+                        let key = format!("method:{}", f.name);
+                        let entry = graph.edges.entry(key).or_default();
+                        collect_block_calls(&f.body, entry);
+                    }
+                }
+                _ => {}
+            }
+        }
+        graph
+    }
+
+    pub(super) fn fn_can_reach(&self, from_fn: &str, target_fn: &str) -> bool {
+        self.can_reach(&format!("fn:{from_fn}"), &format!("fn:{target_fn}"))
+    }
+
+    pub(super) fn method_can_reach(&self, method: &str, target_fn: &str) -> bool {
+        self.can_reach(&format!("method:{method}"), &format!("fn:{target_fn}"))
+    }
+
+    fn can_reach(&self, start: &str, target: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            if let Some(nexts) = self.edges.get(node) {
+                for next in nexts {
+                    if next == target {
+                        return true;
+                    }
+                    stack.push(next.as_str());
+                }
+            }
+        }
+        false
+    }
+}
+
+fn collect_block_calls(block: &Block, out: &mut BTreeSet<String>) {
+    for stmt in &block.stmts {
+        collect_stmt_calls(stmt, out);
+    }
+    if let Some(tail) = &block.tail {
+        collect_expr_calls(tail, out);
+    }
+}
+
+fn collect_stmt_calls(stmt: &Stmt, out: &mut BTreeSet<String>) {
+    match stmt {
+        Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+            collect_expr_calls(value, out);
+        }
+        Stmt::Assign { target, value, .. } => {
+            match target {
+                LValue::Index { index: e, .. } | LValue::TableField { key: e, .. } => {
+                    collect_expr_calls(e, out);
+                }
+                LValue::Var(..) | LValue::Field { .. } => {}
+            }
+            collect_expr_calls(value, out);
+        }
+        Stmt::Return { value, .. } | Stmt::Fail { message: value, .. } => {
+            if let Some(v) = value {
+                collect_expr_calls(v, out);
+            }
+        }
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_expr_calls(cond, out);
+            collect_block_calls(then_blk, out);
+            if let Some(eb) = else_blk {
+                collect_block_calls(eb, out);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_expr_calls(cond, out);
+            collect_block_calls(body, out);
+        }
+        Stmt::ForRange {
+            start, end, body, ..
+        }
+        | Stmt::ParFor {
+            start, end, body, ..
+        } => {
+            collect_expr_calls(start, out);
+            collect_expr_calls(end, out);
+            collect_block_calls(body, out);
+        }
+        Stmt::ForIn { iter, body, .. } => {
+            collect_expr_calls(iter, out);
+            collect_block_calls(body, out);
+        }
+        Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+            collect_block_calls(body, out);
+        }
+    }
+}
+
+fn collect_expr_calls(e: &Expr, out: &mut BTreeSet<String>) {
+    match e {
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::UnitLit(_)
+        | Expr::Var(..)
+        | Expr::Hole { .. } => {}
+        Expr::Old(inner, _)
+        | Expr::Unary { expr: inner, .. }
+        | Expr::FieldAccess { expr: inner, .. }
+        | Expr::TableIndex { key: inner, .. }
+        | Expr::Declassify { expr: inner, .. }
+        | Expr::Sanitize { expr: inner, .. }
+        | Expr::Comptime { expr: inner, .. }
+        | Expr::Try { expr: inner, .. }
+        | Expr::Closure { body: inner, .. } => collect_expr_calls(inner, out),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_calls(lhs, out);
+            collect_expr_calls(rhs, out);
+        }
+        Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+            for (_, value) in fields {
+                collect_expr_calls(value, out);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            out.insert(format!("fn:{callee}"));
+            for arg in args {
+                collect_expr_calls(&arg.expr, out);
+            }
+        }
+        Expr::MethodCall { method, args, .. } => {
+            out.insert(format!("method:{method}"));
+            for arg in args {
+                collect_expr_calls(&arg.expr, out);
+            }
+        }
+        Expr::TierRpc { body, .. } => collect_block_calls(body, out),
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_calls(scrutinee, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_expr_calls(guard, out);
+                }
+                collect_expr_calls(&arm.body, out);
+            }
+        }
+        Expr::IfExpr {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_expr_calls(cond, out);
+            collect_block_calls(then_blk, out);
+            collect_block_calls(else_blk, out);
+        }
+        Expr::Handle { body, arms, .. } => {
+            collect_expr_calls(body, out);
+            for arm in arms {
+                collect_expr_calls(&arm.body, out);
+            }
+        }
+        Expr::FormatStr { parts, .. } => {
+            for part in parts {
+                if let FormatPart::Expr(expr) = part {
+                    collect_expr_calls(expr, out);
+                }
+            }
+        }
+        Expr::VecLit { elems, .. } => {
+            for elem in elems {
+                collect_expr_calls(elem, out);
+            }
+        }
+    }
+}

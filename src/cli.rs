@@ -79,6 +79,7 @@ USAGE:
   axiom slice       <file.ax|dir> <symbol> [--budget 500] [--json]
   axiom holes     <file.ax|dir> [--json]
   axiom audit       <file.ax|dir> [--json]
+  axiom audit-diff  <old.ax> <new.ax> [--json]     (Axiom Lock gate: verify 0 axiom/capability/proof regressions)
   axiom diff-verify <old.ax> <new.ax> [--json]
   axiom synth       <spec.ax> [--write] [--json]
   axiom fmt         <file.ax>
@@ -360,6 +361,36 @@ pub fn run() {
                     "=== Axiom Zero-Trust C Bindgen: {} function(s) bound (tier0_verified={}) ===\n{}",
                     rep.functions_bound, rep.tier0_verified, rep.axiom_source
                 );
+            }
+        }
+        "audit-diff" => {
+            if args.len() < 4 {
+                eprintln!("usage: axiom audit-diff <old.ax> <new.ax> [--json]");
+                process::exit(1);
+            }
+            let old_src = fs::read_to_string(&args[2]).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", args[2], e);
+                process::exit(1);
+            });
+            let new_src = fs::read_to_string(&args[3]).unwrap_or_else(|e| {
+                eprintln!("error reading '{}': {}", args[3], e);
+                process::exit(1);
+            });
+            match acp::audit_diff_modules(&old_src, &new_src) {
+                Ok(rep) => {
+                    if json_flag {
+                        println!("{}", acp::render_audit_diff_json(&rep));
+                    } else {
+                        print!("{}", acp::render_audit_diff_human(&rep));
+                    }
+                    if !rep.passed {
+                        process::exit(2);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("audit-diff error: {}", e);
+                    process::exit(1);
+                }
             }
         }
         "diff-verify" => {

@@ -728,3 +728,21 @@ fn smt_proves_valid_claims_at_signed_boundaries() {
         assert_contract(source, VerifyStatus::Proven);
     }
 }
+
+#[test]
+fn spawn_captures_inferred_signed_i64_expression() {
+    let source = "
+        fn main() -> i64 {
+            let x: i64 = -10;
+            let neg = x + 1;
+            let ch = Channel<i64>.new();
+            spawn {
+                ch.send(neg / 3);
+            }
+            let out = ch.recv();
+            Task.join_all();
+            out
+        }
+    ";
+    run(source, -3, &[Interpreter, Jit, Llvm], &[]);
+}
