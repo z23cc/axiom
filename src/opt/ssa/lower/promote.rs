@@ -82,9 +82,10 @@ pub(super) fn optimize_full_ssa(
         ssa.run_full_ssa_pipeline();
         ssa.merge_linear_blocks();
     } else {
-        // Still elide proven-capacity `with_capacity(n)` pushes in non-SIMD init loops
+        // Still elide proven-capacity `with_capacity(n)` pushes + run edge-sensitive VRP
         // without touching any `Alloca`/CFG layout needed by `detect_ssa_simd_loops`.
         ssa.run_proven_capacity_push_elision();
+        ssa.run_value_range_propagation();
     }
 }
 

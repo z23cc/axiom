@@ -16,6 +16,7 @@ pub(super) enum Container {
     VecStruct(usize),
     Map(usize),
     Chan(usize),
+    StrBuf(usize),
 }
 
 impl Value {
@@ -29,6 +30,7 @@ impl Value {
             Value::VecStructHandle(id) => Container::VecStruct(*id),
             Value::MapHandle(id) => Container::Map(*id),
             Value::ChanHandle(id) => Container::Chan(*id),
+            Value::StrBufHandle(id) => Container::StrBuf(*id),
             _ => return None,
         })
     }
@@ -83,6 +85,12 @@ impl VirtualWorld {
     pub(super) fn new_chan(&mut self) -> Value {
         self.chans.push(VecDeque::new());
         self.own(Value::ChanHandle(self.chans.len() - 1))
+    }
+
+    pub(super) fn new_strbuf(&mut self, cap: usize) -> Value {
+        self.strbufs
+            .push(String::with_capacity(cap.min(16_777_216)));
+        self.own(Value::StrBufHandle(self.strbufs.len() - 1))
     }
 
     fn empty_vec(&mut self, ty: &str) -> Value {
@@ -156,6 +164,7 @@ impl VirtualWorld {
                 | Value::VecF32Handle(_)
                 | Value::VecStructHandle(_)
                 | Value::MapHandle(_)
+                | Value::StrBufHandle(_)
         ) && tasks::in_arena();
         if let Some(container) = v.container().filter(|_| !in_arena) {
             self.owners.count.insert(container, 1);

@@ -214,6 +214,7 @@ impl Interpreter<'_> {
             Value::VecF32Handle(_) => named("Vec<f32>"),
             Value::MapHandle(id) => named(&format!("Map<u64,{}>", int(Container::Map(*id)))),
             Value::ChanHandle(id) => named(&format!("Channel<{}>", int(Container::Chan(*id)))),
+            Value::StrBufHandle(_) => named("StrBuf"),
             Value::TensorPtr(_) => named("Tensor"),
             Value::VecStructHandle(_) | Value::FnRef(_) | Value::Ptr(_) | Value::ClosureVal(..) => {
                 return None

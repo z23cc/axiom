@@ -26,6 +26,7 @@ pub(super) enum OwnedKind {
     StrMap,
     Channel,
     Tensor,
+    StrBuf,
     Custom(usize),
 }
 
@@ -48,6 +49,7 @@ pub(super) fn kind_from_type_name(n: &str) -> Option<OwnedKind> {
         "Map<str,u64>" | "Map<str, u64>" | "StrMap" => Some(OwnedKind::StrMap),
         "Channel" => Some(OwnedKind::Channel),
         "Tensor" => Some(OwnedKind::Tensor),
+        "StrBuf" => Some(OwnedKind::StrBuf),
         _ => None,
     }
 }

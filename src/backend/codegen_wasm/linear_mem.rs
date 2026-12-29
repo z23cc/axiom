@@ -127,7 +127,9 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     method,
                     args,
                     ..
-                } if matches!(method.as_str(), "push" | "push_unchecked") && args.len() == 1 => {
+                } if matches!(method.as_str(), "push" | "push_unchecked" | "__set_len")
+                    && args.len() == 1 =>
+                {
                     needs_heap = true;
                 }
                 SsaOp::RuntimeCall { callee, args } => match callee.as_str() {
@@ -786,6 +788,21 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                             write_u32_leb(&mut code, 0);
                         }
                     }
+                }
+                SsaOp::MethodCall {
+                    receiver_val: Some(h),
+                    method,
+                    args,
+                    ..
+                } if method == "__set_len" && args.len() == 1 => {
+                    has_result = false;
+                    get(h, &mut code)?;
+                    code.push(0xA7); // i32.wrap_i64 (AxVec ptr)
+                    get(&args[0].1, &mut code)?;
+                    code.push(0xA7); // i32.wrap_i64 (new len)
+                    code.push(0x36); // i32.store offset=4 (len)
+                    code.push(0x02);
+                    write_u32_leb(&mut code, 4);
                 }
                 SsaOp::MethodCall {
                     receiver_val: Some(h),

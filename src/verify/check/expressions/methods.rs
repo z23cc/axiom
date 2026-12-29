@@ -219,6 +219,19 @@ impl Checker {
                 }
                 TypeExpr::Named("Tensor".into())
             }
+            "StrBuf" => {
+                for a in args {
+                    self.check_expr(
+                        &a.expr,
+                        f,
+                        active_tier,
+                        env,
+                        Some(&TypeExpr::U64),
+                        in_contract,
+                    );
+                }
+                TypeExpr::Named("StrBuf".into())
+            }
             "Arena" | "Mem" => {
                 for a in args {
                     self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
@@ -534,6 +547,28 @@ impl Checker {
                             self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
                         }
                         return self.container_method_ty("Tensor", method, &f.name, *span);
+                    }
+                    if vinfo.ty == TypeExpr::Named("StrBuf".into()) {
+                        for a in args {
+                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                        }
+                        if matches!(
+                            method.as_str(),
+                            "push_str" | "push_slice" | "push_byte" | "push_u64" | "clear"
+                        ) && !vinfo.mutable
+                        {
+                            self.error(
+                                "IMMUTABLE_MUTATION",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "cannot call mutating method '{}.{}' on immutable StrBuf",
+                                    other, method
+                                ),
+                                vec![format!("declare `let mut {} = StrBuf.new();`", other)],
+                            );
+                        }
+                        return self.container_method_ty("StrBuf", method, &f.name, *span);
                     }
                     // Trait-bounded generic type parameter method call (`fn f<T: Area>(x: T) { x.area() }`)
                     if let TypeExpr::Named(ref tp) = vinfo.ty {
@@ -997,9 +1032,27 @@ impl Checker {
                 }
                 return self.container_method_ty(n, method, &f.name, *span);
             }
-            if parse_channel_elem_ty(n).is_some() || n == "Tensor" {
+            if parse_channel_elem_ty(n).is_some() || n == "Tensor" || n == "StrBuf" {
                 if n == "Tensor" && method == "save_gguf" {
                     self.require_effect("Fs", f, *span);
+                }
+                if n == "StrBuf"
+                    && matches!(
+                        method.as_str(),
+                        "push_str" | "push_slice" | "push_byte" | "push_u64" | "clear"
+                    )
+                    && !root_mut
+                {
+                    self.error(
+                        "IMMUTABLE_MUTATION",
+                        &f.name,
+                        *span,
+                        format!(
+                            "cannot call mutating method '.{}' on StrBuf inside immutable '{}'",
+                            method, recv_label
+                        ),
+                        vec![format!("declare `mut {}`", recv_label)],
+                    );
                 }
                 for a in args {
                     self.check_expr(&a.expr, f, active_tier, env, None, in_contract);

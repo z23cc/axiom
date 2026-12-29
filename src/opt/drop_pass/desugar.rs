@@ -94,16 +94,34 @@ pub(super) fn alpha_rename_block(
                 end,
                 body,
                 ..
+            } => {
+                alpha_rename_expr(start, used, &rename, ip, counter);
+                alpha_rename_expr(end, used, &rename, ip, counter);
+                let mut inner = rename.clone();
+                if !used.insert(var.clone()) {
+                    *counter += 1;
+                    let fresh = format!("__ax_sh_{}_{}", *counter, var);
+                    used.insert(fresh.clone());
+                    inner.insert(var.clone(), fresh.clone());
+                    *var = fresh;
+                }
+                alpha_rename_block(body, used, &inner, ip, counter);
             }
-            | Stmt::ParFor {
+            Stmt::ParFor {
                 var,
                 start,
                 end,
+                reduce,
                 body,
                 ..
             } => {
                 alpha_rename_expr(start, used, &rename, ip, counter);
                 alpha_rename_expr(end, used, &rename, ip, counter);
+                if let Some((acc, _)) = reduce {
+                    if let Some(rn) = rename.get(acc.as_str()) {
+                        *acc = rn.clone();
+                    }
+                }
                 let mut inner = rename.clone();
                 if !used.insert(var.clone()) {
                     *counter += 1;
@@ -456,8 +474,10 @@ pub(super) fn expr_may_produce_owned_temp(e: &Expr, ip: &InterprocInfo) -> bool 
             ..
         } => {
             let static_owned = (matches!(method.as_str(), "new" | "with_capacity")
-                && (matches!(receiver.as_str(), "Vec" | "Map" | "StrMap" | "Channel")
-                    || receiver.starts_with("Vec<")
+                && (matches!(
+                    receiver.as_str(),
+                    "Vec" | "Map" | "StrMap" | "Channel" | "StrBuf"
+                ) || receiver.starts_with("Vec<")
                     || receiver.starts_with("Map<")
                     || receiver.starts_with("Channel<")))
                 || matches!(

@@ -188,15 +188,19 @@ impl LlvmCodegen {
                         unchecked,
                         ..
                     } if matches!(values.get(idx)?.ty, TypeExpr::U64 | TypeExpr::I64)
-                        && values.get(val)?.ty == TypeExpr::U64 =>
+                        && matches!(
+                            values.get(val)?.ty,
+                            TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64
+                        ) =>
                     {
-                        self.emit_inline_vec_set(
-                            reg(vec_val)?,
-                            reg(idx)?,
-                            reg(val)?,
-                            *unchecked,
-                            body,
-                        );
+                        let vreg = if values.get(val)?.ty == TypeExpr::F64 {
+                            let bc = self.tmp();
+                            writeln!(body, "  {bc} = bitcast double {} to i64", reg(val)?).ok()?;
+                            bc
+                        } else {
+                            reg(val)?.to_string()
+                        };
+                        self.emit_inline_vec_set(reg(vec_val)?, reg(idx)?, &vreg, *unchecked, body);
                         "0".into()
                     }
                     SsaOp::Select {
@@ -255,6 +259,9 @@ impl LlvmCodegen {
                                 if values.get(a)?.ty == TypeExpr::U64 =>
                             {
                                 self.emit_inline_vec_push_unchecked(reg(v)?, reg(a)?, body)
+                            }
+                            (Some(v), "__set_len", [(_, n)]) => {
+                                self.emit_inline_vec_set_len(reg(v)?, reg(n)?, body)
                             }
                             (Some(v), "sum" | "pop", []) if ty == TypeExpr::U64 => writeln!(
                                 body,
@@ -1102,7 +1109,14 @@ impl LlvmCodegen {
                 let vh = get(vec_val)?;
                 let iv = get(idx)?;
                 let vv = get(val)?;
-                self.emit_inline_vec_set(&vh.reg, &iv.reg, &vv.reg, *unchecked, ir);
+                let vreg = if vv.ty == TypeExpr::F64 {
+                    let bc = self.tmp();
+                    ir.push_str(&format!("  {bc} = bitcast double {} to i64\n", vv.reg));
+                    bc
+                } else {
+                    vv.reg.clone()
+                };
+                self.emit_inline_vec_set(&vh.reg, &iv.reg, &vreg, *unchecked, ir);
                 Ok("0".into())
             }
             SsaOp::VecLen { vec_val, .. } => {
@@ -1129,6 +1143,17 @@ impl LlvmCodegen {
                 let vh = get(rv)?;
                 let av = get(&args[0].1)?;
                 self.emit_inline_vec_push_unchecked(&vh.reg, &av.reg, ir);
+                Ok("0".into())
+            }
+            SsaOp::MethodCall {
+                receiver_val: Some(rv),
+                method,
+                args,
+                ..
+            } if method == "__set_len" => {
+                let vh = get(rv)?;
+                let nv = get(&args[0].1)?;
+                self.emit_inline_vec_set_len(&vh.reg, &nv.reg, ir);
                 Ok("0".into())
             }
             SsaOp::Print { args } => {
@@ -1231,7 +1256,7 @@ impl LlvmCodegen {
                     ir,
                 )?;
                 ir.push_str(&format!(
-                    "  call void @axiom_parallel_for(i64 {}, i64 {}, ptr @{worker}, ptr {ctx_ptr})\n",
+                    "  call void @axiom_ws_parallel_for(i64 {}, i64 {}, ptr @{worker}, ptr {ctx_ptr})\n",
                     sv.reg, ev.reg
                 ));
                 Ok("0".into())
@@ -1256,7 +1281,7 @@ impl LlvmCodegen {
                     ));
                 }
                 ir.push_str(&format!(
-                    "  call void @axiom_parallel_tasks(i64 {n}, ptr {fn_arr}, ptr {ctx_arr})\n"
+                    "  call void @axiom_ws_parallel_tasks(i64 {n}, ptr {fn_arr}, ptr {ctx_arr})\n"
                 ));
                 Ok("0".into())
             }

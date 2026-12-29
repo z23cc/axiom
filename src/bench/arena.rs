@@ -186,38 +186,25 @@ struct Particle {{
 fn bench() -> u64 {{
     let n = {n};
     let mut pts = Vec<Particle>.with_capacity(n);
-    let mut i = 0;
-    while i < n {{
+    for i in 0..n {{
         pts.push(Particle {{
-            id: i,
-            x: 1.5,
-            y: 2.0,
-            z: 3.0,
-            vx: 0.5,
-            vy: 0.25,
-            vz: 0.125,
-            mass: 4.0,
+            id: i, x: 1.5, y: 2.0, z: 3.0, vx: 0.5, vy: 0.25, vz: 0.125, mass: 4.0,
         }});
-        i = i + 1;
     }}
     let mut acc = 0.0;
-    let mut p = 0;
-    while p < {passes} {{
+    for p in 0..{passes} {{
         for pt in pts {{
             acc += pt.x + pt.vx * 0.5;
         }}
-        p = p + 1;
     }}
-    let scaled = if acc > 0.0 {{ {n} * {passes} * 7 / 4 }} else {{ 0 }};
     let exp_f = ({n} * {passes}) * 1.75;
     let diff = if acc > exp_f {{ acc - exp_f }} else {{ exp_f - acc }};
-    if diff < 1.0 {{ scaled }} else {{ 0 }}
+    if diff < 1.0 {{ {n} * {passes} * 7 / 4 }} else {{ 0 }}
 }}
 fn main() -> u64 uses {{ Console }} {{
     let t0 = Time.now_ns();
     let res = bench();
-    let us = (Time.now_ns() - t0) / 1000;
-    Console.print("ARENA", res, us);
+    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
     res
 }}
 "#
@@ -348,24 +335,19 @@ fn sum_proven(v: Vec, n: u64) -> u64
 fn bench() -> u64 {{
     let n = {n};
     let mut v = Vec.with_capacity(n);
-    let mut i = 0;
-    while i < n {{
+    for i in 0..n {{
         v.push((i * 7 + 3) & 1023);
-        i = i + 1;
     }}
     let mut total = 0;
-    let mut p = 0;
-    while p < {passes} {{
+    for p in 0..{passes} {{
         total = total +% sum_proven(v, n);
-        p = p + 1;
     }}
     total
 }}
 fn main() -> u64 uses {{ Console }} {{
     let t0 = Time.now_ns();
     let res = bench();
-    let us = (Time.now_ns() - t0) / 1000;
-    Console.print("ARENA", res, us);
+    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
     res
 }}
 "#
@@ -464,28 +446,23 @@ print(f"ARENA {{total}} {{us}}")
 fn bench() -> u64 {{
     let n = {n};
     let mut v = Vec.with_capacity(n);
-    let mut i = 0;
-    while i < n {{
+    for i in 0..n {{
         v.push((i * 5 + 1) & 1023);
-        i = i + 1;
     }}
     let mut total = 0;
-    let mut p = 0;
-    while p < {passes} {{
+    for p in 0..{passes} {{
         let s = v
             .filter(|x| x % 2 == 0)
             .map(|x| x * 3 + 1)
             .fold(0, |acc, y| acc +% y);
         total = total +% s;
-        p = p + 1;
     }}
     total
 }}
 fn main() -> u64 uses {{ Console }} {{
     let t0 = Time.now_ns();
     let res = bench();
-    let us = (Time.now_ns() - t0) / 1000;
-    Console.print("ARENA", res, us);
+    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
     res
 }}
 "#
@@ -574,49 +551,22 @@ print(f"ARENA {{total}} {{us}}")
         safety_py: "Generator + GC",
     };
 
-    // 4. Multi-Core Work-Stealing Parallel Fan-Out (`spawn` × 8 + `Channel`)
+    // 4. Multi-Core Lock-Free Chase-Lev Work-Stealing Parallel Reduction (`par_for ... reduce`)
     let chunk = par_n / 8;
+    let par_limit = chunk * 8;
     let w4 = WorkloadSpec {
         id: "work_stealing_parallel",
-        title: "Work-Stealing Multi-Core Fan-Out (8 parallel chunks)",
+        title: "Work-Stealing Multi-Core Reduction (`par_for reduce`)",
         axiom_src: format!(
             r#"module arena_ws_par
-fn chunk_work(lo: u64, hi: u64) -> u64 {{
-    let mut i = lo;
-    let mut acc = 0;
-    while i < hi {{
-        acc = acc +% ((i *% 2654435761) >> 16);
-        i = i + 1;
-    }}
-    acc
-}}
-fn bench() -> u64 {{
-    let ch = Channel<u64>.new();
-    let step = {chunk};
-    let mut w = 0;
-    while w < 8 {{
-        let lo = w * step;
-        let hi = lo + step;
-        spawn {{
-            ch.send(chunk_work(lo, hi));
-        }}
-        w = w + 1;
-    }}
-    Task.join_all();
-    let mut total = 0;
-    let mut k = 0;
-    while k < 8 {{
-        total = total +% ch.recv();
-        k = k + 1;
-    }}
-    total
-}}
 fn main() -> u64 uses {{ Console }} {{
     let t0 = Time.now_ns();
-    let res = bench();
-    let us = (Time.now_ns() - t0) / 1000;
-    Console.print("ARENA", res, us);
-    res
+    let mut total = 0;
+    par_for i in 0..{par_limit} reduce(+%: total) {{
+        total = total +% ((i *% 2654435761) >> 16);
+    }}
+    Console.print("ARENA", total, (Time.now_ns() - t0) / 1000);
+    total
 }}
 "#
         ),
@@ -721,28 +671,21 @@ print(f"ARENA {{acc}} {{us}}")
 fn bench() -> u64 {{
     let n = {map_n};
     let mut m = Map.with_capacity(n);
-    let mut i = 0;
-    while i < n {{
+    for i in 0..n {{
         m.set(i * 13 + 7, i * 3 + 1);
-        i = i + 1;
     }}
     let mut acc = 0;
-    let mut p = 0;
-    while p < {map_passes} {{
-        let mut k = 0;
-        while k < n {{
+    for p in 0..{map_passes} {{
+        for k in 0..n {{
             acc = acc +% m.get(k * 13 + 7);
-            k = k + 1;
         }}
-        p = p + 1;
     }}
     acc
 }}
 fn main() -> u64 uses {{ Console }} {{
     let t0 = Time.now_ns();
     let res = bench();
-    let us = (Time.now_ns() - t0) / 1000;
-    Console.print("ARENA", res, us);
+    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
     res
 }}
 "#
@@ -840,7 +783,199 @@ print(f"ARENA {{acc}} {{us}}")
         safety_py: "Dict + GC",
     };
 
-    vec![w1, w2, w3, w4, w5]
+    // 6. Zero-Copy NDJSON Telemetry Build (`StrBuf`) + 16B SIMD Scanning (`Str.find_byte` / `parse_u64_at`)
+    let json_n = (n / 10).max(1_000);
+    let json_passes = (passes / 4).max(2);
+    let w6 = WorkloadSpec {
+        id: "json_str_pipeline",
+        title: "Zero-Copy NDJSON `StrBuf` + 16B SIMD Scan & Parse",
+        axiom_src: format!(
+            r#"module arena_json_str
+fn bench() -> u64 {{
+    let n = {json_n};
+    let mut sb = StrBuf.with_capacity(n * 28);
+    for i in 0..n {{
+        sb.push_str("{{\"id\":");
+        sb.push_u64(i);
+        sb.push_str(",\"v\":");
+        sb.push_u64((i * 17 + 5) & 4095);
+        sb.push_str("}}\n");
+    }}
+    let doc = sb.as_str();
+    let mut total = Str.count_byte(doc, 10);
+    for p in 0..{json_passes} {{
+        let mut pos: i64 = 0;
+        while pos >= 0 {{
+            let c1 = Str.find_byte(doc, 44, pos);
+            if c1 < 0 {{
+                pos = -1;
+            }} else {{
+                total = total +% Str.parse_u64_at(doc, c1 + 5);
+                let nl = Str.find_byte(doc, 10, c1 + 5);
+                pos = if nl < 0 {{ -1 }} else {{ nl + 1 }};
+            }}
+        }}
+    }}
+    total
+}}
+fn main() -> u64 uses {{ Console }} {{
+    let t0 = Time.now_ns();
+    let res = bench();
+    Console.print("ARENA", res, (Time.now_ns() - t0) / 1000);
+    res
+}}
+"#
+        ),
+        c_src: format!(
+            r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+static uint64_t now_ns(void) {{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}}
+static size_t append_u64(char* dst, uint64_t v) {{
+    char tmp[24]; int k = 0;
+    if (v == 0) tmp[k++] = '0';
+    else while (v > 0) {{ tmp[k++] = (char)('0' + (v % 10)); v /= 10; }}
+    for (int i = 0; i < k; i++) dst[i] = tmp[k - 1 - i];
+    return (size_t)k;
+}}
+int main(void) {{
+    uint64_t t0 = now_ns();
+    uint64_t n = {json_n}ULL;
+    size_t cap = (size_t)(n * 32ULL + 64ULL);
+    char* buf = (char*)malloc(cap);
+    size_t len = 0;
+    for (uint64_t i = 0; i < n; i++) {{
+        memcpy(buf + len, "{{\"id\":", 6); len += 6;
+        len += append_u64(buf + len, i);
+        memcpy(buf + len, ",\"v\":", 5); len += 5;
+        len += append_u64(buf + len, (i * 17ULL + 5ULL) & 4095ULL);
+        buf[len++] = '}}'; buf[len++] = '\n';
+    }}
+    buf[len] = '\0';
+    uint64_t total = 0;
+    for (size_t i = 0; i < len; i++) if (buf[i] == '\n') total++;
+    for (uint64_t p = 0; p < {json_passes}ULL; p++) {{
+        const char* cur = buf;
+        const char* end = buf + len;
+        while (cur < end) {{
+            const char* c1 = (const char*)memchr(cur, ',', (size_t)(end - cur));
+            if (!c1) break;
+            const char* vp = c1 + 5;
+            uint64_t acc = 0;
+            while (*vp >= '0' && *vp <= '9') {{ acc = acc * 10 + (uint64_t)(*vp - '0'); vp++; }}
+            total += acc;
+            const char* nl = (const char*)memchr(vp, '\n', (size_t)(end - vp));
+            if (!nl) break;
+            cur = nl + 1;
+        }}
+    }}
+    free(buf);
+    uint64_t us = (now_ns() - t0) / 1000ULL;
+    printf("ARENA %llu %llu\n", (unsigned long long)total, (unsigned long long)us);
+    return 0;
+}}
+"#
+        ),
+        rust_src: format!(
+            r#"use std::fmt::Write;
+use std::time::Instant;
+fn main() {{
+    let t0 = Instant::now();
+    let n: u64 = {json_n};
+    let mut doc = String::with_capacity((n as usize) * 28);
+    for i in 0..n {{
+        let _ = writeln!(&mut doc, "{{{{\"id\":{{}},\"v\":{{}}}}}}", i, (i * 17 + 5) & 4095);
+    }}
+    let bytes = doc.as_bytes();
+    let mut total: u64 = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
+    for _ in 0..{json_passes} {{
+        for line in doc.lines() {{
+            if let Some(idx) = line.find(",\"v\":") {{
+                let mut v = 0u64;
+                for &b in &line.as_bytes()[idx + 5..] {{
+                    if !b.is_ascii_digit() {{ break; }}
+                    v = v * 10 + (b - b'0') as u64;
+                }}
+                total = total.wrapping_add(v);
+            }}
+        }}
+    }}
+    println!("ARENA {{}} {{}}", total, t0.elapsed().as_micros());
+}}
+"#
+        ),
+        go_src: format!(
+            r#"package main
+import ("fmt"; "strconv"; "strings"; "time")
+func main() {{
+    t0 := time.Now()
+    n := uint64({json_n})
+    var sb strings.Builder
+    sb.Grow(int(n * 28))
+    for i := uint64(0); i < n; i++ {{
+        sb.WriteString("{{\"id\":")
+        sb.WriteString(strconv.FormatUint(i, 10))
+        sb.WriteString(",\"v\":")
+        sb.WriteString(strconv.FormatUint((i*17+5)&4095, 10))
+        sb.WriteString("}}\n")
+    }}
+    doc := sb.String()
+    total := uint64(strings.Count(doc, "\n"))
+    for p := uint64(0); p < {json_passes}; p++ {{
+        pos := 0
+        for pos < len(doc) {{
+            rel := strings.IndexByte(doc[pos:], ',')
+            if rel < 0 {{ break }}
+            i := pos + rel + 5
+            var v uint64
+            for i < len(doc) && doc[i] >= '0' && doc[i] <= '9' {{
+                v = v*10 + uint64(doc[i]-'0')
+                i++
+            }}
+            total += v
+            nl := strings.IndexByte(doc[i:], '\n')
+            if nl < 0 {{ break }}
+            pos = i + nl + 1
+        }}
+    }}
+    fmt.Printf("ARENA %d %d\n", total, time.Since(t0).Microseconds())
+}}
+"#
+        ),
+        py_src: format!(
+            r#"import time
+t0 = time.perf_counter_ns()
+n = {json_n}
+doc = "".join('{{"id":' + str(i) + ',"v":' + str((i * 17 + 5) & 4095) + '}}\n' for i in range(n))
+total = doc.count("\n")
+for _ in range({json_passes}):
+    pos = 0
+    while True:
+        c1 = doc.find(",", pos)
+        if c1 < 0:
+            break
+        nl = doc.find("\n", c1 + 5)
+        if nl < 0:
+            break
+        total += int(doc[c1 + 5 : nl - 1])
+        pos = nl + 1
+us = (time.perf_counter_ns() - t0) // 1000
+print(f"ARENA {{total}} {{us}}")
+"#
+        ),
+        safety_axiom: "StrBuf + 16B SIMD Scan + 0-Leak MVS",
+        safety_c: "Manual memchr + malloc/free",
+        safety_rust: "String + UTF-8 Checked",
+        safety_go: "strings.Builder + GC",
+        safety_py: "str.find + GC",
+    };
+
+    vec![w1, w2, w3, w4, w5, w6]
 }
 
 pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String> {

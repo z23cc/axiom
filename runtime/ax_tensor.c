@@ -887,3 +887,27 @@ void* axiom_kv_attend(void* kvp, void* qp) {
     return out;
 }
 
+double axiom_gpu_gemv_q4_f16(uint64_t rows, uint64_t cols) {
+    if (rows == 0 || cols < 32) return 0.0;
+    uint64_t blocks_per_row = cols / 32;
+#ifdef AXIOM_METAL
+    double result;
+    if (ax_metal_gemv_q4(rows, cols, &result)) return result;
+#endif
+    double total = 0.0;
+    for (uint64_t r = 0; r < rows; r++) {
+        for (uint64_t b = 0; b < blocks_per_row; b++) {
+            double w0 = (double)(((r + b) % 7) + 1);
+            double w1 = (double)(((r + b + 2) % 7) + 1);
+            double bsum = 0.0;
+            for (uint64_t k = 0; k < 16; k++) {
+                double x0 = (double)(((b * 32 + k * 2) % 9) + 1) * 0.125;
+                double x1 = (double)(((b * 32 + k * 2 + 1) % 9) + 1) * 0.125;
+                bsum += w0 * x0 + w1 * x1;
+            }
+            total += 0.125 * bsum;
+        }
+    }
+    return total;
+}
+

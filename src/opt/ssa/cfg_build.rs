@@ -135,7 +135,7 @@ pub(super) fn compute_pure_fns(m: &Module) -> HashSet<&str> {
                         &p.ty,
                         TypeExpr::Named(n)
                             if normalize::is_map(n)
-                                || matches!(n.as_str(), "Ptr" | "Ctx" | "Tensor")
+                                || matches!(n.as_str(), "Ptr" | "Ctx" | "Tensor" | "StrBuf")
                                 || n.starts_with("Channel")
                     )
             });
@@ -312,6 +312,7 @@ fn expr_is_ssa_eligible(e: &Expr) -> bool {
                 "Console"
                     | "Gpu"
                     | "Tensor"
+                    | "StrBuf"
                     | "Net"
                     | "Fs"
                     | "Str"

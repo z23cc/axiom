@@ -1203,6 +1203,7 @@ fn collect_free_vars_expr(e: &Expr, bound: &BTreeSet<String>, free: &mut BTreeSe
                     | "StrMap"
                     | "Channel"
                     | "Tensor"
+                    | "StrBuf"
                     | "Str"
                     | "Fs"
                     | "Net"

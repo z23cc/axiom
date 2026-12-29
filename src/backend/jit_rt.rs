@@ -99,6 +99,9 @@ extern "C" {
     pub fn axiom_spawn_task_inline(fn_ptr: *mut c_void, w0: u64, w1: u64, w2: u64, w3: u64);
     pub fn axiom_ws_parallel_for(start: u64, end: u64, fn_ptr: *mut c_void, ctx: *mut c_void);
     pub fn axiom_ws_parallel_tasks(count: u64, fns: *mut c_void, ctxs: *mut c_void);
+    pub fn axiom_atomic_add_u64(ptr: *mut c_void, val: u64);
+    pub fn axiom_atomic_xor_u64(ptr: *mut c_void, val: u64);
+    pub fn axiom_atomic_add_f64(ptr: *mut c_void, val: f64);
     pub fn axiom_spawn_wait_all();
     pub fn axiom_ws_pool_workers() -> u64;
     pub fn axiom_ws_pool_executed() -> u64;
@@ -207,6 +210,19 @@ extern "C" {
     pub fn axiom_str_to_u64(s: *const i8) -> u64;
     pub fn axiom_str_slice(s: *const i8, start: u64, end: u64) -> *const i8;
     pub fn axiom_str_byte_at(s: *const i8, idx: u64) -> u64;
+    pub fn axiom_str_find_byte(s: *const i8, byte: u64, from: u64) -> i64;
+    pub fn axiom_str_count_byte(s: *const i8, byte: u64) -> u64;
+    pub fn axiom_str_parse_u64_at(s: *const i8, pos: u64) -> u64;
+    pub fn axiom_strbuf_new() -> *mut c_void;
+    pub fn axiom_strbuf_with_capacity(cap: u64) -> *mut c_void;
+    pub fn axiom_strbuf_push_str(sb: *mut c_void, s: *const i8);
+    pub fn axiom_strbuf_push_slice(sb: *mut c_void, s: *const i8, start: u64, end: u64);
+    pub fn axiom_strbuf_push_byte(sb: *mut c_void, b: u64);
+    pub fn axiom_strbuf_push_u64(sb: *mut c_void, v: u64);
+    pub fn axiom_strbuf_len(sb: *mut c_void) -> u64;
+    pub fn axiom_strbuf_clear(sb: *mut c_void);
+    pub fn axiom_strbuf_as_str(sb: *mut c_void) -> *const i8;
+    pub fn axiom_strbuf_drop(sb: *mut c_void);
     pub fn axiom_str_trim(s: *const i8) -> *const i8;
     pub fn axiom_str_starts_with(s: *const i8, pfx: *const i8) -> u64;
     pub fn axiom_str_ends_with(s: *const i8, sfx: *const i8) -> u64;
@@ -349,6 +365,9 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_spawn_task_inline" => (axiom_spawn_task_inline as *const () as usize as u64, false),
         "axiom_ws_parallel_for" => (axiom_ws_parallel_for as *const () as usize as u64, false),
         "axiom_ws_parallel_tasks" => (axiom_ws_parallel_tasks as *const () as usize as u64, false),
+        "axiom_atomic_add_u64" => (axiom_atomic_add_u64 as *const () as usize as u64, false),
+        "axiom_atomic_xor_u64" => (axiom_atomic_xor_u64 as *const () as usize as u64, false),
+        "axiom_atomic_add_f64" => (axiom_atomic_add_f64 as *const () as usize as u64, false),
         "axiom_spawn_wait_all" => (axiom_spawn_wait_all as *const () as usize as u64, false),
         "axiom_ws_pool_workers" => (axiom_ws_pool_workers as *const () as usize as u64, false),
         "axiom_ws_pool_executed" => (axiom_ws_pool_executed as *const () as usize as u64, false),
@@ -443,6 +462,22 @@ pub fn lookup_jit_runtime_symbol(sym: &str) -> Option<(u64, bool)> {
         "axiom_str_to_u64" => (axiom_str_to_u64 as *const () as usize as u64, false),
         "axiom_str_slice" => (axiom_str_slice as *const () as usize as u64, false),
         "axiom_str_byte_at" => (axiom_str_byte_at as *const () as usize as u64, false),
+        "axiom_str_find_byte" => (axiom_str_find_byte as *const () as usize as u64, false),
+        "axiom_str_count_byte" => (axiom_str_count_byte as *const () as usize as u64, false),
+        "axiom_str_parse_u64_at" => (axiom_str_parse_u64_at as *const () as usize as u64, false),
+        "axiom_strbuf_new" => (axiom_strbuf_new as *const () as usize as u64, false),
+        "axiom_strbuf_with_capacity" => (
+            axiom_strbuf_with_capacity as *const () as usize as u64,
+            false,
+        ),
+        "axiom_strbuf_push_str" => (axiom_strbuf_push_str as *const () as usize as u64, false),
+        "axiom_strbuf_push_slice" => (axiom_strbuf_push_slice as *const () as usize as u64, false),
+        "axiom_strbuf_push_byte" => (axiom_strbuf_push_byte as *const () as usize as u64, false),
+        "axiom_strbuf_push_u64" => (axiom_strbuf_push_u64 as *const () as usize as u64, false),
+        "axiom_strbuf_len" => (axiom_strbuf_len as *const () as usize as u64, false),
+        "axiom_strbuf_clear" => (axiom_strbuf_clear as *const () as usize as u64, false),
+        "axiom_strbuf_as_str" => (axiom_strbuf_as_str as *const () as usize as u64, false),
+        "axiom_strbuf_drop" => (axiom_strbuf_drop as *const () as usize as u64, false),
         "axiom_str_trim" => (axiom_str_trim as *const () as usize as u64, false),
         "axiom_str_starts_with" => (axiom_str_starts_with as *const () as usize as u64, false),
         "axiom_str_ends_with" => (axiom_str_ends_with as *const () as usize as u64, false),

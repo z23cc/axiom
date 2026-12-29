@@ -2434,7 +2434,7 @@ ZEXTERN int gzclose(gzFile file);
 fn wave8_c3_cross_language_benchmark_arena_checksum_verified() {
     let rep = axiom::bench::run_cross_language_arena(axiom::bench::ArenaConfig::quick())
         .expect("cross-language arena failed");
-    assert_eq!(rep.workloads.len(), 5);
+    assert_eq!(rep.workloads.len(), 6);
     assert!(
         rep.detected_tools.iter().any(|t| t == "axiom-llvm"),
         "expected axiom-llvm in detected tools: {:?}",
@@ -3000,4 +3000,214 @@ fn push_item(x: u64) -> u64 {
     assert!(fix_rep.fixed_source.contains("let mut v"));
     assert!(fix_rep.fixed_source.contains("b != 0"));
     assert!(fix_rep.fixed_source.contains("idx < v.len()"));
+}
+
+#[test]
+fn wave11_vrp_fill_scalarize_direct_ld_chase_lev_par_reduce_simd_strbuf_and_autofix2() {
+    let src = r#"
+module wave11_all
+fn test_fill_and_vrp() -> u64 {
+    let n = 1024;
+    let mut v = Vec.with_capacity(n);
+    for i in 0..n {
+        v.push((i * 7 + 3) & 1023);
+    }
+    let mut s = 0;
+    for j in 0..n {
+        s = s +% v.get(j);
+    }
+    s
+}
+
+fn test_par_reduce() -> u64 {
+    let mut sum = 0;
+    par_for i in 0..4096 reduce(+%: sum) {
+        sum = sum +% ((i *% 2654435761) >> 16);
+    }
+    let mut xr = 0;
+    par_for k in 0..2048 reduce(^: xr) {
+        xr = xr ^ (k * 3 + 1);
+    }
+    (sum & 65535) + (xr & 65535)
+}
+
+fn test_strbuf_and_simd() -> u64 {
+    let mut sb = StrBuf.with_capacity(256);
+    for i in 0..40 {
+        sb.push_str("{\"id\":");
+        sb.push_u64(i);
+        sb.push_str(",\"v\":");
+        sb.push_u64(i * 11 + 2);
+        sb.push_str("}\n");
+    }
+    let doc = sb.as_str();
+    let lines = Str.count_byte(doc, 10);
+    let mut acc = 0;
+    let mut pos: i64 = 0;
+    while pos >= 0 {
+        let c = Str.find_byte(doc, 44, pos);
+        if c < 0 {
+            pos = -1;
+        } else {
+            acc = acc + Str.parse_u64_at(doc, c + 5);
+            let nl = Str.find_byte(doc, 10, c + 5);
+            pos = if nl < 0 { -1 } else { nl + 1 };
+        }
+    }
+    let has_v = if Str.contains(doc, "\"v\":") && !Str.contains(doc, "\"nope\":") {
+        1
+    } else {
+        0
+    };
+    let mut arena_len = 0;
+    arena {
+        let mut asb = StrBuf.with_capacity(64);
+        asb.push_str("hello ");
+        asb.push_slice("world!!", 0, 5);
+        asb.push_byte(33);
+        arena_len = asb.len();
+    }
+    lines * 100000 + acc + has_v * 10000000 + arena_len
+}
+
+fn main() -> u64 {
+    let base = Mem.live_allocs();
+    let a = test_fill_and_vrp();
+    let b = test_par_reduce();
+    let c = test_strbuf_and_simd();
+    let after = Mem.live_allocs();
+    let leaked = if after > base { after - base } else { 0 };
+    (a & 1048575) + (b & 1048575) + c + leaked * 10000000000
+}
+"#;
+    let m = parse_module(src).expect("parse wave11");
+    let chk = axiom::check::check_module(&m);
+    assert!(
+        !chk.has_errors(),
+        "wave11 check errors: {:?}",
+        chk.diagnostics
+    );
+
+    // 1. Interpreter baseline (0 leaks!)
+    let mut interp = Interpreter::new(&m, 0);
+    interp.world.max_steps = 500_000;
+    let Value::U64(expected) = interp.call_fn("main", &mut []).expect("interp wave11") else {
+        panic!("expected U64");
+    };
+    assert!(
+        expected > 10_000_000 && expected < 1_000_000_000,
+        "unexpected wave11 result (or leak): {expected}"
+    );
+
+    // 2. Pillar 1 & 3 & 4 LLVM IR assertions:
+    //    - Fill-loop scalarization (`store i64 1024, ptr ... !tbaa !9` + 0 overflow traps in `test_fill_and_vrp`!)
+    //    - `@axiom_ws_parallel_for` + `@axiom_atomic_add_u64` + `@axiom_atomic_xor_u64`
+    //    - `@axiom_strbuf_with_capacity` + `@axiom_str_find_byte` + `@axiom_str_count_byte`
+    let empty = BTreeSet::new();
+    let (ir, _, _, _) = emit_llvm_ir(&m, &empty).expect("emit llvm ir wave11");
+    let f_start = ir.find("define i64 @axiom_fn_test_fill_and_vrp").unwrap();
+    let f_end = ir[f_start..].find("\n}\n").unwrap();
+    let fill_ir = &ir[f_start..f_start + f_end];
+    assert!(
+        !fill_ir.contains("@__axiom_panic_overflow"),
+        "expected VRP to eliminate ALL overflow traps in fill loop:\n{fill_ir}"
+    );
+    assert!(
+        fill_ir.contains("store i64 1024, ptr"),
+        "expected fill-loop len scalarization (`__set_len`) in LLVM IR:\n{fill_ir}"
+    );
+    assert!(ir.contains("call void @axiom_ws_parallel_for("));
+    assert!(ir.contains("call void @axiom_atomic_add_u64("));
+    assert!(ir.contains("call void @axiom_atomic_xor_u64("));
+    assert!(ir.contains("call ptr @axiom_strbuf_with_capacity("));
+    assert!(ir.contains("call i64 @axiom_str_find_byte("));
+
+    // LLVM Native execution (0 leaks!)
+    let out_dir = std::env::temp_dir().join(format!("axiom_wave11_llvm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let built = compile_to_native(&m, &empty, &out_dir, false).expect("llvm compile wave11");
+    let out = Command::new(&built.bin_path)
+        .output()
+        .expect("run llvm wave11");
+    assert!(
+        out.status.success(),
+        "llvm wave11 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let llvm_val = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .last()
+        .and_then(|s| s.parse::<u64>().ok())
+        .expect("parse llvm wave11 stdout");
+    assert_eq!(llvm_val, expected, "LLVM wave11 mismatch (or leak!)");
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    // 3. ARM64 JIT + Direct `/usr/bin/ld` Mach-O `.o` Linked AOT Binary (macOS ARM64 only!)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let jit = axiom::backend::codegen_arm64::jit_run_arm64_with_proofs(&m, &empty)
+            .expect("ARM64 JIT wave11 failed");
+        assert_eq!(
+            jit.value,
+            axiom::codegen_arm64::JitValue::U64(expected),
+            "ARM64 JIT wave11 mismatch (or leak!)"
+        );
+
+        let fast_bin =
+            std::env::temp_dir().join(format!("axiom_wave11_fast_ld_{}", std::process::id()));
+        let fast_res =
+            axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &empty, &fast_bin)
+                .expect("ARM64 direct ld Mach-O `.o` build failed");
+        let fout = Command::new(&fast_res.bin_path)
+            .output()
+            .expect("run fast ld wave11");
+        assert!(
+            fout.status.success(),
+            "fast ld wave11 failed: {}",
+            String::from_utf8_lossy(&fout.stderr)
+        );
+        let fast_val = String::from_utf8_lossy(&fout.stdout)
+            .split_whitespace()
+            .last()
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("parse fast ld stdout");
+        assert_eq!(fast_val, expected, "ARM64 direct ld Mach-O `.o` mismatch!");
+        let _ = std::fs::remove_file(&fast_bin);
+    }
+
+    // 4. Pillar 2: x86_64 Direct ELF64 `.o` object emission for full-runtime module
+    let (x64_obj, x64_exts, _, _, _) =
+        axiom::backend::codegen_x86_64::compile_to_x86_64_obj_bytes(&m, &empty)
+            .expect("x86_64 ELF64 `.o` wave11 failed");
+    assert_eq!(&x64_obj[0..4], b"\x7fELF");
+    assert_eq!(u16::from_le_bytes([x64_obj[16], x64_obj[17]]), 1); // ET_REL
+    assert!(x64_exts.iter().any(|(_, s)| s == "axiom_ws_parallel_for"));
+    assert!(x64_exts
+        .iter()
+        .any(|(_, s)| s == "axiom_strbuf_with_capacity"));
+
+    // 5. Pillar 5: AutoFix 2.0 (`UNSUPPORTED_MAP_KEY` + `par_for reduce` immutable accumulator)
+    let broken_src = r#"
+module wave11_autofix2
+fn build_str_map() -> u64 {
+    let mut m: Map<str, u64> = Map.with_capacity(16);
+    m.set("k", 7);
+    let total = 0;
+    par_for i in 0..16 reduce(+%: total) {
+        total = total +% i;
+    }
+    m.get("k") + total
+}
+"#;
+    let fix_rep = auto_fix_source(broken_src).expect("auto_fix_source wave11");
+    assert!(
+        fix_rep.fully_clean,
+        "expected autofix2 to produce clean code, fixes={:?}, src:\n{}",
+        fix_rep.applied_fixes, fix_rep.fixed_source
+    );
+    assert!(
+        fix_rep.fixed_source.contains("Map<str,u64>.with_capacity")
+            || fix_rep.fixed_source.contains("Map<str, u64>.with_capacity")
+    );
+    assert!(fix_rep.fixed_source.contains("let mut total"));
 }

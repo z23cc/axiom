@@ -457,6 +457,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 var,
                 start,
                 end,
+                reduce,
                 body,
                 span,
             } => {
@@ -465,15 +466,46 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let sv = self.coerce(sv, &TypeExpr::U64, *span);
                 let ev = self.coerce(ev, &TypeExpr::U64, *span);
 
+                let red_info = reduce.as_ref().and_then(|(acc_name, red_op)| {
+                    env.get(acc_name)
+                        .map(|slot| (acc_name.clone(), *red_op, slot.clone()))
+                });
+                let red_buf = if let Some((_, _, ref slot)) = red_info {
+                    let buf = self.emit_alloca(&slot.ty, *span);
+                    let zero = if slot.ty == TypeExpr::F64 {
+                        self.emit_ty(TypeExpr::F64, SsaOp::ConstFloat(0.0), *span)
+                    } else {
+                        self.emit_ty(slot.ty.clone(), SsaOp::ConstInt(0), *span)
+                    };
+                    self.emit_store(buf, zero, *span);
+                    Some(buf)
+                } else {
+                    None
+                };
+
                 let mut captured: Vec<(String, TypeExpr, ValueId)> = Vec::new();
                 for (name, slot) in env.iter() {
-                    if name != var && self.is_capturable_ty(&slot.ty) {
+                    if name != var
+                        && red_info.as_ref().map(|(rn, _, _)| rn.as_str()) != Some(name.as_str())
+                        && self.is_capturable_ty(&slot.ty)
+                    {
                         let v = self.emit_load(slot.ptr, &slot.ty, *span);
                         captured.push((name.clone(), slot.ty.clone(), v));
                     }
                 }
+                let red_cap_idx = if let Some(buf) = red_buf {
+                    let idx = captured.len();
+                    captured.push(("__ax_red_ptr".into(), TypeExpr::Named("Ctx".into()), buf));
+                    Some(idx)
+                } else {
+                    None
+                };
                 *self.par_counter += 1;
                 let wname = format!("__axiom_parfor_{}", *self.par_counter);
+                let red_spec = red_info
+                    .as_ref()
+                    .zip(red_cap_idx)
+                    .map(|((rn, rop, slot), idx)| (rn.as_str(), *rop, &slot.ty, idx));
                 let worker = self.build_par_for_worker(
                     &wname,
                     var,
@@ -481,6 +513,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         .iter()
                         .map(|(n, t, _)| (n.clone(), t.clone()))
                         .collect::<Vec<_>>(),
+                    red_spec,
                     body,
                     *span,
                 )?;
@@ -495,6 +528,20 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     },
                     *span,
                 );
+                if let (Some((_, red_op, acc_slot)), Some(buf)) = (red_info, red_buf) {
+                    let delta = self.emit_load(buf, &acc_slot.ty, *span);
+                    let cur_acc = self.emit_load(acc_slot.ptr, &acc_slot.ty, *span);
+                    let combined = self.emit_ty(
+                        acc_slot.ty.clone(),
+                        SsaOp::BinOp {
+                            op: red_op,
+                            lhs: cur_acc,
+                            rhs: delta,
+                        },
+                        *span,
+                    );
+                    self.emit_store(acc_slot.ptr, combined, *span);
+                }
                 Ok(false)
             }
             Stmt::Parallel { body, span } => {
@@ -624,6 +671,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         wname: &str,
         var: &str,
         captured: &[(String, TypeExpr)],
+        red_spec: Option<(&str, BinOp, &TypeExpr, usize)>,
         body: &Block,
         span: Span,
     ) -> Result<SsaFn, String> {
@@ -639,6 +687,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             span,
         );
         let mut wenv = BTreeMap::new();
+        let mut red_ptr_val: Option<ValueId> = None;
         for (idx, (name, ty)) in captured.iter().enumerate() {
             let v = sub.emit_ty(
                 ty.clone(),
@@ -649,6 +698,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 },
                 span,
             );
+            if red_spec.is_some_and(|(_, _, _, ridx)| ridx == idx) {
+                red_ptr_val = Some(v);
+                continue;
+            }
             let slot = sub.emit_alloca(ty, span);
             sub.emit_store(slot, v, span);
             wenv.insert(
@@ -659,6 +712,25 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 },
             );
         }
+        let red_local_slot = if let Some((rname, _, rty, _)) = red_spec {
+            let slot = sub.emit_alloca(rty, span);
+            let zero = if *rty == TypeExpr::F64 {
+                sub.emit_ty(TypeExpr::F64, SsaOp::ConstFloat(0.0), span)
+            } else {
+                sub.emit_ty(rty.clone(), SsaOp::ConstInt(0), span)
+            };
+            sub.emit_store(slot, zero, span);
+            wenv.insert(
+                rname.to_string(),
+                VarSlot {
+                    ptr: slot,
+                    ty: rty.clone(),
+                },
+            );
+            Some(slot)
+        } else {
+            None
+        };
         let iv_slot = sub.emit_alloca(&TypeExpr::U64, span);
         sub.emit_store(iv_slot, lo, span);
         let cond_bb = sub.new_block("pf_cond");
@@ -712,6 +784,17 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             sub.set_term(sub.cur_bb, Terminator::Jump(cond_bb));
         }
         sub.cur_bb = end_bb;
+        if let (Some((_, rop, rty, _)), Some(rslot), Some(rptr)) =
+            (red_spec, red_local_slot, red_ptr_val)
+        {
+            let local_val = sub.emit_load(rslot, rty, span);
+            let rt_fn = match (rop, rty) {
+                (BinOp::BitXor, _) => "axiom_atomic_xor_u64",
+                (_, TypeExpr::F64) => "axiom_atomic_add_f64",
+                _ => "axiom_atomic_add_u64",
+            };
+            sub.emit_rt(rt_fn, &[rptr, local_val], TypeExpr::Unit, span);
+        }
         sub.set_term(end_bb, Terminator::Return(None));
 
         let extra = std::mem::take(&mut sub.extra_workers);
@@ -741,6 +824,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         };
         ssa.rebuild_cfg_edges();
         ssa.compute_dominators();
+        ssa.compute_dominance_frontiers();
+        optimize_full_ssa(&mut ssa, &self.module.structs, false);
         self.extra_workers.extend(extra);
         Ok(ssa)
     }
@@ -821,6 +906,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         };
         ssa.rebuild_cfg_edges();
         ssa.compute_dominators();
+        ssa.compute_dominance_frontiers();
+        optimize_full_ssa(&mut ssa, &self.module.structs, false);
         self.extra_workers.extend(extra);
         Ok(ssa)
     }

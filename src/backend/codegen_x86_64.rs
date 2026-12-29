@@ -122,6 +122,8 @@ struct X86Emitter {
     needs_print_u64: bool,
     needs_print_i64: bool,
     jit_mode: bool,
+    obj_mode: bool,
+    obj_ext_calls: Vec<(usize, String)>,
     pinned_strings: Vec<std::ffi::CString>,
     jit_str_patches: Vec<(usize, Vec<u8>)>,
     jit_rt_patches: Vec<(usize, String)>,
@@ -165,6 +167,8 @@ impl X86Emitter {
             needs_print_u64: false,
             needs_print_i64: false,
             jit_mode: false,
+            obj_mode: false,
+            obj_ext_calls: Vec::new(),
             pinned_strings: Vec::new(),
             jit_str_patches: Vec::new(),
             jit_rt_patches: Vec::new(),
@@ -390,6 +394,59 @@ impl X86Emitter {
         self.emit(&[0x5d, 0xc3]);
     }
 
+    fn emit_obj_entry_stub(&mut self, main_kind: ValKind, is_unit: bool) {
+        // C-ABI `main` entry for ELF64 `.o` linked against `libaxiom_rt.a`:
+        // calls Axiom `main`, prints `[Axiom Native] <val>`, and returns 0.
+        self.emit(&[0x55, 0x48, 0x89, 0xe5]); // PUSH RBP; MOV RBP, RSP
+        self.emit(&[0xe8]); // CALL axiom_main
+        let p = self.code.len();
+        self.emit_i32(0);
+        self.call_patches.push((p, "main".to_string()));
+        if !is_unit {
+            let sym = match main_kind {
+                ValKind::Float => {
+                    self.emit(&[0x66, 0x48, 0x0f, 0x6e, 0xc0]); // MOVQ XMM0, RAX
+                    "axiom_print_ret_f64"
+                }
+                ValKind::Signed => {
+                    self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+                    "axiom_print_ret_i64"
+                }
+                ValKind::Unsigned | ValKind::Bool => {
+                    self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX
+                    "axiom_print_ret_u64"
+                }
+            };
+            self.emit(&[0xe8]); // CALL rel32
+            let rel = self.code.len();
+            self.emit_i32(0);
+            self.obj_ext_calls.push((rel, sym.to_string()));
+        }
+        self.emit(&[0x31, 0xc0, 0x5d, 0xc3]); // XOR EAX, EAX; POP RBP; RET
+    }
+
+    pub(super) fn emit_x86_ext_rt_call(&mut self, callee: &str) -> Result<(), String> {
+        if self.obj_mode {
+            self.emit(&[0xe8]); // CALL rel32
+            let rel = self.code.len();
+            self.emit_i32(0);
+            self.obj_ext_calls.push((rel, callee.to_string()));
+            return Ok(());
+        }
+        let (addr, _) =
+            crate::backend::jit_rt::lookup_jit_runtime_symbol(callee).ok_or_else(|| {
+                format!(
+                    "`x86_64` JIT does not support runtime symbol `{callee}` — use `axiom build`"
+                )
+            })?;
+        self.emit(&[0x49, 0xbb]); // MOV R11, imm64
+        let rt_site = self.code.len();
+        self.emit_u64(addr);
+        self.jit_rt_patches.push((rt_site, callee.to_string()));
+        self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+        Ok(())
+    }
+
     // ========================================================================
     // Unified SSA Function Emission (Fast-Path 3-Op SSA + General Full-SSA)
     // ========================================================================
@@ -405,6 +462,8 @@ impl X86Emitter {
             needs_print_u64: false,
             needs_print_i64: false,
             jit_mode,
+            obj_mode: false,
+            obj_ext_calls: Vec::new(),
             pinned_strings: Vec::new(),
             jit_str_patches: Vec::new(),
             jit_rt_patches: Vec::new(),
@@ -494,11 +553,13 @@ impl X86Emitter {
             .unwrap_or(1)
             .min(8);
 
-        if eligible.len() < 16 || max_threads <= 1 {
+        if self.obj_mode || eligible.len() < 16 || max_threads <= 1 {
             for (f, key) in eligible {
                 self.emit_function(f, &lowering, key)?;
             }
-            fn_cache::store(&self.new_cache_entries);
+            if !self.obj_mode {
+                fn_cache::store(&self.new_cache_entries);
+            }
             return Ok(());
         }
 
@@ -689,7 +750,8 @@ impl X86Emitter {
 
         // Fast-path BEFORE `lower_full`: skip full lowering completely on non-SIMD SSA-Direct fns!
         let mut tried_direct = false;
-        if !f.memo
+        if !self.obj_mode
+            && !f.memo
             && !crate::opt::ssa::simd::fn_has_direct_self_call(f)
             && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
         {
@@ -739,10 +801,11 @@ impl X86Emitter {
         }
 
         let (full_ssa, extra_workers) = lowering.lower_full(f, is_proven, &mut self.par_counter)?;
-        let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode).is_empty();
+        let has_simd = !detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode).is_empty();
 
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
         if !tried_direct
+            && !self.obj_mode
             && !f.memo
             && !ssa_is_self_recursive(&full_ssa)
             && !has_simd
@@ -1019,6 +1082,91 @@ pub fn compile_to_x86_64_fast(
         ssa_spills_used: emitter.ssa_spills_used,
         ssa_f64_ops: emitter.ssa_f64_ops,
         fn_pc_ranges,
+    })
+}
+
+pub type X86ObjOutput = (Vec<u8>, Vec<(usize, String)>, OptStats, usize, usize);
+
+/// Compile ANY full-runtime Axiom module into a relocatable Linux x86_64 ELF64 `.o` object
+/// (ZERO LLVM passes!) ready for linking against `libaxiom_rt.a`.
+pub fn compile_to_x86_64_obj_bytes(
+    module: &Module,
+    proven_fns: &BTreeSet<String>,
+) -> Result<X86ObjOutput, String> {
+    let mut m = module.clone();
+    let _mono_stats = specialize_module(&mut m);
+    crate::stdlib::prune_unused_stdlib_fns(&mut m);
+    let mut opt_stats = optimize_module_for_codegen(&mut m);
+
+    let mut emitter = X86Emitter::new(&m)?;
+    emitter.obj_mode = true;
+    emitter.proven_fns = proven_fns.clone();
+
+    let main_fn = m
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Item::Fn(f) if f.name == "main" => Some(f),
+            _ => None,
+        })
+        .ok_or_else(|| "`x86_64-fast` backend requires a `fn main()` entry point".to_string())?;
+    let main_kind = ValKind::from_type(&main_fn.ret_ty);
+    let is_unit = main_fn.ret_ty == TypeExpr::Unit;
+
+    emitter.emit_obj_entry_stub(main_kind, is_unit);
+    emitter.emit_functions(&m)?;
+    if emitter.memo_fn_count > 0 {
+        return Err("`@memo` in `--fast` linked mode requires default LLVM build".into());
+    }
+    emitter.finalize()?;
+    opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
+
+    let obj = crate::backend::native_obj::emit_x86_64_elf_object(
+        &emitter.code,
+        "main",
+        &emitter.obj_ext_calls,
+    );
+    Ok((
+        obj,
+        emitter.obj_ext_calls,
+        opt_stats,
+        emitter.code.len(),
+        emitter.simd_loops_vectorized,
+    ))
+}
+
+/// Compile ANY full-runtime Axiom module directly to a relocatable x86_64 ELF64 `.o` (ZERO LLVM!)
+/// and link against the cached `libaxiom_rt.a`.
+pub fn compile_to_x86_64_fast_linked(
+    module: &Module,
+    proven_fns: &BTreeSet<String>,
+    out_bin: &Path,
+) -> Result<X86FastBuildResult, String> {
+    let t0 = Instant::now();
+    let (obj, ext_calls, opt_stats, code_bytes, simd_loops) =
+        compile_to_x86_64_obj_bytes(module, proven_fns)?;
+    let needs_metal = ext_calls
+        .iter()
+        .any(|(_, s)| s.starts_with("axiom_gpu_") || s.starts_with("axiom_tensor_"));
+    crate::backend::native_obj::link_native_object_with_runtime_opts(&obj, out_bin, needs_metal)?;
+    let bin_len = fs::metadata(out_bin)
+        .map(|md| md.len() as usize)
+        .unwrap_or(obj.len());
+    Ok(X86FastBuildResult {
+        bin_path: out_bin.to_path_buf(),
+        code_bytes,
+        elf_bytes: bin_len,
+        compile_us: t0.elapsed().as_micros(),
+        opt_stats,
+        fn_cache_hits: 0,
+        simd_loops_vectorized: simd_loops,
+        regalloc_reused_regs: 0,
+        stack_spills_avoided: 0,
+        ssa_direct_fns: 0,
+        ssa_loops_unrolled: 0,
+        ssa_spills_used: 0,
+        ssa_f64_ops: 0,
+        fn_pc_ranges: Vec::new(),
     })
 }
 

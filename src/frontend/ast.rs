@@ -559,6 +559,7 @@ pub enum Stmt {
         var: String,
         start: Expr,
         end: Expr,
+        reduce: Option<(String, BinOp)>,
         body: Block,
         span: Span,
     },

@@ -11,55 +11,11 @@
 #include <arm_neon.h>
 #endif
 
-uint64_t ax_platform_timer_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
-}
-
-void axiom_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx) {
-    axiom_ws_parallel_for(start, end, fn, ctx);
-}
-
-void axiom_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs) {
-    axiom_ws_parallel_tasks(count, fns, ctxs);
-}
-
 void axiom_parallel_fill_seq(uint64_t* col, uint64_t len, uint64_t start) {
     if (len == 0 || col == NULL) return;
     for (uint64_t i = 0; i < len; i++) {
         col[i] = start + i;
     }
-}
-
-uint64_t axiom_parallel_sum_u64(const uint64_t* col, uint64_t len) {
-    if (len == 0 || col == NULL) return 0;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    uint64x2_t a0 = vdupq_n_u64(0), a1 = vdupq_n_u64(0), a2 = vdupq_n_u64(0), a3 = vdupq_n_u64(0);
-    uint64_t i = 0;
-    for (; i + 8 <= len; i += 8) {
-        a0 = vaddq_u64(a0, vld1q_u64(col + i));
-        a1 = vaddq_u64(a1, vld1q_u64(col + i + 2));
-        a2 = vaddq_u64(a2, vld1q_u64(col + i + 4));
-        a3 = vaddq_u64(a3, vld1q_u64(col + i + 6));
-    }
-    uint64x2_t acc = vaddq_u64(vaddq_u64(a0, a1), vaddq_u64(a2, a3));
-    uint64_t total = vgetq_lane_u64(acc, 0) + vgetq_lane_u64(acc, 1);
-    for (; i < len; i++) total += col[i];
-    return total;
-#else
-    uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-    uint64_t i = 0;
-    for (; i + 4 <= len; i += 4) {
-        s0 += col[i];
-        s1 += col[i + 1];
-        s2 += col[i + 2];
-        s3 += col[i + 3];
-    }
-    uint64_t tail = 0;
-    for (; i < len; i++) tail += col[i];
-    return (s0 + s1) + (s2 + s3) + tail;
-#endif
 }
 
 void axiom_gpu_map_u64(uint64_t* col, uint64_t len, uint64_t mul, uint64_t add) {

@@ -109,7 +109,7 @@ pub fn is_ssa_direct_arm64_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> 
                 ) {
                     (false, "Vec", "new" | "new_f64", 0)
                     | (false, "Vec", "with_capacity" | "with_capacity_f64", 1)
-                    | (true, _, "push" | "push_unchecked" | "reserve", 1)
+                    | (true, _, "push" | "push_unchecked" | "reserve" | "__set_len", 1)
                     | (true, _, "pop" | "sum" | "__drop", 0) => {}
                     _ => return false,
                 },
@@ -860,6 +860,11 @@ pub fn emit_ssa_fn_arm64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<SsaA
                             words.push(enc_blr(16));
                             let done_pos = words.len();
                             words[j_done] = enc_b(j_done, done_pos);
+                        }
+                        "__set_len" if args.len() == 1 => {
+                            let rv = mat_gpr(words, *v_id, 15)?;
+                            let rn = mat_gpr(words, args[0].1, 16)?;
+                            words.push(enc_str_x_uoff(rn, rv, 1)); // vec->len = n
                         }
                         "push_unchecked" if args.len() == 1 => {
                             let rv = mat_gpr(words, *v_id, 15)?;

@@ -11,24 +11,29 @@ impl X86Emitter {
         i8_bool_ret: bool,
         expected_ret_f64: Option<bool>,
     ) -> Result<(), String> {
-        if !self.jit_mode {
+        if !self.jit_mode && !self.obj_mode {
             return Err(format!(
                 "`x86_64-fast` standalone cannot call runtime `{callee}` — use `--jit` or `axiom build`"
             ));
         }
-        let (addr, ret_f64) = crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)
-            .ok_or_else(|| {
-                format!(
-                    "`x86_64` JIT does not support runtime symbol `{callee}` — use `axiom build`"
-                )
-            })?;
-        if let Some(exp) = expected_ret_f64 {
-            if exp != ret_f64 {
-                return Err(format!(
-                    "`x86_64` JIT extern fn `{callee}` return ABI mismatch with built-in runtime symbol"
-                ));
+        let ret_f64 = if let Some((_, rf)) =
+            crate::backend::jit_rt::lookup_jit_runtime_symbol(callee)
+        {
+            if let Some(exp) = expected_ret_f64 {
+                if exp != rf {
+                    return Err(format!(
+                        "`x86_64` JIT extern fn `{callee}` return ABI mismatch with built-in runtime symbol"
+                    ));
+                }
             }
-        }
+            rf
+        } else if self.obj_mode {
+            expected_ret_f64.unwrap_or(false)
+        } else {
+            return Err(format!(
+                "`x86_64` JIT does not support runtime symbol `{callee}` — use `axiom build`"
+            ));
+        };
         let mut gi = 0usize;
         let mut fi = 0u8;
         for &av in args {
@@ -48,11 +53,7 @@ impl X86Emitter {
                 gi += 1;
             }
         }
-        self.emit(&[0x49, 0xbb]); // MOV R11, imm64
-        let rt_site = self.code.len();
-        self.emit_u64(addr);
-        self.jit_rt_patches.push((rt_site, callee.to_string()));
-        self.emit(&[0x41, 0xff, 0xd3]); // CALL R11
+        self.emit_x86_ext_rt_call(callee)?;
         if ret_f64 {
             self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xc0]); // MOVQ RAX, XMM0
         } else if i8_bool_ret {

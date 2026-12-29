@@ -375,6 +375,53 @@ impl<'a> Interpreter<'a> {
                 };
                 Ok(Value::U64(b))
             }
+            ("Str", "find_byte") => {
+                let idx = match (eval_args.first(), eval_args.get(1), eval_args.get(2)) {
+                    (Some(Value::Str(s)), Some(bv), Some(fv)) => {
+                        let ch = (bv.as_i128().unwrap_or(0) as u64 & 0xff) as u8;
+                        let from = fv.as_i128().unwrap_or(0).max(0) as usize;
+                        let bytes = s.as_bytes();
+                        if from >= bytes.len() {
+                            -1i64
+                        } else {
+                            bytes[from..]
+                                .iter()
+                                .position(|&b| b == ch)
+                                .map(|p| (from + p) as i64)
+                                .unwrap_or(-1)
+                        }
+                    }
+                    _ => -1,
+                };
+                Ok(Value::I64(idx))
+            }
+            ("Str", "count_byte") => {
+                let cnt = match (eval_args.first(), eval_args.get(1)) {
+                    (Some(Value::Str(s)), Some(bv)) => {
+                        let ch = (bv.as_i128().unwrap_or(0) as u64 & 0xff) as u8;
+                        s.as_bytes().iter().filter(|&&b| b == ch).count() as u64
+                    }
+                    _ => 0,
+                };
+                Ok(Value::U64(cnt))
+            }
+            ("Str", "parse_u64_at") => {
+                let val = match (eval_args.first(), eval_args.get(1)) {
+                    (Some(Value::Str(s)), Some(pv)) => {
+                        let pos = pv.as_i128().unwrap_or(0).max(0) as usize;
+                        let bytes = s.as_bytes();
+                        let mut acc = 0u64;
+                        let mut i = pos;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            acc = acc.wrapping_mul(10).wrapping_add((bytes[i] - b'0') as u64);
+                            i += 1;
+                        }
+                        acc
+                    }
+                    _ => 0,
+                };
+                Ok(Value::U64(val))
+            }
             ("Str", "eq_slice") => {
                 let ok = match (
                     eval_args.first(),
@@ -877,6 +924,15 @@ impl<'a> Interpreter<'a> {
                 Ok(self.conform(chan, &TypeExpr::Named(ty.to_string())))
             }
             ("Task", "join_all") => self.join_all().map(|()| Value::Unit),
+            ("StrBuf", "new") => Ok(self.world.new_strbuf(0)),
+            ("StrBuf", "with_capacity") => {
+                let cap = eval_args
+                    .first()
+                    .and_then(|v| v.as_i128())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                Ok(self.world.new_strbuf(cap))
+            }
             ("Tensor", "zeros") => {
                 let r = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0) as u64;
                 let c = eval_args.get(1).and_then(|v| v.as_i128()).unwrap_or(0) as u64;
@@ -1253,6 +1309,56 @@ impl<'a> Interpreter<'a> {
                         "len" => Ok(Value::U64(vec.len() as u64)),
                         _ => Err(RuntimeFault::RuntimeError(format!(
                             "unknown Vec<struct> method '{}'",
+                            method
+                        ))),
+                    };
+                }
+                if let Some(Value::StrBufHandle(id)) = env.get(receiver).cloned() {
+                    let sb = self.world.strbufs.get_mut(id).ok_or_else(|| {
+                        RuntimeFault::RuntimeError("invalid StrBuf handle".into())
+                    })?;
+                    return match method {
+                        "push_str" => {
+                            if let Some(Value::Str(s)) = eval_args.first() {
+                                sb.push_str(s);
+                            }
+                            Ok(Value::Unit)
+                        }
+                        "push_slice" => {
+                            if let (Some(Value::Str(s)), Some(st), Some(en)) =
+                                (eval_args.first(), eval_args.get(1), eval_args.get(2))
+                            {
+                                let a = st.as_i128().unwrap_or(0).max(0) as usize;
+                                let b = en.as_i128().unwrap_or(0).max(0) as usize;
+                                let bytes = s.as_bytes();
+                                if a < bytes.len() && b > a {
+                                    sb.push_str(&String::from_utf8_lossy(
+                                        &bytes[a..b.min(bytes.len())],
+                                    ));
+                                }
+                            }
+                            Ok(Value::Unit)
+                        }
+                        "push_byte" => {
+                            let b = (eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0)
+                                as u64
+                                & 0xff) as u8;
+                            sb.push(b as char);
+                            Ok(Value::Unit)
+                        }
+                        "push_u64" => {
+                            let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            sb.push_str(&v.to_string());
+                            Ok(Value::Unit)
+                        }
+                        "len" => Ok(Value::U64(sb.len() as u64)),
+                        "clear" => {
+                            sb.clear();
+                            Ok(Value::Unit)
+                        }
+                        "as_str" => Ok(Value::Str(sb.clone())),
+                        _ => Err(RuntimeFault::RuntimeError(format!(
+                            "unknown StrBuf method '{}'",
                             method
                         ))),
                     };

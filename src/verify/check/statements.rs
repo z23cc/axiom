@@ -594,6 +594,7 @@ impl Checker {
                 var,
                 start,
                 end,
+                reduce,
                 body,
                 span,
                 ..
@@ -609,9 +610,64 @@ impl Checker {
                         vec![],
                     );
                 }
-                let outer_vars: BTreeSet<String> = env.keys().cloned().collect();
+                let mut outer_vars: BTreeSet<String> = env.keys().cloned().collect();
+                if let Some((acc, op)) = reduce {
+                    match env.get(acc) {
+                        None => self.error(
+                            "UNDEFINED_VAR",
+                            &f.name,
+                            *span,
+                            format!("undefined reduction variable '{acc}' in par_for reduce"),
+                            vec![],
+                        ),
+                        Some(vinfo) => {
+                            if !vinfo.mutable {
+                                self.error(
+                                    "IMMUTABLE_MUTATION",
+                                    &f.name,
+                                    *span,
+                                    format!(
+                                        "par_for reduction variable '{acc}' must be declared `let mut {acc}`"
+                                    ),
+                                    vec![format!("declare `let mut {acc} = ...;`")],
+                                );
+                            }
+                            let ty_ok = match op {
+                                BinOp::Add => {
+                                    matches!(
+                                        vinfo.ty,
+                                        TypeExpr::U64 | TypeExpr::I64 | TypeExpr::F64
+                                    )
+                                }
+                                BinOp::WrapAdd | BinOp::BitXor => {
+                                    matches!(vinfo.ty, TypeExpr::U64 | TypeExpr::I64)
+                                }
+                                _ => false,
+                            };
+                            if !ty_ok {
+                                self.error(
+                                    "TYPE_MISMATCH",
+                                    &f.name,
+                                    *span,
+                                    format!(
+                                        "par_for reduce({}: {}) requires a compatible numeric accumulator, found {}",
+                                        op.as_str(),
+                                        acc,
+                                        vinfo.ty.display()
+                                    ),
+                                    vec![],
+                                );
+                            }
+                            // Privatized per-chunk accumulator is race-free by construction.
+                            outer_vars.remove(acc);
+                        }
+                    }
+                }
                 let mut inner_vars = BTreeSet::new();
                 inner_vars.insert(var.clone());
+                if let Some((acc, _)) = reduce {
+                    inner_vars.insert(acc.clone());
+                }
                 self.check_par_for_race_freedom(body, var, &outer_vars, &mut inner_vars, &f.name);
 
                 let mut body_env = env.clone();

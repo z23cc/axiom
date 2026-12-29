@@ -1263,8 +1263,10 @@ impl Checker {
                     .impl_methods
                     .get(&(receiver.clone(), method.clone()))
                     .is_some_and(|mf| self.type_needs_drop(&mf.ret_ty));
-                if matches!(receiver.as_str(), "Vec" | "Map" | "StrMap" | "Tensor")
-                    || is_owned_ctor
+                if matches!(
+                    receiver.as_str(),
+                    "Vec" | "Map" | "StrMap" | "Tensor" | "StrBuf"
+                ) || is_owned_ctor
                     || (receiver == "Str" && method == "concat")
                 {
                     self.arena_depth
@@ -1653,7 +1655,10 @@ impl Checker {
                     || n.starts_with("Vec<")
                     || n.starts_with("Map<")
                     || n.starts_with("Channel<")
-                    || matches!(n.as_str(), "Vec" | "Map" | "StrMap" | "Channel" | "Tensor")
+                    || matches!(
+                        n.as_str(),
+                        "Vec" | "Map" | "StrMap" | "Channel" | "Tensor" | "StrBuf"
+                    )
             }
             _ => false,
         }
@@ -1758,7 +1763,10 @@ impl Checker {
                 n.starts_with("Vec<")
                     || n.starts_with("Map<")
                     || n.starts_with("Channel<")
-                    || matches!(n.as_str(), "Vec" | "Map" | "StrMap" | "Channel" | "Tensor")
+                    || matches!(
+                        n.as_str(),
+                        "Vec" | "Map" | "StrMap" | "Channel" | "Tensor" | "StrBuf"
+                    )
                     || self.type_needs_drop(resolved)
             }
             resolved @ TypeExpr::Typestate(_, _) => self.type_needs_drop(resolved),

@@ -285,6 +285,7 @@ pub(super) fn infer_inlay_expr_ty(m: &Module, e: &crate::ast::Expr) -> Option<St
             ("Map", "new_str" | "with_capacity_str") | ("StrMap", "new" | "with_capacity") => {
                 Some("StrMap".into())
             }
+            ("StrBuf", "new" | "with_capacity") => Some("StrBuf".into()),
             ("Bytes", "new" | "from_str") => Some("Bytes".into()),
             ("Tokenizer", "new") => Some("Tokenizer".into()),
             ("KvStore", "new") => Some("KvStore".into()),

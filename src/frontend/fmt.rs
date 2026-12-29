@@ -367,15 +367,23 @@ pub fn format_stmt(s: &Stmt, level: usize) -> String {
             var,
             start,
             end,
+            reduce,
             body,
             ..
-        } => format!(
-            "par_for {} in {}..{} {}",
-            var,
-            format_expr(start),
-            format_expr(end),
-            format_block(body, level)
-        ),
+        } => {
+            let red = match reduce {
+                Some((acc, op)) => format!(" reduce({}: {})", op.as_str(), acc),
+                None => String::new(),
+            };
+            format!(
+                "par_for {} in {}..{}{} {}",
+                var,
+                format_expr(start),
+                format_expr(end),
+                red,
+                format_block(body, level)
+            )
+        }
         Stmt::Parallel { body, .. } => format!("parallel {}", format_block(body, level)),
         Stmt::Spawn { body, .. } => format!("spawn {}", format_block(body, level)),
         Stmt::Arena { body, .. } => format!("arena {}", format_block(body, level)),

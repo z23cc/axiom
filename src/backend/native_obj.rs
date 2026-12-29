@@ -403,8 +403,65 @@ pub fn emit_x86_64_elf_object(
     out
 }
 
+#[cfg(target_os = "macos")]
+fn cached_macos_ld_env() -> Option<(String, String)> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<(String, String)>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let cache_file = std::env::temp_dir().join("axiom_macos_ld_env_v1.txt");
+            if let Ok(text) = fs::read_to_string(&cache_file) {
+                let mut lines = text.lines();
+                if let (Some(sdk), Some(ver)) = (lines.next(), lines.next()) {
+                    if !sdk.is_empty() && !ver.is_empty() && Path::new(sdk).exists() {
+                        return Some((sdk.to_string(), ver.to_string()));
+                    }
+                }
+            }
+            let sdk_out = Command::new("xcrun").arg("--show-sdk-path").output().ok()?;
+            if !sdk_out.status.success() {
+                return None;
+            }
+            let sdk = String::from_utf8_lossy(&sdk_out.stdout).trim().to_string();
+            let ver_out = Command::new("sw_vers")
+                .arg("-productVersion")
+                .output()
+                .ok()?;
+            let raw_ver = if ver_out.status.success() {
+                String::from_utf8_lossy(&ver_out.stdout).trim().to_string()
+            } else {
+                "15.0".to_string()
+            };
+            let ver = {
+                let mut parts = raw_ver.split('.');
+                match (parts.next(), parts.next()) {
+                    (Some(maj), Some(min)) => format!("{maj}.{min}"),
+                    (Some(maj), None) => format!("{maj}.0"),
+                    _ => "15.0".to_string(),
+                }
+            };
+            if sdk.is_empty() || !Path::new(&sdk).exists() {
+                return None;
+            }
+            let _ = fs::write(&cache_file, format!("{sdk}\n{ver}\n"));
+            Some((sdk, ver))
+        })
+        .clone()
+}
+
 /// Link a relocatable native `.o` directly with the cached `libaxiom_rt.a` (ZERO LLVM passes!).
 pub fn link_native_object_with_runtime(obj_bytes: &[u8], out_bin: &Path) -> Result<(), String> {
+    link_native_object_with_runtime_opts(obj_bytes, out_bin, true)
+}
+
+/// Link a relocatable native `.o` directly with the cached `libaxiom_rt.a` (ZERO LLVM passes!).
+/// On macOS ARM64, invokes `/usr/bin/ld` directly (bypassing the `clang` driver and skipping
+/// unused Metal/Foundation frameworks when `!needs_metal`) for ~20 ms full-runtime AOT builds.
+pub fn link_native_object_with_runtime_opts(
+    obj_bytes: &[u8],
+    out_bin: &Path,
+    needs_metal: bool,
+) -> Result<(), String> {
     if let Some(parent) = out_bin.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
@@ -415,15 +472,54 @@ pub fn link_native_object_with_runtime(obj_bytes: &[u8], out_bin: &Path) -> Resu
     let obj_path = std::env::temp_dir().join(format!("axiom_fast_{}_{seq}.o", std::process::id()));
     fs::write(&obj_path, obj_bytes).map_err(|e| format!("failed writing native object: {e}"))?;
 
+    // Fast path on macOS ARM64: invoke `/usr/bin/ld` directly (skips clang driver ~55 ms + unused frameworks ~40 ms!)
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if Path::new("/usr/bin/ld").exists() {
+        if let Some((sdk, ver)) = cached_macos_ld_env() {
+            let mut ld = Command::new("/usr/bin/ld");
+            ld.args([
+                "-arch",
+                "arm64",
+                "-platform_version",
+                "macos",
+                &ver,
+                &ver,
+                "-syslibroot",
+                &sdk,
+            ])
+            .arg(&obj_path)
+            .arg(&archive)
+            .arg("-lSystem");
+            if needs_metal {
+                ld.args(["-framework", "Metal", "-framework", "Foundation"]);
+            }
+            ld.arg("-o").arg(out_bin);
+            if let Ok(out) = ld.output() {
+                if out.status.success() {
+                    let _ = fs::remove_file(&obj_path);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     let clang_bin = if Path::new("/opt/homebrew/opt/llvm/bin/clang").exists() {
         "/opt/homebrew/opt/llvm/bin/clang"
+    } else if cfg!(target_os = "linux") && Path::new("/usr/bin/cc").exists() {
+        "/usr/bin/cc"
     } else {
         "clang"
     };
     let mut cmd = Command::new(clang_bin);
+    #[cfg(target_os = "linux")]
+    if Path::new("/usr/bin/ld.lld").exists() || Path::new("/usr/local/bin/ld.lld").exists() {
+        cmd.arg("-fuse-ld=lld");
+    }
     cmd.arg(&obj_path).arg(&archive);
     if cfg!(target_os = "macos") {
-        cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
+        if needs_metal {
+            cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
+        }
     } else {
         cmd.args(["-lm", "-lpthread"]);
     }

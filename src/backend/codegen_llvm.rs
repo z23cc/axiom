@@ -250,6 +250,11 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @axiom_ctx_free(ptr)\n");
     header.push_str("declare void @axiom_spawn_task(ptr, ptr)\n");
     header.push_str("declare void @axiom_spawn_task_inline(ptr, i64, i64, i64, i64)\n");
+    header.push_str("declare void @axiom_ws_parallel_for(i64, i64, ptr, ptr)\n");
+    header.push_str("declare void @axiom_ws_parallel_tasks(i64, ptr, ptr)\n");
+    header.push_str("declare void @axiom_atomic_add_u64(ptr, i64)\n");
+    header.push_str("declare void @axiom_atomic_xor_u64(ptr, i64)\n");
+    header.push_str("declare void @axiom_atomic_add_f64(ptr, double)\n");
     header.push_str("declare void @axiom_spawn_wait_all()\n");
     header.push_str("declare i64 @axiom_net_http_serve_bg(i64, ptr)\n");
     header.push_str("declare ptr @axiom_net_http_get(ptr, i64, ptr)\n");
@@ -286,6 +291,19 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @axiom_smap_drop(ptr)\n");
     header.push_str("declare void @axiom_chan_drop(ptr)\n");
     header.push_str("declare void @axiom_tensor_drop(ptr)\n");
+    header.push_str("declare noalias ptr @axiom_strbuf_new()\n");
+    header.push_str("declare noalias ptr @axiom_strbuf_with_capacity(i64)\n");
+    header.push_str("declare void @axiom_strbuf_push_str(ptr, ptr)\n");
+    header.push_str("declare void @axiom_strbuf_push_slice(ptr, ptr, i64, i64)\n");
+    header.push_str("declare void @axiom_strbuf_push_byte(ptr, i64)\n");
+    header.push_str("declare void @axiom_strbuf_push_u64(ptr, i64)\n");
+    header.push_str("declare i64 @axiom_strbuf_len(ptr)\n");
+    header.push_str("declare void @axiom_strbuf_clear(ptr)\n");
+    header.push_str("declare ptr @axiom_strbuf_as_str(ptr)\n");
+    header.push_str("declare void @axiom_strbuf_drop(ptr)\n");
+    header.push_str("declare i64 @axiom_str_find_byte(ptr, i64, i64)\n");
+    header.push_str("declare i64 @axiom_str_count_byte(ptr, i64)\n");
+    header.push_str("declare i64 @axiom_str_parse_u64_at(ptr, i64)\n");
     header.push_str("declare void @axiom_arena_enter()\n");
     header.push_str("declare void @axiom_arena_exit()\n");
     header.push_str("declare i64 @axiom_arena_freed_bytes()\n");
@@ -575,7 +593,15 @@ pub fn link_llvm_ir_with_runtime_opts(
     cmd.arg("-Wno-override-module").arg(ll_path);
     cmd.arg(&archive);
     if cfg!(target_os = "macos") {
-        cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
+        let needs_metal = fs::read_to_string(ll_path)
+            .map(|ir| {
+                ir.contains("call ")
+                    && (ir.contains("@axiom_gpu_") || ir.contains("@axiom_tensor_"))
+            })
+            .unwrap_or(true);
+        if needs_metal {
+            cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
+        }
     } else {
         cmd.args(["-lm", "-lpthread"]);
     }
@@ -727,9 +753,11 @@ impl LlvmCodegen {
                             | "StrMap"
                             | "Channel"
                             | "Tensor"
+                            | "StrBuf"
                             | "HttpHandler"
                             | "Ptr"
                             | "Ctx"
+                            | "__slot"
                     )
                 {
                     "ptr".into()

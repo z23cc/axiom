@@ -404,6 +404,14 @@ impl LlvmCodegen {
         ));
     }
 
+    pub(super) fn emit_inline_vec_set_len(&mut self, h: &str, new_len: &str, ir: &mut String) {
+        let len_p = self.tmp();
+        ir.push_str(&format!(
+            "  {len_p} = getelementptr inbounds i8, ptr {h}, i64 8\n\
+             \x20 store i64 {new_len}, ptr {len_p}, !tbaa !9\n"
+        ));
+    }
+
     /// Proven-capacity `Vec.push` (`with_capacity(n)` + `0..n` loop): no grow branch, TBAA-tagged
     /// so LLVM hoists `data` out of the loop, sinks `len` store, and auto-vectorizes the fill!
     pub(super) fn emit_inline_vec_push_unchecked(&mut self, h: &str, val: &str, ir: &mut String) {

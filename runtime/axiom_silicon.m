@@ -15,23 +15,6 @@
 #include <stdio.h>
 #include <math.h>
 
-uint64_t ax_platform_timer_us(void) {
-    static mach_timebase_info_data_t tb = {0, 0};
-    if (tb.denom == 0) mach_timebase_info(&tb);
-    uint64_t t = mach_absolute_time();
-    return (t * tb.numer) / (tb.denom * 1000ULL);
-}
-
-// Zero-data-race structured `par_for` runtime backed by persistent Work-Stealing Pool!
-void axiom_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx) {
-    axiom_ws_parallel_for(start, end, fn, ctx);
-}
-
-// Zero-data-race structured `parallel { ... }` task fork-join backed by persistent Work-Stealing Pool!
-void axiom_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs) {
-    axiom_ws_parallel_tasks(count, fns, ctxs);
-}
-
 void axiom_parallel_fill_seq(uint64_t* col, uint64_t len, uint64_t start) {
     if (len == 0 || col == NULL) return;
     if (len < 65536) {
@@ -46,41 +29,6 @@ void axiom_parallel_fill_seq(uint64_t* col, uint64_t len, uint64_t start) {
         if (hi > len) hi = len;
         for (uint64_t i = lo; i < hi; i++) col[i] = start + i;
     });
-}
-
-uint64_t axiom_parallel_sum_u64(const uint64_t* col, uint64_t len) {
-    if (len == 0 || col == NULL) return 0;
-    if (len < 65536) {
-        uint64_t s = 0;
-        for (uint64_t i = 0; i < len; i++) s += col[i];
-        return s;
-    }
-    const size_t chunks = 16;
-    uint64_t chunk_sz = (len + chunks - 1) / chunks;
-    uint64_t partials[16 * 8];
-    memset(partials, 0, sizeof(partials));
-    uint64_t* partials_ptr = partials;
-
-    dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
-        uint64_t lo = (uint64_t)c * chunk_sz;
-        uint64_t hi = lo + chunk_sz;
-        if (hi > len) hi = len;
-        uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-        uint64_t i = lo;
-        for (; i + 4 <= hi; i += 4) {
-            s0 += col[i];
-            s1 += col[i + 1];
-            s2 += col[i + 2];
-            s3 += col[i + 3];
-        }
-        uint64_t tail = 0;
-        for (; i < hi; i++) tail += col[i];
-        partials_ptr[c * 8] = (s0 + s1) + (s2 + s3) + tail;
-    });
-
-    uint64_t total = 0;
-    for (size_t c = 0; c < chunks; c++) total += partials[c * 8];
-    return total;
 }
 
 static id<MTLDevice> g_dev = nil;

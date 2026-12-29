@@ -359,6 +359,34 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Str", "byte_at") => {
                 Some(self.emit_rt("axiom_str_byte_at", &eval_args, TypeExpr::U64, span))
             }
+            ("Str", "find_byte") => {
+                let b = self.coerce(eval_args[1], &TypeExpr::U64, span);
+                let from = self.coerce(eval_args[2], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_str_find_byte",
+                    &[eval_args[0], b, from],
+                    TypeExpr::I64,
+                    span,
+                ))
+            }
+            ("Str", "count_byte") => {
+                let b = self.coerce(eval_args[1], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_str_count_byte",
+                    &[eval_args[0], b],
+                    TypeExpr::U64,
+                    span,
+                ))
+            }
+            ("Str", "parse_u64_at") => {
+                let pos = self.coerce(eval_args[1], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_str_parse_u64_at",
+                    &[eval_args[0], pos],
+                    TypeExpr::U64,
+                    span,
+                ))
+            }
             ("Str", "eq_slice") => {
                 Some(self.emit_rt_bool_i8("axiom_str_eq_slice", &eval_args, span))
             }
@@ -588,6 +616,21 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             ("Ctx", "free") => {
                 Some(self.emit_rt("axiom_ctx_free", &eval_args, TypeExpr::Unit, span))
             }
+            ("StrBuf", "new") => Some(self.emit_rt(
+                "axiom_strbuf_new",
+                &[],
+                TypeExpr::Named("StrBuf".into()),
+                span,
+            )),
+            ("StrBuf", "with_capacity") => {
+                let cap = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                Some(self.emit_rt(
+                    "axiom_strbuf_with_capacity",
+                    &[cap],
+                    TypeExpr::Named("StrBuf".into()),
+                    span,
+                ))
+            }
             ("Tensor", "zeros") => Some(self.emit_rt(
                 "axiom_tensor_zeros",
                 &eval_args,
@@ -658,6 +701,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     "Map<str,u64>" | "Map<str, u64>" | "StrMap" => Some("axiom_smap_drop"),
                     "Channel" => Some("axiom_chan_drop"),
                     "Tensor" => Some("axiom_tensor_drop"),
+                    "StrBuf" => Some("axiom_strbuf_drop"),
                     _ => None,
                 },
                 _ => None,
@@ -992,6 +1036,54 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             Ok(self.emit_rt("axiom_map_reserve", &[h, cap], TypeExpr::Unit, span))
                         }
                         _ => Err(format!("ssa lower: unknown Map method '{method}'")),
+                    };
+                }
+                "StrBuf" => {
+                    return match method {
+                        "push_str" => Ok(self.emit_rt(
+                            "axiom_strbuf_push_str",
+                            &[h, eval_args[0]],
+                            TypeExpr::Unit,
+                            span,
+                        )),
+                        "push_slice" => {
+                            let s = self.coerce(eval_args[1], &TypeExpr::U64, span);
+                            let e = self.coerce(eval_args[2], &TypeExpr::U64, span);
+                            Ok(self.emit_rt(
+                                "axiom_strbuf_push_slice",
+                                &[h, eval_args[0], s, e],
+                                TypeExpr::Unit,
+                                span,
+                            ))
+                        }
+                        "push_byte" => {
+                            let b = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            Ok(self.emit_rt(
+                                "axiom_strbuf_push_byte",
+                                &[h, b],
+                                TypeExpr::Unit,
+                                span,
+                            ))
+                        }
+                        "push_u64" => {
+                            let v = self.coerce(eval_args[0], &TypeExpr::U64, span);
+                            Ok(
+                                self.emit_rt(
+                                    "axiom_strbuf_push_u64",
+                                    &[h, v],
+                                    TypeExpr::Unit,
+                                    span,
+                                ),
+                            )
+                        }
+                        "len" => Ok(self.emit_rt("axiom_strbuf_len", &[h], TypeExpr::U64, span)),
+                        "clear" => {
+                            Ok(self.emit_rt("axiom_strbuf_clear", &[h], TypeExpr::Unit, span))
+                        }
+                        "as_str" => {
+                            Ok(self.emit_rt("axiom_strbuf_as_str", &[h], TypeExpr::Str, span))
+                        }
+                        _ => Err(format!("ssa lower: unknown StrBuf method '{method}'")),
                     };
                 }
                 "Tensor" => {

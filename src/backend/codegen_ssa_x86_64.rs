@@ -106,7 +106,7 @@ pub fn is_ssa_direct_x86_eligible_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> bo
                 ) {
                     (false, "Vec", "new" | "new_f64", 0)
                     | (false, "Vec", "with_capacity" | "with_capacity_f64", 1)
-                    | (true, _, "push" | "push_unchecked" | "reserve", 1)
+                    | (true, _, "push" | "push_unchecked" | "reserve" | "__set_len", 1)
                     | (true, _, "pop" | "sum" | "__drop", 0) => {}
                     _ => return false,
                 },
@@ -975,6 +975,11 @@ pub fn emit_ssa_fn_x86_64_with_rt(ssa: &SsaFn, allow_jit_rt: bool) -> Option<Ssa
                             let r_done = (done_pos as isize) - ((j_done + 4) as isize);
                             code[j_done..j_done + 4]
                                 .copy_from_slice(&(r_done as i32).to_le_bytes());
+                        }
+                        "__set_len" if args.len() == 1 => {
+                            let rv = mat_gpr(code, *v_id, RDI)?;
+                            let rn = mat_gpr(code, args[0].1, RSI)?;
+                            emit_store_mem_off(code, rv, 8, rn);
                         }
                         "push_unchecked" if args.len() == 1 => {
                             let rv = mat_gpr(code, *v_id, RDI)?;

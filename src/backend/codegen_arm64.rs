@@ -1542,12 +1542,16 @@ pub fn compile_to_arm64_fast_linked(
     emitter.finalize_code()?;
     opt_stats.merge_ssa_stats(&emitter.ssa_opt_stats);
 
+    let needs_metal = emitter
+        .obj_ext_calls
+        .iter()
+        .any(|(_, s)| s.starts_with("axiom_gpu_") || s.starts_with("axiom_tensor_"));
     let obj = crate::backend::native_obj::emit_arm64_macho_object(
         &emitter.words,
         "_main",
         &emitter.obj_ext_calls,
     );
-    crate::backend::native_obj::link_native_object_with_runtime(&obj, out_bin)?;
+    crate::backend::native_obj::link_native_object_with_runtime_opts(&obj, out_bin, needs_metal)?;
     let bin_len = fs::metadata(out_bin)
         .map(|md| md.len() as usize)
         .unwrap_or(obj.len());

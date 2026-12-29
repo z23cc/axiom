@@ -84,6 +84,17 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
                             }
                         }
                     }
+                    "UNSUPPORTED_MAP_KEY" => {
+                        if let Some(f) = find_fn_mut(&mut m, &diag.symbol) {
+                            if fix_unsupported_map_ctor_in_block(&mut f.body, &f.ret_ty) {
+                                applied_fixes.push(format!(
+                                    "[Tier 0] Upgraded untyped `Map` constructor to explicit `Map<str, ...>` in `fn {}`",
+                                    f.name
+                                ));
+                                changed = true;
+                            }
+                        }
+                    }
                     "MVS_MISSING_MUT" | "AFFINE_MISSING_TAKE" => {
                         let target_mode = if diag.code == "MVS_MISSING_MUT" {
                             ParamMode::Mut
@@ -1022,6 +1033,68 @@ fn extract_immutable_var_name(msg: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// AutoFix 2.0: Rewrites untyped `Map.new()` / `Map.with_capacity(n)` into the declared
+/// `Map<str, V>.new()` / `Map<str, V>.with_capacity(n)` when bound to a string-keyed map type.
+fn fix_unsupported_map_ctor_in_block(blk: &mut Block, ret_ty: &TypeExpr) -> bool {
+    let mut fixed = false;
+    let rewrite_rhs = |rhs: &mut Expr, expected: Option<&TypeExpr>| -> bool {
+        let Some(TypeExpr::Named(target)) = expected else {
+            return false;
+        };
+        if !(target.starts_with("Map<str,") || target == "StrMap") {
+            return false;
+        }
+        if let Expr::MethodCall {
+            receiver, method, ..
+        } = rhs
+        {
+            if receiver == "Map" && matches!(method.as_str(), "new" | "with_capacity") {
+                *receiver = target.clone();
+                return true;
+            }
+        }
+        false
+    };
+    for st in &mut blk.stmts {
+        match st {
+            Stmt::Let { ty, value, .. } => {
+                if rewrite_rhs(value, ty.as_ref()) {
+                    fixed = true;
+                }
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                if rewrite_rhs(v, Some(ret_ty)) {
+                    fixed = true;
+                }
+            }
+            Stmt::If {
+                then_blk, else_blk, ..
+            } => {
+                fixed |= fix_unsupported_map_ctor_in_block(then_blk, ret_ty);
+                if let Some(eb) = else_blk {
+                    fixed |= fix_unsupported_map_ctor_in_block(eb, ret_ty);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::ParFor { body, .. }
+            | Stmt::Parallel { body, .. }
+            | Stmt::Spawn { body, .. }
+            | Stmt::Arena { body, .. } => {
+                fixed |= fix_unsupported_map_ctor_in_block(body, ret_ty);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = blk.tail.as_deref_mut() {
+        if rewrite_rhs(t, Some(ret_ty)) {
+            fixed = true;
+        }
+    }
+    fixed
 }
 
 fn promote_let_to_mut_in_block(blk: &mut Block, target: &str) -> bool {

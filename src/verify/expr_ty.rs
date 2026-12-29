@@ -810,6 +810,7 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
             TypeExpr::Bool
         }
         ("Str", "concat" | "slice" | "trim" | "replace") => TypeExpr::Str,
+        ("Str", "find_byte") => TypeExpr::I64,
         ("Str", _) => TypeExpr::U64,
         ("Fs", "read_text") => tainted_str(),
         ("Fs", "write_text") => TypeExpr::Bool,
@@ -844,6 +845,7 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
         ("Map", _) => named("Map"),
         ("Channel", _) => named("Channel"),
         ("Tensor", _) => named("Tensor"),
+        ("StrBuf", _) => named("StrBuf"),
         _ => return None,
     })
 }
@@ -852,6 +854,14 @@ pub(crate) fn builtin_method_ty(module: &str, method: &str) -> Option<TypeExpr> 
 /// such method.
 pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeExpr> {
     let named = |name: &str| TypeExpr::Named(name.into());
+    if container == "StrBuf" {
+        return Some(match method {
+            "push_str" | "push_slice" | "push_byte" | "push_u64" | "clear" => TypeExpr::Unit,
+            "len" => TypeExpr::U64,
+            "as_str" => TypeExpr::Str,
+            _ => return None,
+        });
+    }
     if container == "Tensor" {
         return Some(match method {
             "rows" | "cols" | "argmax" => TypeExpr::U64,

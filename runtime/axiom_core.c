@@ -14,6 +14,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#endif
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #elif defined(__SSE2__)
@@ -130,6 +133,156 @@ void* axiom_realloc_aligned(void* old_ptr, uint64_t old_bytes, uint64_t new_byte
     return fresh;
 }
 
+// 16-byte SIMD byte search (ARM64 NEON / x86_64 SSE2) — returns offset in [0, len) or -1.
+static inline int64_t ax_simd_find_byte_bounded(const uint8_t* p, size_t len, uint8_t ch) {
+    size_t i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    uint8x16_t needle = vdupq_n_u8(ch);
+    static const uint8_t k_bitmask[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128
+    };
+    uint8x16_t weights = vld1q_u8(k_bitmask);
+    while (i + 16 <= len) {
+        uint8x16_t chunk = vld1q_u8(p + i);
+        uint8x16_t eq = vceqq_u8(chunk, needle);
+        if (vmaxvq_u8(eq) != 0) {
+            uint8x16_t masked = vandq_u8(eq, weights);
+            uint8_t lo = vaddv_u8(vget_low_u8(masked));
+            uint8_t hi = vaddv_u8(vget_high_u8(masked));
+            uint32_t bits = (uint32_t)lo | ((uint32_t)hi << 8);
+            return (int64_t)(i + (size_t)__builtin_ctz(bits));
+        }
+        i += 16;
+    }
+#elif defined(__SSE2__)
+    __m128i needle = _mm_set1_epi8((char)ch);
+    while (i + 16 <= len) {
+        __m128i chunk = _mm_loadu_si128((const __m128i*)(p + i));
+        int mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, needle));
+        if (mask != 0) {
+            return (int64_t)(i + (size_t)__builtin_ctz((unsigned)mask));
+        }
+        i += 16;
+    }
+#endif
+    for (; i < len; i++) {
+        if (p[i] == ch) return (int64_t)i;
+    }
+    return -1;
+}
+
+int64_t axiom_str_find_byte(const char* s, uint64_t byte, uint64_t from) {
+    if (!s) return -1;
+    uint8_t ch = (uint8_t)(byte & 0xFFu);
+    const uint8_t* p = (const uint8_t*)s;
+    // O(distance) page-safe NEON/SSE2 scan that simultaneously checks for `ch` and NUL terminator
+    // (NEVER calls `strlen(s)`, avoiding O(N^2) when scanning large multi-MB NDJSON buffers!).
+    const uint8_t* q = p + (size_t)from;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    uint8x16_t needle = vdupq_n_u8(ch);
+    uint8x16_t zero = vdupq_n_u8(0);
+    static const uint8_t k_bitmask[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128,
+        1, 2, 4, 8, 16, 32, 64, 128
+    };
+    uint8x16_t weights = vld1q_u8(k_bitmask);
+    for (;;) {
+        if ((((uintptr_t)q) & 4095u) <= 4080u) {
+            uint8x16_t chunk = vld1q_u8(q);
+            uint8x16_t hit = vorrq_u8(vceqq_u8(chunk, needle), vceqq_u8(chunk, zero));
+            if (vmaxvq_u8(hit) != 0) {
+                uint8x16_t masked = vandq_u8(hit, weights);
+                uint8_t lo = vaddv_u8(vget_low_u8(masked));
+                uint8_t hi = vaddv_u8(vget_high_u8(masked));
+                uint32_t bits = (uint32_t)lo | ((uint32_t)hi << 8);
+                const uint8_t* m = q + (size_t)__builtin_ctz(bits);
+                return *m == ch ? (int64_t)(m - p) : -1;
+            }
+            q += 16;
+        } else {
+            uint8_t c = *q;
+            if (c == ch) return (int64_t)(q - p);
+            if (c == 0) return -1;
+            q++;
+        }
+    }
+#elif defined(__SSE2__)
+    __m128i needle = _mm_set1_epi8((char)ch);
+    __m128i zero = _mm_setzero_si128();
+    for (;;) {
+        if ((((uintptr_t)q) & 4095u) <= 4080u) {
+            __m128i chunk = _mm_loadu_si128((const __m128i*)q);
+            __m128i hit = _mm_or_si128(_mm_cmpeq_epi8(chunk, needle), _mm_cmpeq_epi8(chunk, zero));
+            int mask = _mm_movemask_epi8(hit);
+            if (mask != 0) {
+                const uint8_t* m = q + (size_t)__builtin_ctz((unsigned)mask);
+                return *m == ch ? (int64_t)(m - p) : -1;
+            }
+            q += 16;
+        } else {
+            uint8_t c = *q;
+            if (c == ch) return (int64_t)(q - p);
+            if (c == 0) return -1;
+            q++;
+        }
+    }
+#else
+    for (;;) {
+        uint8_t c = *q;
+        if (c == ch) return (int64_t)(q - p);
+        if (c == 0) return -1;
+        q++;
+    }
+#endif
+}
+
+uint64_t axiom_str_count_byte(const char* s, uint64_t byte) {
+    if (!s) return 0;
+    size_t len = strlen(s);
+    const uint8_t* p = (const uint8_t*)s;
+    uint8_t ch = (uint8_t)(byte & 0xFFu);
+    uint64_t count = 0;
+    size_t i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    uint8x16_t needle = vdupq_n_u8(ch);
+    uint8x16_t ones = vdupq_n_u8(1);
+    while (i + 16 <= len) {
+        uint8x16_t acc = vdupq_n_u8(0);
+        size_t blk_end = i + 255 * 16;
+        if (blk_end > len) blk_end = len;
+        while (i + 16 <= blk_end) {
+            uint8x16_t eq = vceqq_u8(vld1q_u8(p + i), needle);
+            acc = vaddq_u8(acc, vandq_u8(eq, ones));
+            i += 16;
+        }
+        count += (uint64_t)vaddlvq_u8(acc);
+    }
+#elif defined(__SSE2__)
+    __m128i needle = _mm_set1_epi8((char)ch);
+    while (i + 16 <= len) {
+        int mask = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)(p + i)), needle));
+        count += (uint64_t)__builtin_popcount((unsigned)mask);
+        i += 16;
+    }
+#endif
+    for (; i < len; i++) {
+        if (p[i] == ch) count++;
+    }
+    return count;
+}
+
+uint64_t axiom_str_parse_u64_at(const char* s, uint64_t pos) {
+    if (!s) return 0;
+    const uint8_t* p = (const uint8_t*)s + (size_t)pos;
+    uint64_t acc = 0;
+    while (*p >= (uint8_t)'0' && *p <= (uint8_t)'9') {
+        acc = acc * 10u + (uint64_t)(*p - (uint8_t)'0');
+        p++;
+    }
+    return acc;
+}
+
 uint64_t axiom_str_eq(const char* a, const char* b) {
     if (!a && !b) return 1;
     if (!a || !b) return 0;
@@ -137,12 +290,29 @@ uint64_t axiom_str_eq(const char* a, const char* b) {
 }
 uint64_t axiom_str_contains(const char* haystack, const char* needle) {
     if (!haystack || !needle) return 0;
-    return strstr(haystack, needle) != NULL ? 1 : 0;
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return 1;
+    size_t hlen = strlen(haystack);
+    if (nlen > hlen) return 0;
+    if (nlen == 1) {
+        return ax_simd_find_byte_bounded((const uint8_t*)haystack, hlen, (uint8_t)needle[0]) >= 0 ? 1 : 0;
+    }
+    const uint8_t* h = (const uint8_t*)haystack;
+    uint8_t first = (uint8_t)needle[0];
+    size_t pos = 0;
+    while (pos + nlen <= hlen) {
+        int64_t rel = ax_simd_find_byte_bounded(h + pos, (hlen - nlen + 1) - pos, first);
+        if (rel < 0) return 0;
+        pos += (size_t)rel;
+        if (memcmp(h + pos, needle, nlen) == 0) return 1;
+        pos++;
+    }
+    return 0;
 }
 const char* axiom_str_concat(const char* a, const char* b) {
     size_t la = a ? strlen(a) : 0;
     size_t lb = b ? strlen(b) : 0;
-    char* out = (char*)malloc(la + lb + 1);
+    char* out = ax_alloc_str_buf(la + lb);
     if (!out) return "";
     if (la > 0) memcpy(out, a, la);
     if (lb > 0) memcpy(out + la, b, lb);
@@ -152,6 +322,134 @@ const char* axiom_str_concat(const char* a, const char* b) {
 uint64_t axiom_str_to_u64(const char* s) {
     if (!s) return 0;
     return (uint64_t)strtoull(s, NULL, 10);
+}
+
+// === Wave 11 Arena-Aware Mutable String Builder (`StrBuf`) ===
+typedef struct {
+    char* data;
+    uint64_t len;
+    uint64_t cap;
+    uint8_t is_arena;
+} AxStrBuf;
+
+static void ax_strbuf_reserve_impl(AxStrBuf* sb, uint64_t need) {
+    if (need <= sb->cap) return;
+    uint64_t ncap = sb->cap < 64 ? 64 : sb->cap;
+    while (ncap < need) ncap *= 2;
+    if (sb->is_arena && tl_arena != NULL) {
+        char* nd = (char*)ax_arena_alloc_aligned((size_t)ncap, 8);
+        if (!nd) return;
+        if (sb->data && sb->len > 0) memcpy(nd, sb->data, (size_t)sb->len);
+        nd[sb->len] = '\0';
+        sb->data = nd;
+        sb->cap = ncap;
+    } else {
+        char* nd = (char*)realloc(sb->data, (size_t)ncap);
+        if (!nd) return;
+        nd[sb->len] = '\0';
+        sb->data = nd;
+        sb->cap = ncap;
+    }
+}
+
+void* axiom_strbuf_new(void) {
+    AxStrBuf* sb = (AxStrBuf*)ax_arena_alloc_aligned(sizeof(AxStrBuf), 8);
+    if (sb) {
+        sb->is_arena = 1;
+        return sb;
+    }
+    AxStrBuf* h = (AxStrBuf*)calloc(1, sizeof(AxStrBuf));
+    if (h) ax_mem_track_alloc();
+    return h;
+}
+
+void* axiom_strbuf_with_capacity(uint64_t cap) {
+    AxStrBuf* sb = (AxStrBuf*)axiom_strbuf_new();
+    if (!sb) return NULL;
+    if (cap > 0) ax_strbuf_reserve_impl(sb, cap + 1);
+    return sb;
+}
+
+void axiom_strbuf_push_str(void* sbp, const char* s) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    if (!sb || !s) return;
+    size_t n = strlen(s);
+    if (n == 0) return;
+    ax_strbuf_reserve_impl(sb, sb->len + (uint64_t)n + 1);
+    if (!sb->data) return;
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += (uint64_t)n;
+    sb->data[sb->len] = '\0';
+}
+
+void axiom_strbuf_push_slice(void* sbp, const char* s, uint64_t start, uint64_t end) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    if (!sb || !s || end <= start) return;
+    size_t slen = strlen(s);
+    if (start >= slen) return;
+    if (end > slen) end = (uint64_t)slen;
+    uint64_t n = end - start;
+    ax_strbuf_reserve_impl(sb, sb->len + n + 1);
+    if (!sb->data) return;
+    memcpy(sb->data + sb->len, s + start, (size_t)n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+void axiom_strbuf_push_byte(void* sbp, uint64_t b) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    if (!sb) return;
+    ax_strbuf_reserve_impl(sb, sb->len + 2);
+    if (!sb->data) return;
+    sb->data[sb->len++] = (char)(b & 0xFFu);
+    sb->data[sb->len] = '\0';
+}
+
+void axiom_strbuf_push_u64(void* sbp, uint64_t v) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    if (!sb) return;
+    char tmp[24];
+    int n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v > 0) {
+            tmp[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    ax_strbuf_reserve_impl(sb, sb->len + (uint64_t)n + 1);
+    if (!sb->data) return;
+    for (int i = n - 1; i >= 0; i--) {
+        sb->data[sb->len++] = tmp[i];
+    }
+    sb->data[sb->len] = '\0';
+}
+
+uint64_t axiom_strbuf_len(void* sbp) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    return sb ? sb->len : 0;
+}
+
+void axiom_strbuf_clear(void* sbp) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    if (!sb) return;
+    sb->len = 0;
+    if (sb->data) sb->data[0] = '\0';
+}
+
+const char* axiom_strbuf_as_str(void* sbp) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    if (!sb || !sb->data) return "";
+    return sb->data;
+}
+
+void axiom_strbuf_drop(void* sbp) {
+    AxStrBuf* sb = (AxStrBuf*)sbp;
+    if (!sb || sb->is_arena) return;
+    free(sb->data);
+    free(sb);
+    ax_mem_track_free();
 }
 
 
@@ -329,6 +627,74 @@ uint64_t axiom_vec_pop(void* vp) {
     AxVec* v = (AxVec*)vp;
     if (!v || v->len == 0) return 0;
     return v->data[--v->len];
+}
+
+uint64_t ax_platform_timer_us(void) {
+#ifdef __APPLE__
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    uint64_t t = mach_absolute_time();
+    return (t * tb.numer) / (tb.denom * 1000ULL);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+#endif
+}
+
+void axiom_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, void* ctx) {
+    axiom_ws_parallel_for(start, end, fn, ctx);
+}
+
+void axiom_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs) {
+    axiom_ws_parallel_tasks(count, fns, ctxs);
+}
+
+static inline uint64_t ax_sum_u64_slice(const uint64_t* col, uint64_t lo, uint64_t hi) {
+    uint64_t i = lo;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    uint64x2_t a0 = vdupq_n_u64(0), a1 = vdupq_n_u64(0), a2 = vdupq_n_u64(0), a3 = vdupq_n_u64(0);
+    for (; i + 8 <= hi; i += 8) {
+        a0 = vaddq_u64(a0, vld1q_u64(col + i));
+        a1 = vaddq_u64(a1, vld1q_u64(col + i + 2));
+        a2 = vaddq_u64(a2, vld1q_u64(col + i + 4));
+        a3 = vaddq_u64(a3, vld1q_u64(col + i + 6));
+    }
+    uint64x2_t acc = vaddq_u64(vaddq_u64(a0, a1), vaddq_u64(a2, a3));
+    uint64_t total = vgetq_lane_u64(acc, 0) + vgetq_lane_u64(acc, 1);
+    for (; i < hi; i++) total += col[i];
+    return total;
+#else
+    uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (; i + 4 <= hi; i += 4) {
+        s0 += col[i];
+        s1 += col[i + 1];
+        s2 += col[i + 2];
+        s3 += col[i + 3];
+    }
+    uint64_t tail = 0;
+    for (; i < hi; i++) tail += col[i];
+    return (s0 + s1) + (s2 + s3) + tail;
+#endif
+}
+
+typedef struct {
+    const uint64_t* col;
+    uint64_t total;
+} AxParSumCtx;
+
+static void ax_par_sum_worker(uint64_t lo, uint64_t hi, void* raw) {
+    AxParSumCtx* c = (AxParSumCtx*)raw;
+    uint64_t part = ax_sum_u64_slice(c->col, lo, hi);
+    __atomic_fetch_add(&c->total, part, __ATOMIC_RELAXED);
+}
+
+uint64_t axiom_parallel_sum_u64(const uint64_t* col, uint64_t len) {
+    if (len == 0 || col == NULL) return 0;
+    if (len < 65536) return ax_sum_u64_slice(col, 0, len);
+    AxParSumCtx ctx = { col, 0 };
+    axiom_ws_parallel_for(0, len, ax_par_sum_worker, &ctx);
+    return ctx.total;
 }
 
 uint64_t axiom_vec_sum(void* vp) {
@@ -1618,30 +1984,6 @@ double ax_cpu_transformer_block_f16(uint64_t n) {
     return total;
 }
 
-double axiom_gpu_gemv_q4_f16(uint64_t rows, uint64_t cols) {
-    if (rows == 0 || cols < 32) return 0.0;
-    uint64_t blocks_per_row = cols / 32;
-#ifdef AXIOM_METAL
-    double result;
-    if (ax_metal_gemv_q4(rows, cols, &result)) return result;
-#endif
-    double total = 0.0;
-    for (uint64_t r = 0; r < rows; r++) {
-        for (uint64_t b = 0; b < blocks_per_row; b++) {
-            double w0 = (double)(((r + b) % 7) + 1);
-            double w1 = (double)(((r + b + 2) % 7) + 1);
-            double bsum = 0.0;
-            for (uint64_t k = 0; k < 16; k++) {
-                double x0 = (double)(((b * 32 + k * 2) % 9) + 1) * 0.125;
-                double x1 = (double)(((b * 32 + k * 2 + 1) % 9) + 1) * 0.125;
-                bsum += w0 * x0 + w1 * x1;
-            }
-            total += 0.125 * bsum;
-        }
-    }
-    return total;
-}
-
 double axiom_vec_sum_f64(void* vp) {
     AxVec* v = (AxVec*)vp;
     if (!v || v->len == 0) return 0.0;
@@ -2125,11 +2467,15 @@ void axiom_ctx_free(void* ctx) {
 }
 
 // ============================================================================
-// Persistent Work-Stealing Thread Pool (per-worker LIFO/FIFO deques, inline
-// 4-word zero-malloc captures, atomic sleeper tracking, and helping wait)
+// Persistent Work-Stealing Thread Pool (lock-free Chase-Lev per-worker deques,
+// lock-free Vyukov MPMC global injection queue, inline 4-word zero-malloc
+// captures, atomic sleeper tracking, and helping wait)
 // ============================================================================
 #define AX_WS_MAX_WORKERS 16
-#define AX_WS_INIT_CAP 256
+#define AX_WS_CL_CAP 4096
+#define AX_WS_CL_MASK (AX_WS_CL_CAP - 1)
+#define AX_WS_GLOBAL_CAP 4096
+#define AX_WS_GLOBAL_MASK (AX_WS_GLOBAL_CAP - 1)
 
 typedef struct {
     axiom_par_task_fn task_fn;
@@ -2143,20 +2489,45 @@ typedef struct {
     uint8_t use_inline;
 } AxWsTask;
 
+// Canonical C11 Lock-Free Chase-Lev Work-Stealing Deque (PPoPP 2013):
+//   - Owner (tl_ws_wid == wid) pushes/pops at `bottom` with ZERO mutexes.
+//   - Stealers steal at `top` with a single lock-free CAS.
 typedef struct {
-    pthread_mutex_t mu;
-    AxWsTask* buf;
-    size_t cap;
-    size_t head;
-    size_t tail;
-    size_t count;
-} AxWsDeque;
+    _Atomic int64_t top;
+    char pad0[56];
+    _Atomic int64_t bottom;
+    char pad1[56];
+    AxWsTask slots[AX_WS_CL_CAP];
+} AxWsChaseLev;
+
+typedef struct {
+    _Atomic size_t seq;
+    AxWsTask task;
+} AxWsGlobalSlot;
+
+typedef struct AxWsOvNode {
+    AxWsTask task;
+    struct AxWsOvNode* next;
+} AxWsOvNode;
+
+// Lock-free Vyukov MPMC Global Injection Queue with mutex overflow fallback (>4096 queued tasks).
+typedef struct {
+    _Atomic size_t enq;
+    char pad0[56];
+    _Atomic size_t deq;
+    char pad1[56];
+    AxWsGlobalSlot slots[AX_WS_GLOBAL_CAP];
+    pthread_mutex_t ov_mu;
+    AxWsOvNode* ov_head;
+    AxWsOvNode* ov_tail;
+    _Atomic uint64_t ov_count;
+} AxWsGlobalQueue;
 
 typedef struct {
     int num_workers;
     pthread_t threads[AX_WS_MAX_WORKERS];
-    AxWsDeque deques[AX_WS_MAX_WORKERS];
-    AxWsDeque global_q;
+    AxWsChaseLev* deques[AX_WS_MAX_WORKERS];
+    AxWsGlobalQueue* global_q;
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
     _Atomic uint64_t pending;
@@ -2170,77 +2541,166 @@ static AxWsPool g_ws_pool;
 static pthread_once_t g_ws_once = PTHREAD_ONCE_INIT;
 static __thread int tl_ws_wid = -1;
 
-static void ax_ws_deque_init(AxWsDeque* d) {
-    pthread_mutex_init(&d->mu, NULL);
-    d->cap = AX_WS_INIT_CAP;
-    d->buf = (AxWsTask*)malloc(d->cap * sizeof(AxWsTask));
-    d->head = 0;
-    d->tail = 0;
-    d->count = 0;
+static AxWsChaseLev* ax_ws_cl_new(void) {
+    AxWsChaseLev* d = (AxWsChaseLev*)calloc(1, sizeof(AxWsChaseLev));
+    atomic_init(&d->top, 0);
+    atomic_init(&d->bottom, 0);
+    return d;
 }
 
-static void ax_ws_deque_grow(AxWsDeque* d) {
-    size_t ncap = d->cap * 2;
-    AxWsTask* nbuf = (AxWsTask*)malloc(ncap * sizeof(AxWsTask));
-    if (!nbuf) return;
-    for (size_t i = 0; i < d->count; i++) {
-        nbuf[i] = d->buf[(d->head + i) & (d->cap - 1)];
-    }
-    free(d->buf);
-    d->buf = nbuf;
-    d->cap = ncap;
-    d->head = 0;
-    d->tail = d->count;
-}
-
-static void ax_ws_deque_push_bottom(AxWsDeque* d, AxWsTask t) {
-    pthread_mutex_lock(&d->mu);
-    if (d->count == d->cap) {
-        ax_ws_deque_grow(d);
-    }
-    d->buf[d->tail] = t;
-    d->tail = (d->tail + 1) & (d->cap - 1);
-    d->count++;
-    pthread_mutex_unlock(&d->mu);
-}
-
-static int ax_ws_deque_pop_bottom(AxWsDeque* d, AxWsTask* out) {
-    pthread_mutex_lock(&d->mu);
-    if (d->count == 0) {
-        pthread_mutex_unlock(&d->mu);
-        return 0;
-    }
-    d->tail = (d->tail - 1) & (d->cap - 1);
-    *out = d->buf[d->tail];
-    d->count--;
-    pthread_mutex_unlock(&d->mu);
+static inline int ax_ws_cl_push_bottom(AxWsChaseLev* d, AxWsTask t) {
+    int64_t b = atomic_load_explicit(&d->bottom, memory_order_relaxed);
+    int64_t top = atomic_load_explicit(&d->top, memory_order_acquire);
+    if (b - top >= (int64_t)(AX_WS_CL_CAP - 1)) return 0;
+    d->slots[(size_t)b & AX_WS_CL_MASK] = t;
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&d->bottom, b + 1, memory_order_relaxed);
     return 1;
 }
 
-static int ax_ws_deque_steal_top(AxWsDeque* d, AxWsTask* out) {
-    if (pthread_mutex_trylock(&d->mu) != 0) return 0;
-    if (d->count == 0) {
-        pthread_mutex_unlock(&d->mu);
-        return 0;
+static inline int ax_ws_cl_pop_bottom(AxWsChaseLev* d, AxWsTask* out) {
+    int64_t b = atomic_load_explicit(&d->bottom, memory_order_relaxed) - 1;
+    atomic_store_explicit(&d->bottom, b, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    int64_t top = atomic_load_explicit(&d->top, memory_order_relaxed);
+    if (top <= b) {
+        *out = d->slots[(size_t)b & AX_WS_CL_MASK];
+        if (top == b) {
+            if (!atomic_compare_exchange_strong_explicit(
+                    &d->top, &top, top + 1, memory_order_seq_cst, memory_order_relaxed)) {
+                atomic_store_explicit(&d->bottom, b + 1, memory_order_relaxed);
+                return 0;
+            }
+            atomic_store_explicit(&d->bottom, b + 1, memory_order_relaxed);
+        }
+        return 1;
     }
-    *out = d->buf[d->head];
-    d->head = (d->head + 1) & (d->cap - 1);
-    d->count--;
-    pthread_mutex_unlock(&d->mu);
-    return 1;
+    atomic_store_explicit(&d->bottom, b + 1, memory_order_relaxed);
+    return 0;
 }
 
-static int ax_ws_deque_pop_top_blocking(AxWsDeque* d, AxWsTask* out) {
-    pthread_mutex_lock(&d->mu);
-    if (d->count == 0) {
-        pthread_mutex_unlock(&d->mu);
-        return 0;
+static inline int ax_ws_cl_steal_top(AxWsChaseLev* d, AxWsTask* out) {
+    int64_t top = atomic_load_explicit(&d->top, memory_order_acquire);
+    atomic_thread_fence(memory_order_seq_cst);
+    int64_t b = atomic_load_explicit(&d->bottom, memory_order_acquire);
+    if (top < b) {
+        AxWsTask x = d->slots[(size_t)top & AX_WS_CL_MASK];
+        if (!atomic_compare_exchange_strong_explicit(
+                &d->top, &top, top + 1, memory_order_seq_cst, memory_order_relaxed)) {
+            return 0;
+        }
+        *out = x;
+        return 1;
     }
-    *out = d->buf[d->head];
-    d->head = (d->head + 1) & (d->cap - 1);
-    d->count--;
-    pthread_mutex_unlock(&d->mu);
-    return 1;
+    return 0;
+}
+
+static AxWsGlobalQueue* ax_ws_gq_new(void) {
+    AxWsGlobalQueue* q = (AxWsGlobalQueue*)calloc(1, sizeof(AxWsGlobalQueue));
+    atomic_init(&q->enq, 0);
+    atomic_init(&q->deq, 0);
+    for (size_t i = 0; i < AX_WS_GLOBAL_CAP; i++) {
+        atomic_init(&q->slots[i].seq, i);
+    }
+    pthread_mutex_init(&q->ov_mu, NULL);
+    q->ov_head = NULL;
+    q->ov_tail = NULL;
+    atomic_init(&q->ov_count, 0);
+    return q;
+}
+
+static void ax_ws_gq_push(AxWsGlobalQueue* q, AxWsTask t) {
+    size_t pos = atomic_load_explicit(&q->enq, memory_order_relaxed);
+    for (;;) {
+        AxWsGlobalSlot* slot = &q->slots[pos & AX_WS_GLOBAL_MASK];
+        size_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        intptr_t diff = (intptr_t)seq - (intptr_t)pos;
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &q->enq, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
+                slot->task = t;
+                atomic_store_explicit(&slot->seq, pos + 1, memory_order_release);
+                return;
+            }
+        } else if (diff < 0) {
+            // Ring full (>4096 tasks): push to overflow list.
+            AxWsOvNode* n = (AxWsOvNode*)malloc(sizeof(AxWsOvNode));
+            n->task = t;
+            n->next = NULL;
+            pthread_mutex_lock(&q->ov_mu);
+            if (q->ov_tail) q->ov_tail->next = n;
+            else q->ov_head = n;
+            q->ov_tail = n;
+            atomic_fetch_add_explicit(&q->ov_count, 1, memory_order_release);
+            pthread_mutex_unlock(&q->ov_mu);
+            return;
+        } else {
+            pos = atomic_load_explicit(&q->enq, memory_order_relaxed);
+        }
+    }
+}
+
+static int ax_ws_gq_pop(AxWsGlobalQueue* q, AxWsTask* out) {
+    size_t pos = atomic_load_explicit(&q->deq, memory_order_relaxed);
+    for (;;) {
+        AxWsGlobalSlot* slot = &q->slots[pos & AX_WS_GLOBAL_MASK];
+        size_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        intptr_t diff = (intptr_t)seq - (intptr_t)(pos + 1);
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &q->deq, &pos, pos + 1, memory_order_relaxed, memory_order_relaxed)) {
+                *out = slot->task;
+                atomic_store_explicit(&slot->seq, pos + AX_WS_GLOBAL_CAP, memory_order_release);
+                return 1;
+            }
+        } else if (diff < 0) {
+            break;
+        } else {
+            pos = atomic_load_explicit(&q->deq, memory_order_relaxed);
+        }
+    }
+    if (atomic_load_explicit(&q->ov_count, memory_order_acquire) > 0) {
+        pthread_mutex_lock(&q->ov_mu);
+        AxWsOvNode* n = q->ov_head;
+        if (n) {
+            q->ov_head = n->next;
+            if (!q->ov_head) q->ov_tail = NULL;
+            *out = n->task;
+            atomic_fetch_sub_explicit(&q->ov_count, 1, memory_order_relaxed);
+            pthread_mutex_unlock(&q->ov_mu);
+            free(n);
+            return 1;
+        }
+        pthread_mutex_unlock(&q->ov_mu);
+    }
+    return 0;
+}
+
+void axiom_atomic_add_u64(void* ptr, uint64_t val) {
+    if (!ptr) return;
+    __atomic_fetch_add((uint64_t*)ptr, val, __ATOMIC_RELAXED);
+}
+
+void axiom_atomic_xor_u64(void* ptr, uint64_t val) {
+    if (!ptr) return;
+    __atomic_fetch_xor((uint64_t*)ptr, val, __ATOMIC_RELAXED);
+}
+
+void axiom_atomic_add_f64(void* ptr, double val) {
+    if (!ptr) return;
+    uint64_t* uptr = (uint64_t*)ptr;
+    uint64_t old_bits = __atomic_load_n(uptr, __ATOMIC_RELAXED);
+    for (;;) {
+        double old_d, new_d;
+        uint64_t new_bits;
+        memcpy(&old_d, &old_bits, sizeof(double));
+        new_d = old_d + val;
+        memcpy(&new_bits, &new_d, sizeof(uint64_t));
+        if (__atomic_compare_exchange_n(
+                uptr, &old_bits, new_bits, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
 }
 
 static void ax_ws_exec_task(AxWsTask* t) {
@@ -2270,25 +2730,25 @@ static void ax_ws_exec_task(AxWsTask* t) {
 }
 
 static int ax_ws_try_pop_or_steal(int self_wid, AxWsTask* out) {
-    // 1. Hot L1-local LIFO pop if running on a pool worker
+    // 1. Hot L1-local lock-free Chase-Lev LIFO pop if running on a pool worker
     if (self_wid >= 0 && self_wid < g_ws_pool.num_workers) {
-        if (ax_ws_deque_pop_bottom(&g_ws_pool.deques[self_wid], out)) {
+        if (ax_ws_cl_pop_bottom(g_ws_pool.deques[self_wid], out)) {
             atomic_fetch_sub_explicit(&g_ws_pool.pending, 1, memory_order_relaxed);
             return 1;
         }
     }
-    // 2. Global injection queue (FIFO)
-    if (ax_ws_deque_pop_top_blocking(&g_ws_pool.global_q, out)) {
+    // 2. Lock-free Vyukov MPMC global injection queue (FIFO)
+    if (ax_ws_gq_pop(g_ws_pool.global_q, out)) {
         atomic_fetch_sub_explicit(&g_ws_pool.pending, 1, memory_order_relaxed);
         return 1;
     }
-    // 3. Steal from peer worker deques (FIFO from head for largest chunks)
+    // 3. Lock-free Chase-Lev steal from peer worker deques (FIFO from top)
     int w = g_ws_pool.num_workers;
     int start = self_wid >= 0 ? (self_wid + 1) % w : (int)(atomic_fetch_add_explicit(&g_ws_pool.rr_cursor, 1, memory_order_relaxed) % (uint64_t)w);
     for (int k = 0; k < w; k++) {
         int victim = (start + k) % w;
         if (victim == self_wid) continue;
-        if (ax_ws_deque_steal_top(&g_ws_pool.deques[victim], out)) {
+        if (ax_ws_cl_steal_top(g_ws_pool.deques[victim], out)) {
             atomic_fetch_sub_explicit(&g_ws_pool.pending, 1, memory_order_relaxed);
             atomic_fetch_add_explicit(&g_ws_pool.steals, 1, memory_order_relaxed);
             return 1;
@@ -2341,7 +2801,7 @@ static void ax_ws_pool_init_impl(void) {
     int w = (ncpu >= 2) ? (int)ncpu : 2;
     if (w > AX_WS_MAX_WORKERS) w = AX_WS_MAX_WORKERS;
     g_ws_pool.num_workers = w;
-    ax_ws_deque_init(&g_ws_pool.global_q);
+    g_ws_pool.global_q = ax_ws_gq_new();
     pthread_mutex_init(&g_ws_pool.wake_mu, NULL);
     pthread_cond_init(&g_ws_pool.wake_cv, NULL);
     atomic_store(&g_ws_pool.pending, 0);
@@ -2350,7 +2810,7 @@ static void ax_ws_pool_init_impl(void) {
     atomic_store(&g_ws_pool.steals, 0);
     atomic_store(&g_ws_pool.rr_cursor, 0);
     for (int i = 0; i < w; i++) {
-        ax_ws_deque_init(&g_ws_pool.deques[i]);
+        g_ws_pool.deques[i] = ax_ws_cl_new();
     }
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -2366,12 +2826,15 @@ static inline void ax_ws_ensure_init(void) {
 }
 
 static void ax_ws_submit_task(AxWsTask t, int target_wid) {
-    if (target_wid >= 0 && target_wid < g_ws_pool.num_workers) {
-        ax_ws_deque_push_bottom(&g_ws_pool.deques[target_wid], t);
-    } else if (tl_ws_wid >= 0 && tl_ws_wid < g_ws_pool.num_workers) {
-        ax_ws_deque_push_bottom(&g_ws_pool.deques[tl_ws_wid], t);
+    (void)target_wid;
+    // Chase-Lev single-producer invariant: ONLY push lock-free to own worker deque when
+    // running on a pool worker thread; external/main threads push lock-free to Vyukov global_q!
+    if (tl_ws_wid >= 0 && tl_ws_wid < g_ws_pool.num_workers) {
+        if (!ax_ws_cl_push_bottom(g_ws_pool.deques[tl_ws_wid], t)) {
+            ax_ws_gq_push(g_ws_pool.global_q, t);
+        }
     } else {
-        ax_ws_deque_push_bottom(&g_ws_pool.global_q, t);
+        ax_ws_gq_push(g_ws_pool.global_q, t);
     }
     atomic_fetch_add_explicit(&g_ws_pool.pending, 1, memory_order_seq_cst);
 }
@@ -2399,8 +2862,8 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
     }
     ax_ws_ensure_init();
     int w = g_ws_pool.num_workers;
-    // Fine-grained 4x over-subscription lets idle workers dynamically steal imbalanced chunks!
-    uint64_t target_chunks = (uint64_t)w * 4ULL;
+    // Match worker count for sub-millisecond loops (low dispatch overhead), 2x over-subscribe for huge loops.
+    uint64_t target_chunks = total >= 4000000ULL ? (uint64_t)w * 2ULL : (uint64_t)w;
     uint64_t max_chunks = total / 64ULL;
     if (max_chunks < 2) max_chunks = 2;
     uint64_t nchunks = target_chunks < max_chunks ? target_chunks : max_chunks;

@@ -806,6 +806,16 @@ impl Arm64Emitter {
                 method,
                 args,
                 ..
+            } if method == "__set_len" && args.len() == 1 => {
+                self.emit_load_val_word(layout, *rv, 0, 9);
+                self.emit_load_val_word(layout, args[0].1, 0, 10);
+                self.emit(0xf900_052a); // STR X10, [X9, #8]
+            }
+            SsaOp::MethodCall {
+                receiver_val: Some(rv),
+                method,
+                args,
+                ..
             } if method == "push_unchecked" && args.len() == 1 => {
                 // Proven-capacity 5-instruction fast path (no cap check, no slow C call!)
                 self.emit_load_val_word(layout, *rv, 0, 9); // X9  = AxVec* h

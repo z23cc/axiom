@@ -54,6 +54,25 @@ pub(super) fn stdlib_member_completions(recv: &str) -> Vec<(&'static str, u8, &'
             ("remove", 2, "fn remove(mut self, key) -> bool"),
             ("len", 2, "fn len(self) -> u64"),
         ],
+        "StrBuf" => vec![
+            ("new", 2, "fn StrBuf.new() -> StrBuf"),
+            (
+                "with_capacity",
+                2,
+                "fn StrBuf.with_capacity(cap: u64) -> StrBuf",
+            ),
+            ("push_str", 2, "fn push_str(mut self, s: str)"),
+            (
+                "push_slice",
+                2,
+                "fn push_slice(mut self, s: str, start: u64, end: u64)",
+            ),
+            ("push_byte", 2, "fn push_byte(mut self, b: u64)"),
+            ("push_u64", 2, "fn push_u64(mut self, v: u64)"),
+            ("len", 2, "fn len(self) -> u64"),
+            ("clear", 2, "fn clear(mut self)"),
+            ("as_str", 2, "fn as_str(self) -> str"),
+        ],
         "Str" => vec![
             ("len", 2, "fn Str.len(s: str) -> u64"),
             ("eq", 2, "fn Str.eq(a: str, b: str) -> bool"),
@@ -620,6 +639,7 @@ pub(super) fn is_reserved_or_builtin(name: &str) -> bool {
             | "Vec"
             | "Map"
             | "StrMap"
+            | "StrBuf"
             | "Channel"
             | "Tensor"
             | "Str"

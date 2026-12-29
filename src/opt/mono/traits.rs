@@ -143,7 +143,7 @@ fn infer_named_ty(
                     || receiver.starts_with("Vec<")
                     || matches!(
                         receiver.as_str(),
-                        "Vec" | "Map" | "StrMap" | "Channel" | "Tensor"
+                        "Vec" | "Map" | "StrMap" | "Channel" | "Tensor" | "StrBuf"
                     ))
             {
                 return Some(receiver.clone());

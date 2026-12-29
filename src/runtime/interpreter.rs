@@ -34,6 +34,7 @@ pub enum Value {
     VecStructHandle(usize),
     MapHandle(usize),
     ChanHandle(usize),
+    StrBufHandle(usize),
     TensorPtr(usize),
     FnRef(String),
     Ptr(Arc<ForeignPtr>),
@@ -60,6 +61,7 @@ impl Value {
             Value::VecStructHandle(id) => format!("Vec<struct>#{}", id),
             Value::MapHandle(id) => format!("Map#{}", id),
             Value::ChanHandle(id) => format!("Channel#{}", id),
+            Value::StrBufHandle(id) => format!("StrBuf#{}", id),
             Value::TensorPtr(p) => format!("Tensor@0x{:x}", p),
             Value::Ptr(_) => "Ptr".into(),
             Value::FnRef(name) => format!("fn@{name}"),
@@ -204,6 +206,7 @@ pub struct VirtualWorld {
     pub vec_structs: Vec<Vec<Value>>,
     pub maps: Vec<BTreeMap<MapKey, Value>>,
     pub chans: Vec<VecDeque<Value>>,
+    pub strbufs: Vec<String>,
     owners: Owners,
     /// Containers hold untyped values. The ones declared with `i64` elements are recorded here.
     i64_containers: BTreeSet<Container>,
@@ -236,6 +239,7 @@ impl VirtualWorld {
             vec_structs: Vec::new(),
             maps: Vec::new(),
             chans: Vec::new(),
+            strbufs: Vec::new(),
             owners: Owners::default(),
             i64_containers: BTreeSet::new(),
             audit_log: Vec::new(),
@@ -498,6 +502,7 @@ impl<'a> Interpreter<'a> {
             | Value::VecHandle(_)
             | Value::MapHandle(_)
             | Value::ChanHandle(_)
+            | Value::StrBufHandle(_)
             | Value::TensorPtr(_) => true,
             Value::Struct(sn, fields) => {
                 self.fns.contains_key(&format!("{sn}__drop"))

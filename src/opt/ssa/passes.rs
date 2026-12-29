@@ -823,7 +823,13 @@ impl SsaFn {
                             vec_writes.entry(*rv).or_default().push(args[0].1);
                         } else if !matches!(
                             method.as_str(),
-                            "len" | "get" | "get_unchecked" | "sum" | "reserve" | "__drop"
+                            "len"
+                                | "get"
+                                | "get_unchecked"
+                                | "sum"
+                                | "reserve"
+                                | "__set_len"
+                                | "__drop"
                         ) {
                             escaped_vecs.insert(*rv);
                         }
@@ -857,10 +863,63 @@ impl SsaFn {
             local_vecs.remove(&ev);
         }
 
-        // Phase 3: Fixpoint interval propagation `[lo, hi]` for `U64` values + tracked `Vec` elements.
+        // Phase 3: Edge-sensitive fixpoint interval propagation `[lo, hi]` for `U64` values
+        // + tracked `Vec` elements + dominating branch predicate narrowing (`i < n` -> `i <= n - 1`).
         let rpo = self.compute_rpo();
+        if self.idom.len() != self.blocks.len() {
+            self.rebuild_cfg_edges();
+            self.compute_dominators();
+        }
         let mut ranges: HashMap<ValueId, (u64, u64)> = HashMap::new();
         let mut vec_elem_ranges: HashMap<ValueId, (u64, u64)> = HashMap::new();
+
+        let val_tys = self.value_types_map();
+        // Collect all branch condition comparisons `(branch_bb, then_bb, else_bb, op, lhs, rhs)`
+        // where both `lhs` and `rhs` are `U64`.
+        let mut cmp_defs: HashMap<ValueId, (BinOp, ValueId, ValueId)> = HashMap::new();
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                if let SsaOp::BinOp { op, lhs, rhs } = inst.op {
+                    if matches!(
+                        op,
+                        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne
+                    ) && val_tys.get(&lhs) == Some(&SsaType::U64)
+                        && val_tys.get(&rhs) == Some(&SsaType::U64)
+                    {
+                        cmp_defs.insert(inst.id, (op, lhs, rhs));
+                    }
+                }
+            }
+        }
+        let mut guarded_edges: Vec<(BlockId, BinOp, ValueId, ValueId)> = Vec::new();
+        for bb in &self.blocks {
+            if let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = bb.term
+            {
+                if then_bb != else_bb {
+                    if let Some(&(op, lhs, rhs)) = cmp_defs.get(&cond) {
+                        if self.blocks[then_bb].preds == [bb.id] {
+                            guarded_edges.push((then_bb, op, lhs, rhs));
+                        }
+                        if self.blocks[else_bb].preds == [bb.id] {
+                            let inv_op = match op {
+                                BinOp::Lt => BinOp::Ge,
+                                BinOp::Le => BinOp::Gt,
+                                BinOp::Gt => BinOp::Le,
+                                BinOp::Ge => BinOp::Lt,
+                                BinOp::Eq => BinOp::Ne,
+                                BinOp::Ne => BinOp::Eq,
+                                _ => continue,
+                            };
+                            guarded_edges.push((else_bb, inv_op, lhs, rhs));
+                        }
+                    }
+                }
+            }
+        }
 
         let join = |a: Option<(u64, u64)>, b: Option<(u64, u64)>| -> Option<(u64, u64)> {
             match (a, b) {
@@ -869,8 +928,80 @@ impl SsaFn {
             }
         };
 
-        for round in 0..4 {
+        // Compute narrowed interval for `v` at block `bid` using all dominating branch guards.
+        let effective_range = |v: ValueId,
+                               bid: BlockId,
+                               ranges: &HashMap<ValueId, (u64, u64)>,
+                               facts: &[(BlockId, ValueId, u64, u64)]|
+         -> (u64, u64) {
+            let (mut lo, mut hi) = ranges.get(&v).copied().unwrap_or((0, u64::MAX));
+            for &(guard_bb, fv, flo, fhi) in facts {
+                if fv == v && self.dominates(guard_bb, bid) {
+                    let nlo = lo.max(flo);
+                    let nhi = hi.min(fhi);
+                    if nlo <= nhi {
+                        lo = nlo;
+                        hi = nhi;
+                    }
+                }
+            }
+            (lo, hi)
+        };
+
+        let mut branch_facts: Vec<(BlockId, ValueId, u64, u64)> = Vec::new();
+
+        for round in 0..5 {
             let mut changed = false;
+            // Rebuild dominating-branch narrowing facts from current ranges.
+            branch_facts.clear();
+            for &(guard_bb, op, lhs, rhs) in &guarded_edges {
+                let (l1, h1) = ranges.get(&lhs).copied().unwrap_or((0, u64::MAX));
+                let (l2, h2) = ranges.get(&rhs).copied().unwrap_or((0, u64::MAX));
+                match op {
+                    BinOp::Lt => {
+                        if h2 > 0 {
+                            branch_facts.push((guard_bb, lhs, 0, h2 - 1));
+                        }
+                        if l1 < u64::MAX {
+                            branch_facts.push((guard_bb, rhs, l1 + 1, u64::MAX));
+                        }
+                    }
+                    BinOp::Le => {
+                        branch_facts.push((guard_bb, lhs, 0, h2));
+                        branch_facts.push((guard_bb, rhs, l1, u64::MAX));
+                    }
+                    BinOp::Gt => {
+                        if h1 > 0 {
+                            branch_facts.push((guard_bb, rhs, 0, h1 - 1));
+                        }
+                        if l2 < u64::MAX {
+                            branch_facts.push((guard_bb, lhs, l2 + 1, u64::MAX));
+                        }
+                    }
+                    BinOp::Ge => {
+                        branch_facts.push((guard_bb, rhs, 0, h1));
+                        branch_facts.push((guard_bb, lhs, l2, u64::MAX));
+                    }
+                    BinOp::Eq => {
+                        let lo = l1.max(l2);
+                        let hi = h1.min(h2);
+                        if lo <= hi {
+                            branch_facts.push((guard_bb, lhs, lo, hi));
+                            branch_facts.push((guard_bb, rhs, lo, hi));
+                        }
+                    }
+                    BinOp::Ne => {
+                        if l2 == 0 && h2 == 0 {
+                            branch_facts.push((guard_bb, lhs, 1, u64::MAX));
+                        }
+                        if l1 == 0 && h1 == 0 {
+                            branch_facts.push((guard_bb, rhs, 1, u64::MAX));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             // Update tracked Vec element ranges from current write value ranges.
             for &vv in &local_vecs {
                 let mut acc: Option<(u64, u64)> = None;
@@ -903,11 +1034,12 @@ impl SsaFn {
                     }
                     let mut acc: Option<(u64, u64)> = None;
                     let mut any_top = false;
-                    for &(_, inv) in &phi.incoming {
+                    for &(pred, inv) in &phi.incoming {
                         if inv == phi.id {
                             continue;
                         }
-                        if let Some(&r) = ranges.get(&inv) {
+                        if ranges.contains_key(&inv) {
+                            let r = effective_range(inv, pred, &ranges, &branch_facts);
                             acc = join(acc, Some(r));
                         } else if round >= 1 {
                             any_top = true;
@@ -941,7 +1073,7 @@ impl SsaFn {
                         continue;
                     }
                     let get_r = |v: ValueId| -> (u64, u64) {
-                        ranges.get(&v).copied().unwrap_or((0, u64::MAX))
+                        effective_range(v, bid, &ranges, &branch_facts)
                     };
                     let next = match &inst.op {
                         SsaOp::ConstInt(c) if *c >= 0 && *c <= u64::MAX as i128 => {
@@ -1016,15 +1148,17 @@ impl SsaFn {
             }
         }
 
-        // Phase 4: Mark all statically proven overflow/underflow/div0-free `U64` ops in `proven_ops`.
+        // Phase 4: Mark all statically proven overflow/underflow/div0-free `U64` ops in `proven_ops`,
+        // using dominating-branch narrowed intervals at each instruction's block!
+        let mut newly_proven = Vec::new();
         for bb in &self.blocks {
             for inst in &bb.insts {
                 if inst.ty != SsaType::U64 || self.proven_ops.contains(&inst.id) {
                     continue;
                 }
                 if let SsaOp::BinOp { op, lhs, rhs } = inst.op {
-                    let (l1, h1) = ranges.get(&lhs).copied().unwrap_or((0, u64::MAX));
-                    let (l2, h2) = ranges.get(&rhs).copied().unwrap_or((0, u64::MAX));
+                    let (l1, h1) = effective_range(lhs, bb.id, &ranges, &branch_facts);
+                    let (l2, h2) = effective_range(rhs, bb.id, &ranges, &branch_facts);
                     let safe = match op {
                         BinOp::Add => (h1 as u128) + (h2 as u128) <= u64::MAX as u128,
                         BinOp::Sub => l1 >= h2,
@@ -1033,11 +1167,12 @@ impl SsaFn {
                         _ => false,
                     };
                     if safe {
-                        self.proven_ops.insert(inst.id);
+                        newly_proven.push(inst.id);
                     }
                 }
             }
         }
+        self.proven_ops.extend(newly_proven);
     }
 
     // ========================================================================
@@ -1092,16 +1227,26 @@ impl SsaFn {
             }
             // Collect resized vecs inside loop so VecLen is only hoisted when safe
             let mut resized_vecs: BTreeSet<String> = BTreeSet::new();
+            let mut resized_vec_vals: BTreeSet<ValueId> = BTreeSet::new();
             for &lb in &loop_blocks {
                 for inst in &self.blocks[lb].insts {
                     if let SsaOp::MethodCall {
                         receiver_name,
+                        receiver_val,
                         method,
                         ..
                     } = &inst.op
                     {
-                        if matches!(method.as_str(), "push" | "push_unchecked" | "pop") {
-                            resized_vecs.insert(receiver_name.clone());
+                        if matches!(
+                            method.as_str(),
+                            "push" | "push_unchecked" | "pop" | "__set_len"
+                        ) {
+                            if !receiver_name.is_empty() {
+                                resized_vecs.insert(receiver_name.clone());
+                            }
+                            if let Some(rv) = receiver_val {
+                                resized_vec_vals.insert(*rv);
+                            }
                         }
                     }
                 }
@@ -1128,8 +1273,10 @@ impl SsaFn {
                     let old = std::mem::take(&mut self.blocks[lb].insts);
                     for inst in old {
                         let safe_op = match &inst.op {
-                            SsaOp::VecLen { vec_name, .. } => {
-                                !self.is_full_ssa && !resized_vecs.contains(vec_name)
+                            SsaOp::VecLen { vec_name, vec_val } => {
+                                !self.is_full_ssa
+                                    && !resized_vecs.contains(vec_name)
+                                    && !resized_vec_vals.contains(vec_val)
                             }
                             SsaOp::ConstStr(_) if self.is_full_ssa => false,
                             other => other.is_hoistable_pure(),
@@ -1259,7 +1406,7 @@ impl SsaFn {
                         ..
                     } if matches!(
                         method.as_str(),
-                        "push" | "push_unchecked" | "pop" | "reserve"
+                        "push" | "push_unchecked" | "pop" | "reserve" | "__set_len"
                     ) && (receiver_name == &vname || *receiver_val == Some(len_vec_val)) =>
                     {
                         true
@@ -1423,6 +1570,9 @@ impl SsaFn {
         };
 
         let mut to_rewrite: Vec<(BlockId, usize)> = Vec::new();
+        // (push_bb, push_idx, vec_v, iv_val, else_bb, limit_val)
+        let mut to_scalarize: Vec<(BlockId, usize, ValueId, ValueId, BlockId, ValueId)> =
+            Vec::new();
 
         for (li, &(_preheader, header, ref loop_blocks)) in loops.iter().enumerate() {
             // Require single backedge and no nested inner loops inside `loop_blocks`.
@@ -1576,7 +1726,43 @@ impl SsaFn {
                     continue;
                 }
 
-                to_rewrite.push((push_bb, push_idx));
+                // Wave 11 Fill-Loop Scalarization: when `v.push(val)` runs unconditionally on
+                // every iteration `0..limit` with zero other uses of `v` in the loop and a single
+                // normal loop exit `else_bb`, replace `v.push(val)` with direct unchecked store
+                // `v[i] = val` (`VecSet`) and hoist a single `v.__set_len(limit)` to `else_bb`!
+                // This removes per-iteration `v->len` load/add/store so LLVM auto-vectorizes!
+                let single_exit_loop = self.blocks[else_bb].preds == [header]
+                    && loop_blocks.iter().all(|&lb| {
+                        let term_ok = !matches!(
+                            self.blocks[lb].term,
+                            Terminator::Return(_) | Terminator::Unreachable
+                        );
+                        let succs_ok = self.blocks[lb]
+                            .succs
+                            .iter()
+                            .all(|&s| loop_blocks.contains(&s) || (lb == header && s == else_bb));
+                        term_ok && succs_ok
+                    });
+                let zero_other_uses_in_loop = loop_blocks.iter().all(|&lb| {
+                    self.blocks[lb].insts.iter().enumerate().all(|(ii, inst)| {
+                        (lb == push_bb && ii == push_idx) || !inst.op.operands().contains(&vec_v)
+                    })
+                });
+                let zero_uses_before_loop = pre_blocks.iter().all(|&pb| {
+                    let start = if pb == def_bb { def_idx + 1 } else { 0 };
+                    self.blocks[pb].insts[start..]
+                        .iter()
+                        .all(|inst| !inst.op.operands().contains(&vec_v))
+                });
+                if push_bb == then_bb
+                    && single_exit_loop
+                    && zero_other_uses_in_loop
+                    && zero_uses_before_loop
+                {
+                    to_scalarize.push((push_bb, push_idx, vec_v, *lhs, else_bb, limit));
+                } else {
+                    to_rewrite.push((push_bb, push_idx));
+                }
             }
         }
 
@@ -1587,6 +1773,44 @@ impl SsaFn {
                     self.stats.bounds_elided += 1;
                 }
             }
+        }
+
+        let mut set_len_inserts: Vec<(BlockId, ValueId, ValueId, Span)> = Vec::new();
+        for (bb_id, idx, vec_v, iv_val, else_bb, limit_val) in to_scalarize {
+            let (push_val, sp) = match &self.blocks[bb_id].insts[idx].op {
+                SsaOp::MethodCall { method, args, .. } if method == "push" && args.len() == 1 => {
+                    (args[0].1, self.blocks[bb_id].insts[idx].span)
+                }
+                _ => continue,
+            };
+            self.blocks[bb_id].insts[idx].op = SsaOp::VecSet {
+                vec_name: String::new(),
+                vec_val: vec_v,
+                idx: iv_val,
+                val: push_val,
+                unchecked: true,
+            };
+            set_len_inserts.push((else_bb, vec_v, limit_val, sp));
+            self.stats.bounds_elided += 1;
+        }
+        for (else_bb, vec_v, limit_val, sp) in set_len_inserts {
+            let id = self.next_val;
+            self.next_val += 1;
+            self.blocks[else_bb].insts.insert(
+                0,
+                SsaInst {
+                    id,
+                    ty: SsaType::Unit,
+                    op: SsaOp::MethodCall {
+                        receiver_name: String::new(),
+                        receiver_val: Some(vec_v),
+                        method: "__set_len".into(),
+                        args: vec![(ParamMode::Read, limit_val)],
+                        pure: false,
+                    },
+                    span: sp,
+                },
+            );
         }
     }
 

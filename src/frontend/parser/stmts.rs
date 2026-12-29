@@ -302,11 +302,43 @@ impl Parser {
         let start = self.parse_expr()?;
         self.expect(&TokenKind::DotDot, "'..'")?;
         let end = self.parse_expr()?;
+        let reduce = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "reduce") {
+            self.bump();
+            self.expect(&TokenKind::LParen, "'('")?;
+            let op = match self.peek().kind {
+                TokenKind::Plus => {
+                    self.bump();
+                    BinOp::Add
+                }
+                TokenKind::PlusPct => {
+                    self.bump();
+                    BinOp::WrapAdd
+                }
+                TokenKind::Caret => {
+                    self.bump();
+                    BinOp::BitXor
+                }
+                _ => {
+                    return Err(ParseError {
+                        span: self.peek().span,
+                        message: "expected reduction operator '+', '+%', or '^' in `reduce(...)`"
+                            .into(),
+                    });
+                }
+            };
+            self.expect(&TokenKind::Colon, "':'")?;
+            let (acc, _) = self.expect_ident("reduction accumulator variable")?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            Some((acc, op))
+        } else {
+            None
+        };
         let body = self.parse_block()?;
         Ok(Stmt::ParFor {
             var,
             start,
             end,
+            reduce,
             body,
             span,
         })
