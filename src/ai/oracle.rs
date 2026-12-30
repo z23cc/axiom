@@ -603,7 +603,7 @@ pub struct WorkspaceContextPack {
     pub skeleton: String,
 }
 
-fn collect_ax_files(root: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_ax_files(root: &Path, out: &mut Vec<PathBuf>) {
     if root.is_file() {
         if root.extension().and_then(|s| s.to_str()) == Some("ax") {
             out.push(root.to_path_buf());

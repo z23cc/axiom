@@ -22,6 +22,12 @@ pub(crate) fn proves(report: &FullCheckReport, fn_name: &str) -> bool {
     reports.next().is_some_and(proof_complete)
 }
 
+/// The errors of Tier 0, without the warnings.
+pub(crate) fn error_count(report: &FullCheckReport) -> usize {
+    let diagnostics = report.tier0.diagnostics.iter();
+    diagnostics.filter(|d| d.severity == "ERROR").count()
+}
+
 /// Whether nothing blocks this module and at least one function is proven. A function without
 /// obligations is no evidence for or against it.
 pub(crate) fn module_verified(report: &FullCheckReport) -> bool {
@@ -44,10 +50,9 @@ pub(crate) fn check_function(module: &Module, fn_name: &str) -> VerifyStatus {
         .map_or(VerifyStatus::Unchecked, |v| v.status)
 }
 
-/// The functions of `strengthened` that a caller in `module` is not proven to call correctly. Each
-/// of them has a precondition that it did not have in `before`.
+/// The functions of `strengthened`, which have a new precondition in `module`, that a caller is not
+/// proven to call correctly.
 pub(crate) fn unmet_preconditions(
-    before: &Module,
     module: &Module,
     strengthened: &BTreeSet<String>,
 ) -> BTreeSet<String> {
@@ -72,10 +77,7 @@ pub(crate) fn unmet_preconditions(
             let met = called.is_empty()
                 || match item {
                     Item::Fn(f) => check_function(module, &f.name) == VerifyStatus::Proven,
-                    Item::Test(test) => {
-                        let passes = |m| Interpreter::new(m, 42).run_test(test).is_ok();
-                        !passes(before) || passes(module)
-                    }
+                    Item::Test(test) => Interpreter::new(module, 42).run_test(test).is_ok(),
                     _ => false,
                 };
             if !met {
@@ -86,8 +88,8 @@ pub(crate) fn unmet_preconditions(
     unmet
 }
 
-/// The functions of `names` that a contract, a loop invariant, a measure or a refinement type calls.
-/// The conditions there run too, and no proof shows that such a call is allowed.
+/// The functions of `names` that a contract, a loop invariant, a measure, a refinement type or the
+/// message of a `fail` calls. These calls run too, and no proof shows that they are allowed.
 fn in_specification(item: &Item, names: &BTreeSet<String>) -> BTreeSet<String> {
     let (specification, bodies): (String, Vec<&Block>) = match item {
         Item::Fn(f) => (fmt::format_fn_signature(f), vec![&f.body]),
@@ -106,7 +108,7 @@ fn in_specification(item: &Item, names: &BTreeSet<String>) -> BTreeSet<String> {
     let tokens = tokenize(&specification).unwrap_or_default();
     for (at, token) in tokens.iter().enumerate() {
         if at == 0 || !matches!(tokens[at - 1].kind, TokenKind::Fn | TokenKind::Dot) {
-            found.extend(name_in(&token.kind, names));
+            found.extend(names_in(&token.kind, names));
         }
     }
     for body in bodies {
@@ -114,7 +116,14 @@ fn in_specification(item: &Item, names: &BTreeSet<String>) -> BTreeSet<String> {
         // The number of open braces in the clause of a loop, from its keyword to its last brace.
         let mut clause: Option<usize> = None;
         let mut measure = false;
+        let mut message = false;
         for token in &tokens {
+            match token.kind {
+                TokenKind::Fail => message = true,
+                TokenKind::Semi => message = false,
+                _ if message => found.extend(names_in(&token.kind, names)),
+                _ => {}
+            }
             match (&token.kind, &mut clause) {
                 (TokenKind::Invariant, None) => (clause, measure) = (Some(0), false),
                 (TokenKind::Ident(word), None) if word == "decreases" => {
@@ -125,7 +134,7 @@ fn in_specification(item: &Item, names: &BTreeSet<String>) -> BTreeSet<String> {
                 (TokenKind::LBrace, Some(depth)) => *depth += 1,
                 (TokenKind::RBrace, Some(depth)) if *depth <= 1 => clause = None,
                 (TokenKind::RBrace, Some(depth)) => *depth -= 1,
-                (kind, Some(_)) => found.extend(name_in(kind, names)),
+                (kind, Some(_)) => found.extend(names_in(kind, names)),
                 _ => {}
             }
         }
@@ -133,11 +142,14 @@ fn in_specification(item: &Item, names: &BTreeSet<String>) -> BTreeSet<String> {
     found
 }
 
-fn name_in(token: &TokenKind, names: &BTreeSet<String>) -> Option<String> {
-    match token {
-        TokenKind::Ident(name) if names.contains(name) => Some(name.clone()),
-        _ => None,
-    }
+/// The functions of `names` in a token. The text of a format string has expressions.
+pub(crate) fn names_in(token: &TokenKind, names: &BTreeSet<String>) -> Vec<String> {
+    let (TokenKind::Ident(text) | TokenKind::Str(text)) = token else {
+        return Vec::new();
+    };
+    let words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+    let found = words.filter(|word| names.contains(*word));
+    found.map(String::from).collect()
 }
 
 /// The functions of `names` that `body` uses as a value. Nobody can tell what calls them.
@@ -160,18 +172,22 @@ fn function_values(body: &Block, names: &BTreeSet<String>) -> BTreeSet<String> {
 
 /// The functions that have more `requires` clauses in `after` than in `before`.
 pub(crate) fn strengthened(before: &Module, after: &Module) -> BTreeSet<String> {
-    let clauses = |module: &Module, name: &str| {
-        module.items.iter().find_map(|item| match item {
-            Item::Fn(f) if f.name == name => Some(f.requires.len()),
+    let clauses = |module: &Module| -> Vec<(String, usize)> {
+        let functions = module.items.iter().filter_map(|item| match item {
+            Item::Fn(f) => Some((f.name.clone(), f.requires.len())),
             _ => None,
-        })
+        });
+        functions.collect()
     };
-    let functions = after.items.iter().filter_map(|item| match item {
-        Item::Fn(f) => Some(f),
-        _ => None,
-    });
-    functions
-        .filter(|f| clauses(before, &f.name).is_some_and(|n| n < f.requires.len()))
-        .map(|f| f.name.clone())
-        .collect()
+    // A file with an error can have two functions with one name. A tool keeps their order.
+    let mut old = clauses(before);
+    let mut stronger = BTreeSet::new();
+    for (name, now) in clauses(after) {
+        if let Some(at) = old.iter().position(|(n, _)| *n == name) {
+            if old.remove(at).1 < now {
+                stronger.insert(name);
+            }
+        }
+    }
+    stronger
 }

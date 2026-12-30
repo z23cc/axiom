@@ -23,7 +23,7 @@ use std::process;
 
 /// Give the file at `path` the text that a tool made from `old`.
 fn write_source(path: &Path, old: &str, new: &str) {
-    if let Err(e) = write_sources(None, &[SourceChange { path, old, new }]) {
+    if let Err(e) = write_sources(None, &[SourceChange { path, old, new }], &[]) {
         eprintln!("{e}");
         process::exit(1);
     }

@@ -1,5 +1,5 @@
 use crate::acp::{self, FullCheckReport};
-use crate::ai::evidence;
+use crate::ai::evidence::{self, proof_complete};
 use crate::ast::*;
 use crate::check::Diagnostic;
 use crate::fmt;
@@ -49,11 +49,15 @@ pub fn auto_fix_source(src: &str) -> Result<AutoFixReport, String> {
         let (best, refused) = repair_rounds(&src, &settled)?;
         let fixed = parse_module(&best.src).map_err(|e| e.message)?;
         let stronger = evidence::strengthened(&original, &fixed);
-        let unmet = evidence::unmet_preconditions(&original, &fixed, &stronger);
+        let unmet = evidence::unmet_preconditions(&fixed, &stronger);
         if unmet.is_empty() {
             break (best, refused);
         }
+        let known = settled.len();
         settled.extend(unmet);
+        if settled.len() == known {
+            return Err("two functions with one name get different preconditions".into());
+        }
     };
     let final_check = best.report;
     let fully_clean = !final_check.tier0.has_errors() && final_check.tier0.holes.is_empty();
@@ -77,11 +81,59 @@ struct Repaired {
 impl Repaired {
     /// What is still wrong, the worst first.
     fn defects(&self) -> [usize; 3] {
-        let errors = self.report.tier0.diagnostics.iter();
-        let errors = errors.filter(|d| d.severity == "ERROR").count();
+        let errors = evidence::error_count(&self.report);
         let blocked = self.report.tier1.iter();
         let blocked = blocked.filter(|v| v.status.blocks_codegen()).count();
         [errors, self.report.tier0.holes.len(), blocked]
+    }
+
+    /// The functions with a complete proof, and the obligations of these proofs.
+    fn proofs(&self) -> (usize, usize) {
+        let complete = self.report.tier1.iter().filter(|v| proof_complete(v));
+        let obligations = complete.clone().map(|v| v.obligations_proven).sum();
+        (complete.count(), obligations)
+    }
+
+    /// Undo the change of every function that is as good without it. A round only sees that the
+    /// program got better, not which function did it.
+    fn drop_idle_changes(&mut self, src: &str) -> Result<(), String> {
+        let original = parse_module(src).map_err(|e| e.message)?;
+        let mut at = 0;
+        while let Some(old) = original.items.get(at) {
+            let mut trial = parse_module(&self.src).map_err(|e| e.message)?;
+            at += 1;
+            if fmt::same_meaning(&trial.items[at - 1], old) {
+                continue;
+            }
+            trial.items[at - 1] = old.clone();
+            let Ok(text) = rewrite(src, &trial) else {
+                continue;
+            };
+            let mut without = Repaired {
+                report: acp::analyze_source(&text)?,
+                src: text,
+                fixes: Vec::new(),
+            };
+            if without.defects() > self.defects() || without.proofs() < self.proofs() {
+                continue;
+            }
+            let names: Vec<String> = match old {
+                Item::Fn(f) => vec![format!("fn {}`", f.name)],
+                Item::Impl(im) => {
+                    let methods = im.methods.iter();
+                    methods.map(|f| format!("fn {}`", f.name)).collect()
+                }
+                _ => Vec::new(),
+            };
+            without.fixes = std::mem::take(&mut self.fixes);
+            without
+                .fixes
+                .retain(|fix| !names.iter().any(|name| fix.contains(name)));
+            *self = without;
+            // Another change can have been necessary only because of this one.
+            at = 0;
+        }
+        Ok(())
     }
 }
 
@@ -110,6 +162,7 @@ fn repair_rounds(src: &str, settled: &BTreeSet<String>) -> Result<(Repaired, Vec
             best = reached;
         }
     }
+    best.drop_idle_changes(src)?;
     Ok((best, refused))
 }
 
@@ -1165,9 +1218,6 @@ fn synthesize_overflow_guard(
                 Some(ts) => {
                     let src = format!("{ts}.Rejected {{ reason: \"auto_overflow_guard\" }}");
                     Some((parse_expr_str(&src).ok()?, format!("{ts}.Rejected ...")))
-                }
-                None if f.ret_ty == TypeExpr::Bool => {
-                    Some((Expr::BoolLit(false, Span::default()), "false".into()))
                 }
                 None => None,
             };

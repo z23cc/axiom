@@ -730,7 +730,7 @@ fn infer_while_invariants(
             _ => Vec::new(),
         };
         for c_str in cand_invs {
-            let Ok(c_expr) = parse_expr_str(&c_str) else {
+            let Some(c_expr) = clause(m_base, fn_idx, &c_str) else {
                 continue;
             };
             if let Stmt::While { invariants, .. } = &mut blk.stmts[stmt_idx] {
@@ -914,7 +914,9 @@ fn in_own_module(mut e: Expr, prefix: &str) -> Expr {
                 arg.expr = in_own_module(arg.expr.clone(), prefix);
             }
         }
-        Expr::Unary { expr, .. } => **expr = in_own_module((**expr).clone(), prefix),
+        Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
+            **expr = in_own_module((**expr).clone(), prefix);
+        }
         Expr::Binary { lhs, rhs, .. } => {
             **lhs = in_own_module((**lhs).clone(), prefix);
             **rhs = in_own_module((**rhs).clone(), prefix);
@@ -924,16 +926,23 @@ fn in_own_module(mut e: Expr, prefix: &str) -> Expr {
     e
 }
 
-/// Whether the file of `f` can write `clause`: it consists of values, operators, methods and calls
-/// of functions of the same module.
+/// Whether the file of `f` can write `clause`: it consists of values, operators, methods of values
+/// and calls of functions of the same module.
 fn is_writable(clause: &Expr, f: &FnDef, m: &Module) -> bool {
     let args = |args: &[CallArg]| args.iter().all(|a| is_writable(&a.expr, f, m));
+    // The merged module puts the name of the module in front of a name that two modules have.
+    let merged = |name: &str| {
+        let modules = m.items.iter().filter_map(|it| match it {
+            Item::Fn(g) => g.origin_module.as_deref(),
+            _ => None,
+        });
+        let mut parts = modules.filter_map(|module| name.strip_prefix(module));
+        parts.any(|rest| rest.starts_with("__"))
+    };
     match clause {
-        Expr::IntLit(..)
-        | Expr::FloatLit(..)
-        | Expr::BoolLit(..)
-        | Expr::StrLit(..)
-        | Expr::Var(..) => true,
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..) | Expr::StrLit(..) => true,
+        Expr::Var(name, _) => !merged(name),
+        Expr::MethodCall { receiver, .. } if merged(receiver) => false,
         Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => is_writable(expr, f, m),
         Expr::Binary { lhs, rhs, .. } => is_writable(lhs, f, m) && is_writable(rhs, f, m),
         Expr::MethodCall { args: list, .. } => args(list),
@@ -958,7 +967,8 @@ pub fn write_workspace_infer_specs(rep: &WorkspaceInferSpecsReport) -> Result<Ve
             new,
         })
         .collect();
-    let written = write_sources(Some(&rep.root), &changes)?;
+    let checked: Vec<&Path> = rep.files.iter().map(Path::new).collect();
+    let written = write_sources(Some(&rep.root), &changes, &checked)?;
     Ok(written.iter().map(|p| p.display().to_string()).collect())
 }
 
@@ -991,12 +1001,16 @@ pub(crate) fn infer_module(
     let (inferred, topo_order) = loop {
         let found = infer_clauses(m, own, &settled);
         let stronger = evidence::strengthened(&original, m);
-        let unmet = evidence::unmet_preconditions(&original, m, &stronger);
+        let unmet = evidence::unmet_preconditions(m, &stronger);
         if unmet.is_empty() {
             break found;
         }
-        settled.extend(unmet);
         m.clone_from(&original);
+        let known = settled.len();
+        settled.extend(unmet);
+        if settled.len() == known {
+            break Default::default();
+        }
     };
 
     let after_verifs = verify_module(m);

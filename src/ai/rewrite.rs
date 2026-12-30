@@ -2,6 +2,8 @@
 //! edits the text of the user at the places that differ, and `write_sources` puts it on the disk.
 //! Both refuse a text that is not the wanted program or that has lost a comment.
 
+use crate::ai::evidence;
+use crate::ai::oracle::collect_ax_files;
 use crate::ast::*;
 use crate::fmt;
 use crate::lexer::{tokenize, Token, TokenKind};
@@ -45,7 +47,8 @@ fn parse(src: &str) -> Result<Module, String> {
     })
 }
 
-fn keeps_comments(old: &str, new: &str) -> Result<(), String> {
+/// An error if a comment of `old` is not in `new`.
+pub(crate) fn keeps_comments(old: &str, new: &str) -> Result<(), String> {
     let comments = |src| fmt::comments(src).map_err(|e| e.message);
     let new = comments(new)?;
     let mut rest = new.iter();
@@ -700,12 +703,17 @@ pub struct SourceChange<'a> {
 }
 
 /// Replace the text of every file in `changes`, or of none of them. With a `root`, every file must
-/// be in this folder after all symbolic links. Returns the files that have a new text.
+/// be in this folder after all symbolic links. `checked` are the other files whose calls the tool
+/// has checked, since a new precondition binds every caller. Returns the files that have a new text.
 pub fn write_sources(
     root: Option<&Path>,
     changes: &[SourceChange<'_>],
+    checked: &[&Path],
 ) -> Result<Vec<PathBuf>, String> {
-    let mut staged = Vec::new();
+    let mut staged: Vec<(&Path, &str, Staged)> = Vec::new();
+    let known = changes.iter().map(|c| c.path);
+    let known = known.chain(checked.iter().copied());
+    let known: Vec<PathBuf> = known.filter_map(|p| p.canonicalize().ok()).collect();
     for SourceChange { path, old, new } in changes {
         if old == new {
             continue;
@@ -718,13 +726,18 @@ pub fn write_sources(
                 return Err(refuse(format!("it is not in '{}'", root.display())));
             }
         }
-        staged.push((*path, *old, Staged::source(path, old, new).map_err(refuse)?));
+        let stage = Staged::source(path, old, new).map_err(refuse)?;
+        if staged.iter().any(|(_, _, s)| s.target == stage.target) {
+            return Err(refuse("there are two changes for this file".into()));
+        }
+        unchecked_callers(root, &stage.target, old, new, &known).map_err(refuse)?;
+        staged.push((path, old, stage));
     }
     let mut written: Vec<(&Path, &str)> = Vec::new();
     for (path, old, staged) in staged {
         if let Err(e) = staged.commit() {
             let mut message = format!("'{}' is not changed: {e}", path.display());
-            for (path, old) in written {
+            for (path, old) in written.into_iter().rev() {
                 let undone = Staged::new(path, old).and_then(Staged::commit);
                 if let Err(e) = undone {
                     message += &format!("; '{}' keeps its new text: {e}", path.display());
@@ -735,6 +748,70 @@ pub fn write_sources(
         written.push((path, old));
     }
     Ok(written.into_iter().map(|(p, _)| p.to_path_buf()).collect())
+}
+
+/// An error if a function of the file `path` gets a precondition, and a file that is not `known`
+/// imports this file and uses the function.
+fn unchecked_callers(
+    root: Option<&Path>,
+    path: &Path,
+    old: &str,
+    new: &str,
+    known: &[PathBuf],
+) -> Result<(), String> {
+    let module = parse(new)?;
+    let stronger = evidence::strengthened(&parse(old)?, &module);
+    let Some(folder) = path.parent().filter(|_| !stronger.is_empty()) else {
+        return Ok(());
+    };
+    let project = folder.ancestors().find(|p| p.join("axiom.toml").is_file());
+    let root = root.and_then(|root| root.canonicalize().ok());
+    let mut files = Vec::new();
+    match root
+        .as_deref()
+        .into_iter()
+        .chain(project)
+        .min_by_key(|p| p.components().count())
+    {
+        Some(all) => collect_ax_files(all, &mut files),
+        None => {
+            let entries = std::fs::read_dir(folder).map_err(|e| e.to_string())?;
+            files.extend(entries.flatten().map(|entry| entry.path()));
+            files.retain(|file| file.extension().is_some_and(|e| e == "ax"));
+        }
+    }
+    // An import names the file, or the folder of a `mod.ax`.
+    let names = [path.file_stem(), folder.file_name()];
+    let names = names.into_iter().flatten().filter_map(|n| n.to_str());
+    let names: Vec<&str> = names.chain([module.name.as_str()]).collect();
+    for file in files {
+        if file.canonicalize().is_ok_and(|file| known.contains(&file)) {
+            continue;
+        }
+        let Ok(Ok(tokens)) = std::fs::read_to_string(&file).map(|text| tokenize(&text)) else {
+            continue;
+        };
+        let mut import = false;
+        let imports = tokens.iter().any(|token| {
+            match &token.kind {
+                TokenKind::Import => import = true,
+                TokenKind::Ident(name) if import => return names.contains(&name.as_str()),
+                TokenKind::ColonColon => {}
+                _ => import = false,
+            }
+            false
+        });
+        let used = tokens
+            .iter()
+            .find_map(|token| evidence::names_in(&token.kind, &stronger).pop());
+        if let Some(name) = used.filter(|_| imports) {
+            return Err(format!(
+                "`{name}` would get a precondition, and nobody has checked the calls in '{}'",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `path` is in the folder `root` after all symbolic links.
@@ -770,6 +847,7 @@ impl Staged {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let target = match path.canonicalize() {
             Ok(target) => target,
+            Err(_) if path.is_symlink() => return Err("the link leads to no file".into()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
             Err(e) => return Err(e.to_string()),
         };

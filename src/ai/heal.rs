@@ -56,7 +56,7 @@ pub struct HealReport {
     pub auto_arena_fns: usize,
     /// Nothing that held before is lost. Only then are files written.
     pub no_regression: bool,
-    /// The healed program passes `check`, and nothing is lost.
+    /// The healed program passes `check` with at least one proof, and nothing is lost.
     pub audit_gate_passed: bool,
     pub healed_source: Option<String>,
     pub actions: Vec<HealAction>,
@@ -69,6 +69,8 @@ struct Health {
     blocked: BTreeSet<String>,
     /// Whether the program has no error, no hole and no failed proof.
     sound: bool,
+    /// Whether it is sound, and at least one function has a complete proof.
+    verified: bool,
     memory: Option<MemProfileReport>,
 }
 
@@ -80,10 +82,11 @@ impl Health {
             reports.map(|v| v.fn_name.clone()).collect()
         };
         Health {
-            errors: report.tier0.diagnostics.len(),
+            errors: evidence::error_count(&report),
             proven: named(|v| v.status == VerifyStatus::Proven),
             blocked: named(|v| v.status.blocks_codegen()),
             sound: report.allows_codegen() && report.tier0.holes.is_empty(),
+            verified: evidence::module_verified(&report),
             memory: profile_memory_module(m, false).ok(),
         }
     }
@@ -99,7 +102,7 @@ impl Health {
         self.errors <= before.errors
             && before.proven.is_subset(&self.proven)
             && blocked
-            && evidence::unmet_preconditions(old, new, &evidence::strengthened(old, new)).is_empty()
+            && evidence::unmet_preconditions(new, &evidence::strengthened(old, new)).is_empty()
             && (!check_mem || self.hints().len() <= before.hints().len())
     }
 }
@@ -120,7 +123,7 @@ fn spec_actions(inferred: &[InferredClause]) -> impl Iterator<Item = HealAction>
         let basis = if c.z3_proven {
             "Z3 proven"
         } else {
-            "assumed, every caller meets it"
+            "assumed, every caller in these files meets it"
         };
         HealAction {
             stage: "infer-specs".into(),
@@ -222,7 +225,7 @@ impl HealReport {
             auto_soa_dead_cols: memory.map_or(0, |m| m.soa_dead_cols_eliminated),
             auto_arena_fns: memory.map_or(0, |m| m.auto_arenas_promoted),
             no_regression,
-            audit_gate_passed: no_regression && after.sound,
+            audit_gate_passed: no_regression && after.verified,
             healed_source: None,
             actions,
         }
@@ -248,7 +251,7 @@ pub fn heal_workspace(
         if let Some(new) = healed {
             if write_disk && rep.no_regression {
                 let old = &orig;
-                write_sources(None, &[SourceChange { path, old, new }])?;
+                write_sources(None, &[SourceChange { path, old, new }], &[])?;
                 rep.written_files.push(pstr.clone());
             }
             rep.updated_files.insert(pstr, new.to_string());
@@ -307,7 +310,8 @@ pub fn heal_workspace(
         .collect();
     let mut written = Vec::new();
     if write_disk && no_regression {
-        written = write_sources(Some(&ws.root_dir), &changes)?;
+        let checked: Vec<&Path> = ws.files.values().map(|(p, _, _)| p.as_path()).collect();
+        written = write_sources(Some(&ws.root_dir), &changes, &checked)?;
     }
 
     let mut report = HealReport::new(&before, &after, no_regression, actions, &final_merged);
@@ -401,7 +405,7 @@ pub fn render_heal_human(rep: &HealReport) -> String {
         if rep.audit_gate_passed {
             "✓ PASSED"
         } else if rep.no_regression {
-            "✗ FAILED: nothing is lost, but the program does not pass `check`"
+            "✗ FAILED: nothing is lost, but the program does not pass `check` or has no proof"
         } else {
             "✗ BLOCKED: the changes would lose something, so no file is written"
         }
