@@ -298,3 +298,24 @@ fn a_missing_text_entry_is_the_empty_text() {
         }
     }
 }
+
+#[test]
+fn a_buffer_snapshot_survives_intervening_mutation_and_aliased_self_append() {
+    let source = r#"module alias_borrow
+        fn grow(mut sb: StrBuf) -> u64 { sb.push_str("xy"); sb.len() }
+        fn main() -> u64 {
+            let mut sb = StrBuf.new();
+            sb.push_str("ab");
+            let formatted = f"<{sb.as_str()}{grow(mut sb)}>";
+            if formatted != "<ab4>" { return 1; }
+            if sb.as_str() != "abxy" { return 2; }
+
+            let mut big = StrBuf.with_capacity(128);
+            big.push_str("ab");
+            let mut alias = big;
+            alias.push_str(big.as_str());
+            if big.as_str() != "abab" { return 3; }
+            42
+        }"#;
+    runs(source, ALL, "42");
+}

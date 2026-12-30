@@ -782,7 +782,11 @@ impl Arm64Emitter {
                     self.emit(0xcb0b_018d); // SUB X13, X12, X11 (avail)
                     self.emit(0xf100_81bf); // CMP X13, #32
                     let j_slow1 = self.emit(0);
-                    self.emit(0xf940_012c); // LDR X12, [X9, #0] (data)
+                    self.emit(0xf940_012e); // LDR X14, [X9, #0] (data)
+                    self.emit(0xcb0e_014f); // SUB X15, X10, X14 (s - data)
+                    self.emit(0xeb0c_01ff); // CMP X15, X12 ((uintptr_t)(s - data) < cap ?)
+                    let j_slow2 = self.emit(0);
+                    self.emit(enc_mov_reg(12, 14)); // X12 = data
                     self.emit(0x8b0b_018d); // ADD X13, X12, X11 (dst = data + len)
                     self.emit(enc_mov_reg(14, 10)); // X14 = src
                     self.emit(0xd280_03ef); // MOVZ X15, #31
@@ -810,6 +814,7 @@ impl Arm64Emitter {
                     self.words[j_null1] = enc_cbz(9, j_null1, done);
                     self.words[j_null2] = enc_cbz(10, j_null2, done);
                     self.words[j_slow1] = enc_b_cond(j_slow1, slow, COND_LO);
+                    self.words[j_slow2] = enc_b_cond(j_slow2, slow, COND_LO);
                     let fit_off = ((fit_pos as isize - j_fit as isize) as i32 as u32) & 0x7ffff;
                     self.words[j_fit] = 0x3400_0000 | (fit_off << 5); // CBZ W0, .fit
                     self.words[j_after_slow] = enc_b(j_after_slow, done);
