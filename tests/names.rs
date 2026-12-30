@@ -476,6 +476,68 @@ fn aliases_remain_local_to_importers_of_shared_modules() {
 }
 
 #[test]
+fn a_table_of_the_entry_does_not_take_a_built_in_name_from_an_import() {
+    let lib = "module lib
+        pub fn half(n: u64) -> Result<u64, str> {
+            if n % 2 == 0 { Result<u64, str>.Ok { value: n / 2 } } else { Result<u64, str>.Err { error: \"odd\" } }
+        }
+        pub fn code(n: u64) -> u64 {
+            match half(n) { Result<u64, str>.Ok(o) => o.value, Result<u64, str>.Err(e) => 9 }
+        }
+        pub fn now() -> u64 uses { Clock } { Time.now_ms() }";
+    for table in ["Result", "Time", "Clock", "Json"] {
+        let main = format!(
+            "module main
+             import lib;
+             import std_json_value;
+             durable table {table} {{ score: u64 }}
+             fn main() -> u64 uses {{ {table}, Clock }} {{
+                 let k = {table}.insert(7);
+                 if lib::now() == 0 {{ return 0; }}
+                 {table}[k].score * 100 + lib::code(8) * 10 + lib::code(3)
+             }}"
+        );
+        engines::runs_in(&main, &[("lib.ax", lib)], ENGINES, "749");
+    }
+}
+
+#[test]
+fn two_variables_of_an_import_that_are_renamed_get_two_names() {
+    let main = "module main
+        import lib;
+        table data { n: u64 }
+        table data__local { n: u64 }
+        fn main() -> u64 { lib::f(1, 2) * 10000 + lib::g(2, 1) * 100 + lib::h(1) }";
+    let lib = "module lib
+        pub fn f(data: u64, data__local: u64) -> u64 { data * 10 + data__local }
+        pub fn g(data__local: u64, data: u64) -> u64 { data * 10 + data__local }
+        pub fn h(data: u64) -> u64 { let add = |data| data + 1; let data__local = add(1); data * 10 + data__local }";
+    engines::runs_in(main, &[("lib.ax", lib)], ENGINES, "121212");
+    let one = main.replace("table data__local { n: u64 }", "");
+    engines::runs_in(&one, &[("lib.ax", lib)], ENGINES, "121212");
+}
+
+#[test]
+fn an_import_cannot_use_a_table_of_the_entry_that_it_does_not_define() {
+    let lib = "module lib\npub fn f() -> u64 uses { T } { let k = T.insert(9); T.sum(n) }";
+    for tables in [&["T"][..], &["T", "lib__T"], &["T", "lib__T", "lib__T_"]] {
+        let definitions: Vec<_> = tables
+            .iter()
+            .map(|table| format!("durable table {table} {{ n: u64 }}"))
+            .collect();
+        let main = format!(
+            "module main\nimport lib;\n{}\nfn main() -> u64 uses {{ {} }} {{ lib::f() }}",
+            definitions.join("\n"),
+            tables.join(", ")
+        );
+        for args in ENGINES {
+            let (out, err) = workspace(&main, &[("lib.ax", lib)], args, 2);
+            assert!((out + &err).contains("[UNKNOWN_RECEIVER] 2:"), "{main}");
+        }
+    }
+}
+
+#[test]
 fn a_new_package_allows_the_console_and_passes_its_check() {
     let root = std::env::temp_dir().join(format!("axiom-init-{}", std::process::id()));
     let axiom = |command: &str| {

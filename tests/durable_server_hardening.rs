@@ -1919,6 +1919,46 @@ mod sqlite {
     }
 
     #[test]
+    fn a_refusal_names_every_old_table_that_its_choices_leave_without_an_owner() {
+        let old = [sum_table("T", 11), sum_table("b__T", 500)].concat();
+        let rename = |from: &str, to: &str| format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\"");
+        // The command that the user runs, and the tables with the rows of `T` and `b__T` at the end.
+        let choices = [
+            (rename("T", "c__T"), ["c__T", "a__b__T"]),
+            (rename("b__T", "a__b__T"), ["c__T", "a__b__T"]),
+            (rename("T", "a__b__T"), ["a__b__T", "b__T"]),
+            ("CREATE TABLE".to_owned(), ["T", "b__T"]),
+        ];
+        for [first, second] in [["c__T", "a__b__T"], ["a__b__T", "c__T"]] {
+            let main = format!(
+                "module main
+                 durable table {first} {{ n: u64 }}
+                 durable table {second} {{ n: u64 }}
+                 fn main() -> u64 uses {{ {first}, {second} }} {{ {first}.len() + {second}.len() }}"
+            );
+            let files = [("main.ax", &main[..])];
+            for (choice, [t, b_t]) in &choices {
+                let db = Database::new();
+                db.open().exec(&format!("{RECORD}{old}")).unwrap();
+                let error = db.refusal(&files);
+                let offers = commands(&error);
+                assert_eq!(offers.len(), 4, "{error}");
+                for (offer, _) in &choices {
+                    let count = offers.iter().filter(|c| c.contains(offer)).count();
+                    assert_eq!(count, 1, "{offer}: {error}");
+                }
+                let command = offers.iter().find(|c| c.contains(choice)).unwrap();
+                db.open().exec(command).unwrap();
+                while let Err(error) = db.run(&files) {
+                    db.open().exec(commands(&error)[0]).unwrap();
+                }
+                db.check(&format!("(SELECT group_concat(n) = '11' FROM {t})"));
+                db.check(&format!("(SELECT group_concat(n) = '500' FROM {b_t})"));
+            }
+        }
+    }
+
+    #[test]
     fn a_key_follows_its_table_to_the_new_name() {
         let refused = |db: &Database, main: &str, files: &[(&str, &str)], old: &str, new: &str| {
             let files = [files, &[("main.ax", main)]].concat();
