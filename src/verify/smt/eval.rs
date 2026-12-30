@@ -3,6 +3,10 @@
 use super::*;
 use crate::verify::expr_ty::{tracked_map_val_ty, view_receiver};
 
+fn u64_domain(term: &str) -> String {
+    format!("(and (>= {term} 0) (<= {term} {U64_MAX_STR}))")
+}
+
 pub(super) struct SmtBuilder<'a> {
     pub(super) structs: &'a BTreeMap<String, StructDef>,
     pub(super) tables: &'a BTreeMap<String, TableDef>,
@@ -301,10 +305,7 @@ impl<'a> SmtBuilder<'a> {
         match ty {
             TypeExpr::U64 | TypeExpr::Key(_) => {
                 self.symbols.declare(prefix, "Int");
-                assumptions.push(format!(
-                    "(and (>= {} 0) (<= {} {}))",
-                    prefix, prefix, U64_MAX_STR
-                ));
+                assumptions.push(u64_domain(prefix));
                 inspect.push((human_prefix.to_string(), prefix.to_string()));
                 SymVal::Int(prefix.to_string(), ty.clone())
             }
@@ -1488,6 +1489,15 @@ impl<'a> SmtBuilder<'a> {
                         } else {
                             SymVal::Int(res, num_ty)
                         })
+                    }
+                    // SMT integers in specifications can exceed the machine range.
+                    // Elide a modulo operation only with an explicit range assumption.
+                    BinOp::WrapAdd | BinOp::WrapSub
+                        if rs == "0"
+                            && num_ty == TypeExpr::U64
+                            && state.assumptions.contains(&u64_domain(&ls)) =>
+                    {
+                        Some(SymVal::Int(ls, num_ty))
                     }
                     BinOp::WrapAdd => Some(SymVal::wrapped(num_ty, &format!("(+ {ls} {rs})"))),
                     BinOp::WrapSub => Some(SymVal::wrapped(num_ty, &format!("(- {ls} {rs})"))),

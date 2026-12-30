@@ -33,3 +33,17 @@ A vacuous contract, a surviving or inconclusive mutation, a truncated
 run, or no applicable mutations prevents L4. The command requires a
 complete proof for each math function and L4 for both extrema. It never
 assigns L5 from Z3 status or test results.
+
+## Independent checks of the extrema
+
+With cvc5 and Carcara on PATH, choose a new directory and run
+
+```sh
+python3 -B bench/stdlib/evidence.py --alethe math-evidence > math.json
+```
+
+This also exports and replays `min` and `max`. Each reaches L5 only after
+the L4 checks pass, the manifest matches the local source and the checker
+confirms the same function, property, obligation count and manifest digest.
+Missing tools or a discrepancy stop the command. Keep the returned digests
+with your release metadata. See [the replay instructions and trusted rules](../../docs/certificates.md#checking-arithmetic-rewrites).

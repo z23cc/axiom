@@ -4,9 +4,10 @@ use crate::sha256::sha256_hex;
 use crate::smt::{proof, VerifyStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, io::Write, path::Path, process::Command};
 
 const FORMAT: &str = "axiom-alethe-1";
+const LINEAR_RULES: &str = include_str!("linear.rare");
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +20,8 @@ struct Manifest {
     sources: BTreeMap<String, String>,
     cvc5: String,
     carcara: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rules_sha256: Option<String>,
     obligations: Vec<Evidence>,
 }
 
@@ -62,13 +65,25 @@ fn require_valid(reply: &str) -> Result<(), String> {
     }
 }
 
-fn check_files(dir: &Path, id: usize) -> Result<(), String> {
+fn check_files(dir: &Path, id: usize, rules: Option<&str>) -> Result<(), String> {
+    let mut cmd = Command::new("carcara");
+    cmd.current_dir(dir)
+        .args(["check", &format!("{id}.alethe"), &format!("{id}.smt2")]);
+    if let Some(digest) = rules {
+        if digest != sha256_hex(LINEAR_RULES.as_bytes()) {
+            return Err("unsupported rewrite rule digest".into());
+        }
+        // Rules are part of the checker configuration. Never read them from the bundle.
+        const _: () = assert!(LINEAR_RULES.len() < 4096);
+        let (input, mut writer) = std::io::pipe().map_err(|e| e.to_string())?;
+        writer
+            .write_all(LINEAR_RULES.as_bytes())
+            .map_err(|e| e.to_string())?;
+        drop(writer);
+        cmd.args(["--rare-file", "/dev/stdin"]).stdin(input);
+    }
     // Carcara can exit successfully for a proof containing holes.
-    let reply = execute(Command::new("carcara").current_dir(dir).args([
-        "check",
-        &format!("{id}.alethe"),
-        &format!("{id}.smt2"),
-    ]))?;
+    let reply = execute(&mut cmd)?;
     require_valid(&reply).map_err(|e| format!("obligation {id}: {e}"))
 }
 
@@ -78,13 +93,17 @@ fn write_bundle(
     queries: Vec<proof::Query>,
 ) -> Result<String, String> {
     fs::create_dir(dir).map_err(|e| format!("expected a new evidence directory: {e}"))?;
-    for (id, query) in queries.into_iter().enumerate() {
+    // Keep every input available for diagnosis if a checker stops at an earlier clause.
+    for (id, query) in queries.iter().enumerate() {
         let problem = dir.join(format!("{id}.smt2"));
         fs::write(&problem, &query.problem).map_err(|e| e.to_string())?;
+    }
+    for (id, query) in queries.into_iter().enumerate() {
         let out = execute(Command::new("cvc5").current_dir(dir).args([
             "--produce-proofs",
             "--dump-proofs",
             "--proof-format-mode=alethe",
+            "--proof-granularity=dsl-rewrite",
             "--tlimit=5000",
             &format!("{id}.smt2"),
         ]))?;
@@ -93,7 +112,7 @@ fn write_bundle(
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| format!("obligation {id}: cvc5 did not supply an unsat proof"))?;
         fs::write(dir.join(format!("{id}.alethe")), bytes).map_err(|e| e.to_string())?;
-        check_files(dir, id)?;
+        check_files(dir, id, manifest.rules_sha256.as_deref())?;
         manifest.obligations.push(Evidence {
             clause: query.clause,
             problem_sha256: sha256_hex(query.problem.as_bytes()),
@@ -121,7 +140,7 @@ fn replay(dir: &Path, digest: &str) -> Result<Value, String> {
                 return Err(format!("digest mismatch for {id}.{ext}"));
             }
         }
-        check_files(dir, id)?;
+        check_files(dir, id, m.rules_sha256.as_deref())?;
     }
     Ok(
         json!({"status":"VALID", "function":m.function, "property":m.property,
@@ -200,6 +219,7 @@ pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, Stri
                 .collect(),
             cvc5: version("cvc5")?,
             carcara: version("carcara")?,
+            rules_sha256: Some(sha256_hex(LINEAR_RULES.as_bytes())),
             obligations: vec![],
         };
         let digest = write_bundle(Path::new(dir), manifest, queries)?;
@@ -212,6 +232,48 @@ pub(super) fn run(cmd: &str, path: &Path, args: &[String]) -> Result<Value, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linear_rules_are_unconditional_integer_or_boolean_identities() {
+        let mut lines = LINEAR_RULES.lines();
+        let mut seen = 0;
+        while let Some(declaration) = lines.next() {
+            let (name, params) = declaration
+                .strip_prefix("(declare-rare-rule ")
+                .unwrap()
+                .split_once(' ')
+                .unwrap();
+            let variables = match params {
+                "((x Int) (y Int))" => "(x y)",
+                "((p Bool))" => "(p)",
+                "((p Bool) (x Int))" => "(p x)",
+                "((x Int))" => "(x)",
+                "((p Bool) (x Int) (y Int))" => "(p x y)",
+                _ => panic!("unrecognized sorts for {name}"),
+            };
+            let conclusion = lines
+                .next()
+                .unwrap()
+                .strip_prefix(&format!("  :args {variables} :conclusion "))
+                .unwrap()
+                .strip_suffix(')')
+                .unwrap();
+            let query = format!("(set-logic QF_LIA)\n(declare-const x Int)\n(declare-const y Int)\n(declare-const p Bool)\n(assert (not {conclusion}))\n(check-sat)\n");
+            assert_eq!(
+                crate::z3_pool::query_z3(&query, None).unwrap().status,
+                "unsat",
+                "{name}"
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 11);
+    }
+
+    #[test]
+    fn replay_never_loads_rules_supplied_by_the_bundle() {
+        let err = check_files(Path::new("."), 0, Some("unknown")).unwrap_err();
+        assert_eq!(err, "unsupported rewrite rule digest");
+    }
+
     #[test]
     fn only_a_complete_checker_verdict_is_accepted() {
         assert!(require_valid("valid\n").is_ok());

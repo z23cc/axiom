@@ -134,3 +134,106 @@ fn external_proof_round_trip_and_tamper_rejection() {
     assert!(String::from_utf8_lossy(&tampered.stdout).contains("digest mismatch"));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn bool_match_scalar_prove_accepts_both_orders_and_rejects_false_claims() {
+    let (out, _) = support::cli(
+        include_str!("../examples/pure_core.ax"),
+        &["prove", "--fn", "remaining", "--json"],
+        0,
+    );
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["status"], "PROVEN");
+    assert_eq!(report["obligations"], 4);
+
+    let src = "module m fn f(b: bool) -> bool ensures |r| { r == b } {
+        match b { false => false, true => true }
+    }";
+    assert_eq!(prove(src, &[], 0)["status"], "PROVEN");
+    let wrong = src.replace("true => true", "true => false");
+    for flags in [&[][..], &["--alethe", "bundle"]] {
+        let fail = prove(&wrong, flags, 2);
+        assert!(
+            fail["error"]
+                .as_str()
+                .unwrap()
+                .contains("postcondition_violated"),
+            "{fail}"
+        );
+    }
+}
+
+#[test]
+fn bool_match_prove_rejects_ill_typed_and_unsupported_targets() {
+    for (body, expected) in [
+        ("match b { true => 1, false => b }", "TYPE_MISMATCH"),
+        ("match b { true => 1 }", "MATCH_NON_EXHAUSTIVE"),
+        ("match b { true => 1, _ => 0 }", "unsupported proof target"),
+        (
+            "match b { true if x > 0 => 1, false => 0 }",
+            "unsupported proof target",
+        ),
+        (
+            "match b { true if b => 1, true => 0, false => 0 }",
+            "unsupported proof target",
+        ),
+        ("match x { 0 => 1, _ => 0 }", "unsupported proof target"),
+        (
+            "match id(b) { true => 1, false => 0 }",
+            "unsupported proof target",
+        ),
+        (
+            "match b { true => 1, false => value(x) }",
+            "unsupported proof target",
+        ),
+    ] {
+        let src = format!(
+            "module m
+            fn id(b: bool) -> bool {{ b }}
+            fn value(x: u64) -> u64 {{ x }}
+            fn f(b: bool, x: u64) -> u64 ensures |r| {{ r <= 1 }} {{ {body} }}"
+        );
+        let report = prove(&src, &["--alethe", "bundle"], 2);
+        assert!(
+            report["error"].as_str().unwrap().contains(expected),
+            "{body}: {report}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires cvc5 and carcara on PATH"]
+fn bool_match_remaining_alethe_round_trip() {
+    let dir = std::env::temp_dir().join(format!("axiom-remaining-{}", std::process::id()));
+    let (out, _) = support::cli(
+        include_str!("../examples/pure_core.ax"),
+        &[
+            "prove",
+            "--fn",
+            "remaining",
+            "--alethe",
+            dir.to_str().unwrap(),
+            "--json",
+        ],
+        0,
+    );
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["alethe"], "VALID");
+    assert_eq!(report["obligations"], 4);
+    let replay = Command::new(env!("CARGO_BIN_EXE_axiom"))
+        .arg("replay-proof")
+        .arg(&dir)
+        .args([
+            "--digest",
+            report["manifest_sha256"].as_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    let verified: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(verified["status"], "VALID");
+    assert_eq!(verified["function"], "remaining");
+    assert_eq!(verified["obligations"], 4);
+}

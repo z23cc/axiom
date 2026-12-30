@@ -24,6 +24,20 @@ fn expression(e: &Expr) -> bool {
             else_blk,
             ..
         } => expression(cond) && block(then_blk) && block(else_blk),
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            let [first, second] = arms.as_slice() else {
+                return false;
+            };
+            // Keep the original match for the SMT evaluator, which evaluates
+            // the scrutinee once and checks faults under each arm's path.
+            matches!((&first.pattern, &second.pattern), (Pattern::Bool(a), Pattern::Bool(b)) if a != b)
+                && expression(scrutinee)
+                && arms
+                    .iter()
+                    .all(|arm| arm.guard.is_none() && expression(&arm.body))
+        }
         _ => false,
     }
 }
@@ -146,4 +160,106 @@ pub(crate) fn run(
     let mut queries = Vec::new();
     let result = verify_fn(&target, &defs, export.then_some(&mut queries));
     Ok((result, queries))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PURE_CORE: &str = include_str!("../../../examples/pure_core.ax");
+
+    fn export(source: &str, name: &str) -> (FnVerification, Vec<Query>) {
+        let module = crate::parser::parse_module(source).unwrap();
+        let (result, queries) = run(&module, name, false, true).unwrap();
+        assert_eq!(queries.len(), result.obligations_checked);
+        (result, queries)
+    }
+
+    // Solve each standalone Alethe input, independently of the verifier's batch.
+    fn check_query(query: &Query, expected: &str) {
+        let problem = &query.problem;
+        assert!(problem.starts_with("(set-logic QF_LIA)\n"));
+        assert!(problem.contains("(assert (not "));
+        assert!(problem.ends_with("(check-sat)\n"));
+        let reply = z3_pool::query_z3(problem, None).unwrap();
+        assert_eq!(reply.status, expected, "{}\n{problem}", query.clause);
+    }
+
+    #[test]
+    fn wrapping_zero_needs_an_explicit_domain_for_the_operand() {
+        for op in ["+%", "-%"] {
+            let bounded =
+                format!("module m fn f(x: u64) -> u64 ensures |r| {{ r == x }} {{ x {op} 0 }}");
+            let (result, direct) = export(&bounded, "f");
+            assert_eq!(result.status, VerifyStatus::Proven);
+            assert!(!direct[0].problem.contains("(mod "));
+
+            let wide = format!(
+                "module m fn f(x: u64) -> u64 ensures |r| {{ ((x + 1) {op} 0) == x + 1 }} {{ x }}"
+            );
+            let (result, wrapped) = export(&wide, "f");
+            assert_eq!(result.status, VerifyStatus::ProofFailed);
+            assert!(wrapped[0].problem.contains("(mod "));
+            check_query(&wrapped[0], "sat");
+        }
+    }
+
+    #[test]
+    fn bool_match_exports_remaining_coverage_safety_and_both_postconditions() {
+        let (result, queries) = export(PURE_CORE, "remaining");
+        assert_eq!(result.status, VerifyStatus::Proven, "{result:?}");
+        assert_eq!(queries.len(), 4);
+        for prefix in [
+            "match covers every value",
+            "arithmetic safety",
+            "ensures[0]",
+            "ensures[1]",
+        ] {
+            let query = queries
+                .iter()
+                .find(|q| q.clause.starts_with(prefix))
+                .unwrap();
+            check_query(query, "unsat");
+        }
+    }
+
+    #[test]
+    fn bool_match_wrong_false_arm_has_a_counterexample_in_the_export() {
+        let wrong = PURE_CORE.replace("false => available,", "false => 0,");
+        let (result, queries) = export(&wrong, "remaining");
+        assert_eq!(result.status, VerifyStatus::ProofFailed, "{result:?}");
+        let witness = result.counterexample.unwrap();
+        assert_eq!(witness.fault, "postcondition_violated");
+        assert!(witness.violated_clause.starts_with("ensures[1]"));
+        let available = witness.values["available"].parse::<u64>().unwrap();
+        let requested = witness.values["requested"].parse::<u64>().unwrap();
+        assert!(requested > available && available > 0);
+        assert_eq!(queries.len(), 4);
+        assert!(queries.iter().any(|q| q.clause == witness.violated_clause));
+        for query in &queries {
+            let expected = if query.clause == witness.violated_clause {
+                "sat"
+            } else {
+                "unsat"
+            };
+            check_query(query, expected);
+        }
+    }
+
+    #[test]
+    fn bool_match_exports_reachable_second_arm_fault() {
+        let src = "module m fn f(x: u64) -> u64 ensures |r| { r <= x } {
+            match x == 0 { false => x, true => x - 1 }
+        }";
+        let (result, queries) = export(src, "f");
+        assert_eq!(result.status, VerifyStatus::ProofFailed, "{result:?}");
+        let witness = result.counterexample.unwrap();
+        assert!(witness.fault.contains("u64_underflow"));
+        assert_eq!(witness.values["x"], "0");
+        let fault = queries
+            .iter()
+            .find(|q| q.clause == witness.violated_clause)
+            .unwrap();
+        check_query(fault, "sat");
+    }
 }

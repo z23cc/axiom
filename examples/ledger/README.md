@@ -89,3 +89,61 @@ per request. The WASI example applies and retries a command in memory.
 Each prints 42 on success. Neither host authenticates users or persists
 funds. A production host must authenticate the principal independently,
 serialize state updates and commit the event with the state.
+
+## One ledger owner under network faults
+
+Run from the repository root with three simulated nodes. Node 0 alone owns
+the balances (50, 10) and replay fields. Node 1 submits ID 1 twice (12
+from left to right) and ID 3 (61 from left, always overdrawn). Node 2
+submits ID 2 (4 from right to left). Every delivery calls the imported
+`ledger.apply`. Sending a request never moves funds.
+
+```sh
+axiom check examples/ledger/cluster.ax
+axiom cluster-sim examples/ledger/cluster.ax --seed sim://cluster:0x1/3/0/0 --json
+axiom cluster-sim examples/ledger/cluster.ax --seed sim://cluster:0x3/3/0/0 --json
+axiom cluster-sim examples/ledger/cluster.ax --seed sim://cluster:0x2/3/25/40 --json
+axiom cluster-sim examples/ledger/cluster.ax --nodes 3 --seeds 100 --drop-pct 10 --dup-pct 30 --json
+```
+
+The replay URI encodes seed, node count, drop percentage and duplicate
+percentage. Pass `last_run.replay_seed` back to `--seed` to repeat that run.
+
+- Seed 1 without network faults exercises an exact retry. Both transfers
+  succeed once, ending at (42, 18).
+- Seed 3 delivers ID 2 first. Both copies of ID 1 are stale, leaving (54, 6).
+- The mixed run delivers eight copies and drops four pending messages.
+  A duplicate delivers a copy while keeping the original in flight.
+
+Look for `CLUSTER_VERIFIED`, a quiescent run and `final_sum` of 60. Only
+the owner contributes to `node_metric`. The simulator checks the
+`expected_cluster_sum` ceiling after each delivery. The example also
+declares `expected_final_sum` for an exact check at quiescence. Assertions
+check individual balances, replay fields, event presence and error codes
+because a repeated transfer could still conserve the total. Rejections
+retain the entire previous state.
+
+A drop can prevent a command from ever executing. Even a run that drops
+everything retains 60 but exercises no handler. A run with messages still
+pending after 80 steps is inconclusive (try `sim://cluster:0x1/3/0/100`).
+These bounded schedules provide no consensus, persistence or reliable
+delivery guarantee.
+
+The [simulator guide](../../docs/cluster-sim.md) distinguishes the checks
+after each delivery from the final equality. Try
+`--seed sim://cluster:0x1/3/100/0` to drop all four messages. The report
+should show zero deliveries and exactly one final comparison.
+
+## Independently check the two balance updates
+
+With [the proof tools](../../docs/certificates.md#per-function-alethe-evidence)
+on PATH, choose fresh output directories and run
+
+```sh
+axiom prove examples/ledger/ledger.ax --fn debit --alethe debit-evidence --json
+axiom prove examples/ledger/ledger.ax --fn credit --alethe credit-evidence --json
+```
+
+Each function has four obligations under its stated preconditions.
+Request ordering, authorization and event handling still rely on tests
+and the bounded simulations above.

@@ -1,0 +1,88 @@
+module ledger_cluster
+
+import ledger;
+
+table Owner {
+    left: u64,
+    right: u64,
+    last_id: u64,
+    last_from: u64,
+    last_amount: u64,
+}
+
+fn expected_cluster_sum(num_nodes: u64) -> u64 { 60 }
+
+fn expected_final_sum(num_nodes: u64) -> u64 { 60 }
+
+fn on_init(node: u64, num_nodes: u64)
+    uses { Owner, Net }
+{
+    if node == 0 {
+        let start = initial(50, 10);
+        let key = Owner.insert(start.left, start.right, start.last_id, start.last_from, start.last_amount);
+    }
+    // Wire fields are destination, source account, amount and request ID.
+    if node == 1 {
+        Net.send(0, 0, 12, 1);
+        Net.send(0, 0, 12, 1);
+        Net.send(0, 0, 61, 3);
+    }
+    if node == 2 {
+        Net.send(0, 1, 4, 2);
+    }
+}
+
+fn accepted(before: State, cmd: Command, change: Transition) -> State {
+    let after = change.state;
+    let emitted = match change.event {
+        Option<Event>.Some(_) => true,
+        Option<Event>.None => false,
+    };
+    assert(cmd.id >= before.last_id && cmd.id != 3);
+    assert(emitted == (cmd.id > before.last_id));
+    assert(after.last_id == cmd.id && after.last_from == cmd.from && after.last_amount == cmd.amount);
+    if !emitted {
+        assert(after.left == before.left && after.right == before.right);
+    } else {
+        if cmd.id == 1 {
+            assert(after.left == 38 && after.right == 22);
+        } else {
+            assert(after.left == before.left + 4 && after.right == before.right - 4);
+        }
+    }
+    after
+}
+
+fn rejected(before: State, cmd: Command, code: u64) -> State {
+    assert((cmd.id == 3 && code == 5) || (cmd.id < before.last_id && code == 1));
+    before
+}
+
+fn on_message(node: u64, sender: u64, kind: u64, payload: u64, msg_id: u64)
+    uses { Owner }
+{
+    let before = State {
+        left: Owner[0].left,
+        right: Owner[0].right,
+        last_id: Owner[0].last_id,
+        last_from: Owner[0].last_from,
+        last_amount: Owner[0].last_amount,
+    };
+    let cmd = Command { id: msg_id, from: kind, amount: payload };
+    let next = match apply(before, cmd) {
+        Result<Transition, LedgerError>.Ok(ok) => accepted(before, cmd, ok.value),
+        Result<Transition, LedgerError>.Err(err) => rejected(before, cmd, err.error.code),
+    };
+    Owner[0].left = next.left;
+    Owner[0].right = next.right;
+    Owner[0].last_id = next.last_id;
+    Owner[0].last_from = next.last_from;
+    Owner[0].last_amount = next.last_amount;
+}
+
+fn node_metric(node: u64) -> u64
+    uses { Owner }
+{
+    if node != 0 { return 0; }
+    Owner[0].left + Owner[0].right
+}

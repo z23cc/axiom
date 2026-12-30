@@ -1,4 +1,6 @@
 """Rebuild the local compiler, exercise the stdlib suites, and grade live SMT results."""
+import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -35,7 +37,40 @@ def check(*args):
     return subprocess.check_output(args, text=True, cwd=ROOT, timeout=300)
 
 
+def independent(ax, folder, name, count):
+    """Export from this checkout and replay only the pinned, complete proof."""
+    out = folder / name
+    source_hash = hashlib.sha256((ROOT / "src/stdlib/std_math.ax").read_bytes()).hexdigest()
+    proof = json.loads(check(ax, "prove", "src/stdlib/std_math.ax", "--fn", name,
+                             "--alethe", out, "--json"))
+    digest = proof.get("manifest_sha256")
+    expected = {"function": name, "property": "tier1", "obligations": count,
+                "manifest_sha256": digest}
+
+    def matches(report, status):
+        return (report.get("status") == status and type(report.get("obligations")) is int
+                and all(report.get(k) == v for k, v in expected.items()))
+
+    if count <= 0 or not digest or proof.get("alethe") != "VALID" or not matches(proof, "PROVEN"):
+        raise ValueError(f"{name}: incomplete export")
+    raw = (out / "manifest.json").read_bytes()
+    if (hashlib.sha256(raw).hexdigest() != digest
+            or json.loads(raw).get("sources", {}).get("std_math") != source_hash):
+        raise ValueError(f"{name}: evidence does not match the checked source")
+    replay = json.loads(check(ax, "replay-proof", out, "--digest", digest, "--json"))
+    if not matches(replay, "VALID"):
+        raise ValueError(f"{name}: independent replay failed")
+    return replay
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--alethe", type=Path, metavar="NEW_DIR",
+                        help="require independent export and replay for min and max")
+    folder = parser.parse_args().alethe
+    if folder is not None:
+        folder = folder.resolve()
+        folder.mkdir()
     check("cargo", "build", "--locked", "-j", "2", "--bin", "axiom")
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     ax = target / "debug" / ("axiom.exe" if os.name == "nt" else "axiom")
@@ -63,6 +98,15 @@ def main():
         sys.exit("std_math has missing or incomplete proofs")
     if any(functions[name]["level"] != "L4" for name in ("min", "max")):
         sys.exit("min or max lacks conclusive mutation evidence")
+    if folder is not None:
+        for name in ("min", "max"):
+            entry = functions[name]
+            verification = entry["verification"]
+            if not isinstance(verification, dict):
+                sys.exit(f"{name} missing verification details")
+            count = verification["obligations_checked"]
+            entry["replay"] = independent(ax, folder, name, count)
+            entry["level"] = "L5"
     print(json.dumps({"suites": boundary, "std_math": functions}, indent=2, sort_keys=True))
 
 

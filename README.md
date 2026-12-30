@@ -77,6 +77,11 @@ node examples/ledger/edge.cjs ledger.wasm
 Both examples return 42. The demo uses in-memory state. The host is
 responsible for authentication, durable commits and event delivery.
 
+To see how dropped or duplicated commands affect the same ledger, run
+`axiom cluster-sim examples/ledger/cluster.ax --nodes 3 --seeds 100 --json`.
+Inspect [the two kinds of sum checks](docs/cluster-sim.md) and the count
+of runs that reached the step limit.
+
 ## Pick a workflow
 
 | Goal | Start here |
