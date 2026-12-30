@@ -3,7 +3,7 @@
 mod engines;
 mod support;
 use axiom::superopt::apply_diagnostic_patches;
-use engines::ENGINES;
+use engines::{ALL, ENGINES};
 
 const DECLS: &str = "module m
 struct K { a: u64, b: u64 }
@@ -195,4 +195,72 @@ fn an_untyped_vector_holds_the_elements_of_its_place() {
         ENGINES,
         "32",
     );
+}
+
+/// `all` puts the order of a map through replacements, removals and growth.
+const ORDER: &str = "
+/// The keys and the values of `m` are these, in this order.
+fn has(m: Map<KEY, u64>, keys: Vec<u64>, values: Vec<u64>) -> bool {
+    let k = m.keys();
+    let v = m.values();
+    if k.len() != keys.len() || v.len() != values.len() { return false; }
+    for i in 0..keys.len() { if number(k[i]) != keys[i] || v[i] != values[i] { return false; } }
+    true
+}
+fn replaced() -> bool {
+    let mut m = Map<KEY, u64>.new();
+    m.set(key(50), 1); m.set(key(3), 2); m.set(key(1000003), 3); m.set(key(17), 4);
+    m.set(key(3), 9);
+    if !has(m, [50, 3, 1000003, 17], [1, 9, 3, 4]) { return false; }
+    let gone = m.remove(key(50));
+    m.set(key(50), 5);
+    gone && has(m, [3, 1000003, 17, 50], [9, 3, 4, 5])
+}
+fn grown() -> bool {
+    let mut m = Map<KEY, u64>.new();
+    let mut keys = Vec.new();
+    let mut values = Vec.new();
+    for i in 0..1000 {
+        let k = i * 7919 % 1009;
+        m.set(key(k), i); keys.push(k); values.push(i);
+    }
+    has(m, keys, values)
+}
+fn queue() -> bool {
+    let mut m = Map<KEY, u64>.new();
+    for i in 0..20000 {
+        m.set(key(i), i * 2);
+        if i >= 10 { let _gone = m.remove(key(i - 10)); }
+    }
+    let mut keys = Vec.new();
+    let mut values = Vec.new();
+    for i in 19990..20000 { keys.push(i); values.push(i * 2); }
+    has(m, keys, values)
+}
+fn all() -> u64 {
+    if !replaced() { return 1; }
+    if !grown() { return 2; }
+    if !queue() { return 3; }
+    42
+}
+fn main() -> u64 {
+    let outside = all();
+    if outside != 42 { return outside; }
+    let mut inside = 0;
+    arena { inside = all(); }
+    if inside != 42 { return 10 + inside; }
+    42
+}";
+
+#[test]
+fn keys_and_values_keep_the_order_of_insertion() {
+    for (key, make, number) in [("u64", "n", "k"), ("str", "f\"{n}\"", "Str.to_u64(k)")] {
+        let helpers = format!(
+            "module order
+             fn key(n: u64) -> {key} {{ {make} }}
+             fn number(k: {key}) -> u64 {{ {number} }}"
+        );
+        let source = helpers + &ORDER.replace("KEY", key);
+        engines::runs(&source, ALL, "42");
+    }
 }
