@@ -520,6 +520,11 @@ fn the_language_server_answers_a_bad_body_and_stops_at_a_bad_header() {
             json!([]),
             "unexpected end of file",
         ),
+        (
+            b"Content-Length: 2\r\n \r\n\r\n{}".to_vec(),
+            json!([]),
+            "a header has no colon",
+        ),
     ] {
         let expected = match reason {
             "" => (replies, String::new(), Some(0)),
@@ -531,6 +536,10 @@ fn the_language_server_answers_a_bad_body_and_stops_at_a_bad_header() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+
+    let long = [b"X: y\r\n".repeat(11_000), end].concat();
+    let (replies, _, code) = language_server(&long);
+    assert_eq!((replies, code), (json!([]), Some(1)));
 }
 
 #[test]

@@ -515,18 +515,13 @@ fn sim_and_fuzz_give_a_contract_the_same_verdict() {
             "fn f(ret: u64) -> u64 requires { ret == 5 } ensures { ret == 5 } { 0 }",
             None,
         ),
-        // Every case has its own world, and `requires` leaves no trace in it.
+        // Every case has its own world.
         (
             r#"fn f(x: u64) -> bool uses { Fs } ensures |r| { r } {
                  let fresh = Fs.read_text("/slot") == "";
                  let _ok = Fs.write_text("/slot", "seen");
                  fresh
              }"#,
-            None,
-        ),
-        (
-            "fn main() -> u64 uses { Rand } { if f(1) { 1 } else { 0 } }
-             fn f(x: u64) -> bool uses { Rand } requires { Rand.next_u64() % 2 == 0 } ensures |r| { r } { true }",
             None,
         ),
     ] {

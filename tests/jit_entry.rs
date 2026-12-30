@@ -76,15 +76,18 @@ fn invalid_jit_entry_never_runs_main() {
         assert!(out.is_empty(), "{out}");
         assert!(err.contains(expected), "{err}");
     }
-    for args in [
-        &["run", "--jit", "--fn"][..],
-        &["run", "--fn", "--jit"],
-        &["run", "--jit", "--fn="],
-        &["run", "--jit", "--fn", "main", "--fn=missing"],
+    for (args, expected) in [
+        (&["run", "--jit", "--fn"][..], "--fn needs a value"),
+        (&["run", "--fn", "--jit"], "--fn needs a value"),
+        (&["run", "--jit", "--fn="], "--fn needs a value"),
+        (
+            &["run", "--jit", "--fn", "main", "--fn=missing"],
+            "--fn may only be given once",
+        ),
     ] {
         let (out, err) = cli(source, args, 1);
         assert!(out.is_empty(), "{out}");
-        assert!(err.contains("--fn requires a function name"), "{err}");
+        assert!(err.contains(expected), "{err}");
     }
 }
 

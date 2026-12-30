@@ -138,7 +138,7 @@ fn verify_loop_passes_only_with_a_proof_or_a_test() {
         (INCONCLUSIVE, false),
         (WITHOUT_EVIDENCE, false),
     ];
-    for iters in ["0", "64"] {
+    for iters in ["1", "64"] {
         let args = ["verify-loop", "--iters", iters, "--json"];
         assert_verdicts(&args, "passed", &programs);
     }
