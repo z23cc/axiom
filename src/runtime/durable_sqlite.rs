@@ -403,23 +403,6 @@ mod store {
             cell.ok_or_else(|| "the program's value does not fit this type".into())
         }
 
-        /// The value of a column that an older version made as TEXT, where SQLite turned the number
-        /// into its digits.
-        fn parse_digits(&self, cell: Cell) -> Result<Cell, String> {
-            let number = match (self, &cell) {
-                (Codec::F64, Cell::Text(s)) => {
-                    let x = s.parse().ok().filter(|x: &f64| x.is_finite());
-                    x.map(Cell::Real)
-                }
-                (_, Cell::Text(s)) => {
-                    let n = s.parse().ok().filter(|n: &i64| n.to_string() == *s);
-                    n.map(Cell::Int)
-                }
-                _ => None,
-            };
-            number.ok_or_else(|| format!("the database has {} that is not a number", cell.kind()))
-        }
-
         /// A `Key` comes back as it is stored. `Snapshot::key_to_world` makes it a row position.
         fn decode(&self, cell: &Cell) -> Result<Value, String> {
             Ok(match (self, cell) {
@@ -600,6 +583,18 @@ mod store {
             }
             Ok(())
         }
+    }
+
+    /// The integer in a column that an older version made as TEXT, where SQLite turned it into its
+    /// digits.
+    fn parse_digits(cell: Cell) -> Result<Cell, String> {
+        let number = match &cell {
+            Cell::Text(s) => s.parse().ok().filter(|n: &i64| n.to_string() == *s),
+            _ => None,
+        };
+        number
+            .map(Cell::Int)
+            .ok_or_else(|| format!("the database has {} that is not an integer", cell.kind()))
     }
 
     fn cell_error(table: &str, c: &Column, row: &str, e: &str) -> String {
@@ -914,9 +909,14 @@ mod store {
             check(KEY_COLUMN, "INTEGER", true)?;
             for c in &t.columns {
                 let ty = c.codec.sql_type();
-                let old = recorded.is_none() && is_aliased(c.ty) && ty != "TEXT";
-                if old && check(c.name, "TEXT", false).is_ok() {
+                let old = recorded.is_none() && check(c.name, "TEXT", false).is_ok();
+                if old && ty == "INTEGER" && is_aliased(c.ty) {
                     out.digits.push(c.name.to_string());
+                } else if old && c.codec == Codec::F64 {
+                    return Err(format!(
+                        "column `{}` is TEXT, but the module needs REAL. An older version of axiom made it and stored f64 values as 0, so the original values may be lost",
+                        c.name
+                    ));
                 } else {
                     check(c.name, ty, false)?;
                 }
@@ -945,12 +945,12 @@ mod store {
             Ok(out)
         }
 
-        /// Makes the table again with its columns `digits` as numbers. SQLite cannot change the type
+        /// Makes the table again with its columns `digits` as integers. SQLite cannot change the type
         /// of a column in place.
         fn rebuild(&self, t: &DurableTable, digits: &[String]) -> Result<(), String> {
             let old = self.read_table(t, |c, cell| {
                 if digits.iter().any(|name| name == c.name) {
-                    c.codec.parse_digits(cell)
+                    parse_digits(cell)
                 } else {
                     Ok(cell)
                 }
@@ -1165,7 +1165,7 @@ mod store {
     struct Found {
         /// Whether these declared types are on record.
         recorded: bool,
-        /// The columns with numbers that an older version made as TEXT.
+        /// The columns with integers that an older version made as TEXT.
         digits: Vec<String>,
     }
 

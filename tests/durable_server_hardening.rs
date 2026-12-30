@@ -767,15 +767,13 @@ mod sqlite {
             type Delta = i64;
             type Flag = bool;
             type Ref = Key<A>;
-            type Rate = f64;
             @server durable table A { v: u64 }
-            @server durable table T { id: Id, delta: Delta, flag: Flag, target: Ref, rate: Rate }
+            @server durable table T { id: Id, delta: Delta, flag: Flag, target: Ref }
             @server fn read_id(k: Key<T>) -> u64 uses { T } { T[k].id }
             @server fn read_delta(k: Key<T>) -> i64 uses { T } { T[k].delta }
             @server fn read_flag(k: Key<T>) -> bool uses { T } { T[k].flag }
             @server fn read_ref(k: Key<T>) -> Key<A> uses { T } { T[k].target }
             @server fn follow_ref(k: Key<T>) -> u64 uses { T, A } { let a = T[k].target; A[a].v }
-            @server fn rate_eq(k: Key<T>, expected: f64) -> bool uses { T } { T[k].rate == expected }
         ",
         );
 
@@ -790,12 +788,11 @@ mod sqlite {
                         id TEXT NOT NULL,
                         delta TEXT NOT NULL,
                         flag TEXT NOT NULL,
-                        target TEXT NOT NULL,
-                        rate TEXT NOT NULL
+                        target TEXT NOT NULL
                     );
                     INSERT INTO T VALUES
-                        (3, '42', '-5', '1', '5', '2.5'),
-                        (10, '{second_id}', '0', '0', '5', '5');
+                        (3, '42', '-5', '1', '5'),
+                        (10, '{second_id}', '0', '0', '5');
                 "
                 ))
                 .unwrap();
@@ -823,8 +820,6 @@ mod sqlite {
         assert_eq!(rpc(port, "read_flag", json!([10]))["result"], false);
         assert_eq!(rpc(port, "read_ref", json!([3]))["result"], 5);
         assert_eq!(rpc(port, "follow_ref", json!([3]))["result"], 99);
-        assert_eq!(rpc(port, "rate_eq", json!([3, 2.5]))["result"], true);
-        assert_eq!(rpc(port, "rate_eq", json!([10, 5.0]))["result"], true);
 
         let mut loaded = Interpreter::new(&aliased, 1);
         assert_eq!(
@@ -840,7 +835,6 @@ mod sqlite {
                 ("delta".into(), Value::I64(-5)),
                 ("flag".into(), Value::Bool(true)),
                 ("target".into(), Value::Key("A".into(), 0)),
-                ("rate".into(), Value::F64(2.5)),
             ])
         );
         assert_eq!(
@@ -850,19 +844,17 @@ mod sqlite {
                 ("delta".into(), Value::I64(0)),
                 ("flag".into(), Value::Bool(false)),
                 ("target".into(), Value::Key("A".into(), 0)),
-                ("rate".into(), Value::F64(5.0)),
             ])
         );
         db.check(
             "(SELECT group_concat(name || ':' || type) FROM
                 (SELECT name, type FROM pragma_table_info('T') ORDER BY cid))
-             = '__key:INTEGER,id:INTEGER,delta:INTEGER,flag:INTEGER,target:INTEGER,rate:REAL'",
+             = '__key:INTEGER,id:INTEGER,delta:INTEGER,flag:INTEGER,target:INTEGER'",
         );
         db.check(
             "(SELECT COUNT(*) FROM T WHERE
                 typeof(id) = 'integer' AND typeof(delta) = 'integer'
-                AND typeof(flag) = 'integer' AND typeof(target) = 'integer'
-                AND typeof(rate) = 'real') = 2",
+                AND typeof(flag) = 'integer' AND typeof(target) = 'integer') = 2",
         );
         db.check("(SELECT group_concat(__key) FROM (SELECT __key FROM T ORDER BY __key)) = '3,10'");
         db.check(
@@ -879,7 +871,7 @@ mod sqlite {
         bad.check(
             "(SELECT group_concat(name || ':' || type) FROM
                 (SELECT name, type FROM pragma_table_info('T') ORDER BY cid))
-             = '__key:INTEGER,id:TEXT,delta:TEXT,flag:TEXT,target:TEXT,rate:TEXT'",
+             = '__key:INTEGER,id:TEXT,delta:TEXT,flag:TEXT,target:TEXT'",
         );
         bad.check(
             "(SELECT typeof(id) = 'text' AND id = '42' FROM T WHERE __key = 3)
@@ -896,6 +888,30 @@ mod sqlite {
         direct.refused(&plain);
         direct.check("NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '__axiom_schema')");
         direct.check("(SELECT type FROM pragma_table_info('T') WHERE name = 'n') = 'TEXT'");
+    }
+
+    // The version that made f64 columns as TEXT stored 2.5 as '0'.
+    #[test]
+    fn legacy_text_columns_of_f64_are_refused_because_their_values_were_lost() {
+        for ty in ["f64", "Rate"] {
+            let db = Database::new();
+            db.open()
+                .exec("CREATE TABLE T (__key INTEGER PRIMARY KEY, id TEXT NOT NULL, rate TEXT NOT NULL); INSERT INTO T VALUES (0, '42', '0');")
+                .unwrap();
+            let m = module(&format!(
+                "type Id = u64; type Rate = f64; @server durable table T {{ id: Id, rate: {ty} }}"
+            ));
+            for err in [db.open().ensure_schema(&m).unwrap_err(), db.refused(&m)] {
+                assert!(
+                    err.contains("`rate`") && err.contains("stored f64 values as 0"),
+                    "{ty}: {err}"
+                );
+            }
+            db.check("NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '__axiom_schema')");
+            db.check(
+                "(SELECT typeof(id) = 'text' AND id = '42' AND typeof(rate) = 'text' AND rate = '0' FROM T)",
+            );
+        }
     }
 
     #[test]
