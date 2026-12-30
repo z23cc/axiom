@@ -5,6 +5,7 @@
 
 mod expr;
 mod methods;
+mod parallel;
 mod promote;
 mod stmt;
 mod text;
@@ -44,6 +45,11 @@ struct FullLowerCtx<'m, 'c> {
     /// A range loop allocates its step block on the first lowered continue.
     loop_stack: Vec<(Option<BlockId>, BlockId, usize)>,
     current_ret_ty: TypeExpr,
+    worker: Option<SsaWorkerKind>,
+    /// The body can end before its last statement: `return`, or the end of a loop around the worker.
+    leaves: bool,
+    /// The slots of a worker whose values do not go back to the parent.
+    read_only: BTreeSet<ValueId>,
 }
 
 pub(super) fn lower_fn_to_full_ssa(
@@ -170,7 +176,19 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             arena_depth: 0,
             loop_stack: Vec::new(),
             current_ret_ty: unwrap_ty(&ret_ty),
+            worker: None,
+            leaves: false,
+            read_only: BTreeSet::new(),
         }
+    }
+
+    fn check_writable(&self, name: &str, slot: ValueId) -> Result<(), String> {
+        if self.read_only.contains(&slot) {
+            return Err(format!(
+                "ssa lower: a parallel body cannot give the outer variable '{name}' another value"
+            ));
+        }
+        Ok(())
     }
 
     fn ssa_ty(&self, ty: &TypeExpr) -> SsaType {
@@ -274,6 +292,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let slot = env
                     .get(vname)
                     .ok_or_else(|| format!("ssa lower: unknown mut var '{vname}'"))?;
+                self.check_writable(vname, slot.ptr)?;
                 Ok((slot.ptr, slot.ty.clone()))
             }
             Expr::FieldAccess {

@@ -66,6 +66,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             .get(vname)
                             .cloned()
                             .ok_or_else(|| format!("ssa lower: unknown var '{vname}'"))?;
+                        self.check_writable(vname, slot.ptr)?;
                         let new_val = if *op == AssignOp::Assign {
                             self.coerce(rhs, &slot.ty, *span)
                         } else {
@@ -93,6 +94,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                             .get(base)
                             .cloned()
                             .ok_or_else(|| format!("ssa lower: unknown struct var '{base}'"))?;
+                        self.check_writable(base, slot.ptr)?;
                         let TypeExpr::Named(sname) = &slot.ty else {
                             return Err(format!("ssa lower: '{base}' is not a struct"));
                         };
@@ -200,6 +202,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 Ok(false)
             }
             Stmt::Return { value, span } => {
+                self.leaves = true;
                 let rv = if let Some(vexpr) = value {
                     let v = self.lower_expr(vexpr, env)?;
                     let rty = self.current_ret_ty.clone();
@@ -382,150 +385,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 self.cur_bb = end_bb;
                 Ok(false)
             }
-            Stmt::ParFor {
-                var,
-                start,
-                end,
-                reduce,
-                body,
-                span,
-            } => {
-                let sv = self.lower_expr(start, env)?;
-                let ev = self.lower_expr(end, env)?;
-                let sv = self.coerce(sv, &TypeExpr::U64, *span);
-                let ev = self.coerce(ev, &TypeExpr::U64, *span);
-
-                let red_info = reduce.as_ref().and_then(|(acc_name, red_op)| {
-                    env.get(acc_name)
-                        .map(|slot| (acc_name.clone(), *red_op, slot.clone()))
-                });
-                let red_buf = if let Some((_, _, ref slot)) = red_info {
-                    let buf = self.emit_alloca(&slot.ty, *span);
-                    let zero = if slot.ty == TypeExpr::F64 {
-                        self.emit_ty(TypeExpr::F64, SsaOp::ConstFloat(0.0), *span)
-                    } else {
-                        self.emit_ty(slot.ty.clone(), SsaOp::ConstInt(0), *span)
-                    };
-                    self.emit_store(buf, zero, *span);
-                    Some(buf)
-                } else {
-                    None
-                };
-
-                let mut captured: Vec<(String, TypeExpr, ValueId)> = Vec::new();
-                for (name, slot) in env.iter() {
-                    if name != var
-                        && red_info.as_ref().map(|(rn, _, _)| rn.as_str()) != Some(name.as_str())
-                        && self.is_capturable_ty(&slot.ty)
-                    {
-                        let v = self.emit_load(slot.ptr, &slot.ty, *span);
-                        captured.push((name.clone(), slot.ty.clone(), v));
-                    }
-                }
-                let red_cap_idx = if let Some(buf) = red_buf {
-                    let idx = captured.len();
-                    captured.push(("__ax_red_ptr".into(), TypeExpr::Named(CTX.into()), buf));
-                    Some(idx)
-                } else {
-                    None
-                };
-                *self.par_counter += 1;
-                let wname = format!("__axiom_parfor_{}", *self.par_counter);
-                let red_spec = red_info
-                    .as_ref()
-                    .zip(red_cap_idx)
-                    .map(|((rn, rop, slot), idx)| (rn.as_str(), *rop, &slot.ty, idx));
-                let worker = self.build_par_for_worker(
-                    &wname,
-                    var,
-                    &captured
-                        .iter()
-                        .map(|(n, t, _)| (n.clone(), t.clone()))
-                        .collect::<Vec<_>>(),
-                    red_spec,
-                    body,
-                    *span,
-                )?;
-                self.extra_workers.push(worker);
-                self.emit_ty(
-                    TypeExpr::Unit,
-                    SsaOp::ParForCall {
-                        start: sv,
-                        end: ev,
-                        worker: wname,
-                        captures: captured.into_iter().map(|(_, _, v)| v).collect(),
-                    },
-                    *span,
-                );
-                if let (Some((_, red_op, acc_slot)), Some(buf)) = (red_info, red_buf) {
-                    let delta = self.emit_load(buf, &acc_slot.ty, *span);
-                    let cur_acc = self.emit_load(acc_slot.ptr, &acc_slot.ty, *span);
-                    let combined = self.emit_ty(
-                        acc_slot.ty.clone(),
-                        SsaOp::BinOp {
-                            op: red_op,
-                            lhs: cur_acc,
-                            rhs: delta,
-                        },
-                        *span,
-                    );
-                    self.emit_store(acc_slot.ptr, combined, *span);
-                }
-                Ok(false)
-            }
-            Stmt::Parallel { body, span } => {
-                let can_outline = body.stmts.len() >= 2
-                    && body.stmts.len() <= 16
-                    && body.stmts.iter().all(|s| {
-                        !matches!(
-                            s,
-                            Stmt::Let { .. }
-                                | Stmt::Return { .. }
-                                | Stmt::Fail { .. }
-                                | Stmt::Assign {
-                                    target: LValue::Var(_, _) | LValue::Field { .. },
-                                    ..
-                                }
-                        )
-                    });
-                if !can_outline {
-                    let (term, _) = self.lower_block(body, env)?;
-                    return Ok(term);
-                }
-                let mut captured: Vec<(String, TypeExpr, ValueId)> = Vec::new();
-                for (name, slot) in env.iter() {
-                    if self.is_capturable_ty(&slot.ty) {
-                        let v = self.emit_load(slot.ptr, &slot.ty, *span);
-                        captured.push((name.clone(), slot.ty.clone(), v));
-                    }
-                }
-                let cap_meta: Vec<(String, TypeExpr)> = captured
-                    .iter()
-                    .map(|(n, t, _)| (n.clone(), t.clone()))
-                    .collect();
-                let mut workers = Vec::with_capacity(body.stmts.len());
-                for stmt in &body.stmts {
-                    *self.par_counter += 1;
-                    let tname = format!("__axiom_partask_{}", *self.par_counter);
-                    let single = Block {
-                        stmts: vec![stmt.clone()],
-                        tail: None,
-                        span: body.span,
-                    };
-                    let worker = self.build_ctx_worker(&tname, &cap_meta, &single, *span)?;
-                    self.extra_workers.push(worker);
-                    workers.push(tname);
-                }
-                self.emit_ty(
-                    TypeExpr::Unit,
-                    SsaOp::ParallelCall {
-                        workers,
-                        captures: captured.into_iter().map(|(_, _, v)| v).collect(),
-                    },
-                    *span,
-                );
-                Ok(false)
-            }
+            Stmt::ParFor { .. } => self.lower_par_for(stmt, env).map(|()| false),
+            Stmt::Parallel { body, span } => self.lower_parallel(body, *span, env),
             Stmt::Spawn { .. } => {
                 Err("ssa lower: the type of a variable that a `spawn` uses is not known".into())
             }
@@ -554,6 +415,13 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     );
                 }
                 Ok(term)
+            }
+            Stmt::Break(_) | Stmt::Continue(_)
+                if self.worker.is_some() && self.loop_stack.is_empty() =>
+            {
+                self.leaves = true;
+                self.set_term(self.cur_bb, Terminator::Return(None));
+                Ok(true)
             }
             Stmt::Break(span) => {
                 let Some(&(_, break_bb, loop_arena)) = self.loop_stack.last() else {
@@ -598,253 +466,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let _ = self.lower_expr(expr, env)?;
                 Ok(false)
             }
-        }
-    }
-
-    fn build_par_for_worker(
-        &mut self,
-        wname: &str,
-        var: &str,
-        captured: &[(String, TypeExpr)],
-        red_spec: Option<(&str, BinOp, &TypeExpr, usize)>,
-        body: &Block,
-        span: Span,
-    ) -> Result<SsaFn, String> {
-        let mut sub = self.spawn_sub_ctx(TypeExpr::Unit);
-        let entry = sub.new_block("entry");
-        sub.cur_bb = entry;
-        let lo = sub.emit_ty(TypeExpr::U64, SsaOp::Param(0, "lo".into()), span);
-        let hi = sub.emit_ty(TypeExpr::U64, SsaOp::Param(1, "hi".into()), span);
-        let ctx_ptr = sub.emit(
-            SsaType::Ptr(CTX.into()),
-            TypeExpr::Named(CTX.into()),
-            SsaOp::Param(2, "ctx".into()),
-            span,
-        );
-        let mut wenv = BTreeMap::new();
-        let mut red_ptr_val: Option<ValueId> = None;
-        for (idx, (name, ty)) in captured.iter().enumerate() {
-            let v = sub.emit_ty(
-                ty.clone(),
-                SsaOp::CtxLoad {
-                    ctx_ptr,
-                    idx,
-                    ty: ty.clone(),
-                },
-                span,
-            );
-            if red_spec.is_some_and(|(_, _, _, ridx)| ridx == idx) {
-                red_ptr_val = Some(v);
-                continue;
-            }
-            let slot = sub.emit_alloca(ty, span);
-            sub.emit_store(slot, v, span);
-            wenv.insert(
-                name.clone(),
-                VarSlot {
-                    ptr: slot,
-                    ty: ty.clone(),
-                },
-            );
-        }
-        let red_local_slot = if let Some((rname, _, rty, _)) = red_spec {
-            let slot = sub.emit_alloca(rty, span);
-            let zero = if *rty == TypeExpr::F64 {
-                sub.emit_ty(TypeExpr::F64, SsaOp::ConstFloat(0.0), span)
-            } else {
-                sub.emit_ty(rty.clone(), SsaOp::ConstInt(0), span)
-            };
-            sub.emit_store(slot, zero, span);
-            wenv.insert(
-                rname.to_string(),
-                VarSlot {
-                    ptr: slot,
-                    ty: rty.clone(),
-                },
-            );
-            Some(slot)
-        } else {
-            None
-        };
-        let iv_slot = sub.emit_alloca(&TypeExpr::U64, span);
-        sub.emit_store(iv_slot, lo, span);
-        let cond_bb = sub.new_block("pf_cond");
-        let body_bb = sub.new_block("pf_body");
-        let end_bb = sub.new_block("pf_end");
-        sub.set_term(sub.cur_bb, Terminator::Jump(cond_bb));
-
-        sub.cur_bb = cond_bb;
-        let cur = sub.emit_load(iv_slot, &TypeExpr::U64, span);
-        let cmp = sub.emit_ty(
-            TypeExpr::Bool,
-            SsaOp::BinOp {
-                op: BinOp::Lt,
-                lhs: cur,
-                rhs: hi,
-            },
-            span,
-        );
-        sub.set_term(
-            sub.cur_bb,
-            Terminator::Branch {
-                cond: cmp,
-                then_bb: body_bb,
-                else_bb: end_bb,
-            },
-        );
-
-        sub.cur_bb = body_bb;
-        wenv.insert(
-            var.to_string(),
-            VarSlot {
-                ptr: iv_slot,
-                ty: TypeExpr::U64,
-            },
-        );
-        let (b_term, _) = sub.lower_block(body, &mut wenv)?;
-        if !b_term && !sub.is_terminated(sub.cur_bb) {
-            let cur2 = sub.emit_load(iv_slot, &TypeExpr::U64, span);
-            let one = sub.emit_ty(TypeExpr::U64, SsaOp::ConstInt(1), span);
-            let next = sub.emit_ty(
-                TypeExpr::U64,
-                SsaOp::BinOp {
-                    op: BinOp::WrapAdd,
-                    lhs: cur2,
-                    rhs: one,
-                },
-                span,
-            );
-            sub.emit_store(iv_slot, next, span);
-            sub.set_term(sub.cur_bb, Terminator::Jump(cond_bb));
-        }
-        sub.cur_bb = end_bb;
-        if let (Some((_, rop, rty, _)), Some(rslot), Some(rptr)) =
-            (red_spec, red_local_slot, red_ptr_val)
-        {
-            let local_val = sub.emit_load(rslot, rty, span);
-            let rt_fn = match (rop, rty) {
-                (BinOp::BitXor, _) => "axiom_atomic_xor_u64",
-                (_, TypeExpr::F64) => "axiom_atomic_add_f64",
-                _ => "axiom_atomic_add_u64",
-            };
-            sub.emit_rt(rt_fn, &[rptr, local_val], TypeExpr::Unit, span);
-        }
-        sub.set_term(end_bb, Terminator::Return(None));
-
-        let extra = std::mem::take(&mut sub.extra_workers);
-        let mut ssa = SsaFn {
-            name: wname.to_string(),
-            params: vec![
-                ("lo".into(), SsaType::U64, lo),
-                ("hi".into(), SsaType::U64, hi),
-                ("ctx".into(), SsaType::Ptr(CTX.into()), ctx_ptr),
-            ],
-            ret_ty: SsaType::Unit,
-            blocks: sub.blocks,
-            entry,
-            next_val: sub.next_val,
-            idom: Vec::new(),
-            dom_children: Vec::new(),
-            dom_frontiers: Vec::new(),
-            region: Region::Block(entry),
-            stats: SsaOptStats::default(),
-            modified: false,
-            has_early_return: false,
-            var_types: BTreeMap::new(),
-            is_full_ssa: true,
-            param_modes: vec![ParamMode::Read, ParamMode::Read, ParamMode::Read],
-            worker_kind: Some(SsaWorkerKind::ParFor),
-        };
-        ssa.rebuild_cfg_edges();
-        ssa.compute_dominators();
-        ssa.compute_dominance_frontiers();
-        optimize_full_ssa(&mut ssa, &self.module.structs, false);
-        self.extra_workers.extend(extra);
-        Ok(ssa)
-    }
-
-    fn build_ctx_worker(
-        &mut self,
-        wname: &str,
-        captured: &[(String, TypeExpr)],
-        body: &Block,
-        span: Span,
-    ) -> Result<SsaFn, String> {
-        let mut sub = self.spawn_sub_ctx(TypeExpr::Unit);
-        let entry = sub.new_block("entry");
-        sub.cur_bb = entry;
-        let ctx_ptr = sub.emit(
-            SsaType::Ptr(CTX.into()),
-            TypeExpr::Named(CTX.into()),
-            SsaOp::Param(0, "ctx".into()),
-            span,
-        );
-        let mut wenv = BTreeMap::new();
-        for (idx, (name, ty)) in captured.iter().enumerate() {
-            let v = sub.emit_ty(
-                ty.clone(),
-                SsaOp::CtxLoad {
-                    ctx_ptr,
-                    idx,
-                    ty: ty.clone(),
-                },
-                span,
-            );
-            let slot = sub.emit_alloca(ty, span);
-            sub.emit_store(slot, v, span);
-            wenv.insert(
-                name.clone(),
-                VarSlot {
-                    ptr: slot,
-                    ty: ty.clone(),
-                },
-            );
-        }
-        let (term, _) = sub.lower_block(body, &mut wenv)?;
-        if !term && !sub.is_terminated(sub.cur_bb) {
-            sub.set_term(sub.cur_bb, Terminator::Return(None));
-        }
-
-        let extra = std::mem::take(&mut sub.extra_workers);
-        let mut ssa = SsaFn {
-            name: wname.to_string(),
-            params: vec![("ctx".into(), SsaType::Ptr(CTX.into()), ctx_ptr)],
-            ret_ty: SsaType::Unit,
-            blocks: sub.blocks,
-            entry,
-            next_val: sub.next_val,
-            idom: Vec::new(),
-            dom_children: Vec::new(),
-            dom_frontiers: Vec::new(),
-            region: Region::Block(entry),
-            stats: SsaOptStats::default(),
-            modified: false,
-            has_early_return: false,
-            var_types: BTreeMap::new(),
-            is_full_ssa: true,
-            param_modes: vec![ParamMode::Read],
-            worker_kind: Some(SsaWorkerKind::ParTask),
-        };
-        ssa.rebuild_cfg_edges();
-        ssa.compute_dominators();
-        ssa.compute_dominance_frontiers();
-        optimize_full_ssa(&mut ssa, &self.module.structs, false);
-        self.extra_workers.extend(extra);
-        Ok(ssa)
-    }
-
-    fn spawn_sub_ctx(&mut self, ret_ty: TypeExpr) -> FullLowerCtx<'m, '_> {
-        FullLowerCtx {
-            module: self.module,
-            par_counter: self.par_counter,
-            extra_workers: Vec::new(),
-            blocks: Vec::new(),
-            cur_bb: 0,
-            next_val: 0,
-            val_types: HashMap::new(),
-            arena_depth: 0,
-            loop_stack: Vec::new(),
-            current_ret_ty: ret_ty,
         }
     }
 }

@@ -1043,6 +1043,13 @@ pub(crate) trait MutatedVars {
         }
     }
 
+    /// The receiver is a place inside the variable `root`.
+    fn place_method_called(&mut self, root: &str, method: &str) {
+        if !is_readonly_method(method) {
+            self.changed_in_place(root);
+        }
+    }
+
     /// The arguments follow, as uses.
     fn called(&mut self, _callee: &str, _args: &[CallArg]) {}
 
@@ -1195,8 +1202,8 @@ pub(crate) fn collect_expr_mutated_vars(e: &Expr, mutated: &mut impl MutatedVars
             args,
             ..
         } => {
-            if let (false, Some(name)) = (is_readonly_method(method), root_var(receiver)) {
-                mutated.changed_in_place(name);
+            if let Some(name) = root_var(receiver) {
+                mutated.place_method_called(name, method);
             }
             collect_expr_mutated_vars(receiver, mutated);
             collect_args_mutated_vars(args, mutated);
