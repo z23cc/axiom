@@ -38,7 +38,7 @@ fn an_empty_inbox_still_requires_conservation() {
     assert_conserved(&report, 0);
     assert_eq!(report["total_drops"], 4);
     assert_eq!(report["invariant_checks"], 0);
-    let short = LEDGER.replacen("State { left: left,", "State { left: left - 1,", 1);
+    let short = LEDGER.replacen("State { left,", "State { left: left - 1,", 1);
     assert_ne!(short, LEDGER);
     let failure = simulate(&short, "sim://cluster:0x1/3/100/0", 2);
     assert_eq!(failure["status"], "CLUSTER_BUG_FOUND");

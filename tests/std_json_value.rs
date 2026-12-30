@@ -21,6 +21,14 @@ fn check_builder() -> u64 {
     if !json_is_bool(enabled) || !json_as_bool(enabled) { return 5; }
     let disabled = json_field(doc, "off");
     if !json_is_bool(disabled) || json_as_bool(disabled) { return 6; }
+
+    let mut fluent = JsonBuilder.new();
+    if !Str.eq(fluent.finish(), "{}") { return 7; }
+    fluent.add_str(key, text);
+    fluent.add_u64("count", U64.MAX);
+    fluent.add_bool("on", true);
+    fluent.add_bool("off", false);
+    if !Str.eq(fluent.finish(), json_finish(json_add_bool(flags, "off", false))) { return 8; }
     0
 }
 

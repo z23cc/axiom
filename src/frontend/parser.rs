@@ -12,7 +12,11 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
         message: e.message,
         span: e.span,
     })?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        no_struct_lit: false,
+    };
     p.parse_module()
 }
 
@@ -21,7 +25,11 @@ pub fn parse_expr_str(src: &str) -> Result<Expr, ParseError> {
         message: e.message,
         span: e.span,
     })?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        no_struct_lit: false,
+    };
     let expr = p.parse_expr()?;
     if !p.check(&TokenKind::Eof) {
         return Err(ParseError {
@@ -37,7 +45,11 @@ pub fn parse_block_str(src: &str) -> Result<Block, ParseError> {
         message: e.message,
         span: e.span,
     })?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        no_struct_lit: false,
+    };
     let blk = p.parse_block()?;
     if !p.check(&TokenKind::Eof) {
         return Err(ParseError {
@@ -51,9 +63,21 @@ pub fn parse_block_str(src: &str) -> Result<Block, ParseError> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    no_struct_lit: bool,
 }
 
 impl Parser {
+    fn with_struct_lit<T>(&mut self, allow: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.no_struct_lit;
+        self.no_struct_lit = !allow;
+        let res = f(self);
+        self.no_struct_lit = prev;
+        res
+    }
+
+    pub(super) fn parse_expr_no_struct_lit(&mut self) -> Result<Expr, ParseError> {
+        self.with_struct_lit(false, Self::parse_expr)
+    }
     fn peek(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }

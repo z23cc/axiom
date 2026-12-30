@@ -6,6 +6,10 @@ use crate::lexer::TokenKind;
 
 impl Parser {
     pub(super) fn parse_block(&mut self) -> Result<Block, ParseError> {
+        self.with_struct_lit(true, Self::parse_block_inner)
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, ParseError> {
         let span = self.expect(&TokenKind::LBrace, "'{'")?.span;
         let mut stmts = Vec::new();
         let mut tail = None;
@@ -329,7 +333,7 @@ impl Parser {
 
     pub(super) fn parse_if_stmt(&mut self) -> Result<Stmt, ParseError> {
         let span = self.expect(&TokenKind::If, "'if'")?.span;
-        let cond = self.parse_expr()?;
+        let cond = self.parse_expr_no_struct_lit()?;
         let then_blk = self.parse_block()?;
         let else_blk = if self.eat(&TokenKind::Else) {
             if self.check(&TokenKind::If) {
@@ -352,7 +356,7 @@ impl Parser {
 
     pub(super) fn parse_while(&mut self) -> Result<Stmt, ParseError> {
         let span = self.expect(&TokenKind::While, "'while'")?.span;
-        let cond = self.parse_expr()?;
+        let cond = self.parse_expr_no_struct_lit()?;
         let mut invariants = Vec::new();
         let mut decreases = None;
         loop {
@@ -402,7 +406,7 @@ impl Parser {
             let _ = self.eat(&TokenKind::Comma);
             self.expect(&TokenKind::RParen, "')'")?;
             self.expect(&TokenKind::In, "'in'")?;
-            let iter_expr = self.parse_expr()?;
+            let iter_expr = self.parse_expr_no_struct_lit()?;
             let mut body = self.parse_block()?;
 
             // Indexed iteration sugar: `for (i, x) in v.enumerate() { ... }`
@@ -613,9 +617,9 @@ impl Parser {
         }
         let (var, _) = self.expect_ident("loop variable")?;
         self.expect(&TokenKind::In, "'in'")?;
-        let start = self.parse_expr()?;
+        let start = self.parse_expr_no_struct_lit()?;
         if self.eat(&TokenKind::DotDot) {
-            let end = self.parse_expr()?;
+            let end = self.parse_expr_no_struct_lit()?;
             let body = self.parse_block()?;
             Ok(Stmt::ForRange {
                 var,

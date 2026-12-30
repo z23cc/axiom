@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn durable_sqlite_persists_across_independent_interpreter_restarts() {
     let src = include_str!("../../examples/billing/billing_fullstack.ax");
@@ -97,6 +98,7 @@ fn sum_n(n: u64) -> u64 {
     let _ = std::fs::remove_file(&wasm_path);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn fullstack_wasm_client_talks_over_http_to_live_sqlite_axiom_server() {
     let src = include_str!("../../examples/billing/billing_fullstack.ax");

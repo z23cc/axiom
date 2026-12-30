@@ -54,6 +54,7 @@ fn run_jit_rejects_a_failed_proof() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn run_db_rejects_an_incompatible_durable_schema() {
     let program = Program::new(
@@ -75,6 +76,7 @@ fn run_db_rejects_an_incompatible_durable_schema() {
     );
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn run_db_reports_a_failed_write_after_successful_execution() {
     let program = Program::new(
@@ -106,6 +108,32 @@ fn run_db_reports_a_failed_write_after_successful_execution() {
     );
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("test write rejected"),
+        "{output:?}"
+    );
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[test]
+fn run_db_reports_disabled_sqlite_feature_cleanly() {
+    let source = "module storage
+        @server durable table Accounts { balance: u64 }
+        fn main() -> u64 { 7 }";
+    let module = parse_module(source).unwrap();
+    let ddl = axiom::durable_sqlite::generate_schema_sql(&module);
+    assert!(ddl.contains("CREATE TABLE IF NOT EXISTS \"Accounts\""), "{ddl}");
+
+    let program = Program::new("sqlite-disabled", source);
+    let db = program.0.join("accounts.db");
+    let err = SqliteStore::open(&db).err().expect("sqlite disabled error");
+    assert!(err.contains("--features sqlite"), "{err}");
+
+    let output = program.run().arg("--db").arg(db).output().unwrap();
+    assert!(
+        matches!(output.status.code(), Some(code) if code != 0),
+        "{output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--features sqlite"),
         "{output:?}"
     );
 }

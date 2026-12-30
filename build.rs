@@ -111,7 +111,10 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=axiom_rt");
-    println!("cargo:rustc-link-lib=sqlite3");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SQLITE");
+    if env::var_os("CARGO_FEATURE_SQLITE").is_some() {
+        println!("cargo:rustc-link-lib=sqlite3");
+    }
     if target_os == "macos" {
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=Foundation");

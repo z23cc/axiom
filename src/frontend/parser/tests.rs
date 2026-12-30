@@ -45,3 +45,63 @@ fn contract_clauses_keep_their_result_binding() {
     assert_eq!(f.ensures.len(), 2);
     assert!(f.body.tail.is_some());
 }
+
+#[test]
+fn struct_and_variant_field_shorthand_and_control_flow_disambiguation() {
+    let module = parse_module(
+        "module shorthand
+        struct Command { id: u64, from: u64, amount: u64 }
+        enum Boxed { Some { value: u64 }, None }
+        fn build(id: u64, from: u64, amount: u64) -> Command {
+            Command { id, from, amount }
+        }
+        fn mixed(id: u64, amount: u64) -> Command {
+            Command { id, from: 0, amount }
+        }
+        fn wrap(value: u64) -> Boxed {
+            Boxed.Some { value }
+        }
+        fn branch(Flag: bool, x: u64) -> u64 {
+            if Flag { x } else { 0 }
+        }
+        fn match_unit() -> u64 {
+            match Boxed.None {
+                Boxed.None => 1,
+                Boxed.Some(v) => v.value,
+            }
+        }",
+    )
+    .unwrap();
+    assert_eq!(module.items.len(), 7);
+    let Item::Fn(build_fn) = &module.items[2] else {
+        panic!("expected build fn")
+    };
+    let Some(Expr::StructLit { name, fields, .. }) = build_fn.body.tail.as_deref() else {
+        panic!("expected StructLit tail")
+    };
+    assert_eq!(name, "Command");
+    assert_eq!(fields.len(), 3);
+    assert!(matches!(&fields[0], (k, Expr::Var(v, _)) if k == "id" && v == "id"));
+    assert!(matches!(&fields[1], (k, Expr::Var(v, _)) if k == "from" && v == "from"));
+    assert!(matches!(&fields[2], (k, Expr::Var(v, _)) if k == "amount" && v == "amount"));
+}
+
+#[test]
+fn uppercase_and_lowercase_numeric_type_bounds() {
+    assert!(matches!(
+        parse_expr_str("U64.MAX").unwrap(),
+        Expr::IntLit(v, _) if v == u64::MAX as i128
+    ));
+    assert!(matches!(
+        parse_expr_str("U64.MIN").unwrap(),
+        Expr::IntLit(0, _)
+    ));
+    assert!(matches!(
+        parse_expr_str("I64.MAX").unwrap(),
+        Expr::IntLit(v, _) if v == i64::MAX as i128
+    ));
+    assert!(matches!(
+        parse_expr_str("I64.MIN").unwrap(),
+        Expr::IntLit(v, _) if v == i64::MIN as i128
+    ));
+}

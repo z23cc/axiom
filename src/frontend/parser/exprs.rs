@@ -217,22 +217,22 @@ impl Parser {
                     }
                 }
                 let (field, fspan) = self.expect_ident("field or method name")?;
-                // Built-in numeric type constants: u64.MAX, i64.MAX, i64.MIN
+                // Built-in numeric type constants: u64/U64.MAX, u64/U64.MIN, i64/I64.MAX, i64/I64.MIN
                 if let Expr::Var(ref base_name, bspan) = expr {
                     match (base_name.as_str(), field.as_str()) {
-                        ("u64", "MAX") => {
+                        ("u64" | "U64", "MAX") => {
                             expr = Expr::IntLit(u64::MAX as i128, bspan);
                             continue;
                         }
-                        ("u64", "MIN") => {
+                        ("u64" | "U64", "MIN") => {
                             expr = Expr::IntLit(0, bspan);
                             continue;
                         }
-                        ("i64", "MAX") => {
+                        ("i64" | "I64", "MAX") => {
                             expr = Expr::IntLit(i64::MAX as i128, bspan);
                             continue;
                         }
-                        ("i64", "MIN") => {
+                        ("i64" | "I64", "MIN") => {
                             expr = Expr::IntLit(i64::MIN as i128, bspan);
                             continue;
                         }
@@ -253,7 +253,7 @@ impl Parser {
                         .map(|c| c.is_uppercase())
                         .unwrap_or(false);
                     if upper_base && upper_field && !self.check(&TokenKind::LParen) {
-                        let fields = if self.check(&TokenKind::LBrace) {
+                        let fields = if !self.no_struct_lit && self.check(&TokenKind::LBrace) {
                             self.parse_struct_field_inits()?
                         } else {
                             Vec::new()
@@ -296,7 +296,7 @@ impl Parser {
             } else if self.check(&TokenKind::LBracket) {
                 if let Expr::Var(table, tspan) = expr {
                     self.bump();
-                    let key = self.parse_expr()?;
+                    let key = self.with_struct_lit(true, Self::parse_expr)?;
                     self.expect(&TokenKind::RBracket, "']'")?;
                     expr = Expr::TableIndex {
                         table,
@@ -320,45 +320,52 @@ impl Parser {
     }
 
     pub(super) fn parse_call_args(&mut self) -> Result<Vec<CallArg>, ParseError> {
-        self.expect(&TokenKind::LParen, "'('")?;
-        let mut args = Vec::new();
-        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-            let aspan = self.peek().span;
-            let mode = if self.eat(&TokenKind::Mut) {
-                ParamMode::Mut
-            } else if self.eat(&TokenKind::Take) {
-                ParamMode::Take
-            } else {
-                ParamMode::Read
-            };
-            let expr = self.parse_expr()?;
-            args.push(CallArg {
-                mode,
-                expr,
-                span: aspan,
-            });
-            if !self.eat(&TokenKind::Comma) {
-                break;
+        self.with_struct_lit(true, |p| {
+            p.expect(&TokenKind::LParen, "'('")?;
+            let mut args = Vec::new();
+            while !p.check(&TokenKind::RParen) && !p.check(&TokenKind::Eof) {
+                let aspan = p.peek().span;
+                let mode = if p.eat(&TokenKind::Mut) {
+                    ParamMode::Mut
+                } else if p.eat(&TokenKind::Take) {
+                    ParamMode::Take
+                } else {
+                    ParamMode::Read
+                };
+                let expr = p.parse_expr()?;
+                args.push(CallArg {
+                    mode,
+                    expr,
+                    span: aspan,
+                });
+                if !p.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
-        }
-        self.expect(&TokenKind::RParen, "')'")?;
-        Ok(args)
+            p.expect(&TokenKind::RParen, "')'")?;
+            Ok(args)
+        })
     }
 
     pub(super) fn parse_struct_field_inits(&mut self) -> Result<Vec<(String, Expr)>, ParseError> {
-        self.expect(&TokenKind::LBrace, "'{'")?;
-        let mut fields = Vec::new();
-        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            let (fname, _) = self.expect_ident("field name")?;
-            self.expect(&TokenKind::Colon, "':'")?;
-            let val = self.parse_expr()?;
-            fields.push((fname, val));
-            if !self.eat(&TokenKind::Comma) {
-                break;
+        self.with_struct_lit(true, |p| {
+            p.expect(&TokenKind::LBrace, "'{'")?;
+            let mut fields = Vec::new();
+            while !p.check(&TokenKind::RBrace) && !p.check(&TokenKind::Eof) {
+                let (fname, fspan) = p.expect_ident("field name")?;
+                let val = if p.eat(&TokenKind::Colon) {
+                    p.parse_expr()?
+                } else {
+                    Expr::Var(fname.clone(), fspan)
+                };
+                fields.push((fname, val));
+                if !p.eat(&TokenKind::Comma) {
+                    break;
+                }
             }
-        }
-        self.expect(&TokenKind::RBrace, "'}'")?;
-        Ok(fields)
+            p.expect(&TokenKind::RBrace, "'}'")?;
+            Ok(fields)
+        })
     }
 
     pub(super) fn parse_primary(&mut self) -> Result<Expr, ParseError> {
@@ -443,7 +450,7 @@ impl Parser {
             TokenKind::Match => self.parse_match(),
             TokenKind::If => {
                 self.bump();
-                let cond = self.parse_expr()?;
+                let cond = self.parse_expr_no_struct_lit()?;
                 let then_blk = self.parse_block()?;
                 self.expect(&TokenKind::Else, "'else'")?;
                 let else_blk = if self.check(&TokenKind::If) {
@@ -489,15 +496,15 @@ impl Parser {
                     span: tok.span,
                 })
             }
-            TokenKind::LParen => {
-                self.bump();
-                if self.eat(&TokenKind::RParen) {
+            TokenKind::LParen => self.with_struct_lit(true, |p| {
+                p.bump();
+                if p.eat(&TokenKind::RParen) {
                     return Ok(Expr::UnitLit(tok.span));
                 }
-                let inner = self.parse_expr()?;
-                if self.eat(&TokenKind::DotDot) {
-                    let hi = self.parse_expr()?;
-                    self.expect(&TokenKind::RParen, "')'")?;
+                let inner = p.parse_expr()?;
+                if p.eat(&TokenKind::DotDot) {
+                    let hi = p.parse_expr()?;
+                    p.expect(&TokenKind::RParen, "')'")?;
                     return Ok(Expr::MethodCall {
                         receiver: "Range".into(),
                         method: "new".into(),
@@ -516,15 +523,15 @@ impl Parser {
                         span: tok.span,
                     });
                 }
-                if self.eat(&TokenKind::Comma) {
+                if p.eat(&TokenKind::Comma) {
                     let mut elems = vec![inner];
-                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                        elems.push(self.parse_expr()?);
-                        if !self.eat(&TokenKind::Comma) {
+                    while !p.check(&TokenKind::RParen) && !p.check(&TokenKind::Eof) {
+                        elems.push(p.parse_expr()?);
+                        if !p.eat(&TokenKind::Comma) {
                             break;
                         }
                     }
-                    let rspan = self.expect(&TokenKind::RParen, "')'")?.span;
+                    let rspan = p.expect(&TokenKind::RParen, "')'")?.span;
                     if elems.len() < 2 || elems.len() > 4 {
                         return Err(ParseError {
                             message: format!(
@@ -546,25 +553,25 @@ impl Parser {
                         span: tok.span,
                     });
                 }
-                self.expect(&TokenKind::RParen, "')'")?;
+                p.expect(&TokenKind::RParen, "')'")?;
                 Ok(inner)
-            }
-            TokenKind::LBracket => {
-                self.bump();
+            }),
+            TokenKind::LBracket => self.with_struct_lit(true, |p| {
+                p.bump();
                 let mut elems = Vec::new();
-                while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
-                    elems.push(self.parse_expr()?);
-                    if !self.eat(&TokenKind::Comma) {
+                while !p.check(&TokenKind::RBracket) && !p.check(&TokenKind::Eof) {
+                    elems.push(p.parse_expr()?);
+                    if !p.eat(&TokenKind::Comma) {
                         break;
                     }
                 }
-                self.expect(&TokenKind::RBracket, "']'")?;
+                p.expect(&TokenKind::RBracket, "']'")?;
                 Ok(Expr::VecLit {
                     elems,
                     ty: None,
                     span: tok.span,
                 })
-            }
+            }),
             TokenKind::Ident(mut name) => {
                 self.bump();
                 while self.eat(&TokenKind::ColonColon) {
@@ -624,7 +631,10 @@ impl Parser {
                     });
                 }
                 // Map literal: `Map { k0: v0, ... }` or `Map<K, V> { k0: v0, ... }`
-                if (name == "Map" || name.starts_with("Map<")) && self.check(&TokenKind::LBrace) {
+                if !self.no_struct_lit
+                    && (name == "Map" || name.starts_with("Map<"))
+                    && self.check(&TokenKind::LBrace)
+                {
                     return self.parse_map_lit(name, tok.span);
                 }
                 // Struct literal: CapitalizedIdent { field: val, ... } or Pair<u64, f64> { ... }
@@ -646,10 +656,17 @@ impl Parser {
     }
 
     pub(super) fn looks_like_struct_lit(&self) -> bool {
-        // `{ }` or `{ ident : ... }`
+        if self.no_struct_lit {
+            return false;
+        }
+        // `{ }`, `{ ident: ... }`, `{ ident, ... }`, or `{ ident }`
         matches!(
             (&self.peek_n(1).kind, &self.peek_n(2).kind),
-            (TokenKind::RBrace, _) | (TokenKind::Ident(_), TokenKind::Colon)
+            (TokenKind::RBrace, _)
+                | (
+                    TokenKind::Ident(_),
+                    TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace
+                )
         )
     }
 
@@ -813,7 +830,7 @@ impl Parser {
 
     pub(super) fn parse_match(&mut self) -> Result<Expr, ParseError> {
         let span = self.expect(&TokenKind::Match, "'match'")?.span;
-        let scrutinee = self.parse_expr()?;
+        let scrutinee = self.parse_expr_no_struct_lit()?;
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut arms = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {

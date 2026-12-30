@@ -1,24 +1,35 @@
 use crate::ast::*;
-use crate::runtime::{Value, VirtualWorld};
+#[cfg(feature = "sqlite")]
+use crate::runtime::Value;
+use crate::runtime::VirtualWorld;
+#[cfg(feature = "sqlite")]
 use std::collections::BTreeMap;
+#[cfg(feature = "sqlite")]
 use std::ffi::{CStr, CString};
+#[cfg(feature = "sqlite")]
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::Path;
 
+#[cfg(feature = "sqlite")]
 #[repr(C)]
 struct Sqlite3 {
     _private: [u8; 0],
 }
 
+#[cfg(feature = "sqlite")]
 #[repr(C)]
 struct Sqlite3Stmt {
     _private: [u8; 0],
 }
 
+#[cfg(feature = "sqlite")]
 const SQLITE_OK: c_int = 0;
+#[cfg(feature = "sqlite")]
 const SQLITE_ROW: c_int = 100;
+#[cfg(feature = "sqlite")]
 const SQLITE_DONE: c_int = 101;
 
+#[cfg(feature = "sqlite")]
 extern "C" {
     fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut Sqlite3) -> c_int;
     fn sqlite3_close(db: *mut Sqlite3) -> c_int;
@@ -46,10 +57,45 @@ extern "C" {
     fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
 }
 
+#[cfg(feature = "sqlite")]
 pub struct SqliteStore {
     db: *mut Sqlite3,
 }
 
+#[cfg(not(feature = "sqlite"))]
+pub struct SqliteStore {
+    _private: (),
+}
+
+#[cfg(not(feature = "sqlite"))]
+fn sqlite_disabled() -> String {
+    "SQLite persistence is disabled; rebuild axiom with `--features sqlite`".into()
+}
+
+#[cfg(not(feature = "sqlite"))]
+impl SqliteStore {
+    pub fn open(_path: &Path) -> Result<Self, String> {
+        Err(sqlite_disabled())
+    }
+
+    pub fn exec(&self, _sql: &str) -> Result<(), String> {
+        Err(sqlite_disabled())
+    }
+
+    pub fn ensure_schema(&self, _m: &Module) -> Result<String, String> {
+        Err(sqlite_disabled())
+    }
+
+    pub fn load_into_world(&self, _m: &Module, _world: &mut VirtualWorld) -> Result<usize, String> {
+        Err(sqlite_disabled())
+    }
+
+    pub fn sync_from_world(&self, _m: &Module, _world: &VirtualWorld) -> Result<usize, String> {
+        Err(sqlite_disabled())
+    }
+}
+
+#[cfg(feature = "sqlite")]
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
@@ -212,6 +258,7 @@ impl SqliteStore {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl Drop for SqliteStore {
     fn drop(&mut self) {
         if !self.db.is_null() {
@@ -270,6 +317,7 @@ fn sqlite_type(ty: &TypeExpr) -> &'static str {
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn read_sqlite_col(stmt: *mut Sqlite3Stmt, col: c_int, ty: &TypeExpr) -> Value {
     match ty {
         TypeExpr::U64 => Value::U64(unsafe { sqlite3_column_int64(stmt, col) } as u64),
@@ -295,6 +343,7 @@ fn read_sqlite_col(stmt: *mut Sqlite3Stmt, col: c_int, ty: &TypeExpr) -> Value {
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn sql_literal(v: &Value) -> String {
     match v {
         Value::U64(n) => (*n as i64).to_string(),

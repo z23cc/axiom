@@ -5,11 +5,12 @@ import std_json_value;
 struct Reply { state: State, body: str }
 
 fn encode_reply(state: State, code: u64, emitted: bool) -> Reply {
-    let a = json_add_u64(json_builder(), "code", code);
-    let b = json_add_u64(a, "left", state.left);
-    let c = json_add_u64(b, "right", state.right);
-    let d = json_add_bool(c, "event", emitted);
-    Reply { state: state, body: json_finish(d) }
+    let mut b = JsonBuilder.new();
+    b.add_u64("code", code);
+    b.add_u64("left", state.left);
+    b.add_u64("right", state.right);
+    b.add_bool("event", emitted);
+    Reply { state, body: b.finish() }
 }
 
 fn decode_command(body: str) -> Result<Command, JsonReadError> {
@@ -17,7 +18,7 @@ fn decode_command(body: str) -> Result<Command, JsonReadError> {
     let id = json_read_u64(json_field(request, "id"))?;
     let from = json_read_u64(json_field(request, "from"))?;
     let amount = json_read_u64(json_field(request, "amount"))?;
-    Result<Command, JsonReadError>.Ok { value: Command { id: id, from: from, amount: amount } }
+    Result<Command, JsonReadError>.Ok { value: Command { id, from, amount } }
 }
 
 // The host supplies the caller's account independently of the request body.

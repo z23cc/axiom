@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "axiom"
 path = "src/lib.rs"
 
+[features]
+default = []
+sqlite = []
+
 [dependencies]
 ed25519-dalek = "2.2"
 serde = { version = "1", features = ["derive"] }

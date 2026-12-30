@@ -4,8 +4,43 @@ pub struct JsonBuilder {
     priv fields: str,
 }
 
+impl JsonBuilder {
+    pub fn new() -> JsonBuilder {
+        JsonBuilder { fields: "" }
+    }
+
+    fn add_raw(mut self, key: str, encoded: str) -> unit {
+        let mut prefix: str = self.fields;
+        if Str.len(prefix) != 0 {
+            prefix = Str.concat(prefix, ",");
+        }
+        let field: str = Str.concat(__jv_quote(key), Str.concat(":", encoded));
+        self.fields = Str.concat(prefix, field);
+    }
+
+    pub fn add_str(mut self, key: str, value: str) -> unit {
+        self.add_raw(key, __jv_quote(value));
+    }
+
+    pub fn add_bool(mut self, key: str, value: bool) -> unit {
+        if value {
+            self.add_raw(key, "true");
+        } else {
+            self.add_raw(key, "false");
+        }
+    }
+
+    pub fn add_u64(mut self, key: str, value: u64) -> unit {
+        self.add_raw(key, __json_u64_to_str(value));
+    }
+
+    pub fn finish(self) -> str {
+        Str.concat("{", Str.concat(self.fields, "}"))
+    }
+}
+
 pub fn json_builder() -> JsonBuilder {
-    JsonBuilder { fields: "" }
+    JsonBuilder.new()
 }
 
 fn __jv_quote(s: str) -> str {

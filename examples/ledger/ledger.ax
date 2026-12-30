@@ -14,7 +14,7 @@ struct Transition { state: State, event: Option<Event> }
 struct LedgerError { code: u64 }
 
 fn initial(left: u64, right: u64) -> State {
-    State { left: left, right: right, last_id: 0, last_from: 0, last_amount: 0 }
+    State { left, right, last_id: 0, last_from: 0, last_amount: 0 }
 }
 
 fn debit(balance: u64, amount: u64) -> u64
@@ -25,14 +25,14 @@ fn debit(balance: u64, amount: u64) -> u64
 }
 
 fn credit(balance: u64, amount: u64) -> u64
-    requires { amount > 0, amount <= 18446744073709551615 - balance }
+    requires { amount > 0, amount <= U64.MAX - balance }
     ensures |r| { r > balance, r == balance + amount, r - amount == balance }
 {
     balance + amount
 }
 
 fn reject(code: u64) -> Result<Transition, LedgerError> {
-    Result<Transition, LedgerError>.Err { error: LedgerError { code: code } }
+    Result<Transition, LedgerError>.Err { error: LedgerError { code } }
 }
 
 fn apply(state: State, command: Command) -> Result<Transition, LedgerError> {
@@ -41,7 +41,7 @@ fn apply(state: State, command: Command) -> Result<Transition, LedgerError> {
         if command.from != state.last_from || command.amount != state.last_amount {
             return reject(2);
         }
-        return Result<Transition, LedgerError>.Ok { value: Transition { state: state, event: Option<Event>.None } };
+        return Result<Transition, LedgerError>.Ok { value: Transition { state, event: Option<Event>.None } };
     }
     if command.from > 1 { return reject(3); }
     if command.amount == 0 { return reject(4); }
@@ -50,7 +50,7 @@ fn apply(state: State, command: Command) -> Result<Transition, LedgerError> {
     let source = if forward { state.left } else { state.right };
     let destination = if forward { state.right } else { state.left };
     if command.amount > source { return reject(5); }
-    if command.amount > 18446744073709551615 - destination { return reject(6); }
+    if command.amount > U64.MAX - destination { return reject(6); }
     let remaining = debit(source, command.amount);
     let received = credit(destination, command.amount);
 
