@@ -82,6 +82,7 @@ impl<'a> Edits<'a> {
             .sort_by_key(|(range, _)| (range.start, range.end));
         // Shorthand such as `let (a, b) = e` puts one place of the text into the tree twice.
         self.edits.dedup();
+        let windows = self.src.contains("\r\n");
         let mut out = String::with_capacity(self.src.len() + 64);
         let mut at = 0;
         for (range, text) in &self.edits {
@@ -89,7 +90,11 @@ impl<'a> Edits<'a> {
                 return Err("two changes overlap in the source text".into());
             }
             out.push_str(&self.src[at..range.start]);
-            out.push_str(text);
+            if windows {
+                out.push_str(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
+            } else {
+                out.push_str(text);
+            }
             at = range.end;
         }
         out.push_str(&self.src[at..]);

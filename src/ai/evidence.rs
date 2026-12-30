@@ -3,6 +3,7 @@
 
 use crate::acp::FullCheckReport;
 use crate::ast::*;
+use crate::fmt;
 use crate::lexer::{tokenize, TokenKind};
 use crate::runtime::Interpreter;
 use crate::smt::{verify_single_fn, with_concrete_types, FnVerification, VerifyStatus};
@@ -59,8 +60,9 @@ pub(crate) fn unmet_preconditions(
             Item::Fn(f) => vec![&f.body],
             Item::Impl(im) => im.methods.iter().map(|f| &f.body).collect(),
             Item::Test(test) => vec![&test.body],
-            _ => continue,
+            _ => Vec::new(),
         };
+        unmet.extend(in_specification(item, strengthened));
         for body in bodies {
             let mut calls = BTreeSet::new();
             collect_block_calls(body, &mut calls);
@@ -84,9 +86,63 @@ pub(crate) fn unmet_preconditions(
     unmet
 }
 
+/// The functions of `names` that a contract, a loop invariant, a measure or a refinement type calls.
+/// The conditions there run too, and no proof shows that such a call is allowed.
+fn in_specification(item: &Item, names: &BTreeSet<String>) -> BTreeSet<String> {
+    let (specification, bodies): (String, Vec<&Block>) = match item {
+        Item::Fn(f) => (fmt::format_fn_signature(f), vec![&f.body]),
+        Item::Impl(im) => {
+            let signatures = im.methods.iter().map(fmt::format_fn_signature);
+            (
+                signatures.collect(),
+                im.methods.iter().map(|f| &f.body).collect(),
+            )
+        }
+        Item::Test(test) => (String::new(), vec![&test.body]),
+        Item::TypeAlias(_) => (fmt::format_item(item), Vec::new()),
+        _ => return BTreeSet::new(),
+    };
+    let mut found = BTreeSet::new();
+    let tokens = tokenize(&specification).unwrap_or_default();
+    for (at, token) in tokens.iter().enumerate() {
+        if at == 0 || !matches!(tokens[at - 1].kind, TokenKind::Fn | TokenKind::Dot) {
+            found.extend(name_in(&token.kind, names));
+        }
+    }
+    for body in bodies {
+        let tokens = tokenize(&fmt::format_block(body, 0)).unwrap_or_default();
+        // The number of open braces in the clause of a loop, from its keyword to its last brace.
+        let mut clause: Option<usize> = None;
+        let mut measure = false;
+        for token in &tokens {
+            match (&token.kind, &mut clause) {
+                (TokenKind::Invariant, None) => (clause, measure) = (Some(0), false),
+                (TokenKind::Ident(word), None) if word == "decreases" => {
+                    (clause, measure) = (Some(0), true);
+                }
+                // The body of the loop starts after a measure.
+                (TokenKind::LBrace, Some(0)) if measure => clause = None,
+                (TokenKind::LBrace, Some(depth)) => *depth += 1,
+                (TokenKind::RBrace, Some(depth)) if *depth <= 1 => clause = None,
+                (TokenKind::RBrace, Some(depth)) => *depth -= 1,
+                (kind, Some(_)) => found.extend(name_in(kind, names)),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn name_in(token: &TokenKind, names: &BTreeSet<String>) -> Option<String> {
+    match token {
+        TokenKind::Ident(name) if names.contains(name) => Some(name.clone()),
+        _ => None,
+    }
+}
+
 /// The functions of `names` that `body` uses as a value. Nobody can tell what calls them.
 fn function_values(body: &Block, names: &BTreeSet<String>) -> BTreeSet<String> {
-    let text = crate::fmt::format_block(body, 0);
+    let text = fmt::format_block(body, 0);
     let tokens = tokenize(&text).unwrap_or_default();
     let mut values = BTreeSet::new();
     for (at, token) in tokens.iter().enumerate() {
