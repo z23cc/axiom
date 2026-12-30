@@ -1,12 +1,9 @@
 use crate::ast::*;
-use crate::durable_sqlite::{
-    column_codec, validate_module_schema, Access, Codec, Snapshot, SqliteStore,
-};
+use crate::durable_sqlite::{validate_module_schema, Access, Codec, Snapshot, SqliteStore};
 use crate::fmt;
 use crate::json;
 use crate::runtime::{Interpreter, Value};
-use crate::tier_split::{split_fullstack, SplitBundle};
-use crate::verify::expr_ty::DeclaredTypes;
+use crate::tier_split::{split_fullstack, RpcEndpoint, SplitBundle};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -184,35 +181,35 @@ fn with_refinement_checks(m: &Module) -> Module {
 }
 
 /// Checks `arg` against the condition of each refinement type that `ty` goes through. The base is
-/// first, because a condition can rely on the one before it. Returns whether there was a condition.
+/// first, because a condition can rely on the one before it.
 fn check_refinements(
     interp: &mut Interpreter,
     m: &Module,
     ty: &TypeExpr,
     arg: &Value,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let name = match ty {
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
             return check_refinements(interp, m, inner, arg)
         }
         TypeExpr::Named(name) => name,
-        _ => return Ok(false),
+        _ => return Ok(()),
     };
     let alias = m.items.iter().find_map(|it| match it {
         Item::TypeAlias(alias) if alias.name == *name => Some(alias),
         _ => None,
     });
     let Some(alias) = alias else {
-        return Ok(false);
+        return Ok(());
     };
     // This ends, because Tier 0 refuses a cycle of aliases.
-    let checked = check_refinements(interp, m, &alias.base_ty, arg)?;
+    check_refinements(interp, m, &alias.base_ty, arg)?;
     if is_plain(alias) {
-        return Ok(checked);
+        return Ok(());
     }
     let condition = fmt::format_expr(&alias.predicate);
     match interp.call_fn(&refinement_fn(name), &mut [arg.clone()]) {
-        Ok(Value::Bool(true)) => Ok(true),
+        Ok(Value::Bool(true)) => Ok(()),
         Ok(_) => Err(format!("not a `{name}`, which needs `{condition}`")),
         Err(fault) => Err(format!(
             "cannot check `{condition}` of `{name}`: {}",
@@ -257,8 +254,8 @@ pub fn serve_blocking(
     println!("  RPC Manifest: {}/rpc_manifest.json", srv.base_url);
     for ep in &srv.bundle.rpc_endpoints {
         println!(
-            "  RPC [id={}] POST {}/rpc/{} (secret_safe={})",
-            ep.id, srv.base_url, ep.name, ep.secret_safe
+            "  RPC POST {}/rpc/{} (from `{}`)",
+            srv.base_url, ep.name, ep.client_fn
         );
     }
     if let Some(h) = srv.handle {
@@ -492,20 +489,17 @@ fn respond(request: &Request, service: &Service) -> Result<Response, String> {
             Response::ok("text/javascript", bundle.client_bridge_mjs.as_bytes())
         }
         ("POST", p) if p.starts_with("/rpc/") => {
-            let fn_name = &p[5..];
-            let target_fn = bundle.server_module.items.iter().find_map(|it| match it {
-                Item::Fn(f) if f.name == fn_name => Some(f),
-                _ => None,
-            });
-            let Some(fdef) = target_fn else {
+            let name = &p[5..];
+            // Only these. The other functions of the server trust their caller.
+            let Some(endpoint) = bundle.rpc_endpoints.iter().find(|ep| ep.name == name) else {
                 return Ok(Response::error(
                     "404 Not Found",
-                    &format!("unknown RPC endpoint '{}'", fn_name),
+                    &format!("unknown RPC endpoint '{name}'"),
                 ));
             };
-            match decode_args(&request.body, fdef, &service.module) {
-                Ok(args) => call_rpc(fdef, args, service)?,
-                Err(e) => Response::rpc_error(fn_name, &e),
+            match decode_args(&request.body, endpoint) {
+                Ok(args) => call_rpc(endpoint, args, service)?,
+                Err(e) => Response::rpc_error(name, &e),
             }
         }
         _ => Response::json("404 Not Found", "{\"error\":\"not found\"}".into()),
@@ -514,7 +508,7 @@ fn respond(request: &Request, service: &Service) -> Result<Response, String> {
 
 /// The arguments in `{"args": [...]}`, one for each parameter of `f` and of its type. No body is
 /// the same as no arguments.
-fn decode_args(body: &[u8], f: &FnDef, m: &Module) -> Result<Vec<Value>, String> {
+fn decode_args(body: &[u8], f: &RpcEndpoint) -> Result<Vec<Value>, String> {
     let body = std::str::from_utf8(body).map_err(|_| "the body is not valid UTF-8")?;
     let parsed = if body.trim().is_empty() {
         json::Value::Array(Vec::new())
@@ -536,13 +530,11 @@ fn decode_args(body: &[u8], f: &FnDef, m: &Module) -> Result<Vec<Value>, String>
             args.len()
         ));
     }
-    let types = DeclaredTypes::of(m);
-    let decode = |(p, arg): (&Param, &json::Value)| {
-        column_codec(&p.ty, &types)
-            .and_then(|codec| decode_arg(arg, &codec))
-            .map_err(|e| format!("argument `{}` of '{}': {e}", p.name, f.name))
+    let decode = |((p, codec), arg): ((&Param, &Codec), &json::Value)| {
+        decode_arg(arg, codec).map_err(|e| format!("argument `{}` of '{}': {e}", p.name, f.name))
     };
-    f.params.iter().zip(args).map(decode).collect()
+    let params = f.params.iter().zip(&f.arg_codecs);
+    params.zip(args).map(decode).collect()
 }
 
 fn decode_arg(arg: &json::Value, codec: &Codec) -> Result<Value, String> {
@@ -555,9 +547,14 @@ fn decode_arg(arg: &json::Value, codec: &Codec) -> Result<Value, String> {
             let x = n.parse().ok().filter(|x: &f64| x.is_finite());
             x.map(Value::F64)
         }
+        // JSON has no numbers for these.
+        (Codec::F64, Text(s)) => match s.as_str() {
+            "NaN" => Some(Value::F64(f64::NAN)),
+            "Infinity" => Some(Value::F64(f64::INFINITY)),
+            "-Infinity" => Some(Value::F64(f64::NEG_INFINITY)),
+            _ => None,
+        },
         (Codec::Bool, Bool(b)) => Some(Value::Bool(*b)),
-        // The generated client bridge sends every argument as a number.
-        (Codec::Bool, Number(n)) if n == "0" || n == "1" => Some(Value::Bool(n == "1")),
         (Codec::Str, Text(s)) => Some(Value::Str(s.as_str().into())),
         _ => None,
     };
@@ -574,9 +571,29 @@ fn decode_arg(arg: &json::Value, codec: &Codec) -> Result<Value, String> {
     })
 }
 
+/// `value` as JSON, in the form that `decode_arg` and the client bridge read.
+fn encode_result(value: &Value, codec: Option<&Codec>) -> Result<String, String> {
+    Ok(match (codec, value) {
+        (None, _) => "null".into(),
+        (Some(Codec::U64), Value::U64(n)) => n.to_string(),
+        (Some(Codec::I64), Value::I64(n)) => n.to_string(),
+        (Some(Codec::Key(_)), Value::Key(_, k)) => k.to_string(),
+        (Some(Codec::Bool), Value::Bool(b)) => b.to_string(),
+        (Some(Codec::Str), Value::Str(s)) => {
+            json::esc(s.as_utf8().ok_or("the result is text that is not UTF-8")?)
+        }
+        // The shortest text that reads as the same number.
+        (Some(Codec::F64), Value::F64(x)) if x.is_finite() => format!("{x:?}"),
+        (Some(Codec::F64), Value::F64(x)) if x.is_nan() => json::esc("NaN"),
+        (Some(Codec::F64), Value::F64(x)) if *x > 0.0 => json::esc("Infinity"),
+        (Some(Codec::F64), Value::F64(_)) => json::esc("-Infinity"),
+        (Some(codec), _) => return Err(format!("the result is not of type {}", codec.name())),
+    })
+}
+
 /// Runs `f` on the durable tables and stores what it changed. The reply is only written after the
 /// commit.
-fn call_rpc(f: &FnDef, mut args: Vec<Value>, service: &Service) -> Result<Response, String> {
+fn call_rpc(f: &RpcEndpoint, mut args: Vec<Value>, service: &Service) -> Result<Response, String> {
     let m = &service.module;
     let mut interp = live_interpreter(m)?;
     let store = SqliteStore::open(&service.db_path)?;
@@ -585,23 +602,11 @@ fn call_rpc(f: &FnDef, mut args: Vec<Value>, service: &Service) -> Result<Respon
         for arg in &mut args {
             loaded.key_to_world(arg);
         }
-        // Only now, because a condition can read the tables.
-        let mut checked = false;
         for (p, arg) in f.params.iter().zip(&args) {
-            match check_refinements(interp, m, &p.ty, arg) {
-                Ok(any) => checked |= any,
-                Err(e) => {
-                    let e = format!("argument `{}` of '{}': {e}", p.name, f.name);
-                    return Ok(Err(e));
-                }
+            if let Err(e) = check_refinements(interp, m, &p.ty, arg) {
+                let e = format!("argument `{}` of '{}': {e}", p.name, f.name);
+                return Ok(Err(e));
             }
-        }
-        // Tier 0 accepts a condition that calls a function with effects.
-        if checked && loaded.is_changed(m, &interp.world)? {
-            return Ok(Err(format!(
-                "a condition of the parameters of '{}' changed a durable table. Nothing was stored",
-                f.name
-            )));
         }
         // The conditions do not count towards the step limit of the handler.
         interp.world.steps = 0;
@@ -609,48 +614,45 @@ fn call_rpc(f: &FnDef, mut args: Vec<Value>, service: &Service) -> Result<Respon
         Ok::<_, String>(result.map_err(|fault| fault.display()))
     };
 
-    let outcome: Result<(Value, usize), String> = if may_write(f, m) {
+    // Before the commit, so that an error stores nothing.
+    let encoded = |loaded: &Snapshot, mut result: Value| {
+        loaded.keys_from_world(&mut result)?;
+        encode_result(&result, f.result_codec.as_ref())
+    };
+
+    let outcome: Result<(String, usize), String> = if may_write(f, m) {
         // One transaction for all of it, so that no other program can commit in between.
         store.transaction(Access::Write, || {
             let mut loaded = store.load(m, &mut interp.world)?;
-            let mut result = match run(&mut interp, &mut loaded)? {
+            let result = match run(&mut interp, &mut loaded)? {
                 Ok(result) => result,
                 Err(e) => return Ok(Err(e)),
             };
             let written = store.write_changes(m, &interp.world, &loaded)?;
-            loaded.keys_from_world(&mut result)?;
-            Ok(Ok((result, written)))
+            Ok(Ok((encoded(&loaded, result)?, written)))
         })?
     } else {
         let mut loaded = store.transaction(Access::Read, || store.load(m, &mut interp.world))?;
         match run(&mut interp, &mut loaded)? {
-            Ok(mut result) => {
+            Ok(result) => {
                 if loaded.is_changed(m, &interp.world)? {
                     return Err(format!(
                         "'{}' changed a durable table that it does not declare in `uses`. Nothing was stored",
                         f.name
                     ));
                 }
-                loaded.keys_from_world(&mut result)?;
-                Ok((result, 0))
+                Ok((encoded(&loaded, result)?, 0))
             }
             Err(e) => Err(e),
         }
     };
 
     Ok(match outcome {
-        Ok((val, persisted)) => {
-            let res_str = match val {
-                Value::U64(u) => u.to_string(),
-                Value::I64(i) => i.to_string(),
-                Value::Bool(b) => b.to_string(),
-                Value::Key(_, id) => id.to_string(),
-                other => json::esc(&other.display()),
-            };
+        Ok((result, persisted)) => {
             let ok_json = format!(
                 "{{\"ok\":true,\"endpoint\":{},\"result\":{},\"persisted_rows\":{}}}",
                 json::esc(&f.name),
-                res_str,
+                result,
                 persisted
             );
             Response::json("200 OK", ok_json)
@@ -660,7 +662,7 @@ fn call_rpc(f: &FnDef, mut args: Vec<Value>, service: &Service) -> Result<Respon
 }
 
 /// `uses` names a table for reading as well. The handler of a declared effect can use any table.
-fn may_write(f: &FnDef, m: &Module) -> bool {
+fn may_write(f: &RpcEndpoint, m: &Module) -> bool {
     m.items.iter().any(|it| match it {
         Item::Table(t) => t.durable && f.uses.contains(&t.name),
         Item::Effect(e) => f.uses.contains(&e.name),

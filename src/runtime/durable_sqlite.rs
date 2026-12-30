@@ -57,6 +57,17 @@ impl Codec {
         }
     }
 
+    /// The type that a client of the server uses for these values. A key is a number there.
+    pub(crate) fn ty(&self) -> TypeExpr {
+        match self {
+            Codec::U64 | Codec::Key(_) => TypeExpr::U64,
+            Codec::I64 => TypeExpr::I64,
+            Codec::F64 => TypeExpr::F64,
+            Codec::Bool => TypeExpr::Bool,
+            Codec::Str => TypeExpr::Str,
+        }
+    }
+
     fn sql_type(&self) -> &'static str {
         match self {
             Codec::U64 | Codec::I64 | Codec::Bool | Codec::Key(_) => "INTEGER",

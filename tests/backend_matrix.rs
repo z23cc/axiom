@@ -11,11 +11,10 @@ use std::process::{Command, Stdio};
 fn wasm_result(bytes: &[u8]) -> i64 {
     const RUN: &str = r#"
         const bytes = require('node:fs').readFileSync(0);
-        const env = {
-            rpc_call() { throw new Error("unexpected RPC"); },
-            clock_now: () => 0n
-        };
-        const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env });
+        const env = { clock_now: () => 0n };
+        const unexpected = () => { throw new Error("unexpected RPC"); };
+        const rpc = new Proxy({}, { get: () => unexpected });
+        const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env, rpc });
         const result = require('node:vm').runInNewContext(
             'instance.exports.main()', { instance }, { timeout: 5000 }
         );
@@ -163,7 +162,6 @@ macro_rules! case {
 
 #[test]
 fn wasm_short_circuit_skips_rpc_calls_in_ast_lowering() {
-    use axiom::codegen_wasm::{emit_wasm_module, RpcSiteBinding};
     let module = axiom::parser::parse_module(
         "module rpc
          @client fn main() -> u64 {
@@ -173,26 +171,41 @@ fn wasm_short_circuit_skips_rpc_calls_in_ast_lowering() {
          }",
     )
     .unwrap();
-    let bindings = (0..2)
-        .map(|index| {
-            (
-                ("main".to_string(), index),
-                RpcSiteBinding {
-                    rpc_id: index as i32,
-                    captured_vars: Vec::new(),
-                },
-            )
-        })
-        .collect();
-    let wasm = emit_wasm_module(&module, &bindings).unwrap();
-    assert_eq!(wasm.rpc_imports_used, 2);
-    assert_eq!(wasm_result(&wasm.bytes), 42);
+    let split = axiom::tier_split::split_fullstack(&module).unwrap();
+    assert_eq!(split.rpc_endpoints.len(), 2);
+    assert_eq!(wasm_result(&split.client_wasm), 42);
+}
+
+/// Runs `checks` on the exports `e` of the client of `source`. Each `@server` block returns 5.
+fn check_client(source: &str, checks: &str) {
+    let module = axiom::parser::parse_module(source).unwrap();
+    let split = axiom::tier_split::split_fullstack(&module).unwrap();
+    let script = format!(
+        r#"
+        const assert = require('node:assert/strict');
+        const env = {{ clock_now: () => 0n }};
+        const rpc = new Proxy({{}}, {{ get: () => () => 5n }});
+        const wasm = new WebAssembly.Module(require('node:fs').readFileSync(0));
+        const e = new WebAssembly.Instance(wasm, {{ env, rpc }}).exports;
+        {checks}
+        "#
+    );
+    let mut node = Command::new("node")
+        .args(["-e", &script])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute Wasm");
+    let mut stdin = node.stdin.take().unwrap();
+    stdin.write_all(&split.client_wasm).unwrap();
+    drop(stdin);
+    let out = node.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
 }
 
 #[test]
 fn wasm_parfor_and_rpc_if_produce_valid_modules() {
-    use axiom::codegen_wasm::{emit_wasm_module, RpcSiteBinding};
-    use std::collections::BTreeMap;
+    use axiom::codegen_wasm::emit_wasm_module;
 
     let parfor = r#"module parfor
 fn sum(n: u64) -> u64 {
@@ -215,38 +228,15 @@ fn main() -> u64 { sum(100) }
 }
 fn main() -> u64 { 0 }
 "#;
-    let mut bindings = BTreeMap::new();
-    bindings.insert(
-        ("enough".to_string(), 0),
-        RpcSiteBinding {
-            rpc_id: 0,
-            captured_vars: Vec::new(),
-        },
+    check_client(
+        rpc_if,
+        r#"
+        assert.equal(e.enough(3n), 1n);
+        assert.equal(e.enough(5n), 1n);
+        assert.equal(e.enough(6n), 0n);
+        assert.equal(e.enough(0n), 0n);
+        "#,
     );
-    let wasm = emit_wasm_module(&axiom::parser::parse_module(rpc_if).unwrap(), &bindings).unwrap();
-    let mut node = Command::new("node")
-        .args([
-            "-e",
-            r#"
-            const assert = require('node:assert/strict');
-            const env = { rpc_call: () => 5n, clock_now: () => 0n };
-            const e = new WebAssembly.Instance(
-                new WebAssembly.Module(require('node:fs').readFileSync(0)),
-                { env }
-            ).exports;
-            assert.equal(e.enough(3n), 1n);
-            assert.equal(e.enough(5n), 1n);
-            assert.equal(e.enough(6n), 0n);
-            assert.equal(e.enough(0n), 0n);
-            "#,
-        ])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Node.js is required to execute Wasm");
-    node.stdin.take().unwrap().write_all(&wasm.bytes).unwrap();
-    let out = node.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
 
     let rpc_tail = r#"module tail
 fn log(x: u64) -> u64 { x + 1 }
@@ -257,37 +247,13 @@ fn log(x: u64) -> u64 { x + 1 }
 }
 fn main() -> u64 { 0 }
 "#;
-    let mut bindings = BTreeMap::new();
-    bindings.insert(
-        ("show".to_string(), 0),
-        RpcSiteBinding {
-            rpc_id: 0,
-            captured_vars: Vec::new(),
-        },
+    check_client(
+        rpc_tail,
+        r#"
+        assert.equal(e.show(3n), 5n);
+        assert.equal(e.show(6n), 5n);
+        "#,
     );
-    let wasm =
-        emit_wasm_module(&axiom::parser::parse_module(rpc_tail).unwrap(), &bindings).unwrap();
-    let mut node = Command::new("node")
-        .args([
-            "-e",
-            r#"
-            const assert = require('node:assert/strict');
-            const env = { rpc_call: () => 5n, clock_now: () => 0n };
-            const e = new WebAssembly.Instance(
-                new WebAssembly.Module(require('node:fs').readFileSync(0)),
-                { env }
-            ).exports;
-            assert.equal(e.show(3n), 5n);
-            assert.equal(e.show(6n), 5n);
-            "#,
-        ])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Node.js is required to execute Wasm");
-    node.stdin.take().unwrap().write_all(&wasm.bytes).unwrap();
-    let out = node.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
 }
 
 #[test]

@@ -1,25 +1,34 @@
+//! Splits one checked program into a server and a client that calls it.
+
 use crate::acp;
 use crate::ast::*;
-use crate::codegen_wasm::{emit_wasm_module, RpcSiteBinding};
-use crate::csg::semantic_hash;
-use crate::durable_sqlite::generate_schema_sql;
+use crate::check::check_module;
+use crate::codegen_wasm::emit_wasm_module_with_str_abi;
+use crate::durable_sqlite::{generate_schema_sql, Codec};
 use crate::fmt;
 use crate::json;
-use crate::smt::VerifyStatus;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::parser::parse_module;
+use parts::{part, Part};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+mod parts;
+
+/// The only description of an endpoint. The manifest, the imports of `client.wasm`, the bridge and
+/// the server follow it.
 #[derive(Debug, Clone)]
 pub struct RpcEndpoint {
-    pub id: i32,
     pub name: String,
     pub client_fn: String,
-    pub params: Vec<(String, TypeExpr)>,
+    pub params: Vec<Param>,
+    /// How each argument is sent.
+    pub(crate) arg_codecs: Vec<Codec>,
     pub ret_ty: TypeExpr,
+    /// How the result is sent. `None` is a block without a value.
+    pub(crate) result_codec: Option<Codec>,
     pub uses: Vec<String>,
     pub hash: String,
-    pub secret_safe: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -35,500 +44,113 @@ pub struct SplitBundle {
     pub client_bridge_mjs: String,
 }
 
-/// Automatic Multi-Tier Full-Stack Slicer:
-/// Takes a single verified `.ax` module and splits it into:
-///   1. Server module (durable tables + `@server` fns + auto-extracted typed RPC handlers)
-///   2. Client module compiled directly to `client.wasm` (zero `@server` secrets included!)
-///   3. `schema.sql` for ACID SQLite persistence
-///   4. `rpc_manifest.json` + `client_bridge.mjs` typed ESM bridge
+/// Takes one checked module and makes:
+///   1. The server module: what `@server` functions, `main` and the `@server` blocks of the client
+///      reach, and the tables
+///   2. `client.wasm`: what `@client` functions reach
+///   3. `schema.sql` for the durable tables
+///   4. `rpc_manifest.json` and `client_bridge.mjs`, which connect them
 pub fn split_fullstack(m: &Module) -> Result<SplitBundle, String> {
-    // 1. Verify Tier 0 + Tier 1 before splitting!
     let report = acp::analyze_module(m);
-    if report.tier0.has_errors() {
+    if !report.allows_codegen() {
         return Err(format!(
-            "cannot split module with Tier 0 errors:\n{}",
-            acp::render_check_human(&report)
-        ));
-    }
-    if report
-        .tier1
-        .iter()
-        .any(|v| v.status == VerifyStatus::ProofFailed)
-    {
-        return Err(format!(
-            "cannot split module with failed Tier 1 Z3 proofs:\n{}",
+            "cannot split a module with verification errors:\n{}",
             acp::render_check_human(&report)
         ));
     }
 
-    let mut server_items: Vec<Item> = Vec::new();
-    let mut client_items: Vec<Item> = Vec::new();
-    let mut rpc_endpoints: Vec<RpcEndpoint> = Vec::new();
-    let mut rpc_bindings: BTreeMap<(String, usize), RpcSiteBinding> = BTreeMap::new();
-
-    for item in &m.items {
-        match item {
-            Item::Struct(_) | Item::Typestate(_) | Item::Effect(_) => {
-                server_items.push(item.clone());
-                client_items.push(item.clone());
-            }
-            Item::ExternFn(_) | Item::Test(_) => {
-                server_items.push(item.clone());
-            }
-            Item::Table(t) => {
-                if t.tier == Tier::Client {
-                    client_items.push(item.clone());
-                } else {
-                    server_items.push(item.clone());
-                }
-            }
-            Item::Fn(f) => {
-                if f.tier == Tier::Client {
-                    // Extract every `@server { ... }` RPC block inside this `@client` function!
-                    let param_types: BTreeMap<String, TypeExpr> = f
-                        .params
-                        .iter()
-                        .map(|p| (p.name.clone(), p.ty.clone()))
-                        .collect();
-                    let mut site_idx = 0usize;
-                    extract_rpcs_from_block(
-                        &f.body,
-                        f,
-                        &param_types,
-                        &mut site_idx,
-                        &mut rpc_endpoints,
-                        &mut rpc_bindings,
-                        &mut server_items,
-                    );
-                    client_items.push(Item::Fn(f.clone()));
-                } else if f.tier == Tier::Server {
-                    server_items.push(Item::Fn(f.clone()));
-                } else {
-                    // Shared functions go to server, and scalar pure helpers also go to client
-                    server_items.push(Item::Fn(f.clone()));
-                    if f.uses.is_empty() && f.name != "main" {
-                        client_items.push(Item::Fn(f.clone()));
-                    }
-                }
-            }
-            Item::TypeAlias(_) | Item::Trait(_) | Item::Impl(_) => {
-                server_items.push(item.clone());
-                client_items.push(item.clone());
-            }
-        }
+    if !(m.items.iter()).any(|item| matches!(item, Item::Fn(f) if f.tier == Tier::Client)) {
+        return Err("the program has no `@client` function".into());
     }
-
-    let server_module = Module {
-        name: format!("{}_server", m.name),
-        imports: Vec::new(),
-        items: server_items,
-        public_symbols: std::collections::BTreeSet::new(),
-        private_symbols: std::collections::BTreeSet::new(),
-        pure_modules: m.pure_modules.clone(),
-        visibility_violations: Vec::new(),
-    };
-    let client_module = Module {
-        name: format!("{}_client", m.name),
-        imports: Vec::new(),
+    let Part {
         items: client_items,
-        public_symbols: std::collections::BTreeSet::new(),
-        private_symbols: std::collections::BTreeSet::new(),
+        endpoints,
+        handlers,
+    } = part(m, Tier::Client)?;
+    let mut with_handlers = m.clone();
+    (with_handlers.items).extend(handlers.into_iter().map(Item::Fn));
+    let server_items = part(&with_handlers, Tier::Server)?.items;
+    let module = |part: &str, items: Vec<Item>| Module {
+        name: format!("{}_{part}", m.name),
+        imports: Vec::new(),
+        items,
+        public_symbols: Default::default(),
+        private_symbols: Default::default(),
         pure_modules: m.pure_modules.clone(),
         visibility_violations: Vec::new(),
     };
+    let server_module = module("server", server_items);
+    let client_module = module("client", client_items);
 
-    let schema_sql = generate_schema_sql(m);
-    let wasm_res = emit_wasm_module(&client_module, &rpc_bindings)?;
-
-    let rpc_manifest_json =
-        build_rpc_manifest_json(&m.name, &rpc_endpoints, &wasm_res.exported_fns);
-    let client_bridge_mjs =
-        build_client_bridge_mjs(&m.name, &rpc_endpoints, &wasm_res.exported_fns);
+    let report = acp::analyze_module(&server_module);
+    if !report.allows_codegen() {
+        return Err(format!(
+            "the server part does not pass the checks without the client. The server cannot call `@client` functions, and it checks no condition that is only in the client:\n{}",
+            acp::render_check_human(&report)
+        ));
+    }
+    let wasm = emit_wasm_module_with_str_abi(&client_module, &rpc_imports(&endpoints))?;
 
     Ok(SplitBundle {
         module_name: m.name.clone(),
+        schema_sql: generate_schema_sql(&server_module),
+        rpc_manifest_json: build_rpc_manifest_json(&m.name, &endpoints, &wasm.exported_fns),
+        client_bridge_mjs: build_client_bridge_mjs(&m.name, &endpoints, &wasm.exported_fns),
         server_module,
         client_module,
-        rpc_endpoints,
-        schema_sql,
-        client_wasm: wasm_res.bytes,
-        client_exports: wasm_res.exported_fns,
-        rpc_manifest_json,
-        client_bridge_mjs,
+        rpc_endpoints: endpoints,
+        client_wasm: wasm.bytes,
+        client_exports: wasm.exported_fns,
     })
 }
 
 pub fn write_split_bundle(bundle: &SplitBundle, out_dir: &Path) -> Result<(), String> {
+    let server = fmt::format_module(&bundle.server_module);
+    let written = parse_module(&server).map_err(|e| {
+        let at = e.span;
+        format!("server.ax:{}:{}: {}", at.line, at.col, e.message)
+    })?;
+    let checked = check_module(&written);
+    if let Some(d) = checked.diagnostics.iter().find(|d| d.severity == "ERROR") {
+        return Err(format!("server.ax:{}:{}: {}", d.line, d.col, d.message));
+    }
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {}", out_dir.display(), e))?;
-    fs::write(
-        out_dir.join("server.ax"),
-        fmt::format_module(&bundle.server_module),
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(out_dir.join("client.wasm"), &bundle.client_wasm).map_err(|e| e.to_string())?;
-    fs::write(out_dir.join("schema.sql"), &bundle.schema_sql).map_err(|e| e.to_string())?;
-    fs::write(out_dir.join("rpc_manifest.json"), &bundle.rpc_manifest_json)
-        .map_err(|e| e.to_string())?;
-    fs::write(out_dir.join("client_bridge.mjs"), &bundle.client_bridge_mjs)
-        .map_err(|e| e.to_string())?;
+    let files: [(&str, &[u8]); 5] = [
+        ("server.ax", server.as_bytes()),
+        ("client.wasm", &bundle.client_wasm),
+        ("schema.sql", bundle.schema_sql.as_bytes()),
+        ("rpc_manifest.json", bundle.rpc_manifest_json.as_bytes()),
+        ("client_bridge.mjs", bundle.client_bridge_mjs.as_bytes()),
+    ];
+    for (name, content) in files {
+        let path = out_dir.join(name);
+        fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
     Ok(())
 }
 
-fn extract_rpcs_from_block(
-    blk: &Block,
-    client_fn: &FnDef,
-    param_types: &BTreeMap<String, TypeExpr>,
-    site_idx: &mut usize,
-    endpoints: &mut Vec<RpcEndpoint>,
-    bindings: &mut BTreeMap<(String, usize), RpcSiteBinding>,
-    server_items: &mut Vec<Item>,
-) {
-    for stmt in &blk.stmts {
-        match stmt {
-            Stmt::Let { value, .. }
-            | Stmt::Assign { value, .. }
-            | Stmt::ExprStmt { expr: value, .. } => {
-                extract_rpcs_from_expr(
-                    value,
-                    client_fn,
-                    param_types,
-                    site_idx,
-                    endpoints,
-                    bindings,
-                    server_items,
-                );
-            }
-            Stmt::Return { value: Some(v), .. } => {
-                extract_rpcs_from_expr(
-                    v,
-                    client_fn,
-                    param_types,
-                    site_idx,
-                    endpoints,
-                    bindings,
-                    server_items,
-                );
-            }
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                extract_rpcs_from_expr(
-                    cond,
-                    client_fn,
-                    param_types,
-                    site_idx,
-                    endpoints,
-                    bindings,
-                    server_items,
-                );
-                extract_rpcs_from_block(
-                    then_blk,
-                    client_fn,
-                    param_types,
-                    site_idx,
-                    endpoints,
-                    bindings,
-                    server_items,
-                );
-                if let Some(eb) = else_blk {
-                    extract_rpcs_from_block(
-                        eb,
-                        client_fn,
-                        param_types,
-                        site_idx,
-                        endpoints,
-                        bindings,
-                        server_items,
-                    );
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                extract_rpcs_from_expr(
-                    cond,
-                    client_fn,
-                    param_types,
-                    site_idx,
-                    endpoints,
-                    bindings,
-                    server_items,
-                );
-                extract_rpcs_from_block(
-                    body,
-                    client_fn,
-                    param_types,
-                    site_idx,
-                    endpoints,
-                    bindings,
-                    server_items,
-                );
-            }
-            Stmt::ForRange {
-                start, end, body, ..
-            } => {
-                extract_rpcs_from_expr(
-                    start,
-                    client_fn,
-                    param_types,
-                    site_idx,
-                    endpoints,
-                    bindings,
-                    server_items,
-                );
-                extract_rpcs_from_expr(
-                    end,
-                    client_fn,
-                    param_types,
-                    site_idx,
-                    endpoints,
-                    bindings,
-                    server_items,
-                );
-                extract_rpcs_from_block(
-                    body,
-                    client_fn,
-                    param_types,
-                    site_idx,
-                    endpoints,
-                    bindings,
-                    server_items,
-                );
-            }
-            _ => {}
-        }
-    }
-    if let Some(ref tail) = blk.tail {
-        extract_rpcs_from_expr(
-            tail,
-            client_fn,
-            param_types,
-            site_idx,
-            endpoints,
-            bindings,
-            server_items,
-        );
-    }
-}
-
-fn extract_rpcs_from_expr(
-    expr: &Expr,
-    client_fn: &FnDef,
-    param_types: &BTreeMap<String, TypeExpr>,
-    site_idx: &mut usize,
-    endpoints: &mut Vec<RpcEndpoint>,
-    bindings: &mut BTreeMap<(String, usize), RpcSiteBinding>,
-    server_items: &mut Vec<Item>,
-) {
-    match expr {
-        Expr::TierRpc {
-            tier: Tier::Server,
-            body,
-            span,
-        } => {
-            let rpc_id = endpoints.len() as i32;
-            let cur_site = *site_idx;
-            *site_idx += 1;
-
-            let mut free_vars = BTreeSet::new();
-            collect_vars_in_block(body, &mut free_vars);
-
-            let mut captured_params = Vec::new();
-            let mut captured_names = Vec::new();
-            for p in &client_fn.params {
-                if free_vars.contains(&p.name) {
-                    captured_params.push(Param {
-                        mode: ParamMode::Read,
-                        name: p.name.clone(),
-                        ty: p.ty.clone(),
-                        span: p.span,
-                    });
-                    captured_names.push(p.name.clone());
-                }
-            }
-
-            let rpc_name = format!("__rpc_{}_{}", client_fn.name, cur_site);
-            let rpc_fn = FnDef {
-                tier: Tier::Server,
-                reactive: false,
-                memo: false,
-                fast_math: false,
-                is_priv: false,
-                origin_module: client_fn.origin_module.clone(),
-                name: rpc_name.clone(),
-                type_params: Vec::new(),
-                type_bounds: Vec::new(),
-                params: captured_params.clone(),
-                ret_ty: TypeExpr::U64,
-                uses: client_fn.uses.clone(),
-                fails: client_fn.fails.clone(),
-                requires: Vec::new(),
-                ensures_bind: None,
-                ensures: Vec::new(),
-                decreases: None,
-                body: body.clone(),
-                span: *span,
-            };
-
-            let hash = semantic_hash(&fmt::format_item(&Item::Fn(rpc_fn.clone())), &[]);
-            let secret_safe = captured_params.iter().all(|p| !p.ty.is_secret());
-
-            endpoints.push(RpcEndpoint {
-                id: rpc_id,
-                name: rpc_name,
-                client_fn: client_fn.name.clone(),
-                params: captured_params
-                    .iter()
-                    .map(|p| (p.name.clone(), p.ty.clone()))
-                    .collect(),
-                ret_ty: TypeExpr::U64,
-                uses: client_fn.uses.clone(),
-                hash,
-                secret_safe,
-            });
-            bindings.insert(
-                (client_fn.name.clone(), cur_site),
-                RpcSiteBinding {
-                    rpc_id,
-                    captured_vars: captured_names,
-                },
-            );
-            server_items.push(Item::Fn(rpc_fn));
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            extract_rpcs_from_expr(
-                lhs,
-                client_fn,
-                param_types,
-                site_idx,
-                endpoints,
-                bindings,
-                server_items,
-            );
-            extract_rpcs_from_expr(
-                rhs,
-                client_fn,
-                param_types,
-                site_idx,
-                endpoints,
-                bindings,
-                server_items,
-            );
-        }
-        Expr::Unary { expr: inner, .. }
-        | Expr::FieldAccess { expr: inner, .. }
-        | Expr::Declassify { expr: inner, .. }
-        | Expr::Sanitize { expr: inner, .. } => {
-            extract_rpcs_from_expr(
-                inner,
-                client_fn,
-                param_types,
-                site_idx,
-                endpoints,
-                bindings,
-                server_items,
-            );
-        }
-        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
-            for a in args {
-                extract_rpcs_from_expr(
-                    &a.expr,
-                    client_fn,
-                    param_types,
-                    site_idx,
-                    endpoints,
-                    bindings,
-                    server_items,
-                );
-            }
-        }
-        Expr::IfExpr {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            extract_rpcs_from_expr(
-                cond,
-                client_fn,
-                param_types,
-                site_idx,
-                endpoints,
-                bindings,
-                server_items,
-            );
-            extract_rpcs_from_block(
-                then_blk,
-                client_fn,
-                param_types,
-                site_idx,
-                endpoints,
-                bindings,
-                server_items,
-            );
-            extract_rpcs_from_block(
-                else_blk,
-                client_fn,
-                param_types,
-                site_idx,
-                endpoints,
-                bindings,
-                server_items,
-            );
-        }
-        _ => {}
-    }
-}
-
-fn collect_vars_in_block(blk: &Block, out: &mut BTreeSet<String>) {
-    for stmt in &blk.stmts {
-        match stmt {
-            Stmt::Let { value, .. }
-            | Stmt::Assign { value, .. }
-            | Stmt::ExprStmt { expr: value, .. } => collect_vars_in_expr(value, out),
-            Stmt::Return { value: Some(v), .. } => collect_vars_in_expr(v, out),
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                collect_vars_in_expr(cond, out);
-                collect_vars_in_block(then_blk, out);
-                if let Some(eb) = else_blk {
-                    collect_vars_in_block(eb, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(ref t) = blk.tail {
-        collect_vars_in_expr(t, out);
-    }
-}
-
-fn collect_vars_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
-    match e {
-        Expr::Var(n, _) => {
-            out.insert(n.clone());
-        }
-        Expr::TableIndex { key, .. } => collect_vars_in_expr(key, out),
-        Expr::FieldAccess { expr: x, .. }
-        | Expr::Unary { expr: x, .. }
-        | Expr::Declassify { expr: x, .. }
-        | Expr::Sanitize { expr: x, .. } => collect_vars_in_expr(x, out),
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_vars_in_expr(lhs, out);
-            collect_vars_in_expr(rhs, out);
-        }
-        Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
-            for a in args {
-                collect_vars_in_expr(&a.expr, out);
-            }
-        }
-        _ => {}
-    }
+fn rpc_imports(endpoints: &[RpcEndpoint]) -> BTreeMap<String, ExternFnDef> {
+    let import = |ep: &RpcEndpoint| ExternFnDef {
+        name: ep.name.clone(),
+        link_name: ep.name.clone(),
+        params: (ep.params.iter().zip(&ep.arg_codecs))
+            .map(|(p, codec)| Param {
+                ty: codec.ty(),
+                ..p.clone()
+            })
+            .collect(),
+        ret_ty: ep.result_codec.as_ref().map_or(TypeExpr::Unit, Codec::ty),
+        uses: None,
+        trusted_stdlib: false,
+        is_priv: false,
+        origin_module: None,
+        c_signature: None,
+        span: Span::default(),
+    };
+    endpoints
+        .iter()
+        .map(|ep| (ep.name.clone(), import(ep)))
+        .collect()
 }
 
 fn build_rpc_manifest_json(
@@ -542,11 +164,14 @@ fn build_rpc_manifest_json(
             let params: Vec<String> = ep
                 .params
                 .iter()
-                .map(|(n, t)| format!("{{\"name\": {}, \"type\": {}}}", json::esc(n), json::esc(&t.display())))
+                .map(|p| {
+                    let (name, ty) = (json::esc(&p.name), json::esc(&p.ty.display()));
+                    format!("{{\"name\": {name}, \"type\": {ty}}}")
+                })
                 .collect();
+            // A type with a `Secret` in it cannot be in the client.
             format!(
-                "{{\"id\": {}, \"endpoint\": {}, \"path\": {}, \"from_client_fn\": {}, \"hash\": {}, \"params\": {}, \"return_type\": {}, \"uses\": {}, \"secret_leak_checked\": {}}}",
-                ep.id,
+                "{{\"endpoint\": {}, \"path\": {}, \"from_client_fn\": {}, \"hash\": {}, \"params\": {}, \"return_type\": {}, \"uses\": {}, \"secret_leak_checked\": true}}",
                 json::esc(&ep.name),
                 json::esc(&format!("/rpc/{}", ep.name)),
                 json::esc(&ep.client_fn),
@@ -554,7 +179,6 @@ fn build_rpc_manifest_json(
                 json::raw_array(&params),
                 json::esc(&ep.ret_ty.display()),
                 json::str_array(&ep.uses),
-                ep.secret_safe
             )
         })
         .collect();
@@ -572,58 +196,22 @@ fn build_client_bridge_mjs(
     endpoints: &[RpcEndpoint],
     client_exports: &[String],
 ) -> String {
-    let mut table_entries = Vec::new();
+    let mut out = format!(
+        "// Made by `axiom split` from the module `{mod_name}`\n{}\nconst ENDPOINTS = {{\n",
+        include_str!("tier_split/client_bridge.mjs")
+    );
     for ep in endpoints {
-        table_entries.push(format!(
-            "  {}: {{ name: \"{}\", path: \"/rpc/{}\", arity: {} }},",
-            ep.id,
-            ep.name,
-            ep.name,
-            ep.params.len()
+        let params: Vec<String> = ep.arg_codecs.iter().map(|c| c.ty().display()).collect();
+        let result = ep.result_codec.as_ref().map_or(TypeExpr::Unit, Codec::ty);
+        out.push_str(&format!(
+            "  {}: {{ path: {}, params: {}, result: {} }},\n",
+            json::esc(&ep.name),
+            json::esc(&format!("/rpc/{}", ep.name)),
+            json::str_array(&params),
+            json::esc(&result.display())
         ));
     }
-
-    format!(
-        "// Auto-generated by Axiom Full-Stack Multi-Tier Compiler (module `{mod_name}`)\n\
-         // Zero Secret<owner, T> values exist in this client bundle (verified at Tier 0).\n\
-         import fs from 'node:fs';\n\
-         import {{ execFileSync }} from 'node:child_process';\n\n\
-         export const RPC_TABLE = {{\n{table}\n}};\n\n\
-         export function createHttpRpcTransport(baseUrl) {{\n\
-           return (rpcId, a0, a1, a2) => {{\n\
-             const ep = RPC_TABLE[rpcId];\n\
-             if (!ep) throw new Error(`Unknown Axiom RPC id: ${{rpcId}}`);\n\
-             const args = [a0, a1, a2].slice(0, ep.arity).map((v) => Number(v));\n\
-             const payload = JSON.stringify({{ args }});\n\
-             const raw = execFileSync(process.execPath, [\n\
-               '-e',\n\
-               `fetch(${{JSON.stringify(baseUrl + ep.path)}}, {{ method: 'POST', headers: {{ 'content-type': 'application/json' }}, body: ${{JSON.stringify(payload)}} }}).then(r => r.text()).then(t => process.stdout.write(t));`\n\
-             ], {{ encoding: 'utf8' }});\n\
-             const parsed = JSON.parse(raw);\n\
-             if (parsed.error) throw new Error(parsed.error);\n\
-             return BigInt(parsed.result);\n\
-           }};\n\
-         }}\n\n\
-         export async function loadAxiomClient(wasmPath, {{ baseUrl, rpcHandler }} = {{}}) {{\n\
-           const bytes = fs.readFileSync(wasmPath);\n\
-           const handler = rpcHandler || createHttpRpcTransport(baseUrl || 'http://127.0.0.1:8787');\n\
-           let clock = 1700000001n;\n\
-           let wasmMemory = null;\n\
-           const {{ instance }} = await WebAssembly.instantiate(bytes, {{\n\
-             env: {{\n\
-               rpc_call: (id, a0, a1, a2) => handler(id, a0, a1, a2),\n\
-               clock_now: () => ++clock,\n\
-               console_str: (ptr, len) => console.log(new TextDecoder().decode(new Uint8Array(wasmMemory.buffer, ptr, len))),\n\
-             }},\n\
-           }});\n\
-           wasmMemory = instance.exports.memory;\n\
-           return {{\n\
-             exports: instance.exports,\n\
-             exportedNames: {exports_json},\n\
-           }};\n\
-         }}\n",
-        mod_name = mod_name,
-        table = table_entries.join("\n"),
-        exports_json = json::str_array(client_exports)
-    )
+    let exports = json::str_array(client_exports);
+    out.push_str(&format!("}};\nconst EXPORTED_NAMES = {exports};\n"));
+    out
 }

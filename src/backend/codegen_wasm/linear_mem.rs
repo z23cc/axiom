@@ -5,12 +5,11 @@
 //! references, and internal helper calls directly to standalone `.wasm` bytecode.
 
 use super::collections::{emit_clamp_index, RtHelper, WasmRtHelpers};
-use super::desugar::{rpc_id, RPC_ARGS};
 use super::print::{emit_print, prints_f64, F64_TEXT};
 use super::{
     emit_wasm_coerce, emit_wasm_phi_copies, emit_wasm_ssa_inst, emit_wasm_zero, wasm_val_ty,
-    write_i64_sleb, write_u32_leb, WasmMemPool, IMPORT_CLOCK_NOW, IMPORT_RPC_CALL, TRAP_UNLESS,
-    VAL_F64, VAL_I32, VAL_I64,
+    write_i64_sleb, write_u32_leb, WasmMemPool, IMPORT_CLOCK_NOW, TRAP_UNLESS, VAL_F64, VAL_I32,
+    VAL_I64,
 };
 use crate::ast::*;
 use crate::backend::layout::{FieldLayout, NativeTypeLayout};
@@ -225,7 +224,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                 },
                 SsaOp::BinOp { op, .. } if !matches!(op, BinOp::And | BinOp::Or) => {}
                 SsaOp::Call { callee, .. } if fn_indices.contains_key(callee) => {}
-                SsaOp::ExternCall { callee, .. } if rpc_id(callee).is_some() => {}
+                SsaOp::ExternCall { callee, .. } if fn_indices.contains_key(callee) => {}
                 op => return Some(Err(unsupported(op))),
             }
         }
@@ -497,20 +496,11 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                     emit_wasm_coerce(&ret, &inst.ty, &mut code)?;
                 }
                 SsaOp::ExternCall { callee, args, .. } => {
-                    code.push(0x41); // i32.const endpoint
-                    write_i64_sleb(&mut code, rpc_id(callee)? as i64);
-                    for slot in 0..RPC_ARGS {
-                        if let Some(av) = args.get(slot) {
-                            get(av, &mut code)?;
-                            if full_ssa_wasm_val_ty(val_tys.get(av)?)? == VAL_I32 {
-                                code.push(0xAD); // i64.extend_i32_u
-                            }
-                        } else {
-                            emit_wasm_zero(VAL_I64, &mut code);
-                        }
+                    for av in args {
+                        get(av, &mut code)?;
                     }
                     code.push(0x10);
-                    write_u32_leb(&mut code, IMPORT_RPC_CALL);
+                    write_u32_leb(&mut code, *fn_indices.get(callee)?);
                 }
                 SsaOp::Alloca(aty) => {
                     let w = layout.type_expr_word_width(aty).max(1) as u32;

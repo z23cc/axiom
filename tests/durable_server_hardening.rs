@@ -1,4 +1,4 @@
-use axiom::ast::Module;
+use axiom::ast::{Item, Module, Tier};
 use axiom::durable_sqlite::generate_schema_sql;
 use axiom::parser::parse_module;
 use axiom::server::{start_server_background, RunningServer};
@@ -6,11 +6,30 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// The module of `items`, with a client function for each `@server` function. Its `@server` block
+/// calls the function, because the server answers only the endpoints of such blocks.
 fn module(items: &str) -> Module {
-    parse_module(&format!(
-        "module storage\n{items}\n@client fn ui() -> u64 {{ 1 }}"
-    ))
-    .unwrap()
+    let mut source = format!("module storage\n{items}\n@client fn ui() -> u64 {{ 1 }}");
+    for item in parse_module(&source).unwrap().items {
+        let Item::Fn(f) = item else { continue };
+        if f.tier != Tier::Server {
+            continue;
+        }
+        let params = f.params.iter();
+        let params: Vec<_> = params
+            .map(|p| format!("{}: {}", p.name, p.ty.display()))
+            .collect();
+        let args: Vec<_> = f.params.iter().map(|p| p.name.as_str()).collect();
+        source.push_str(&format!(
+            "\n@client fn ui_{name}({}) -> {} uses {{ {} }} {{ @server {{ {name}({}) }} }}",
+            params.join(", "),
+            f.ret_ty.display(),
+            f.uses.join(", "),
+            args.join(", "),
+            name = f.name,
+        ));
+    }
+    parse_module(&source).unwrap()
 }
 
 struct Database {
@@ -320,11 +339,12 @@ mod sqlite {
         json
     }
 
+    /// Calls the server function `name` through its client function in `module`.
     fn post(port: u16, name: &str, body: &str) -> TcpStream {
         let mut stream = connect(port);
         write!(
             stream,
-            "POST /rpc/{name} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /rpc/__rpc_ui_{name}_0 HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -495,7 +515,7 @@ mod sqlite {
         let port = db.start(&module(CALC));
         let body = r#"{"args":[-5,7]}"#;
         let mut stream = connect(port);
-        write!(stream, "POST /rpc/calc HTTP/1.1\r\nContent-Len").unwrap();
+        write!(stream, "POST /rpc/__rpc_ui_calc_0 HTTP/1.1\r\nContent-Len").unwrap();
         expect_pending(&stream);
         write!(stream, "gth: {}\r\n\r\n{body}", body.len()).unwrap();
         assert_eq!(reply(stream, 200)["result"], 1007);
@@ -505,7 +525,7 @@ mod sqlite {
         let (first, rest) = body.split_at(11);
         write!(
             stream,
-            "POST /rpc/calc HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n{first}",
+            "POST /rpc/__rpc_ui_calc_0 HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n{first}",
             body.len()
         )
         .unwrap();
@@ -532,14 +552,18 @@ mod sqlite {
             ("Content-Length: 8388609", 413),
         ] {
             let mut stream = connect(port);
-            write!(stream, "POST /rpc/calc HTTP/1.1\r\n{headers}\r\n\r\n").unwrap();
+            write!(
+                stream,
+                "POST /rpc/__rpc_ui_calc_0 HTTP/1.1\r\n{headers}\r\n\r\n"
+            )
+            .unwrap();
             reply(stream, status);
         }
         let mut stream = connect(port);
         let body = r#"{"args":[-5,7]}"#;
         write!(
             stream,
-            "POST /rpc/calc HTTP/1.1\r\nContent-Length: 100\r\n\r\n{body}"
+            "POST /rpc/__rpc_ui_calc_0 HTTP/1.1\r\nContent-Length: 100\r\n\r\n{body}"
         )
         .unwrap();
         stream.shutdown(Shutdown::Write).unwrap();
@@ -596,13 +620,12 @@ mod sqlite {
         "#
         )));
         assert_eq!(rpc(port, "calc", json!([-5, 7]))["result"], 1007);
-        for (arg, expected) in [
-            (json!(true), true),
-            (json!(false), false),
-            (json!(0), false),
-            (json!(1), true),
-        ] {
-            assert_eq!(rpc(port, "flag", json!([arg]))["result"], expected);
+        for b in [true, false] {
+            assert_eq!(rpc(port, "flag", json!([b]))["result"], b);
+        }
+        for number in ["0", "1"] {
+            let body = format!(r#"{{"args":[{number}]}}"#);
+            reply(post(port, "flag", &body), 400);
         }
         assert_eq!(
             rpc(port, "intact", json!(["before,]after"]))["result"],
@@ -1118,7 +1141,7 @@ mod sqlite {
         let port = db.start(&module(CALC));
         let body = r#"{"args":[-5,7]}"#;
         let prefix = format!(
-            "POST /rpc/calc HTTP/1.1\r\nContent-Length: {}\r\nX-Pad: ",
+            "POST /rpc/__rpc_ui_calc_0 HTTP/1.1\r\nContent-Length: {}\r\nX-Pad: ",
             body.len()
         );
         let send_padded = |head_bytes: usize| {
@@ -1141,7 +1164,7 @@ mod sqlite {
         let mut stream = connect(port);
         write!(
             stream,
-            "POST /rpc/calc HTTP/1.1\r\nContent-Length : 11\r\n\r\n{{\"args\":[]}}"
+            "POST /rpc/__rpc_ui_calc_0 HTTP/1.1\r\nContent-Length : 11\r\n\r\n{{\"args\":[]}}"
         )
         .unwrap();
         reply(stream, 400);
@@ -1191,74 +1214,32 @@ mod sqlite {
     }
 
     #[test]
-    fn refinement_conditions_can_read_durable_tables() {
-        let mut db = Database::new();
-        let m = module(
-            "
-            @server durable table A { active: bool, hits: u64 }
-            type Live = Key<A> where A[self].active;
-            type Idx = u64 where self < A.len();
-            @server fn hits(k: Live) -> u64 uses { A } { A[k].hits }
-            @server fn copy(k: Live) -> u64 uses { A } { A.insert(true, A[k].hits); A.len() }
-            @server fn index(i: Idx) -> u64 { i }
-            @server fn note(i: Idx) -> u64 uses { A } { A.insert(true, i); A.len() }
-        ",
-        );
-        db.open().ensure_schema(&m).unwrap();
-        // The positions of these rows are 0, 1 and 2.
-        db.open()
-            .exec("INSERT INTO A VALUES (3, 1, 30), (7, 0, 70), (12, 1, 120)")
-            .unwrap();
-        let port = db.start(&m);
-        let refused = |name: &str, arg: u64| {
-            let body = json!({ "args": [arg] }).to_string();
-            reply(post(port, name, &body), 400).to_string()
-        };
-
-        assert_eq!(rpc(port, "hits", json!([3]))["result"], 30);
-        assert_eq!(rpc(port, "hits", json!([12]))["result"], 120);
-        for name in ["hits", "copy"] {
-            let error = refused(name, 7);
-            assert!(error.contains("not a `Live`"), "{error}");
-            for missing in [0, 1, 2, 13] {
-                let error = refused(name, missing);
-                assert!(error.contains("of `Live`"), "{error}");
-            }
+    fn client_types_cannot_have_a_condition_that_needs_the_server() {
+        let db = Database::new();
+        for (items, reason) in [
+            (
+                "type Live = Key<A> where A[self].active;
+                 @server fn hits(k: Live) -> u64 uses { A } { A[k].hits }",
+                "the table `A` is on the server",
+            ),
+            (
+                "type Idx = u64 where self < A.len();
+                 @server fn index(i: Idx) -> u64 { i }",
+                "the table `A` is on the server",
+            ),
+            (
+                "@server fn bump() -> bool uses { A } { A.insert(true, 1); true }
+                 type Bump = u64 where bump();
+                 @server fn read(x: Bump) -> u64 { x }",
+                "client code cannot call the `@server` function `bump`",
+            ),
+        ] {
+            let m = module(&format!(
+                "@server durable table A {{ active: bool, hits: u64 }}\n{items}"
+            ));
+            let err = db.refused(&m);
+            assert!(err.contains(reason), "{items}: {err}");
         }
-
-        assert_eq!(rpc(port, "index", json!([2]))["result"], 2);
-        for name in ["index", "note"] {
-            let error = refused(name, 3);
-            assert!(error.contains("not a `Idx`"), "{error}");
-        }
-        assert_eq!(rpc(port, "copy", json!([12]))["result"], 4);
-        // The conditions see the row that the last request inserted.
-        assert_eq!(rpc(port, "hits", json!([13]))["result"], 120);
-        assert_eq!(rpc(port, "note", json!([3]))["result"], 5);
-        db.check(
-            "(SELECT group_concat(__key || ':' || hits) FROM (SELECT * FROM A ORDER BY __key))
-                = '3:30,7:70,12:120,13:120,14:3'",
-        );
-    }
-
-    // Tier 0 accepts a condition that calls a function with effects.
-    #[test]
-    fn refinement_conditions_cannot_change_durable_tables() {
-        let mut db = Database::new();
-        let port = db.start(&module(
-            "
-            @server durable table A { n: u64 }
-            @server fn bump() -> bool uses { A } { A.insert(1); true }
-            type Bump = u64 where bump();
-            @server fn read(x: Bump) -> u64 { x }
-            @server fn write(x: Bump) -> u64 uses { A } { A.insert(x); A.len() }
-        ",
-        ));
-        for name in ["read", "write"] {
-            let error = reply(post(port, name, r#"{"args":[5]}"#), 400).to_string();
-            assert!(error.contains("changed a durable table"), "{error}");
-        }
-        db.check("NOT EXISTS (SELECT 1 FROM A)");
     }
 
     // `u8` and the like are aliases in the standard library, which `module` does not link.

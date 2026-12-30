@@ -1917,8 +1917,8 @@ fn uncalled_wasm_only_errors_do_not_block_build() {
             "is not available on Wasm",
         ),
         (
-            "@client fn bad(p: P) -> u64 { let n = @server { 5 }; n + p.a }",
-            "missing RPC binding",
+            "@client fn bad(p: P) -> u64 uses { Net } { let n = @server { 5 }; n + p.a }",
+            "a `@server` block needs `axiom split`",
         ),
     ] {
         let uncalled = format!(
@@ -1927,7 +1927,7 @@ fn uncalled_wasm_only_errors_do_not_block_build() {
         agree(&uncalled, 3);
 
         let called = format!(
-            "module m\nstruct P {{ a: u64 }}\n{bad_fn}\nfn main() -> u64 {{ bad(P {{ a: 3 }}) }}\n"
+            "module m\nstruct P {{ a: u64 }}\n{bad_fn}\nfn main() -> u64 uses {{ Net }} {{ bad(P {{ a: 3 }}) }}\n"
         );
         let module = axiom::parser::parse_module(&called).unwrap();
         let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();

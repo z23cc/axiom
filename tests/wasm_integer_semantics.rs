@@ -1,6 +1,7 @@
 //! Execute actual WebAssembly code in V8 and compare against unbounded BigInt.
-use axiom::codegen_wasm::{emit_wasm_module, RpcSiteBinding};
+use axiom::codegen_wasm::emit_wasm_module;
 use axiom::parser::parse_module;
+use axiom::tier_split::split_fullstack;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -8,9 +9,10 @@ fn run_in_v8(bytes: &[u8], checks: &str) {
     let script = r#"
         const assert = require('node:assert/strict');
         let calls = 0;
-        const env = {rpc_call() { ++calls; return 1n; }, clock_now: () => 0n};
+        const env = {clock_now: () => 0n};
+        const rpc = new Proxy({}, {get: () => () => { ++calls; return 1n; }});
         const wasm = new WebAssembly.Module(require('node:fs').readFileSync(0));
-        const f = new WebAssembly.Instance(wasm, {env}).exports;
+        const f = new WebAssembly.Instance(wasm, {env, rpc}).exports;
         const min = -(1n << 63n), max = -min - 1n, umax = (1n << 64n) - 1n;
         const bits = n => BigInt.asIntN(64, n);
     "#;
@@ -142,33 +144,21 @@ fn checked_faults_survive_ssa_control_flow_and_full_ssa() {
 fn rpc_ast_arithmetic_evaluates_each_operand_once() {
     let module = parse_module(
         r#"module rpc
-        @client fn plus(x: u64) -> u64 { x + @server { 1 } }
-        @client fn minus(x: i64) -> i64 {
+        @client fn plus(x: u64) -> u64 uses { Net } { x + @server { 1 } }
+        @client fn minus(x: i64) -> i64 uses { Net } {
             let mut a: i64 = x;
             a -= @server { 1 };
             a
         }
-        @client fn divide(x: i64) -> i64 { x / -(@server { 1 }) }
-        @client fn branch(x: i64) -> i64 { (if x < 0 { x } else { @server { 1 } }) / 2 }
+        @client fn divide(x: i64) -> i64 uses { Net } { x / -(@server { 1 }) }
+        @client fn branch(x: i64) -> i64 uses { Net } { (if x < 0 { x } else { @server { 1 } }) / 2 }
     "#,
     )
     .unwrap();
-    let bindings = ["plus", "minus", "divide", "branch"]
-        .into_iter()
-        .map(|name| {
-            (
-                (name.to_string(), 0),
-                RpcSiteBinding {
-                    rpc_id: 1,
-                    captured_vars: Vec::new(),
-                },
-            )
-        })
-        .collect();
-    let wasm = emit_wasm_module(&module, &bindings).unwrap();
-    assert_eq!(wasm.rpc_imports_used, 4);
+    let split = split_fullstack(&module).unwrap();
+    assert_eq!(split.rpc_endpoints.len(), 4);
     run_in_v8(
-        &wasm.bytes,
+        &split.client_wasm,
         r#"
         assert.throws(() => f.plus(umax), /unreachable/);
         assert.throws(() => f.minus(min), /unreachable/);

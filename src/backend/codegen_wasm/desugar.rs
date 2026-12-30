@@ -1,179 +1,35 @@
-//! A `@server` block becomes a call of a host function. SSA lowering would otherwise compile the
-//! body of the block into the client.
+//! SSA lowering would compile the body of a tier block into the module.
 
-use super::RpcSiteBinding;
 use crate::ast::*;
 use crate::opt::mono::REFUSED_CALL;
-use crate::opt::shorthand::{each_part, each_stmt_part, Part};
-use std::collections::BTreeMap;
+use crate::opt::walk::each_expr;
 
-/// The number of words that `env.rpc_call` carries to the server.
-pub(super) const RPC_ARGS: usize = 3;
-
-/// No identifier has a `#`, so a program cannot declare or call such a function itself.
-const RPC_PREFIX: &str = "rpc#";
-
-/// The endpoint that a call of a rewritten `@server` block goes to.
-pub(super) fn rpc_id(callee: &str) -> Option<i32> {
-    callee.strip_prefix(RPC_PREFIX)?.parse().ok()
-}
-
-/// Returns the number of `@server` blocks that became calls.
-pub(super) fn desugar(
-    m: &mut Module,
-    bindings: &BTreeMap<(String, usize), RpcSiteBinding>,
-) -> Result<usize, String> {
-    let mut endpoints = BTreeMap::new();
-    let mut sites = 0;
+/// Puts a call that stops the build in the place of each tier block, but it stops the build only if
+/// the function that has it is compiled.
+pub(super) fn desugar(m: &mut Module) {
     for item in &mut m.items {
         match item {
-            Item::Fn(f) => {
-                let found = desugar_fn(f, bindings, &mut endpoints);
-                let expected = bindings.keys().filter(|(name, _)| *name == f.name).count();
-                if found < expected {
-                    return Err(format!(
-                        "wasm: `{}` has {found} @server blocks, but {expected} RPC bindings",
-                        f.name
-                    ));
-                }
-                sites += expected;
+            Item::Fn(f) => each_expr(&mut f.body, &mut refuse_tier),
+            Item::Impl(im) => {
+                let methods = im.methods.iter_mut();
+                methods.for_each(|f| each_expr(&mut f.body, &mut refuse_tier));
             }
-            // A binding names a function, and a method can have the same name.
-            Item::Impl(im) => im.methods.iter_mut().for_each(|f| {
-                desugar_fn(f, &BTreeMap::new(), &mut endpoints);
-            }),
             _ => {}
         }
     }
-    m.items.extend(endpoints.into_values().map(Item::ExternFn));
-    Ok(sites)
 }
 
-/// Returns the number of `@server` blocks in `f`.
-fn desugar_fn(
-    f: &mut FnDef,
-    bindings: &BTreeMap<(String, usize), RpcSiteBinding>,
-    endpoints: &mut BTreeMap<i32, ExternFnDef>,
-) -> usize {
-    let mut pass = Desugar {
-        fn_name: &f.name,
-        params: &f.params,
-        bindings,
-        endpoints,
-        sites: 0,
+/// Returns whether `e` can have other tier blocks in it.
+fn refuse_tier(e: &mut Expr) -> bool {
+    let Expr::TierRpc { tier, span, .. } = e else {
+        return true;
     };
-    pass.block(&mut f.body);
-    pass.sites
-}
-
-/// A call that stops the build with `reason`, but only if the function that has it is compiled.
-fn refused(reason: &str, span: Span) -> Expr {
-    Expr::Call {
-        callee: format!("{REFUSED_CALL}{reason}"),
+    let Span { line, col, .. } = *span;
+    let tier = tier.as_str();
+    *e = Expr::Call {
+        callee: format!("{REFUSED_CALL}{line}:{col}: a `{tier}` block needs `axiom split`"),
         args: Vec::new(),
-        span,
-    }
-}
-
-struct Desugar<'a> {
-    fn_name: &'a str,
-    params: &'a [Param],
-    bindings: &'a BTreeMap<(String, usize), RpcSiteBinding>,
-    endpoints: &'a mut BTreeMap<i32, ExternFnDef>,
-    sites: usize,
-}
-
-impl Desugar<'_> {
-    fn part(&mut self, part: Part<'_>) {
-        match part {
-            Part::Expr(e) => self.expr(e),
-            Part::Block(b) => self.block(b),
-        }
-    }
-
-    fn block(&mut self, b: &mut Block) {
-        for stmt in &mut b.stmts {
-            each_stmt_part(stmt, &mut |part| self.part(part));
-        }
-        if let Some(tail) = &mut b.tail {
-            self.expr(tail);
-        }
-    }
-
-    fn expr(&mut self, e: &mut Expr) {
-        match e {
-            Expr::TierRpc { span, .. } => {
-                let span = *span;
-                let call = self.rpc_call(span);
-                *e = call.unwrap_or_else(|reason| refused(&reason, span));
-            }
-            _ => each_part(e, &mut |part| self.part(part)),
-        }
-    }
-
-    fn rpc_call(&mut self, span: Span) -> Result<Expr, String> {
-        let site = self.sites;
-        self.sites += 1;
-        let binding = self
-            .bindings
-            .get(&(self.fn_name.to_string(), site))
-            .ok_or_else(|| format!("missing RPC binding for @server block #{site}"))?;
-        if binding.captured_vars.len() > RPC_ARGS {
-            return Err(format!(
-                "@server block #{site} uses {} values of the client, but a call carries {RPC_ARGS}",
-                binding.captured_vars.len()
-            ));
-        }
-        let mut params = Vec::new();
-        for name in &binding.captured_vars {
-            let param = self
-                .params
-                .iter()
-                .find(|p| p.name == *name)
-                .ok_or_else(|| {
-                    format!("@server block #{site} uses `{name}`, which is not a parameter")
-                })?;
-            if !is_word(&param.ty) {
-                return Err(format!(
-                    "@server block #{site} uses `{name}`, and only integers and bools go to the server"
-                ));
-            }
-            params.push(Param {
-                mode: ParamMode::Read,
-                ..param.clone()
-            });
-        }
-        let callee = format!("{RPC_PREFIX}{}", binding.rpc_id);
-        self.endpoints.insert(
-            binding.rpc_id,
-            ExternFnDef {
-                name: callee.clone(),
-                link_name: callee.clone(),
-                params,
-                ret_ty: TypeExpr::U64,
-                uses: None,
-                trusted_stdlib: false,
-                is_priv: false,
-                origin_module: None,
-                c_signature: None,
-                span,
-            },
-        );
-        let captured = binding.captured_vars.iter();
-        Ok(Expr::Call {
-            callee,
-            args: captured
-                .map(|name| CallArg::read(Expr::Var(name.clone(), span)))
-                .collect(),
-            span,
-        })
-    }
-}
-
-fn is_word(ty: &TypeExpr) -> bool {
-    match ty {
-        TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Key(_) => true,
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => is_word(inner),
-        _ => false,
-    }
+        span: *span,
+    };
+    false
 }

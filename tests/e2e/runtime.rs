@@ -110,16 +110,15 @@ fn fullstack_wasm_client_talks_over_http_to_live_sqlite_axiom_server() {
     let _ = std::fs::remove_file(&db_path);
 
     let bundle = split_fullstack(&m).expect("split fullstack");
-    assert_eq!(bundle.rpc_endpoints.len(), 2);
-    assert!(bundle.rpc_endpoints.iter().all(|e| e.secret_safe));
+    assert_eq!(bundle.rpc_endpoints.len(), 3);
     write_split_bundle(&bundle, &dist_dir).expect("write dist");
 
     // Start real HTTP/RPC server on ephemeral port backed by real SQLite DB
     let srv = start_server_background(&m, &db_path, 0, true).expect("start server");
 
     // Execute real compiled `client.wasm` inside Node.js using generated `client_bridge.mjs`!
-    // 1. Call Wasm `render_balance(0n)` -> Wasm calls `env.rpc_call` -> HTTP POST to Axiom Server -> SQLite -> returns 350n!
-    // 2. Trigger server-side `transfer_rpc(0, 1, 50, 1)` over HTTP -> commits to SQLite!
+    // 1. Call Wasm `render_balance(0n)` -> Wasm calls the import of its endpoint -> HTTP POST to Axiom Server -> SQLite -> returns 350n!
+    // 2. Call Wasm `transfer(0n, 1n, 50n, 1n)` -> the server commits to SQLite!
     // 3. Call Wasm `projected_balance(1n, 25n)` -> Wasm fetches Bob's new SQLite balance (300n) via RPC + adds 25n inside Wasm -> 325n!
     let verify_script = format!(
         "import {{ loadAxiomClient }} from 'file://{bridge}';\n\
@@ -127,9 +126,9 @@ fn fullstack_wasm_client_talks_over_http_to_live_sqlite_axiom_server() {
          const {{ exports }} = await loadAxiomClient('{wasm}', {{ baseUrl }});\n\
          const alice0 = exports.render_balance(0n);\n\
          const bob0 = exports.render_balance(1n);\n\
-         const txRes = await fetch(baseUrl + '/rpc/transfer_rpc', {{ method: 'POST', headers: {{'content-type':'application/json'}}, body: JSON.stringify({{args:[0,1,50,1]}}) }}).then(r=>r.json());\n\
+         const bob1 = exports.transfer(0n, 1n, 50n, 1n);\n\
          const bobProj = exports.projected_balance(1n, 25n);\n\
-         process.stdout.write(JSON.stringify({{ alice0: alice0.toString(), bob0: bob0.toString(), txOk: txRes.ok, bobProj: bobProj.toString() }}));\n",
+         process.stdout.write(JSON.stringify({{ alice0: alice0.toString(), bob0: bob0.toString(), bob1: bob1.toString(), bobProj: bobProj.toString() }}));\n",
         bridge = dist_dir.join("client_bridge.mjs").display(),
         wasm = dist_dir.join("client.wasm").display(),
         url = srv.base_url
@@ -152,7 +151,7 @@ fn fullstack_wasm_client_talks_over_http_to_live_sqlite_axiom_server() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
         stdout.trim(),
-        r#"{"alice0":"350","bob0":"250","txOk":true,"bobProj":"325"}"#
+        r#"{"alice0":"350","bob0":"250","bob1":"300","bobProj":"325"}"#
     );
 
     let _ = std::fs::remove_dir_all(&dist_dir);

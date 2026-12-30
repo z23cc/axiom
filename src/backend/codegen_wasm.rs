@@ -3,10 +3,12 @@
 //! executable directly in Node.js `WebAssembly.instantiate` and browsers.
 //!
 //! Host imports (module `"env"`):
-//!   func 0: `rpc_call(rpc_id: i32, a0: i64, a1: i64, a2: i64) -> i64`
-//!   func 1: `clock_now() -> i64`
-//!   func 2: `console_str(ptr: i32, len: i32) -> ()`, one line of UTF-8 text in `memory`; imported
+//!   func 0: `clock_now() -> i64`
+//!   func 1: `console_str(ptr: i32, len: i32) -> ()`, one line of UTF-8 text in `memory`; imported
 //!           only by a module that prints
+//!
+//! Then one import for each endpoint of the server that a client can call (module `"rpc"`), with
+//! the types of its parameters and its result.
 
 use crate::ast::*;
 use crate::backend::layout::NativeTypeLayout;
@@ -31,9 +33,8 @@ const TRAP_UNLESS: [u8; 5] = [0x45, 0x04, 0x40, 0x00, 0x0B];
 const WASM_DATA_BASE: u32 = 1024;
 const WASM_PAGE: u32 = 65536;
 const WASM_MEMORY_EXPORT: &str = "memory";
-const IMPORT_RPC_CALL: u32 = 0;
-const IMPORT_CLOCK_NOW: u32 = 1;
-const IMPORT_CONSOLE_STR: u32 = 2;
+const IMPORT_CLOCK_NOW: u32 = 0;
+const IMPORT_CONSOLE_STR: u32 = 1;
 
 /// Module-level WebAssembly linear memory pool: deduplicated static UTF-8 strings
 /// (`[u32 len][utf8 bytes][0]` starting at byte offset 1024) + bump-allocator heap base.
@@ -70,22 +71,15 @@ impl WasmMemPool {
 pub struct WasmBuildResult {
     pub bytes: Vec<u8>,
     pub exported_fns: Vec<String>,
-    pub rpc_imports_used: usize,
     pub ssa_compiled_fns: usize,
     pub simd_loops_vectorized: usize,
 }
 
-#[derive(Debug, Clone)]
-pub struct RpcSiteBinding {
-    pub rpc_id: i32,
-    pub captured_vars: Vec<String>,
-}
+/// The endpoints of the server that a module calls, by name.
+pub type RpcImports = BTreeMap<String, ExternFnDef>;
 
-pub fn emit_wasm_module(
-    m_in: &Module,
-    rpc_bindings: &BTreeMap<(String, usize), RpcSiteBinding>,
-) -> Result<WasmBuildResult, String> {
-    emit_wasm_module_impl(m_in, rpc_bindings, false, false)
+pub fn emit_wasm_module(m_in: &Module, rpc: &RpcImports) -> Result<WasmBuildResult, String> {
+    emit_wasm_module_impl(m_in, rpc, false, false)
 }
 
 /// Compile an Axiom module to standalone WebAssembly 1.0 with full UTF-8 linear-memory
@@ -93,9 +87,9 @@ pub fn emit_wasm_module(
 /// exporting both scalar functions and functions with `str` parameters or return values.
 pub fn emit_wasm_module_with_str_abi(
     m_in: &Module,
-    rpc_bindings: &BTreeMap<(String, usize), RpcSiteBinding>,
+    rpc: &RpcImports,
 ) -> Result<WasmBuildResult, String> {
-    emit_wasm_module_impl(m_in, rpc_bindings, true, false)
+    emit_wasm_module_impl(m_in, rpc, true, false)
 }
 
 /// Compile an Axiom module to a standalone WASI preview1 binary (`wasi_snapshot_preview1.fd_write`,
@@ -125,12 +119,15 @@ function readAxiomStr(exports, handle) {
 
 fn emit_wasm_module_impl(
     m_in: &Module,
-    rpc_bindings: &BTreeMap<(String, usize), RpcSiteBinding>,
+    rpc: &RpcImports,
     export_str_abi: bool,
     is_wasi: bool,
 ) -> Result<WasmBuildResult, String> {
     let mut m_spec = m_in.clone();
-    let rpc_imports_used = desugar::desugar(&mut m_spec, rpc_bindings)?;
+    desugar::desugar(&mut m_spec);
+    m_spec
+        .items
+        .extend(rpc.values().cloned().map(Item::ExternFn));
     print::add_print_functions(&mut m_spec, is_wasi)?;
     let _ = crate::mono::specialize_module(&mut m_spec);
     print::keep_unit_main_silent(&mut m_spec);
@@ -186,11 +183,12 @@ fn emit_wasm_module_impl(
         type_layout.as_ref(),
     );
     let prints = lowered.values().flatten().any(print::prints);
-    let import_count = match (is_wasi, prints) {
+    let rpc_base = match (is_wasi, prints) {
         (true, _) => 11,
         (false, true) => IMPORT_CONSOLE_STR + 1,
         (false, false) => IMPORT_CONSOLE_STR,
     };
+    let import_count = rpc_base + rpc.len() as u32;
     let export_count = exported_candidates.len();
 
     // Try compiling with internal helpers first; if any helper uses host-only ops unsupported
@@ -199,6 +197,7 @@ fn emit_wasm_module_impl(
     let (
         types,
         fn_type_indices,
+        rpc_type_indices,
         code_bodies,
         mem_pool,
         ssa_compiled_fns,
@@ -216,9 +215,8 @@ fn emit_wasm_module_impl(
 
             // Build deduplicated Type section:
             // Env mode:
-            //   Type 0: (i32, i64, i64, i64) -> (i64)  [env.rpc_call]
-            //   Type 1: () -> (i64)                    [env.clock_now]
-            //   Type 2: (i32, i32) -> ()               [env.console_str]
+            //   Type 0: () -> (i64)                    [env.clock_now]
+            //   Type 1: (i32, i32) -> ()               [env.console_str]
             // WASI mode:
             //   Type 0: (i32, i32, i32, i32) -> (i32)  [fd_write, fd_read]
             //   Type 1: (i32, i32) -> (i32)            [args_sizes_get, args_get, random_get, environ_*]
@@ -242,11 +240,7 @@ fn emit_wasm_module_impl(
                     (vec![VAL_I32], vec![VAL_I32]),
                 ]
             } else {
-                vec![
-                    (vec![VAL_I32, VAL_I64, VAL_I64, VAL_I64], vec![VAL_I64]),
-                    (vec![], vec![VAL_I64]),
-                    (vec![VAL_I32, VAL_I32], vec![]),
-                ]
+                vec![(vec![], vec![VAL_I64]), (vec![VAL_I32, VAL_I32], vec![])]
             };
 
             let mut fn_indices: BTreeMap<String, u32> = BTreeMap::new();
@@ -260,15 +254,14 @@ fn emit_wasm_module_impl(
 
                 let params: Vec<u8> = f.params.iter().map(wasm_param_val_ty).collect();
                 let results = vec![wasm_val_ty(&f.ret_ty)];
-                let sig = (params, results);
-                let tidx = if let Some(pos) = types.iter().position(|t| t == &sig) {
-                    pos as u32
-                } else {
-                    let pos = types.len() as u32;
-                    types.push(sig);
-                    pos
-                };
-                fn_type_indices.push(tidx);
+                fn_type_indices.push(type_index(&mut types, (params, results)));
+            }
+            let mut rpc_type_indices = Vec::new();
+            for (idx, (name, f)) in (rpc_base..).zip(rpc) {
+                fn_indices.insert(name.clone(), idx);
+                let params = f.params.iter().map(wasm_param_val_ty).collect();
+                let sig = (params, vec![wasm_val_ty(&f.ret_ty)]);
+                rpc_type_indices.push(type_index(&mut types, sig));
             }
 
             let mut mem_pool = WasmMemPool::default();
@@ -345,15 +338,7 @@ fn emit_wasm_module_impl(
                         .get(print::PRINT_MAIN)
                         .unwrap_or(&fn_indices["main"]);
                     let start_idx = import_count + code_bodies.len() as u32;
-                    let start_sig = (Vec::new(), Vec::new());
-                    let start_tidx = if let Some(pos) = types.iter().position(|t| t == &start_sig) {
-                        pos as u32
-                    } else {
-                        let pos = types.len() as u32;
-                        types.push(start_sig);
-                        pos
-                    };
-                    fn_type_indices.push(start_tidx);
+                    fn_type_indices.push(type_index(&mut types, (Vec::new(), Vec::new())));
 
                     let mut sbody = vec![0x00]; // 0 extra locals
                     sbody.push(0x10); // call
@@ -366,6 +351,7 @@ fn emit_wasm_module_impl(
                 break 'compile (
                     types,
                     fn_type_indices,
+                    rpc_type_indices,
                     code_bodies,
                     mem_pool,
                     ssa_compiled_fns,
@@ -410,11 +396,13 @@ fn emit_wasm_module_impl(
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_read", 0);
         write_import_func(&mut sec2, "wasi_snapshot_preview1", "fd_close", 5);
     } else {
-        write_import_func(&mut sec2, "env", "rpc_call", 0);
-        write_import_func(&mut sec2, "env", "clock_now", 1);
+        write_import_func(&mut sec2, "env", "clock_now", 0);
         if prints {
-            write_import_func(&mut sec2, "env", "console_str", 2);
+            write_import_func(&mut sec2, "env", "console_str", 1);
         }
+    }
+    for (name, tidx) in rpc.keys().zip(rpc_type_indices) {
+        write_import_func(&mut sec2, "rpc", name, tidx);
     }
     write_section(&mut wasm, 2, &sec2);
 
@@ -500,10 +488,20 @@ fn emit_wasm_module_impl(
             .chain(user_exports.iter().map(|(name, _)| *name))
             .map(String::from)
             .collect(),
-        rpc_imports_used,
         ssa_compiled_fns,
         simd_loops_vectorized,
     })
+}
+
+type WasmSignature = (Vec<u8>, Vec<u8>);
+
+/// The place of `sig` in the type section, which has each signature once.
+fn type_index(types: &mut Vec<WasmSignature>, sig: WasmSignature) -> u32 {
+    let known = types.iter().position(|t| *t == sig);
+    known.unwrap_or_else(|| {
+        types.push(sig);
+        types.len() - 1
+    }) as u32
 }
 
 fn uses_host_value(ssa: &SsaFn) -> bool {
