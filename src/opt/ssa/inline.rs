@@ -14,12 +14,91 @@ struct InlineCandidate {
     ret_ty: TypeExpr,
     prefix_lets: Vec<(String, Option<TypeExpr>, Expr)>,
     tail: Expr,
+    tail_has_ret_ty: bool,
     node_count: usize,
 }
 
 struct InlineContext {
     aliases: BTreeMap<String, TypeExpr>,
+    /// The fields of the structs without type parameters.
+    fields: BTreeMap<String, Vec<(String, TypeExpr)>>,
+    /// The results of the functions without type parameters.
+    returns: BTreeMap<String, TypeExpr>,
     candidates: BTreeMap<String, InlineCandidate>,
+}
+
+/// The variables in scope with a known type.
+type VarTypes = BTreeMap<String, TypeExpr>;
+
+#[derive(Clone)]
+struct Caller {
+    name: String,
+    types: VarTypes,
+}
+
+impl Caller {
+    fn declare(&mut self, var: &str, ty: Option<TypeExpr>) {
+        match ty {
+            Some(ty) => self.types.insert(var.to_string(), ty),
+            None => self.types.remove(var),
+        };
+    }
+}
+
+/// The type of the result of integer arithmetic, and of the index between two bounds.
+fn common_type(sides: [Option<TypeExpr>; 2]) -> Option<TypeExpr> {
+    match sides {
+        [Some(l), Some(r)] if l == r => Some(l),
+        [Some(TypeExpr::I64), Some(TypeExpr::U64)] | [Some(TypeExpr::U64), Some(TypeExpr::I64)] => {
+            Some(TypeExpr::I64)
+        }
+        _ => None,
+    }
+}
+
+impl InlineContext {
+    /// The type that the lowering gives to `e`, or `None` where this is not clear.
+    fn type_of(&self, e: &Expr, vars: &VarTypes) -> Option<TypeExpr> {
+        match e {
+            Expr::IntLit(..) => Some(TypeExpr::U64),
+            Expr::FloatLit(..) => Some(TypeExpr::F64),
+            Expr::BoolLit(..) => Some(TypeExpr::Bool),
+            Expr::Var(name, _) => vars.get(name).cloned(),
+            Expr::Call { callee, .. } => self.returns.get(callee).cloned(),
+            Expr::StructLit { name, .. } => {
+                Some(resolve_type(&TypeExpr::Named(name.clone()), &self.aliases).clone())
+            }
+            Expr::FieldAccess { expr, field, .. } => {
+                let TypeExpr::Named(name) = self.type_of(expr, vars)? else {
+                    return None;
+                };
+                let (_, ty) = self.fields.get(&name)?.iter().find(|(f, _)| f == field)?;
+                Some(resolve_type(ty, &self.aliases).clone())
+            }
+            Expr::Unary { op, expr, .. } => Some(match (op, self.type_of(expr, vars)?) {
+                (UnaryOp::Not, _) => TypeExpr::Bool,
+                (UnaryOp::Neg, TypeExpr::F64) => TypeExpr::F64,
+                (UnaryOp::Neg, _) => TypeExpr::I64,
+            }),
+            Expr::Binary { op, lhs, rhs, .. } => match op {
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    Some(TypeExpr::Bool)
+                }
+                BinOp::And | BinOp::Or => Some(TypeExpr::Bool),
+                _ => common_type([self.type_of(lhs, vars), self.type_of(rhs, vars)]),
+            },
+            Expr::IfExpr {
+                then_blk, else_blk, ..
+            } => {
+                let [then_ty, else_ty] = [then_blk, else_blk].map(|blk| {
+                    let tail = blk.tail.as_deref().filter(|_| blk.stmts.is_empty())?;
+                    self.type_of(tail, vars)
+                });
+                then_ty.filter(|ty| Some(ty) == else_ty.as_ref())
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn inline_small_pure_fns(m: &mut Module) -> usize {
@@ -37,8 +116,12 @@ pub(super) fn inline_small_pure_fns(m: &mut Module) -> usize {
             // Numbered per function: an edit must not rename temporaries in other functions,
             // or their cached code would no longer match.
             let mut counter = 0usize;
-            let fname = f.name.clone();
-            inline_calls_in_block(&mut f.body, &fname, &ctx, &mut counter, &mut total_inlined);
+            let typed = |p: &Param| (p.name.clone(), resolve_type(&p.ty, &ctx.aliases).clone());
+            let caller = Caller {
+                name: f.name.clone(),
+                types: f.params.iter().map(typed).collect(),
+            };
+            inline_calls_in_block(&mut f.body, &caller, &ctx, &mut counter, &mut total_inlined);
         }
     }
     total_inlined
@@ -47,7 +130,7 @@ pub(super) fn inline_small_pure_fns(m: &mut Module) -> usize {
 fn build_inline_context(m: &Module) -> InlineContext {
     let mut aliases: BTreeMap<String, TypeExpr> = BTreeMap::new();
     let mut drop_structs: BTreeSet<String> = BTreeSet::new();
-    let mut struct_fields: BTreeMap<String, Vec<TypeExpr>> = BTreeMap::new();
+    let mut fields: BTreeMap<String, Vec<(String, TypeExpr)>> = BTreeMap::new();
 
     for item in &m.items {
         match item {
@@ -58,10 +141,8 @@ fn build_inline_context(m: &Module) -> InlineContext {
                 drop_structs.insert(imp.target_ty.clone());
             }
             Item::Struct(sd) if sd.type_params.is_empty() => {
-                struct_fields.insert(
-                    sd.name.clone(),
-                    sd.fields.iter().map(|f| f.ty.clone()).collect(),
-                );
+                let typed = sd.fields.iter().map(|f| (f.name.clone(), f.ty.clone()));
+                fields.insert(sd.name.clone(), typed.collect());
             }
             _ => {}
         }
@@ -71,11 +152,11 @@ fn build_inline_context(m: &Module) -> InlineContext {
     let mut plain_structs: BTreeSet<String> = BTreeSet::new();
     loop {
         let mut changed = false;
-        for (name, fields) in &struct_fields {
+        for (name, fields) in &fields {
             if drop_structs.contains(name) || plain_structs.contains(name) {
                 continue;
             }
-            let all_plain = fields.iter().all(|fty| {
+            let all_plain = fields.iter().all(|(_, fty)| {
                 let r = resolve_type(fty, &aliases);
                 is_scalar_ty(r) || matches!(r, TypeExpr::Named(sn) if plain_structs.contains(sn))
             });
@@ -89,19 +170,26 @@ fn build_inline_context(m: &Module) -> InlineContext {
         }
     }
 
-    let mut candidates: BTreeMap<String, InlineCandidate> = BTreeMap::new();
+    let result = |item: &Item| match item {
+        Item::Fn(f) if f.type_params.is_empty() => {
+            Some((f.name.clone(), resolve_type(&f.ret_ty, &aliases).clone()))
+        }
+        _ => None,
+    };
+    let mut ctx = InlineContext {
+        returns: m.items.iter().filter_map(result).collect(),
+        aliases,
+        fields,
+        candidates: BTreeMap::new(),
+    };
     for item in &m.items {
         if let Item::Fn(f) = item {
-            if let Some(cand) = extract_inline_candidate(f, &aliases, &plain_structs) {
-                candidates.insert(f.name.clone(), cand);
+            if let Some(cand) = extract_inline_candidate(f, &ctx, &plain_structs) {
+                ctx.candidates.insert(f.name.clone(), cand);
             }
         }
     }
-
-    InlineContext {
-        aliases,
-        candidates,
-    }
+    ctx
 }
 
 fn resolve_type<'a>(mut ty: &'a TypeExpr, aliases: &'a BTreeMap<String, TypeExpr>) -> &'a TypeExpr {
@@ -135,9 +223,10 @@ fn is_inlinable_value_ty(
 
 fn extract_inline_candidate(
     f: &FnDef,
-    aliases: &BTreeMap<String, TypeExpr>,
+    ctx: &InlineContext,
     plain_structs: &BTreeSet<String>,
 ) -> Option<InlineCandidate> {
+    let aliases = &ctx.aliases;
     if f.name == "main"
         || f.name.starts_with("__ax_")
         || !f.type_params.is_empty()
@@ -194,13 +283,15 @@ fn extract_inline_candidate(
         return None;
     }
 
-    let params = f
+    let params: Vec<_> = f
         .params
         .iter()
         .map(|p| (p.name.clone(), resolve_type(&p.ty, aliases).clone()))
         .collect();
     let ret_ty = resolve_type(&f.ret_ty, aliases).clone();
+    let vars = params.iter().cloned().collect();
     Some(InlineCandidate {
+        tail_has_ret_ty: ctx.type_of(&tail, &vars).as_ref() == Some(&ret_ty),
         params,
         ret_ty,
         prefix_lets,
@@ -417,15 +508,9 @@ fn subst_expr_vars(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
 
 /// Returns true if `arg` can safely be substituted directly into an expression without
 /// hoisting a `let` binding (used inside `while` conditions and short-circuit `&&`/`||` RHS).
-fn can_subst_without_hoist(
-    arg: &Expr,
-    param_ty: &TypeExpr,
-    aliases: &BTreeMap<String, TypeExpr>,
-) -> bool {
+fn can_subst_without_hoist(arg: &Expr) -> bool {
     match arg {
-        Expr::Var(_, _) | Expr::BoolLit(_, _) | Expr::FloatLit(_, _) => true,
-        // Avoid losing signed `i64` annotation on untyped integer literals.
-        Expr::IntLit(_, _) => matches!(resolve_type(param_ty, aliases), TypeExpr::U64),
+        Expr::Var(..) | Expr::BoolLit(..) | Expr::FloatLit(..) | Expr::IntLit(..) => true,
         Expr::FieldAccess { expr, .. } => matches!(expr.as_ref(), Expr::Var(_, _)),
         _ => false,
     }
@@ -433,39 +518,25 @@ fn can_subst_without_hoist(
 
 fn inline_calls_in_block(
     blk: &mut Block,
-    caller_name: &str,
+    caller: &Caller,
     ctx: &InlineContext,
     counter: &mut usize,
     total_inlined: &mut usize,
 ) {
+    let mut scope = caller.clone();
     let orig = std::mem::take(&mut blk.stmts);
     let mut out = Vec::with_capacity(orig.len());
     for mut stmt in orig {
+        let caller = &scope;
         let mut hoist = Vec::new();
         match &mut stmt {
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
             | Stmt::ExprStmt { expr: value, .. } => {
-                inline_calls_in_expr(
-                    value,
-                    caller_name,
-                    ctx,
-                    &mut hoist,
-                    true,
-                    counter,
-                    total_inlined,
-                );
+                inline_calls_in_expr(value, caller, ctx, &mut hoist, true, counter, total_inlined);
             }
             Stmt::Return { value: Some(v), .. } => {
-                inline_calls_in_expr(
-                    v,
-                    caller_name,
-                    ctx,
-                    &mut hoist,
-                    true,
-                    counter,
-                    total_inlined,
-                );
+                inline_calls_in_expr(v, caller, ctx, &mut hoist, true, counter, total_inlined);
             }
             Stmt::If {
                 cond,
@@ -473,49 +544,32 @@ fn inline_calls_in_block(
                 else_blk,
                 ..
             } => {
-                inline_calls_in_expr(
-                    cond,
-                    caller_name,
-                    ctx,
-                    &mut hoist,
-                    true,
-                    counter,
-                    total_inlined,
-                );
-                inline_calls_in_block(then_blk, caller_name, ctx, counter, total_inlined);
+                inline_calls_in_expr(cond, caller, ctx, &mut hoist, true, counter, total_inlined);
+                inline_calls_in_block(then_blk, caller, ctx, counter, total_inlined);
                 if let Some(eb) = else_blk {
-                    inline_calls_in_block(eb, caller_name, ctx, counter, total_inlined);
+                    inline_calls_in_block(eb, caller, ctx, counter, total_inlined);
                 }
             }
             Stmt::While { cond, body, .. } => {
                 // Conditions re-evaluate every iteration: allow zero-hoist pure leaf inlining only.
-                inline_calls_in_expr(
-                    cond,
-                    caller_name,
-                    ctx,
-                    &mut hoist,
-                    false,
-                    counter,
-                    total_inlined,
-                );
-                inline_calls_in_block(body, caller_name, ctx, counter, total_inlined);
+                inline_calls_in_expr(cond, caller, ctx, &mut hoist, false, counter, total_inlined);
+                inline_calls_in_block(body, caller, ctx, counter, total_inlined);
             }
             Stmt::ForRange {
-                start, end, body, ..
+                var,
+                start,
+                end,
+                body,
+                ..
             } => {
-                inline_calls_in_expr(
-                    start,
-                    caller_name,
-                    ctx,
-                    &mut hoist,
-                    true,
-                    counter,
-                    total_inlined,
-                );
+                let mut in_body = caller.clone();
+                let bounds = [&*start, &*end].map(|e| ctx.type_of(e, &caller.types));
+                in_body.declare(var, common_type(bounds));
+                inline_calls_in_expr(start, caller, ctx, &mut hoist, true, counter, total_inlined);
                 if expr_is_pure_const(start) {
                     inline_calls_in_expr(
                         end,
-                        caller_name,
+                        caller,
                         ctx,
                         &mut hoist,
                         true,
@@ -529,7 +583,7 @@ fn inline_calls_in_block(
                     let mut sub_hoist = Vec::new();
                     inline_calls_in_expr(
                         end,
-                        caller_name,
+                        caller,
                         ctx,
                         &mut sub_hoist,
                         true,
@@ -544,24 +598,29 @@ fn inline_calls_in_block(
                         *total_inlined = saved_inlined;
                     }
                 }
-                inline_calls_in_block(body, caller_name, ctx, counter, total_inlined);
+                inline_calls_in_block(body, &in_body, ctx, counter, total_inlined);
             }
             _ => {}
         }
+        hoist.push(stmt);
+        for stmt in &hoist {
+            if let Stmt::Let {
+                name, ty, value, ..
+            } = stmt
+            {
+                let ty = match ty {
+                    Some(ty) => Some(resolve_type(ty, &ctx.aliases).clone()),
+                    None => ctx.type_of(value, &scope.types),
+                };
+                scope.declare(name, ty);
+            }
+        }
         out.extend(hoist);
-        out.push(stmt);
     }
+    let caller = &scope;
     if let Some(t) = blk.tail.as_deref_mut() {
         let mut hoist = Vec::new();
-        inline_calls_in_expr(
-            t,
-            caller_name,
-            ctx,
-            &mut hoist,
-            true,
-            counter,
-            total_inlined,
-        );
+        inline_calls_in_expr(t, caller, ctx, &mut hoist, true, counter, total_inlined);
         out.extend(hoist);
     }
     blk.stmts = out;
@@ -674,7 +733,7 @@ fn stmts_cannot_mutate_or_effect(stmts: &[Stmt]) -> bool {
 
 fn inline_calls_in_expr(
     e: &mut Expr,
-    caller_name: &str,
+    caller: &Caller,
     ctx: &InlineContext,
     hoist: &mut Vec<Stmt>,
     allow_hoist: bool,
@@ -685,7 +744,7 @@ fn inline_calls_in_expr(
         Expr::Unary { expr, .. } | Expr::FieldAccess { expr, .. } => {
             inline_calls_in_expr(
                 expr,
-                caller_name,
+                caller,
                 ctx,
                 hoist,
                 allow_hoist,
@@ -701,22 +760,22 @@ fn inline_calls_in_expr(
         } => {
             inline_calls_in_expr(
                 cond,
-                caller_name,
+                caller,
                 ctx,
                 hoist,
                 allow_hoist,
                 counter,
                 total_inlined,
             );
-            inline_calls_in_block(then_blk, caller_name, ctx, counter, total_inlined);
-            inline_calls_in_block(else_blk, caller_name, ctx, counter, total_inlined);
+            inline_calls_in_block(then_blk, caller, ctx, counter, total_inlined);
+            inline_calls_in_block(else_blk, caller, ctx, counter, total_inlined);
         }
         Expr::StructLit { fields, .. } => {
             let mut prefix_trap_free = allow_hoist;
             let mut prefix_pure_const = allow_hoist;
             for (_, v) in fields.iter_mut() {
                 if prefix_pure_const {
-                    inline_calls_in_expr(v, caller_name, ctx, hoist, true, counter, total_inlined);
+                    inline_calls_in_expr(v, caller, ctx, hoist, true, counter, total_inlined);
                 } else if prefix_trap_free {
                     let saved_v = v.clone();
                     let saved_counter = *counter;
@@ -724,7 +783,7 @@ fn inline_calls_in_expr(
                     let mut sub_hoist = Vec::new();
                     inline_calls_in_expr(
                         v,
-                        caller_name,
+                        caller,
                         ctx,
                         &mut sub_hoist,
                         true,
@@ -739,7 +798,7 @@ fn inline_calls_in_expr(
                         *total_inlined = saved_inlined;
                     }
                 } else {
-                    inline_calls_in_expr(v, caller_name, ctx, hoist, false, counter, total_inlined);
+                    inline_calls_in_expr(v, caller, ctx, hoist, false, counter, total_inlined);
                 }
                 if !expr_is_trap_and_effect_free(v) {
                     prefix_trap_free = false;
@@ -750,15 +809,7 @@ fn inline_calls_in_expr(
             }
         }
         Expr::Binary { op, lhs, rhs, .. } => {
-            inline_calls_in_expr(
-                lhs,
-                caller_name,
-                ctx,
-                hoist,
-                allow_hoist,
-                counter,
-                total_inlined,
-            );
+            inline_calls_in_expr(lhs, caller, ctx, hoist, allow_hoist, counter, total_inlined);
             // NEVER hoist anything out of short-circuit `&&` / `||` RHS, or past a trapping/effectful LHS.
             // If `lhs` reads any variable, only permit hoisting `rhs` when every hoisted statement
             // is provably mutation- and effect-free (prevents `n + dbl(bump(mut n))` reordering!).
@@ -767,15 +818,7 @@ fn inline_calls_in_expr(
                 && expr_is_trap_and_effect_free(lhs)
             {
                 if expr_is_pure_const(lhs) {
-                    inline_calls_in_expr(
-                        rhs,
-                        caller_name,
-                        ctx,
-                        hoist,
-                        true,
-                        counter,
-                        total_inlined,
-                    );
+                    inline_calls_in_expr(rhs, caller, ctx, hoist, true, counter, total_inlined);
                 } else {
                     let saved_rhs = rhs.clone();
                     let saved_counter = *counter;
@@ -783,7 +826,7 @@ fn inline_calls_in_expr(
                     let mut sub_hoist = Vec::new();
                     inline_calls_in_expr(
                         rhs,
-                        caller_name,
+                        caller,
                         ctx,
                         &mut sub_hoist,
                         true,
@@ -800,7 +843,7 @@ fn inline_calls_in_expr(
                 }
             } else {
                 // Zero-hoist inlining stays strictly inside RHS (preserves short-circuit & eval order).
-                inline_calls_in_expr(rhs, caller_name, ctx, hoist, false, counter, total_inlined);
+                inline_calls_in_expr(rhs, caller, ctx, hoist, false, counter, total_inlined);
             }
         }
         Expr::Call { callee, args, span } => {
@@ -810,7 +853,7 @@ fn inline_calls_in_expr(
                 if prefix_pure_const {
                     inline_calls_in_expr(
                         &mut a.expr,
-                        caller_name,
+                        caller,
                         ctx,
                         hoist,
                         true,
@@ -824,7 +867,7 @@ fn inline_calls_in_expr(
                     let mut sub_hoist = Vec::new();
                     inline_calls_in_expr(
                         &mut a.expr,
-                        caller_name,
+                        caller,
                         ctx,
                         &mut sub_hoist,
                         true,
@@ -841,7 +884,7 @@ fn inline_calls_in_expr(
                 } else {
                     inline_calls_in_expr(
                         &mut a.expr,
-                        caller_name,
+                        caller,
                         ctx,
                         hoist,
                         false,
@@ -856,7 +899,7 @@ fn inline_calls_in_expr(
                     prefix_pure_const = false;
                 }
             }
-            if callee == caller_name {
+            if *callee == caller.name {
                 return;
             }
             let Some(cand) = ctx.candidates.get(callee) else {
@@ -868,16 +911,14 @@ fn inline_calls_in_expr(
 
             if !allow_hoist {
                 // Zero-hoist pure substitution (e.g. inside `while` conditions or `&&`/`||` RHS).
-                let ret_ok = matches!(
-                    resolve_type(&cand.ret_ty, &ctx.aliases),
-                    TypeExpr::Bool | TypeExpr::U64 | TypeExpr::F64
-                );
+                // Without a typed `let`, nothing converts an argument or the result.
                 if !cand.prefix_lets.is_empty()
                     || cand.node_count > MAX_ZERO_HOIST_NODES
-                    || !ret_ok
+                    || !cand.tail_has_ret_ty
                     || !cand.params.iter().zip(args.iter()).all(|((_, pty), a)| {
                         a.mode == ParamMode::Read
-                            && can_subst_without_hoist(&a.expr, pty, &ctx.aliases)
+                            && can_subst_without_hoist(&a.expr)
+                            && ctx.type_of(&a.expr, &caller.types).as_ref() == Some(pty)
                     })
                 {
                     return;
@@ -939,7 +980,7 @@ fn inline_calls_in_expr(
                 if prefix_pure_const {
                     inline_calls_in_expr(
                         &mut a.expr,
-                        caller_name,
+                        caller,
                         ctx,
                         hoist,
                         true,
@@ -953,7 +994,7 @@ fn inline_calls_in_expr(
                     let mut sub_hoist = Vec::new();
                     inline_calls_in_expr(
                         &mut a.expr,
-                        caller_name,
+                        caller,
                         ctx,
                         &mut sub_hoist,
                         true,
@@ -970,7 +1011,7 @@ fn inline_calls_in_expr(
                 } else {
                     inline_calls_in_expr(
                         &mut a.expr,
-                        caller_name,
+                        caller,
                         ctx,
                         hoist,
                         false,
