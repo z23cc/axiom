@@ -756,99 +756,61 @@ pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
     };
     ip.find_lending_closures(m);
 
-    let mut inserted = 0usize;
-    let mut moves_tracked = 0usize;
-    let mut counter = 0usize;
-
+    let mut pass = Pass {
+        ip: &ip,
+        counter: 0,
+        inserted: 0,
+        moves_tracked: 0,
+    };
     for item in &mut m.items {
         match item {
             Item::Fn(f) if f.type_params.is_empty() && !f.name.starts_with("__ax_drop_glue_") => {
-                run_drop_pass_on_fn(f, &ip, &mut counter, &mut inserted, &mut moves_tracked);
+                insert_drops_in_fn(&mut pass, f);
             }
-            Item::Test(t) => {
-                let mut used = BTreeSet::new();
-                alpha_rename_block(&mut t.body, &mut used, &BTreeMap::new(), &ip, &mut counter);
-                desugar_short_circuit_block(&mut t.body, &ip);
-                process_block(
-                    &mut t.body,
-                    false,
-                    false,
-                    &ip,
-                    &mut BTreeMap::new(),
-                    &mut BTreeMap::new(),
-                    &mut BTreeSet::new(),
-                    &mut BTreeSet::new(),
-                    vec![],
-                    &[],
-                    &BTreeMap::new(),
-                    &mut counter,
-                    &mut inserted,
-                    &mut moves_tracked,
-                );
-            }
+            Item::Test(t) => insert_drops(&mut pass, &mut t.body, &[]),
             Item::Impl(im) if im.type_params.is_empty() => {
-                for mf in &mut im.methods {
-                    run_drop_pass_on_fn(mf, &ip, &mut counter, &mut inserted, &mut moves_tracked);
-                }
+                im.methods
+                    .iter_mut()
+                    .for_each(|f| insert_drops_in_fn(&mut pass, f));
             }
             _ => {}
         }
     }
-
+    let counts = (pass.inserted, pass.moves_tracked);
     m.items.extend(synthesized_glues);
-    (inserted, moves_tracked)
+    counts
 }
 
-pub(super) fn run_drop_pass_on_fn(
-    f: &mut FnDef,
-    ip: &InterprocInfo,
-    counter: &mut usize,
-    inserted: &mut usize,
-    moves_tracked: &mut usize,
-) {
-    if ip
-        .kind_from_type(&f.ret_ty)
-        .is_some_and(|k| matches!(k, OwnedKind::Custom(_)))
-    {
+fn insert_drops_in_fn(pass: &mut Pass, f: &mut FnDef) {
+    if let Some(OwnedKind::Custom(_)) = pass.ip.kind_from_type(&f.ret_ty) {
         f.body.split_owner_returns(true);
     }
-    let mut used: BTreeSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
-    alpha_rename_block(&mut f.body, &mut used, &BTreeMap::new(), ip, counter);
-    desugar_short_circuit_block(&mut f.body, ip);
+    insert_drops(pass, &mut f.body, &f.params);
+}
 
-    let mut var_kinds = BTreeMap::new();
-    let mut var_types = BTreeMap::new();
-    let mut borrowed_vars = BTreeSet::new();
-    let mut initial_owned: Vec<(String, Span)> = Vec::new();
-    for p in &f.params {
-        var_types.insert(p.name.clone(), p.ty.clone());
-        if let Some(k) = ip.kind_from_type(&p.ty) {
-            var_kinds.insert(p.name.clone(), k);
-            // `take` parameters transfer ownership into this function: callee MUST auto-drop them
-            // unless callee moves them onward via `take`, struct packing, or return!
+fn insert_drops(pass: &mut Pass, body: &mut Block, params: &[Param]) {
+    let mut used: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
+    alpha_rename_block(
+        body,
+        &mut used,
+        &BTreeMap::new(),
+        pass.ip,
+        &mut pass.counter,
+    );
+    desugar_short_circuit_block(body, pass.ip);
+
+    let mut vars = Vars::default();
+    let mut owned = Vec::new();
+    for p in params {
+        vars.types.insert(p.name.clone(), p.ty.clone());
+        if let Some(kind) = pass.ip.kind_from_type(&p.ty) {
+            vars.kinds.insert(p.name.clone(), kind);
             if p.mode == ParamMode::Take {
-                initial_owned.push((p.name.clone(), p.span));
-            } else if p.mode != ParamMode::Take {
-                borrowed_vars.insert(p.name.clone());
+                owned.push((p.name.clone(), p.span));
+            } else {
+                vars.borrowed.insert(p.name.clone());
             }
         }
     }
-    let outer_live: Vec<(String, Span)> = Vec::new();
-    let mut soa_ret_vars = BTreeSet::new();
-    process_block(
-        &mut f.body,
-        false,
-        false,
-        ip,
-        &mut var_kinds,
-        &mut var_types,
-        &mut borrowed_vars,
-        &mut soa_ret_vars,
-        initial_owned,
-        &outer_live,
-        &BTreeMap::new(),
-        counter,
-        inserted,
-        moves_tracked,
-    );
+    process_body(pass, body, vars, owned);
 }

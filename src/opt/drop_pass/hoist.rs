@@ -1552,3 +1552,101 @@ pub(super) fn disarm_moved_expr(
         }
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+fn process_block(
+    blk: &mut Block,
+    in_arena: bool,
+    is_value: bool,
+    ip: &InterprocInfo,
+    kinds: &mut BTreeMap<String, OwnedKind>,
+    types: &mut BTreeMap<String, TypeExpr>,
+    borrowed: &mut BTreeSet<String>,
+    soa_ret: &mut BTreeSet<String>,
+    initial_owned: Vec<Owner>,
+    outer: &[Owner],
+    flags: &BTreeMap<String, String>,
+    counter: &mut usize,
+    inserted: &mut usize,
+    moves_tracked: &mut usize,
+) {
+    let mut pass = Pass {
+        ip,
+        counter: *counter,
+        inserted: *inserted,
+        moves_tracked: *moves_tracked,
+    };
+    let vars = Vars {
+        kinds: kinds.clone(),
+        types: types.clone(),
+        borrowed: borrowed.clone(),
+        soa_ret: soa_ret.clone(),
+        flags: flags.clone(),
+    };
+    emit::process_block(
+        &mut pass,
+        blk,
+        in_arena,
+        is_value,
+        vars,
+        initial_owned,
+        outer.to_vec(),
+    );
+    *counter = pass.counter;
+    *inserted = pass.inserted;
+    *moves_tracked = pass.moves_tracked;
+}
+
+impl Scope<'_, '_> {
+    pub(super) fn hoist(&mut self, e: &mut Expr) {
+        hoist_owned_temps_in_expr(
+            e,
+            self.in_arena,
+            self.pass.ip,
+            &mut self.vars.kinds,
+            &mut self.vars.types,
+            &mut self.vars.borrowed,
+            &self.vars.soa_ret,
+            &mut self.out,
+            &mut self.temps,
+            &mut self.owned,
+            &mut self.outer,
+            &mut self.vars.flags,
+            &mut self.pass.counter,
+            &mut self.pass.inserted,
+            &mut self.pass.moves_tracked,
+        );
+    }
+
+    pub(super) fn hoist_before(&mut self, key: &mut Expr, value: &Expr) {
+        let ip = self.pass.ip;
+        let will = expr_will_hoist_temp(
+            value,
+            &self.vars.types,
+            &self.vars.borrowed,
+            &self.vars.soa_ret,
+            ip,
+        );
+        self.hoist(key);
+        if will && should_bind_ord_prefix(key, ParamMode::Read, false, &self.vars.types, ip) {
+            bind_ord_prefix_expr(
+                key,
+                false,
+                self.in_arena,
+                ip,
+                &mut self.vars.kinds,
+                &mut self.vars.types,
+                &mut self.vars.borrowed,
+                &self.vars.soa_ret,
+                &mut self.out,
+                &self.temps,
+                &mut self.owned,
+                &mut self.outer,
+                &mut self.vars.flags,
+                &mut self.pass.counter,
+                &mut self.pass.inserted,
+                &mut self.pass.moves_tracked,
+            );
+        }
+    }
+}
