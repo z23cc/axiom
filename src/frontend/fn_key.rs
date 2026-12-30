@@ -38,6 +38,7 @@ pub(crate) fn codegen_keys(m: &Module, is_pure: impl Fn(&str) -> bool) -> Vec<Fn
     fn_keys(m, |f, h| {
         hash_without_body(f, h);
         is_pure(&f.name).hash(h);
+        None
     })
 }
 
@@ -46,9 +47,14 @@ pub(crate) fn codegen_keys(m: &Module, is_pure: impl Fn(&str) -> bool) -> Vec<Fn
 pub(crate) fn proof_keys(m: &Module) -> Vec<FnKey<'_>> {
     fn_keys(m, |f, h| {
         if f.requires.is_empty() && f.ensures.is_empty() {
+            // The summary is rank + full function. The rank is numeric, so
+            // the body digest can also reuse all the names collected here.
+            let start = h.bytes.len();
             f.hash(h);
+            Some(sha256_bytes(&h.bytes[start..]))
         } else {
             hash_without_body(f, h);
+            None
         }
     })
 }
@@ -90,26 +96,47 @@ fn hash_without_body(f: &FnDef, h: &mut KeyHasher) {
     (requires, ensures_bind, ensures, decreases).hash(h);
 }
 
-fn fn_keys(m: &Module, summarize: impl Fn(&FnDef, &mut KeyHasher)) -> Vec<FnKey<'_>> {
+struct Summary {
+    digest: Digest,
+    mentions: Vec<usize>,
+    full_function: Option<Digest>,
+}
+
+fn fn_keys(
+    m: &Module,
+    summarize: impl Fn(&FnDef, &mut KeyHasher) -> Option<Digest>,
+) -> Vec<FnKey<'_>> {
     let symbols = Symbols::new(m);
     let mut summaries = Vec::with_capacity(m.items.len());
     for (idx, item) in m.items.iter().enumerate() {
         let mut h = KeyHasher::new(&symbols);
         symbols.ranks[idx].hash(&mut h);
-        match item {
+        let full_function = match item {
             Item::Fn(f) => summarize(f, &mut h),
-            other => other.hash(&mut h),
-        }
-        summaries.push(h.into_parts());
+            other => {
+                other.hash(&mut h);
+                None
+            }
+        };
+        let (digest, mentions) = h.into_parts();
+        summaries.push(Summary {
+            digest,
+            mentions,
+            full_function,
+        });
     }
     let reachable = reachable_digests(&summaries);
 
     let mut keys = Vec::with_capacity(m.items.len());
-    for (idx, item) in m.items.iter().enumerate() {
+    for (idx, (item, summary)) in m.items.iter().zip(summaries).enumerate() {
         let Item::Fn(f) = item else { continue };
-        let mut h = KeyHasher::new(&symbols);
-        f.hash(&mut h);
-        let (own, mentions) = h.into_parts();
+        let (own, mentions) = if let Some(own) = summary.full_function {
+            (own, summary.mentions)
+        } else {
+            let mut h = KeyHasher::new(&symbols);
+            f.hash(&mut h);
+            h.into_parts()
+        };
         let callees = mentions
             .iter()
             .filter_map(|&i| match &m.items[i] {
@@ -146,7 +173,7 @@ fn combine(own: impl IntoIterator<Item = Digest>, deps: impl Iterator<Item = Dig
 ///
 /// Tarjan's algorithm finishes a cycle after all its successors. It keeps its own stack,
 /// because a long call chain would overflow the native one.
-fn reachable_digests(nodes: &[(Digest, Vec<usize>)]) -> Vec<Digest> {
+fn reachable_digests(nodes: &[Summary]) -> Vec<Digest> {
     const UNSEEN: usize = usize::MAX;
     let mut order = vec![UNSEEN; nodes.len()];
     let mut low = vec![0; nodes.len()];
@@ -166,7 +193,7 @@ fn reachable_digests(nodes: &[(Digest, Vec<usize>)]) -> Vec<Digest> {
                 next += 1;
                 open.push(v);
             }
-            if let Some(&w) = nodes[v].1.get(*edge) {
+            if let Some(&w) = nodes[v].mentions.get(*edge) {
                 *edge += 1;
                 if order[w] == UNSEEN {
                     calls.push((w, 0));
@@ -184,9 +211,9 @@ fn reachable_digests(nodes: &[(Digest, Vec<usize>)]) -> Vec<Digest> {
                 let cycle = open.split_off(start);
                 let deps = cycle
                     .iter()
-                    .flat_map(|&w| &nodes[w].1)
+                    .flat_map(|&w| &nodes[w].mentions)
                     .filter_map(|&w| result[w]);
-                let digest = combine(cycle.iter().map(|&w| nodes[w].0), deps);
+                let digest = combine(cycle.iter().map(|&w| nodes[w].digest), deps);
                 for w in cycle {
                     result[w] = Some(digest);
                 }
