@@ -105,7 +105,7 @@ pub fn emit_llvm_ir_with_debug(
         str_lits: Vec::new(),
         str_indices: HashMap::new(),
         metal_kernels: Vec::new(),
-        gpu_kernels: BTreeSet::new(),
+        gpu_symbols: BTreeSet::new(),
         extra_fn_ir: String::new(),
         par_counter: 0,
         tmp_counter: 0,
@@ -216,6 +216,8 @@ pub fn emit_llvm_ir_with_debug(
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     header.push('\n');
     header.push_str("declare void @llvm.assume(i1)\n");
+    header.push_str("declare i64 @llvm.fptoui.sat.i64.f64(double)\n");
+    header.push_str("declare i64 @llvm.fptosi.sat.i64.f64(double)\n");
     header.push_str("declare ptr @realloc(ptr, i64)\n");
     header.push_str("declare ptr @malloc(i64)\n");
     header.push_str("declare void @free(ptr)\n");
@@ -961,8 +963,8 @@ struct LlvmCodegen<'a> {
     str_lits: Vec<Rc<str>>,
     str_indices: HashMap<Rc<str>, usize>,
     metal_kernels: Vec<String>,
-    // Includes kernels that only run on the CPU, which `metal_kernels` omits.
-    gpu_kernels: BTreeSet<String>,
+    // Emitted kernel descriptors and CPU row functions.
+    gpu_symbols: BTreeSet<String>,
     extra_fn_ir: String,
     par_counter: usize,
     tmp_counter: usize,

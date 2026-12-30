@@ -1637,7 +1637,8 @@ impl LlvmCodegen<'_> {
                 extra,
             } => {
                 let extra = extra.as_ref().map(get).transpose()?;
-                let (kernel, fallback, arg1) = self.emit_gpu_kernel(gpu_fn, 1, extra, ir)?;
+                let (kernel, fallback, arg1) =
+                    self.emit_gpu_kernel(gpu_fn, table, &[col], extra, ir)?;
                 let ptr = self.tmp();
                 let len = self.tmp();
                 ir.push_str(&format!(
@@ -1655,7 +1656,8 @@ impl LlvmCodegen<'_> {
                 extra,
             } => {
                 let extra = extra.as_ref().map(get).transpose()?;
-                let (kernel, fallback, arg1) = self.emit_gpu_kernel(gpu_fn, 2, extra, ir)?;
+                let (kernel, fallback, arg1) =
+                    self.emit_gpu_kernel(gpu_fn, table, &[col_a, col_b], extra, ir)?;
                 let ptr_a = self.tmp();
                 let ptr_b = self.tmp();
                 let len = self.tmp();
@@ -1675,7 +1677,8 @@ impl LlvmCodegen<'_> {
     fn emit_gpu_kernel(
         &mut self,
         gpu_fn: &str,
-        columns: usize,
+        table: &str,
+        columns: &[&String],
         extra: Option<LlvmVal>,
         ir: &mut String,
     ) -> Result<(String, String, String), String> {
@@ -1684,33 +1687,54 @@ impl LlvmCodegen<'_> {
             .get(gpu_fn)
             .copied()
             .ok_or_else(|| format!("codegen: unknown @gpu fn '{gpu_fn}'"))?;
-        let compiled = compile_gpu_fn(f, columns)?;
+        let compiled = compile_gpu_fn(f, columns.len())?;
         let kernel = format!("@__{}", compiled.kernel_name);
-        let fallback = format!("@__axiom_cpu_row{columns}_{gpu_fn}");
-        let arg = match (extra, f.params.get(columns)) {
+        // The CPU row function also depends on whether each column holds u64 or i64.
+        let mut fallback = "@__axiom_cpu_row".to_string();
+        let mut column_tys = Vec::new();
+        for column in columns {
+            let ty = self
+                .tables
+                .get(table)
+                .and_then(|t| t.fields.iter().find(|f| f.name == **column))
+                .map_or(TypeExpr::U64, |f| f.ty.clone());
+            fallback.push(match self.llvm_ty(&ty).as_str() {
+                "i64" if self.is_i64(&ty) => 'i',
+                "i64" => 'u',
+                _ => 'x',
+            });
+            column_tys.push(ty);
+        }
+        fallback.push_str(&format!("_{gpu_fn}"));
+        let arg = match (extra, f.params.get(columns.len())) {
             (Some(v), Some(p)) => {
                 let reg = self.emit_llvm_coerce(&v, &p.ty, ir);
                 self.box_ty_to_i64(&reg, &p.ty, ir)
             }
             _ => "0".into(),
         };
-        if !self.gpu_kernels.insert(compiled.kernel_name.clone()) {
-            return Ok((kernel, fallback, arg));
+        if self.gpu_symbols.insert(kernel.clone()) {
+            let name = self.intern_str(&compiled.kernel_name);
+            let short = u64::from(compiled.short) << 1;
+            let (source, reason, flags) = match &compiled.body {
+                GpuKernelBody::Direct(msl) => (self.intern_str(msl), "null".into(), short),
+                GpuKernelBody::Checked(msl) => (self.intern_str(msl), "null".into(), short | 1),
+                GpuKernelBody::CpuOnly(reason) => ("null".into(), self.intern_str(reason), short),
+            };
+            self.extra_fn_ir.push_str(&format!(
+                "{kernel} = private constant {{ ptr, ptr, ptr, i64 }} {{ ptr {name}, ptr {source}, ptr {reason}, i64 {flags} }}\n"
+            ));
+            if !matches!(compiled.body, GpuKernelBody::CpuOnly(_)) {
+                self.metal_kernels.push(compiled.kernel_name);
+            }
         }
-
-        let name = self.intern_str(&compiled.kernel_name);
-        let short = u64::from(compiled.short) << 1;
-        let (source, reason, flags) = match &compiled.body {
-            GpuKernelBody::Direct(msl) => (self.intern_str(msl), "null".into(), short),
-            GpuKernelBody::Checked(msl) => (self.intern_str(msl), "null".into(), short | 1),
-            GpuKernelBody::CpuOnly(reason) => ("null".into(), self.intern_str(reason), short),
-        };
-        if !matches!(compiled.body, GpuKernelBody::CpuOnly(_)) {
-            self.metal_kernels.push(compiled.kernel_name);
+        if !self.gpu_symbols.insert(fallback.clone()) {
+            return Ok((kernel, fallback, arg));
         }
 
         // Columns hold 64-bit slots, but bool and f64 functions use other
         // registers and widths, so the runtime cannot call them directly.
+        // An integer column converts to and from f64 by value, not by bits.
         let mut body = String::new();
         let mut args = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
@@ -1721,7 +1745,17 @@ impl LlvmCodegen<'_> {
                     p.name
                 ));
             }
-            let reg = self.unbox_i64_to_ty(&format!("%slot{i}"), &p.ty, &mut body);
+            let slot = format!("%slot{i}");
+            let reg = match column_tys.get(i) {
+                Some(ty) if lty == "double" && self.llvm_ty(ty) == "i64" => {
+                    let val = LlvmVal {
+                        reg: slot,
+                        ty: ty.clone(),
+                    };
+                    self.emit_llvm_coerce(&val, &p.ty, &mut body)
+                }
+                _ => self.unbox_i64_to_ty(&slot, &p.ty, &mut body),
+            };
             args.push(format!("{lty} {reg}"));
         }
         let ret = self.llvm_ty(&f.ret_ty);
@@ -1732,11 +1766,25 @@ impl LlvmCodegen<'_> {
             "  %result = call {ret} @axiom_fn_{gpu_fn}({})\n",
             args.join(", ")
         ));
-        let result = self.box_ty_to_i64("%result", &f.ret_ty, &mut body);
-        let slots: Vec<_> = (0..=columns).map(|i| format!("i64 %slot{i}")).collect();
+        let result = if ret == "double" && self.llvm_ty(&column_tys[0]) == "i64" {
+            // The plain conversions are undefined outside the integer range.
+            let sign = if self.is_i64(&column_tys[0]) {
+                "s"
+            } else {
+                "u"
+            };
+            body.push_str(&format!(
+                "  %stored = call i64 @llvm.fpto{sign}i.sat.i64.f64(double %result)\n"
+            ));
+            "%stored".into()
+        } else {
+            self.box_ty_to_i64("%result", &f.ret_ty, &mut body)
+        };
+        let slots: Vec<_> = (0..=columns.len())
+            .map(|i| format!("i64 %slot{i}"))
+            .collect();
         self.extra_fn_ir.push_str(&format!(
-            "{kernel} = private constant {{ ptr, ptr, ptr, i64 }} {{ ptr {name}, ptr {source}, ptr {reason}, i64 {flags} }}\n\
-             define internal i64 {fallback}({}) {{\n{body}  ret i64 {result}\n}}\n\n",
+            "define internal i64 {fallback}({}) {{\n{body}  ret i64 {result}\n}}\n\n",
             slots.join(", ")
         ));
         Ok((kernel, fallback, arg))
