@@ -1,23 +1,29 @@
 use crate::acp;
 use crate::autofix::{auto_fix_source, render_autofix_json};
+use crate::backend::worker;
 use crate::codegen_llvm::compile_to_native;
 use crate::json;
 use crate::parser::parse_module;
 use crate::smt::VerifyStatus;
 use crate::tier_split::split_fullstack;
+use crate::util::http::{self, Request};
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
+use std::fs::DirBuilder;
+use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::thread;
+use std::time::Instant;
 
 pub struct RunningStudio {
     pub port: u16,
     pub url: String,
+    /// Each request to `/api/` sends this in `X-Axiom-Token`.
+    pub token: String,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -39,13 +45,20 @@ pub fn start_studio_background(port: u16) -> Result<RunningStudio, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
 
+    let token = secret()?;
+    let studio = Arc::new(Studio {
+        port: actual_port,
+        token: token.clone(),
+        work: Mutex::new(()),
+    });
     let handle = thread::spawn(move || {
         for stream_res in listener.incoming() {
             if stop_clone.load(Ordering::SeqCst) {
                 break;
             }
             if let Ok(mut stream) = stream_res {
-                let _ = handle_studio_conn(&mut stream);
+                let studio = studio.clone();
+                thread::spawn(move || studio.connection(&mut stream));
             }
         }
     });
@@ -53,6 +66,7 @@ pub fn start_studio_background(port: u16) -> Result<RunningStudio, String> {
     Ok(RunningStudio {
         port: actual_port,
         url: format!("http://127.0.0.1:{}", actual_port),
+        token,
         stop,
         handle: Some(handle),
     })
@@ -60,7 +74,8 @@ pub fn start_studio_background(port: u16) -> Result<RunningStudio, String> {
 
 pub fn serve_studio_blocking(port: u16) -> Result<(), String> {
     let st = start_studio_background(port)?;
-    println!("✨ Axiom Studio live at {}", st.url);
+    println!("✨ Axiom Studio live at {}/#{}", st.url, st.token);
+    println!("   Open exactly this address. The part after # lets the page run your programs.");
     println!("   Interactive Z3 Verification, 1-Click Auto-Fix, 5% Audit, Native ARM64/Metal GPU & Wasm Split");
     if let Some(h) = st.handle {
         let _ = h.join();
@@ -68,128 +83,125 @@ pub fn serve_studio_blocking(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_studio_conn(stream: &mut TcpStream) -> Result<(), String> {
-    let mut buf = vec![0u8; 65536];
-    let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
-    if n == 0 {
-        return Ok(());
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first = req.lines().next().unwrap_or("");
-    let parts: Vec<&str> = first.split_whitespace().collect();
-    if parts.len() < 2 {
-        return Ok(());
-    }
-    let (method, path) = (parts[0], parts[1]);
-    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+/// What a connection needs to know about its server.
+struct Studio {
+    port: u16,
+    token: String,
+    /// One request at a time is worked on.
+    work: Mutex<()>,
+}
 
-    match (method, path) {
-        ("GET", "/") => write_resp(
-            stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            STUDIO_HTML.as_bytes(),
-        ),
-        ("POST", "/api/check") => {
-            let payload = match acp::analyze_source(body) {
-                Ok(r) => format!(
-                    "{{\"ok\":true,\"human\":{},\"data\":{}}}",
-                    json::esc(&acp::render_check_human(&r)),
-                    acp::render_check_json(&r)
-                ),
-                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json::esc(&e)),
-            };
-            write_resp(stream, "200 OK", "application/json", payload.as_bytes())
+impl Studio {
+    fn connection(&self, stream: &mut TcpStream) -> io::Result<()> {
+        let request = match http::read_request(stream) {
+            Ok(Some(request)) => request,
+            Ok(None) => return Ok(()),
+            Err(refusal) => return http::refuse(stream, refusal),
+        };
+        if let Err(refusal) = self.admit(&request) {
+            return http::refuse(stream, refusal);
         }
-        ("POST", "/api/fix") => {
-            let payload = match auto_fix_source(body) {
-                Ok(r) => render_autofix_json(&r),
-                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json::esc(&e)),
-            };
-            write_resp(stream, "200 OK", "application/json", payload.as_bytes())
+        if (request.method.as_str(), request.path.as_str()) == ("GET", "/") {
+            let page = STUDIO_HTML.as_bytes();
+            return http::respond(stream, "200 OK", "text/html; charset=utf-8", page);
         }
-        ("POST", "/api/audit") => {
-            let payload = match acp::render_audit_manifest(body, false) {
-                Ok(text) => format!("{{\"ok\":true,\"manifest\":{}}}", json::esc(&text)),
-                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json::esc(&e)),
-            };
-            write_resp(stream, "200 OK", "application/json", payload.as_bytes())
+        let api = match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/check") => check,
+            ("POST", "/api/fix") => fix,
+            ("POST", "/api/audit") => audit,
+            ("POST", "/api/split") => split,
+            ("POST", "/api/run_native") => run_native,
+            _ => return http::refuse(stream, "404 Not Found"),
+        };
+        let payload = {
+            let _one = self.work.lock().unwrap_or_else(|e| e.into_inner());
+            api(&request.body)
+        };
+        let payload =
+            payload.unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":{}}}", json::esc(&e)));
+        http::respond(stream, "200 OK", "application/json", payload.as_bytes())
+    }
+
+    /// The page itself is public on this machine. Everything else needs the token of the start URL.
+    fn admit(&self, request: &Request) -> Result<(), http::Refusal> {
+        request.from_this_site(self.port)?;
+        let token = request.header("X-Axiom-Token")?;
+        if request.path == "/" || token == Some(self.token.as_str()) {
+            Ok(())
+        } else {
+            Err("403 Forbidden")
         }
-        ("POST", "/api/split") => {
-            let payload = match parse_module(body)
-                .map_err(|e| e.message)
-                .and_then(|m| split_fullstack(&m))
-            {
-                Ok(b) => format!(
-                    "{{\"ok\":true,\"wasm_bytes\":{},\"exports\":{},\"schema_sql\":{},\"manifest\":{}}}",
-                    b.client_wasm.len(),
-                    json::str_array(&b.client_exports),
-                    json::esc(&b.schema_sql),
-                    b.rpc_manifest_json
-                ),
-                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json::esc(&e)),
-            };
-            write_resp(stream, "200 OK", "application/json", payload.as_bytes())
-        }
-        ("POST", "/api/run_native") => {
-            let payload = match acp::analyze_source(body).and_then(|rep| {
-                if rep.tier0.has_errors()
-                    || rep
-                        .tier1
-                        .iter()
-                        .any(|v| v.status == VerifyStatus::ProofFailed)
-                {
-                    return Err(acp::render_check_human(&rep));
-                }
-                let proven: BTreeSet<String> = rep
-                    .tier1
-                    .iter()
-                    .filter(|v| v.status == VerifyStatus::Proven)
-                    .map(|v| v.fn_name.clone())
-                    .collect();
-                let m = parse_module(body).map_err(|e| e.message)?;
-                let tmp = std::env::temp_dir().join("axiom_studio_run_bin");
-                let built = compile_to_native(&m, &proven, &tmp, false)?;
-                let t0 = std::time::Instant::now();
-                let out = Command::new(&built.bin_path)
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                let exec_ms = t0.elapsed().as_micros() as f64 / 1000.0;
-                let _ = std::fs::remove_file(&built.bin_path);
-                Ok(format!(
-                    "{{\"ok\":true,\"compile_ms\":{},\"exec_ms\":{:.2},\"elided_checks\":{},\"stdout\":{}}}",
-                    built.compile_ms,
-                    exec_ms,
-                    built.elided_overflow_checks,
-                    json::esc(&String::from_utf8_lossy(&out.stdout))
-                ))
-            }) {
-                Ok(s) => s,
-                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json::esc(&e)),
-            };
-            write_resp(stream, "200 OK", "application/json", payload.as_bytes())
-        }
-        _ => write_resp(stream, "404 Not Found", "text/plain", b"not found"),
     }
 }
 
-fn write_resp(
-    stream: &mut TcpStream,
-    status: &str,
-    ctype: &str,
-    body: &[u8],
-) -> Result<(), String> {
-    let hdr = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        status,
-        ctype,
-        body.len()
-    );
-    stream
-        .write_all(hdr.as_bytes())
-        .map_err(|e| e.to_string())?;
-    stream.write_all(body).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())
+fn check(source: &str) -> Result<String, String> {
+    let r = acp::analyze_source(source)?;
+    Ok(format!(
+        "{{\"ok\":true,\"human\":{},\"data\":{}}}",
+        json::esc(&acp::render_check_human(&r)),
+        acp::render_check_json(&r)
+    ))
+}
+
+fn fix(source: &str) -> Result<String, String> {
+    Ok(render_autofix_json(&auto_fix_source(source)?))
+}
+
+fn audit(source: &str) -> Result<String, String> {
+    let text = acp::render_audit_manifest(source, false)?;
+    Ok(format!("{{\"ok\":true,\"manifest\":{}}}", json::esc(&text)))
+}
+
+fn split(source: &str) -> Result<String, String> {
+    let b = split_fullstack(&parse_module(source).map_err(|e| e.message)?)?;
+    Ok(format!(
+        "{{\"ok\":true,\"wasm_bytes\":{},\"exports\":{},\"schema_sql\":{},\"manifest\":{}}}",
+        b.client_wasm.len(),
+        json::str_array(&b.client_exports),
+        json::esc(&b.schema_sql),
+        b.rpc_manifest_json
+    ))
+}
+
+fn run_native(source: &str) -> Result<String, String> {
+    let rep = acp::analyze_source(source)?;
+    if !rep.allows_codegen() {
+        return Err(acp::render_check_human(&rep));
+    }
+    let proven: BTreeSet<String> = rep
+        .tier1
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Proven)
+        .map(|v| v.fn_name.clone())
+        .collect();
+    let m = parse_module(source).map_err(|e| e.message)?;
+    let dir = std::env::temp_dir().join(format!("axiom_studio_{}", secret()?));
+    let mut private = DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+    private.create(&dir).map_err(|e| e.to_string())?;
+    let ran = compile_to_native(&m, &proven, &dir.join("program"), false).map(|built| {
+        let t0 = Instant::now();
+        let outcome = worker::run(Command::new(&built.bin_path));
+        (built, t0.elapsed(), outcome)
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let (built, time, outcome) = ran?;
+    let status = outcome
+        .result
+        .map_err(|e| format!("{e}\n{}", outcome.output))?;
+    Ok(format!(
+        "{{\"ok\":true,\"compile_ms\":{},\"exec_ms\":{:.2},\"elided_checks\":{},\"status\":{},\"stdout\":{}}}",
+        built.compile_ms,
+        time.as_secs_f64() * 1000.0,
+        built.elided_overflow_checks,
+        json::esc(&status.to_string()),
+        json::esc(&outcome.output)
+    ))
+}
+
+fn secret() -> Result<String, String> {
+    let bytes: [u8; 16] = worker::random().map_err(|e| e.to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 const STUDIO_HTML: &str = r##"<!DOCTYPE html>
@@ -330,22 +342,31 @@ fn render_balance(acct: Key<Accounts>) -> u64
 function loadPreset(k) { document.getElementById('editor').value = PRESETS[k]; }
 loadPreset('autofix');
 
+async function post(url) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'X-Axiom-Token': location.hash.slice(1) },
+    body: document.getElementById('editor').value,
+  });
+  if (res.status === 403) return { error: 'Open the address that `axiom studio` printed, with the part after #.' };
+  if (!res.ok) return { error: await res.text() };
+  return res.json();
+}
+
 async function runApi(url) {
   const out = document.getElementById('out');
   out.textContent = 'Running ' + url + '...';
-  const res = await fetch(url, { method: 'POST', body: document.getElementById('editor').value });
-  const data = await res.json();
-  out.textContent = data.human || data.manifest || data.stdout ? (
-    (data.human || data.manifest || '') +
-    (data.stdout ? `Compile: ${data.compile_ms}ms | Exec: ${data.exec_ms}ms | Elided Checks: ${data.elided_checks}\n\n${data.stdout}` : '')
-  ) : JSON.stringify(data, null, 2);
+  const data = await post(url);
+  out.textContent = data.error ? data.error : data.status ? (
+    `Compile: ${data.compile_ms}ms | Exec: ${data.exec_ms}ms | Elided Checks: ${data.elided_checks} | ${data.status}\n\n${data.stdout}`
+  ) : data.human || data.manifest || JSON.stringify(data, null, 2);
 }
 
 async function runFix() {
   const out = document.getElementById('out');
   out.textContent = 'Running Auto-Fix + Z3 Synthesis...';
-  const res = await fetch('/api/fix', { method: 'POST', body: document.getElementById('editor').value });
-  const data = await res.json();
+  const data = await post('/api/fix');
+  if (data.error) { out.textContent = data.error; return; }
   if (data.fixed_source) document.getElementById('editor').value = data.fixed_source;
   out.textContent = `Fully Proven: ${data.fully_proven}\n\nApplied Fixes:\n` +
     (data.applied_fixes || []).map(x => '  • ' + x).join('\n') +

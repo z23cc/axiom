@@ -260,9 +260,10 @@ fn studio_http_api_serves_ui_check_and_autofix() {
     let js = format!(
         "Promise.all([\
            fetch('{url}/').then(r=>r.text()),\
-           fetch('{url}/api/fix', {{method:'POST', body:{body}}}).then(r=>r.json())\
+           fetch('{url}/api/fix', {{method:'POST', headers:{{'X-Axiom-Token':'{token}'}}, body:{body}}}).then(r=>r.json())\
          ]).then(([html, fix]) => process.stdout.write(JSON.stringify({{ hasTitle: html.includes('Axiom Studio'), proven: fix.fully_proven, fixCount: fix.applied_fixes.length }})));",
         url = st.url,
+        token = st.token,
         body = axiom::json::esc(messy)
     );
     let out = Command::new("node")
