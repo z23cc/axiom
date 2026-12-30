@@ -932,6 +932,14 @@ pub(super) fn emit_wasm_runtime_call(
             code.push(0x20);
             write_u32_leb(code, sc.len);
             code.extend([0x6a, 0x41, 0, 0x3a, 0, 0]); // data[length] = 0
+            if callee == "axiom_vec_u8_freeze_utf8" {
+                // The text owns the data now: data = length = 0, capacity = 0.
+                code.push(0x20);
+                write_u32_leb(code, sc.aux);
+                code.extend([0x42, 0, 0x37, 3, 0, 0x20]);
+                write_u32_leb(code, sc.aux);
+                code.extend([0x41, 0, 0x36, 2, 8]);
+            }
             code.push(0x20);
             write_u32_leb(code, sc.src);
             code.extend([0x05, 0x41]); // independent of future vector growth
@@ -939,13 +947,15 @@ pub(super) fn emit_wasm_runtime_call(
             code.extend([0x0b, 0xad]);
         }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_strbuf_as_str" => {
-            // O(1) zero-copy: `sb.data` already has WASM `Str` `[len_i32, bytes..., NUL]` layout!
+            // The data of a buffer has the layout of a `str`, but the buffer goes on changing it.
             get(&args[0].1, code)?;
             code.push(0xA7);
             code.push(0x28); // i32.load offset=0 (data)
             code.push(0x02);
             write_u32_leb(code, 0);
             code.push(0xAD); // i64.extend_i32_u
+            code.push(0x10);
+            write_u32_leb(code, rt_helpers.require(RtHelper::StrCopy, mem_pool));
         }
         SsaOp::RuntimeCall { callee, args } if callee == "axiom_strbuf_clear" => {
             get(&args[0].1, code)?;
