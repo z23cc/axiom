@@ -1793,7 +1793,7 @@ impl<'a> SmtBuilder<'a> {
             }
             Expr::TierRpc { body, .. } => match &body.tail {
                 _ if !body.stmts.is_empty() => None,
-                Some(tail) => self.eval_expr(tail, state, initial),
+                Some(tail) => self.eval_binding(tail, state, initial),
                 None => Some(SymVal::Unit),
             },
             Expr::IfExpr {
@@ -1967,6 +1967,9 @@ impl<'a> SmtBuilder<'a> {
         values: Vec<SymVal>,
         state: &mut SymState,
     ) -> Option<Effects> {
+        for (arg, value) in args.iter().zip(&values) {
+            self.not_shared(&arg.expr, value)?;
+        }
         let receiver_ty = receiver.as_ref().map(SymVal::ty);
         let effects = self
             .effects

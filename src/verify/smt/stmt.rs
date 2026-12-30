@@ -555,6 +555,11 @@ impl<'a> SmtBuilder<'a> {
                 Some("a proof does not follow a `return` or `?` that ends a tier block".into());
             return None;
         }
+        if let Some(tail) = &block.tail {
+            for value in paths.iter().filter_map(|path| path.return_val.as_ref()) {
+                self.not_shared(tail, value)?;
+            }
+        }
         Some(paths)
     }
 
