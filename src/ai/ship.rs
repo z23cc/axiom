@@ -23,7 +23,6 @@ use crate::fmt;
 use crate::fuzzer::fuzz_module;
 use crate::json;
 use crate::parser::parse_module;
-use crate::patch::{apply_transactional_patch, PatchOp};
 use crate::runtime::Interpreter;
 use crate::smt::VerifyStatus;
 use crate::synth::synth_from_spec;
@@ -44,7 +43,6 @@ pub struct ShipReport {
     pub target: String,
     pub final_source: String,
     pub auto_fixes_applied: usize,
-    pub fuzz_heals: Vec<String>,
     pub z3_proven_fns: Vec<String>,
     pub obligations_proven: usize,
     pub obligations_checked: usize,
@@ -84,35 +82,6 @@ fn run_module_tests(m: &Module) -> (usize, usize, Option<String>) {
     (passed, total, first_err)
 }
 
-fn fuzz_heal_candidate_returns(f: &FnDef) -> Vec<String> {
-    let mut cands = Vec::new();
-    match f.ret_ty {
-        TypeExpr::Bool => {
-            cands.push("true".into());
-            cands.push("false".into());
-        }
-        TypeExpr::F64 => {
-            cands.push("1.0".into());
-            cands.push("0.0".into());
-        }
-        TypeExpr::Str => {
-            cands.push("\"\"".into());
-        }
-        _ => {
-            cands.push("1".into());
-            cands.push("0".into());
-            if let Some(p0) = f.params.first() {
-                cands.push(format!("{} + 1", p0.name));
-                cands.push(p0.name.clone());
-            }
-            if f.params.len() >= 2 {
-                cands.push(format!("{} + {}", f.params[0].name, f.params[1].name));
-            }
-        }
-    }
-    cands
-}
-
 fn compile_native_target(
     m: &Module,
     proven_fns: &BTreeSet<String>,
@@ -149,15 +118,13 @@ pub fn ship_project(
     let mut stages = Vec::new();
     let mut cur_src = src.to_string();
     let mut auto_fixes_applied = 0usize;
-    let mut fuzz_heals = Vec::new();
 
     // Stage 1: Auto-fix syntax / effects / guards / typed holes / invariants
-    if let Ok(fix) = auto_fix_source(&cur_src) {
-        if !fix.applied_fixes.is_empty() && fix.fixed_source != cur_src {
-            auto_fixes_applied += fix.applied_fixes.len();
-            cur_src = fix.fixed_source;
-            stages.push(format!("auto-fix: {} repair(s)", fix.applied_fixes.len()));
-        }
+    let fix = auto_fix_source(&cur_src)?;
+    if !fix.applied_fixes.is_empty() && fix.fixed_source != cur_src {
+        auto_fixes_applied += fix.applied_fixes.len();
+        cur_src = fix.fixed_source;
+        stages.push(format!("auto-fix: {} repair(s)", fix.applied_fixes.len()));
     }
 
     // Stage 2: Spec-driven synthesis if any typed holes remain
@@ -176,7 +143,7 @@ pub fn ship_project(
         }
     }
 
-    let mut cur_mod = parse_module(&cur_src).map_err(|e| {
+    let cur_mod = parse_module(&cur_src).map_err(|e| {
         format!(
             "parse error at {}:{}: {}",
             e.span.line, e.span.col, e.message
@@ -189,7 +156,6 @@ pub fn ship_project(
                         cur_src: String,
                         report: &acp::FullCheckReport,
                         stages: Vec<String>,
-                        fuzz_heals: Vec<String>,
                         tests_passed: usize,
                         tests_total: usize|
      -> ShipReport {
@@ -206,7 +172,6 @@ pub fn ship_project(
             target: String::new(),
             final_source: cur_src,
             auto_fixes_applied,
-            fuzz_heals,
             z3_proven_fns: z3_fns,
             obligations_proven: report.tier1.iter().map(|v| v.obligations_proven).sum(),
             obligations_checked: report.tier1.iter().map(|v| v.obligations_checked).sum(),
@@ -233,13 +198,12 @@ pub fn ship_project(
             cur_src,
             &report,
             stages,
-            fuzz_heals,
             0,
             0,
         ));
     }
     if report.tier1.iter().any(|v| v.status.blocks_codegen()) {
-        stages.push("z3: initial proof failed -> entering autonomous fuzz-heal loop".into());
+        stages.push("z3: initial proof failed".into());
     } else {
         stages.push(format!(
             "verify: Tier 0 clean + Z3 {} obligation(s) proven",
@@ -251,95 +215,46 @@ pub fn ship_project(
         ));
     }
 
-    // Stage 3: Concolic `--jit` Fuzzer + Automatic Fuzz-Heal Repair Loop!
-    let mut total_fuzz_iters = 0u64;
-    for _round in 0..4 {
-        let frep = fuzz_module(&cur_mod, None, fuzz_iters);
-        total_fuzz_iters += frep.total_iterations;
-        if frep.all_passed {
-            stages.push(format!(
-                "fuzz: {} iters clean ({:.0} exec/s)",
-                frep.total_iterations, frep.overall_execs_per_sec
-            ));
-            break;
-        }
-        let mut healed_any = false;
-        for ffn in &frep.functions {
-            let Some(finding) = &ffn.finding else {
-                continue;
-            };
-            if finding.shrunk_inputs.is_empty() {
-                continue;
-            }
-            let cond_src = finding
-                .shrunk_inputs
-                .iter()
-                .map(|(k, v)| format!("{} == {}", k, v))
-                .collect::<Vec<_>>()
-                .join(" && ");
-            let Some(fn_def) = cur_mod.items.iter().find_map(|it| match it {
-                Item::Fn(f) if f.name == finding.fn_name => Some(f.clone()),
-                _ => None,
-            }) else {
-                continue;
-            };
-            for ret_cand in fuzz_heal_candidate_returns(&fn_def) {
-                let patch = PatchOp::AddGuard {
-                    fn_name: finding.fn_name.clone(),
-                    cond_src: cond_src.clone(),
-                    return_expr_src: ret_cand.clone(),
-                };
-                if let Ok(outcome) = apply_transactional_patch(&cur_src, &patch) {
-                    if outcome.committed && outcome.axioms_preserved {
-                        if let Ok(cand_mod) = parse_module(&outcome.patched_source) {
-                            let recheck = fuzz_module(
-                                &cand_mod,
-                                Some(&finding.fn_name),
-                                fuzz_iters.min(4096),
-                            );
-                            if recheck.all_passed {
-                                let msg = format!(
-                                    "healed `{}` for counterexample ({}) -> guard `if {} {{ return {}; }}`",
-                                    finding.fn_name, cond_src, cond_src, ret_cand
-                                );
-                                fuzz_heals.push(msg.clone());
-                                stages.push(format!("fuzz-heal: {}", msg));
-                                cur_src = outcome.patched_source;
-                                cur_mod = cand_mod;
-                                healed_any = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !healed_any {
-            stages.push("fuzz: UNHEALED_BUG".into());
-            return Ok(failed_early(
-                "concolic fuzzer found a bug that could not be auto-healed".into(),
-                &cur_mod,
-                cur_src,
-                &report,
-                stages,
-                fuzz_heals,
-                0,
-                0,
-            ));
-        }
+    // Stage 3: Concolic `--jit` Fuzzer. Only the author knows the right value for a counterexample.
+    let frep = fuzz_module(&cur_mod, None, fuzz_iters);
+    let total_fuzz_iters = frep.total_iterations;
+    if !frep.all_passed {
+        let findings: Vec<String> = frep
+            .functions
+            .iter()
+            .filter_map(|f| f.finding.as_ref())
+            .map(|finding| {
+                let inputs = finding.shrunk_inputs.iter();
+                let inputs: Vec<String> = inputs.map(|(k, v)| format!("{k} == {v}")).collect();
+                format!("`{}` fails for {}", finding.fn_name, inputs.join(" && "))
+            })
+            .collect();
+        stages.push(format!("fuzz: FAILED ({})", findings.join("; ")));
+        return Ok(failed_early(
+            format!("the fuzzer found a bug: {}", findings.join("; ")),
+            &cur_mod,
+            cur_src,
+            &report,
+            stages,
+            0,
+            0,
+        ));
     }
+    stages.push(format!(
+        "fuzz: {} iters clean ({:.0} exec/s)",
+        frep.total_iterations, frep.overall_execs_per_sec
+    ));
 
     // Stage 4: Final Tier 0 + Z3 + Embedded Tests check
     report = acp::analyze_module(&cur_mod);
     if !report.allows_codegen() {
         stages.push("z3: verification incomplete or failed".into());
         return Ok(failed_early(
-            "Tier 1 Z3 safety/termination proof failed after heal attempts".into(),
+            "Tier 1 Z3 safety/termination proof failed".into(),
             &cur_mod,
             cur_src,
             &report,
             stages,
-            fuzz_heals,
             0,
             0,
         ));
@@ -353,7 +268,6 @@ pub fn ship_project(
             cur_src,
             &report,
             stages,
-            fuzz_heals,
             tests_passed,
             tests_total,
         ));
@@ -391,7 +305,6 @@ pub fn ship_project(
         target,
         final_source: cur_src,
         auto_fixes_applied,
-        fuzz_heals,
         z3_proven_fns: cert.z3_proven_fns,
         obligations_proven: cert.obligations_proven,
         obligations_checked: cert.obligations_checked,
@@ -409,13 +322,12 @@ pub fn ship_project(
 
 pub fn render_ship_json(r: &ShipReport) -> String {
     format!(
-        "{{\n  \"shipped\": {},\n  \"module\": {},\n  \"binary_path\": {},\n  \"target\": {},\n  \"auto_fixes_applied\": {},\n  \"fuzz_heals\": {},\n  \"z3_proven_fns\": {},\n  \"obligations_proven\": {},\n  \"obligations_checked\": {},\n  \"tests_passed\": {},\n  \"tests_total\": {},\n  \"fuzz_iters\": {},\n  \"cert_valid\": {},\n  \"binary_sha256\": {},\n  \"cert_sha256\": {},\n  \"elapsed_us\": {},\n  \"stages\": {},\n  \"error\": {},\n  \"final_source\": {}\n}}",
+        "{{\n  \"shipped\": {},\n  \"module\": {},\n  \"binary_path\": {},\n  \"target\": {},\n  \"auto_fixes_applied\": {},\n  \"z3_proven_fns\": {},\n  \"obligations_proven\": {},\n  \"obligations_checked\": {},\n  \"tests_passed\": {},\n  \"tests_total\": {},\n  \"fuzz_iters\": {},\n  \"cert_valid\": {},\n  \"binary_sha256\": {},\n  \"cert_sha256\": {},\n  \"elapsed_us\": {},\n  \"stages\": {},\n  \"error\": {},\n  \"final_source\": {}\n}}",
         r.shipped,
         json::esc(&r.module_name),
         json::esc(&r.binary_path),
         json::esc(&r.target),
         r.auto_fixes_applied,
-        json::str_array(&r.fuzz_heals),
         json::str_array(&r.z3_proven_fns),
         r.obligations_proven,
         r.obligations_checked,

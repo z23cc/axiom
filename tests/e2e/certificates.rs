@@ -188,8 +188,8 @@ fn main() -> u64 {
     assert_eq!(jres.value, axiom::codegen_arm64::JitValue::U64(expected));
     assert!(jres.simd_loops_vectorized >= 2);
 
-    // 2. One-Command `axiom ship`: discovers hidden `x == 1337` fuzz bug, auto-heals it via
-    //    Axiom-Locked transactional guard patch, compiles certified native binary, and verifies AXCERT01!
+    // 2. One-Command `axiom ship`: discovers hidden `x == 1337` fuzz bug, leaves the source as it is,
+    //    and ships the program that the author has corrected.
     let buggy_ship_src = r#"module v19_ship_heal
 fn fee_calc(x: u64) -> u64
     requires { x <= 100000 }
@@ -210,13 +210,16 @@ test "fee_calc_normal" {
 }
 "#;
     let shipped_bin = std::env::temp_dir().join("axiom_v19_shipped_bin");
+    let _ = std::fs::remove_file(&shipped_bin);
     let srep = ship_project(buggy_ship_src, &shipped_bin, 20_000, true).expect("ship_project");
-    assert!(
-        srep.shipped && !srep.cert_valid && !srep.fuzz_heals.is_empty(),
-        "expected `axiom ship` to auto-heal hidden fuzz bug and emit a binary with an unsigned certificate: {:?}",
-        srep
-    );
-    // Execute the shipped binary directly and verify the healed output (`1 + 42 = 43`!)
+    assert!(!srep.shipped, "{srep:?}");
+    assert_eq!(srep.final_source, buggy_ship_src);
+    assert!(!shipped_bin.exists());
+
+    let corrected = buggy_ship_src.replace("return 0;", "return 1;");
+    let srep = ship_project(&corrected, &shipped_bin, 20_000, true).expect("ship_project");
+    assert!(srep.shipped && !srep.cert_valid, "{srep:?}");
+    // Execute the shipped binary directly and verify the output (`1 + 42 = 43`!)
     let exec_ship = Command::new(&shipped_bin)
         .output()
         .expect("exec shipped certified binary");
@@ -224,7 +227,7 @@ test "fee_calc_normal" {
     let ship_stdout = String::from_utf8_lossy(&exec_ship.stdout);
     assert!(
         ship_stdout.contains("43"),
-        "expected healed output containing 43, got:\n{}",
+        "expected output containing 43, got:\n{}",
         ship_stdout
     );
     // Double-check offline certificate verification!
