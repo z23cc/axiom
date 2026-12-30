@@ -47,6 +47,18 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether `<` and the like can compare these types. A key is the number of its row, so a
+    /// program can compare it with the length of the table.
+    pub(super) fn has_order(&self, a: &TypeExpr, b: &TypeExpr) -> bool {
+        let is_open =
+            |ty: &TypeExpr| matches!(ty, TypeExpr::Named(n) if self.active_type_params.contains(n));
+        let is_number = |ty: &TypeExpr| ty.is_numeric() || is_open(ty);
+        matches!(
+            (a, b),
+            (TypeExpr::Key(_), TypeExpr::U64) | (TypeExpr::U64, TypeExpr::Key(_))
+        ) || (is_number(a) && is_number(b))
+    }
+
     /// Whether a value of type `a` can equal one of type `b`. What a label says does not matter.
     fn comparable(&self, a: &TypeExpr, b: &TypeExpr) -> bool {
         let plain = |ty| match self.resolve_alias(&unlabelled(self.resolve_alias(ty))) {

@@ -235,7 +235,7 @@ impl Checker<'_> {
                         }
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        if (!lty.is_numeric() && !lhs_tp) || (!rty.is_numeric() && !rhs_tp) {
+                        if !self.has_order(&lty, &rty) {
                             self.error(
                                 "TYPE_MISMATCH",
                                 &f.name,
