@@ -1055,12 +1055,19 @@ impl<'a> SmtBuilder<'a> {
         {
             return None;
         }
-        let values = self.conform_args(&f.params, values);
+        let signature = f.c_signature.as_ref()?;
+        // A number has to fit a narrow C type as it is. Only a whole word is read as signed.
+        let args = f.params.iter().zip(&signature.params).zip(values);
+        let values: Vec<_> = args
+            .map(|((p, c), v)| match c.range() {
+                Some(_) => v,
+                None => self.conform(v, &p.ty),
+            })
+            .collect();
         self.refine_args(&f.name, &f.params, &values, state)?;
         let facts = &mut state.assumptions;
         let result = self.untracked(|this| this.fresh_val_for_type(&f.name, &f.ret_ty, facts));
-        let range = f.c_signature.as_ref().and_then(|c| c.ret.range());
-        if let (SymVal::Int(n, _), Some((least, most))) = (&result, range) {
+        if let (SymVal::Int(n, _), Some((least, most))) = (&result, signature.ret.range()) {
             let least = least.unsigned_abs();
             state.assume(format!("(and (<= (- {least}) {n}) (<= {n} {most}))"));
         }
