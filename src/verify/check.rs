@@ -1167,6 +1167,8 @@ impl Checker<'_> {
         match Self::peel_transparent_expr(e) {
             Expr::Var(vn, _) => env.get(vn).is_some_and(|v| !v.owned),
             Expr::FieldAccess { .. } => true,
+            // The parser gives `v[i]` and a row of a table the same form.
+            Expr::TableIndex { table, .. } => env.contains_key(table),
             Expr::MethodCall { .. } | Expr::MethodCallExpr { .. } => {
                 self.is_container_read_expr(e, env)
             }
@@ -1209,9 +1211,11 @@ impl Checker<'_> {
     ) -> TypeExpr {
         let before = self.diagnostics.len();
         let moves = self.moves.clone();
+        let changes = self.changes.len();
         let ty = self.check_expr(body, f, active_tier, &mut env, expected, in_contract);
         // What it assigns to a variable that it captures changes only its own copy.
         self.moves = moves;
+        self.changes.truncate(changes);
         let borrows = match Self::peel_transparent_expr(body) {
             // The check of the arm refuses to move a field out of a variant that is borrowed.
             Expr::Match { arms, .. } => arms.iter().any(|arm| {

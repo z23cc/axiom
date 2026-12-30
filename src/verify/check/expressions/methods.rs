@@ -1335,22 +1335,8 @@ impl Checker<'_> {
                             vec![format!("declare `mut {}`", recv_label)],
                         );
                     }
-                    if self_param.mode == ParamMode::Take
-                        && matches!(
-                            Self::peel_transparent_expr(receiver),
-                            Expr::FieldAccess { .. }
-                        )
-                    {
-                        self.error(
-                                    "DROP_ALIAS",
-                                    &f.name,
-                                    *span,
-                                    format!(
-                                        "cannot move owned field out of enclosing struct via `take self` method '{}.{}'",
-                                        tname, method
-                                    ),
-                                    vec![],
-                                );
+                    if self_param.mode == ParamMode::Take {
+                        self.take_value(receiver, &resolved_rty, f, env, *span);
                     }
                 }
                 let expected_params = if has_self {
