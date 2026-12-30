@@ -216,13 +216,40 @@ typedef struct AxArenaFrame {
     struct AxArenaFrame* left_prev;
 } AxArenaFrame;
 
+struct AxWaiter {
+    pthread_cond_t* cv;
+    AxMemScope* scope;
+    AxWaiter* s_prev;
+    AxWaiter* s_next;
+    AxWaiter* q_prev;
+    AxWaiter* q_next;
+    int on_ch;
+    int on_sleep;
+    int counted;
+    int woken;
+    int cancelled; // 0 = normal wake, 1 = fault/deadlock, 2 = main ended (silent unwind)
+};
+
+struct AxTaskGroup {
+    AxTaskGroup* parent;
+    AxMemScope* scope;
+    int64_t active;
+    int64_t refs;
+    int is_root;
+    AxWaiter* wait_head;
+    AxWaiter* wait_tail;
+};
+
 // One per-thread record behind a single pthread key destructor so exiting GCD or
-// compensating worker threads never leak cached 4 MB arena slabs, frames, or stacks.
+// compensating worker threads never leak cached 4 MB arena slabs, frames, scopes, or stacks.
 typedef struct AxThreadCache {
     AxArenaSlab* slab_cache;
     AxArenaFrame* frame_cache;
     pthread_cond_t wait_cv;
     int wait_cv_init;
+    AxTaskGroup own_root_group;
+    AxMemScope own_scope;
+    int own_scope_init;
 #if defined(__APPLE__) && defined(__aarch64__)
     void* task_stack;
 #endif
@@ -241,6 +268,10 @@ static void ax_tls_destroy(void* raw) {
     }
     if (c->frame_cache) free(c->frame_cache);
     if (c->wait_cv_init) pthread_cond_destroy(&c->wait_cv);
+    if (c->own_scope_init) {
+        pthread_mutex_destroy(&c->own_scope.state_mu);
+        pthread_cond_destroy(&c->own_scope.state_cv);
+    }
 #if defined(__APPLE__) && defined(__aarch64__)
     if (c->task_stack) munmap(c->task_stack, AX_WS_STACK_SIZE);
 #endif
@@ -259,6 +290,14 @@ static AxThreadCache* ax_tls_get(void) {
     if (c) {
         pthread_cond_init(&c->wait_cv, NULL);
         c->wait_cv_init = 1;
+        pthread_mutex_init(&c->own_scope.state_mu, NULL);
+        pthread_cond_init(&c->own_scope.state_cv, NULL);
+        c->own_scope.live_tasks = 1;
+        c->own_scope.root_group = &c->own_root_group;
+        c->own_root_group.scope = &c->own_scope;
+        c->own_root_group.refs = 1;
+        c->own_root_group.is_root = 1;
+        c->own_scope_init = 1;
         pthread_setspecific(g_ax_tls_key, c);
         tl_cache = c;
     }
@@ -874,30 +913,6 @@ void axiom_strbuf_drop(void* sbp) {
 }
 
 
-struct AxWaiter {
-    pthread_cond_t* cv;
-    AxMemScope* scope;
-    AxWaiter* s_prev;
-    AxWaiter* s_next;
-    AxWaiter* q_prev;
-    AxWaiter* q_next;
-    int on_ch;
-    int on_sleep;
-    int counted;
-    int woken;
-    int cancelled; // 0 = normal wake, 1 = fault/deadlock, 2 = main ended (silent unwind)
-};
-
-struct AxTaskGroup {
-    AxTaskGroup* parent;
-    AxMemScope* scope;
-    int64_t active;
-    int64_t refs;
-    int is_root;
-    AxWaiter* wait_head;
-    AxWaiter* wait_tail;
-};
-
 static AxMemScope g_root_mem_scope;
 static AxTaskGroup g_root_task_group = {
     .parent = NULL,
@@ -919,7 +934,9 @@ static __thread AxTaskGroup* tl_parent_group = NULL;
 static __thread sigjmp_buf* tl_task_cancel_jmp = NULL;
 
 AxMemScope* ax_cur_mem_scope(void) {
-    return g_ax_mem_scope ? g_ax_mem_scope : &g_root_mem_scope;
+    if (g_ax_mem_scope) return g_ax_mem_scope;
+    AxThreadCache* tc = ax_tls_get();
+    return tc ? &tc->own_scope : &g_root_mem_scope;
 }
 
 static void ax_waiter_link_sleep(AxMemScope* scope, AxWaiter* w) {
@@ -1180,7 +1197,7 @@ int axiom_checked_entry(uint64_t (*entry)(void*), void* ctx, uint64_t* out, char
     tl_task_group = prev_group;
     tl_parent_group = prev_parent;
 
-    AxMemScope* caller_scope = prev_scope ? prev_scope : &g_root_mem_scope;
+    AxMemScope* caller_scope = prev_scope ? prev_scope : ax_cur_mem_scope();
     __atomic_add_fetch(&caller_scope->live, __atomic_load_n(&scope.live, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     __atomic_add_fetch(&caller_scope->freed, __atomic_load_n(&scope.freed, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     __atomic_add_fetch(&caller_scope->arena_freed, __atomic_load_n(&scope.arena_freed, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
@@ -2391,6 +2408,8 @@ static char** g_axiom_argv = NULL;
 void axiom_io_set_args(int argc, char** argv) {
     g_axiom_argc = argc;
     g_axiom_argv = argv;
+    g_ax_mem_scope = &g_root_mem_scope;
+    tl_task_group = &g_root_task_group;
     pthread_mutex_lock(&g_root_mem_scope.state_mu);
     g_root_mem_scope.track_deadlock = 1;
     g_root_mem_scope.live_tasks = 1;
