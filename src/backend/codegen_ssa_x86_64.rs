@@ -885,7 +885,7 @@ fn emit_ssa_fn_x86_64_inner(
                     }
                 }
             }
-            SsaOp::Assert { cond } => {
+            SsaOp::Assert { cond, fault } => {
                 let holds = if fused_cmps.contains(cond) {
                     emit_fused_cmp(code, *cond)?
                 } else {
@@ -894,7 +894,7 @@ fn emit_ssa_fn_x86_64_inner(
                     CC_NE
                 };
                 code.extend_from_slice(&[0x0f, 0x80 | (holds ^ 1)]);
-                call_patches.push((code.len(), Fault::Assertion.label().into()));
+                call_patches.push((code.len(), fault.label().into()));
                 code.extend_from_slice(&[0; 4]);
             }
             SsaOp::Crc32Byte { val } => {

@@ -102,7 +102,7 @@ pub(super) fn allocate_x86_regs<'a>(
     for &bid in rpo {
         let bb = &ssa.blocks[bid];
         let asserted = bb.insts.iter().filter_map(|i| match i.op {
-            SsaOp::Assert { cond } => Some(cond),
+            SsaOp::Assert { cond, .. } => Some(cond),
             _ => None,
         });
         let branch = match bb.term {

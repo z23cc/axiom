@@ -238,7 +238,10 @@ impl<'a> ReconstructCtx<'a> {
                         });
                     }
                 }
-                SsaOp::Assert { cond } => {
+                SsaOp::Assert {
+                    cond,
+                    fault: Fault::Assertion,
+                } => {
                     let expr = Expr::Call {
                         callee: "assert".into(),
                         args: vec![CallArg::read(self.val_expr(*cond)?)],

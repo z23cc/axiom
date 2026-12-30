@@ -1048,10 +1048,10 @@ fn emit_ssa_fn_arm64_inner(
                     }
                 }
             }
-            SsaOp::Assert { cond } => {
+            SsaOp::Assert { cond, fault } => {
                 let holds = emit_test(words, *cond)?;
                 words.push(enc_b_cond(0, 2, holds));
-                call_patches.push((words.len(), Fault::Assertion.label().into()));
+                call_patches.push((words.len(), fault.label().into()));
                 words.push(0x9400_0000);
             }
             SsaOp::Crc32Byte { val } => {

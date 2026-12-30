@@ -1009,10 +1009,10 @@ impl X86Emitter {
                 }
                 self.emit_write_literal(b"\n");
             }
-            SsaOp::Assert { cond } => {
+            SsaOp::Assert { cond, fault } => {
                 self.emit_load_val_word_rax(layout, *cond, 0);
                 self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x84]); // TEST RAX, RAX; JZ fault
-                self.emit_fault_target(Fault::Assertion);
+                self.emit_fault_target(*fault);
             }
             SsaOp::Trap => {
                 self.emit(&[0xe9]); // JMP fault

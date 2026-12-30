@@ -6,7 +6,7 @@ use crate::ast::BinOp;
 /// that cannot grow has 5.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Fault {
+pub enum Fault {
     Overflow = 1,
     Underflow = 2,
     Zero = 3,
@@ -16,6 +16,7 @@ pub(crate) enum Fault {
     Assertion = 6,
     /// The statement `fail`.
     Declared = 7,
+    /// An element that a `Vec` or a `Map` does not have.
     Index = 8,
 }
 
@@ -49,7 +50,7 @@ impl Fault {
             Self::Row => b"table index out of bounds\n",
             Self::Assertion => b"assertion failed\n",
             Self::Declared => b"declared failure\n",
-            Self::Index => b"Vec index out of bounds\n",
+            Self::Index => b"Vec index out of bounds, or the key is not in the map\n",
         }
     }
     pub fn exit_code(self) -> u8 {

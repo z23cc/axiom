@@ -177,7 +177,7 @@ fn main() -> u64 {{
                 let jit = args.contains(&"--jit");
                 let (out, err) = support::cli(source, args, if jit { 1 } else { 102 });
                 assert!(
-                    format!("{out}{err}").contains("assertion failed"),
+                    format!("{out}{err}").contains("the key is not in the map"),
                     "{args:?}: {source}\n{out}{err}"
                 );
             }

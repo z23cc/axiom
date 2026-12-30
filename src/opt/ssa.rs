@@ -21,6 +21,7 @@
 //!      dominance of every use and phi incoming operand before structured De-SSA writeback!
 
 use crate::ast::*;
+use crate::backend::integer::Fault;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod affine;
@@ -368,6 +369,7 @@ pub enum SsaOp {
     },
     Assert {
         cond: ValueId,
+        fault: Fault,
     },
     Trap,
     GlobalClockNow,
@@ -511,7 +513,7 @@ impl SsaOp {
             | SsaOp::BoxI64(ptr)
             | SsaOp::UnboxI64 { val: ptr, .. }
             | SsaOp::Coerce { val: ptr, .. }
-            | SsaOp::Assert { cond: ptr }
+            | SsaOp::Assert { cond: ptr, .. }
             | SsaOp::CtxLoad { ctx_ptr: ptr, .. } => use_val(*ptr),
             SsaOp::Store { ptr, val } => {
                 use_val(*ptr);
@@ -631,7 +633,7 @@ impl SsaOp {
             | SsaOp::BoxI64(ptr)
             | SsaOp::UnboxI64 { val: ptr, .. }
             | SsaOp::Coerce { val: ptr, .. }
-            | SsaOp::Assert { cond: ptr }
+            | SsaOp::Assert { cond: ptr, .. }
             | SsaOp::CtxLoad { ctx_ptr: ptr, .. } => r(ptr),
             SsaOp::Store { ptr, val } => {
                 r(ptr);

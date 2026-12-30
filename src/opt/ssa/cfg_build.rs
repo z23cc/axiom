@@ -819,7 +819,8 @@ impl<'a> CfgBuilder<'a> {
             Expr::Call { callee, args, span } if callee == "assert" && args.len() == 1 => {
                 let (cond, ty) = self.lower_expr(&args[0].expr);
                 self.ok &= ty == SsaType::Bool;
-                let id = self.emit(SsaType::Unit, SsaOp::Assert { cond }, *span);
+                let fault = Fault::Assertion;
+                let id = self.emit(SsaType::Unit, SsaOp::Assert { cond, fault }, *span);
                 (id, SsaType::Unit)
             }
             Expr::Call { callee, args, span } => {

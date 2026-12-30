@@ -55,8 +55,9 @@ impl FullLowerCtx<'_, '_> {
                 let word = self.emit_rt(&symbol("get"), &[h, args[0]], TypeExpr::U64, span);
                 // Only a word has a value for a key that is not there: 0, false or "".
                 if matches!(self.ssa_ty(&val_ty), SsaType::Ptr(_) | SsaType::Agg(_)) {
-                    let there = self.emit_ty(TypeExpr::Bool, SsaOp::IntToBool(word), span);
-                    self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond: there }, span);
+                    let cond = self.emit_ty(TypeExpr::Bool, SsaOp::IntToBool(word), span);
+                    let fault = Fault::Index;
+                    self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond, fault }, span);
                 }
                 self.map_value(word, &val_ty, span)
             }

@@ -1091,10 +1091,10 @@ impl Arm64Emitter {
                 }
                 self.emit_write_literal(b"\n");
             }
-            SsaOp::Assert { cond } => {
+            SsaOp::Assert { cond, fault } => {
                 self.emit_load_val_word(layout, *cond, 0, 0);
                 self.emit(enc_cbnz(0, 0, 2));
-                self.emit_fault(Fault::Assertion);
+                self.emit_fault(*fault);
             }
             SsaOp::Trap => self.emit_fault(Fault::Declared),
             SsaOp::CtxLoad { ctx_ptr, idx, .. } => {

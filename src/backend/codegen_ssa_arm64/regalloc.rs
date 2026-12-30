@@ -157,7 +157,7 @@ pub(super) fn allocate_arm64_regs<'a>(
             }
         }
         for inst in bb_insts {
-            if let SsaOp::Select { cond, .. } | SsaOp::Assert { cond } = inst.op {
+            if let SsaOp::Select { cond, .. } | SsaOp::Assert { cond, .. } = inst.op {
                 if use_count.get(&cond).copied().unwrap_or(0) == 1 {
                     if let Some(cinst) = bb_insts.iter().find(|i| i.id == cond) {
                         if let SsaOp::BinOp { op, .. } = cinst.op {

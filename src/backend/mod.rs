@@ -8,7 +8,7 @@ pub mod codegen_wasm;
 pub mod codegen_x86_64;
 pub mod daemon;
 pub mod inc_jit;
-mod integer;
+pub(crate) mod integer;
 pub mod jit_rt;
 pub(crate) mod layout;
 pub mod native_obj;

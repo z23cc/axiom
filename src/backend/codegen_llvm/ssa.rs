@@ -30,12 +30,12 @@ impl LlvmCodegen<'_> {
         Some(lanes)
     }
 
-    fn emit_assert(&mut self, cond: &str, ir: &mut String) {
+    fn emit_assert(&mut self, cond: &str, fault: Fault, ir: &mut String) {
         let ok = self.lbl("assert_ok");
         let fail = self.lbl("assert_fail");
         ir.push_str(&format!(
             "  br i1 {cond}, label %{ok}, label %{fail}\n\n{fail}:\n  call void @axiom_fault(i32 {})\n  unreachable\n\n{ok}:\n",
-            Fault::Assertion as u8,
+            fault as u8,
         ));
     }
 
@@ -236,8 +236,8 @@ impl LlvmCodegen<'_> {
                         .ok()?;
                         dst
                     }
-                    SsaOp::Assert { cond } if values.get(cond)?.ty == TypeExpr::Bool => {
-                        self.emit_assert(reg(cond)?, body);
+                    SsaOp::Assert { cond, fault } if values.get(cond)?.ty == TypeExpr::Bool => {
+                        self.emit_assert(reg(cond)?, *fault, body);
                         "0".into()
                     }
                     SsaOp::VecLen { vec_val, .. } => self.emit_inline_vec_len(reg(vec_val)?, body),
@@ -1326,8 +1326,8 @@ impl LlvmCodegen<'_> {
                 ir.push_str("  call i32 (ptr, ...) @printf(ptr @.fmt_nl)\n");
                 Ok("0".into())
             }
-            SsaOp::Assert { cond } => {
-                self.emit_assert(&get(cond)?.reg, ir);
+            SsaOp::Assert { cond, fault } => {
+                self.emit_assert(&get(cond)?.reg, *fault, ir);
                 Ok("0".into())
             }
             SsaOp::Trap => {

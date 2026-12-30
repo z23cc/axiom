@@ -326,9 +326,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     return self.lower_expr(&args[0].expr, env);
                 }
                 if callee == "assert" && args.len() == 1 {
-                    let c = self.lower_expr(&args[0].expr, env)?;
-                    let c = self.coerce(c, &TypeExpr::Bool, *span);
-                    self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond: c }, *span);
+                    let cond = self.lower_expr(&args[0].expr, env)?;
+                    let cond = self.coerce(cond, &TypeExpr::Bool, *span);
+                    let fault = Fault::Assertion;
+                    self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond, fault }, *span);
                     return Ok(self.emit_unit(*span));
                 }
                 if let Some(&ef) = self.module.extern_fns.get(callee.as_str()) {

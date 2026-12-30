@@ -1167,7 +1167,7 @@ fn emit_wasm_ssa_inst(
             get(cond, out)?;
             out.push(0x1B); // select
         }
-        SsaOp::Assert { cond } => {
+        SsaOp::Assert { cond, .. } => {
             get(cond, out)?;
             out.extend_from_slice(&TRAP_UNLESS);
             out.push(0x42);

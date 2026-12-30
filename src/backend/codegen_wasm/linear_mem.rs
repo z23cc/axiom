@@ -931,7 +931,7 @@ pub(super) fn emit_wasm_body_from_full_ssa(
                         return Some(Err(reason));
                     }
                 }
-                SsaOp::Assert { cond } => {
+                SsaOp::Assert { cond, .. } => {
                     has_result = false;
                     get(cond, &mut code)?;
                     if val_tys.get(cond) != Some(&SsaType::Bool) {

@@ -365,7 +365,7 @@ impl SsaFn {
                 continue;
             }
             for inst in &mut bb.insts {
-                if matches!(inst.op, SsaOp::Assert { cond } if lat[cond] == Lat::Bool(true)) {
+                if matches!(inst.op, SsaOp::Assert { cond, .. } if lat[cond] == Lat::Bool(true)) {
                     inst.op = SsaOp::ConstUnit;
                     self.stats.constants_folded += 1;
                 }
