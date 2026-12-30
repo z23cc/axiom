@@ -609,7 +609,8 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
                     f.fn_name
                 ));
             }
-            (!frep.found_bug(), frep.total_iterations, fails)
+            let passed = !frep.found_bug() && frep.unchecked(&report.tier1).is_empty();
+            (passed, frep.total_iterations, fails)
         } else {
             phases.push("concolic_fuzz: skipped".into());
             (tier0_errors == 0 && z3_failed_fns.is_empty(), 0, 0)

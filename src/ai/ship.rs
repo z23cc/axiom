@@ -259,6 +259,21 @@ pub fn ship_project(
         let reason = f.reason.as_deref().unwrap_or_default();
         stages.push(format!("fuzz: `{}` INCONCLUSIVE: {reason}", f.fn_name));
     }
+    let unchecked = frep.unchecked(&report.tier1);
+    if !unchecked.is_empty() {
+        return Ok(failed_early(
+            format!(
+                "neither the prover nor the fuzzer could check: {}",
+                unchecked.join(", ")
+            ),
+            &cur_mod,
+            cur_src,
+            &report,
+            stages,
+            0,
+            0,
+        ));
+    }
 
     // Stage 4: Final Tier 0 + Z3 + Embedded Tests check
     report = acp::analyze_module(&cur_mod);
