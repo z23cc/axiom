@@ -129,9 +129,12 @@ fn holes(text: &[(usize, char)]) -> Vec<Vec<(usize, char)>> {
 
 const MARK: &str = "__axiom_use_";
 
-/// The meaning of each occurrence of `name` in `src`.
-pub(super) fn uses(src: &str, name: &str) -> Result<Vec<Use>, String> {
+/// The meaning of each occurrence of `name` in `src`, a file of a program with these `modules`.
+pub(super) fn uses(src: &str, name: &str, modules: &[&Module]) -> Result<Vec<Use>, String> {
     let places = occurrences(src, name)?;
+    if name == "self" {
+        return uses_of_self(src, places);
+    }
     let mut marked = String::with_capacity(src.len());
     let mut done = 0;
     for (nth, (_, end)) in places.iter().enumerate() {
@@ -141,6 +144,7 @@ pub(super) fn uses(src: &str, name: &str) -> Result<Vec<Use>, String> {
     }
     marked.push_str(&src[done..]);
     let module = parse_module(&marked).map_err(|e| e.message)?;
+    let states = modules.iter().flat_map(|m| states_with(m, name));
     let mut walk = Walk {
         uses: places
             .into_iter()
@@ -152,14 +156,14 @@ pub(super) fn uses(src: &str, name: &str) -> Result<Vec<Use>, String> {
             })
             .collect(),
         mixed: Vec::new(),
-        states: states_with(&module, name),
+        states: states.collect(),
         called: Vec::new(),
         vars: Vec::new(),
         types: Vec::new(),
     };
     walk.module(&module);
     // A call prefers one of the two, and no rename may depend on which.
-    if defines(&module, |defined| unmarked(defined) == name).is_some() {
+    if modules.iter().any(|m| defines(m, name).is_some()) {
         walk.mixed.append(&mut walk.called);
     }
     for nth in walk.mixed {
@@ -168,14 +172,35 @@ pub(super) fn uses(src: &str, name: &str) -> Result<Vec<Use>, String> {
     Ok(walk.uses)
 }
 
+/// The grammar knows the parameter `self`, so it can have no mark.
+fn uses_of_self(src: &str, places: Vec<(usize, usize)>) -> Result<Vec<Use>, String> {
+    let module = parse_module(src).map_err(|e| e.message)?;
+    let methods = module.items.iter().flat_map(|item| match item {
+        Item::Impl(i) => i.methods.iter().map(|m| m.span.start).collect(),
+        Item::Trait(t) => t.methods.iter().map(|m| m.span.start).collect(),
+        _ => Vec::new(),
+    });
+    let methods: Vec<usize> = methods.collect();
+    let bound = |at: usize| {
+        let method = methods.iter().filter(|start| **start <= at).max()?;
+        places.iter().map(|p| p.0).find(|start| start >= method)
+    };
+    let one = |&(start, end): &(usize, usize)| Use {
+        start,
+        end,
+        meaning: bound(start).map(Meaning::Local),
+        shorthand: false,
+    };
+    Ok(places.iter().map(one).collect())
+}
+
 fn states_with(m: &Module, variant: &str) -> Vec<String> {
     let states = m.items.iter().filter_map(|item| match item {
         Item::Typestate(ts) => Some(ts),
         _ => None,
     });
-    let has = |ts: &&TypestateDef| ts.variants.iter().any(|v| unmarked(&v.name) == variant);
-    let names = states.filter(has).map(|ts| unmarked(&ts.name));
-    names.map(str::to_owned).collect()
+    let has = |ts: &&TypestateDef| ts.variants.iter().any(|v| v.name == variant);
+    states.filter(has).map(|ts| ts.name.clone()).collect()
 }
 
 /// The marks in `text`, each with the text before and after it.
@@ -219,6 +244,15 @@ impl Walk {
     }
 
     fn symbol(&mut self, text: &str) {
+        self.named(text, None);
+    }
+
+    /// A name in a type, which can be a type parameter.
+    fn type_name(&mut self, text: &str) {
+        self.named(text, self.types.last().copied());
+    }
+
+    fn named(&mut self, text: &str, param: Option<usize>) {
         for (nth, before, after) in marks(text) {
             let meaning = if after.starts_with("::") {
                 Meaning::Other("a module")
@@ -226,8 +260,8 @@ impl Walk {
                 let is_path = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
                 let start = path.trim_end_matches(is_path).len();
                 Meaning::Symbol(Some(path[start..].to_owned()))
-            } else if let Some(binding) = self.types.last() {
-                Meaning::Local(*binding)
+            } else if let Some(binding) = param {
+                Meaning::Local(binding)
             } else {
                 Meaning::Symbol(None)
             };
@@ -348,8 +382,8 @@ impl Walk {
             }
             Item::Impl(i) => {
                 self.type_params(&i.type_params);
-                self.symbol(&i.trait_name);
-                self.symbol(&i.target_ty);
+                self.type_name(&i.trait_name);
+                self.type_name(&i.target_ty);
                 for method in &i.methods {
                     self.other(&method.name, "a method");
                     self.scope(|w| w.function(method));
@@ -401,7 +435,7 @@ impl Walk {
     }
 
     fn applied(&mut self, base: &str, args: &str) {
-        self.symbol(base);
+        self.type_name(base);
         if self.states.iter().any(|name| *name == unmarked(base)) {
             return self.other(args, "a variant");
         }
@@ -418,9 +452,9 @@ impl Walk {
         match ty {
             TypeExpr::Named(text) => match text.split_once('<') {
                 Some((base, args)) => self.applied(base, args.strip_suffix('>').unwrap_or(args)),
-                None => self.symbol(text),
+                None => self.type_name(text),
             },
-            TypeExpr::Key(table) => self.symbol(table),
+            TypeExpr::Key(table) => self.type_name(table),
             // The parser has no names yet, so `Option<Event>` is one of these too.
             TypeExpr::Typestate(name, variant) => self.applied(name, variant),
             TypeExpr::Union(types) => types.iter().for_each(|ty| self.ty(ty)),
@@ -711,8 +745,8 @@ impl Walk {
     }
 }
 
-/// The item of `m` whose name `is` the one that is looked for.
-fn defines(m: &Module, is: impl Fn(&str) -> bool) -> Option<&Item> {
+fn defines<'a>(m: &'a Module, name: &str) -> Option<&'a Item> {
+    let is = |defined: &str| defined == name;
     m.items.iter().find(|item| match item {
         Item::Struct(x) => is(&x.name),
         Item::Table(x) => is(&x.name),
@@ -766,11 +800,11 @@ pub(super) fn rename(
     if old == new {
         return Ok(None);
     }
-    let found = uses(src, old)?;
+    let ws = state.load(uri).ok_or("the document is not open")??;
+    let found = uses(src, old, &ws.modules())?;
     let Some(here) = found.iter().find(|u| u.start <= offset && offset <= u.end) else {
         return Ok(None);
     };
-    let ws = state.load(uri).ok_or("the document is not open")??;
     let mut edits = Edits::new();
     let mut checked = Vec::new();
     match here.meaning.clone() {
@@ -788,6 +822,9 @@ pub(super) fn rename(
             if occurrences(src, new)?.iter().any(|(at, _)| inside(*at)) {
                 return Err(format!("'{new}' is already used here"));
             }
+            if ws.modules().iter().any(|m| defines(m, new).is_some()) {
+                return Err(format!("a module here defines '{new}'"));
+            }
             let renamed = found
                 .into_iter()
                 .filter(|u| u.meaning == Some(Meaning::Local(binding)))
@@ -797,15 +834,26 @@ pub(super) fn rename(
         }
         Some(Meaning::Symbol(_)) => {
             let owner = owner_of(&ws, old)?;
-            for path in importers(state, uri, old)? {
-                let other = state.sources().load(&path).map_err(|e| {
-                    format!(
-                        "cannot tell what '{old}' means in other files: {}",
-                        e.message
-                    )
-                })?;
-                if other.files.values().any(|(file, ..)| *file == owner) {
-                    checked.push((path, other));
+            let mut module = vec![owner.file_stem().and_then(|s| s.to_str()).unwrap_or("")];
+            let files = ws.files.iter().filter(|(_, f)| f.0 == owner);
+            module.extend(files.map(|(name, _)| name.as_str()));
+            let sources = state.sources();
+            for path in other_files(state, uri, &owner)? {
+                let text = sources.read(&path).unwrap_or_default();
+                if path != owner && !text.contains("import") {
+                    continue;
+                }
+                match sources.load(&path) {
+                    Ok(other) if other.files.values().any(|f| f.0 == owner) => {
+                        checked.push((path, other));
+                    }
+                    Err(e) if imports(&text, &module) => {
+                        return Err(format!(
+                            "cannot tell what '{old}' means in other files: {}",
+                            e.message
+                        ));
+                    }
+                    _ => {}
                 }
             }
             checked.push((state.path_of(uri), ws));
@@ -839,17 +887,22 @@ pub(super) fn rename(
             ranges.join(",")
         ));
     }
+    let errors = |ws: &LoadedWorkspace| {
+        let all = check_module(&ws.merged).diagnostics.into_iter();
+        let errors = all.filter(|d| d.severity == "ERROR");
+        let mut errors: Vec<_> = errors.map(|d| (d.code, d.message)).collect();
+        errors.sort();
+        errors
+    };
     for (path, before) in &checked {
-        if check_module(&before.merged).has_errors() {
-            continue;
-        }
-        let after = after.load(path)?;
-        let problems = check_module(&after.merged).diagnostics;
-        if let Some(d) = problems.iter().find(|d| d.severity == "ERROR") {
-            return Err(format!(
-                "the program would be wrong after it: {}",
-                d.message
-            ));
+        let (before, after) = (errors(before), errors(&after.load(path)?));
+        let codes = |errors: &[(String, String)]| -> Vec<String> {
+            errors.iter().map(|(code, _)| code.clone()).collect()
+        };
+        if codes(&before) != codes(&after) {
+            let new = after.into_iter().find(|e| !before.contains(e));
+            let why = new.map_or("its errors change".into(), |(_, message)| message);
+            return Err(format!("the program would be wrong after it: {why}"));
         }
     }
     Ok(Some(format!("{{\"changes\":{{{}}}}}", changes.join(","))))
@@ -866,7 +919,7 @@ fn item_around(m: &Module, offset: usize) -> (usize, usize) {
 /// The file that defines `name` for the entry of `ws`, if a rename may change it.
 fn owner_of(ws: &LoadedWorkspace, name: &str) -> Result<PathBuf, String> {
     let mut owners = ws.files.values().filter_map(|(path, _, m)| {
-        let item = defines(m, |defined| defined == name)?;
+        let item = defines(m, name)?;
         Some((path, item))
     });
     let Some((path, item)) = owners.next() else {
@@ -886,33 +939,41 @@ fn owner_of(ws: &LoadedWorkspace, name: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// The other files of the project that have the word `name`.
-fn importers(state: &LspState, uri: &str, name: &str) -> Result<Vec<PathBuf>, String> {
+fn has_word(text: &str, name: &str) -> bool {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.split(|c| !is_name(c)).any(|word| word == name)
+}
+
+/// Whether a file that cannot be loaded seems to import one of `modules`.
+fn imports(src: &str, modules: &[&str]) -> bool {
+    let imports = src.lines().filter(|l| l.trim_start().starts_with("import"));
+    let mut imports = imports.flat_map(|line| modules.iter().map(move |m| has_word(line, m)));
+    imports.any(|found| found)
+}
+
+/// The files that can use a symbol of `owner`: those of its project and of the open folders.
+fn other_files(state: &LspState, uri: &str, owner: &Path) -> Result<Vec<PathBuf>, String> {
     let here = state.path_of(uri);
-    let folder = here.parent().unwrap_or(Path::new("."));
-    let project = folder.ancestors().find(|d| d.join("axiom.toml").is_file());
-    let mut files = match state.root.as_deref().or(project) {
-        Some(root) => walk_ax_files(root)?,
-        None => std::fs::read_dir(folder)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|e| e == "ax"))
-            .collect(),
-    };
-    files.extend(state.docs.keys().map(|uri| state.path_of(uri)));
+    let mut files: Vec<PathBuf> = state.docs.keys().map(|uri| state.path_of(uri)).collect();
+    for root in &state.roots {
+        files.extend(walk_ax_files(root)?);
+    }
+    for file in [owner, &here] {
+        let folder = file.parent().unwrap_or(Path::new("."));
+        let project = folder.ancestors().find(|d| d.join("axiom.toml").is_file());
+        if let Some(project) = project {
+            files.extend(walk_ax_files(project)?);
+        } else {
+            let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            let paths = entries.map(|entry| entry.path());
+            files.extend(paths.filter(|p| p.extension().is_some_and(|e| e == "ax")));
+        }
+    }
     files = files.iter().map(|path| canonical(path)).collect();
     files.sort();
     files.dedup();
-    let sources = state.sources();
-    let mut found = Vec::new();
-    for path in files {
-        if path != here && sources.read(&path)?.contains(name) {
-            found.push(path);
-        }
-    }
-    Ok(found)
+    files.retain(|path| *path != here);
+    Ok(files)
 }
 
 /// Add each use of `old`, which `owner` defines, in the files of `ws`.
@@ -934,7 +995,7 @@ fn rename_symbol(
         if edits.contains_key(path) || !src.contains(old) {
             continue;
         }
-        let found = uses(src, old)?;
+        let found = uses(src, old, &ws.modules())?;
         if found.iter().any(|u| u.meaning.is_none()) {
             return Err(format!(
                 "it is not clear what each '{old}' means in '{place}'"

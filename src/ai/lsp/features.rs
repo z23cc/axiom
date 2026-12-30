@@ -69,7 +69,7 @@ pub(super) fn build_diagnostics(
             WARNING
         };
         let message = format!("[{}] {}", d.code, d.message);
-        let file = origins.file(&d.symbol, d.line);
+        let file = origins.file(&d.symbol, d.line, d.col);
         let place = (d.line, d.col);
         push(
             file,

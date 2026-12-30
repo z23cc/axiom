@@ -45,6 +45,7 @@ fn build_nav_state(
 
     if !inline_source.is_empty() {
         let uri = "file:///memory.ax".to_string();
+        lsp.only_docs = lsp.docs.is_empty();
         lsp.docs.insert(uri.clone(), inline_source.to_string());
         return Ok((lsp, uri, inline_source.to_string()));
     }

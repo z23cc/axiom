@@ -304,8 +304,21 @@ pub(crate) fn find_top_level_def_in_module(
     Some(location(uri, &range))
 }
 
-fn use_at(src: &str, ident: &str, offset: usize) -> Option<(Vec<Use>, Meaning)> {
-    let all = uses(src, ident).ok()?;
+/// The modules of the program of `uri`, or its own one if an import is wrong.
+fn program(state: &LspState, uri: &str, src: &str) -> Vec<Module> {
+    match state.load(uri) {
+        Some(Ok(ws)) => ws.files.into_values().map(|(_, _, m)| m).collect(),
+        _ => parse_module(src).into_iter().collect(),
+    }
+}
+
+fn use_at(
+    src: &str,
+    ident: &str,
+    offset: usize,
+    modules: &[&Module],
+) -> Option<(Vec<Use>, Meaning)> {
+    let all = uses(src, ident, modules).ok()?;
     let here = all.iter().find(|u| u.start <= offset && offset <= u.end)?;
     let meaning = here.meaning.clone()?;
     Some((all, meaning))
@@ -319,7 +332,9 @@ pub(crate) fn build_definition(
 ) -> Option<String> {
     let (ident, qualifier) = ident_at(src, offset)?;
     // 1. Local variable / parameter inside the enclosing function
-    if let Some((_, Meaning::Local(at))) = use_at(src, ident, offset) {
+    let program = program(state, uri, src);
+    let modules: Vec<&Module> = program.iter().collect();
+    if let Some((_, Meaning::Local(at))) = use_at(src, ident, offset, &modules) {
         let range = LineIndex::new(src).range(at, at + ident.len());
         return Some(location(uri, &range));
     }
@@ -339,8 +354,8 @@ pub(crate) fn build_definition(
 }
 
 /// Every place of `ident` in a document that does not certainly mean something else.
-fn symbol_places(src: &str, ident: &str) -> Vec<(usize, usize)> {
-    match uses(src, ident) {
+fn symbol_places(src: &str, ident: &str, modules: &[&Module]) -> Vec<(usize, usize)> {
+    match uses(src, ident, modules) {
         Ok(all) => all
             .iter()
             .filter(|u| matches!(u.meaning, None | Some(Meaning::Symbol(_))))
@@ -377,7 +392,9 @@ pub(crate) fn build_references(
     let Some((ident, qualifier)) = ident_at(src, offset) else {
         return Vec::new();
     };
-    let Some((all, meaning)) = use_at(src, ident, offset) else {
+    let program = program(state, uri, src);
+    let modules: Vec<&Module> = program.iter().collect();
+    let Some((all, meaning)) = use_at(src, ident, offset, &modules) else {
         return Vec::new();
     };
     if let Meaning::Local(at) = meaning {
@@ -386,17 +403,17 @@ pub(crate) fn build_references(
         let places: Vec<_> = shown.map(|u| (u.start, u.end)).collect();
         return locations(uri, src, &places);
     }
-    let places = match meaning {
-        Meaning::Symbol(_) => symbol_places,
-        _ => name_places,
+    let places = |src: &str| match meaning {
+        Meaning::Symbol(_) => symbol_places(src, ident, &modules),
+        _ => name_places(src, ident),
     };
     let declaration = (!include_decl)
         .then(|| build_definition(state, uri, src, offset))
         .flatten()
         .filter(|_| qualifier.is_none());
-    let mut out = locations(uri, src, &places(src, ident));
+    let mut out = locations(uri, src, &places(src));
     for (uri, src) in collect_workspace_docs(state, uri) {
-        out.extend(locations(&uri, &src, &places(&src, ident)));
+        out.extend(locations(&uri, &src, &places(&src)));
     }
     out.retain(|location| Some(location) != declaration.as_ref());
     out

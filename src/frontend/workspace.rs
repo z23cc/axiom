@@ -103,13 +103,15 @@ impl Sources {
     /// from sibling paths, `src/`, `axiom.toml` `[dependencies]`, or embedded stdlib)
     /// or a package/directory containing `axiom.toml` or `.ax` modules.
     pub fn load(&self, path: &Path) -> Result<LoadedWorkspace, LoadError> {
+        let one_file = !(self.disk && path.is_dir());
         let mut loader = Loader {
             sources: self,
+            one_file,
             visited: BTreeMap::new(),
             files: BTreeMap::new(),
             aliases: BTreeMap::new(),
         };
-        if !(self.disk && path.is_dir()) {
+        if one_file {
             let entry = loader.file(path)?;
             let root = path.parent().unwrap_or(Path::new("."));
             return Ok(loader.finish(root, entry));
@@ -222,6 +224,8 @@ pub fn load_workspace(path: &Path) -> Result<LoadedWorkspace, String> {
 
 struct Loader<'a> {
     sources: &'a Sources,
+    /// The program was named by its entry file. That file can be a new version of a standard module.
+    one_file: bool,
     /// The declared name of each file, before its imports are followed, for import cycles.
     visited: BTreeMap<PathBuf, String>,
     files: Files,
@@ -288,8 +292,8 @@ impl Loader<'_> {
             crate::stdlib::stamp_stdlib_origin(&mut m, "std_bytes", false);
         }
         let name = m.name.clone();
-        let is_entry = self.visited.is_empty();
-        if !is_entry && embedded.is_some_and(|text| text != src) {
+        let alone = self.one_file && self.visited.is_empty();
+        if !alone && embedded.is_some_and(|text| text != src) {
             return Err(at(
                 format!(
                     "'{}' declares module '{name}', which is a module of the standard library",
@@ -358,8 +362,8 @@ impl Loader<'_> {
                         };
                         names.iter().find_map(|segs| {
                             sources
-                                .module_in(&root, segs)
-                                .or_else(|| sources.module_in(&root.join("src"), segs))
+                                .module_in(&root.join("src"), segs)
+                                .or_else(|| sources.module_in(&root, segs))
                         })
                     }
                     None => None,
@@ -423,13 +427,17 @@ pub struct Origins {
     root: PathBuf,
     entry: PathBuf,
     symbols: BTreeMap<String, Vec<Origin>>,
+    /// The length of each line of each file.
+    widths: BTreeMap<PathBuf, Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
 struct Origin {
     file: PathBuf,
+    /// A wrong call of a private symbol. Its message has the name of that symbol.
+    call: bool,
     first_line: usize,
-    /// Of the next item.
+    /// Where the next one starts, or the last line of the file.
     end_line: usize,
 }
 
@@ -448,22 +456,29 @@ pub(crate) fn item_span(item: &Item) -> Span {
     }
 }
 
-fn item_symbols(item: &Item) -> Vec<&str> {
-    match item {
-        Item::Struct(x) => vec![&x.name],
-        Item::Table(x) => vec![&x.name],
-        Item::Typestate(x) => vec![&x.name],
-        Item::Effect(x) => vec![&x.name],
-        Item::Fn(x) => vec![&x.name],
-        Item::ExternFn(x) => vec![&x.name],
-        Item::Test(x) => vec![&x.name],
-        Item::TypeAlias(x) => vec![&x.name],
-        Item::Trait(x) => vec![&x.name],
-        Item::Impl(x) => {
-            let methods = x.methods.iter().map(|m| m.name.as_str());
-            methods.chain([x.target_ty.as_str()]).collect()
+/// The names that a message has for the parts of `item`, with the first and the last line of each.
+fn item_symbols(item: &Item, end: usize) -> Vec<(String, usize, usize)> {
+    let name = match item {
+        Item::Struct(x) => &x.name,
+        Item::Table(x) => &x.name,
+        Item::Typestate(x) => &x.name,
+        Item::Effect(x) => &x.name,
+        Item::Fn(x) => &x.name,
+        Item::ExternFn(x) => &x.name,
+        Item::Test(x) => &format!("test::{}", x.name),
+        Item::TypeAlias(x) => &x.name,
+        Item::Trait(x) => &x.name,
+        Item::Impl(x) => &x.target_ty,
+    };
+    let mut symbols = vec![(name.clone(), item_span(item).line, end)];
+    if let Item::Impl(x) = item {
+        for (nth, m) in x.methods.iter().enumerate() {
+            let end = x.methods.get(nth + 1).map_or(end, |next| next.span.line);
+            symbols.push((m.name.clone(), m.span.line, end));
+            symbols.push((format!("{}.{}", x.target_ty, m.name), m.span.line, end));
         }
     }
+    symbols
 }
 
 impl LoadedWorkspace {
@@ -472,70 +487,107 @@ impl LoadedWorkspace {
         &self.files[&self.entry_module]
     }
 
+    /// Each module before the merge.
+    pub fn modules(&self) -> Vec<&Module> {
+        self.files.values().map(|(_, _, m)| m).collect()
+    }
+
     pub fn origins(&self) -> Origins {
         let mut symbols: BTreeMap<String, Vec<Origin>> = BTreeMap::new();
-        let entry = self.files.get(&self.entry_module);
-        let others = self.files.iter().filter(|(n, _)| **n != self.entry_module);
-        // The merge keeps the items of a file together and puts the entry last.
-        let mut merged = self.merged.items.iter();
-        for (file, _, m) in others.map(|(_, f)| f).chain(entry) {
-            for (nth, item) in merged.by_ref().take(m.items.len()).enumerate() {
-                let next = m.items.get(nth + 1);
-                for symbol in item_symbols(item) {
-                    symbols.entry(symbol.to_owned()).or_default().push(Origin {
-                        file: file.clone(),
-                        first_line: item_span(item).line,
-                        end_line: next.map_or(usize::MAX, |i| item_span(i).line),
-                    });
-                }
-            }
-        }
         for v in &self.merged.visibility_violations {
             if let Some((file, ..)) = self.files.get(&v.caller_module) {
                 symbols.entry(v.symbol.clone()).or_default().push(Origin {
                     file: file.clone(),
+                    call: true,
                     first_line: v.span.line,
                     end_line: v.span.line,
                 });
+            }
+        }
+        let widths = self.files.values().map(|(file, text, _)| {
+            let widths = text.lines().map(|l| l.chars().count());
+            (file.clone(), widths.collect())
+        });
+        let widths = widths.collect();
+        let entry = self.files.get(&self.entry_module);
+        let others = self.files.iter().filter(|(n, _)| **n != self.entry_module);
+        // The merge keeps the items of a file together and puts the entry last.
+        let mut merged = self.merged.items.iter();
+        for (file, text, m) in others.map(|(_, f)| f).chain(entry) {
+            let last = text.lines().count();
+            for (nth, item) in merged.by_ref().take(m.items.len()).enumerate() {
+                let next = m.items.get(nth + 1);
+                let end = next.map_or(last, |i| item_span(i).line);
+                for (symbol, first_line, end_line) in item_symbols(item, end) {
+                    symbols.entry(symbol).or_default().push(Origin {
+                        file: file.clone(),
+                        call: false,
+                        first_line,
+                        end_line,
+                    });
+                }
             }
         }
         Origins {
             root: canonical(&self.root_dir.join(".")),
             entry: self.entry().0.clone(),
             symbols,
+            widths,
         }
     }
 }
 
 impl Origins {
     /// The file that has `line` of `symbol`.
-    pub fn file(&self, symbol: &str, line: usize) -> Option<&Path> {
-        let found = self.symbols.get(symbol)?;
-        let has_line = |o: &&Origin| o.first_line <= line && line <= o.end_line;
-        found.iter().find(has_line).map(|o| o.file.as_path())
+    pub fn file(&self, symbol: &str, line: usize, col: usize) -> Option<&Path> {
+        match self.files(symbol, line, col)[..] {
+            [file] => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Two files can have symbols of one name at the same lines.
+    fn files(&self, symbol: &str, line: usize, col: usize) -> Vec<&Path> {
+        let found = self.symbols.get(symbol).into_iter().flatten();
+        let found = found.filter(|o| {
+            let width = self
+                .widths
+                .get(&o.file)
+                .and_then(|w| w.get(line.wrapping_sub(1)));
+            o.first_line <= line && line <= o.end_line && width.is_some_and(|w| col <= *w)
+        });
+        let (calls, items): (Vec<_>, Vec<_>) = found.partition(|o| o.call);
+        let found = if calls.is_empty() { items } else { calls };
+        let mut files: Vec<&Path> = found.into_iter().map(|o| o.file.as_path()).collect();
+        files.sort();
+        files.dedup();
+        files
     }
 
     /// The file and the first line of the function `symbol`.
     pub fn place(&self, symbol: &str) -> Option<(&Path, usize)> {
-        let o = self.symbols.get(symbol)?.first()?;
+        let o = self.symbols.get(symbol)?.iter().find(|o| !o.call)?;
         Some((&o.file, o.first_line))
     }
 
     /// `line:col`, after the file if that is not the entry.
     pub fn at(&self, symbol: &str, line: usize, col: usize) -> String {
-        match self.display(symbol, line) {
-            Some(file) if self.file(symbol, line) != Some(&self.entry) => {
-                format!("{file}:{line}:{col}")
-            }
-            _ => format!("{line}:{col}"),
+        let files = self.files(symbol, line, col);
+        if files.iter().all(|file| *file == self.entry) {
+            return format!("{line}:{col}");
         }
+        let files: Vec<String> = files.into_iter().map(|f| self.short(f)).collect();
+        format!("{}:{line}:{col}", files.join(" or "))
     }
 
-    /// `file`, as a reader in the folder of the workspace writes it.
-    pub fn display(&self, symbol: &str, line: usize) -> Option<String> {
-        let file = self.file(symbol, line)?;
+    /// The file, as a reader in the folder of the workspace writes it.
+    pub fn display(&self, symbol: &str, line: usize, col: usize) -> Option<String> {
+        self.file(symbol, line, col).map(|file| self.short(file))
+    }
+
+    fn short(&self, file: &Path) -> String {
         let short = file.strip_prefix(&self.root).unwrap_or(file);
-        Some(short.display().to_string())
+        short.display().to_string()
     }
 }
 

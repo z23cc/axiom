@@ -36,8 +36,10 @@ pub struct LspState {
     pub docs: BTreeMap<String, String>,
     pub proof_db: crate::incremental::IncrementalDb,
     pub shutdown_requested: bool,
-    /// The folder that the client has open.
-    root: Option<PathBuf>,
+    /// The folders that the client has open.
+    roots: Vec<PathBuf>,
+    /// No file is read, because the request gives the whole text.
+    pub(crate) only_docs: bool,
     /// The last diagnostics of each document, with the files behind them if it could be loaded.
     published: BTreeMap<String, (Option<BTreeSet<PathBuf>>, String)>,
 }
@@ -54,7 +56,7 @@ impl LspState {
         }
         let docs = self.docs.keys().filter_map(|uri| file_uri_to_path(uri));
         let folders = docs.filter_map(|doc| Some(doc.parent()?.to_path_buf()));
-        let inside = folders.chain(self.root.clone()).filter_map(|folder| {
+        let inside = folders.chain(self.roots.clone()).filter_map(|folder| {
             let rest = path.strip_prefix(canonical(&folder)).ok()?;
             Some((rest.components().count(), folder.join(rest)))
         });
@@ -63,7 +65,11 @@ impl LspState {
     }
 
     fn sources(&self) -> Sources {
-        let mut sources = Sources::disk();
+        let mut sources = if self.only_docs {
+            Sources::default()
+        } else {
+            Sources::disk()
+        };
         for (uri, text) in &self.docs {
             sources.insert(&self.path_of(uri), text.clone());
         }
@@ -103,8 +109,10 @@ impl LspState {
     /// The diagnostics of `uri`, whose text changed, and of each open document that may see it.
     fn changed(&mut self, uri: &str) -> Vec<String> {
         let path = self.path_of(uri);
+        // An import can find a new file before the one that it found until now.
+        let saved = path.is_file();
         let sees = |other: &&String| match self.published.get(*other) {
-            Some((Some(files), _)) => files.contains(&path),
+            Some((Some(files), _)) => !saved || files.contains(&path),
             _ => true,
         };
         let others = self.docs.keys().filter(|other| *other != uri);
@@ -248,9 +256,10 @@ fn request(state: &mut LspState, method: &str, params: &Value) -> Result<String,
     match method {
         "initialize" => {
             let folders = params.get("workspaceFolders").and_then(Value::as_array);
-            let folder = folders.and_then(|all| text_at(all.first()?, &["uri"]));
-            let root = folder.or_else(|| text_at(params, &["rootUri"]));
-            state.root = root.and_then(file_uri_to_path);
+            let folders = folders.into_iter().flatten();
+            let folders = folders.filter_map(|folder| text_at(folder, &["uri"]));
+            let root = text_at(params, &["rootUri"]);
+            state.roots = folders.chain(root).filter_map(file_uri_to_path).collect();
             return Ok(format!(
                 "{{\"capabilities\":{CAPABILITIES},\"serverInfo\":{{\"name\":\"axiom-lsp\",\"version\":\"1.7.0\"}}}}"
             ));

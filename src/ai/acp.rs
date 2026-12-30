@@ -526,7 +526,7 @@ pub fn render_audit_manifest(src: &str, as_json: bool) -> Result<String, String>
 }
 
 fn diag_to_json(d: &Diagnostic, origins: &Origins) -> String {
-    let file = match origins.display(&d.symbol, d.line) {
+    let file = match origins.display(&d.symbol, d.line, d.col) {
         Some(file) => format!("\"file\": {}, ", json::esc(&file)),
         None => String::new(),
     };
