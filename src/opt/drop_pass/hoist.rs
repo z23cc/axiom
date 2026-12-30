@@ -160,7 +160,7 @@ pub(super) fn visit_expr_blocks(
             }
         }
         Expr::Handle { body, arms, .. } => {
-            visit_expr_blocks(body, match_is_value, visit);
+            wrap_arm_expr_in_block(body, |blk| visit(blk, match_is_value, None));
             for arm in arms {
                 visit_expr_blocks(&mut arm.body, true, visit);
             }
@@ -351,8 +351,8 @@ impl Scope<'_, '_> {
         self.to_bind(e).is_some()
     }
 
-    /// Makes an `if` of each `&&` and `||` in `e` that makes or ends an owner on its right side,
-    /// which does not run every time.
+    /// Makes an `if` of each `&&` and `||` in `e` whose right side, which does not run every time,
+    /// makes or ends an owner, or can leave after the left side did so.
     pub(super) fn split_short_circuits(&self, e: &mut Expr) {
         for (operand, _) in operands(e) {
             self.split_short_circuits(operand);
@@ -360,8 +360,9 @@ impl Scope<'_, '_> {
         let Expr::Binary { op, lhs, rhs, span } = e else {
             return;
         };
+        let needs_order = |e: &mut Expr| self.changes_owners(e) || self.needs_place(e);
         if !matches!(op, BinOp::And | BinOp::Or)
-            || !(self.changes_owners(rhs) || self.needs_place(rhs))
+            || !(needs_order(rhs) || (can_leave(rhs) && needs_order(lhs)))
         {
             return;
         }

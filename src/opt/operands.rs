@@ -24,7 +24,7 @@ pub(crate) fn operands(e: &mut Expr) -> Vec<(&mut Expr, Role)> {
     }
     fn arg(a: &mut CallArg) -> (&mut Expr, Role) {
         let role = match a.mode {
-            ParamMode::Mut => Role::Place,
+            ParamMode::Mut if is_place(&a.expr) => Role::Place,
             _ => Role::Value,
         };
         (&mut a.expr, role)

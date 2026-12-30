@@ -331,14 +331,14 @@ pub(super) fn collect_escaped_in_block(
                 else_blk,
                 ..
             } => {
-                collect_escaped_in_expr(cond, ip, var_types, true, cond_moved, escaped);
+                collect_escaped_in_expr(cond, ip, var_types, !top_level, cond_moved, escaped);
                 collect_escaped_in_block(then_blk, ip, var_types, false, cond_moved, escaped);
                 if let Some(eb) = else_blk {
                     collect_escaped_in_block(eb, ip, var_types, false, cond_moved, escaped);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                collect_escaped_in_expr(cond, ip, var_types, true, cond_moved, escaped);
+                collect_escaped_in_expr(cond, ip, var_types, !top_level, cond_moved, escaped);
                 collect_escaped_in_block(body, ip, var_types, false, cond_moved, escaped);
             }
             Stmt::ForRange {
@@ -347,12 +347,12 @@ pub(super) fn collect_escaped_in_block(
             | Stmt::ParFor {
                 start, end, body, ..
             } => {
-                collect_escaped_in_expr(start, ip, var_types, true, cond_moved, escaped);
-                collect_escaped_in_expr(end, ip, var_types, true, cond_moved, escaped);
+                collect_escaped_in_expr(start, ip, var_types, !top_level, cond_moved, escaped);
+                collect_escaped_in_expr(end, ip, var_types, !top_level, cond_moved, escaped);
                 collect_escaped_in_block(body, ip, var_types, false, cond_moved, escaped);
             }
             Stmt::ForIn { iter, body, .. } => {
-                collect_escaped_in_expr(iter, ip, var_types, true, cond_moved, escaped);
+                collect_escaped_in_expr(iter, ip, var_types, !top_level, cond_moved, escaped);
                 collect_escaped_in_block(body, ip, var_types, false, cond_moved, escaped);
             }
             Stmt::Spawn { .. } => {}
@@ -517,14 +517,28 @@ pub(super) fn collect_escaped_in_expr(
             else_blk,
             ..
         } => {
-            collect_escaped_in_expr(cond, ip, var_types, true, cond_moved, escaped);
+            collect_escaped_in_expr(
+                cond,
+                ip,
+                var_types,
+                in_conditional_subblock,
+                cond_moved,
+                escaped,
+            );
             collect_escaped_in_block(then_blk, ip, var_types, false, cond_moved, escaped);
             collect_escaped_in_block(else_blk, ip, var_types, false, cond_moved, escaped);
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            collect_escaped_in_expr(scrutinee, ip, var_types, true, cond_moved, escaped);
+            collect_escaped_in_expr(
+                scrutinee,
+                ip,
+                var_types,
+                in_conditional_subblock,
+                cond_moved,
+                escaped,
+            );
             for a in arms {
                 if let Some(g) = &a.guard {
                     collect_escaped_in_expr(g, ip, var_types, true, cond_moved, escaped);
