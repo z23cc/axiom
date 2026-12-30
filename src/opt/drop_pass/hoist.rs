@@ -190,7 +190,16 @@ pub(super) fn visit_expr_blocks(
                 visit_expr_blocks(&mut arm.body, true, visit);
             }
         }
-        _ => {}
+        Expr::TierRpc { body, .. } => visit(body, match_is_value),
+        Expr::IntLit(..)
+        | Expr::FloatLit(..)
+        | Expr::BoolLit(..)
+        | Expr::StrLit(..)
+        | Expr::UnitLit(..)
+        | Expr::Var(..)
+        | Expr::Old(..)
+        | Expr::Hole { .. }
+        | Expr::Closure { .. } => {}
     }
 }
 
