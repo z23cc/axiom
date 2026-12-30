@@ -363,3 +363,43 @@ fn find_byte_stays_within_the_current_string() {
         }"#;
     runs(source, ENGINES, "42");
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn parse_u64_at_stops_at_each_digit_boundary_and_wraps() {
+    let source = r#"module digits
+        fn main() -> u64 {
+            let mut sb = StrBuf.new();
+            sb.push_str("9187:18446744073709551623");
+            let s = sb.as_str();
+            if Str.parse_u64_at(s, 4) != 0 { return 1; }
+            if Str.parse_u64_at(s, 3) != 7 { return 2; }
+            if Str.parse_u64_at(s, 2) != 87 { return 3; }
+            if Str.parse_u64_at(s, 1) != 187 { return 4; }
+            if Str.parse_u64_at(s, 0) != 9187 { return 5; }
+            if Str.parse_u64_at(s, 5) != 7 { return 6; }
+            if Str.parse_u64_at(s, 15) != 3709551623 { return 7; }
+            if Str.parse_u64_at(s, Str.len(s)) != 0 { return 8; }
+            42
+        }"#;
+    runs(source, ENGINES, "42");
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn find_byte_reaches_the_last_byte_from_short_and_long_offsets() {
+    let source = r#"module tail
+        fn main() -> u64 {
+            let mut sb = StrBuf.new();
+            sb.push_byte(44);
+            for _i in 0..128 { sb.push_byte(120); }
+            sb.push_byte(44);
+            let s = sb.as_str();
+            for start in 1..130 {
+                if Str.find_byte(s, 44, start) != 129 { return 1; }
+                if Str.find_byte(s, 0, start) != -1 { return 2; }
+            }
+            42
+        }"#;
+    runs(source, ENGINES, "42");
+}
