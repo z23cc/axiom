@@ -98,6 +98,45 @@ fn empty_domains_and_unsupported_constructs_do_not_prove_equivalence() {
 }
 
 #[test]
+fn a_module_is_equivalent_only_if_all_that_it_had_is_there_and_equal() {
+    let old = "module m
+struct A { x: u64 }
+impl A { fn twice(x: u64) -> u64 { x *% 2 } }
+fn keep(x: u64) -> u64 { x }
+fn gone(x: u64) -> u64 { x +% 1 }";
+    for (from, to) in [
+        ("module", "module"),
+        ("x *% 2", "x << 1"),
+        ("fn gone", "fn more() { }\nfn gone"),
+    ] {
+        let r = diff_verify_modules(old, &old.replacen(from, to, 1)).unwrap();
+        assert!(r.all_equivalent, "{from} -> {to}: {r:?}");
+    }
+    // The solver cannot compare a method with `self`, so nobody knows whether it is the same.
+    let own = old.replace("*% 2 }", "*% 2 } fn own(self) -> u64 { self.x }");
+    let mut faults = Vec::new();
+    // Every version differs from the old one in one thing, and the report has to name it.
+    for (old, from, to, name) in [
+        (old, "x *% 2", "x *% 3", "A.twice"),
+        (old, "fn twice(x: u64) -> u64 { x *% 2 }", "", "A.twice"),
+        (old, "fn gone(x: u64) -> u64 { x +% 1 }", "", "gone"),
+        (old, "fn gone(", "fn renamed(", "gone"),
+        (old, "{ x: u64 }", "{ x: i64 }", "struct A"),
+        (&own, "self.x }", "7 }", "A.own"),
+    ] {
+        let new = old.replacen(from, to, 1);
+        assert_ne!(new, old);
+        let r = diff_verify_modules(old, &new).unwrap();
+        let mut rows = r.functions.iter().filter(|f| f.fn_name == name);
+        let named = rows.any(|f| f.status != DiffStatus::Equivalent);
+        if r.all_equivalent || !named {
+            faults.push(format!("{from} -> {to}: {r:?}"));
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
 fn synthesis_rejects_absent_and_unchecked_proofs() {
     for source in [
         "module m",

@@ -272,6 +272,34 @@ test "fee_calc_normal" {
 }
 
 #[test]
+fn ship_does_not_guard_against_a_loop_that_is_only_long() {
+    // The fuzzer stops the interpreter in the loop, which is no fault of the program.
+    let src = "module long_loop
+fn work(x: u64) -> u64 ensures |r| { r <= 30000 } {
+    let mut i: u64 = 0;
+    if x == 1337 {
+        while i < 30000 invariant { i <= 30000 } decreases { 30000 - i } { i += 1; }
+    }
+    i
+}
+fn main() -> u64 { work(1337) }
+";
+    assert_eq!(
+        acp::analyze_source(src).unwrap().tier1[0].status,
+        VerifyStatus::Proven
+    );
+    let bin = std::env::temp_dir().join(format!("axiom_long_loop_{}", std::process::id()));
+    let rep = ship_project(src, &bin, 20_000, true).unwrap();
+    assert_eq!(rep.final_source, src);
+    if rep.shipped {
+        let out = Command::new(&bin).output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(out.contains("30000"), "{out}");
+        std::fs::remove_file(&bin).unwrap();
+    }
+}
+
+#[test]
 fn v19_self_hosted_compiler_self_certified_binary_and_vec_lit_arena() {
     let self_src = include_str!("../../bootstrap/axiomc_self.ax");
     let m = parse_module(self_src).expect("parse v19 axiomc_self.ax");

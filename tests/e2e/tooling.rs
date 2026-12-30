@@ -139,6 +139,121 @@ fn autofix_repairs_effects_overflow_and_synthesizes_hole_to_proven() {
 }
 
 #[test]
+fn autofix_repairs_syntax_slips_only_in_code_and_only_if_there_are_any() {
+    let mut faults = Vec::new();
+    for body in [
+        "/* the 6\" pipe */\nfn main() -> u64 { Str.len(\"std::io -> ()\") }",
+        "effect E { fn note(op: u64) -> u64; }\nfn main() -> u64 { 1 }",
+        "fn f(elif: u64) -> u64 { let op = elif; op }",
+        "import lib;\nfn main() -> u64 { lib::pay(2) }",
+    ] {
+        let src = format!("module m\n{body}\n");
+        parse_module(&src).unwrap();
+        match auto_fix_source(&src) {
+            Ok(fixed) if fixed.fixed_source == src => {}
+            other => faults.push(format!("{src} became {other:?}")),
+        }
+    }
+    let slips = r#"module m
+import lib;
+/* the 6" pipe */
+effect E { op note(op: u64) -> u64; }
+enum Shape { Dot, Line }
+fn f(x: u64) -> u64 {
+    let s := "a := Shape::Dot elif"; // x := Shape::Dot elif
+    let d = Shape::Dot;
+    if x == 1 { lib::pay(2) } elif x == 2 { 3 } else { s.len() }
+}
+"#;
+    let repaired = slips
+        .replace("op note", "fn note")
+        .replace("s :=", "s =")
+        .replace("let d = Shape::", "let d = Shape.")
+        .replace("} elif", "} else if");
+    match auto_fix_source(slips) {
+        Ok(fixed) if fixed.fixed_source == repaired => {}
+        other => faults.push(format!("{slips} became {other:?}")),
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+#[test]
+fn autofix_fills_a_hole_only_with_a_proof_of_its_own_function() {
+    let other = "fn other(x: u64) -> u64 ensures |r| { r == x } { x }";
+    for hole in [
+        "fn price(cents: u64, qty: u64) -> u64 { ?todo }",
+        // The prover cannot decide this one.
+        "fn tag(x: str, n: u64) -> u64 ensures |r| { r == x.len() } { ?todo }",
+    ] {
+        let src = format!("module m\n{other}\n{hole}\nfn main() -> u64 {{ 1 }}\n");
+        let rep = auto_fix_source(&src).unwrap();
+        assert_eq!(rep.fixed_source, src, "{:?}", rep.applied_fixes);
+        assert!(!rep.fully_proven, "{src}");
+        let bin = std::env::temp_dir().join(format!("axiom_hole_{}", std::process::id()));
+        let shipped = ship_project(&src, &bin, 100, true);
+        assert!(!shipped.is_ok_and(|rep| rep.shipped), "{src}");
+        assert!(!bin.exists(), "{src}");
+    }
+    let src = format!(
+        "module m\n{other}\nfn price(cents: u64, qty: u64) -> u64
+    requires {{ cents < 100, qty < 100 }}
+    ensures |r| {{ r == cents * qty }}
+{{ ?todo }}\n"
+    );
+    let rep = auto_fix_source(&src).unwrap();
+    assert!(rep.fully_proven, "{}", rep.fixed_source);
+    assert_eq!(rep.fixed_source, src.replace("?todo", "cents * qty"));
+}
+
+#[test]
+fn autofix_changes_the_method_and_not_a_function_of_the_same_name() {
+    let src = "module m
+struct A { x: u64 }
+fn go(x: u64) -> u64 { x }
+impl A { fn go(self) -> u64 { Console.print(\"x\", self.x); let n = 1; n = n + self.x; n } }
+fn set(n: u64) -> u64 { let m = n; m }
+";
+    // The function can also come last.
+    let last = src.replace("fn go(x: u64) -> u64 { x }\n", "") + "fn go(x: u64) -> u64 { x }\n";
+    for src in [src, &last] {
+        let rep = auto_fix_source(src).unwrap();
+        let text = &rep.fixed_source;
+        assert!(rep.fully_clean, "{:?}\n{text}", rep.final_check.tier0);
+        assert!(text.contains("fn go(x: u64) -> u64 { x }\n"), "{text}");
+        assert!(text.contains("fn set(n: u64) -> u64 { let m = n; m }\n"));
+        let m = parse_module(text).unwrap();
+        let method = m.items.iter().find_map(|item| match item {
+            axiom::ast::Item::Impl(im) => Some(&im.methods[0]),
+            _ => None,
+        });
+        assert_eq!(method.unwrap().uses, ["Console"], "{text}");
+        assert!(text.contains("let mut n = 1;"), "{text}");
+    }
+}
+
+#[test]
+fn autofix_writes_no_precondition_that_the_caller_cannot_know() {
+    for (body, provable) in [
+        ("let q = v * 1; let w = q + v; w", false),
+        ("if v > 3 { let w = v / 2; w * v } else { v }", false),
+        ("(v + a) + b", true),
+    ] {
+        let src = format!(
+            "module m\nfn f(v: u64, a: u64, b: u64) -> u64 ensures |r| {{ r >= 0 }} {{ {body} }}\n"
+        );
+        let before = acp::analyze_source(&src).unwrap();
+        assert!(!before.tier0.has_errors(), "{src}");
+        assert_eq!(before.tier1[0].status, VerifyStatus::ProofFailed, "{src}");
+        let rep = auto_fix_source(&src).unwrap();
+        let after = acp::analyze_source(&rep.fixed_source).unwrap();
+        assert!(!after.tier0.has_errors(), "{}", rep.fixed_source);
+        if provable {
+            assert!(rep.fully_proven, "{}", rep.fixed_source);
+        }
+    }
+}
+
+#[test]
 fn studio_http_api_serves_ui_check_and_autofix() {
     let st = start_studio_background(0).expect("start studio");
     let messy = include_str!("../../examples/verification/autofix_messy_draft.ax");
@@ -1055,6 +1170,66 @@ fn send_batch() -> u64 {
     );
     let patch_json = axiom::superopt::render_autopatch_json(&patched);
     assert!(patch_json.contains("\"clean\": true"));
+}
+
+#[test]
+fn auto_patches_change_the_place_of_their_diagnostic_or_nothing() {
+    let say = "fn say(x: u64) -> u64 uses { Console } { Console.print(\"x\", x); x }";
+    let grow = "fn grow(mut v: Vec<u64>) -> u64 { v.push(1); v.len() }";
+    let mut faults = Vec::new();
+    // Each program has one error. The repaired one has to have the last two texts of the line.
+    for (src, repaired, untouched) in [
+        (
+            format!("{say}\nfn ping(x: u64) -> u64 {{ say(x) }}\nfn other() -> u64 uses {{ Rand }} {{ 7 }}"),
+            "Console }",
+            "fn other() -> u64 uses { Rand } { 7 }",
+        ),
+        (
+            format!("{say}\nfn ping(x: u64) -> u64\n    requires {{ x < 5 }}\n{{\n    let a = x;\n    say(a)\n}}"),
+            "Console }",
+            "    requires { x < 5 }\n",
+        ),
+        (
+            format!("{grow}\nfn main() -> u64 {{\n    let mut v = [1];\n    let value = grow(v);\n    value\n}}"),
+            "let value = grow(mut v);",
+            "    let mut v = [1];\n",
+        ),
+        (
+            format!("{grow}\nfn main() -> u64 uses {{ Console }} {{\n    let mut v = [1];\n    Console.print(\"level\", grow(v)); // v\n    v.len()\n}}"),
+            "Console.print(\"level\", grow(mut v)); // v\n",
+            "    v.len()\n",
+        ),
+        (
+            "fn f(x: u64) -> u64\n    requires { x < 5 }\n{\n    // let n\n    let n = x;\n    n = n + 1;\n    n\n}".to_string(),
+            "    let mut n = x;\n",
+            "    // let n\n",
+        ),
+    ] {
+        let src = format!("module r\n{src}\n");
+        let errors = |src: &str| acp::analyze_source(src).map(|r| r.tier0.diagnostics.len());
+        assert_eq!(errors(&src), Ok(1), "{src}");
+        let rep = axiom::superopt::apply_diagnostic_patches(&src).unwrap();
+        let text = &rep.patched_source;
+        if errors(text) != Ok(0) || !text.contains(repaired) || !text.contains(untouched) {
+            faults.push(format!("{:?}\n{text}", rep.applied_patches));
+        }
+    }
+    // With `mut n`, the caller would have to change too. Whatever the tool does, the report is true.
+    let src = "module r
+fn bump(n: u64) -> u64 { let m = n; m }
+fn f(n: u64) -> u64 { n = n + 1; n }
+fn main() -> u64 { let n = 4; f(n) + n }
+";
+    let rep = axiom::superopt::apply_diagnostic_patches(src).unwrap();
+    let errors = acp::analyze_source(&rep.patched_source).unwrap();
+    let errors = errors.tier0.diagnostics.len();
+    if rep.clean != (errors == 0)
+        || rep.remaining_errors != errors
+        || errors == rep.original_errors && !rep.applied_patches.is_empty()
+    {
+        faults.push(format!("{errors} errors, {rep:?}"));
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
 }
 
 #[test]

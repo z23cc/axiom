@@ -1,7 +1,11 @@
 use axiom::acp::{analyze_source, render_check_json};
+use axiom::ast::Item;
+use axiom::autofix::auto_fix_source;
+use axiom::heal::heal_source;
 use axiom::incremental::IncrementalDb;
 use axiom::infer_specs::infer_specs_source;
 use axiom::parser::parse_module;
+use axiom::runtime::Interpreter;
 use axiom::smt::{FnVerification, VerifyStatus};
 
 fn check(function: &str) -> FnVerification {
@@ -90,6 +94,81 @@ fn inference_rejects_contradictions_in_existing_and_candidate_requires() {
         "{r:?}"
     );
     assert_eq!(r.proven_after, 1);
+}
+
+/// What `main` returns or how it faults, and the fault of the first test that does not pass.
+fn outcome(src: &str) -> String {
+    let m = match parse_module(src) {
+        Ok(m) => m,
+        Err(e) => return e.message,
+    };
+    let main = match Interpreter::new(&m, 42).call_fn("main", &mut []) {
+        Ok(value) => value.display(),
+        Err(fault) => fault.display(),
+    };
+    let faults = m.items.iter().find_map(|item| match item {
+        Item::Test(test) => Interpreter::new(&m, 42).run_test(test).err(),
+        _ => None,
+    });
+    format!("{main} {:?}", faults.map(|fault| fault.display()))
+}
+
+#[test]
+fn a_new_precondition_is_met_by_every_caller() {
+    // `part(false, 0)` returns 0, but the prover wants `d != 0` for the other branch.
+    let part =
+        "fn part(c: bool, d: u64) -> u64 ensures |r| { r <= 10 } { if c { 10 / d } else { 0 } }";
+    let low = "fn low(x: u64) -> u64 { x % 7 }";
+    let sources = [
+        "fn mul(a: u64, b: u64) -> u64 { a * b }
+         fn main() -> u64 { mul(2000000000, 2) }"
+            .to_string(),
+        "fn divides(n: u64) -> bool { n != 0 && 120 % n == 0 }
+         fn at_or_zero(v: Vec<u64>, i: u64) -> u64 { if i < v.len() { v.get(i) } else { 0 } }
+         fn main() -> u64 { let v = [1, 2]; if divides(0) { 1 } else { 7 + at_or_zero(v, 9) } }"
+            .to_string(),
+        format!("{part} {low} fn main() -> u64 {{ part(false, 0) + low(9) }}"),
+        format!(
+            "{part} {low} fn main() -> u64 {{ let mut n = 3; while part(false, n - n) == 0 && n > 1 {{ n -= 1; }} n }}"
+        ),
+        format!(
+            "{part} {low} fn apply(f: fn(bool, u64) -> u64) -> u64 {{ f(false, 0) }}
+             fn main() -> u64 {{ apply(part) }}"
+        ),
+        format!(
+            "{part} {low} struct A {{ x: u64 }}
+             impl A {{ fn go(self) -> u64 {{ part(false, self.x) }} }}
+             fn main() -> u64 {{ let a = A {{ x: 0 }}; a.go() }}"
+        ),
+        format!(
+            "{part} {low} fn main() -> u64 {{ 1 }}
+             test \"zero\" {{ assert_eq(part(false, 0), 0); }}"
+        ),
+    ];
+    let mut faults = Vec::new();
+    for source in sources.map(|items| format!("module m\n{items}\n")) {
+        let before = outcome(&source);
+        assert!(before.ends_with("None"), "{source}: {before}");
+        let inferred = infer_specs_source(&source).unwrap();
+        let assumed = inferred.inferred.iter().filter(|c| c.kind == "requires");
+        for clause in assumed.filter(|c| c.z3_proven) {
+            faults.push(format!("called proven: {clause:?}"));
+        }
+        assert!(!inferred.inferred.is_empty(), "nothing inferred: {source}");
+        let healed = heal_source(&source, false);
+        for (tool, text) in [
+            ("infer-specs", Ok(inferred.annotated_source)),
+            ("fix", auto_fix_source(&source).map(|r| r.fixed_source)),
+            ("heal", healed.map(|r| r.healed_source.unwrap())),
+        ] {
+            let text = text.unwrap_or_else(|e| e);
+            let after = outcome(&text);
+            if after != before {
+                faults.push(format!("{tool}: {before} is now {after}\n{text}"));
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n\n"));
 }
 
 #[test]

@@ -1,9 +1,16 @@
-//! The formatter and the printer of programs, over every program in the repository.
+//! The formatter, the printer of programs and the tools that edit source text, over the programs in
+//! the repository.
 
+use axiom::autofix::auto_fix_source;
+use axiom::check::check_module;
 use axiom::fmt::{comments, format_module, format_source, same_program};
+use axiom::infer_specs::infer_specs_source;
 use axiom::lexer::{tokenize, TokenKind};
 use axiom::parser::parse_module;
+use axiom::runtime::Interpreter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 fn files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -117,6 +124,12 @@ fn check(name: &str, src: &str) -> Vec<String> {
     if comments(&text).unwrap() != comments(src).unwrap() {
         faults.push(format!("{name}: formatting changed a comment\n{text}"));
     }
+    let ink = |text: &str| text.split_whitespace().collect::<String>();
+    if ink(&text) != ink(src) {
+        faults.push(format!(
+            "{name}: formatting changed more than space\n{text}"
+        ));
+    }
     if format_source(&text).unwrap() != text {
         faults.push(format!("{name}: formatting again changes the text\n{text}"));
     }
@@ -125,9 +138,13 @@ fn check(name: &str, src: &str) -> Vec<String> {
 
 #[test]
 fn every_program_of_the_repository_survives_formatting_and_printing() {
-    // The parser is recursive, and a test thread has a small stack.
-    let test = std::thread::Builder::new().stack_size(256 << 20);
-    test.spawn(corpus).unwrap().join().unwrap();
+    with_large_stack(corpus);
+}
+
+/// The parser is recursive, and a test thread has a small stack.
+fn with_large_stack(test: fn()) {
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    thread.spawn(test).unwrap().join().unwrap();
 }
 
 fn corpus() {
@@ -174,7 +191,7 @@ b\t\"\\";
   Box<fn(u64) -> u64>.field; match x { St<Box<fn() -> u64>> => 1, St<A | B>(q) => 2, St<A | B>.C => 3 };
   match (Empty {}) { Some(_) => 1, None => 2 , Ok(v) if v.x > 1 => 1 Opt<u64>.Some(q) | St<Open> => - - 1, -3..=-1 => 2, "a\"\n" => 3, (1, _) => 4 };
   handle g(1)? with E { op(a) => a, stop => 0 }.x;
-  @server { 1 }; audit declassify(sanitize(taint(x))); old(x); comptime(1 + 2);
+  @server { 1 }; @edge { 2 }; audit declassify(sanitize(taint(x))); old(x); comptime(1 + 2);
   t.0 = 3; t.0.1; (0..10).len();  x = a - b - c * (d - e) +% f << 2 & 1 | 7 ^ 3; !!a;
   parallel { spawn { } arena { } }
   if a { b } else { (if c { d; } else { }) }
@@ -210,4 +227,299 @@ fn formatting_refuses_what_it_would_change() {
     ] {
         assert!(format_source(src).is_err(), "{src}");
     }
+}
+
+/// The other tests here believe `same_program` and `comments`.
+#[test]
+fn a_lost_marker_or_comment_is_a_difference() {
+    let differ = [
+        ("struct A { priv x: u64 }", "struct A { x: u64 }"),
+        (
+            "impl A { priv fn f(self) { } }",
+            "impl A { fn f(self) { } }",
+        ),
+        ("extern fn f() uses { };", "extern fn f();"),
+        (r#"fn f() { f"{{n}}"; }"#, r#"fn f() { f"{n}"; }"#),
+        ("fn f(mut v: u64) { }", "fn f(v: u64) { }"),
+        ("fn f() { g(mut v); }", "fn f() { g(v); }"),
+        ("fn f() { let mut v = 1; }", "fn f() { let v = 1; }"),
+        ("fn f() uses { E } { }", "fn f() { }"),
+        ("fn f() { a - (b - c); }", "fn f() { a - b - c; }"),
+        ("fn f() { 1; }", "fn f() { 2; }"),
+        (
+            "fn f() { let (a, b) = p; b; }",
+            "fn f() { let (a, b) = p; a; }",
+        ),
+        ("test \"a\" { }", "test \"b\" { }"),
+    ];
+    let module = |item: &str| parse_module(&format!("module m\n{item}\n")).unwrap();
+    for (a, b) in differ {
+        assert!(!same_program(&module(a), &module(b)), "{a} and {b}");
+        // Another place in the text is no difference.
+        let moved = format!("\n\n  /* c */ {}", a.replace(' ', "  "));
+        assert!(same_program(&module(a), &module(&moved)), "{a}");
+    }
+    let expected = [
+        "// licence /* not a block",
+        "// name",
+        "/* block\n     with its own   layout */",
+        "// between the clauses",
+        "/* the end */",
+        "// of it",
+    ];
+    assert_eq!(comments(HARD).unwrap(), expected);
+}
+
+#[test]
+fn the_formatter_indents_lines_and_never_joins_or_splits_them() {
+    let src = "module g
+import a; import b
+struct P { x: u64,  y: u64 }
+
+
+// about f
+fn f(a:u64,b: u64)->u64
+requires { a<9 }
+  // between
+      ensures |r| { r >= a }
+{
+let x=a+b;  // sum
+
+
+
+   if x > 3 {
+g(x,
+x * 2);
+  // last
+      } else { x -= 1; }
+x
+.max(b)
+
+}
+";
+    let expected = "module g
+import a; import b
+struct P { x: u64, y: u64 }
+
+// about f
+fn f(a: u64, b: u64) -> u64
+    requires { a<9 }
+    // between
+    ensures |r| { r >= a }
+{
+    let x = a+b;  // sum
+
+    if x > 3 {
+        g(x,
+            x * 2);
+        // last
+    } else { x -= 1; }
+    x
+        .max(b)
+}
+";
+    assert_eq!(format_source(src).unwrap(), expected);
+}
+
+#[test]
+fn formatting_and_printing_keep_what_a_program_computes() {
+    let low = "fn low(x: u64) -> u64 { x % 7 }";
+    for (items, value) in [
+        (
+            r#"fn main() -> u64 { let n = 12345; let s = f"{{n}}={n}"; Str.len(s) + low(9) }"#,
+            "11",
+        ),
+        (
+            "fn find(v: Vec<u64>, x: u64) -> Option<u64> { v.find_opt(|y| y == x) }
+fn val(v: Vec<u64>, x: u64) -> u64 { match find(v, x) { Option<u64>.Some(s) => s.value, Option<u64>.None => 0 } }
+fn main() -> u64 { val([1, 2], 2) + low(9) }",
+            "4",
+        ),
+        (
+            "fn twice(f: fn(u64) -> u64, x: u64) -> u64 { f(f(x)) }
+fn inc(x: u64) -> u64 { x + 1 }
+fn main() -> u64 { twice(inc, 1) + low(9) }",
+            "5",
+        ),
+    ] {
+        let src = format!("module m\n{low}\n{items}\n");
+        let printed = format_module(&parse_module(&src).unwrap());
+        let formatted = format_source(&src).unwrap();
+        let annotated = infer_specs_source(&src).unwrap().annotated_source;
+        assert_ne!(annotated, src);
+        for text in [src, printed, formatted, annotated] {
+            let m = parse_module(&text).unwrap();
+            let result = Interpreter::new(&m, 42).call_fn("main", &mut []);
+            assert_eq!(result.unwrap().display(), value, "{text}");
+        }
+    }
+}
+
+/// How many lines of `old` are missing in `new`, which has the others in the same order.
+fn lost_lines(old: &str, new: &str) -> usize {
+    let new: Vec<&str> = new.split('\n').collect();
+    // The number of lines that `old` so far has in common with the start of `new`.
+    let mut common = vec![0; new.len() + 1];
+    for line in old.split('\n') {
+        let above = common.clone();
+        for (at, other) in new.iter().enumerate() {
+            common[at + 1] = if line == *other {
+                above[at] + 1
+            } else {
+                above[at + 1].max(common[at])
+            };
+        }
+    }
+    old.split('\n').count() - common[new.len()]
+}
+
+/// Whether `new` is `old` with nothing but clauses on lines of their own in front of a block.
+fn adds_only_clauses(old: &str, new: &str) -> Result<(), String> {
+    let clause = |line: &&str| {
+        let words = ["requires { ", "ensures |", "decreases { ", "invariant { "];
+        words.iter().any(|word| line.trim_start().starts_with(word))
+    };
+    let mut lines = new.split('\n');
+    for line in old.split('\n') {
+        let mut rest = line;
+        let mut next = lines.next();
+        if next.is_some_and(|next| clause(&next) && !line.starts_with(next)) {
+            // The block after new clauses gets the indentation of its header.
+            rest = line.trim_start();
+            next = lines.find(|line| !clause(line)).map(str::trim_start);
+        }
+        // Clauses in front of a block divide its line.
+        while next.is_some_and(|part| part != rest) {
+            let part = next.unwrap();
+            let after = rest.strip_prefix(part).filter(|_| !part.trim().is_empty());
+            rest = after
+                .ok_or(format!("{rest:?} became {part:?}"))?
+                .trim_start();
+            next = lines.find(|line| !clause(line)).map(str::trim_start);
+        }
+        next.ok_or(format!("{line:?} is lost"))?;
+    }
+    lines
+        .next()
+        .map_or(Ok(()), |line| Err(format!("{line:?} is new")))
+}
+
+/// Run infer-specs or fix on `src` and tell whether the text changed.
+fn check_tool(infer: bool, src: &str) -> Result<bool, String> {
+    let (new, changes) = if infer {
+        if check_module(&parse_module(src).unwrap()).has_errors() {
+            assert!(infer_specs_source(src).is_err(), "{src}");
+            return Ok(false);
+        }
+        let report = infer_specs_source(src)?;
+        (report.annotated_source, report.inferred.len())
+    } else {
+        let report = auto_fix_source(src)?;
+        if !report.refused.is_empty() {
+            return Err(format!("refused {:?}", report.refused));
+        }
+        (report.fixed_source, report.applied_fixes.len())
+    };
+    parse_module(&new).map_err(|e| format!("does not parse: {e:?}\n{new}"))?;
+    if comments(&new).unwrap() != comments(src).unwrap() {
+        return Err(format!("a comment is lost or in another place\n{new}"));
+    }
+    if infer {
+        adds_only_clauses(src, &new).map_err(|e| format!("{e}\n{new}"))?;
+    }
+    // One repair can add `mut` to several bindings of the same name.
+    let without_mut = |text: &str| text.replace("mut ", "");
+    let lost = lost_lines(&without_mut(src), &without_mut(&new));
+    if lost > changes {
+        return Err(format!(
+            "{changes} changes, but {lost} lines are lost\n{new}"
+        ));
+    }
+    Ok(new != src)
+}
+
+/// `src` with a numbered comment in front of every token that has space there.
+fn commented(src: &str) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    for (nth, token) in tokenize(src).unwrap().iter().enumerate() {
+        let gap = &src[at..token.span.start];
+        out.push_str(gap);
+        if !gap.is_empty() && gap.trim().is_empty() {
+            out.push_str(&match nth % 3 {
+                0 => format!("// {nth}\n"),
+                1 => format!("/* {nth} */ "),
+                _ => format!("/* {nth}\n   {nth} */"),
+            });
+        }
+        out.push_str(&src[token.span.start..token.span.end]);
+        at = token.span.end;
+    }
+    out + &src[at..]
+}
+
+#[test]
+fn tools_keep_every_line_and_comment_that_they_do_not_change() {
+    with_large_stack(tools_on_corpus);
+}
+
+fn tools_on_corpus() {
+    // Every source file, and the shorter ones of the many programs in Rust strings.
+    let is_file = |name: &str| name.ends_with(".ax");
+    // infer-specs needs many seconds for these files.
+    let slow = |name: &str| {
+        name.ends_with("gpu_crossover.ax") || name.ends_with("v30_apex_singularity.ax")
+    };
+    let mut programs = programs();
+    programs.retain(|(name, src)| is_file(name) || src.len() <= 300);
+    let files = programs.iter().filter(|(name, _)| is_file(name)).count();
+    assert!(files > 70, "{files}");
+    assert!(programs.len() > 500, "{}", programs.len());
+
+    let next = AtomicUsize::new(0);
+    let changed = [const { AtomicUsize::new(0) }; 2];
+    let faults = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let thread = std::thread::Builder::new().stack_size(64 << 20);
+            let work = || {
+                while let Some((name, src)) = programs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // `fix` has something to do if a binding that changes has no `mut`.
+                    let broken = src.replacen("let mut ", "let ", 1);
+                    let mut cases = Vec::new();
+                    if src.len() <= 300 {
+                        cases.push((true, commented(src)));
+                        cases.push((false, commented(&broken)));
+                    }
+                    if !slow(name) {
+                        cases.push((true, src.clone()));
+                    }
+                    cases.push((false, broken));
+                    for (infer, text) in cases {
+                        match check_tool(infer, &text) {
+                            Ok(new) => {
+                                changed[usize::from(infer)]
+                                    .fetch_add(usize::from(new), Ordering::Relaxed);
+                            }
+                            Err(why) => {
+                                let tool = if infer { "infer-specs" } else { "fix" };
+                                let fault = format!("{name}, {tool}: {why}\nfrom\n{text}");
+                                faults.lock().unwrap().push(fault);
+                            }
+                        }
+                    }
+                }
+            };
+            thread.spawn_scoped(scope, work).unwrap();
+        }
+    });
+    let faults = faults.into_inner().unwrap();
+    assert!(
+        faults.is_empty(),
+        "{} faults\n{}",
+        faults.len(),
+        faults[..faults.len().min(4)].join("\n\n")
+    );
+    let changed = changed.map(AtomicUsize::into_inner);
+    assert!(changed.iter().all(|n| *n > 200), "{changed:?}");
 }

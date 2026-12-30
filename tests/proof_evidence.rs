@@ -71,6 +71,70 @@ fn proof_commands_fail_closed() {
     assert_eq!(report["functions"][0]["name"], "f");
 }
 
+/// Run `args` on every program. The exit code and `field` of the report have to say whether the
+/// program is good.
+fn assert_verdicts(args: &[&str], field: &str, programs: &[(&str, bool)]) {
+    for (body, good) in programs {
+        let src = format!("module m\n{body}\n");
+        let (out, _) = support::cli(&src, args, if *good { 0 } else { 2 });
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(report[field], *good, "{args:?}: {src}\n{out}");
+    }
+}
+
+const PROVEN: &str = "fn half(x: u64) -> u64 requires { x < 9 } ensures |r| { r <= x } { x / 2 }
+fn main() -> u64 { half(4) }";
+const REFUTED: &str =
+    "fn f(x: u64) -> u64 requires { x < 10 } ensures |r| { r == x * 3 && r == 7 } { x }
+fn main() -> u64 { 1 }";
+/// The prover cannot decide this postcondition, and it is false.
+const INCONCLUSIVE: &str = "fn s(x: str) -> str ensures |r| { r == x } { \"no\" }
+fn main() -> u64 { Str.len(s(\"a\")) }";
+const WITHOUT_EVIDENCE: &str = "fn main() -> u64 { let a = 0; 5 / a }";
+
+#[test]
+fn fix_calls_a_program_proven_only_with_a_proof() {
+    let programs = [
+        (PROVEN, true),
+        (REFUTED, false),
+        (INCONCLUSIVE, false),
+        (WITHOUT_EVIDENCE, false),
+    ];
+    assert_verdicts(&["fix", "--json"], "fully_proven", &programs);
+}
+
+#[test]
+fn heal_passes_only_a_program_that_passes_check() {
+    let unknown = REFUTED.replace("{ 1 }", "{ undefined_thing(f(1)) }");
+    let programs = [
+        (PROVEN, true),
+        (REFUTED, false),
+        (INCONCLUSIVE, false),
+        (unknown.as_str(), false),
+    ];
+    for (body, good) in programs {
+        let check = if good { 0 } else { 2 };
+        support::cli(&format!("module m\n{body}\n"), &["check"], check);
+    }
+    assert_verdicts(&["heal", "--json"], "audit_gate_passed", &programs);
+}
+
+#[test]
+fn verify_loop_passes_only_with_a_proof_or_a_test() {
+    let tested = "fn id(x: u64) -> u64 { x } test \"id\" { assert_eq(id(1), 1); }";
+    let programs = [
+        (PROVEN, true),
+        (tested, true),
+        (REFUTED, false),
+        (INCONCLUSIVE, false),
+        (WITHOUT_EVIDENCE, false),
+    ];
+    for iters in ["0", "64"] {
+        let args = ["verify-loop", "--iters", iters, "--json"];
+        assert_verdicts(&args, "passed", &programs);
+    }
+}
+
 #[test]
 fn replay_rejects_empty_or_mismatched_evidence_before_starting_a_checker() {
     let empty = r#"{"format":"axiom-alethe-1","compiler":"a","module":"m","function":"f","property":"tier1","sources":{"m":"s"},"cvc5":"c","carcara":"r","obligations":[]}"#;
