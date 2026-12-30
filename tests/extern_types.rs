@@ -1,0 +1,376 @@
+//! The C types of an `extern fn`.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+
+use axiom::codegen_llvm::cached_runtime_archive_path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use support::{cli, process};
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+const FAST: &[&str] = &["build", "--fast", "-o", "./prog", "--run"];
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+const JIT: &[&str] = &["run", "--jit"];
+
+/// `dprintf` has no buffer that a fault could lose.
+const C_HEADER: &str = "
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+";
+
+fn folder(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("axiom-extern-{name}-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    root
+}
+
+fn clang(root: &Path, args: &[&str]) {
+    let homebrew = "/opt/homebrew/opt/llvm/bin/clang";
+    let mut command = Command::new(if Path::new(homebrew).exists() {
+        homebrew
+    } else {
+        "clang"
+    });
+    command.args(["-O2", "-w"]).args(args);
+    let (status, _, err) = process::run(command, root);
+    assert!(status.success(), "{args:?}\n{err}");
+}
+
+/// Build `./prog` from an Axiom program and a C file.
+fn link(root: &Path, source: &str, c: &str) {
+    fs::write(root.join("main.ax"), source).unwrap();
+    fs::write(root.join("c.c"), c).unwrap();
+    let mut build = Command::new(env!("CARGO_BIN_EXE_axiom"));
+    build.args(["build", "main.ax", "-o", "prog", "--emit-llvm"]);
+    // Its own link does not know the C file, and fails.
+    let (_, out, err) = process::run(build, root);
+    assert!(root.join("prog.ll").exists(), "{source}\n{out}\n{err}");
+    let runtime = cached_runtime_archive_path().unwrap();
+    let mut args = vec!["prog.ll", "c.c", runtime.to_str().unwrap(), "-o", "prog"];
+    if cfg!(target_os = "linux") {
+        args.extend(["-lm", "-lpthread"]);
+    }
+    clang(root, &args);
+}
+
+#[test]
+fn an_extern_fn_gets_and_gives_its_c_types() {
+    // Both a C program and an Axiom program run these calls.
+    const CALLS: &[&str] = &[
+        "show_u(sanitize(r_u8(-1)))",
+        "show_u(sanitize(r_u8(-256)))",
+        "show_u(sanitize(r_u16(-1)))",
+        "show_u(sanitize(r_u16(-65536)))",
+        "show_u(sanitize(r_u32(-1)))",
+        "show_u(sanitize(r_u32(-4294967296)))",
+        "show_i(sanitize(r_i32(-1)))",
+        "show_i(sanitize(r_i32(2147483647)))",
+        "show_i(sanitize(r_i32(2147483648)))",
+        "show_i(sanitize(r_i32(-4294967296)))",
+        "show_b(sanitize(r_bool(-1)))",
+        "show_b(sanitize(r_bool(-2)))",
+        "show_f(sanitize(r_f32(0.1)))",
+        "show_f(sanitize(r_f32(-16777217.0)))",
+        "show_u(sanitize(p_u8(255)))",
+        "show_u(sanitize(p_u16(65535)))",
+        "show_u(sanitize(p_u32(4294967295)))",
+        "show_i(sanitize(p_i32(-1)))",
+        "show_i(sanitize(p_i32(-2147483648)))",
+        "show_i(sanitize(p_i32(2147483647)))",
+        "show_u(sanitize(p_bool(true, false)))",
+        "show_u(sanitize(p_bool(false, true)))",
+        "show_f(sanitize(p_f32(0.1, 16777217.0)))",
+        "show_i(sanitize(alias(-1, 0.1, 255)))",
+        "ints(-1, 255, 65535, 4294967295, -7, 200, 60000, 3000000000, -9, 254, 65534, true, -11, 253, false, true, 4294967294, -13)",
+        "floats(1.1, -2, 3.3, 250, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.7, -13)",
+    ];
+    const DECLS: &str = "module m
+type Code = i32 where self != 5;
+type Half = f32;
+type Byte = u8;
+extern fn show_u(x: u64) -> unit;
+extern fn show_i(x: i64) -> unit;
+extern fn show_b(x: bool) -> unit;
+extern fn show_f(x: f64) -> unit;
+extern fn r_u8(x: i64) -> u8;
+extern fn r_u16(x: i64) -> u16;
+extern fn r_u32(x: i64) -> u32;
+extern fn r_i32(x: i64) -> i32;
+extern fn r_bool(x: i64) -> bool;
+extern fn r_f32(x: f64) -> f32;
+extern fn p_u8(x: u8) -> u64;
+extern fn p_u16(x: u16) -> u64;
+extern fn p_u32(x: u32) -> u64;
+extern fn p_i32(x: i32) -> i64;
+extern fn p_bool(a: bool, b: bool) -> u64;
+extern fn p_f32(a: f32, b: f32) -> f64;
+extern fn alias(a: Code, b: Half, c: Byte) -> Code;
+extern fn ints(a: i32, b: u8, c: u16, d: u32, e: i32, f: u8, g: u16, h: u32, i: i32, j: u8, k: u16, l: bool, m: i64, n: u8, o: bool, p: bool, q: u32, r: i32) -> unit;
+extern fn floats(a: f32, b: i32, c: f64, d: u8, e: f32, f: f32, g: f32, h: f32, i: f32, j: f32, k: f32, l: f32, m: f64, n: f32, o: i32) -> unit;";
+    const C: &str = r#"
+#define sanitize(x) (x)
+void show_u(uint64_t x) { dprintf(1, "%llu\n", (unsigned long long)x); }
+void show_i(int64_t x) { dprintf(1, "%lld\n", (long long)x); }
+void show_b(bool x) { dprintf(1, "%d\n", x); }
+void show_f(double x) { dprintf(1, "%a\n", x); }
+uint8_t r_u8(int64_t x) { return (uint8_t)x; }
+uint16_t r_u16(int64_t x) { return (uint16_t)x; }
+uint32_t r_u32(int64_t x) { return (uint32_t)x; }
+int32_t r_i32(int64_t x) { return (int32_t)x; }
+bool r_bool(int64_t x) { return x & 1; }
+float r_f32(double x) { return (float)x; }
+uint64_t p_u8(uint8_t x) { return x; }
+uint64_t p_u16(uint16_t x) { return x; }
+uint64_t p_u32(uint32_t x) { return x; }
+int64_t p_i32(int32_t x) { return x; }
+uint64_t p_bool(bool a, bool b) { return a * 10 + b; }
+double p_f32(float a, float b) { return (double)a + (double)b; }
+int32_t alias(int32_t a, float b, uint8_t c) { return a - (int32_t)(b * 1000) - c; }
+void ints(int32_t a, uint8_t b, uint16_t c, uint32_t d, int32_t e, uint8_t f, uint16_t g, uint32_t h, int32_t i, uint8_t j, uint16_t k, bool l, int64_t m, uint8_t n, bool o, bool p, uint32_t q, int32_t r) {
+    dprintf(1, "%d %u %u %u %d %u %u %u %d %u %u %d %lld %u %d %d %u %d\n", a, b, c, d, e, f, g, h, i, j, k, l, (long long)m, n, o, p, q, r);
+}
+void floats(float a, int32_t b, double c, uint8_t d, float e, float f, float g, float h, float i, float j, float k, float l, double m, float n, int32_t o) {
+    dprintf(1, "%a %d %a %u %a %a %a %a %a %a %a %a %a %a %d\n", a, b, c, d, e, f, g, h, i, j, k, l, m, n, o);
+}
+"#;
+    let root = folder("types");
+    let calls = CALLS.join(";\n") + ";";
+    let c = format!("{C_HEADER}{C}");
+    fs::write(
+        root.join("reference.c"),
+        format!("{c}int main(void) {{ {calls} }}"),
+    )
+    .unwrap();
+    clang(&root, &["reference.c", "-o", "reference"]);
+    let (_, expected, _) = process::run(Command::new("./reference"), &root);
+    assert_eq!(expected.lines().count(), CALLS.len(), "{expected}");
+
+    let source = format!("{DECLS}\nfn main() -> u64 uses {{ Ffi }} {{ {calls} 0 }}");
+    link(&root, &source, &c);
+    let (status, out, err) = process::run(Command::new("./prog"), &root);
+    fs::remove_dir_all(root).unwrap();
+    let expected = expected.lines().chain(["[Axiom Native] 0"]);
+    for (i, (out, expected)) in out.lines().zip(expected.clone()).enumerate() {
+        assert_eq!(out, expected, "{}", CALLS.get(i).unwrap_or(&"the end"));
+    }
+    assert_eq!(out.lines().count(), expected.count(), "{status}\n{err}");
+}
+
+#[test]
+fn an_argument_that_does_not_fit_its_c_type_is_an_overflow() {
+    const SOURCE: &str = "module m
+extern fn bits() -> u64;
+extern fn unsigned_value() -> u64;
+extern fn signed_value() -> i64;
+extern fn last() -> u64;
+extern fn take_u8(x: u8, y: u64) -> unit;
+extern fn take_u16(x: u16, y: u64) -> unit;
+extern fn take_u32(x: u32, y: u64) -> unit;
+extern fn take_i32(x: i32, y: u64) -> unit;
+fn main() -> u64 uses { Ffi } {
+    let bits = sanitize(bits());
+    if bits == 8 { take_u8(sanitize(unsigned_value()), sanitize(last())); }
+    if bits == 16 { take_u16(sanitize(unsigned_value()), sanitize(last())); }
+    if bits == 32 { take_u32(sanitize(unsigned_value()), sanitize(last())); }
+    if bits == 31 { take_i32(sanitize(signed_value()), sanitize(last())); }
+    0
+}";
+    const C: &str = r#"
+uint64_t bits(void) { return strtoull(getenv("BITS"), 0, 10); }
+uint64_t unsigned_value(void) { return strtoull(getenv("VALUE"), 0, 10); }
+int64_t signed_value(void) { return strtoll(getenv("VALUE"), 0, 10); }
+uint64_t last(void) { dprintf(1, "last argument\n"); return 1; }
+void take_u8(uint8_t x, uint64_t y) { dprintf(1, "C got %u\n", x); }
+void take_u16(uint16_t x, uint64_t y) { dprintf(1, "C got %u\n", x); }
+void take_u32(uint32_t x, uint64_t y) { dprintf(1, "C got %u\n", x); }
+void take_i32(int32_t x, uint64_t y) { dprintf(1, "C got %d\n", x); }
+"#;
+    let root = folder("fault");
+    link(&root, SOURCE, &format!("{C_HEADER}{C}"));
+    let run = |bits: &str, value: &str| {
+        let mut command = Command::new("./prog");
+        command.env("BITS", bits).env("VALUE", value);
+        let (status, out, err) = process::run(command, &root);
+        (status.code(), out, err)
+    };
+    for (bits, fit, too_large) in [
+        ("8", ["0", "255"], ["256", "18446744073709551615"]),
+        ("16", ["0", "65535"], ["65536", "18446744073709551615"]),
+        (
+            "32",
+            ["0", "4294967295"],
+            ["4294967296", "18446744073709551615"],
+        ),
+        (
+            "31",
+            ["-2147483648", "2147483647"],
+            ["-2147483649", "2147483648"],
+        ),
+        (
+            "31",
+            ["-1", "0"],
+            ["-9223372036854775808", "9223372036854775807"],
+        ),
+    ] {
+        for value in fit {
+            let (code, out, err) = run(bits, value);
+            let expected = format!("last argument\nC got {value}\n[Axiom Native] 0\n");
+            assert_eq!((code, out), (Some(0), expected), "{bits}: {value}\n{err}");
+        }
+        for value in too_large {
+            let (code, out, err) = run(bits, value);
+            assert_eq!(
+                (code, out.as_str()),
+                (Some(101), "last argument\n"),
+                "{bits}: {value}\n{err}"
+            );
+            assert!(
+                err.contains("arithmetic overflow"),
+                "{bits}: {value}\n{err}"
+            );
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn the_direct_back_ends_use_the_c_types() {
+    const WORD: i64 = 0x1122_3344_8586_8788;
+    let abs = |x: i64| {
+        format!(
+            "module m
+extern fn abs(x: i32) -> i32;
+fn f(x: i64) -> i64 uses {{ Ffi }} {{ sanitize(abs(x)) }}
+fn main() -> i64 uses {{ Ffi }} {{ f({x}) }}"
+        )
+    };
+    for (x, value) in [
+        (-5, "5"),
+        (2147483647, "2147483647"),
+        (-2147483647, "2147483647"),
+    ] {
+        engines::runs(&abs(x), &[FAST], value);
+    }
+    for x in [2147483648, -2147483649] {
+        let (_, err) = cli(&abs(x), FAST, 101);
+        assert!(err.contains("arithmetic overflow"), "{x}\n{err}");
+    }
+    let strlen = "module m
+extern fn strlen(s: str) -> u32;
+fn main() -> u64 uses { Ffi } { sanitize(strlen(\"hello\")) }";
+    engines::runs(strlen, &[FAST], "5");
+
+    // C leaves the rest of the register undefined: here it has the rest of a larger number.
+    for (ty, value) in [
+        ("u8", i64::from(WORD as u8)),
+        ("u16", i64::from(WORD as u16)),
+        ("u32", i64::from(WORD as u32)),
+        ("i32", i64::from(WORD as i32)),
+    ] {
+        let source = format!(
+            "module m
+extern fn labs(x: i64) -> {ty};
+fn main() -> {} uses {{ Ffi }} {{ sanitize(labs(-{WORD})) }}",
+            if ty == "i32" { "i64" } else { "u64" }
+        );
+        engines::runs(&source, &[FAST], &value.to_string());
+    }
+
+    // The JIT can only call the runtime.
+    let length = format!(
+        "module m
+extern fn axiom_str_len(s: str) -> u8;
+fn main() -> u64 uses {{ Ffi }} {{ sanitize(axiom_str_len(\"{}\")) }}",
+        "x".repeat(300)
+    );
+    engines::runs(&length, &[JIT, FAST], "44");
+    let text = |x: u64| {
+        format!(
+            "module m
+extern fn axiom_u64_to_str(x: u8) -> str;
+fn f(x: u64) -> str uses {{ Ffi }} {{ sanitize(axiom_u64_to_str(x)) }}
+fn main() -> u64 uses {{ Ffi }} {{ f({x}).len() }}"
+        )
+    };
+    engines::runs(&text(255), &[JIT, FAST], "3");
+    for (args, exit) in [(JIT, 1), (FAST, 101)] {
+        let (_, err) = cli(&text(256), args, exit);
+        assert!(err.contains("arithmetic overflow"), "{args:?}\n{err}");
+    }
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+#[test]
+fn the_direct_back_ends_refuse_an_f32() {
+    for (x, result) in [("f32", "f64"), ("f64", "f32"), ("Half", "Half")] {
+        let source = format!(
+            "module m
+type Half = f32;
+extern fn fabsf(x: {x}) -> {result};
+fn main() -> u64 uses {{ Ffi }} {{ if sanitize(fabsf(1.5)) > 1.0 {{ 1 }} else {{ 2 }} }}"
+        );
+        for args in [JIT, FAST] {
+            let (_, err) = cli(&source, args, 1);
+            assert!(
+                err.contains("`fabsf` has an `f32`"),
+                "{args:?}: {source}\n{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_extern_fn_takes_and_gives_no_struct_by_value() {
+    const TYPES: &str = "module m
+struct P { x: u64, y: u64 }
+enum E { A { n: u64 }, B }
+type Q = P;
+";
+    let externs = [
+        ("p: P", "u64", "P { x: 1, y: 2 }"),
+        ("a: u64, p: P", "u64", "1, P { x: 1, y: 2 }"),
+        ("p: Q", "u64", "P { x: 1, y: 2 }"),
+        ("e: E", "u64", "E.A { n: 4 }"),
+        ("o: Option<u64>", "u64", "Some(4)"),
+        ("t: (u64, u64)", "u64", "(1, 2)"),
+        ("u: u64 | str", "u64", "4"),
+        ("x: u64", "P", "4"),
+        ("x: u64", "E", "4"),
+        ("x: u64", "Option<u64>", "4"),
+        ("x: u64", "u64 | str", "4"),
+    ];
+    let mut declared = TYPES.to_string();
+    for (i, (params, result, args)) in externs.into_iter().enumerate() {
+        declared += &format!("extern fn f{i}({params}) -> {result};\n");
+        let source = format!(
+            "{TYPES}extern fn labs({params}) -> {result};
+fn main() -> u64 uses {{ Ffi }} {{ let r = labs({args}); 3 }}"
+        );
+        for args in engines::ALL.iter().filter(|args| **args != ["run"]) {
+            let (_, err) = cli(&source, args, 1);
+            assert!(
+                err.contains("extern fn 'labs'") && err.contains("by value"),
+                "{args:?}: {source}\n{err}"
+            );
+        }
+    }
+    // C has none of these functions, and nothing calls them.
+    engines::agree(&format!("{declared}fn main() -> u64 {{ 3 }}"), 3);
+}

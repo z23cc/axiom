@@ -1,4 +1,4 @@
-mod process;
+pub mod process;
 
 use std::fs;
 use std::path::Path;
