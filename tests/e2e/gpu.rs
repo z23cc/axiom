@@ -8,7 +8,7 @@ fn silicon_10m_metal_gpu_and_simd_executes_exact_math() {
     // sum = 2 * (N*(N+1)/2) + 5*N = N*(N+1) + 5*N = 10^7 * 10_000_006 = 100_000_060_000_000
     let src = include_str!("../../examples/systems/silicon_10m_gpu.ax");
     let m = parse_module(src).unwrap();
-    let out_bin = std::env::temp_dir().join("axiom_test_10m_gpu_bin");
+    let out_bin = temp_path("axiom_test_10m_gpu_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("compile 10M GPU");
     let run = Command::new(&built.bin_path)
         .output()
@@ -74,7 +74,7 @@ fn custom_gpu_fn_compiles_to_metal_shader_and_runs_with_exact_results() {
     assert!(proven.contains("risk_boost"));
 
     let m = parse_module(src).unwrap();
-    let out_bin = std::env::temp_dir().join("axiom_test_custom_msl_bin");
+    let out_bin = temp_path("axiom_test_custom_msl_bin");
     let built = compile_to_native(&m, &proven, &out_bin, false).expect("build custom MSL");
     assert!(built
         .metal_kernels
@@ -208,7 +208,7 @@ fn main() -> u64
 }
 "#;
     let m_nat = parse_module(native_src).expect("parse v11_native_check");
-    let bin = std::env::temp_dir().join("axiom_v11_native_check_bin");
+    let bin = temp_path("axiom_v11_native_check_bin");
     let built =
         compile_to_native(&m_nat, &BTreeSet::new(), &bin, false).expect("build v11_native_check");
     assert!(
@@ -289,7 +289,7 @@ fn main() -> u64
 }
 "#;
     let m_gpu = parse_module(gpu_loop_src).expect("parse auto_gpu_for_loop");
-    let bin = std::env::temp_dir().join("axiom_v12_auto_gpu_loop_bin");
+    let bin = temp_path("axiom_v12_auto_gpu_loop_bin");
     let built =
         compile_to_native(&m_gpu, &BTreeSet::new(), &bin, false).expect("build auto_gpu_for_loop");
     assert!(
@@ -331,7 +331,7 @@ fn v13_ologn_matrix_fast_pow_step_s_madd_csel_disk_cache_and_metal_f16_relu() {
         }
     }
 
-    let out_bin = std::env::temp_dir().join("axiom_v13_ai_mach1000_fast");
+    let out_bin = temp_path("axiom_v13_ai_mach1000_fast");
     let r1 = compile_to_arm64_fast(&m, &out_bin).expect("first v13 fast compile");
     assert!(
         r1.opt_stats.matrix_fast_pow_synthesized >= 2,
@@ -396,7 +396,7 @@ fn main() -> u64
 }
 "#;
     let m_relu = parse_module(relu_src).expect("parse v13_relu_check");
-    let relu_bin = std::env::temp_dir().join("axiom_v13_relu_check_bin");
+    let relu_bin = temp_path("axiom_v13_relu_check_bin");
     let built = compile_to_native(&m_relu, &BTreeSet::new(), &relu_bin, false)
         .expect("build v13_relu_check");
     let run = Command::new(&built.bin_path)
@@ -446,7 +446,7 @@ fn main() -> u64
 }
 "#;
     let m = parse_module(src).expect("parse v14_hybrid_gpu_neon");
-    let bin = std::env::temp_dir().join("axiom_v14_hybrid_gpu_neon_bin");
+    let bin = temp_path("axiom_v14_hybrid_gpu_neon_bin");
     let built =
         compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v14_hybrid_gpu_neon");
     let run = Command::new(&built.bin_path)
@@ -531,7 +531,7 @@ fn bad() -> u64 {
     assert_eq!(ran_tests, 2);
 
     // Native LLVM + GCD/pthread parallel_for + Arena Vec/Map + Metal 3 FlashAttention & Softmax!
-    let bin = std::env::temp_dir().join("axiom_v15_apex_domination_bin");
+    let bin = temp_path("axiom_v15_apex_domination_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false)
         .expect("build v15_apex_domination native");
     let run = Command::new(&built.bin_path)
@@ -613,7 +613,7 @@ fn main() -> u64
         .expect("interp v16_dual_gpu");
     assert_eq!(iv.as_i128(), Some(25664));
 
-    let bin = std::env::temp_dir().join("axiom_v16_dual_gpu_bin");
+    let bin = temp_path("axiom_v16_dual_gpu_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v16_dual_gpu");
     assert!(
         built
@@ -693,7 +693,7 @@ fn main() -> u64 uses { Gpu } {
     assert_eq!(iv.as_i128(), Some(1234));
 
     // 2. Native LLVM binary (Metal 3 Q4_0 on macOS / portable C on Linux)
-    let bin = std::env::temp_dir().join("axiom_v17_tensor_ai_bin");
+    let bin = temp_path("axiom_v17_tensor_ai_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v17_tensor_ai");
     let run = Command::new(&built.bin_path)
         .output()
@@ -716,8 +716,12 @@ fn main() -> u64 uses { Gpu } {
 
 #[test]
 fn v18_metal3_gpu_tensor_matmul_gguf_roundtrip_and_autoregressive_kvcache() {
-    let showcase = include_str!("../../examples/archive/v18_transcendence.ax");
-    let rep = acp::analyze_source(showcase).expect("analyze v18_transcendence");
+    let gguf_path = temp_path("axiom_v18_showcase.gguf");
+    let showcase = include_str!("../../examples/archive/v18_transcendence.ax").replace(
+        "/tmp/axiom_v18_showcase.gguf",
+        &gguf_path.display().to_string(),
+    );
+    let rep = acp::analyze_source(&showcase).expect("analyze v18_transcendence");
     assert!(
         !rep.tier0.has_errors(),
         "v18_transcendence Tier 0 errors: {:?}",
@@ -735,7 +739,7 @@ fn v18_metal3_gpu_tensor_matmul_gguf_roundtrip_and_autoregressive_kvcache() {
         v_tier
     );
 
-    let m = parse_module(showcase).expect("parse v18_transcendence");
+    let m = parse_module(&showcase).expect("parse v18_transcendence");
 
     // 1. Deterministic Interpreter + embedded `test` block
     for it in &m.items {
@@ -748,8 +752,7 @@ fn v18_metal3_gpu_tensor_matmul_gguf_roundtrip_and_autoregressive_kvcache() {
     }
 
     // 2. Verify real GGUF v3 binary header ("GGUF" magic + version 3 LE) on disk!
-    let gguf_path = Path::new("/tmp/axiom_v18_showcase.gguf");
-    let gguf_bytes = std::fs::read(gguf_path).expect("read v18 GGUF v3 file");
+    let gguf_bytes = std::fs::read(&gguf_path).expect("read v18 GGUF v3 file");
     assert!(
         gguf_bytes.len() > 48 && &gguf_bytes[0..4] == b"GGUF",
         "expected GGUF v3 magic header, got {:?}",
@@ -762,7 +765,7 @@ fn v18_metal3_gpu_tensor_matmul_gguf_roundtrip_and_autoregressive_kvcache() {
     );
 
     // 3. LLVM Native binary execution (Metal 3 `simdgroup_float8x8` Tensor.matmul + half4 Q4_0 + KvCache + GGUF + Arena)
-    let bin = std::env::temp_dir().join("axiom_v18_showcase_bin");
+    let bin = temp_path("axiom_v18_showcase_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v18 showcase");
     let run = Command::new(&built.bin_path)
         .output()
@@ -790,14 +793,14 @@ fn v18_metal3_gpu_tensor_matmul_gguf_roundtrip_and_autoregressive_kvcache() {
             "unexpected JIT result for v18_transcendence"
         );
     }
-
-    let _ = std::fs::remove_file(gguf_path);
 }
 
 #[test]
 fn v19_pure_axiom_q4_llm_forward_pass_rope_silu_argmax_and_multi_tensor_gguf() {
-    let src = include_str!("../../examples/archive/v19_apex_singularity.ax");
-    let rep = acp::analyze_source(src).expect("analyze v19_apex_singularity.ax");
+    let gguf_path = temp_path("axiom_v19_llm.gguf");
+    let src = include_str!("../../examples/archive/v19_apex_singularity.ax")
+        .replace("/tmp/axiom_v19_llm.gguf", &gguf_path.display().to_string());
+    let rep = acp::analyze_source(&src).expect("analyze v19_apex_singularity.ax");
     assert!(
         !rep.tier0.has_errors(),
         "v19_apex_singularity Tier 0 errors: {:?}",
@@ -811,7 +814,7 @@ fn v19_pure_axiom_q4_llm_forward_pass_rope_silu_argmax_and_multi_tensor_gguf() {
         rep.tier1
     );
 
-    let m = parse_module(src).expect("parse v19_apex_singularity.ax");
+    let m = parse_module(&src).expect("parse v19_apex_singularity.ax");
 
     // 1. Interpreter execution
     let mut interp = Interpreter::new(&m, 0x1901);
@@ -831,7 +834,7 @@ fn v19_pure_axiom_q4_llm_forward_pass_rope_silu_argmax_and_multi_tensor_gguf() {
         .filter(|v| v.status == VerifyStatus::Proven)
         .map(|v| v.fn_name.clone())
         .collect();
-    let bin = std::env::temp_dir().join("axiom_v19_apex_native");
+    let bin = temp_path("axiom_v19_apex_native");
     compile_to_native(&m, &proven, &bin, false).expect("compile v19_apex_singularity LLVM");
     let out = Command::new(&bin)
         .output()
@@ -861,13 +864,12 @@ fn v19_pure_axiom_q4_llm_forward_pass_rope_silu_argmax_and_multi_tensor_gguf() {
         jres
     );
 
-    let _ = std::fs::remove_file(&bin);
-    let _ = std::fs::remove_file("/tmp/axiom_v19_llm.gguf");
+    assert!(gguf_path.exists(), "the example uses another path");
 }
 
 #[test]
 fn v20_real_q4_gguf_kv_metadata_bpe_tokenizer_and_multilayer_llm_decode() {
-    let gguf_path = std::env::temp_dir().join("axiom_v20_q4_meta_llm.gguf");
+    let gguf_path = temp_path("axiom_v20_q4_meta_llm.gguf");
     let path_str = gguf_path.to_str().unwrap().replace('\\', "/");
     let src = format!(
         r#"module v20_q4_llm
@@ -952,7 +954,7 @@ fn main() -> u64 uses {{ Fs }} {{
     );
 
     // 2. LLVM Native (runs with ZERO-LEAK auto-drop -> 1234 + 5000 = 6234!)
-    let bin = std::env::temp_dir().join("axiom_v20_q4_llm_bin");
+    let bin = temp_path("axiom_v20_q4_llm_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v20_q4_llm");
     let run = Command::new(&built.bin_path)
         .output()

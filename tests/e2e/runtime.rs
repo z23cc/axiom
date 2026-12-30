@@ -5,7 +5,7 @@ use super::*;
 fn durable_sqlite_persists_across_independent_interpreter_restarts() {
     let src = include_str!("../../examples/billing/billing_fullstack.ax");
     let m = parse_module(src).unwrap();
-    let db_path = std::env::temp_dir().join("axiom_test_durable_restart.db");
+    let db_path = temp_path("axiom_test_durable_restart.db");
     let _ = std::fs::remove_file(&db_path);
 
     // Session 1: initialize durable Accounts and run Z3-proven settlement (Alice 500->350, Bob 100->250)
@@ -74,7 +74,7 @@ fn sum_n(n: u64) -> u64 {
     let res = emit_wasm_module(&m, &BTreeMap::new()).expect("emit wasm");
     assert_eq!(&res.bytes[0..4], b"\0asm");
 
-    let wasm_path = std::env::temp_dir().join("axiom_test_math.wasm");
+    let wasm_path = temp_path("axiom_test_math.wasm");
     std::fs::write(&wasm_path, &res.bytes).unwrap();
 
     let script = format!(
@@ -104,8 +104,8 @@ fn fullstack_wasm_client_talks_over_http_to_live_sqlite_axiom_server() {
     let src = include_str!("../../examples/billing/billing_fullstack.ax");
     let m = parse_module(src).unwrap();
 
-    let dist_dir = std::env::temp_dir().join("axiom_test_fullstack_dist");
-    let db_path = std::env::temp_dir().join("axiom_test_fullstack_live.db");
+    let dist_dir = temp_path("axiom_test_fullstack_dist");
+    let db_path = temp_path("axiom_test_fullstack_live.db");
     let _ = std::fs::remove_dir_all(&dist_dir);
     let _ = std::fs::remove_file(&db_path);
 
@@ -250,7 +250,7 @@ fn main() -> u64 uses { Net } {
     assert_eq!(iv.as_i128(), Some(1831));
 
     // 3b. Native LLVM binary execution (real OS pthread `spawn` + POSIX mutex/condvar `Channel` + POSIX HTTP!)
-    let bin = std::env::temp_dir().join("axiom_v17_net_conc_bin");
+    let bin = temp_path("axiom_v17_net_conc_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v17_net_conc");
     let run = Command::new(&built.bin_path)
         .output()
@@ -326,7 +326,7 @@ fn main() -> u64 uses { Net } {
     assert_eq!(iv.as_i128(), Some(241));
 
     // 2b. LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v18_router_bin");
+    let bin = temp_path("axiom_v18_router_bin");
     let built = compile_to_native(&mi, &BTreeSet::new(), &bin, false).expect("build router");
     let run = Command::new(&built.bin_path).output().expect("exec router");
     assert!(run.status.success());
@@ -397,7 +397,7 @@ fn main() -> u64
     assert_eq!(interp.call_fn("main", &mut []).unwrap(), Value::U64(1000));
 
     // 2. LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v19_http_native");
+    let bin = temp_path("axiom_v19_http_native");
     compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("compile v19_http_params");
     let out = Command::new(&bin).output().expect("exec v19_http_params");
     assert!(
@@ -480,7 +480,7 @@ fn main() -> u64 uses { Net } {
     );
 
     // 2. LLVM Native live dynamic callback server
-    let bin = std::env::temp_dir().join("axiom_v20_route_fn_bin");
+    let bin = temp_path("axiom_v20_route_fn_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v20_route_fn");
     let run = Command::new(&built.bin_path)
         .output()
@@ -562,7 +562,7 @@ fn main() -> u64 uses { Net } {
     );
 
     // 2. LLVM Native (real OS kqueue on macOS / epoll on Linux!)
-    let bin = std::env::temp_dir().join("axiom_v31_async_http_bin");
+    let bin = temp_path("axiom_v31_async_http_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("LLVM v31_async_http");
     let out = Command::new(&built.bin_path).output().expect("exec LLVM");
     assert!(out.status.success());
@@ -627,7 +627,7 @@ fn main() -> u64 {
     let jit = jit_run_native(&m).expect("jit json_doc");
     assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
 
-    let out_bin = std::env::temp_dir().join("axiom_v32_json_llvm");
+    let out_bin = temp_path("axiom_v32_json_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm json_doc");
     let out = Command::new(&built.bin_path)
         .output()

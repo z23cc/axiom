@@ -21,14 +21,14 @@ fn stage1_self_hosted_compiler_bootstraps_and_compiles_native_binary() {
     assert!(proven.contains("is_ident_cont"));
 
     // 2. Stage-0 compiles `bootstrap/axiomc.ax` -> standalone native binary `axiomc_stage1`!
-    let stage1_bin = std::env::temp_dir().join("axiom_test_stage1_compiler");
+    let stage1_bin = temp_path("axiom_test_stage1_compiler");
     let built = compile_to_native(&ws.merged, &proven, &stage1_bin, false)
         .expect("Stage-0 compile axiomc_stage1");
     assert!(built.soa_tables.contains(&"Tokens".to_string()));
     assert!(built.soa_tables.contains(&"AstNodes".to_string()));
 
     // 3. Stage-1 (written 100% in Axiom!) compiles `examples/bootstrap/bootstrap_target.ax` -> LLVM IR!
-    let stage1_ll = std::env::temp_dir().join("axiom_test_stage1_out.ll");
+    let stage1_ll = temp_path("axiom_test_stage1_out.ll");
     let s1_run = Command::new(&built.bin_path)
         .args([
             "examples/bootstrap/bootstrap_target.ax",
@@ -50,7 +50,7 @@ fn stage1_self_hosted_compiler_bootstraps_and_compiles_native_binary() {
     } else {
         "clang"
     };
-    let prog_bin = std::env::temp_dir().join("axiom_test_stage1_prog");
+    let prog_bin = temp_path("axiom_test_stage1_prog");
     let cc = Command::new(clang_bin)
         .args([
             "-O3",
@@ -80,8 +80,8 @@ fn stage1_self_hosted_compiler_bootstraps_and_compiles_native_binary() {
     );
 
     // 5. Stage-1's own MVS checker rejects mutating an immutable `let` binding!
-    let bad_ax = std::env::temp_dir().join("axiom_test_stage1_bad_mvs.ax");
-    let bad_ll = std::env::temp_dir().join("axiom_test_stage1_bad_mvs.ll");
+    let bad_ax = temp_path("axiom_test_stage1_bad_mvs.ax");
+    let bad_ll = temp_path("axiom_test_stage1_bad_mvs.ll");
     std::fs::write(
         &bad_ax,
         "module bad_mvs\nfn main() -> u64 {\n    let x: u64 = 1;\n    x = 2;\n    x\n}\n",
@@ -126,7 +126,7 @@ fn stage2_fixed_point_self_hosting_bootstrap_converges_bit_for_bit() {
     assert!(proven.contains("is_ident_cont"));
     assert!(proven.contains("is_space"));
 
-    let tmp = std::env::temp_dir();
+    let tmp = temp_folder();
     let stage1_bin = tmp.join("axiom_fp_stage1_bin");
     let stage2_ll = tmp.join("axiom_fp_stage2.ll");
     let stage2_bin = tmp.join("axiom_fp_stage2_bin");
@@ -277,7 +277,7 @@ fn stage2_self_hosted_z3_multifile_wasm_and_arm64_direct_backends() {
         .map(|v| v.fn_name.clone())
         .collect();
 
-    let tmp = std::env::temp_dir();
+    let tmp = temp_folder();
     let s1_bin = tmp.join("axiom_v09_s1");
     let s2_ll = tmp.join("axiom_v09_s2.ll");
     let s2_bin = tmp.join("axiom_v09_s2");
@@ -453,7 +453,7 @@ fn v10_self_hosted_arm64_regalloc_tco_and_constant_folding() {
         .map(|v| v.fn_name.clone())
         .collect();
 
-    let tmp = std::env::temp_dir();
+    let tmp = temp_folder();
     let s1_bin = tmp.join("axiom_v10_tco_s1");
     let tco_ax = tmp.join("axiom_v10_tco.ax");
     let tco_bin = tmp.join("axiom_v10_tco_arm64");
@@ -509,13 +509,13 @@ fn v10_self_hosted_arm64_regalloc_tco_and_constant_folding() {
 fn v16_self_hosted_compiler_direct_linux_x86_64_elf64_backend() {
     let self_src = include_str!("../../bootstrap/axiomc_self.ax");
     let m = parse_module(self_src).expect("parse axiomc_self.ax");
-    let stage1_bin = std::env::temp_dir().join("axiom_v16_self_stage1");
+    let stage1_bin = temp_path("axiom_v16_self_stage1");
     let built = compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false)
         .expect("build self-hosted axiomc_self");
 
     let target_ax =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bootstrap/bootstrap_target.ax");
-    let out_elf = std::env::temp_dir().join("axiom_v16_self_target_x64.elf");
+    let out_elf = temp_path("axiom_v16_self_target_x64.elf");
     let comp = Command::new(&built.bin_path)
         .args([
             "--x86_64",
@@ -566,7 +566,7 @@ fn v16_self_hosted_compiler_direct_linux_x86_64_elf64_backend() {
 fn v18_self_hosted_compiler_compiles_comptime_traits_and_vec_natively() {
     let self_src = include_str!("../../bootstrap/axiomc_self.ax");
     let m = parse_module(self_src).expect("parse modernized axiomc_self.ax");
-    let stage1_bin = std::env::temp_dir().join("axiom_v18_self_stage1");
+    let stage1_bin = temp_path("axiom_v18_self_stage1");
     let built = compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false)
         .expect("build modernized axiomc_self");
 
@@ -597,9 +597,9 @@ fn main() -> u64 {
     ct + tr + vs + mv
 }
 "#;
-    let prog_ax = std::env::temp_dir().join("axiom_v18_self_modern.ax");
-    let out_ll = std::env::temp_dir().join("axiom_v18_self_modern.ll");
-    let out_bin = std::env::temp_dir().join("axiom_v18_self_modern_bin");
+    let prog_ax = temp_path("axiom_v18_self_modern.ax");
+    let out_ll = temp_path("axiom_v18_self_modern.ll");
+    let out_bin = temp_path("axiom_v18_self_modern_bin");
     std::fs::write(&prog_ax, prog_src).expect("write modern prog");
 
     let comp = Command::new(&built.bin_path)
@@ -637,8 +637,4 @@ fn main() -> u64 {
         "expected [Axiom Stage-1 Native] 1243 from self-hosted comptime+trait+Vec+Map:\n{}",
         stdout
     );
-
-    for p in [&built.bin_path, &prog_ax, &out_ll, &out_bin] {
-        let _ = std::fs::remove_file(p);
-    }
 }

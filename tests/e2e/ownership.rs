@@ -147,7 +147,7 @@ fn main() -> u64 {
     assert_eq!(iv.as_i128(), Some(1680));
 
     // 3b. LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v18_arena_bin");
+    let bin = temp_path("axiom_v18_arena_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build ok_arena");
     let run = Command::new(&built.bin_path)
         .output()
@@ -220,7 +220,7 @@ fn main() -> u64 {
     );
 
     // 1. LLVM Native binary: 30,000 real heap allocations, ZERO leaks!
-    let bin = std::env::temp_dir().join("axiom_v20_zero_leak_bin");
+    let bin = temp_path("axiom_v20_zero_leak_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v20_zero_leak");
     let run = Command::new(&built.bin_path)
         .output()
@@ -389,7 +389,7 @@ fn main() -> u64 {
     );
 
     // 1. LLVM Native: 10,000 cross-fn moved heap objects, ZERO leaks, ZERO double-frees!
-    let bin = std::env::temp_dir().join("axiom_v21_take_pipeline_bin");
+    let bin = temp_path("axiom_v21_take_pipeline_bin");
     let built =
         compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21_take_pipeline");
     let run = Command::new(&built.bin_path)
@@ -511,7 +511,7 @@ fn main() -> u64 {
     );
 
     // 2. LLVM Native: 4,000 SoA column Vecs created, returned, mutated, borrowed, moved & auto-dropped (ZERO LEAKS!)
-    let bin = std::env::temp_dir().join("axiom_v21_nested_soa_bin");
+    let bin = temp_path("axiom_v21_nested_soa_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21_nested_soa");
     let run = Command::new(&built.bin_path)
         .output()
@@ -544,7 +544,7 @@ fn v21_full_ownership_generics_showcase_end_to_end() {
     let m = parse_module(showcase).expect("parse v21 showcase");
 
     // 1. LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v21_showcase_bin");
+    let bin = temp_path("axiom_v21_showcase_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21 showcase");
     let run = Command::new(&built.bin_path)
         .output()
@@ -700,7 +700,7 @@ fn main() -> u64 {
     assert!(!r6.tier0.has_errors(), "{:?}", r6.tier0.diagnostics);
     let m = parse_module(ok_spawn_move).expect("parse ok_spawn_move");
 
-    let bin = std::env::temp_dir().join("axiom_v22_spawn_move_bin");
+    let bin = temp_path("axiom_v22_spawn_move_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build spawn_move");
     let out = Command::new(&built.bin_path)
         .output()
@@ -786,7 +786,7 @@ fn main() -> u64 {
     let m = parse_module(src).expect("parse v22_mt_channels");
 
     // 1. LLVM Native (real OS pthreads!)
-    let bin = std::env::temp_dir().join("axiom_v22_mt_channels_bin");
+    let bin = temp_path("axiom_v22_mt_channels_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build mt_channels");
     let out = Command::new(&built.bin_path)
         .output()
@@ -881,7 +881,7 @@ fn main() -> u64 {
     );
 
     // 2. LLVM Native (2,000 typed maps created & auto-dropped, ZERO leaks!)
-    let bin = std::env::temp_dir().join("axiom_v22_generic_maps_bin");
+    let bin = temp_path("axiom_v22_generic_maps_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build generic_maps");
     let out = Command::new(&built.bin_path)
         .output()

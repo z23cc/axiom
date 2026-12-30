@@ -63,6 +63,10 @@ mod tooling;
 #[path = "e2e/verification.rs"]
 mod verification;
 
+#[path = "support/temp.rs"]
+mod temp;
+use temp::{temp_folder, temp_path};
+
 fn serde_esc_path(p: &Path) -> String {
     format!("\"{}\"", p.display().to_string().replace('\\', "\\\\"))
 }

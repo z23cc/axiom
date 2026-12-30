@@ -86,7 +86,7 @@ fn score(c: Color) -> u64 { match c { Color.Red => 1, Color.Green => 2 } }
     assert_eq!(test_cnt, 3);
 
     // 6. Compile to native ARM64/x86_64 binary (with Metal simdgroup_float8x8 on Apple Silicon!) and run!
-    let bin = std::env::temp_dir().join("axiom_v10_showcase_bin");
+    let bin = temp_path("axiom_v10_showcase_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v10_showcase");
     let out = Command::new(&built.bin_path)
         .output()
@@ -170,7 +170,7 @@ impl Area for Box2 {
             });
         }
     }
-    let bin = std::env::temp_dir().join("axiom_v17_showcase_bin");
+    let bin = temp_path("axiom_v17_showcase_bin");
     let built =
         compile_to_native(&m_show, &BTreeSet::new(), &bin, false).expect("build v17 showcase");
     let run = Command::new(&built.bin_path)
@@ -306,7 +306,7 @@ fn main() -> u64 {
     assert_eq!(interp.call_fn("main", &mut []).unwrap(), Value::U64(635));
 
     // LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v19_ergo_native");
+    let bin = temp_path("axiom_v19_ergo_native");
     compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("compile v19_ergo_all");
     let out = Command::new(&bin).output().expect("run v19_ergo_all");
     assert!(
@@ -438,7 +438,7 @@ fn main() -> u64 {
     );
 
     // 2. LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v20_generics_soa_bin");
+    let bin = temp_path("axiom_v20_generics_soa_bin");
     let built =
         compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v20_generics_soa");
     let run = Command::new(&built.bin_path)
@@ -462,7 +462,7 @@ fn main() -> u64 {
 
 #[test]
 fn v20_multifile_module_namespaces_collision_free_mod_colon_sym() {
-    let dir = std::env::temp_dir().join("axiom_v20_namespaces_ws");
+    let dir = temp_path("axiom_v20_namespaces_ws");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp ws dir");
 
@@ -541,7 +541,7 @@ fn main() -> u64 {
     );
 
     // 2. LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v20_namespaces_bin");
+    let bin = temp_path("axiom_v20_namespaces_bin");
     let built =
         compile_to_native(&ws.merged, &BTreeSet::new(), &bin, false).expect("build v20_namespaces");
     let run = Command::new(&built.bin_path)
@@ -642,7 +642,7 @@ fn main() -> u64 {
     );
 
     // LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v21_trait_bounds_bin");
+    let bin = temp_path("axiom_v21_trait_bounds_bin");
     let built =
         compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21_trait_bounds");
     let run = Command::new(&built.bin_path)
@@ -763,7 +763,7 @@ fn main() -> u64 {
     );
 
     // 2. LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v21_generic_impls_bin");
+    let bin = temp_path("axiom_v21_generic_impls_bin");
     let built =
         compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v21_generic_impls");
     let run = Command::new(&built.bin_path)
@@ -911,7 +911,7 @@ fn main() -> u64 {
     );
 
     // 2. LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v31_closures_bin");
+    let bin = temp_path("axiom_v31_closures_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("LLVM v31_closures");
     let out = Command::new(&built.bin_path).output().expect("exec LLVM");
     assert!(out.status.success());
@@ -1047,7 +1047,7 @@ fn main() -> u64 {
     let jit = jit_run_native(&m).expect("jit heapsort");
     assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
 
-    let out_bin = std::env::temp_dir().join("axiom_v32_heapsort_llvm");
+    let out_bin = temp_path("axiom_v32_heapsort_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm heapsort");
     // Verify LLVM inline AxVec IR (zero `@axiom_vec_get` calls in hot sort/search!)
     assert!(
@@ -1113,7 +1113,7 @@ fn main() -> u64 {
     let jit = jit_run_native(&m).expect("jit map");
     assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
 
-    let out_bin = std::env::temp_dir().join("axiom_v32_map_llvm");
+    let out_bin = temp_path("axiom_v32_map_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm map");
     let out = Command::new(&built.bin_path)
         .output()
@@ -1293,7 +1293,7 @@ fn main() -> u64 {
     let _x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit compile a4");
 
     // 6. LLVM Native executable matches identically with 0 leaks!
-    let out_bin = std::env::temp_dir().join("axiom_a4_e2e_llvm");
+    let out_bin = temp_path("axiom_a4_e2e_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm a4");
     let out = Command::new(&built.bin_path)
         .output()
@@ -1339,7 +1339,7 @@ fn main() -> u64 uses { Out } {
             .unwrap(),
         2
     );
-    let gbin = std::env::temp_dir().join("axiom_a4_guard_llvm");
+    let gbin = temp_path("axiom_a4_guard_llvm");
     let gbuilt = compile_to_native(&gm, &BTreeSet::new(), &gbin, false).expect("llvm guard");
     let gout = Command::new(&gbuilt.bin_path).output().expect("exec guard");
     assert!(gout.status.success());
@@ -1524,7 +1524,7 @@ fn main() -> u64 {
     let _x64 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit b1");
 
     // 6. LLVM Native execution
-    let out_bin = std::env::temp_dir().join("axiom_wave7_b1_llvm");
+    let out_bin = temp_path("axiom_wave7_b1_llvm");
     let built = compile_to_native(&m, &proven, &out_bin, false).expect("llvm b1");
     let out = Command::new(&built.bin_path).output().expect("exec b1");
     assert!(out.status.success());
@@ -1648,7 +1648,7 @@ fn main() -> u64 {
     );
 
     // 4. LLVM Native executable matches bit-for-bit
-    let out_bin = std::env::temp_dir().join("axiom_wave7_b2_llvm");
+    let out_bin = temp_path("axiom_wave7_b2_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm b2");
     let out = Command::new(&built.bin_path).output().expect("exec b2");
     assert!(out.status.success());
@@ -1770,7 +1770,7 @@ fn main() -> u64 {
     let _x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit b3");
 
     // 4. LLVM Native executable (0 leaks!)
-    let out_bin = std::env::temp_dir().join("axiom_wave7_b3_llvm");
+    let out_bin = temp_path("axiom_wave7_b3_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm b3");
     assert!(
         built.llvm_ir.contains("__ax_drop_glue_Option__Vec"),
@@ -1824,7 +1824,7 @@ fn main() -> u64 uses { Out } {
             .unwrap() as u64,
         218
     );
-    let gbin = std::env::temp_dir().join("axiom_wave7_b3_guard_llvm");
+    let gbin = temp_path("axiom_wave7_b3_guard_llvm");
     let gbuilt = compile_to_native(&gm, &BTreeSet::new(), &gbin, false).expect("llvm b3 guard");
     let gout = Command::new(&gbuilt.bin_path)
         .output()
@@ -2089,7 +2089,7 @@ fn bad_i32(x: i32) -> i32 { x + 1 }
     let _x64 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit b4");
 
     // 7. LLVM Native executable (0 leaks!)
-    let out_bin = std::env::temp_dir().join("axiom_wave7_b4_llvm");
+    let out_bin = temp_path("axiom_wave7_b4_llvm");
     let built = compile_to_native(&m, &proven, &out_bin, false).expect("llvm b4");
     let out = Command::new(&built.bin_path).output().expect("exec b4");
     assert!(out.status.success());
@@ -2233,7 +2233,7 @@ fn main() -> u64 {
     let _x64 = compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit c1");
 
     // 5. LLVM Native executable matches bit-for-bit with 0 intermediate Vec allocations & 0 leaks!
-    let out_bin = std::env::temp_dir().join("axiom_wave8_c1_llvm");
+    let out_bin = temp_path("axiom_wave8_c1_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm c1");
     let out = Command::new(&built.bin_path).output().expect("exec c1");
     assert!(out.status.success());
@@ -3592,7 +3592,7 @@ fn main() -> u64 {
     // Verify Interpreter, LLVM, and ARM64 JIT (`4-way NEON FMLA`) all return exact 128!
     let mut interp = Interpreter::new(&fm_mod, 0);
     assert_eq!(interp.call_fn("main", &mut []).unwrap(), Value::U64(128));
-    let tmp = std::env::temp_dir().join("axiom_wave13_test");
+    let tmp = temp_path("axiom_wave13_test");
     let _ = std::fs::create_dir_all(&tmp);
     let fm_bin = tmp.join("fast_math_llvm");
     let built =
@@ -3815,7 +3815,7 @@ fn count_rec(n: u64) -> u64 {
 
 #[test]
 fn wave14_on_demand_metal_loop_auto_arena_soa_bind_dce_llvm_select() {
-    let tmp = std::env::temp_dir().join("axiom_wave14_test");
+    let tmp = temp_path("axiom_wave14_test");
     let _ = std::fs::create_dir_all(&tmp);
 
     // 1. On-demand Metal/Foundation linking: pure-CPU LLVM binary must NOT link Metal/Foundation!
@@ -3954,7 +3954,7 @@ fn main() -> u64 { bench() }
 
 #[test]
 fn wave15_tuples_map_iter_sort_split_mem_profile_lsp_wasi_simd128() {
-    let tmp = std::env::temp_dir().join("axiom_wave15_test");
+    let tmp = temp_path("axiom_wave15_test");
     let _ = std::fs::create_dir_all(&tmp);
 
     // 1. Reduction-split `select i1 %cond, i64 %delta, i64 0` in LLVM IR + lazy 2048-slot Channel
@@ -4320,7 +4320,7 @@ fn strict_sum(n: u64) -> f64 {
 
 #[test]
 fn wave16_waitfree_channel_simd_select_match_str_tuple_closures_wasi2_workspace_infer_audit_mem() {
-    let tmp = std::env::temp_dir().join("axiom_wave16_e2e");
+    let tmp = temp_path("axiom_wave16_e2e");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 

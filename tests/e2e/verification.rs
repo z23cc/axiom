@@ -345,7 +345,7 @@ fn leak(p: str) uses { Fs, AuditLog } {
     );
 
     // 3. Valid sanitized `Fs.write_text` + `Fs.read_text` + `Str.concat`/`contains` + `Json.get_u64` native round-trip!
-    let tmp_txt = std::env::temp_dir().join("axiom_v16_fs_json_test.json");
+    let tmp_txt = temp_path("axiom_v16_fs_json_test.json");
     let tmp_str = tmp_txt.display().to_string().replace('\\', "\\\\");
     let ok_fs = format!(
         r#"module ok_fs
@@ -365,7 +365,7 @@ fn main() -> u64 uses {{ Fs }} {{
         tmp_str
     );
     let m = parse_module(&ok_fs).expect("parse ok_fs");
-    let bin = std::env::temp_dir().join("axiom_v16_fs_json_bin");
+    let bin = temp_path("axiom_v16_fs_json_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build ok_fs");
     let run = Command::new(&built.bin_path).output().expect("exec ok_fs");
     assert!(run.status.success());

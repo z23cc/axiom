@@ -725,7 +725,7 @@ func tri(n uint64) uint64 {
     );
 
     // 3. Zero-Supply-Chain-Poisoning Effect-Sandboxed Package Checker (`axiom.toml`)
-    let tmp_dir = std::env::temp_dir().join("axiom_v15_pkg_sandbox_test");
+    let tmp_dir = temp_path("axiom_v15_pkg_sandbox_test");
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let dep_dir = tmp_dir.join("deps/pure_math");
     std::fs::create_dir_all(&dep_dir).unwrap();

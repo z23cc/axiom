@@ -74,16 +74,20 @@ fn main() -> u64 {
     );
 
     // 2. Full `examples/archive/v20_foundation_singularity.ax` Showcase End-to-End (LLVM + Zero-LLVM JIT)!
-    let showcase = include_str!("../../examples/archive/v20_foundation_singularity.ax");
-    let show_rep = acp::analyze_source(showcase).expect("analyze v20 showcase");
+    let gguf_path = temp_path("axiom_v20_showcase.gguf");
+    let showcase = include_str!("../../examples/archive/v20_foundation_singularity.ax").replace(
+        "/tmp/axiom_v20_showcase.gguf",
+        &gguf_path.display().to_string(),
+    );
+    let show_rep = acp::analyze_source(&showcase).expect("analyze v20 showcase");
     assert!(
         !show_rep.tier0.has_errors(),
         "v20 showcase Tier 0 errors: {:?}",
         show_rep.tier0.diagnostics
     );
-    let m_show = parse_module(showcase).expect("parse v20 showcase");
+    let m_show = parse_module(&showcase).expect("parse v20 showcase");
 
-    let bin = std::env::temp_dir().join("axiom_v20_showcase_bin");
+    let bin = temp_path("axiom_v20_showcase_bin");
     let built =
         compile_to_native(&m_show, &BTreeSet::new(), &bin, false).expect("build v20 showcase");
     let run = Command::new(&built.bin_path)
@@ -100,7 +104,7 @@ fn main() -> u64 {
 
     let jit_show = jit_run_native(&m_show).expect("jit_run_native v20 showcase");
     assert_eq!(jit_show.value, axiom::codegen_arm64::JitValue::U64(1942));
-    let _ = std::fs::remove_file("/tmp/axiom_v20_showcase.gguf");
+    assert!(gguf_path.exists(), "the example uses another path");
 }
 
 #[test]
@@ -188,7 +192,7 @@ fn main() -> u64 {
         Some(3590)
     );
 
-    let bin = std::env::temp_dir().join("axiom_v22_ssa_bin");
+    let bin = temp_path("axiom_v22_ssa_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v22_ssa");
     let out = Command::new(&built.bin_path)
         .output()
@@ -219,7 +223,7 @@ fn v22_full_ssa_concurrent_ownership_showcase_end_to_end() {
     let m = parse_module(showcase).expect("parse v22 showcase");
 
     // 1. LLVM Native
-    let bin = std::env::temp_dir().join("axiom_v22_showcase_bin");
+    let bin = temp_path("axiom_v22_showcase_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v22 showcase");
     let run = Command::new(&built.bin_path)
         .output()
@@ -313,7 +317,7 @@ fn main() -> u64 {
     assert!(jit.ssa_direct_fns >= 1 && jit.ssa_loops_unrolled >= 1);
 
     // 5. Bit-exact parity on LLVM Native binary
-    let bin = std::env::temp_dir().join("axiom_v30_ssa_direct_bin");
+    let bin = temp_path("axiom_v30_ssa_direct_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v30_ssa");
     let out = Command::new(&built.bin_path)
         .output()
@@ -511,7 +515,7 @@ fn v30_full_apex_singularity_showcase_end_to_end() {
     let expected: u64 = (hot % 100_000) + 4950 + 650 + 1_000_000;
 
     // 3. LLVM Native binary execution (with real OS pthreads + zero-leak check!)
-    let bin = std::env::temp_dir().join("axiom_v30_showcase_bin");
+    let bin = temp_path("axiom_v30_showcase_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build v30 showcase");
     let run = Command::new(&built.bin_path)
         .output()
@@ -625,7 +629,7 @@ fn v31_ssa_direct_register_spilling_30_live_locals_and_f64_4x_unroll_arm64_x86_l
     assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
 
     // 3. LLVM Native binary bit-exact parity!
-    let bin = std::env::temp_dir().join("axiom_v31_spill_f64_bin");
+    let bin = temp_path("axiom_v31_spill_f64_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("LLVM v31_spill_f64");
     let out = Command::new(&built.bin_path).output().expect("exec LLVM");
     assert!(out.status.success());
@@ -704,7 +708,7 @@ fn v31_axdbg01_source_line_debug_map_and_full_v31_ironclad_showcase() {
         .unwrap() as u64;
     assert!(expected > 6100, "expected >6100, got {}", expected);
 
-    let bin = std::env::temp_dir().join("axiom_v31_showcase_bin");
+    let bin = temp_path("axiom_v31_showcase_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("LLVM v31 showcase");
     let out = Command::new(&built.bin_path).output().expect("exec LLVM");
     assert!(out.status.success());
@@ -730,7 +734,7 @@ fn v31_axdbg01_source_line_debug_map_and_full_v31_ironclad_showcase() {
     // 3. AXDBG01 Source-Line Debug Map embedded in BOTH ARM64 Mach-O & Linux x86_64 ELF64!
     let dbg_src = "module dbg_demo\nfn alpha(x: u64) -> u64 {\n    let a: u64 = x * 3;\n    a + 1\n}\nfn main() -> u64 {\n    alpha(10)\n}\n";
     let dm = parse_module(dbg_src).expect("parse dbg_demo");
-    let a64_bin = std::env::temp_dir().join("axiom_v31_dbg_arm64");
+    let a64_bin = temp_path("axiom_v31_dbg_arm64");
     let a64_res = compile_to_arm64_fast(&dm, &a64_bin).expect("arm64 fast dbg");
     let dmap =
         axiom::debug_map::build_debug_map(&dm, "dbg_demo.ax", "arm64", a64_res.insn_count * 4);
@@ -748,7 +752,7 @@ fn v31_axdbg01_source_line_debug_map_and_full_v31_ironclad_showcase() {
     assert!(resolved_line >= 2);
 
     // Also verify Linux x86_64 ELF64 AXDBG01 embedding!
-    let x64_bin = std::env::temp_dir().join("axiom_v31_dbg_x64");
+    let x64_bin = temp_path("axiom_v31_dbg_x64");
     let x64_res =
         axiom::codegen_x86_64::compile_to_x86_64_fast(&dm, &x64_bin).expect("x64 fast dbg");
     let dmap_x64 =
@@ -790,7 +794,7 @@ fn v32_showcase_end_to_end_and_simd_vec_checked() {
         "expected checked `for j in 0..n` Vec sum loop to vectorize via pre-loop bounds check!"
     );
 
-    let out_bin = std::env::temp_dir().join("axiom_v32_showcase_llvm");
+    let out_bin = temp_path("axiom_v32_showcase_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm v32");
     let out = Command::new(&built.bin_path).output().expect("exec llvm");
     assert!(out.status.success());

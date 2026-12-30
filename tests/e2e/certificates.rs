@@ -23,7 +23,7 @@ fn main() -> u64
     let rep = acp::analyze_module(&m);
     assert!(!rep.tier0.has_errors());
 
-    let bin = std::env::temp_dir().join("axiom_v18_certified_bin");
+    let bin = temp_path("axiom_v18_certified_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build cert_demo");
     let cert = embed_proof_certificate(&built.bin_path, &m, &rep, "native")
         .expect("embed proof certificate");
@@ -59,7 +59,7 @@ fn main() -> u64
     // 1c. Flip 1 byte in the executable prefix -> MUST catch `BINARY_TAMPERED`!
     let mut tampered = std::fs::read(&built.bin_path).expect("read bin");
     tampered[64] ^= 0x01;
-    let bin_tamp = std::env::temp_dir().join("axiom_v18_tampered_bin");
+    let bin_tamp = temp_path("axiom_v18_tampered_bin");
     std::fs::write(&bin_tamp, &tampered).expect("write tampered bin");
     let trep = verify_proof_binary(&bin_tamp).expect("verify tampered bin");
     assert!(
@@ -76,7 +76,7 @@ fn main() -> u64
         .rposition(|w| w == needle)
         .expect("find Console in cert JSON");
     cert_tamp[pos..pos + needle.len()].copy_from_slice(b"NetWork");
-    let bin_ctamp = std::env::temp_dir().join("axiom_v18_cert_tampered_bin");
+    let bin_ctamp = temp_path("axiom_v18_cert_tampered_bin");
     std::fs::write(&bin_ctamp, &cert_tamp).expect("write cert-tampered bin");
     let ctrep = verify_proof_binary(&bin_ctamp).expect("verify cert-tampered bin");
     assert!(
@@ -88,7 +88,7 @@ fn main() -> u64
     // 1e. Also verify `--fast` direct Mach-O / ELF64 binary executes & verifies cleanly with `--cert`!
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let fbin = std::env::temp_dir().join("axiom_v18_cert_fast_arm64");
+        let fbin = temp_path("axiom_v18_cert_fast_arm64");
         let fbuilt = compile_to_arm64_fast(&m, &fbin).expect("arm64-fast cert build");
         embed_proof_certificate(&fbuilt.bin_path, &m, &rep, "arm64-fast").expect("embed fast cert");
         let fv = verify_proof_binary(&fbuilt.bin_path).expect("verify fast cert");
@@ -209,7 +209,7 @@ test "fee_calc_normal" {
     assert_eq(fee_calc(41), 42);
 }
 "#;
-    let shipped_bin = std::env::temp_dir().join("axiom_v19_shipped_bin");
+    let shipped_bin = temp_path("axiom_v19_shipped_bin");
     let _ = std::fs::remove_file(&shipped_bin);
     let srep = ship_project(buggy_ship_src, &shipped_bin, 20_000, true).expect("ship_project");
     assert!(!srep.shipped, "{srep:?}");
@@ -236,7 +236,7 @@ test "fee_calc_normal" {
     let _ = std::fs::remove_file(&shipped_bin);
 
     // 3. Whole-Repo Semantic Impact Analyzer (`analyze_workspace_impact`)
-    let tmp_repo = std::env::temp_dir().join("axiom_v19_impact_repo");
+    let tmp_repo = temp_path("axiom_v19_impact_repo");
     let _ = std::fs::remove_dir_all(&tmp_repo);
     std::fs::create_dir_all(&tmp_repo).expect("mkdir tmp_repo");
     std::fs::write(
@@ -312,7 +312,7 @@ fn ship_wants_a_program_without_holes_that_has_a_proof_or_a_test() {
         ("fn half(x: u64) -> u64 { x / 2 }".into(), Some("no test")),
     ] {
         let src = format!("module m\n{items}\nfn main() -> u64 {{ 1 }}\n");
-        let bin = std::env::temp_dir().join(format!("axiom_ship_{}", std::process::id()));
+        let bin = temp_path("shipped");
         match ship_project(&src, &bin, 100, true) {
             Ok(rep) => {
                 let error = rep.error.unwrap_or_default();
@@ -326,7 +326,6 @@ fn ship_wants_a_program_without_holes_that_has_a_proof_or_a_test() {
         if bin.exists() != refused.is_none() {
             faults.push(format!("{src}binary: {}", bin.exists()));
         }
-        let _ = std::fs::remove_file(&bin);
     }
     assert!(faults.is_empty(), "{}", faults.join("\n\n"));
 }
@@ -335,7 +334,7 @@ fn ship_wants_a_program_without_holes_that_has_a_proof_or_a_test() {
 fn v19_self_hosted_compiler_self_certified_binary_and_vec_lit_arena() {
     let self_src = include_str!("../../bootstrap/axiomc_self.ax");
     let m = parse_module(self_src).expect("parse v19 axiomc_self.ax");
-    let stage1_bin = std::env::temp_dir().join("axiom_v19_self_stage1");
+    let stage1_bin = temp_path("axiom_v19_self_stage1");
     let built =
         compile_to_native(&m, &BTreeSet::new(), &stage1_bin, false).expect("build v19 axiomc_self");
 
@@ -352,8 +351,8 @@ fn main() -> u64 {
     triple(14) + triple(20)
 }
 "#;
-    let cert_ax = std::env::temp_dir().join("axiom_v19_self_cert.ax");
-    let cert_bin = std::env::temp_dir().join("axiom_v19_self_cert_bin");
+    let cert_ax = temp_path("axiom_v19_self_cert.ax");
+    let cert_bin = temp_path("axiom_v19_self_cert_bin");
     std::fs::write(&cert_ax, cert_prog_src).expect("write cert_ax");
 
     let flag = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -417,9 +416,9 @@ fn main() -> u64 {
     out
 }
 "#;
-    let ergo_ax = std::env::temp_dir().join("axiom_v19_self_ergo.ax");
-    let ergo_ll = std::env::temp_dir().join("axiom_v19_self_ergo.ll");
-    let ergo_bin = std::env::temp_dir().join("axiom_v19_self_ergo_bin");
+    let ergo_ax = temp_path("axiom_v19_self_ergo.ax");
+    let ergo_ll = temp_path("axiom_v19_self_ergo.ll");
+    let ergo_bin = temp_path("axiom_v19_self_ergo_bin");
     std::fs::write(&ergo_ax, ergo_src).expect("write ergo_ax");
 
     let comp_ergo = Command::new(&built.bin_path)
@@ -443,15 +442,4 @@ fn main() -> u64 {
         "expected [Axiom Stage-1 Native] 92 from self-hosted Vec literal + indexing + arena:\n{}",
         out2
     );
-
-    for p in [
-        &built.bin_path,
-        &cert_ax,
-        &cert_bin,
-        &ergo_ax,
-        &ergo_ll,
-        &ergo_bin,
-    ] {
-        let _ = std::fs::remove_file(p);
-    }
 }

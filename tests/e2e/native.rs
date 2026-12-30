@@ -25,7 +25,7 @@ fn native_llvm_backend_keeps_checks_in_proven_code_and_runs_arm64_binary() {
     }
     assert!(ir.contains("@tbl_Accounts_col_balance"));
 
-    let out_bin = std::env::temp_dir().join("axiom_test_billing_native");
+    let out_bin = temp_path("axiom_test_billing_native");
     let built = compile_to_native(&m, &proven, &out_bin, false).expect("clang -O3 native build");
     let run = Command::new(&built.bin_path)
         .output()
@@ -93,7 +93,7 @@ fn main() -> u64 {
     assert_eq!(interp.call_fn("main", &mut []).unwrap(), Value::U64(55));
 
     // 2. Native LLVM ARM64
-    let bin = std::env::temp_dir().join("axiom_test_ergo_bin");
+    let bin = temp_path("axiom_test_ergo_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).unwrap();
     let out = Command::new(&built.bin_path).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("[Axiom Native] 55"));
@@ -101,7 +101,7 @@ fn main() -> u64 {
 
     // 3. WebAssembly 1.0 in Node.js V8
     let wasm = emit_wasm_module(&m, &BTreeMap::new()).unwrap();
-    let wp = std::env::temp_dir().join("axiom_test_ergo.wasm");
+    let wp = temp_path("axiom_test_ergo.wasm");
     std::fs::write(&wp, &wasm.bytes).unwrap();
     let js = format!(
         "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({}),{{env:{{rpc_call:()=>0n,clock_now:()=>1n}}}}).then(({{instance}})=>process.stdout.write(instance.exports.main().toString()));",
@@ -119,7 +119,7 @@ fn zero_trust_ffi_taints_returns_requires_ffi_effect_and_links_libc() {
     let rep = acp::analyze_source(src).unwrap();
     assert!(!rep.tier0.has_errors(), "{:?}", rep.tier0.diagnostics);
     let m = parse_module(src).unwrap();
-    let bin = std::env::temp_dir().join("axiom_test_ffi_bin");
+    let bin = temp_path("axiom_test_ffi_bin");
     let built = compile_to_native(&m, &BTreeSet::new(), &bin, false).expect("build ffi");
     let run = Command::new(&built.bin_path).output().expect("run ffi bin");
     assert!(run.status.success());
@@ -215,7 +215,7 @@ fn main() -> u64 {
 }
 "#;
     let m = parse_module(src).expect("parse fast_arm64_e2e");
-    let out_bin = std::env::temp_dir().join("axiom_v11_fast_arm64_e2e");
+    let out_bin = temp_path("axiom_v11_fast_arm64_e2e");
 
     // Warm compile to verify sub-millisecond in-process compile speed (after Z3 pool is warm!)
     let _warm = compile_to_arm64_fast(&m, &out_bin).expect("warm fast compile");
@@ -251,7 +251,7 @@ fn main() -> u64 {
     // Signed negative i64 binary check as well
     let neg_src = "module neg_fast\nfn main() -> i64 {\n  let a: i64 = -42;\n  let b: i64 = 100;\n  a - b\n}\n";
     let m_neg = parse_module(neg_src).expect("parse neg_fast");
-    let neg_bin = std::env::temp_dir().join("axiom_v11_fast_arm64_neg");
+    let neg_bin = temp_path("axiom_v11_fast_arm64_neg");
     let neg_res = compile_to_arm64_fast(&m_neg, &neg_bin).expect("compile neg_fast");
     assert_eq!(neg_res.memo_fn_count, 0);
 
@@ -307,7 +307,7 @@ fn v12_mach1000_fast_arm64_f64_syscall_print_inlining_csel_and_fn_cache() {
     }
     assert_eq!(tcnt, 3);
 
-    let err = compile_to_arm64_fast(&m, &std::env::temp_dir().join("axiom_v12_standalone_err"))
+    let err = compile_to_arm64_fast(&m, &temp_path("axiom_v12_standalone_err"))
         .expect_err("standalone fast mode should defer f64 formatting to linked runtime");
     assert!(err.contains("linked ARM64 runtime"), "{err}");
 
@@ -326,7 +326,7 @@ fn v12_mach1000_fast_arm64_f64_syscall_print_inlining_csel_and_fn_cache() {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let out_bin = std::env::temp_dir().join("axiom_v12_mach1000_fast");
+        let out_bin = temp_path("axiom_v12_mach1000_fast");
         let _res = axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &out_bin)
             .expect("v12 fast linked compile");
 
@@ -389,7 +389,7 @@ fn v14_arm64_map_jit_zero_disk_and_struct_payload_enum_match() {
     assert!(jit_compiled.words.len() > 100);
 
     // Direct `--fast` Mach-O binary packaging also supports struct + payload enum/match!
-    let out_bin = std::env::temp_dir().join("axiom_v14_zero_latency_fast");
+    let out_bin = temp_path("axiom_v14_zero_latency_fast");
     let fast_res = compile_to_arm64_fast(&m, &out_bin).expect("fast compile v14");
     assert!(fast_res.fn_cache_hits >= 5);
     let _ = std::fs::remove_file(&out_bin);
@@ -468,7 +468,7 @@ fn main() -> u64
     let m = parse_module(src).expect("parse v15_x64_showcase");
 
     // 1. Cross-platform direct Linux x86_64 ELF64 binary emission (ZERO LLVM/gcc/ld/libc!)
-    let elf_path = std::env::temp_dir().join("axiom_v15_x86_64_test.elf");
+    let elf_path = temp_path("axiom_v15_x86_64_test.elf");
     let built = compile_to_x86_64_fast(&m, &elf_path).expect("compile x86_64 ELF64");
     let elf_bytes = std::fs::read(&built.bin_path).expect("read ELF64");
     assert!(
@@ -742,7 +742,7 @@ fn main() -> u64 {
     let jit = jit_run_native(&m).expect("jit v32_wrap");
     assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
 
-    let out_bin = std::env::temp_dir().join("axiom_v32_wrap_llvm");
+    let out_bin = temp_path("axiom_v32_wrap_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm v32_wrap");
     let out = Command::new(&built.bin_path).output().expect("exec llvm");
     assert!(
@@ -844,7 +844,7 @@ fn main() -> u64 {
     let jit = jit_run_native(&m).expect("jit crc");
     assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
 
-    let out_bin = std::env::temp_dir().join("axiom_v32_crc_llvm");
+    let out_bin = temp_path("axiom_v32_crc_llvm");
     let built = compile_to_native(&m, &BTreeSet::new(), &out_bin, false).expect("llvm crc");
     let out = Command::new(&built.bin_path)
         .output()
