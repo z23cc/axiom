@@ -4,6 +4,9 @@
 //! instead moves an affine map out of the loop:
 //!   `sum(a * x + b)` over the kept `x` is `a * sum(x) + b * count`.
 //! The equation is exact modulo 2^64, so it holds for each map that wraps or cannot overflow.
+//!
+//! Loops without a filter can also mask the element, and use values from before the loop.
+//! See [`LaneSum`].
 
 use super::*;
 
@@ -240,9 +243,228 @@ pub(super) fn match_affine_reduction(
     Some(AffineReduction { filter, map })
 }
 
-/// Emits the kernel in front of the scalar loop for four elements, which needs `X17 = limit - 4`
-/// and `iv <= X17`. The kernel leaves `iv` at the first element after its whole rounds and falls
-/// through to that loop. Returns the branch to patch for when fewer than four elements remain.
+/// A loop that adds `f(t)` for each element, where `t` is the element or `element & mask` and `f`
+/// is affine, with coefficients that can be values from before the loop.
+///
+/// The lanes only sum `t`. The scalar instructions of `f` then give the total, because modulo 2^64
+///   `f(t1) + ... + f(tn)` is `f(t1 + ... + tn) + (n - 1) * f(0)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LaneSum {
+    /// The value `t`, which the body computes.
+    pub(super) lane: ValueId,
+    /// A constant or a value from before the loop.
+    pub(super) mask: Option<ValueId>,
+    /// Whether `f(0)` can be other than zero.
+    pub(super) offset: bool,
+}
+
+/// How a value of the body depends on the lane value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Invariant,
+    Affine { offset: bool },
+}
+
+struct LaneMatcher<'a> {
+    body: &'a [SsaInst],
+    val_types: &'a HashMap<ValueId, SsaType>,
+    proven: &'a BTreeSet<ValueId>,
+    elem: ValueId,
+    lane: Option<(ValueId, Option<ValueId>)>,
+    shapes: HashMap<ValueId, Shape>,
+}
+
+impl LaneMatcher<'_> {
+    /// The caller has already refused each body that uses the index or the accumulator in a map.
+    fn is_invariant(&self, v: ValueId) -> bool {
+        let is_int = matches!(self.val_types.get(&v), Some(SsaType::U64 | SsaType::I64));
+        let is_const = |i: &SsaInst| matches!(i.op, SsaOp::ConstInt(_));
+        is_int && self.body.iter().all(|i| i.id != v || is_const(i))
+    }
+
+    /// Only one value can be the lane value: `f` has one variable.
+    fn as_lane(&mut self, v: ValueId, mask: Option<ValueId>) -> Option<Shape> {
+        let lane = *self.lane.get_or_insert((v, mask));
+        (lane == (v, mask)).then_some(Shape::Affine { offset: false })
+    }
+
+    fn shape(&mut self, v: ValueId) -> Option<Shape> {
+        if v == self.elem {
+            return self.as_lane(v, None);
+        }
+        if self.is_invariant(v) {
+            return Some(Shape::Invariant);
+        }
+        // A value can have many uses, so visit it once.
+        if let Some(&known) = self.shapes.get(&v) {
+            return Some(known);
+        }
+        let shape = self.shape_of_inst(v)?;
+        self.shapes.insert(v, shape);
+        Some(shape)
+    }
+
+    fn shape_of_inst(&mut self, v: ValueId) -> Option<Shape> {
+        use Shape::{Affine, Invariant};
+        let body = self.body;
+        let inst = body.iter().find(|i| i.id == v)?;
+        // A checked operation would see the sum of the lanes, which no element has to equal.
+        if !matches!(inst.ty, SsaType::U64 | SsaType::I64) || inst.may_overflow(self.proven) {
+            return None;
+        }
+        let (op, lhs, rhs) = match inst.op {
+            SsaOp::Copy(src) => return self.shape(src),
+            SsaOp::BinOp { op, lhs, rhs } => (op, lhs, rhs),
+            _ => return None,
+        };
+        if op == BinOp::BitAnd {
+            let mask = match (lhs == self.elem, rhs == self.elem) {
+                (true, false) => rhs,
+                (false, true) => lhs,
+                _ => return None,
+            };
+            if !self.is_invariant(mask) {
+                return None;
+            }
+            return self.as_lane(v, Some(mask));
+        }
+        let (l, r) = (self.shape(lhs)?, self.shape(rhs)?);
+        match op {
+            BinOp::Add | BinOp::WrapAdd | BinOp::Sub | BinOp::WrapSub => Some(match (l, r) {
+                (Invariant, Invariant) => Invariant,
+                (Affine { offset: l }, Affine { offset: r }) => Affine { offset: l || r },
+                _ => Affine { offset: true },
+            }),
+            BinOp::Mul | BinOp::WrapMul if l == Invariant => Some(r),
+            // A shift by any count is a product with a power of two.
+            BinOp::Mul | BinOp::WrapMul | BinOp::Shl if r == Invariant => Some(l),
+            _ => None,
+        }
+    }
+}
+
+/// Matches a loop body that adds `f(t)` of each element, and does nothing else.
+pub(super) fn match_lane_sum(
+    ssa: &SsaFn,
+    body: &[SsaInst],
+    vals: &ReductionValues,
+    val_types: &HashMap<ValueId, SsaType>,
+) -> Option<LaneSum> {
+    let mut m = LaneMatcher {
+        body,
+        val_types,
+        proven: &ssa.proven_ops,
+        elem: vals.elem,
+        lane: None,
+        shapes: HashMap::new(),
+    };
+    let Shape::Affine { offset } = m.shape(vals.delta)? else {
+        return None;
+    };
+    let (lane, mask) = m.lane?;
+    // The scalar instructions run again after the lanes, so each one must be a part of `f`.
+    let covered = |i: &SsaInst| {
+        [vals.elem, vals.acc_next, vals.iv_next].contains(&i.id)
+            || m.shapes.contains_key(&i.id)
+            || matches!(i.op, SsaOp::ConstInt(_))
+    };
+    body.iter()
+        .all(covered)
+        .then_some(LaneSum { lane, mask, offset })
+}
+
+/// Starts a kernel in front of the scalar loop for four elements, which needs `X17 = limit - 4`
+/// and `iv <= X17`. Sets `X1` and `X16` to the number of rounds and `X3` to the first element.
+/// Returns the branch that [`end_rounds`] patches for when there are too few rounds.
+pub(super) fn begin_rounds(words: &mut Vec<u32>, regs: &ReductionRegs) -> usize {
+    words.push(enc_sub_reg(16, 17, regs.iv));
+    words.push(enc_add_imm(16, 16, 4));
+    words.push(enc_lsr_imm(16, 16, ROUND.trailing_zeros())); // X16 = rounds
+    words.push(enc_cmp_imm(16, MIN_ROUNDS));
+    let skip_short = words.len();
+    words.push(0); // B.LO .short
+    words.push(enc_mov_reg(1, 16));
+    words.push(enc_ldr_x_uoff(3, regs.vec, 0));
+    words.push(enc_add_reg_lsl(3, 3, regs.iv, 3)); // X3 = &data[iv]
+    skip_short
+}
+
+/// Moves `iv` to the first element after the whole rounds, which the register `rounds` counts, and
+/// falls through to the scalar loop. Returns the branch to patch for when fewer than four elements
+/// remain.
+pub(super) fn end_rounds(
+    words: &mut Vec<u32>,
+    regs: &ReductionRegs,
+    rounds: u32,
+    skip_short: usize,
+) -> usize {
+    words.push(enc_add_reg_lsl(
+        regs.iv,
+        regs.iv,
+        rounds,
+        ROUND.trailing_zeros(),
+    ));
+
+    words.push(enc_cmp_reg(regs.iv, 17));
+    let few_remain = words.len();
+    words.push(0); // B.HI
+
+    let short = words.len();
+    words[skip_short] = enc_b_cond(skip_short, short, COND_CC);
+    few_remain
+}
+
+/// Sets `rd` to the sum of the lanes in the four registers from `first`.
+fn emit_total(words: &mut Vec<u32>, first: u32, rd: u32) {
+    words.push(enc_add_2d(first, first, first + 1));
+    words.push(enc_add_2d(first + 2, first + 2, first + 3));
+    words.push(enc_add_2d(first, first, first + 2));
+    words.push(enc_addp_d(first, first));
+    words.push(enc_fmov_x_from_d(rd, first));
+}
+
+/// After [`begin_rounds`], sets `X0` to the sum of the elements, each with the mask in the register
+/// `mask`. Then `X4` is the number of rounds, because the scalar instructions can use `X16`.
+///
+/// Uses `X0`, `X1`, `X3`, `X4`, `V0..V3`, `V5` and `V24..V27`: the register allocator gives them to
+/// no value.
+pub(super) fn emit_lane_sum(words: &mut Vec<u32>, mask: Option<u32>) {
+    const MASK: u32 = 5;
+    const SUMS: u32 = 24;
+    if let Some(mask) = mask {
+        words.push(enc_dup_2d(MASK, mask));
+    }
+    for reg in 0..4 {
+        words.push(enc_movi_2d_zero(SUMS + reg));
+    }
+
+    let top = words.len();
+    words.push(enc_ldp_q_post32(0, 1, 3));
+    words.push(enc_ldp_q_post32(2, 3, 3));
+    for reg in 0..4 {
+        if mask.is_some() {
+            words.push(enc_and_16b(reg, reg, MASK));
+        }
+        words.push(enc_add_2d(SUMS + reg, SUMS + reg, reg));
+    }
+    words.push(enc_subs_imm(1, 1, 1));
+    let back = words.len();
+    words.push(enc_b_cond(back, top, COND_NE));
+
+    emit_total(words, SUMS, 0);
+    words.push(enc_mov_reg(4, 16));
+}
+
+/// After [`emit_lane_sum`], adds `of_zero` to `acc` for each element but one.
+pub(super) fn emit_offsets(words: &mut Vec<u32>, acc: u32, of_zero: u32) {
+    words.push(enc_lsl_imm(1, 4, ROUND.trailing_zeros()));
+    words.push(enc_sub_imm(1, 1, 1));
+    words.push(enc_mul(1, 1, of_zero));
+    words.push(enc_add_reg(acc, acc, 1));
+}
+
+/// Emits the whole kernel for an affine map with constants. See [`begin_rounds`] for what it needs
+/// and [`end_rounds`] for what it returns.
 ///
 /// Uses `X0..X3`, `X16`, `V0..V5` and `V24..V31`: the register allocator gives them to no value.
 pub(super) fn emit_affine_reduction(
@@ -261,16 +483,7 @@ pub(super) fn emit_affine_reduction(
     // Without a filter, the count is the number of elements.
     let counts = b != 0 && plan.filter.is_some();
 
-    words.push(enc_sub_reg(16, 17, regs.iv));
-    words.push(enc_add_imm(16, 16, 4));
-    words.push(enc_lsr_imm(16, 16, ROUND.trailing_zeros())); // X16 = rounds
-    words.push(enc_cmp_imm(16, MIN_ROUNDS));
-    let skip_short = words.len();
-    words.push(0); // B.LO .short
-    words.push(enc_mov_reg(1, 16));
-    words.push(enc_ldr_x_uoff(3, regs.vec, 0));
-    words.push(enc_add_reg_lsl(3, 3, regs.iv, 3)); // X3 = &data[iv]
-
+    let skip_short = begin_rounds(words, regs);
     if let Some(f) = plan.filter {
         emit_imm64_reg(words, 0, f.with);
         words.push(enc_dup_2d(WITH, 0));
@@ -328,13 +541,6 @@ pub(super) fn emit_affine_reduction(
     let back = words.len();
     words.push(enc_b_cond(back, top, COND_NE));
 
-    let total = |words: &mut Vec<u32>, first: u32, rd: u32| {
-        words.push(enc_add_2d(first, first, first + 1));
-        words.push(enc_add_2d(first + 2, first + 2, first + 3));
-        words.push(enc_add_2d(first, first, first + 2));
-        words.push(enc_addp_d(first, first));
-        words.push(enc_fmov_x_from_d(rd, first));
-    };
     let add_times = |words: &mut Vec<u32>, val: u32, by: u64| {
         if by != 1 {
             emit_imm64_reg(words, 2, by);
@@ -343,13 +549,13 @@ pub(super) fn emit_affine_reduction(
         words.push(enc_add_reg(regs.acc, regs.acc, val));
     };
     if sums {
-        total(words, SUMS, 0);
+        emit_total(words, SUMS, 0);
         add_times(words, 0, a);
     }
     if b != 0 {
         match plan.filter {
             Some(f) => {
-                total(words, COUNTS, 1); // X1 = -passed
+                emit_total(words, COUNTS, 1); // X1 = -passed
                 if f.keeps_passing {
                     words.push(enc_sub_reg(1, 31, 1));
                 } else {
@@ -360,20 +566,7 @@ pub(super) fn emit_affine_reduction(
         }
         add_times(words, 1, b);
     }
-    words.push(enc_add_reg_lsl(
-        regs.iv,
-        regs.iv,
-        16,
-        ROUND.trailing_zeros(),
-    ));
-
-    words.push(enc_cmp_reg(regs.iv, 17));
-    let few_remain = words.len();
-    words.push(0); // B.HI
-
-    let short = words.len();
-    words[skip_short] = enc_b_cond(skip_short, short, COND_CC);
-    few_remain
+    end_rounds(words, regs, 16, skip_short)
 }
 
 #[cfg(test)]

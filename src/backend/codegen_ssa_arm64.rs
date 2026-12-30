@@ -37,7 +37,10 @@ mod regalloc;
 mod unroll;
 
 use enc::*;
-use pipeline::{emit_affine_reduction, match_affine_reduction, ReductionRegs, ReductionValues};
+use pipeline::{
+    begin_rounds, emit_affine_reduction, emit_lane_sum, emit_offsets, end_rounds,
+    match_affine_reduction, match_lane_sum, ReductionRegs, ReductionValues,
+};
 use regalloc::{allocate_arm64_regs, Arm64RegAlloc};
 use unroll::*;
 
@@ -1512,25 +1515,63 @@ fn emit_ssa_fn_arm64_inner(
                         )) = split_red
                         {
                             // An affine pipeline does its whole NEON rounds first.
+                            let body = &ssa.blocks[plan.body_chain[0]].insts;
+                            let vals = ReductionValues {
+                                elem: vget_id,
+                                delta: delta_val,
+                                acc_next,
+                                iv_next,
+                            };
+                            let regs = ReductionRegs {
+                                vec: vec_reg,
+                                iv: iv_reg,
+                                acc: acc_reg,
+                            };
                             let affine = if is_xor {
                                 None
                             } else {
-                                let vals = ReductionValues {
-                                    elem: vget_id,
-                                    delta: delta_val,
-                                    acc_next,
-                                    iv_next,
-                                };
-                                let body = &ssa.blocks[plan.body_chain[0]].insts;
                                 match_affine_reduction(ssa, body, &vals, &const_ints, &val_types)
                             };
+                            let lane_sum = if is_xor || affine.is_some() {
+                                None
+                            } else {
+                                match_lane_sum(ssa, body, &vals, &val_types)
+                            };
                             if let Some(red) = affine {
-                                let regs = ReductionRegs {
-                                    vec: vec_reg,
-                                    iv: iv_reg,
-                                    acc: acc_reg,
-                                };
                                 j_skip3 = Some(emit_affine_reduction(&mut words, &red, &regs));
+                                loops_vectorized += 1;
+                            } else if let Some(sum) = lane_sum {
+                                let skip_short = begin_rounds(&mut words, &regs);
+                                let mask = match sum.mask {
+                                    Some(m) => Some(mat_gpr(&mut words, m, 0)?),
+                                    None => None,
+                                };
+                                emit_lane_sum(&mut words, mask);
+                                // Runs the map with X0 as the lane value.
+                                let mut map_x0 = |words: &mut Vec<u32>| -> Option<u32> {
+                                    for inst in body {
+                                        if inst.id == sum.lane {
+                                            store_gpr(words, *loc_of.get(&inst.id)?, 0);
+                                        } else if ![vget_id, acc_next, iv_next].contains(&inst.id) {
+                                            emit_inst(
+                                                words,
+                                                &mut call_patches,
+                                                &mut ext_call_patches,
+                                                &mut cold_oobs,
+                                                inst,
+                                            )?;
+                                        }
+                                    }
+                                    mat_gpr(words, delta_val, 15)
+                                };
+                                let of_sum = map_x0(&mut words)?;
+                                words.push(enc_add_reg(acc_reg, acc_reg, of_sum));
+                                if sum.offset {
+                                    emit_imm64_reg(&mut words, 0, 0);
+                                    let of_zero = map_x0(&mut words)?;
+                                    emit_offsets(&mut words, acc_reg, of_zero);
+                                }
+                                j_skip3 = Some(end_rounds(&mut words, &regs, 4, skip_short));
                                 loops_vectorized += 1;
                             }
 
