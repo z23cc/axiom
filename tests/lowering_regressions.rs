@@ -1771,8 +1771,8 @@ fn main() -> f64 { conv(M.V { x: 7 }, 3) }"#,
 enum M { V { x: f64 }, None, }
 fn conv(m: M, n: u64) -> f64 { if n > 0 { return conv(m, n - 1); } match m { M.V(s) => s.x * 1.0, M.None => 0.0, } }
 fn main() -> f64 { conv(M.V { x: 7.5 }, 3) }"#,
-                "=> 7.500000",
-                "[Axiom ARM64 Fast] 7.50",
+                "=> 7.5",
+                "[Axiom Native] 7.5",
             ),
         ];
 
@@ -1994,7 +1994,7 @@ fn r3_spawn_for_bounds_diverging_match_types_and_container_provenance() {
             r#"module repro
 fn f(x: u64) -> f64 { let y = match x { 0 => 1.5, _ => match x { 3 => if x > 5 { return 9.5; } else { return 8.5; }, _ => if x > 5 { return 7.5; } else { return 6.5; }, }, }; y }
 fn main() -> f64 { f(0) + f(3) + f(9) }"#,
-            "=> 17.500000",
+            "=> 17.5",
             "[Axiom Native] 17.5",
         ),
         (
@@ -2002,7 +2002,7 @@ fn main() -> f64 { f(0) + f(3) + f(9) }"#,
             r#"module repro
 fn f(x: u64) -> f64 { match x { 0 => 1.5, _ => if x > 5 { return 9.5; } else { return 8.5; }, } }
 fn main() -> f64 { f(0) }"#,
-            "=> 1.500000",
+            "=> 1.5",
             "[Axiom Native] 1.5",
         ),
         (
@@ -2010,7 +2010,7 @@ fn main() -> f64 { f(0) }"#,
             r#"module repro
 fn f(x: u64) -> f64 { let y = match x { 0 => 1.5, _ => if x > 5 { return 9.5; } else { return 8.5; }, }; y + 0.25 }
 fn main() -> f64 { f(0) }"#,
-            "=> 1.750000",
+            "=> 1.75",
             "[Axiom Native] 1.75",
         ),
         (
