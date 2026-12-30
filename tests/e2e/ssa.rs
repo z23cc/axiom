@@ -662,6 +662,19 @@ fn v31_zero_miscompilation_differential_compiler_fuzzer_200_programs() {
 }
 
 #[test]
+fn ownership_fuzz_programs_give_the_same_result_on_every_engine() {
+    let rep = axiom::diff_fuzz::run_suite(axiom::diff_fuzz::Suite::Ownership, 300, 0x0310_0A10);
+    assert!(
+        rep.all_clean(),
+        "ownership fuzz programs found divergences:\n{}",
+        axiom::diff_fuzz::render_diff_fuzz_human(&rep)
+    );
+    assert_eq!(rep.families.len(), axiom::ownership_fuzz::FAMILIES.len());
+    let j = axiom::diff_fuzz::render_diff_fuzz_json(&rep);
+    assert!(j.contains("\"suite\": \"ownership\"") && j.contains("\"loops_and_moves\": 150"));
+}
+
+#[test]
 fn v31_axdbg01_source_line_debug_map_and_full_v31_ironclad_showcase() {
     let showcase = include_str!("../../examples/archive/v31_ironclad_production.ax");
     let rep = acp::analyze_source(showcase).expect("analyze v31 showcase");

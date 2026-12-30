@@ -9,7 +9,51 @@ use crate::egraph::optimize_module;
 use crate::json;
 use crate::parser::parse_module;
 use crate::runtime::{Interpreter, Value};
+use std::collections::BTreeMap;
 use std::time::Instant;
+
+/// A generator of programs. The case index and the seed of a program are only valid for its suite.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Suite {
+    #[default]
+    Stress,
+    Ownership,
+}
+
+impl Suite {
+    pub const NAMES: &'static str = "stress, ownership";
+
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "stress" => Ok(Suite::Stress),
+            "ownership" => Ok(Suite::Ownership),
+            _ => Err(format!("unknown suite '{name}' (one of: {})", Self::NAMES)),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Suite::Stress => "stress",
+            Suite::Ownership => "ownership",
+        }
+    }
+
+    fn family_count(self) -> usize {
+        match self {
+            Suite::Stress => 12,
+            Suite::Ownership => crate::ai::ownership_fuzz::FAMILIES.len(),
+        }
+    }
+
+    fn generate(self, case_idx: usize, seed: u64) -> (&'static str, String) {
+        match self {
+            Suite::Stress => generate_stress_program(case_idx, seed),
+            Suite::Ownership => {
+                crate::ai::ownership_fuzz::generate_ownership_program(case_idx, seed)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DiffDivergence {
@@ -25,10 +69,14 @@ pub struct DiffDivergence {
 impl DiffDivergence {
     // Generation depends on both the case index and seed. Re-run the same
     // prefix, including a possible u64 wraparound in the original campaign.
-    fn replay_command(&self) -> String {
+    fn replay_command(&self, suite: Suite) -> String {
         let base = self.seed.wrapping_sub(self.case_index as u64);
+        let suite = match suite {
+            Suite::Stress => String::new(),
+            _ => format!(" --suite {}", suite.name()),
+        };
         format!(
-            "axiom diff-fuzz --seed 0x{base:016x} --seeds {}",
+            "axiom diff-fuzz{suite} --seed 0x{base:016x} --seeds {}",
             self.case_index + 1
         )
     }
@@ -36,6 +84,9 @@ impl DiffDivergence {
 
 #[derive(Debug, Clone, Default)]
 pub struct DiffFuzzReport {
+    pub suite: Suite,
+    /// The number of programs of each family.
+    pub families: BTreeMap<&'static str, usize>,
     pub programs_tested: usize,
     pub programs_passed: usize,
     pub ssa_direct_arm64_fns: usize,
@@ -54,17 +105,17 @@ impl DiffFuzzReport {
     }
 }
 
-struct Rng(u64);
+pub(super) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(if seed == 0 {
             0x9e37_79b9_7f4a_7c15
         } else {
             seed
         })
     }
-    fn next_u64(&mut self) -> u64 {
+    pub(super) fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -72,7 +123,7 @@ impl Rng {
         self.0 = x;
         x
     }
-    fn range(&mut self, lo: u64, hi_excl: u64) -> u64 {
+    pub(super) fn range(&mut self, lo: u64, hi_excl: u64) -> u64 {
         lo + (self.next_u64() % (hi_excl - lo).max(1))
     }
 }
@@ -603,14 +654,21 @@ fn main() -> u64 {{
 
 /// Run a prefix of the deterministic generator schedule.
 pub fn run_differential_fuzz(count: usize, base_seed: u64) -> DiffFuzzReport {
+    run_suite(Suite::Stress, count, base_seed)
+}
+
+/// Run a prefix of the deterministic generator schedule of `suite`.
+pub fn run_suite(suite: Suite, count: usize, base_seed: u64) -> DiffFuzzReport {
     let t0 = Instant::now();
     let mut report = DiffFuzzReport {
+        suite,
         programs_tested: count,
         ..Default::default()
     };
     for idx in 0..count {
         let seed = base_seed.wrapping_add(idx as u64);
-        let (family, src) = generate_stress_program(idx, seed);
+        let (family, src) = suite.generate(idx, seed);
+        *report.families.entry(family).or_default() += 1;
         match check_case(&mut report, seed, &src) {
             Ok(()) => report.programs_passed += 1,
             Err((stage, expected, actual)) => report.divergences.push(DiffDivergence {
@@ -704,12 +762,17 @@ pub fn render_diff_fuzz_json(rep: &DiffFuzzReport) -> String {
                 json::esc(&d.actual),
                 d.case_index,
                 json::esc(&d.source),
-                json::esc(&d.replay_command())
+                json::esc(&d.replay_command(rep.suite))
             )
         })
         .collect();
+    let families: Vec<String> = (rep.families.iter())
+        .map(|(family, programs)| format!("{}: {programs}", json::esc(family)))
+        .collect();
     format!(
-        "{{\n  \"all_clean\": {},\n  \"programs_tested\": {},\n  \"programs_passed\": {},\n  \"ssa_direct_arm64_fns\": {},\n  \"ssa_direct_x86_fns\": {},\n  \"spilled_arm64_slots\": {},\n  \"spilled_x86_slots\": {},\n  \"unrolled_loops_verified\": {},\n  \"f64_ops_verified\": {},\n  \"elapsed_ms\": {:.2},\n  \"divergences\": {}\n}}",
+        "{{\n  \"suite\": \"{}\",\n  \"families\": {{{}}},\n  \"all_clean\": {},\n  \"programs_tested\": {},\n  \"programs_passed\": {},\n  \"ssa_direct_arm64_fns\": {},\n  \"ssa_direct_x86_fns\": {},\n  \"spilled_arm64_slots\": {},\n  \"spilled_x86_slots\": {},\n  \"unrolled_loops_verified\": {},\n  \"f64_ops_verified\": {},\n  \"elapsed_ms\": {:.2},\n  \"divergences\": {}\n}}",
+        rep.suite.name(),
+        families.join(", "),
         rep.all_clean(),
         rep.programs_tested,
         rep.programs_passed,
@@ -725,7 +788,14 @@ pub fn render_diff_fuzz_json(rep: &DiffFuzzReport) -> String {
 }
 
 pub fn render_diff_fuzz_human(rep: &DiffFuzzReport) -> String {
-    let mut out = String::from("=== Axiom Differential Compiler Fuzzer (12 Families) ===\n");
+    let mut out = format!(
+        "=== Axiom Differential Compiler Fuzzer ({} Families) ===\n  Suite:              {}\n",
+        rep.suite.family_count(),
+        rep.suite.name()
+    );
+    for (family, programs) in &rep.families {
+        out.push_str(&format!("    {family}: {programs}\n"));
+    }
     out.push_str(&format!(
         "  Programs Passed:    {}/{} ({:.2} ms)\n  SSA-Direct Fns:     ARM64={} | x86_64={}\n  Spill Slots Used:   ARM64={} | x86_64={}\n  4× Unrolled Loops:  {}\n  IEEE-754 f64 Ops:   {}\n  Divergences Found:  {}\n",
         rep.programs_passed,
@@ -747,7 +817,7 @@ pub fn render_diff_fuzz_human(rep: &DiffFuzzReport) -> String {
             d.stage,
             d.expected,
             d.actual,
-            d.replay_command()
+            d.replay_command(rep.suite)
         ));
     }
     out
@@ -812,5 +882,13 @@ mod tests {
         assert_eq!(failure["case_index"], 19);
         assert_eq!(failure["replay"], replay);
         assert!(render_diff_fuzz_human(&report).contains(replay));
+
+        let report = DiffFuzzReport {
+            suite: Suite::Ownership,
+            ..report
+        };
+        let replay = "axiom diff-fuzz --suite ownership --seed 0xffffffffffffffed --seeds 20";
+        assert!(render_diff_fuzz_human(&report).contains(replay));
+        assert!(render_diff_fuzz_json(&report).contains(replay));
     }
 }

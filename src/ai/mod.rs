@@ -12,6 +12,7 @@ pub mod lsp;
 pub mod mem_profile;
 pub mod migrate;
 pub mod oracle;
+pub mod ownership_fuzz;
 pub mod patch;
 pub mod ship;
 pub mod studio;

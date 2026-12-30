@@ -85,6 +85,8 @@ The totals `invariant_checks`, `unchecked_seeds` and `step_limit_seeds` cover th
 
 Run `cargo test --test backend_matrix` with Clang and Node.js installed. Each shared case has an expected value and separate tests for the interpreter, native JIT (macOS ARM64 or Linux x86_64), LLVM executable and WebAssembly in V8. For a compiler regression, add the smallest reproducing program and its expected result to [the matrix](../tests/backend_matrix.rs). Use [entry tests](../tests/jit_entry.rs) or [verification tests](../tests/verification_policy.rs) for CLI diagnostics and rejection cases.
 
+`axiom diff-fuzz --seeds 500 --json` generates programs and compares the result of the interpreter, the optimized AST and the host JIT. Both native targets must emit code. `--suite ownership` replaces the default stress families with two others: containers that loops, early exits and channels move, share and iterate, and closures whose captures change later. A failure has the generated `source` and a `replay` command for the same compiler version. The MCP tool `axiom_diff_fuzz` takes the same `suite`.
+
 For a release-to-release comparison, see [compiler and runtime benchmarks](../bench/performance/README.md). The script checks program outputs and records cold and warm JIT times, incremental workspace checks, native build times and peak resident memory in separate columns.
 
 ### Incremental compilation in the daemon

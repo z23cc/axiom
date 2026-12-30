@@ -97,7 +97,8 @@ Bench & Sim
   axiom cluster-sim  <file.ax|dir> [--nodes 3] [--seeds 150]
                      [--drop-pct 15] [--dup-pct 20]
                      [--seed 0x...|sim://cluster:...] [--json]
-  axiom diff-fuzz    [--seeds 200] [--seed 0x03100A10] [--json]"#
+  axiom diff-fuzz    [--suite stress|ownership] [--seeds 200]
+                     [--seed 0x03100A10] [--json]"#
 );
 
 pub(super) fn parse_seed(s: &str) -> u64 {
@@ -237,7 +238,15 @@ pub fn run() {
         let base_seed = flag_val(&args, "--seed")
             .map(|s| parse_seed(&s))
             .unwrap_or(0x0310_0A10);
-        let rep = crate::ai::diff_fuzz::run_differential_fuzz(count, base_seed);
+        let suite = match args.iter().position(|a| a == "--suite") {
+            Some(at) => args.get(at + 1).map_or("", String::as_str),
+            None => "stress",
+        };
+        let suite = crate::ai::diff_fuzz::Suite::parse(suite).unwrap_or_else(|e| {
+            eprintln!("diff-fuzz error: {e}");
+            process::exit(1);
+        });
+        let rep = crate::ai::diff_fuzz::run_suite(suite, count, base_seed);
         if json_flag {
             println!("{}", crate::ai::diff_fuzz::render_diff_fuzz_json(&rep));
         } else {
