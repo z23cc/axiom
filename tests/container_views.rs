@@ -227,6 +227,31 @@ fn get_checks_bounds_after_popping_its_index() {
 }
 
 #[test]
+fn bounded_sums_require_a_current_unaliased_receiver() {
+    verify(
+        r#"module current
+        fn alias(mut v: Vec) -> u64 requires { v.len() <= 1 } ensures |r| { r == 0 } {
+            let mut w = v; w.push(3); let p = v.pop(); v.sum()
+        }
+        fn cleared(mut v: Vec) -> u64 requires { v.len() <= 1 } ensures |r| { r == 0 } {
+            v.clear(); v.sum()
+        }
+        fn write(mut v: Vec) -> u64 requires { v.len() == 1 } ensures |r| { r == 0 } {
+            v.set(0, v.pop()); 0
+        }
+        fn order(mut v: Vec) -> u64 requires { v.len() == 3, v.get(2) == 0, v.get(1) == 5 }
+            ensures |r| { r == 5 } { v.set(v.pop(), v.pop()); v.sum() }
+        "#,
+        &[
+            ("alias", FallbackSim),
+            ("cleared", Proven),
+            ("write", ProofFailed),
+            ("order", Proven),
+        ],
+    );
+}
+
+#[test]
 fn sum_matches_wrapping_runtime_arithmetic() {
     let source = r#"module wrapping
         fn main() -> u64 ensures |r| { r == 0 } {

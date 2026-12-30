@@ -1732,6 +1732,9 @@ impl<'a> SmtBuilder<'a> {
                         }
                     }
                 }
+                // Arguments may mutate this very receiver (e.g. v.push(v.pop())).
+                // Read its current contents only after evaluating them, exactly once.
+                let values = self.eval_method_args(args, state, initial, check_safety)?;
                 if let Some(recv_val @ (SymVal::Vec { .. } | SymVal::Map { .. })) =
                     state.vars.get(receiver).cloned()
                 {
@@ -1741,7 +1744,7 @@ impl<'a> SmtBuilder<'a> {
                         method,
                         args,
                         state,
-                        initial,
+                        values,
                         check_safety,
                     ) {
                         if let Some(next_recv) = updated {
@@ -1749,9 +1752,6 @@ impl<'a> SmtBuilder<'a> {
                         }
                         return Some(ret_val);
                     }
-                }
-                for a in args {
-                    let _ = self.eval_expr(&a.expr, state, initial, check_safety);
                 }
                 let receiver_ty = state.vars.get(receiver).map(SymVal::ty);
                 let effects =
@@ -1782,35 +1782,37 @@ impl<'a> SmtBuilder<'a> {
                 // their bound (including on short-circuited paths).
                 if let Some(name) = view_receiver(receiver, method, args) {
                     if let Some(
-                        recv @ (SymVal::Vec {
+                        SymVal::Vec {
                             elem_ty: TypeExpr::U64,
                             ..
                         }
-                        | SymVal::Map { .. }),
+                        | SymVal::Map { .. },
                     ) = state.vars.get(name)
                     {
+                        let values = self.eval_method_args(args, state, initial, true)?;
                         let (value, _) = self.eval_tracked_container_method(
-                            recv.clone(),
+                            state.vars.get(name)?.clone(),
                             name,
                             method,
                             args,
                             state,
-                            initial,
+                            values,
                             true,
                         )?;
                         return Some(value);
                     }
                 }
                 let recv_val = self.eval_expr(receiver, state, initial, check_safety)?;
+                let values = self.eval_method_args(args, state, initial, check_safety)?;
                 if matches!(recv_val, SymVal::Vec { .. } | SymVal::Map { .. }) {
                     let label = fmt::format_expr(receiver);
                     if let Some((ret_val, updated)) = self.eval_tracked_container_method(
-                        recv_val.clone(),
+                        current_place(state, receiver).unwrap_or(&recv_val).clone(),
                         &label,
                         method,
                         args,
                         state,
-                        initial,
+                        values,
                         check_safety,
                     ) {
                         if let Some(next_recv) = updated {
@@ -1818,9 +1820,6 @@ impl<'a> SmtBuilder<'a> {
                         }
                         return Some(ret_val);
                     }
-                }
-                for a in args {
-                    let _ = self.eval_expr(&a.expr, state, initial, check_safety);
                 }
                 let receiver_ty = recv_val.ty();
                 let mut root_expr = receiver.as_ref();
@@ -2220,6 +2219,18 @@ impl<'a> SmtBuilder<'a> {
         SymVal::Int(val, val_ty.clone())
     }
 
+    fn eval_method_args(
+        &mut self,
+        args: &[CallArg],
+        state: &mut SymState,
+        initial: &SymState,
+        check_safety: bool,
+    ) -> Option<Vec<SymVal>> {
+        args.iter()
+            .map(|arg| self.eval_expr(&arg.expr, state, initial, check_safety))
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_tracked_container_method(
         &mut self,
@@ -2228,9 +2239,10 @@ impl<'a> SmtBuilder<'a> {
         method: &str,
         args: &[CallArg],
         state: &mut SymState,
-        initial: &SymState,
+        values: Vec<SymVal>,
         check_safety: bool,
     ) -> Option<(SymVal, Option<SymVal>)> {
+        let mut values = values.into_iter();
         match recv {
             SymVal::Vec {
                 arr,
@@ -2239,10 +2251,16 @@ impl<'a> SmtBuilder<'a> {
                 elem_ty,
             } => match method {
                 "len" if args.is_empty() => Some((SymVal::Int(len, TypeExpr::U64), None)),
-                "reserve" if args.len() == 1 => {
-                    let _ = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
-                    Some((SymVal::Unit, None))
-                }
+                "reserve" if args.len() == 1 => Some((SymVal::Unit, None)),
+                "clear" if args.is_empty() => Some((
+                    SymVal::Unit,
+                    Some(SymVal::Vec {
+                        arr,
+                        len: "0".into(),
+                        ty_name,
+                        elem_ty,
+                    }),
+                )),
                 "bytes" if args.is_empty() => {
                     let b = match ty_name.as_str() {
                         "Vec<u8>" => len,
@@ -2252,7 +2270,7 @@ impl<'a> SmtBuilder<'a> {
                     Some((SymVal::Int(b, TypeExpr::U64), None))
                 }
                 "push" if args.len() == 1 => {
-                    let v = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let v = values.next()?;
                     let new_len = self.symbols.short("Int", format!("(+ {len} 1)"));
                     let new_arr = if elem_ty == TypeExpr::U64 {
                         let v_smt = self.conform(v, &TypeExpr::U64).smt_expr()?;
@@ -2277,7 +2295,7 @@ impl<'a> SmtBuilder<'a> {
                     ))
                 }
                 "get" | "get_unchecked" if args.len() == 1 => {
-                    let iv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let iv = values.next()?;
                     let ismt = iv.smt_expr()?;
                     let res = self.eval_vec_index(
                         label,
@@ -2293,9 +2311,9 @@ impl<'a> SmtBuilder<'a> {
                     Some((res, None))
                 }
                 "set" | "set_unchecked" if args.len() == 2 => {
-                    let iv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let iv = values.next()?;
                     let ismt = iv.smt_expr()?;
-                    let vv = self.eval_expr(&args[1].expr, state, initial, check_safety)?;
+                    let vv = values.next()?;
                     if check_safety {
                         self.emit_vec_bounds_obligation(label, &len, &args[0].expr, &ismt, state);
                     }
@@ -2396,27 +2414,24 @@ impl<'a> SmtBuilder<'a> {
                 val_ty,
             } => match method {
                 "len" if args.is_empty() => Some((SymVal::Int(len, TypeExpr::U64), None)),
-                "reserve" if args.len() == 1 => {
-                    let _ = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
-                    Some((SymVal::Unit, None))
-                }
+                "reserve" if args.len() == 1 => Some((SymVal::Unit, None)),
                 "has" if args.len() == 1 => {
-                    let kv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let kv = values.next()?;
                     let ksmt = kv.smt_expr()?;
                     let present = format!("(select {has} {ksmt})");
                     self.assume_has_implies_nonempty(&present, &len, state);
                     Some((SymVal::Bool(present), None))
                 }
                 "get" if args.len() == 1 => {
-                    let kv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let kv = values.next()?;
                     let ksmt = kv.smt_expr()?;
                     let res = self.eval_map_get(&vals, &has, &ksmt, &val_ty, state);
                     Some((res, None))
                 }
                 "set" if args.len() == 2 => {
-                    let kv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let kv = values.next()?;
                     let ksmt = kv.smt_expr()?;
-                    let vv = self.eval_expr(&args[1].expr, state, initial, check_safety)?;
+                    let vv = values.next()?;
                     let vsmt = self.conform(vv, &val_ty).smt_expr()?;
                     let was_present = format!("(select {has} {ksmt})");
                     self.assume_has_implies_nonempty(&was_present, &len, state);
@@ -2441,7 +2456,7 @@ impl<'a> SmtBuilder<'a> {
                     ))
                 }
                 "remove" if args.len() == 1 => {
-                    let kv = self.eval_expr(&args[0].expr, state, initial, check_safety)?;
+                    let kv = values.next()?;
                     let ksmt = kv.smt_expr()?;
                     let was_present = format!("(select {has} {ksmt})");
                     self.assume_has_implies_nonempty(&was_present, &len, state);
@@ -2465,14 +2480,22 @@ impl<'a> SmtBuilder<'a> {
                         }),
                     ))
                 }
-                "reserve" if args.len() == 1 => {
-                    let _ = self.eval_expr(&args[0].expr, state, initial, check_safety);
-                    Some((SymVal::Unit, None))
-                }
                 _ => None,
             },
             _ => None,
         }
+    }
+}
+
+// Re-read only a variable or a chain of fields, never a computed receiver.
+fn current_place<'a>(state: &'a SymState, place: &Expr) -> Option<&'a SymVal> {
+    match place {
+        Expr::Var(name, _) => state.vars.get(name),
+        Expr::FieldAccess { expr, field, .. } => match current_place(state, expr)? {
+            SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields) => fields.get(field),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

@@ -10,6 +10,25 @@ fn arm_has_statements(arm: &Block) -> bool {
 }
 
 impl<'a> SmtBuilder<'a> {
+    fn eval_binding(
+        &mut self,
+        expr: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<SymVal> {
+        let value = self.eval_expr(expr, state, initial, true)?;
+        // Copying an SMT array into another binding loses shared mutations.
+        if matches!(value, SymVal::Vec { .. } | SymVal::Map { .. })
+            && matches!(expr, Expr::Var(..) | Expr::FieldAccess { .. })
+        {
+            self.unsupported_reason = Some(
+                "shared container bindings require alias tracking; falling back to Tier 2 simulation".into(),
+            );
+            return None;
+        }
+        Some(value)
+    }
+
     /// Follows every path from `state` to the end of `stmts` and `tail`. `None` means that a
     /// path could not be translated, and `unsupported_reason` says why: a proof over the other
     /// paths would claim too much.
@@ -126,7 +145,7 @@ impl<'a> SmtBuilder<'a> {
                     }
                     return Some(());
                 }
-                let mut v = self.eval_expr(value, &mut cur, initial, true)?;
+                let mut v = self.eval_binding(value, &mut cur, initial)?;
                 if let Some(ty) = ty {
                     v = self.conform(v, ty);
                 }
@@ -162,7 +181,7 @@ impl<'a> SmtBuilder<'a> {
             Stmt::Assign {
                 target, op, value, ..
             } => {
-                let rhs_val = self.eval_expr(value, &mut cur, initial, true)?;
+                let rhs_val = self.eval_binding(value, &mut cur, initial)?;
                 match target {
                     LValue::Var(vname, _) => {
                         let old = cur.vars.get(vname);

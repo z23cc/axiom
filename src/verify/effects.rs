@@ -128,7 +128,10 @@ impl EffectScan<'_> {
         let known = owner.and_then(|o| self.methods.get(&(o.to_string(), method.to_string())));
         if known.is_none()
             && !receiver.is_empty()
-            && matches!(method, "push" | "pop" | "set" | "set_unchecked" | "remove")
+            && matches!(
+                method,
+                "push" | "pop" | "set" | "set_unchecked" | "remove" | "clear" | "sort" | "reverse"
+            )
         {
             out.vars.insert(receiver.to_string());
         }
