@@ -93,7 +93,7 @@ impl Tables {
                 if !seen.insert(&f.name) {
                     continue;
                 }
-                let (body, workers) = lowering.lower_full_native(f, false, &mut counter)?;
+                let (body, workers) = lowering.lower_full_native(f, &mut counter)?;
                 for inst in std::iter::once(body)
                     .chain(workers)
                     .flat_map(|body| body.blocks)

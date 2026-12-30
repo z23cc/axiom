@@ -8,7 +8,6 @@ mod support;
 use axiom::codegen_arm64::compile_to_arm64_jit_words;
 use axiom::codegen_x86_64::{compile_to_x86_64_jit_bytes, compile_to_x86_64_obj_bytes};
 use axiom::parser::parse_module;
-use std::collections::BTreeSet;
 
 const SOURCE: &str = r#"module map_batch
 fn update(mut dst: Vec, a: Vec, b: Vec, n: u64) -> u64 {
@@ -45,7 +44,7 @@ fn native_modes_keep_their_own_simd_eligibility() {
     );
     // The x86 object emitter uses scalar Vec code, even though selection
     // recognized a VecMap2 candidate with runtime support.
-    let (_, calls, _, _, simd) = compile_to_x86_64_obj_bytes(&m, &BTreeSet::new()).unwrap();
+    let (_, calls, _, _, simd) = compile_to_x86_64_obj_bytes(&m).unwrap();
     assert_eq!(simd, 0);
     assert!(!calls
         .iter()

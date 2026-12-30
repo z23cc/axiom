@@ -32,7 +32,6 @@ struct VarSlot {
 
 struct FullLowerCtx<'m, 'c> {
     module: &'m SsaLowering<'m>,
-    proven_fn: bool,
     par_counter: &'c mut usize,
     extra_workers: Vec<SsaFn>,
     blocks: Vec<BasicBlock>,
@@ -51,31 +50,28 @@ struct FullLowerCtx<'m, 'c> {
 pub(super) fn lower_fn_to_full_ssa(
     f: &FnDef,
     module: &SsaLowering,
-    proven_fn: bool,
     par_counter: &mut usize,
 ) -> Result<(SsaFn, Vec<SsaFn>), String> {
-    lower_full(f, module, proven_fn, par_counter, false)
+    lower_full(f, module, par_counter, false)
 }
 
 impl SsaLowering<'_> {
     pub(crate) fn lower_full_native(
         &self,
         f: &FnDef,
-        proven_fn: bool,
         par_counter: &mut usize,
     ) -> Result<(SsaFn, Vec<SsaFn>), String> {
-        lower_full(f, self, proven_fn, par_counter, true)
+        lower_full(f, self, par_counter, true)
     }
 }
 
 fn lower_full(
     f: &FnDef,
     module: &SsaLowering,
-    proven_fn: bool,
     par_counter: &mut usize,
     native: bool,
 ) -> Result<(SsaFn, Vec<SsaFn>), String> {
-    let mut ctx = FullLowerCtx::new(module, proven_fn, par_counter, f.ret_ty.clone());
+    let mut ctx = FullLowerCtx::new(module, par_counter, f.ret_ty.clone());
     let entry = ctx.new_block("entry");
     ctx.cur_bb = entry;
 
@@ -147,9 +143,6 @@ fn lower_full(
     };
     ssa.rebuild_cfg_edges();
     ssa.compute_dominators();
-    if proven_fn {
-        ssa.apply_smt_proof_facts();
-    }
     optimize_full_ssa(&mut ssa, &module.structs, !f.memo);
     for w in &mut extra {
         w.rebuild_cfg_edges();
@@ -167,15 +160,9 @@ fn unwrap_ty(mut ty: &TypeExpr) -> TypeExpr {
 }
 
 impl<'m, 'c> FullLowerCtx<'m, 'c> {
-    fn new(
-        module: &'m SsaLowering<'m>,
-        proven_fn: bool,
-        par_counter: &'c mut usize,
-        ret_ty: TypeExpr,
-    ) -> Self {
+    fn new(module: &'m SsaLowering<'m>, par_counter: &'c mut usize, ret_ty: TypeExpr) -> Self {
         Self {
             module,
-            proven_fn,
             par_counter,
             extra_workers: Vec::new(),
             blocks: Vec::new(),

@@ -5,6 +5,7 @@
 //! parallel Phi copies, JIT C-ABI calls, inline AxVec, and SSE2 128-bit SIMD loops.
 
 use super::*;
+use std::collections::BTreeSet;
 
 mod inst;
 mod layout;

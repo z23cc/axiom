@@ -1246,7 +1246,7 @@ fn main() -> u64 { compute(10, 20) }
                 _ => None,
             })
             .unwrap();
-        let (ssa, _) = lowering.lower_full(f, false, &mut 0).unwrap();
+        let (ssa, _) = lowering.lower_full(f, &mut 0).unwrap();
         // Immutable params & `let` locals should have their single-store allocas promoted away!
         let remaining_allocas = ssa
             .blocks
@@ -1417,7 +1417,7 @@ fn main() -> u64 {
                 _ => None,
             })
             .unwrap();
-        let (ssa, _) = lowering.lower_full(f, false, &mut 0).unwrap();
+        let (ssa, _) = lowering.lower_full(f, &mut 0).unwrap();
         let phi_count: usize = ssa.blocks.iter().map(|b| b.phis.len()).sum();
         assert!(
             phi_count >= 3,
@@ -1558,7 +1558,7 @@ fn main() -> u64 {
                 _ => None,
             })
             .unwrap();
-        let (sssa, _) = slow.lower_full(sf, false, &mut 0).unwrap();
+        let (sssa, _) = slow.lower_full(sf, &mut 0).unwrap();
         assert!(
             sssa.stats.bounds_elided >= 1,
             "expected Full-SSA bounds elision on `v.get(i)`, stats={:?}\n{}",
@@ -1659,7 +1659,7 @@ fn main() -> u64 {
                 _ => None,
             })
             .unwrap();
-        let (ssa_sroa, _) = lowering.lower_full(f_sroa, false, &mut 0).unwrap();
+        let (ssa_sroa, _) = lowering.lower_full(f_sroa, &mut 0).unwrap();
         let remaining_allocas = ssa_sroa
             .blocks
             .iter()
@@ -1703,7 +1703,7 @@ fn main() -> u64 {
                 _ => None,
             })
             .unwrap();
-        let (ssa_tco, _) = lowering.lower_full(f_tco, false, &mut 0).unwrap();
+        let (ssa_tco, _) = lowering.lower_full(f_tco, &mut 0).unwrap();
         let remaining_self_calls = ssa_tco
             .blocks
             .iter()

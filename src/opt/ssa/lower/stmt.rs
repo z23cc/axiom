@@ -81,7 +81,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                 AssignOp::Assign => unreachable!(),
                             };
                             let rhs_c = self.coerce(rhs, &slot.ty, *span);
-                            let res = self.emit_ty(
+                            self.emit_ty(
                                 slot.ty.clone(),
                                 SsaOp::BinOp {
                                     op: bop,
@@ -89,11 +89,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                     rhs: rhs_c,
                                 },
                                 *span,
-                            );
-                            if self.proven_fn {
-                                self.proven_ops.insert(res);
-                            }
-                            res
+                            )
                         };
                         self.emit_store(slot.ptr, new_val, *span);
                         if *op == AssignOp::Assign
@@ -146,7 +142,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                 AssignOp::Assign => unreachable!(),
                             };
                             let rhs_c = self.coerce(rhs, &fty, *span);
-                            let res = self.emit_ty(
+                            self.emit_ty(
                                 fty.clone(),
                                 SsaOp::BinOp {
                                     op: bop,
@@ -154,11 +150,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                     rhs: rhs_c,
                                 },
                                 *span,
-                            );
-                            if self.proven_fn {
-                                self.proven_ops.insert(res);
-                            }
-                            res
+                            )
                         };
                         self.emit_store(fptr, new_val, *span);
                     }
@@ -192,7 +184,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                 AssignOp::Assign => unreachable!(),
                             };
                             let rhs_c = self.coerce(rhs, &fty, *span);
-                            let res = self.emit_ty(
+                            self.emit_ty(
                                 fty.clone(),
                                 SsaOp::BinOp {
                                     op: bop,
@@ -200,11 +192,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                                     rhs: rhs_c,
                                 },
                                 *span,
-                            );
-                            if self.proven_fn {
-                                self.proven_ops.insert(res);
-                            }
-                            res
+                            )
                         };
                         self.emit_ty(
                             TypeExpr::Unit,
@@ -966,7 +954,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
     fn spawn_sub_ctx(&mut self, ret_ty: TypeExpr) -> FullLowerCtx<'m, '_> {
         FullLowerCtx {
             module: self.module,
-            proven_fn: self.proven_fn,
             par_counter: self.par_counter,
             extra_workers: Vec::new(),
             blocks: Vec::new(),

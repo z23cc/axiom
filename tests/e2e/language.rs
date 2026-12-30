@@ -1475,10 +1475,8 @@ fn main() -> u64 {
         proven.insert(fname.to_string());
     }
 
-    // 2. LLVM IR emits MVS `noalias` on `mut`/`take`, `@llvm.assume` from proven `requires`,
-    //    and elides Vec bounds checks in all proven functions!
-    let (ir, _elided, _guarded, _tables, opt_stats, _metal) =
-        axiom::codegen_llvm::emit_llvm_ir_full(&m, &proven).expect("emit llvm ir b1");
+    // 2. LLVM IR emits MVS `noalias` on `mut`/`take` and keeps the bounds checks of proven functions.
+    let (ir, ..) = axiom::codegen_llvm::emit_llvm_ir_full(&m, &proven).expect("emit llvm ir b1");
     assert!(
         ir.contains("ptr noalias nonnull align 8 %arg_dst"),
         "expected MVS `noalias nonnull align 8` on `mut dst`, IR:\n{}",
@@ -1489,18 +1487,6 @@ fn main() -> u64 {
         "expected MVS `noalias` on `take v`, IR:\n{}",
         ir
     );
-    assert!(
-        ir.contains("call void @llvm.assume(i1"),
-        "expected `@llvm.assume(i1` from proven requires, IR:\n{}",
-        ir
-    );
-    assert!(
-        opt_stats.ssa_bounds_elided >= 3,
-        "expected >= 3 Z3-proven bounds checks elided, got {}",
-        opt_stats.ssa_bounds_elided
-    );
-
-    // Inspect each proven function body to verify zero OOB panics!
     for fname in ["sum_u64_proven", "copy_f64_proven", "consume_owned"] {
         let sig = format!("@axiom_fn_{fname}(");
         let start = ir.find(&sig).expect("proven fn in IR");
@@ -1508,12 +1494,8 @@ fn main() -> u64 {
         let end = rest.find("\n}\n").unwrap_or(rest.len());
         let fn_ir = &rest[..end];
         assert!(
-            !fn_ir.contains("@__axiom_panic_oob"),
-            "proven fn {fname} still had OOB panic:\n{fn_ir}"
-        );
-        assert!(
-            !fn_ir.contains("@axiom_vec_get(") && !fn_ir.contains("@axiom_vec_set("),
-            "proven fn {fname} still had checked vec call:\n{fn_ir}"
+            fn_ir.contains("@__axiom_panic_oob"),
+            "proven fn {fname} lost its bounds check:\n{fn_ir}"
         );
     }
 
@@ -1531,16 +1513,15 @@ fn main() -> u64 {
         expected
     );
 
-    // 4. ARM64 JIT with proofs
+    // 4. ARM64 JIT
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let jit = axiom::codegen_arm64::jit_run_arm64_with_proofs(&m, &proven).expect("jit b1");
+        let jit = axiom::codegen_arm64::jit_run_arm64(&m).expect("jit b1");
         assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
     }
 
-    // 5. x86_64 JIT codegen with proofs
-    let _x64 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&m, &proven)
-        .expect("x86_64 jit b1");
+    // 5. x86_64 JIT codegen
+    let _x64 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit b1");
 
     // 6. LLVM Native execution
     let out_bin = std::env::temp_dir().join("axiom_wave7_b1_llvm");
@@ -2071,8 +2052,7 @@ fn bad_i32(x: i32) -> i32 { x + 1 }
     }
 
     // 3. LLVM IR inlines packed `i8` and `float` loads/stores for proven Vec<u8> & Vec<f32>!
-    let (ir, _elided, _guarded, _tables, opt_stats, _metal) =
-        axiom::codegen_llvm::emit_llvm_ir_full(&m, &proven).expect("llvm ir b4");
+    let (ir, ..) = axiom::codegen_llvm::emit_llvm_ir_full(&m, &proven).expect("llvm ir b4");
     assert!(
         ir.contains("getelementptr inbounds i8,") && ir.contains("load i8,"),
         "expected inline packed i8 GEP/load for proven Vec<u8>"
@@ -2082,11 +2062,6 @@ fn bad_i32(x: i32) -> i32 { x + 1 }
             && ir.contains("load float,")
             && ir.contains("fptrunc double "),
         "expected inline packed float GEP/load/fptrunc for proven Vec<f32>"
-    );
-    assert!(
-        opt_stats.ssa_bounds_elided >= 3,
-        "expected >= 3 Z3-proven bounds elisions on Vec<u8>/Vec<f32>, got {}",
-        opt_stats.ssa_bounds_elided
     );
 
     // Expected: bsum(220) + popped_u8(44) + s8(4950) + pix_sum(210) + 10000 + 20000 + 40000 + 100000
@@ -2103,16 +2078,15 @@ fn bad_i32(x: i32) -> i32 { x + 1 }
         expected
     );
 
-    // 5. ARM64 Native JIT (with proofs, 0 leaks!)
+    // 5. ARM64 Native JIT (0 leaks!)
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let jit = axiom::codegen_arm64::jit_run_arm64_with_proofs(&m, &proven).expect("jit b4");
+        let jit = axiom::codegen_arm64::jit_run_arm64(&m).expect("jit b4");
         assert_eq!(jit.value, axiom::codegen_arm64::JitValue::U64(expected));
     }
 
-    // 6. x86_64 Native JIT codegen (with proofs!)
-    let _x64 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&m, &proven)
-        .expect("x86_64 jit b4");
+    // 6. x86_64 Native JIT codegen
+    let _x64 = axiom::codegen_x86_64::compile_to_x86_64_jit_bytes(&m).expect("x86_64 jit b4");
 
     // 7. LLVM Native executable (0 leaks!)
     let out_bin = std::env::temp_dir().join("axiom_wave7_b4_llvm");
@@ -2676,17 +2650,15 @@ fn main() -> u64 {
     // 3. ARM64 & x86_64 JIT compilation & execution (validates inline 8-instruction fast-path Vec.push!)
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let jit = axiom::backend::codegen_arm64::jit_run_arm64_with_proofs(&m, &proven)
-            .expect("ARM64 JIT wave9 failed");
+        let jit = axiom::backend::codegen_arm64::jit_run_arm64(&m).expect("ARM64 JIT wave9 failed");
         assert_eq!(
             jit.value,
             axiom::codegen_arm64::JitValue::U64(expected),
             "ARM64 JIT wave9 mismatch (or leak!)"
         );
     }
-    let x86_art =
-        axiom::backend::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&m, &proven)
-            .expect("x86_64 JIT codegen wave9 failed");
+    let x86_art = axiom::backend::codegen_x86_64::compile_to_x86_64_jit_bytes(&m)
+        .expect("x86_64 JIT codegen wave9 failed");
     assert!(!x86_art.bytes.is_empty());
 
     // 4. Strict IEEE-754 bit-exact `VecAxpyReduce` (NEON/SSE2 4-wide lane compute + exact left-to-right acc)
@@ -2725,9 +2697,8 @@ fn main() -> f64 { run_exact() }
     assert!(interp_f64.is_finite());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let empty = std::collections::BTreeSet::new();
-        let ajit = axiom::backend::codegen_arm64::jit_run_arm64_with_proofs(&am, &empty)
-            .expect("ARM64 JIT axpy failed");
+        let ajit =
+            axiom::backend::codegen_arm64::jit_run_arm64(&am).expect("ARM64 JIT axpy failed");
         assert!(
             ajit.simd_loops_vectorized >= 1,
             "expected strict IEEE-754 VecAxpyReduce SIMD loop to fire, got simd_loops_vectorized={}",
@@ -2742,10 +2713,8 @@ fn main() -> f64 { run_exact() }
             "VecAxpyReduce MUST be 100% IEEE-754 bit-exact! jit={jit_f64} interp={interp_f64}"
         );
     }
-    let empty_set = std::collections::BTreeSet::new();
-    let ax86 =
-        axiom::backend::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&am, &empty_set)
-            .expect("x86_64 JIT axpy failed");
+    let ax86 = axiom::backend::codegen_x86_64::compile_to_x86_64_jit_bytes(&am)
+        .expect("x86_64 JIT axpy failed");
     assert!(
         ax86.simd_loops_vectorized >= 1,
         "expected x86_64 SSE2 VecAxpyReduce SIMD loop to fire, got {}",
@@ -2924,8 +2893,8 @@ fn main() -> u64 {
     // 3. ARM64 JIT + Direct Fast Mach-O `.o` Linked AOT Binary (Pillar 2 + 3 + 4!)
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let jit = axiom::backend::codegen_arm64::jit_run_arm64_with_proofs(&m, &empty)
-            .expect("ARM64 JIT wave10 failed");
+        let jit =
+            axiom::backend::codegen_arm64::jit_run_arm64(&m).expect("ARM64 JIT wave10 failed");
         assert_eq!(
             jit.value,
             axiom::codegen_arm64::JitValue::U64(expected),
@@ -2934,9 +2903,8 @@ fn main() -> u64 {
 
         let fast_bin =
             std::env::temp_dir().join(format!("axiom_wave10_fast_obj_{}", std::process::id()));
-        let fast_res =
-            axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &empty, &fast_bin)
-                .expect("ARM64 fast linked Mach-O `.o` build failed");
+        let fast_res = axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &fast_bin)
+            .expect("ARM64 fast linked Mach-O `.o` build failed");
         assert!(fast_res.macho_bytes > 0);
         let fout = Command::new(&fast_res.bin_path)
             .output()
@@ -2956,9 +2924,8 @@ fn main() -> u64 {
     }
 
     // 4. x86_64 JIT codegen + ELF64 relocatable `.o` writer check
-    let x86_art =
-        axiom::backend::codegen_x86_64::compile_to_x86_64_jit_bytes_with_proofs(&m, &empty)
-            .expect("x86_64 JIT wave10 failed");
+    let x86_art = axiom::backend::codegen_x86_64::compile_to_x86_64_jit_bytes(&m)
+        .expect("x86_64 JIT wave10 failed");
     assert!(!x86_art.bytes.is_empty());
     let elf_obj = axiom::backend::native_obj::emit_x86_64_elf_object(
         &[0xe8, 0, 0, 0, 0, 0xc3],
@@ -3146,8 +3113,8 @@ fn main() -> u64 {
     // 3. ARM64 JIT + Direct `/usr/bin/ld` Mach-O `.o` Linked AOT Binary (macOS ARM64 only!)
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let jit = axiom::backend::codegen_arm64::jit_run_arm64_with_proofs(&m, &empty)
-            .expect("ARM64 JIT wave11 failed");
+        let jit =
+            axiom::backend::codegen_arm64::jit_run_arm64(&m).expect("ARM64 JIT wave11 failed");
         assert_eq!(
             jit.value,
             axiom::codegen_arm64::JitValue::U64(expected),
@@ -3156,9 +3123,8 @@ fn main() -> u64 {
 
         let fast_bin =
             std::env::temp_dir().join(format!("axiom_wave11_fast_ld_{}", std::process::id()));
-        let fast_res =
-            axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &empty, &fast_bin)
-                .expect("ARM64 direct ld Mach-O `.o` build failed");
+        let fast_res = axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &fast_bin)
+            .expect("ARM64 direct ld Mach-O `.o` build failed");
         let fout = Command::new(&fast_res.bin_path)
             .output()
             .expect("run fast ld wave11");
@@ -3178,7 +3144,7 @@ fn main() -> u64 {
 
     // 4. Pillar 2: x86_64 Direct ELF64 `.o` object emission for full-runtime module
     let (x64_obj, x64_exts, _, _, _) =
-        axiom::backend::codegen_x86_64::compile_to_x86_64_obj_bytes(&m, &empty)
+        axiom::backend::codegen_x86_64::compile_to_x86_64_obj_bytes(&m)
             .expect("x86_64 ELF64 `.o` wave11 failed");
     assert_eq!(&x64_obj[0..4], b"\x7fELF");
     assert_eq!(u16::from_le_bytes([x64_obj[16], x64_obj[17]]), 1); // ET_REL
@@ -3412,9 +3378,8 @@ fn main() -> u64 {
     let iv = interp.call_fn("main", &mut []).expect("interp wave12_full");
     assert_eq!(iv, Value::U64(expected));
 
-    // Verify LLVM IR uses inline StrBuf/Str helpers + Effect purity attr on `sum_pure`
-    let mut proven = BTreeSet::new();
-    proven.insert("sum_pure".to_string());
+    // Verify LLVM IR uses inline StrBuf/Str helpers
+    let proven = BTreeSet::from(["sum_pure".to_string()]);
     let (ir, _, _, _) =
         axiom::backend::codegen_llvm::emit_llvm_ir(&m, &proven).expect("emit llvm wave12_full");
     assert!(
@@ -3424,10 +3389,8 @@ fn main() -> u64 {
             && ir.contains("@__ax_str_find_byte_inline"),
         "expected inline StrBuf/Str LLVM helpers in wave12_full IR"
     );
-    assert!(
-        ir.contains("define i64 @axiom_fn_sum_pure(") && ir.contains("memory(argmem: read)"),
-        "expected Effect+MVS-proven `memory(argmem: read)` on `sum_pure`"
-    );
+    // Elements live in the buffer the handle points to, which `argmem` does not cover.
+    assert!(!ir.contains("memory(argmem"));
 
     // Native LLVM -O3 execution
     let llvm_bin = std::env::temp_dir().join(format!("axiom_wave12_llvm_{}", std::process::id()));
@@ -3455,9 +3418,8 @@ fn main() -> u64 {
 
         let fast_bin =
             std::env::temp_dir().join(format!("axiom_wave12_fast_{}", std::process::id()));
-        let fast_res =
-            axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &proven, &fast_bin)
-                .expect("ARM64 --fast wave12_full failed");
+        let fast_res = axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&m, &fast_bin)
+            .expect("ARM64 --fast wave12_full failed");
         assert!(
             fast_res.ssa_direct_fns >= 1,
             "expected `--fast` `obj_mode` to engage SSA-Direct register allocation, got {}",
@@ -3642,8 +3604,7 @@ fn main() -> u64 {
     assert!(out.status.success());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let jr = axiom::codegen_arm64::jit_run_arm64_with_proofs(&fm_mod, &BTreeSet::new())
-            .expect("jit fast_math");
+        let jr = axiom::codegen_arm64::jit_run_arm64(&fm_mod).expect("jit fast_math");
         assert_eq!(jr.value, axiom::codegen_arm64::JitValue::U64(128));
     }
 
@@ -3692,16 +3653,13 @@ fn main() -> u64 {
     assert_eq!(e_interp.call_fn("main", &mut []).unwrap(), Value::U64(471));
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let ejr = axiom::codegen_arm64::jit_run_arm64_with_proofs(&em, &BTreeSet::new())
-            .expect("jit ergo");
+        let ejr = axiom::codegen_arm64::jit_run_arm64(&em).expect("jit ergo");
         assert_eq!(ejr.value, axiom::codegen_arm64::JitValue::U64(471));
         // Both outputs must run independently.
         let f1 = tmp.join("ergo_fast_1");
         let f2 = tmp.join("ergo_fast_2");
-        let b1 = axiom::codegen_arm64::compile_to_arm64_fast_linked(&em, &BTreeSet::new(), &f1)
-            .expect("fast ergo 1");
-        let b2 = axiom::codegen_arm64::compile_to_arm64_fast_linked(&em, &BTreeSet::new(), &f2)
-            .expect("fast ergo 2");
+        let b1 = axiom::codegen_arm64::compile_to_arm64_fast_linked(&em, &f1).expect("fast ergo 1");
+        let b2 = axiom::codegen_arm64::compile_to_arm64_fast_linked(&em, &f2).expect("fast ergo 2");
         let o1 = std::process::Command::new(&b1.bin_path).output().unwrap();
         let o2 = std::process::Command::new(&b2.bin_path).output().unwrap();
         assert!(o1.status.success() && o2.status.success());
@@ -4959,8 +4917,7 @@ fn main() -> u64 {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let jit =
-            axiom::backend::codegen_arm64::jit_run_arm64_with_proofs(&lang_mod, &BTreeSet::new())
-                .expect("ARM64 JIT wave17_lang");
+            axiom::backend::codegen_arm64::jit_run_arm64(&lang_mod).expect("ARM64 JIT wave17_lang");
         assert_eq!(
             jit.value,
             axiom::codegen_arm64::JitValue::U64(expected),
@@ -4968,12 +4925,9 @@ fn main() -> u64 {
         );
 
         let fast_bin = tmp.join("wave17_fast");
-        let fast_res = axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(
-            &lang_mod,
-            &BTreeSet::new(),
-            &fast_bin,
-        )
-        .expect("ARM64 --fast wave17_lang");
+        let fast_res =
+            axiom::backend::codegen_arm64::compile_to_arm64_fast_linked(&lang_mod, &fast_bin)
+                .expect("ARM64 --fast wave17_lang");
         let fout = Command::new(&fast_res.bin_path)
             .output()
             .expect("run fast wave17_lang");

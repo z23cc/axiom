@@ -14,6 +14,7 @@ use crate::opt::ssa::{
     detect_ssa_simd_loops, BasicBlock, BlockId, SsaFn, SsaInst, SsaOp, SsaSimdKind, SsaSimdLoop,
     SsaType, Terminator, ValueId, VecSimdOp,
 };
+use std::collections::BTreeSet;
 
 mod inst;
 mod layout;

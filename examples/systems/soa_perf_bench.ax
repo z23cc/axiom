@@ -6,8 +6,7 @@ table Ledger {
     fee_bps: u64,
 }
 
-// Z3 proves `cur + delta <= u64::MAX`, so the LLVM backend emits `add nuw i64`
-// with ZERO runtime overflow branches!
+// Z3 proves `cur + delta <= u64::MAX`.
 fn safe_credit(cur: u64, delta: u64) -> u64
     requires {
         cur <= 1_000_000_000_000,

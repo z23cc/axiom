@@ -112,7 +112,6 @@ pub fn emit_llvm_ir_with_debug(
         lbl_counter: 0,
         elided_checks: 0,
         guarded_checks: 0,
-        current_fn_proven: false,
         current_fn_fast_math: false,
         ssa_opt_stats: OptStats::default(),
         debug_info: debug_source.is_some(),
@@ -187,7 +186,7 @@ pub fn emit_llvm_ir_with_debug(
     let mut header = String::new();
     header.push_str(&format!("; Axiom Native LLVM IR — module `{}`\n", m.name));
     header.push_str(&format!(
-        "; Proof-Guided Optimization: {} overflow checks ELIDED (nuw/nsw), {} runtime-guarded\n",
+        "; Range analysis: {} overflow checks elided (nuw/nsw), {} runtime-guarded\n",
         cg.elided_checks, cg.guarded_checks
     ));
     header.push_str(&format!(
@@ -215,7 +214,6 @@ pub fn emit_llvm_ir_with_debug(
     );
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     header.push('\n');
-    header.push_str("declare void @llvm.assume(i1)\n");
     header.push_str("declare i64 @llvm.fptoui.sat.i64.f64(double)\n");
     header.push_str("declare i64 @llvm.fptosi.sat.i64.f64(double)\n");
     header.push_str("declare ptr @realloc(ptr, i64)\n");
@@ -976,7 +974,6 @@ struct LlvmCodegen<'a> {
     lbl_counter: usize,
     elided_checks: usize,
     guarded_checks: usize,
-    current_fn_proven: bool,
     current_fn_fast_math: bool,
     ssa_opt_stats: OptStats,
     debug_info: bool,
@@ -1208,7 +1205,6 @@ impl LlvmCodegen<'_> {
         lowering: &crate::ssa::SsaLowering<'_>,
         ir: &mut String,
     ) -> Result<(), String> {
-        self.current_fn_proven = self.proven_fns.contains(&f.name);
         self.current_fn_fast_math = f.fast_math;
 
         let ret_ty = self.llvm_ty(&f.ret_ty);
@@ -1233,11 +1229,11 @@ impl LlvmCodegen<'_> {
             && f.params[0].mode == ParamMode::Read
             && matches!(f.params[0].ty, TypeExpr::U64 | TypeExpr::I64)
             && matches!(f.ret_ty, TypeExpr::U64 | TypeExpr::I64);
-        if self.current_fn_proven {
-            ir.push_str(&format!(
-                "; [✓ Z3 PROVEN] `{}`: overflow checks elided via `nuw` or `nsw`\n",
-                f.name
-            ));
+        // A proof covers the obligations of the verified source, not every checked operation
+        // that lowering, inlining and guards put into the function. So it must not decide
+        // which checks are emitted.
+        if self.proven_fns.contains(&f.name) {
+            ir.push_str(&format!("; [✓ Z3 PROVEN] `{}`\n", f.name));
         }
         if is_memo_u64 {
             // Zero-lock direct-mapped L1-hot memoization cache for pure `@memo` functions!
@@ -1270,34 +1266,16 @@ impl LlvmCodegen<'_> {
                 n = f.name
             ));
         }
-        let inline_attr = if !self.debug_info
-            && self.current_fn_proven
-            && f.body.stmts.len() <= 8
-            && !is_memo_u64
-        {
-            " alwaysinline"
-        } else {
-            ""
-        };
         let fn_sym = if is_memo_u64 {
             format!("axiom_fn_{}__memo_impl", f.name)
         } else {
             format!("axiom_fn_{}", f.name)
         };
-        // Emit Z3-proven entry `@llvm.assume(i1 ...)` facts from `requires { ... }` so LLVM's
-        // LoopVectorize, IndVarSimplify, and GVN exploit mathematically proven bounds & ranges!
-        let assume_prefix = if self.current_fn_proven && !f.requires.is_empty() {
-            self.emit_proven_requires_assumes(f)
-        } else {
-            String::new()
-        };
 
         // Emit 100% of functions directly from Middle-End SSA IR (ZERO AST fallback!):
         // 1. Promoted scalar/vector fast path (`; SSA direct`).
         // 2. Complete full-SSA lowering (`; SSA full`) covering all aggregates, tables, mut params, etc.
-        let (fn_body, purity_attr) = if let Some(mut ssa) =
-            lowering.promoted_optimized_with_proof(f, self.current_fn_proven)
-        {
+        let direct_body = lowering.promoted_optimized(f).and_then(|mut ssa| {
             let branches = ssa.stats.branches_pruned;
             ssa.if_convert_diamonds_strict();
             if ssa.stats.branches_pruned != branches {
@@ -1312,10 +1290,9 @@ impl LlvmCodegen<'_> {
                 self.elided_checks,
                 self.guarded_checks,
             );
-            if let Some(body) = self.emit_ssa_body(f, &ssa) {
+            let body = self.emit_ssa_body(f, &ssa);
+            if body.is_some() {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa);
-                let pattr = self.effect_purity_llvm_attrs(f, &ssa, is_memo_u64);
-                (body, pattr)
             } else {
                 (
                     self.tmp_counter,
@@ -1323,8 +1300,14 @@ impl LlvmCodegen<'_> {
                     self.elided_checks,
                     self.guarded_checks,
                 ) = saved;
+            }
+            body
+        });
+        let fn_body = match direct_body {
+            Some(body) => body,
+            None => {
                 let (mut full_ssa, mut workers) =
-                    lowering.lower_full_native(f, self.current_fn_proven, &mut self.par_counter)?;
+                    lowering.lower_full_native(f, &mut self.par_counter)?;
                 full_ssa.hoist_affine_maps();
                 workers
                     .iter_mut()
@@ -1334,25 +1317,8 @@ impl LlvmCodegen<'_> {
                     let wir = self.emit_worker_ssa_fn(w)?;
                     self.extra_fn_ir.push_str(&wir);
                 }
-                let pattr = self.effect_purity_llvm_attrs(f, &full_ssa, is_memo_u64);
-                let body = self.emit_full_ssa_body(f, &full_ssa)?;
-                (body, pattr)
+                self.emit_full_ssa_body(f, &full_ssa)?
             }
-        } else {
-            let (mut full_ssa, mut workers) =
-                lowering.lower_full_native(f, self.current_fn_proven, &mut self.par_counter)?;
-            full_ssa.hoist_affine_maps();
-            workers
-                .iter_mut()
-                .for_each(crate::ssa::SsaFn::hoist_affine_maps);
-            self.ssa_opt_stats.record_ssa_fn_stats(&full_ssa);
-            for w in &workers {
-                let wir = self.emit_worker_ssa_fn(w)?;
-                self.extra_fn_ir.push_str(&wir);
-            }
-            let pattr = self.effect_purity_llvm_attrs(f, &full_ssa, is_memo_u64);
-            let body = self.emit_full_ssa_body(f, &full_ssa)?;
-            (body, pattr)
         };
 
         let dbg_loc = if self.debug_info {
@@ -1367,225 +1333,30 @@ impl LlvmCodegen<'_> {
                 llvm_escape_dbg_str(&f.name)
             ));
             ir.push_str(&format!(
-                "define {} @{}({}){}{} !dbg !{} {{\nentry:\n",
+                "define {} @{}({}) !dbg !{} {{\nentry:\n",
                 ret_ty,
                 fn_sym,
                 param_sigs.join(", "),
-                inline_attr,
-                purity_attr,
                 sp_id
             ));
             Some(loc_id)
         } else {
             ir.push_str(&format!(
-                "define {} @{}({}){}{} {{\nentry:\n",
+                "define {} @{}({}) {{\nentry:\n",
                 ret_ty,
                 fn_sym,
-                param_sigs.join(", "),
-                inline_attr,
-                purity_attr
+                param_sigs.join(", ")
             ));
             None
         };
 
         if let Some(loc_id) = dbg_loc {
-            attach_dbg_locations(&assume_prefix, loc_id, ir);
             attach_dbg_locations(&fn_body, loc_id, ir);
         } else {
-            ir.push_str(&assume_prefix);
             ir.push_str(&fn_body);
         }
         ir.push_str("}\n");
         Ok(())
-    }
-
-    /// Derive sound LLVM memory/purity attributes directly from Axiom's Effect + MVS + Z3 proof
-    /// system and verified lowered SSA ops.
-    fn effect_purity_llvm_attrs(
-        &self,
-        f: &FnDef,
-        ssa: &crate::ssa::SsaFn,
-        is_memo_u64: bool,
-    ) -> &'static str {
-        if f.name == "main"
-            || is_memo_u64
-            || !self.current_fn_proven
-            || !f.uses.is_empty()
-            || !f.fails.is_empty()
-            || f.params.iter().any(|p| p.mode != ParamMode::Read)
-        {
-            return "";
-        }
-        let mut reads_mem = false;
-        let mut local_allocas = BTreeSet::new();
-        for bb in &ssa.blocks {
-            for inst in &bb.insts {
-                if matches!(inst.op, crate::ssa::SsaOp::Alloca(_)) {
-                    local_allocas.insert(inst.id);
-                }
-            }
-        }
-        for bb in &ssa.blocks {
-            for inst in &bb.insts {
-                match &inst.op {
-                    crate::ssa::SsaOp::Param(_, _)
-                    | crate::ssa::SsaOp::ConstInt(_)
-                    | crate::ssa::SsaOp::ConstFloat(_)
-                    | crate::ssa::SsaOp::ConstBool(_)
-                    | crate::ssa::SsaOp::ConstStr(_)
-                    | crate::ssa::SsaOp::ConstUnit
-                    | crate::ssa::SsaOp::BinOp { .. }
-                    | crate::ssa::SsaOp::UnaryOp { .. }
-                    | crate::ssa::SsaOp::Copy(_)
-                    | crate::ssa::SsaOp::Select { .. }
-                    | crate::ssa::SsaOp::Crc32Byte { .. }
-                    | crate::ssa::SsaOp::Alloca(_)
-                    | crate::ssa::SsaOp::StructInit { .. }
-                    | crate::ssa::SsaOp::FieldGet { .. }
-                    | crate::ssa::SsaOp::VariantInit { .. }
-                    | crate::ssa::SsaOp::VariantTag { .. } => {}
-                    crate::ssa::SsaOp::Load { ptr, .. } => {
-                        if !local_allocas.contains(ptr) {
-                            reads_mem = true;
-                        }
-                    }
-                    crate::ssa::SsaOp::Store { ptr, .. } => {
-                        if !local_allocas.contains(ptr) {
-                            return "";
-                        }
-                    }
-                    crate::ssa::SsaOp::VecGet { unchecked, .. } => {
-                        if !*unchecked {
-                            return "";
-                        }
-                        reads_mem = true;
-                    }
-                    crate::ssa::SsaOp::VecLen { .. } => {
-                        reads_mem = true;
-                    }
-                    _ => return "",
-                }
-            }
-        }
-        if reads_mem {
-            " memory(argmem: read) nofree nounwind"
-        } else {
-            " memory(none) nofree nounwind"
-        }
-    }
-
-    /// Lower pure scalar/container-length preconditions from `requires { ... }` into LLVM
-    /// `call void @llvm.assume(i1 ...)` at function entry when the function is Z3-proven.
-    fn emit_proven_requires_assumes(&mut self, f: &FnDef) -> String {
-        let mut ir = String::new();
-        let params: BTreeMap<&str, &Param> =
-            f.params.iter().map(|p| (p.name.as_str(), p)).collect();
-        for req in &f.requires {
-            if let Some((reg, TypeExpr::Bool)) = self.emit_assume_expr(req, &params, &mut ir) {
-                ir.push_str(&format!("  call void @llvm.assume(i1 {reg})\n"));
-            }
-        }
-        ir
-    }
-
-    fn emit_assume_expr(
-        &mut self,
-        e: &Expr,
-        params: &BTreeMap<&str, &Param>,
-        ir: &mut String,
-    ) -> Option<(String, TypeExpr)> {
-        match e {
-            Expr::IntLit(n, _) => Some((
-                n.to_string(),
-                if *n < 0 { TypeExpr::I64 } else { TypeExpr::U64 },
-            )),
-            Expr::BoolLit(b, _) => Some((b.to_string(), TypeExpr::Bool)),
-            Expr::Var(name, _) => {
-                let p = *params.get(name.as_str())?;
-                let ty = match &p.ty {
-                    TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner.as_ref().clone(),
-                    other => other.clone(),
-                };
-                if !matches!(ty, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Bool) {
-                    return None;
-                }
-                if p.mode == ParamMode::Mut {
-                    let v = self.tmp();
-                    ir.push_str(&format!(
-                        "  {v} = load {}, ptr %arg_{}\n",
-                        self.llvm_ty(&ty),
-                        p.name
-                    ));
-                    Some((v, ty))
-                } else {
-                    Some((format!("%arg_{}", p.name), ty))
-                }
-            }
-            Expr::MethodCall {
-                receiver,
-                method,
-                args,
-                ..
-            } if method == "len" && args.is_empty() => {
-                let p = *params.get(receiver.as_str())?;
-                let is_vec = matches!(
-                    &p.ty,
-                    TypeExpr::Named(n)
-                        if matches!(
-                            n.as_str(),
-                            "Vec" | "Vec<i64>" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>"
-                        )
-                );
-                if !is_vec {
-                    return None;
-                }
-                let h = if p.mode == ParamMode::Mut {
-                    let h = self.tmp();
-                    ir.push_str(&format!("  {h} = load ptr, ptr %arg_{}\n", p.name));
-                    h
-                } else {
-                    format!("%arg_{}", p.name)
-                };
-                let len = self.emit_inline_vec_len(&h, ir);
-                Some((len, TypeExpr::U64))
-            }
-            Expr::Binary { op, lhs, rhs, .. } => {
-                let (lr, lt) = self.emit_assume_expr(lhs, params, ir)?;
-                let (rr, rt) = self.emit_assume_expr(rhs, params, ir)?;
-                match op {
-                    BinOp::And | BinOp::Or if lt == TypeExpr::Bool && rt == TypeExpr::Bool => {
-                        let out = self.tmp();
-                        let instr = if *op == BinOp::And { "and" } else { "or" };
-                        ir.push_str(&format!("  {out} = {instr} i1 {lr}, {rr}\n"));
-                        Some((out, TypeExpr::Bool))
-                    }
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                        if matches!(lt, TypeExpr::U64 | TypeExpr::I64)
-                            && matches!(rt, TypeExpr::U64 | TypeExpr::I64) =>
-                    {
-                        let signed = lt == TypeExpr::I64 || rt == TypeExpr::I64;
-                        let pred = match (op, signed) {
-                            (BinOp::Eq, _) => "eq",
-                            (BinOp::Ne, _) => "ne",
-                            (BinOp::Lt, true) => "slt",
-                            (BinOp::Lt, false) => "ult",
-                            (BinOp::Le, true) => "sle",
-                            (BinOp::Le, false) => "ule",
-                            (BinOp::Gt, true) => "sgt",
-                            (BinOp::Gt, false) => "ugt",
-                            (BinOp::Ge, true) => "sge",
-                            (BinOp::Ge, false) => "uge",
-                            _ => return None,
-                        };
-                        let out = self.tmp();
-                        ir.push_str(&format!("  {out} = icmp {pred} i64 {lr}, {rr}\n"));
-                        Some((out, TypeExpr::Bool))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
     }
 
     fn box_ty_to_i64(&mut self, reg: &str, ty: &TypeExpr, ir: &mut String) -> String {
@@ -1690,12 +1461,14 @@ mod tests {
     use crate::parser::parse_module;
 
     #[test]
-    fn only_proven_arithmetic_gets_nowrap_flags() {
+    fn a_proof_never_removes_a_runtime_check() {
         let module = parse_module(
             "module guards
          fn signed(x: i64, y: i64) -> i64 { x + y }
          fn unsigned(x: u64, y: u64) -> u64 { x - y }
-         fn wrapping(x: i64, y: i64) -> i64 { x *% y }",
+         fn wrapping(x: i64, y: i64) -> i64 { x *% y }
+         fn quotient(x: i64, d: i64) -> i64 requires { d != 0 } { x / d }
+         fn item(v: Vec<u64>, i: u64) -> u64 requires { i < v.len() } { v[i] }",
         )
         .unwrap();
         let (ir, elided, guarded, _) = emit_llvm_ir(&module, &BTreeSet::new()).unwrap();
@@ -1703,39 +1476,40 @@ mod tests {
         for op in ["sadd", "usub"] {
             assert!(ir.contains(&format!("call {{ i64, i1 }} @llvm.{op}.with.overflow.i64")));
         }
-        assert!(ir.contains("call void @axiom_integer_fault(i32 1)"));
-        assert!(ir.contains("call void @axiom_integer_fault(i32 2)"));
-
-        let proven = BTreeSet::from(["signed".into(), "unsigned".into(), "wrapping".into()]);
-        let (ir, elided, guarded, _) = emit_llvm_ir(&module, &proven).unwrap();
-        assert_eq!((elided, guarded), (2, 0));
-        assert!(ir.contains("add nsw i64 %arg_x, %arg_y"));
-        assert!(ir.contains("sub nuw i64 %arg_x, %arg_y"));
+        for fault in 1..=3 {
+            assert!(ir.contains(&format!("call void @axiom_integer_fault(i32 {fault})")));
+        }
         assert!(ir.contains("mul i64 %arg_x, %arg_y"));
-        assert!(!ir.contains("call void @axiom_integer_fault"));
+
+        let proven = ["signed", "unsigned", "wrapping", "quotient", "item"];
+        let proven = proven.iter().map(|f| f.to_string()).collect();
+        let (with_proofs, ..) = emit_llvm_ir(&module, &proven).unwrap();
+        assert_ne!(ir, with_proofs, "the proof is still noted in a comment");
+        let code = |ir: &str| -> Vec<String> {
+            let lines = ir.lines().filter(|l| !l.starts_with(';'));
+            lines.map(String::from).collect()
+        };
+        assert_eq!(code(&ir), code(&with_proofs));
     }
 
     #[test]
-    fn a_nonzero_divisor_proof_still_preserves_signed_minimum() {
+    fn signed_division_replaces_the_divisor_of_the_minimum() {
         let module = parse_module(
             "module quotients
-         fn quotient(x: i64, d: i64) -> i64 requires { d != 0 } { x / d }
-         fn remainder(x: i64, d: i64) -> i64 requires { d != 0 } { x % d }",
+         fn quotient(x: i64, d: i64) -> i64 { x / d }
+         fn remainder(x: i64, d: i64) -> i64 { x % d }",
         )
         .unwrap();
-        let proven = BTreeSet::from(["quotient".into(), "remainder".into()]);
-        for set in [BTreeSet::new(), proven] {
-            let (ir, ..) = emit_llvm_ir(&module, &set).unwrap();
-            let guards = ir.matches("call void @axiom_integer_fault(i32 3)").count();
-            assert_eq!(guards, if set.is_empty() { 2 } else { 0 });
-            for op in ["sdiv", "srem"] {
-                let line = ir
-                    .lines()
-                    .find(|l| l.contains(&format!(" = {op} i64 ")))
-                    .unwrap();
-                let divisor = line.split_once(", ").unwrap().1;
-                assert!(ir.contains(&format!("{divisor} = select i1 ")));
-            }
+        let (ir, ..) = emit_llvm_ir(&module, &BTreeSet::new()).unwrap();
+        let guards = ir.matches("call void @axiom_integer_fault(i32 3)").count();
+        assert_eq!(guards, 2);
+        for op in ["sdiv", "srem"] {
+            let line = ir
+                .lines()
+                .find(|l| l.contains(&format!(" = {op} i64 ")))
+                .unwrap();
+            let divisor = line.split_once(", ").unwrap().1;
+            assert!(ir.contains(&format!("{divisor} = select i1 ")));
         }
     }
 

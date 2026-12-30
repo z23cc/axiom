@@ -160,7 +160,7 @@ fn deposit_safe(mut acc: Account, amount: u64) -> u64
     ));
 
     // ------------------------------------------------------------------
-    // BENCH 4: Native LLVM 23 -O3 SoA Columnar Codegen + Proof-Guided `nuw` Elision
+    // BENCH 4: Native LLVM 23 -O3 SoA Columnar Codegen
     // ------------------------------------------------------------------
     let soa_src = r#"module soa_bench
 table Ledger {
@@ -236,9 +236,9 @@ fn main() -> u64
     let speedup = interp_ns_per_row / native_ns_per_row.max(0.01);
     let _ = std::fs::remove_file(&build.bin_path);
 
-    out.push_str("[Bench 4] Native LLVM 23 (-O3) True SoA Table + Proof-Guided `nuw` Elision\n");
+    out.push_str("[Bench 4] Native LLVM 23 (-O3) True SoA Table\n");
     out.push_str(&format!(
-        "  Build time: {} ms | SoA Tables: {:?} | Overflow checks ELIDED by Z3 proof: {}\n",
+        "  Build time: {} ms | SoA Tables: {:?} | Overflow checks elided by range analysis: {}\n",
         build.compile_ms, build.soa_tables, build.elided_overflow_checks
     ));
     out.push_str(&format!(

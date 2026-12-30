@@ -2,8 +2,8 @@
 //! (`axiom compare --arena` / `run_cross_language_arena`).
 //!
 //! Compiles and runs identical checksum-verified workloads on this exact machine across:
-//!   - **Axiom JIT** (`jit_run_arm64_with_proofs`: sub-ms codegen + NEON SIMD + PGO-SMT)
-//!   - **Axiom LLVM** (`compile_to_native`: Z3-proven `noalias` + `@llvm.assume` + SoA + `-O3`)
+//!   - **Axiom JIT** (`jit_run_arm64`: sub-ms codegen + NEON SIMD)
+//!   - **Axiom LLVM** (`compile_to_native`: `noalias` + SoA + `-O3`)
 //!   - **C** (`clang -O3`, when available)
 //!   - **Rust** (`rustc -O`, when available)
 //!   - **Go** (`go build`, when available)
@@ -314,10 +314,10 @@ print(f"ARENA {{res}} {{us}}")
         safety_py: "Dynamic + GC",
     };
 
-    // 2. Z3-Proven Bounds-Free Vec Accumulation
+    // 2. Z3-Proven Vec Accumulation
     let w2 = WorkloadSpec {
         id: "proven_vec_sum",
-        title: "Z3-Proven Bounds-Free Vec Sum (PGO-SMT)",
+        title: "Z3-Proven Vec Sum",
         axiom_kernel: format!(
             r#"module arena_proven_sum
 fn sum_proven(v: Vec, n: u64) -> u64
@@ -426,7 +426,7 @@ us = (time.perf_counter_ns() - t0) // 1000
 print(f"ARENA {{total}} {{us}}")
 "#
         ),
-        safety_axiom: "Z3 Proven 0-OOB + @llvm.assume",
+        safety_axiom: "Z3 proof + runtime bounds check",
         safety_c: "Unchecked raw ptr (UB risk)",
         safety_rust: "Runtime bounds check",
         safety_go: "Runtime bounds check + GC",
@@ -1147,7 +1147,7 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
         let ax_tok = est_tokens(&axiom_src);
         let mut entries = Vec::new();
 
-        // 1. Axiom LLVM Native (PGO-SMT + noalias + @llvm.assume + SoA + -O3)
+        // 1. Axiom LLVM Native (noalias + SoA + -O3)
         let ax_bin = tmp.0.join(format!("{}_axiom_llvm", spec.id));
         let built = compile_to_native(&m, &proven, &ax_bin, false)?;
         let out = Command::new(&built.bin_path)
@@ -1183,14 +1183,12 @@ pub fn run_cross_language_arena(cfg: ArenaConfig) -> Result<ArenaReport, String>
         // The JIT times the entry itself. Only the native executable needs a clock and stdout.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            use crate::backend::codegen_arm64::{jit_run_arm64_with_proofs, JitValue};
+            use crate::backend::codegen_arm64::{jit_run_arm64, JitValue};
             let jit_src = format!("{}fn main() -> u64 {{ bench() }}", spec.axiom_kernel);
             let jm = parse_module(&jit_src)
                 .map_err(|e| format!("arena JIT parse `{}` failed: {}", spec.id, e.message))?;
-            let mut kernel_proofs = proven.clone();
-            kernel_proofs.remove("main");
-            let jit = jit_run_arm64_with_proofs(&jm, &kernel_proofs)
-                .map_err(|e| format!("arena JIT `{}` failed: {e}", spec.id))?;
+            let jit =
+                jit_run_arm64(&jm).map_err(|e| format!("arena JIT `{}` failed: {e}", spec.id))?;
             let JitValue::U64(ck) = jit.value else {
                 return Err(format!("arena JIT `{}` did not return u64", spec.id));
             };

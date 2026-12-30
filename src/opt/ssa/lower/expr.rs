@@ -438,11 +438,10 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     },
                     *span,
                 );
-                let no_ovf = self.proven_fn
-                    || matches!(op, BinOp::Add)
-                        && self.expr_is_strictly_lt_u64_max(lhs)
-                        && matches!(rhs.as_ref(), Expr::IntLit(1, _));
-                if no_ovf {
+                if matches!(op, BinOp::Add)
+                    && self.expr_is_strictly_lt_u64_max(lhs)
+                    && matches!(rhs.as_ref(), Expr::IntLit(1, _))
+                {
                     self.proven_ops.insert(id);
                 }
                 Ok(id)

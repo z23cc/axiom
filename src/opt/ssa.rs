@@ -922,18 +922,7 @@ impl<'a> SsaLowering<'a> {
     /// `promoted` plus the unified SSA middle-end optimization pipeline (SCCP, GVN, LICM,
     /// SSA bounds elision, DCE) without target-specific if-conversion or CRC32 lowering.
     pub(crate) fn promoted_optimized(&self, f: &FnDef) -> Option<SsaFn> {
-        self.promoted_optimized_with_proof(f, false)
-    }
-
-    pub(crate) fn promoted_optimized_with_proof(
-        &self,
-        f: &FnDef,
-        proven_fn: bool,
-    ) -> Option<SsaFn> {
         let mut ssa_fn = self.promoted(f)?;
-        if proven_fn {
-            ssa_fn.apply_smt_proof_facts();
-        }
         if !f.memo {
             ssa_fn.eliminate_self_tail_calls();
         }
@@ -943,14 +932,7 @@ impl<'a> SsaLowering<'a> {
 
     /// `promoted` plus the optimization pipeline both native emitters expect.
     pub(crate) fn for_codegen(&self, f: &FnDef) -> Option<SsaFn> {
-        self.for_codegen_with_proof(f, false)
-    }
-
-    pub(crate) fn for_codegen_with_proof(&self, f: &FnDef, proven_fn: bool) -> Option<SsaFn> {
         let mut ssa_fn = self.promoted(f)?;
-        if proven_fn {
-            ssa_fn.apply_smt_proof_facts();
-        }
         if !f.memo {
             ssa_fn.eliminate_self_tail_calls();
         }
@@ -971,10 +953,9 @@ impl<'a> SsaLowering<'a> {
     pub(crate) fn lower_full(
         &self,
         f: &FnDef,
-        proven_fn: bool,
         par_counter: &mut usize,
     ) -> Result<(SsaFn, Vec<SsaFn>), String> {
-        lower::lower_fn_to_full_ssa(f, self, proven_fn, par_counter)
+        lower::lower_fn_to_full_ssa(f, self, par_counter)
     }
 }
 

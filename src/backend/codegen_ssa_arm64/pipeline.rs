@@ -475,8 +475,8 @@ mod tests {
         };
         let lowering = SsaLowering::new(&module);
         for (path, ssa) in [
-            ("direct", lowering.for_codegen_with_proof(f, false).unwrap()),
-            ("full", lowering.lower_full(f, false, &mut 0).unwrap().0),
+            ("direct", lowering.for_codegen(f).unwrap()),
+            ("full", lowering.lower_full(f, &mut 0).unwrap().0),
         ] {
             let code = emit_ssa_fn_arm64_obj(&ssa).unwrap();
             // CMTST, CMEQ, CMHI or CMHS .2D, ignoring the three register fields.
@@ -574,9 +574,9 @@ mod tests {
         // Only full SSA lowers the mixed u64 element and i64 operand in the signed shift.
         let mut paths = Vec::new();
         if expected != SignedShift {
-            paths.push(("direct", lowering.for_codegen_with_proof(f, false).unwrap()));
+            paths.push(("direct", lowering.for_codegen(f).unwrap()));
         }
-        paths.push(("full", lowering.lower_full(f, false, &mut 0).unwrap().0));
+        paths.push(("full", lowering.lower_full(f, &mut 0).unwrap().0));
         for (path, ssa) in paths {
             let code = emit_ssa_fn_arm64_obj(&ssa).unwrap();
             assert_eq!(

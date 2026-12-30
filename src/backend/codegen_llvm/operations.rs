@@ -381,6 +381,30 @@ impl LlvmCodegen<'_> {
         ));
     }
 
+    /// `report` is the runtime call of the same access. It names the index and the length and
+    /// ends the program, so only an access out of bounds makes a call, and LLVM can drop a
+    /// check that an earlier one implies.
+    pub(super) fn emit_packed_bounds_check(
+        &mut self,
+        h: &str,
+        idx: &str,
+        report: &str,
+        ir: &mut String,
+    ) {
+        let len = self.emit_inline_vec_len(h, ir);
+        let ok = self.tmp();
+        let l_ok = self.lbl("packed_ok");
+        let l_oob = self.lbl("packed_oob");
+        ir.push_str(&format!(
+            "  {ok} = icmp ult i64 {idx}, {len}\n\
+             \x20 br i1 {ok}, label %{l_ok}, label %{l_oob}\n\n\
+             {l_oob}:\n\
+             \x20 call {report}\n\
+             \x20 unreachable\n\n\
+             {l_ok}:\n"
+        ));
+    }
+
     pub(super) fn emit_inline_vec_set_len(&mut self, h: &str, new_len: &str, ir: &mut String) {
         let len_p = self.tmp();
         ir.push_str(&format!(

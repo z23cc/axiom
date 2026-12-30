@@ -21,7 +21,7 @@ use crate::opt::ssa::{
     SsaSimdLoop, SsaType, Terminator, ValueId, VecSimdOp,
 };
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -145,7 +145,6 @@ struct X86Emitter {
     par_counter: usize,
     reg_cache: crate::backend::layout::FullSsaRegCache,
     ssa_opt_stats: OptStats,
-    proven_fns: BTreeSet<String>,
 }
 
 impl X86Emitter {
@@ -184,7 +183,6 @@ impl X86Emitter {
             par_counter: 0,
             reg_cache: crate::backend::layout::FullSsaRegCache::new(&[3, 12, 13, 14, 15]),
             ssa_opt_stats: OptStats::default(),
-            proven_fns: BTreeSet::new(),
         })
     }
 
@@ -483,7 +481,6 @@ impl X86Emitter {
             par_counter: 0,
             reg_cache: crate::backend::layout::FullSsaRegCache::new(&[3, 12, 13, 14, 15]),
             ssa_opt_stats: OptStats::default(),
-            proven_fns: BTreeSet::new(),
         }
     }
 
@@ -573,10 +570,7 @@ impl X86Emitter {
         let mut slots: Vec<Slot<'_>> = Vec::with_capacity(eligible.len());
         let mut misses: Vec<(&FnDef, &Digest, usize)> = Vec::new();
         for (f, key) in eligible {
-            if f.memo
-                || self.proven_fns.contains(&f.name)
-                || crate::backend::layout::fn_uses_outlined_workers(f)
-            {
+            if f.memo || crate::backend::layout::fn_uses_outlined_workers(f) {
                 slots.push(Slot::Serial(f, key));
                 continue;
             }
@@ -730,8 +724,7 @@ impl X86Emitter {
         let off = self.code.len();
         self.fn_offsets.insert(f.name.clone(), off);
 
-        let is_proven = self.proven_fns.contains(&f.name);
-        if !f.memo && !is_proven {
+        if !f.memo {
             if let Some(hit) = fn_cache::lookup(key, self.jit_mode) {
                 self.append_cached(off, hit);
                 return Ok(());
@@ -749,7 +742,6 @@ impl X86Emitter {
         param_slots: usize,
     ) -> Result<(), String> {
         let off = self.code.len();
-        let is_proven = self.proven_fns.contains(&f.name);
 
         // Fast-path BEFORE `lower_full`: skip full lowering completely on non-SIMD SSA-Direct fns!
         let mut tried_direct = false;
@@ -758,7 +750,7 @@ impl X86Emitter {
             && !crate::opt::ssa::simd::fn_may_have_simd_loop(f)
         {
             tried_direct = true;
-            if let Some(ssa_fn) = lowering.for_codegen_with_proof(f, is_proven) {
+            if let Some(ssa_fn) = lowering.for_codegen(f) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
                 let ssa_code_opt = if self.obj_mode {
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj(&ssa_fn)
@@ -769,8 +761,7 @@ impl X86Emitter {
                     )
                 };
                 if let Some(ssa_code) = ssa_code_opt {
-                    let uses_rt =
-                        ssa_code.uses_jit_rt || !ssa_code.ext_call_patches.is_empty() || is_proven;
+                    let uses_rt = ssa_code.uses_jit_rt || !ssa_code.ext_call_patches.is_empty();
                     self.code.extend_from_slice(&ssa_code.bytes);
                     for (rel, callee) in &ssa_code.call_patches {
                         self.call_patches.push((off + *rel, callee.clone()));
@@ -810,8 +801,7 @@ impl X86Emitter {
             }
         }
 
-        let (full_ssa, extra_workers) =
-            lowering.lower_full_native(f, is_proven, &mut self.par_counter)?;
+        let (full_ssa, extra_workers) = lowering.lower_full_native(f, &mut self.par_counter)?;
         let mut simd_loops = detect_ssa_simd_loops(&full_ssa, self.jit_mode || self.obj_mode);
 
         // Fast-path: 3-Operand Register-Allocated SSA x86_64 Codegen (4x Unroll + CMOV + Inline AxVec)
@@ -821,7 +811,7 @@ impl X86Emitter {
             && simd_loops.is_empty()
             && extra_workers.is_empty()
         {
-            if let Some(ssa_fn) = lowering.for_codegen_with_proof(f, is_proven) {
+            if let Some(ssa_fn) = lowering.for_codegen(f) {
                 self.ssa_opt_stats.record_ssa_fn_stats(&ssa_fn);
                 let ssa_code_opt = if self.obj_mode {
                     crate::backend::codegen_ssa_x86_64::emit_ssa_fn_x86_64_obj(&ssa_fn)
@@ -832,8 +822,7 @@ impl X86Emitter {
                     )
                 };
                 if let Some(ssa_code) = ssa_code_opt {
-                    let uses_rt =
-                        ssa_code.uses_jit_rt || !ssa_code.ext_call_patches.is_empty() || is_proven;
+                    let uses_rt = ssa_code.uses_jit_rt || !ssa_code.ext_call_patches.is_empty();
                     self.code.extend_from_slice(&ssa_code.bytes);
                     for (rel, callee) in &ssa_code.call_patches {
                         self.call_patches.push((off + *rel, callee.clone()));
@@ -1129,11 +1118,8 @@ pub type X86ObjOutput = (Vec<u8>, Vec<(usize, String)>, OptStats, usize, usize);
 
 /// Compile ANY full-runtime Axiom module into a relocatable Linux x86_64 ELF64 `.o` object
 /// (ZERO LLVM passes!) ready for linking against `libaxiom_rt.a`.
-pub fn compile_to_x86_64_obj_bytes(
-    module: &Module,
-    proven_fns: &BTreeSet<String>,
-) -> Result<X86ObjOutput, String> {
-    let (obj, emitter, opt_stats, _) = emit_object(module, proven_fns)?;
+pub fn compile_to_x86_64_obj_bytes(module: &Module) -> Result<X86ObjOutput, String> {
+    let (obj, emitter, opt_stats, _) = emit_object(module)?;
     Ok((
         obj,
         emitter.obj_ext_calls,
@@ -1143,10 +1129,7 @@ pub fn compile_to_x86_64_obj_bytes(
     ))
 }
 
-fn emit_object(
-    module: &Module,
-    proven_fns: &BTreeSet<String>,
-) -> Result<(Vec<u8>, X86Emitter, OptStats, usize), String> {
+fn emit_object(module: &Module) -> Result<(Vec<u8>, X86Emitter, OptStats, usize), String> {
     let mut m = module.clone();
     let _mono_stats = specialize_module(&mut m);
     crate::stdlib::prune_unused_stdlib_fns(&mut m);
@@ -1154,7 +1137,6 @@ fn emit_object(
 
     let mut emitter = X86Emitter::new(&m)?;
     emitter.obj_mode = true;
-    emitter.proven_fns = proven_fns.clone();
 
     let main_fn = m
         .items
@@ -1189,11 +1171,10 @@ fn emit_object(
 /// and link against the embedded runtime.
 pub fn compile_to_x86_64_fast_linked(
     module: &Module,
-    proven_fns: &BTreeSet<String>,
     out_bin: &Path,
 ) -> Result<X86FastBuildResult, String> {
     let t0 = Instant::now();
-    let (obj, emitter, opt_stats, functions_end) = emit_object(module, proven_fns)?;
+    let (obj, emitter, opt_stats, functions_end) = emit_object(module)?;
     let (elf_bytes, base) = crate::backend::native_obj::link(&obj, out_bin, false)?;
     let code_bytes = emitter.code.len();
     let fn_pc_ranges = compute_x86_elf64_pc_ranges(&emitter.fn_offsets, functions_end, base);
@@ -1333,7 +1314,7 @@ pub(crate) fn compile_single_fn_x86_64_jit(
         }
     }
     let mut par_counter = 0usize;
-    let (full_ssa, extra_workers) = lowering.lower_full_native(f, false, &mut par_counter)?;
+    let (full_ssa, extra_workers) = lowering.lower_full_native(f, &mut par_counter)?;
     if !extra_workers.is_empty() {
         return Ok(None);
     }
@@ -1376,22 +1357,12 @@ pub(crate) fn compile_single_fn_x86_64_jit(
 
 /// Compile an Axiom module into raw System V AMD64 machine bytes ready for zero-disk `mmap` JIT.
 pub fn compile_to_x86_64_jit_bytes(module: &Module) -> Result<X86JitCompiled, String> {
-    compile_to_x86_64_jit_bytes_with_proofs(module, &BTreeSet::new())
-}
-
-/// Proof-Guided x86_64 JIT compiler: functions in `proven_fns` have Z3-proven bounds & overflow
-/// checks elided across SSA-Direct, Full-SSA, and SSE2 SIMD loops.
-pub fn compile_to_x86_64_jit_bytes_with_proofs(
-    module: &Module,
-    proven_fns: &BTreeSet<String>,
-) -> Result<X86JitCompiled, String> {
-    compile_x86_64_jit_entry(Cow::Borrowed(module), "main", proven_fns)
+    compile_x86_64_jit_entry(Cow::Borrowed(module), "main")
 }
 
 fn compile_x86_64_jit_entry(
     module: Cow<'_, Module>,
     entry: &str,
-    proven_fns: &BTreeSet<String>,
 ) -> Result<X86JitCompiled, String> {
     let t0 = Instant::now();
     let mut m = module.into_owned();
@@ -1401,7 +1372,6 @@ fn compile_x86_64_jit_entry(
 
     let mut emitter = X86Emitter::new(&m)?;
     emitter.jit_mode = true;
-    emitter.proven_fns = proven_fns.clone();
     let main_kind_tag = super::jit_entry_kind(&m, entry)?;
 
     emitter.emit_jit_entry_stub(entry);
@@ -1461,7 +1431,7 @@ fn jit_run_x86_64_entry(module: Cow<'_, Module>, entry: &str) -> Result<Arm64Jit
     }
 
     let t_total = Instant::now();
-    let compiled = compile_x86_64_jit_entry(module, entry, &BTreeSet::new())?;
+    let compiled = compile_x86_64_jit_entry(module, entry)?;
     let map_sz = compiled.bytes.len().max(16).div_ceil(4096) * 4096;
     let map_failed = (!0usize) as *mut c_void;
     let ptr = unsafe {
@@ -1545,7 +1515,7 @@ pub(crate) fn jit_run_native_input(
 ) -> Result<Arm64JitResult, String> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        crate::codegen_arm64::jit_run_arm64_entry(module, entry, &BTreeSet::new())
+        crate::codegen_arm64::jit_run_arm64_entry(module, entry)
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {

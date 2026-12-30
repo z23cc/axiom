@@ -1022,8 +1022,8 @@ impl LlvmCodegen<'_> {
                 Ok(out)
             }
             SsaOp::RuntimeCall { callee, args } => {
-                // Zero-overhead inline packed LLVM IR for proven/unchecked `Vec<u8>` (1B/elem)
-                // and `Vec<f32>` (4B/elem) so LLVM -O3 auto-vectorizes at 16×u8 / 4×f32 per NEON lane!
+                // Packed `Vec<u8>` (1B/elem) and `Vec<f32>` (4B/elem) accesses are inline so that
+                // LLVM -O3 auto-vectorizes at 16×u8 / 4×f32 per NEON lane.
                 match (callee.as_str(), args.as_slice()) {
                     ("axiom_vec_u8_len" | "axiom_vec_f32_len", [(_, vh)]) => {
                         let v = get(vh)?;
@@ -1041,9 +1041,13 @@ impl LlvmCodegen<'_> {
                         self.emit_inline_vec_f32_push(&v.reg, &vv.reg, ir);
                         return Ok("0".into());
                     }
-                    ("axiom_vec_u8_get_unchecked", [(_, vh), (_, idx)]) => {
+                    ("axiom_vec_u8_get" | "axiom_vec_u8_get_unchecked", [(_, vh), (_, idx)]) => {
                         let v = get(vh)?;
                         let iv = get(idx)?;
+                        if callee == "axiom_vec_u8_get" {
+                            let report = format!("i64 @{callee}(ptr {}, i64 {})", v.reg, iv.reg);
+                            self.emit_packed_bounds_check(&v.reg, &iv.reg, &report, ir);
+                        }
                         let dp = self.tmp();
                         let ep = self.tmp();
                         let byte_val = self.tmp();
@@ -1057,10 +1061,20 @@ impl LlvmCodegen<'_> {
                         ));
                         return Ok(out);
                     }
-                    ("axiom_vec_u8_set_unchecked", [(_, vh), (_, idx), (_, val)]) => {
+                    (
+                        "axiom_vec_u8_set" | "axiom_vec_u8_set_unchecked",
+                        [(_, vh), (_, idx), (_, val)],
+                    ) => {
                         let v = get(vh)?;
                         let iv = get(idx)?;
                         let vv = get(val)?;
+                        if callee == "axiom_vec_u8_set" {
+                            let report = format!(
+                                "void @{callee}(ptr {}, i64 {}, i64 {})",
+                                v.reg, iv.reg, vv.reg
+                            );
+                            self.emit_packed_bounds_check(&v.reg, &iv.reg, &report, ir);
+                        }
                         let dp = self.tmp();
                         let ep = self.tmp();
                         let byte_val = self.tmp();
@@ -1073,9 +1087,13 @@ impl LlvmCodegen<'_> {
                         ));
                         return Ok("0".into());
                     }
-                    ("axiom_vec_f32_get_unchecked", [(_, vh), (_, idx)]) => {
+                    ("axiom_vec_f32_get" | "axiom_vec_f32_get_unchecked", [(_, vh), (_, idx)]) => {
                         let v = get(vh)?;
                         let iv = get(idx)?;
+                        if callee == "axiom_vec_f32_get" {
+                            let report = format!("double @{callee}(ptr {}, i64 {})", v.reg, iv.reg);
+                            self.emit_packed_bounds_check(&v.reg, &iv.reg, &report, ir);
+                        }
                         let dp = self.tmp();
                         let ep = self.tmp();
                         let fval = self.tmp();
@@ -1089,10 +1107,20 @@ impl LlvmCodegen<'_> {
                         ));
                         return Ok(out);
                     }
-                    ("axiom_vec_f32_set_unchecked", [(_, vh), (_, idx), (_, val)]) => {
+                    (
+                        "axiom_vec_f32_set" | "axiom_vec_f32_set_unchecked",
+                        [(_, vh), (_, idx), (_, val)],
+                    ) => {
                         let v = get(vh)?;
                         let iv = get(idx)?;
                         let vv = get(val)?;
+                        if callee == "axiom_vec_f32_set" {
+                            let report = format!(
+                                "void @{callee}(ptr {}, i64 {}, double {})",
+                                v.reg, iv.reg, vv.reg
+                            );
+                            self.emit_packed_bounds_check(&v.reg, &iv.reg, &report, ir);
+                        }
                         let dp = self.tmp();
                         let ep = self.tmp();
                         let fval = self.tmp();

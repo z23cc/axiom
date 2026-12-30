@@ -18,8 +18,8 @@ fn check_kernel(source: &str, vectorized: bool) {
     };
     let lowering = SsaLowering::new(&module);
     for (path, ssa) in [
-        ("direct", lowering.for_codegen_with_proof(f, false).unwrap()),
-        ("full", lowering.lower_full(f, false, &mut 0).unwrap().0),
+        ("direct", lowering.for_codegen(f).unwrap()),
+        ("full", lowering.lower_full(f, &mut 0).unwrap().0),
     ] {
         // A standalone fold can lower to a helper call and never exercise the matcher.
         assert!(

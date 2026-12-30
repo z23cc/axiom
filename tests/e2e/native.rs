@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn native_llvm_backend_emits_proof_guided_nuw_and_runs_arm64_binary() {
+fn native_llvm_backend_keeps_checks_in_proven_code_and_runs_arm64_binary() {
     let src = include_str!("../../examples/billing/billing_proven.ax");
     let report = acp::analyze_source(src).unwrap();
     let proven: BTreeSet<String> = report
@@ -13,10 +13,16 @@ fn native_llvm_backend_emits_proof_guided_nuw_and_runs_arm64_binary() {
     assert!(proven.contains("settle"));
 
     let m = parse_module(src).unwrap();
-    let (ir, elided, _guarded, tables) = emit_llvm_ir(&m, &proven).expect("LLVM IR emission");
+    let (ir, _elided, _guarded, tables) = emit_llvm_ir(&m, &proven).expect("LLVM IR emission");
     assert!(tables.contains(&"Accounts".to_string()));
-    assert!(elided >= 2, "Z3-proven settle must elide overflow checks");
-    assert!(ir.contains("add nuw i64") || ir.contains("sub nuw i64"));
+    let start = ir.find("@axiom_fn_settle(").expect("settle in the IR");
+    let settle = &ir[start..start + ir[start..].find("\n}").unwrap()];
+    for op in ["uadd", "usub"] {
+        assert!(
+            settle.contains(&format!("@llvm.{op}.with.overflow.i64")),
+            "{settle}"
+        );
+    }
     assert!(ir.contains("@tbl_Accounts_col_balance"));
 
     let out_bin = std::env::temp_dir().join("axiom_test_billing_native");

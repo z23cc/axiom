@@ -48,19 +48,11 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> 
     let stage3_ll = tmp.join("axiom_cli_stage3.ll");
 
     let fast = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        crate::backend::codegen_arm64::compile_to_arm64_fast_linked(
-            &ws.merged,
-            &proven,
-            &stage1_bin,
-        )
-        .map(|result| result.compile_us / 1000)
+        crate::backend::codegen_arm64::compile_to_arm64_fast_linked(&ws.merged, &stage1_bin)
+            .map(|result| result.compile_us / 1000)
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        crate::backend::codegen_x86_64::compile_to_x86_64_fast_linked(
-            &ws.merged,
-            &proven,
-            &stage1_bin,
-        )
-        .map(|result| result.compile_us / 1000)
+        crate::backend::codegen_x86_64::compile_to_x86_64_fast_linked(&ws.merged, &stage1_bin)
+            .map(|result| result.compile_us / 1000)
     } else {
         Err("no built-in linker for this host".into())
     };

@@ -8,7 +8,7 @@ fn check_object(function: &str, symbols: &[&str], instructions: &[&[u8]]) {
         panic!("expected a function");
     };
     let lowering = SsaLowering::new(&module);
-    let (mut full, _) = lowering.lower_full(f, false, &mut 0).unwrap();
+    let (mut full, _) = lowering.lower_full(f, &mut 0).unwrap();
     let mut emitter = X86Emitter::new(&module).unwrap();
     emitter.obj_mode = true;
     emitter.emit_full_ssa_fn(&full, None).unwrap();

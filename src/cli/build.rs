@@ -293,7 +293,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     Ok(res) => (Ok(res), false),
                     Err(_) => (
                         crate::backend::codegen_x86_64::compile_to_x86_64_fast_linked(
-                            &module, &proven, &out_bin,
+                            &module, &out_bin,
                         ),
                         true,
                     ),
@@ -355,7 +355,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     Ok(res) => (Ok(res), false),
                     Err(_) => (
                         crate::backend::codegen_arm64::compile_to_arm64_fast_linked(
-                            &module, &proven, &out_bin,
+                            &module, &out_bin,
                         ),
                         true,
                     ),
@@ -481,7 +481,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         if embed_debug { " (DWARF -g)" } else { "" }
                     );
                     println!(
-                        "  SoA Columnar Tables: [{}] | Proof-Guided Opt: {} overflow checks ELIDED (`nuw`), {} runtime-guarded",
+                        "  SoA Columnar Tables: [{}] | Range analysis: {} overflow checks elided (`nuw`), {} runtime-guarded",
                         res.soa_tables.join(", "),
                         res.elided_overflow_checks,
                         res.guarded_overflow_checks

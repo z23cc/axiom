@@ -155,9 +155,7 @@ fn gvn_uses_the_original_definition_for_inverse_and_absorption_laws() {
         let Item::Fn(f) = &module.items[0] else {
             panic!()
         };
-        let (mut full, _) = SsaLowering::new(&module)
-            .lower_full(f, false, &mut 0)
-            .unwrap();
+        let (mut full, _) = SsaLowering::new(&module).lower_full(f, &mut 0).unwrap();
         full.run_full_ssa_pipeline();
         for ssa in [optimized(&src), full] {
             ssa.verify_ssa().unwrap();
@@ -359,8 +357,8 @@ fn lower_reductions(source: &str) -> (Option<SsaFn>, SsaFn) {
         panic!("expected function")
     };
     let lowering = SsaLowering::new(&module);
-    let direct = lowering.for_codegen_with_proof(f, false);
-    let full = lowering.lower_full(f, false, &mut 0).unwrap().0;
+    let direct = lowering.for_codegen(f);
+    let full = lowering.lower_full(f, &mut 0).unwrap().0;
     (direct, full)
 }
 
@@ -512,7 +510,7 @@ fn llvm_reductions(body: &str) -> [SsaFn; 2] {
     direct.if_convert_diamonds();
     direct.run_copy_prop_and_dce();
     direct.merge_linear_blocks();
-    [direct, lowering.lower_full(f, false, &mut 0).unwrap().0]
+    [direct, lowering.lower_full(f, &mut 0).unwrap().0]
 }
 
 #[test]

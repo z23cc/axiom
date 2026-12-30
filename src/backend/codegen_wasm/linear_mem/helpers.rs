@@ -66,7 +66,7 @@ pub(in super::super) fn collect_reachable_internal_helpers<'a>(
             continue;
         }
         let mut par_counter = 0usize;
-        let Ok((ssa, extra)) = lowering.lower_full(f, false, &mut par_counter) else {
+        let Ok((ssa, extra)) = lowering.lower_full(f, &mut par_counter) else {
             continue;
         };
         if !extra.is_empty() {
