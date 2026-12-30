@@ -72,7 +72,7 @@ fn checked_and_wrapping_maps_match_across_engines() {
         (underflow.replace(" - b.get", " -% b.get"), Ok(111)),
     ] {
         for (args, fault_code) in [
-            (&["run"][..], 2),
+            (&["run"][..], 1),
             (&["run", "--jit"], 1),
             #[cfg(target_os = "macos")]
             (&["build", "--fast", "-o", "./app", "--run"], 101),

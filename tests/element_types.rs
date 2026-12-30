@@ -27,7 +27,7 @@ fn gives(body: &str, value: &str) {
 
 /// Every engine stops because the vector `vec` does not hold the value.
 fn stops(source: &str, vec: &str) {
-    for (args, code) in [(&["run"][..], 2), (&["run", "--jit"], 1), (LLVM, 1)] {
+    for (args, code) in [(&["run"][..], 1), (&["run", "--jit"], 1), (LLVM, 1)] {
         let (out, err) = cli(source, args, code);
         let out = out + &err;
         assert!(

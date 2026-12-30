@@ -225,7 +225,7 @@ fn an_index_is_checked_when_a_closure_in_the_loop_pops() {
     let source = program(
         "let mut v = [1, 2, 3, 4]; let g = |x| v.pop() + x; let mut r = 0; for i in 0..v.len() { let s = f\"{g(0)}\"; r += v[i]; } r",
     );
-    for (args, exit) in ENGINES.iter().zip([2, 1]).chain([(&LLVM, 102)]) {
+    for (args, exit) in ENGINES.iter().zip([1, 1]).chain([(&LLVM, 102)]) {
         cli(&source, args, exit);
     }
 }

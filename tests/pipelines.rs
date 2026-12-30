@@ -261,7 +261,7 @@ fn a_contract_can_have_a_signed_pipeline() {
         )
     };
     runs(&program("7"), &[&["run"]], "-42");
-    let (_, err) = cli(&program("6"), &["run"], 2);
+    let (_, err) = cli(&program("6"), &["run"], 1);
     assert!(err.contains("requires violated"), "{err}");
 }
 
@@ -386,7 +386,7 @@ fn a_pipeline_checks_only_the_kept_elements() {
     ] {
         let source = format!("module m\nfn main() -> u64 {{ {VALUES} v.{chain} }}");
         for args in ENGINES {
-            let (out, err) = cli(&source, args, if args.len() == 1 { 2 } else { 1 });
+            let (out, err) = cli(&source, args, 1);
             assert!(
                 format!("{out}{err}").contains("overflow"),
                 "{args:?} {chain}: {out} {err}"
@@ -565,9 +565,7 @@ fn lane_sum_checks_each_unproven_map_for_overflow() {
             }}
             fn main() -> u64 {{ sum({k}, {b}) }}"
         );
-        let engines = ENGINES
-            .iter()
-            .map(|args| (*args, if args.len() == 1 { 2 } else { 1 }));
+        let engines = ENGINES.iter().map(|args| (*args, 1));
         for (args, exit) in engines.chain([(LLVM, 101)]) {
             let (out, err) = cli(&source, args, exit);
             assert!(

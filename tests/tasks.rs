@@ -10,7 +10,7 @@ fn rec(n: u64) -> u64 { if n == 0 { 0 } else { rec(n - 1) + 1 } }";
 
 /// Runs `source`, which ends with a fault in the interpreter.
 fn faults(source: &str, fault: &str) {
-    let (out, err) = cli(source, &["run"], 2);
+    let (out, err) = cli(source, &["run"], 1);
     let output = out + &err;
     assert!(output.contains(fault), "{source}\n{output}");
 }

@@ -7,7 +7,7 @@ mod support;
 fn check(body: &str, expected: Result<&str, &str>) {
     let source = format!("module arithmetic\n{body}");
     for (args, failure) in [
-        (&["run"][..], 2),
+        (&["run"][..], 1),
         (&["run", "--jit"], 1),
         (&["build", "--fast", "-o", "./app", "--run"], 101),
         #[cfg(target_os = "linux")]

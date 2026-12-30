@@ -111,7 +111,7 @@ fn jit_proves_entry_preconditions_before_execution() {
         fn blocked() -> u64 requires { provider() == 1 } { 7 }
         fn allowed() -> u64 requires { 1 < 2 } { 8 }";
     assert_entry(source, "allowed", "8");
-    let (out, err) = cli(source, &["run", "--fn", "blocked"], 2);
+    let (out, err) = cli(source, &["run", "--fn", "blocked"], 1);
     assert!(out.is_empty(), "{out}");
     assert!(
         err.contains("requires violated") && err.contains("provider() == 1"),

@@ -66,7 +66,7 @@ fn fallback_requires_interpretation_and_still_checks_the_postcondition() {
 
     let invalid = r#"module policy
         fn main() -> u64 ensures |r| { "a" == "b" } { 7 }"#;
-    let (_, err) = cli(invalid, &["run"], 2);
+    let (_, err) = cli(invalid, &["run"], 1);
     assert!(err.contains("ensures violated"), "{err}");
 }
 
@@ -96,7 +96,7 @@ fn unchecked_caller_still_enforces_the_callees_preconditions() {
     let (out, _) = cli(bad, &["check", "--incremental", "--json"], 0);
     let summary: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(summary["proven"], 1, "{summary}");
-    let (_, error) = cli(bad, &["run"], 2);
+    let (_, error) = cli(bad, &["run"], 1);
     assert!(error.contains("requires violated"), "{error}");
 
     for (args, exit) in [

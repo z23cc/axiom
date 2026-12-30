@@ -136,9 +136,7 @@ fn checked_maps_and_sums_fault_only_on_kept_elements() {
             run_in_v8(&source, &format!("assert.equal(main(), {sum}n);"));
             continue;
         }
-        let engines = ENGINES
-            .iter()
-            .map(|args| (*args, if args.len() == 1 { 2 } else { 1 }));
+        let engines = ENGINES.iter().map(|args| (*args, 1));
         for (args, exit) in engines.chain([(LLVM, 101)]) {
             let (out, err) = support::cli(&source, args, exit);
             assert!(

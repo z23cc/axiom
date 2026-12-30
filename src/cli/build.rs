@@ -13,7 +13,7 @@ use crate::codegen_wasm::{emit_wasi_module, emit_wasm_module, emit_wasm_module_w
 use crate::codegen_x86_64::{compile_to_x86_64_fast, jit_run_native_input};
 use crate::durable_sqlite::SqliteStore;
 use crate::incremental::IncrementalDb;
-use crate::runtime::Interpreter;
+use crate::runtime::{Interpreter, Outcome, RuntimeFault};
 use crate::server;
 use crate::sim::simulate_with_replay;
 use crate::smt::VerifyStatus;
@@ -662,17 +662,16 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 None
             };
 
-            match interp.call_fn(&fn_name, &mut []) {
-                Ok(val) => {
-                    if let Some(ref s) = store_opt {
-                        if let Err(e) = s.sync_from_world(&ws.merged, &interp.world) {
-                            eprintln!("sqlite persistence failed: {e}");
-                            process::exit(1);
-                        }
-                    }
-                    for line in &interp.world.console_out {
-                        println!("{}", line);
-                    }
+            interp.world.live_console = true;
+            let outcome = interp.run_entry(&fn_name, &mut []);
+            if let (Outcome::Value(_) | Outcome::Exit(0), Some(s)) = (&outcome, &store_opt) {
+                if let Err(e) = s.sync_from_world(&ws.merged, &interp.world) {
+                    eprintln!("sqlite persistence failed: {e}");
+                    process::exit(1);
+                }
+            }
+            match outcome {
+                Outcome::Value(val) => {
                     println!(
                         "[Deterministic World sim://0x{:016x} | steps={} | audit_entries={}] => {}",
                         seed,
@@ -681,13 +680,22 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                         val.display()
                     );
                 }
-                Err(fault) => {
+                Outcome::Exit(status) => process::exit(status as i32),
+                Outcome::Fault(fault) | Outcome::Rejected(fault) => {
                     eprintln!(
                         "[Deterministic Fault at sim://0x{:016x}] {}",
                         seed,
                         fault.display()
                     );
-                    process::exit(2);
+                    process::exit(1);
+                }
+                Outcome::OutOfSteps => {
+                    eprintln!(
+                        "[Inconclusive at sim://0x{seed:016x}] {} after {} steps; `--jit` has no limit",
+                        RuntimeFault::StepLimitExceeded.display(),
+                        interp.world.max_steps
+                    );
+                    process::exit(3);
                 }
             }
         }
