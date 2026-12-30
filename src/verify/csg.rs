@@ -1,14 +1,18 @@
 use crate::ast::*;
 use crate::fmt;
+use crate::frontend::fn_key::item_keys;
+use crate::util::sha256::{sha256_bytes, to_hex};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Content-Addressed Semantic Graph (CSG)
-/// Every symbol gets a deterministic semantic hash independent of whitespace/comments.
 #[derive(Debug, Clone)]
 pub struct SymbolNode {
     pub name: String,
     pub kind: String,
+    /// Changes with the symbol and with every symbol that it can reach, not with whitespace
+    /// or comments.
     pub hash: String,
+    /// The other symbols that this one names.
     pub deps: Vec<String>,
     pub signature: String,
     pub full_canonical: String,
@@ -58,175 +62,59 @@ pub fn semantic_hash(canonical: &str, dep_hashes: &[String]) -> String {
     format!("#{:08x}{:04x}", (h1 >> 32) as u32, (h2 & 0xffff) as u16)
 }
 
+fn node_kind_and_name(item: &Item) -> (&'static str, String) {
+    match item {
+        Item::Struct(s) => ("struct", s.name.clone()),
+        Item::Table(t) => ("table", t.name.clone()),
+        Item::Typestate(ts) if ts.is_linear => ("typestate", ts.name.clone()),
+        Item::Typestate(ts) => ("enum", ts.name.clone()),
+        Item::Effect(ef) => ("effect", ef.name.clone()),
+        Item::Fn(f) => ("fn", f.name.clone()),
+        Item::ExternFn(ef) => ("extern_fn", ef.name.clone()),
+        Item::Test(t) => ("test", format!("test::{}", t.name)),
+        Item::TypeAlias(td) => ("type", td.name.clone()),
+        Item::Trait(tr) => ("trait", tr.name.clone()),
+        Item::Impl(im) => ("impl", format!("impl::{}", im.target_ty)),
+    }
+}
+
 impl SemanticGraph {
     pub fn build(m: &Module) -> Self {
-        // First pass: collect raw canonical text and direct references
-        let mut raw_nodes: BTreeMap<String, (String, String, String, BTreeSet<String>)> =
-            BTreeMap::new();
-        let all_names: BTreeSet<String> = m
-            .items
-            .iter()
-            .map(|it| match it {
-                Item::Struct(s) => s.name.clone(),
-                Item::Table(t) => t.name.clone(),
-                Item::Typestate(ts) => ts.name.clone(),
-                Item::Effect(ef) => ef.name.clone(),
-                Item::Fn(f) => f.name.clone(),
-                Item::ExternFn(ef) => ef.name.clone(),
-                Item::Test(t) => format!("test::{}", t.name),
-                Item::TypeAlias(td) => td.name.clone(),
-                Item::Trait(tr) => tr.name.clone(),
-                Item::Impl(im) => format!("impl::{}", im.target_ty),
-            })
-            .collect();
-
-        for item in &m.items {
-            let mut deps = BTreeSet::new();
-            match item {
-                Item::Struct(s) => {
-                    for f in &s.fields {
-                        collect_type_deps(&f.ty, &all_names, &mut deps);
-                    }
-                    deps.remove(&s.name);
-                    let canon = fmt::format_item(item);
-                    raw_nodes.insert(
-                        s.name.clone(),
-                        ("struct".into(), canon.clone(), canon, deps),
-                    );
-                }
-                Item::Table(t) => {
-                    for f in &t.fields {
-                        collect_type_deps(&f.ty, &all_names, &mut deps);
-                    }
-                    deps.remove(&t.name);
-                    let canon = fmt::format_item(item);
-                    raw_nodes.insert(t.name.clone(), ("table".into(), canon.clone(), canon, deps));
-                }
-                Item::Typestate(ts) => {
-                    for v in &ts.variants {
-                        for f in &v.fields {
-                            collect_type_deps(&f.ty, &all_names, &mut deps);
-                        }
-                    }
-                    deps.remove(&ts.name);
-                    let canon = fmt::format_item(item);
-                    let kind_str = if ts.is_linear { "typestate" } else { "enum" };
-                    raw_nodes.insert(
-                        ts.name.clone(),
-                        (kind_str.into(), canon.clone(), canon, deps),
-                    );
-                }
-                Item::Effect(ef) => {
-                    for op in &ef.ops {
-                        for p in &op.params {
-                            collect_type_deps(&p.ty, &all_names, &mut deps);
-                        }
-                        collect_type_deps(&op.ret_ty, &all_names, &mut deps);
-                    }
-                    deps.remove(&ef.name);
-                    let canon = fmt::format_item(item);
-                    raw_nodes.insert(
-                        ef.name.clone(),
-                        ("effect".into(), canon.clone(), canon, deps),
-                    );
-                }
-                Item::Test(t) => {
-                    collect_block_deps(&t.body, &all_names, &mut deps);
-                    let canon = fmt::format_item(item);
-                    raw_nodes.insert(
-                        format!("test::{}", t.name),
-                        ("test".into(), canon.clone(), canon, deps),
-                    );
-                }
-                Item::Fn(f) => {
-                    for p in &f.params {
-                        collect_type_deps(&p.ty, &all_names, &mut deps);
-                    }
-                    collect_type_deps(&f.ret_ty, &all_names, &mut deps);
-                    for u in &f.uses {
-                        if all_names.contains(u) {
-                            deps.insert(u.clone());
-                        }
-                    }
-                    for r in &f.requires {
-                        collect_expr_deps(r, &all_names, &mut deps);
-                    }
-                    for e in &f.ensures {
-                        collect_expr_deps(e, &all_names, &mut deps);
-                    }
-                    collect_block_deps(&f.body, &all_names, &mut deps);
-                    deps.remove(&f.name);
-                    let sig = fmt::format_fn_signature(f);
-                    let canon = fmt::format_item(item);
-                    raw_nodes.insert(f.name.clone(), ("fn".into(), sig, canon, deps));
-                }
-                Item::ExternFn(ef) => {
-                    let canon = fmt::format_item(item);
-                    raw_nodes.insert(
-                        ef.name.clone(),
-                        ("extern_fn".into(), canon.clone(), canon, deps),
-                    );
-                }
-                Item::TypeAlias(td) => {
-                    collect_type_deps(&td.base_ty, &all_names, &mut deps);
-                    collect_expr_deps(&td.predicate, &all_names, &mut deps);
-                    deps.remove(&td.name);
-                    let canon = fmt::format_item(item);
-                    raw_nodes.insert(td.name.clone(), ("type".into(), canon.clone(), canon, deps));
-                }
-                Item::Trait(tr) => {
-                    let canon = fmt::format_item(item);
-                    raw_nodes.insert(
-                        tr.name.clone(),
-                        ("trait".into(), canon.clone(), canon, deps),
-                    );
-                }
-                Item::Impl(im) => {
-                    for mf in &im.methods {
-                        collect_block_deps(&mf.body, &all_names, &mut deps);
-                    }
-                    let key = format!("impl::{}", im.target_ty);
-                    let mut canon = fmt::format_item(item);
-                    // The impls of a type are one symbol.
-                    if let Some((_, _, others, other_deps)) = raw_nodes.remove(&key) {
-                        canon = format!("{others}\n\n{canon}");
-                        deps.extend(other_deps);
-                    }
-                    raw_nodes.insert(key, ("impl".into(), canon.clone(), canon, deps));
-                }
-            }
+        let keys = item_keys(m);
+        let names: Vec<_> = m.items.iter().map(node_kind_and_name).collect();
+        // Items with one name, such as the impls of a type, are one symbol.
+        let mut symbols: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (idx, (_, name)) in names.iter().enumerate() {
+            symbols.entry(name).or_default().push(idx);
         }
-
-        // Compute base hashes first, then incorporate dep hashes for Merkle-like content addressing
-        let mut base_hashes: BTreeMap<String, String> = BTreeMap::new();
-        for (name, (_, _, canon, _)) in &raw_nodes {
-            base_hashes.insert(name.clone(), semantic_hash(canon, &[]));
-        }
-
-        let mut nodes = BTreeMap::new();
-        for (name, (kind, sig, canon, deps)) in raw_nodes {
-            let dep_vec: Vec<String> = deps.into_iter().collect();
-            let dep_hashes: Vec<String> = dep_vec
-                .iter()
-                .filter_map(|d| base_hashes.get(d).cloned())
-                .collect();
-            let hash = semantic_hash(&canon, &dep_hashes);
-            nodes.insert(
-                name.clone(),
-                SymbolNode {
-                    name,
-                    kind,
-                    hash,
-                    deps: dep_vec,
-                    signature: sig,
-                    full_canonical: canon,
-                },
-            );
-        }
-
+        let node = |(name, items): (&str, Vec<usize>)| {
+            let print = |text: fn(&Item) -> String| {
+                let texts: Vec<_> = items.iter().map(|&i| text(&m.items[i])).collect();
+                texts.join("\n\n")
+            };
+            let digests: Vec<u8> = items.iter().flat_map(|&i| keys[i].digest).collect();
+            let mentions = items.iter().flat_map(|&i| &keys[i].mentions);
+            let deps: BTreeSet<&str> = mentions.map(|&i| names[i].1.as_str()).collect();
+            let node = SymbolNode {
+                name: name.to_string(),
+                kind: names[items[0]].0.to_string(),
+                hash: format!("#{}", &to_hex(&sha256_bytes(&digests))[..12]),
+                deps: deps
+                    .into_iter()
+                    .filter(|&d| d != name)
+                    .map(String::from)
+                    .collect(),
+                signature: print(|item| match item {
+                    Item::Fn(f) => fmt::format_fn_signature(f),
+                    other => fmt::format_item(other),
+                }),
+                full_canonical: print(fmt::format_item),
+            };
+            (name.to_string(), node)
+        };
         SemanticGraph {
             module_name: m.name.clone(),
-            nodes,
+            nodes: symbols.into_iter().map(node).collect(),
         }
     }
 
@@ -293,189 +181,4 @@ impl SemanticGraph {
 fn estimate_tokens(s: &str) -> usize {
     // Practical approximation: ~1 token per 3.5 chars
     (s.len() * 10).div_ceil(35)
-}
-
-fn collect_type_deps(ty: &TypeExpr, all: &BTreeSet<String>, out: &mut BTreeSet<String>) {
-    match ty {
-        TypeExpr::Named(n) | TypeExpr::Key(n) => {
-            if all.contains(n) {
-                out.insert(n.clone());
-            }
-        }
-        TypeExpr::Typestate(ts, _) => {
-            if all.contains(ts) {
-                out.insert(ts.clone());
-            }
-        }
-        TypeExpr::Union(items) => {
-            for t in items {
-                collect_type_deps(t, all, out);
-            }
-        }
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
-            collect_type_deps(inner, all, out);
-        }
-        _ => {}
-    }
-}
-
-fn collect_block_deps(b: &Block, all: &BTreeSet<String>, out: &mut BTreeSet<String>) {
-    for stmt in &b.stmts {
-        match stmt {
-            Stmt::Let { ty, value, .. } => {
-                if let Some(t) = ty {
-                    collect_type_deps(t, all, out);
-                }
-                collect_expr_deps(value, all, out);
-            }
-            Stmt::Assign { target, value, .. } => {
-                if let LValue::TableField { table, key, .. } = target {
-                    if all.contains(table) {
-                        out.insert(table.clone());
-                    }
-                    collect_expr_deps(key, all, out);
-                }
-                collect_expr_deps(value, all, out);
-            }
-            Stmt::Return { value: Some(v), .. } => collect_expr_deps(v, all, out),
-            Stmt::Return { value: None, .. } => {}
-            Stmt::Fail {
-                message: Some(m), ..
-            } => collect_expr_deps(m, all, out),
-            Stmt::Fail { message: None, .. } => {}
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                collect_expr_deps(cond, all, out);
-                collect_block_deps(then_blk, all, out);
-                if let Some(eb) = else_blk {
-                    collect_block_deps(eb, all, out);
-                }
-            }
-            Stmt::While {
-                cond,
-                invariants,
-                body,
-                ..
-            } => {
-                collect_expr_deps(cond, all, out);
-                for inv in invariants {
-                    collect_expr_deps(inv, all, out);
-                }
-                collect_block_deps(body, all, out);
-            }
-            Stmt::ForRange {
-                start, end, body, ..
-            }
-            | Stmt::ParFor {
-                start, end, body, ..
-            } => {
-                collect_expr_deps(start, all, out);
-                collect_expr_deps(end, all, out);
-                collect_block_deps(body, all, out);
-            }
-            Stmt::ForIn { iter, body, .. } => {
-                collect_expr_deps(iter, all, out);
-                collect_block_deps(body, all, out);
-            }
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-                collect_block_deps(body, all, out)
-            }
-            Stmt::ExprStmt { expr, .. } => collect_expr_deps(expr, all, out),
-            Stmt::Break(_) | Stmt::Continue(_) => {}
-        }
-    }
-    if let Some(tail) = &b.tail {
-        collect_expr_deps(tail, all, out);
-    }
-}
-
-fn collect_expr_deps(e: &Expr, all: &BTreeSet<String>, out: &mut BTreeSet<String>) {
-    match e {
-        Expr::Old(x, _)
-        | Expr::Unary { expr: x, .. }
-        | Expr::FieldAccess { expr: x, .. }
-        | Expr::Declassify { expr: x, .. }
-        | Expr::Sanitize { expr: x, .. }
-        | Expr::Comptime { expr: x, .. }
-        | Expr::Try { expr: x, .. } => collect_expr_deps(x, all, out),
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_deps(lhs, all, out);
-            collect_expr_deps(rhs, all, out);
-        }
-        Expr::TableIndex { table, key, .. } => {
-            if all.contains(table) {
-                out.insert(table.clone());
-            }
-            collect_expr_deps(key, all, out);
-        }
-        Expr::StructLit { name, fields, .. } => {
-            if all.contains(name) {
-                out.insert(name.clone());
-            }
-            for (_, v) in fields {
-                collect_expr_deps(v, all, out);
-            }
-        }
-        Expr::VariantLit {
-            typestate, fields, ..
-        } => {
-            if all.contains(typestate) {
-                out.insert(typestate.clone());
-            }
-            for (_, v) in fields {
-                collect_expr_deps(v, all, out);
-            }
-        }
-        Expr::Call { callee, args, .. } => {
-            if all.contains(callee) {
-                out.insert(callee.clone());
-            }
-            for a in args {
-                collect_expr_deps(&a.expr, all, out);
-            }
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            if all.contains(receiver) {
-                out.insert(receiver.clone());
-            }
-            for a in args {
-                collect_expr_deps(&a.expr, all, out);
-            }
-        }
-        Expr::MethodCallExpr { receiver, args, .. } => {
-            collect_expr_deps(receiver, all, out);
-            for a in args {
-                collect_expr_deps(&a.expr, all, out);
-            }
-        }
-        Expr::TierRpc { body, .. } => collect_block_deps(body, all, out),
-        Expr::Match {
-            scrutinee, arms, ..
-        } => {
-            collect_expr_deps(scrutinee, all, out);
-            for arm in arms {
-                if let Pattern::Variant { typestate, .. } = &arm.pattern {
-                    if all.contains(typestate) {
-                        out.insert(typestate.clone());
-                    }
-                }
-                collect_expr_deps(&arm.body, all, out);
-            }
-        }
-        Expr::IfExpr {
-            cond,
-            then_blk,
-            else_blk,
-            ..
-        } => {
-            collect_expr_deps(cond, all, out);
-            collect_block_deps(then_blk, all, out);
-            collect_block_deps(else_blk, all, out);
-        }
-        _ => {}
-    }
 }

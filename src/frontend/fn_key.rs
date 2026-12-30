@@ -43,8 +43,59 @@ pub(crate) fn codegen_keys(m: &Module, is_pure: impl Fn(&str) -> bool) -> Vec<Fn
 }
 
 /// Keys for proofs, one per function in module order. The checker uses a callee's contract, or
-/// inlines its body if it has none.
+/// inlines its body if it has none. For `decreases` it follows the calls of the whole module.
 pub(crate) fn proof_keys(m: &Module) -> Vec<FnKey<'_>> {
+    let mut keys = contract_keys(m);
+    let fns = m.items.iter().filter_map(|item| match item {
+        Item::Fn(f) => Some(f),
+        _ => None,
+    });
+    let ending = keys.iter_mut().zip(fns);
+    let mut ending = ending.filter(|(_, f)| f.decreases.is_some()).peekable();
+    if ending.peek().is_some() {
+        let module = module_digest(m);
+        ending.for_each(|(key, _)| key.key = combine([key.key], [module].into_iter()));
+    }
+    keys
+}
+
+/// A digest of everything that `m` says.
+pub(crate) fn module_digest(m: &Module) -> Digest {
+    let symbols = Symbols::default();
+    let mut h = KeyHasher::new(&symbols);
+    m.hash(&mut h);
+    h.into_parts().0
+}
+
+pub(crate) struct ItemKey {
+    /// Changes with the item and with every item that it can reach.
+    pub digest: Digest,
+    /// The items that this one names, with itself if it has a name.
+    pub mentions: Vec<usize>,
+}
+
+/// One key per item in module order.
+pub(crate) fn item_keys(m: &Module) -> Vec<ItemKey> {
+    let symbols = Symbols::new(m);
+    let summarize = |(item, ranks): (&Item, &Vec<usize>)| {
+        let mut h = KeyHasher::new(&symbols);
+        ranks.hash(&mut h);
+        item.hash(&mut h);
+        let (digest, mentions) = h.into_parts();
+        Summary {
+            digest,
+            mentions,
+            full_function: None,
+        }
+    };
+    let summaries: Vec<_> = m.items.iter().zip(&symbols.ranks).map(summarize).collect();
+    let digests = reachable_digests(&summaries);
+    let keys = digests.into_iter().zip(summaries);
+    keys.map(|(digest, Summary { mentions, .. })| ItemKey { digest, mentions })
+        .collect()
+}
+
+fn contract_keys(m: &Module) -> Vec<FnKey<'_>> {
     fn_keys(m, |f, h| {
         if f.requires.is_empty() && f.ensures.is_empty() {
             // Rust can hash a rank slice via write(bytes). It may name a symbol
@@ -265,6 +316,7 @@ impl<F: FnMut(&str)> Hasher for StringVisitor<F> {
 }
 
 /// The names under which other code can reach each item.
+#[derive(Default)]
 struct Symbols<'a> {
     by_name: HashMap<&'a str, Vec<usize>>,
     /// For each item and each of its names, how many earlier items have that name.
@@ -308,6 +360,10 @@ impl<'a> Symbols<'a> {
     }
 
     fn add(&mut self, name: &'a str, idx: usize) {
+        // An impl without a trait has an empty trait name.
+        if name.is_empty() {
+            return;
+        }
         let namesakes = self.by_name.entry(name).or_default();
         self.ranks[idx].push(namesakes.len());
         namesakes.push(idx);
