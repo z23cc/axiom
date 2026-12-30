@@ -1136,6 +1136,74 @@ fn a_table_column_can_change_twice_in_a_row() {
     );
 }
 
+/// Only the interpreter and LLVM have GPU maps.
+#[test]
+fn a_gpu_map_converts_between_the_column_and_the_kernel() {
+    let source = "module g
+        table D { a: u64, b: i64, c: f64, d: bool }
+        @gpu fn big(x: u64) -> bool { x > 10 }
+        @gpu fn half(x: f64) -> f64 { x * 0.5 }
+        @gpu fn odd(x: bool) -> u64 { if x { 10 } else { 20 } }
+        @gpu fn neg(x: f64) -> f64 { 0.0 - x * 1.5 }
+        @gpu fn mix(x: f64, y: i64, k: f64) -> f64 { x * k + (if y < 0 { 1.0 } else { 2.0 }) }
+        @gpu fn flip(x: bool) -> bool { !x }
+        @gpu fn bits(x: u64) -> u64 { x + 1 }
+        @gpu fn low(x: bool) -> i64 { if x { -5 } else { 7 } }
+        fn main() uses { D, Gpu, Console } {
+            D.insert(5, -7, 2.5, true);
+            D.insert(18446744073709551615, 9, 1000000000000000000000.0, false);
+            MAPS
+        }";
+    let cases = [
+        ("gpu_apply(a, big)", "a", "0 1"),
+        ("gpu_apply(a, half)", "a", "2 9223372036854775808"),
+        ("gpu_apply(a, odd)", "a", "10 10"),
+        ("gpu_apply(a, neg)", "a", "0 0"),
+        ("gpu_apply2(a, b, mix, 0.5)", "a", "3 9223372036854775808"),
+        ("gpu_apply(b, neg)", "b", "10 -13"),
+        ("gpu_apply(b, low)", "b", "-5 -5"),
+        ("gpu_apply(c, neg)", "c", "-3.75 -1500000000000000000000"),
+        ("gpu_apply(d, flip)", "d", "false true"),
+        ("gpu_apply(d, bits)", "d", "false true"),
+    ];
+    for (map, column, values) in cases {
+        let maps = format!("D.{map}; Console.print(D[0].{column}, D[1].{column});");
+        for args in [ALL[0], ALL[ALL.len() - 1]] {
+            let (out, _) = support::cli(&source.replace("MAPS", &maps), args, 0);
+            assert!(
+                out.lines().any(|line| line == values),
+                "{args:?}: {map}\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_random_number_is_in_its_range() {
+    runs(
+        "module m
+         fn main() -> u64 uses { Rand } {
+             let mut seen = 0;
+             for _i in 0..1000 {
+                 let n = Rand.range(5, 10);
+                 assert(n >= 5 && n < 10);
+                 seen = seen | (1 << (n - 5));
+             }
+             seen
+         }",
+        ALL,
+        "31",
+    );
+    for (low, high) in [(9, 3), (3, 3)] {
+        let source =
+            format!("module m\nfn main() -> u64 uses {{ Rand }} {{ Rand.range({low}, {high}) }}");
+        let fault = format!("Rand.range: no number from {low} to {high}");
+        stops_native(&source, &fault, 101);
+        let (out, err) = support::cli(&source, &["run"], 1);
+        assert!(err.contains(&fault), "{out}{err}");
+    }
+}
+
 /// Each round adds a digit that shows what `c` was before the update.
 #[test]
 fn a_comparison_keeps_its_result_when_its_variable_changes() {
