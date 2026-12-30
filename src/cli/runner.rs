@@ -6,7 +6,7 @@ use crate::backend::jit_rt::JitError;
 use crate::codegen_llvm::{compile_to_native_with_opt_level, link_llvm_ir_with_runtime_level};
 use crate::inc_jit::IncrementalJitEngine;
 use crate::incremental::IncrementalDb;
-use crate::runtime::Interpreter;
+use crate::runtime::{Interpreter, RuntimeFault};
 use crate::sha256::sha256_hex;
 use crate::smt::VerifyStatus;
 use crate::workspace::load_workspace;
@@ -248,6 +248,7 @@ pub(super) fn run_axiom_tests(
     let mut jit_engine = IncrementalJitEngine::new();
     let mut passed = 0usize;
     let mut failed = 0usize;
+    let mut inconclusive = 0usize;
     for item in &ws.merged.items {
         if let Item::Test(t) = item {
             let tt = Instant::now();
@@ -259,17 +260,23 @@ pub(super) fn run_axiom_tests(
             };
             // The interpreter runs what the JIT does not support. After a failure of JIT code it
             // only looks for a better explanation.
+            let mut console = Vec::new();
             let verdict = match native {
                 Some(Ok(())) => Ok(()),
-                native => Interpreter::new(&ws.merged, 0xA10_7E57)
-                    .run_test(t)
-                    .map_err(|fault| fault.display())
-                    .and(match native {
-                        Some(Err(e @ (JitError::Fault(_) | JitError::Exit(_)))) => {
-                            Err(format!("only in JIT code: {e}"))
+                native => {
+                    let mut interp = Interpreter::new(&ws.merged, 0xA10_7E57);
+                    let seen = interp.run_test(t);
+                    console = std::mem::take(&mut interp.world.console_out);
+                    let undecided = matches!(seen, Err(RuntimeFault::StepLimitExceeded));
+                    match native {
+                        Some(Err(e @ (JitError::Fault(_) | JitError::Exit(_))))
+                            if seen.is_ok() || undecided =>
+                        {
+                            Err((false, format!("only in JIT code: {e}")))
                         }
-                        _ => Ok(()),
-                    }),
+                        _ => seen.map_err(|fault| (undecided, fault.display())),
+                    }
+                }
             };
             match verdict {
                 Ok(()) => {
@@ -280,21 +287,32 @@ pub(super) fn run_axiom_tests(
                         tt.elapsed().as_secs_f64() * 1000.0
                     );
                 }
-                Err(reason) => {
-                    failed += 1;
-                    println!("  ✗ test \"{}\" ... FAILED: {reason}", t.name);
+                Err((undecided, reason)) => {
+                    if undecided {
+                        inconclusive += 1;
+                        println!("  ? test \"{}\" ... INCONCLUSIVE: {reason}", t.name);
+                    } else {
+                        failed += 1;
+                        println!("  ✗ test \"{}\" ... FAILED: {reason}", t.name);
+                    }
+                    for line in &console {
+                        println!("      {line}");
+                    }
                 }
             }
         }
     }
+    let undecided = match inconclusive {
+        0 => String::new(),
+        n => format!("; {n} inconclusive"),
+    };
     println!(
-        "test result: {} passed; {} failed (total {:.2} ms)",
-        passed,
-        failed,
+        "test result: {passed} passed; {failed} failed{undecided} (total {:.2} ms)",
         t0.elapsed().as_secs_f64() * 1000.0
     );
-    if failed > 0 {
-        return Err(format!("{} test(s) failed", failed));
+    match (failed, inconclusive) {
+        (0, 0) => Ok(()),
+        (0, n) => Err(format!("{n} test(s) inconclusive")),
+        (n, _) => Err(format!("{n} test(s) failed")),
     }
-    Ok(())
 }

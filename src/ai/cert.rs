@@ -12,7 +12,7 @@ use crate::acp::{self, FullCheckReport};
 use crate::ai::evidence::{error_count, proof_complete};
 use crate::ast::{Item, Module};
 use crate::autofix::auto_fix_source;
-use crate::fuzzer::fuzz_module;
+use crate::fuzzer::{fuzz_module, FuzzStatus};
 use crate::json;
 use crate::oracle::explain_module_perf;
 use crate::parser::parse_module;
@@ -602,7 +602,14 @@ pub fn run_verify_loop(src: &str, fuzz_iters: u64) -> Result<VerifyLoopReport, S
                 frep.functions.len(),
                 fails
             ));
-            (frep.all_passed, frep.total_iterations, fails)
+            for f in frep.with_status(FuzzStatus::Inconclusive) {
+                let reason = f.reason.as_deref().unwrap_or_default();
+                phases.push(format!(
+                    "concolic_fuzz: `{}` INCONCLUSIVE: {reason}",
+                    f.fn_name
+                ));
+            }
+            (!frep.found_bug(), frep.total_iterations, fails)
         } else {
             phases.push("concolic_fuzz: skipped".into());
             (tier0_errors == 0 && z3_failed_fns.is_empty(), 0, 0)

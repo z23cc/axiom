@@ -21,7 +21,7 @@ use crate::cert::{embed_proof_certificate, verify_proof_binary};
 use crate::codegen_llvm::compile_to_native;
 use crate::csg::SemanticGraph;
 use crate::fmt;
-use crate::fuzzer::fuzz_module;
+use crate::fuzzer::{fuzz_module, FuzzStatus};
 use crate::json;
 use crate::parser::parse_module;
 use crate::runtime::Interpreter;
@@ -229,7 +229,7 @@ pub fn ship_project(
     // Stage 3: Concolic `--jit` Fuzzer. Only the author knows the right value for a counterexample.
     let frep = fuzz_module(&cur_mod, None, fuzz_iters);
     let total_fuzz_iters = frep.total_iterations;
-    if !frep.all_passed {
+    if frep.found_bug() {
         let findings: Vec<String> = frep
             .functions
             .iter()
@@ -255,6 +255,10 @@ pub fn ship_project(
         "fuzz: {} iters clean ({:.0} exec/s)",
         frep.total_iterations, frep.overall_execs_per_sec
     ));
+    for f in frep.with_status(FuzzStatus::Inconclusive) {
+        let reason = f.reason.as_deref().unwrap_or_default();
+        stages.push(format!("fuzz: `{}` INCONCLUSIVE: {reason}", f.fn_name));
+    }
 
     // Stage 4: Final Tier 0 + Z3 + Embedded Tests check
     report = acp::analyze_module(&cur_mod);

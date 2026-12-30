@@ -711,6 +711,9 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             if reps.iter().any(|r| r.status == "SIM_FAILED") {
                 process::exit(2);
             }
+            if reps.iter().any(|r| r.status == "SIM_INCONCLUSIVE") {
+                process::exit(3);
+            }
         }
         "cluster-sim" => {
             let num_nodes = flag_val(args, "--nodes")
@@ -744,8 +747,10 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                     } else {
                         print!("{}", render_cluster_sim_human(&rep));
                     }
-                    if rep.status == "CLUSTER_BUG_FOUND" {
-                        process::exit(2);
+                    match rep.status.as_str() {
+                        "CLUSTER_VERIFIED" => {}
+                        "CLUSTER_BUG_FOUND" => process::exit(2),
+                        _ => process::exit(3),
                     }
                 }
                 Err(e) => {

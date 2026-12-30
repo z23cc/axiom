@@ -2,8 +2,12 @@
 //! distributed cluster chaos simulator, ACID SQLite store, and HTTP/RPC server.
 pub mod cluster_sim;
 pub mod durable_sqlite;
+pub(crate) mod inputs;
 pub mod interpreter;
 pub mod server;
 pub mod sim;
+pub(crate) mod sweep;
 
-pub use interpreter::{Interpreter, NetMessage, RuntimeFault, TraceEvent, Value, VirtualWorld};
+pub use interpreter::{
+    Interpreter, NetMessage, Outcome, RuntimeFault, TraceEvent, Value, VirtualWorld,
+};

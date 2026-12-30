@@ -127,8 +127,11 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                     } else {
                         print!("{}", crate::ai::fuzzer::render_fuzz_human(&rep));
                     }
-                    if !rep.all_passed {
+                    if rep.found_bug() {
                         process::exit(2);
+                    }
+                    if !rep.all_passed {
+                        process::exit(3);
                     }
                 }
                 Err(e) => {

@@ -421,8 +421,11 @@ pub fn render_sim_human(reports: &[FnSimReport]) -> String {
             }
             _ => {
                 out.push_str(&format!(
-                    "  ○ Skipped       {} (no generated sample satisfied requires in {} seeds)\n",
-                    r.fn_name, r.seeds_tested
+                    "  ○ Inconclusive  {} ({}; {} valid cases in {} seeds)\n",
+                    r.fn_name,
+                    r.inconclusive.as_deref().unwrap_or_default(),
+                    r.valid_cases_run,
+                    r.seeds_tested
                 ));
             }
         }
@@ -626,11 +629,12 @@ fn sim_to_json(r: &FnSimReport) -> String {
         None => "null".into(),
     };
     format!(
-        "{{\"fn\": {}, \"status\": {}, \"seeds_tested\": {}, \"valid_cases_run\": {}, \"failure\": {}}}",
+        "{{\"fn\": {}, \"status\": {}, \"seeds_tested\": {}, \"valid_cases_run\": {}, \"inconclusive\": {}, \"failure\": {}}}",
         json::esc(&r.fn_name),
         json::esc(&r.status),
         r.seeds_tested,
         r.valid_cases_run,
+        r.inconclusive.as_deref().map_or("null".into(), json::esc),
         fail_json
     )
 }

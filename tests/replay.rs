@@ -45,16 +45,16 @@ fn native_replay_recreates_the_rng_stream_and_the_violated_clause() {
     for (effects, body) in [("", "x"), ("uses { Rand }", "let v = Rand.next_u64(); x")] {
         let source = format!(
             r#"module jit_case
-fn ident(x: u64) -> u64 {effects} ensures |r| {{ r == x, r != 733 }} {{ {body} }}
+fn ident(x: u64) -> u64 {effects} ensures |r| {{ r == x, r != 7936 }} {{ {body} }}
 "#
         );
         let batch = run(&source, &["sim", "--seeds", "23", "--jit", "--json"]);
         let report = &batch["tier2_simulations"][0];
-        assert_eq!(report["seeds_tested"], 19);
-        assert_eq!(report["valid_cases_run"], 19);
+        assert_eq!(report["seeds_tested"], 20);
+        assert_eq!(report["valid_cases_run"], 20);
         let first = &report["failure"];
-        assert_eq!(first["original_inputs"]["x"], "733");
-        assert!(first["fault"].as_str().unwrap().contains("733"));
+        assert_eq!(first["original_inputs"]["x"], "7936");
+        assert!(first["fault"].as_str().unwrap().contains("7936"));
         let seed = first["replay_seed"].as_str().unwrap();
         let fixed = run(&source, &["sim", "--seed", seed, "--json"]);
         assert_eq!(&fixed["tier2_simulations"][0]["failure"], first);
@@ -243,11 +243,11 @@ fn ident(x: i64) -> i64 ensures |r| { r != -53 } { x }
 #[test]
 fn cluster_distinguishes_checks_from_drops_and_the_step_limit() {
     let source = include_str!("../examples/distributed_idempotent.ax");
-    let simulate = |seed: &str| {
-        let (out, _) = support::cli(source, &["cluster-sim", "--seed", seed, "--json"], 0);
+    let simulate = |seed: &str, exit: i32| {
+        let (out, _) = support::cli(source, &["cluster-sim", "--seed", seed, "--json"], exit);
         serde_json::from_str::<Value>(&out).unwrap()
     };
-    let lost = simulate("sim://cluster:0x1/3/100/0");
+    let lost = simulate("sim://cluster:0x1/3/100/0", 3);
     assert_eq!(lost["status"], "CLUSTER_INCONCLUSIVE");
     assert_eq!(lost["total_drops"], 2);
     assert_eq!(lost["total_deliveries"], 0);
@@ -258,16 +258,16 @@ fn cluster_distinguishes_checks_from_drops_and_the_step_limit() {
     assert_eq!(lost["last_run"]["expected_sum"], 3000);
     assert_eq!(
         lost,
-        simulate(lost["last_run"]["replay_seed"].as_str().unwrap())
+        simulate(lost["last_run"]["replay_seed"].as_str().unwrap(), 3)
     );
 
-    let complete = simulate("sim://cluster:0x1/3/0/0");
+    let complete = simulate("sim://cluster:0x1/3/0/0", 0);
     assert_eq!(complete["status"], "CLUSTER_VERIFIED");
     assert_eq!(complete["invariant_checks"], 2);
     assert_eq!(complete["last_run"]["final_sum"], 3000);
     assert_eq!(complete["last_run"]["pending_messages"], 0);
 
-    let limited = simulate("sim://cluster:0x1/3/0/100");
+    let limited = simulate("sim://cluster:0x1/3/0/100", 3);
     assert_eq!(limited["status"], "CLUSTER_INCONCLUSIVE");
     assert_eq!(limited["step_limit_seeds"], 1);
     assert_eq!(limited["invariant_checks"], 80);
@@ -285,7 +285,7 @@ fn cluster_never_treats_missing_failed_or_overflowing_metrics_as_success() {
         fn node_metric(node: u64) -> u64 { 18446744073709551615 }
     "#;
     let args = ["cluster-sim", "--seed", "sim://cluster:0x1/2/0/0", "--json"];
-    let (out, _) = support::cli(src, &args, 0);
+    let (out, _) = support::cli(src, &args, 3);
     let no_target: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(no_target["status"], "CLUSTER_INCONCLUSIVE");
     assert_eq!(no_target["total_deliveries"], 1);

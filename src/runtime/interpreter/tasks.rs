@@ -165,6 +165,7 @@ impl<'a> Interpreter<'a> {
         let from_outside = self.depth == 0;
         if from_outside {
             self.stack = Stack::here(STACK_OF_CALLER);
+            self.world.steps = 0;
         }
         self.depth += 1;
         let result = if self.stack.is_full() {
@@ -232,6 +233,7 @@ impl<'a> Interpreter<'a> {
             tasks: Tasks::default(),
             task: self.tasks.threads.len() + 1,
             depth: 1,
+            rejected: false,
             stack: Stack::default(),
             probe: None,
         };

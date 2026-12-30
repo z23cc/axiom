@@ -719,11 +719,7 @@ impl<'a> Interpreter<'a> {
             }
             ("Io", "exit") => {
                 let code = eval_args.first().and_then(|v| v.as_i128()).unwrap_or(0);
-                if code == 0 {
-                    Ok(Value::Unit)
-                } else {
-                    Err(RuntimeFault::RuntimeError(format!("Io.exit({code})")))
-                }
+                Err(RuntimeFault::Exit(code as u64))
             }
             ("Io", "read_file") => {
                 let p = match eval_args.first() {
@@ -905,7 +901,11 @@ impl<'a> Interpreter<'a> {
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
-                self.world.console_out.push(line);
+                if self.world.live_console {
+                    println!("{line}");
+                } else {
+                    self.world.console_out.push(line);
+                }
                 Ok(Value::Unit)
             }
             ("AuditLog", "record") => {

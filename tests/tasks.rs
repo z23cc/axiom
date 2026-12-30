@@ -30,7 +30,7 @@ fn the_examples_run_alike() {
     // Its recursion is only fast in the form that the native backends find for it.
     faults(
         include_str!("../examples/archive/v14_zero_latency_jit.ax"),
-        "deterministic step fuel exhausted",
+        "more than 10000 calls deep",
     );
 }
 

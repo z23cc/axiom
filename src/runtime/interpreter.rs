@@ -8,6 +8,7 @@ use std::ffi::{c_void, CStr, CString};
 use std::sync::Arc;
 
 mod expr;
+mod input;
 mod int_ty;
 pub(crate) mod live;
 mod memory;
@@ -145,6 +146,8 @@ pub enum RuntimeFault {
     DeclaredFail(String, Option<String>),
     RuntimeError(String),
     StepLimitExceeded,
+    /// Not a failure: the program ended itself with this exit code.
+    Exit(u64),
     /// Not a failure: a `return` inside an expression, on its way to the enclosing block.
     /// The interpreter never hands it to a caller.
     ReturnFromExpr(Box<Value>),
@@ -170,12 +173,25 @@ impl RuntimeFault {
             },
             RuntimeFault::RuntimeError(s) => format!("runtime error: {}", s),
             RuntimeFault::StepLimitExceeded => "deterministic step fuel exhausted".into(),
+            RuntimeFault::Exit(code) => format!("the program ended itself with exit code {code}"),
             RuntimeFault::ReturnFromExpr(v) => format!("return {}", v.display()),
             RuntimeFault::BreakFromExpr => "break".into(),
             RuntimeFault::ContinueFromExpr => "continue".into(),
             RuntimeFault::ProgramEnded => "the program has ended".into(),
         }
     }
+}
+
+/// How a call from outside the program ended.
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    Value(Value),
+    /// The arguments do not meet the `requires` of the called function, so its body did not run.
+    Rejected(RuntimeFault),
+    Fault(RuntimeFault),
+    /// The steps were used up. This says nothing about the program.
+    OutOfSteps,
+    Exit(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +235,8 @@ pub struct VirtualWorld {
     i64_containers: BTreeSet<Container>,
     pub audit_log: Vec<String>,
     pub console_out: Vec<String>,
+    /// Print each line at once instead of keeping it in `console_out`.
+    pub live_console: bool,
     pub out_buf: String,
     pub cli_args: Vec<String>,
     pub steps: usize,
@@ -251,10 +269,11 @@ impl VirtualWorld {
             i64_containers: BTreeSet::new(),
             audit_log: Vec::new(),
             console_out: Vec::new(),
+            live_console: false,
             out_buf: String::new(),
             cli_args: Vec::new(),
             steps: 0,
-            max_steps: 50_000,
+            max_steps: 10_000_000,
             trace_enabled: false,
             trace_log: Vec::new(),
         }
@@ -317,6 +336,8 @@ pub struct Interpreter<'a> {
     task: usize,
     /// The number of calls that it is in.
     depth: usize,
+    /// Whether the function called from outside refused its arguments.
+    rejected: bool,
     stack: Stack,
     probe: Option<Box<live::Probe<'a>>>,
 }
@@ -378,6 +399,7 @@ impl<'a> Interpreter<'a> {
             tasks: Tasks::default(),
             task: 0,
             depth: 0,
+            rejected: false,
             stack: Stack::default(),
             probe: None,
         }
@@ -387,6 +409,18 @@ impl<'a> Interpreter<'a> {
         let tests = self.tests.clone();
         let body = tests.get(&t.name).unwrap_or(&t.body);
         self.deeper(|this| this.exec_block(body, &mut BTreeMap::new()).map(|_| ()))
+    }
+
+    /// Calls `name` from outside the program.
+    pub fn run_entry(&mut self, name: &str, args: &mut [Value]) -> Outcome {
+        self.rejected = false;
+        match self.call_fn(name, args) {
+            Ok(value) => Outcome::Value(value),
+            Err(RuntimeFault::StepLimitExceeded) => Outcome::OutOfSteps,
+            Err(RuntimeFault::Exit(code)) => Outcome::Exit(code),
+            Err(fault) if self.rejected => Outcome::Rejected(fault),
+            Err(fault) => Outcome::Fault(fault),
+        }
     }
 
     pub fn call_fn(&mut self, name: &str, args: &mut [Value]) -> Result<Value, RuntimeFault> {
@@ -443,21 +477,9 @@ impl<'a> Interpreter<'a> {
             None
         };
 
-        // Check `requires`
-        for req in &f.requires {
-            let rv = self.eval_own_body(req, &mut env, old_env.as_ref(), old_tables.as_ref())?;
-            self.observe_condition(req, rv.as_bool() == Some(true));
-            if rv.as_bool() != Some(true) {
-                let rs = fmt::format_expr(req);
-                self.world.record_trace(
-                    req.span().line,
-                    "fault",
-                    format!("requires violated: {}", rs),
-                    &env,
-                );
-                return Err(RuntimeFault::RequiresViolated(rs));
-            }
-        }
+        let accepted = self.check_requires(&f, &mut env, old_env.as_ref(), old_tables.as_ref());
+        self.rejected |= self.depth == 1 && accepted.is_err();
+        accepted?;
 
         let ret_val = match self.exec_block(&f.body, &mut env) {
             Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => self.conform(v, &f.ret_ty),
@@ -514,6 +536,27 @@ impl<'a> Interpreter<'a> {
             }
         }
         Ok(ret_val)
+    }
+
+    fn check_requires(
+        &mut self,
+        f: &FnDef,
+        env: &mut BTreeMap<String, Value>,
+        old_env: Option<&BTreeMap<String, Value>>,
+        old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
+    ) -> Result<(), RuntimeFault> {
+        for req in &f.requires {
+            let holds = self.eval_own_body(req, env, old_env, old_tables)?.as_bool() == Some(true);
+            self.observe_condition(req, holds);
+            if !holds {
+                let rs = fmt::format_expr(req);
+                let detail = format!("requires violated: {}", rs);
+                self.world
+                    .record_trace(req.span().line, "fault", detail, env);
+                return Err(RuntimeFault::RequiresViolated(rs));
+            }
+        }
+        Ok(())
     }
 
     fn value_needs_drop(&self, v: &Value) -> bool {
