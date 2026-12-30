@@ -1,0 +1,476 @@
+mod support;
+
+use axiom::codegen_arm64::JitValue;
+use axiom::codegen_x86_64::jit_run_native;
+use axiom::parser::parse_module;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+const MODES: [&str; 2] = ["serve", "serve_async"];
+
+/// Replies to requests that a program under test makes. The program tells its port this way, and it
+/// waits for the answer, so the test decides when `main` goes on.
+struct Gate(TcpListener);
+
+impl Gate {
+    fn new() -> Gate {
+        let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+        gate.set_nonblocking(true).unwrap();
+        Gate(gate)
+    }
+
+    fn port(&self) -> u16 {
+        self.0.local_addr().unwrap().port()
+    }
+
+    fn accept(&self) -> TcpStream {
+        let start = Instant::now();
+        loop {
+            match self.0.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+                    return socket;
+                }
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+            }
+            assert!(start.elapsed() < TIMEOUT * 3, "the program did not connect");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The number that the program sent, and the connection on which it waits for an answer.
+    fn told(&self) -> (u16, TcpStream) {
+        let mut socket = self.accept();
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        let request = String::from_utf8(request).unwrap();
+        let path = request.split(' ').nth(1).unwrap();
+        (path[1..].parse().unwrap(), socket)
+    }
+}
+
+fn go_on(mut gate: TcpStream) {
+    gate.write_all(b"HTTP/1.1 200 OK\r\n\r\nok").unwrap();
+}
+
+struct Native {
+    child: Child,
+    binary: PathBuf,
+    port: u16,
+    // Keeps `main` waiting.
+    _gate: TcpStream,
+}
+
+impl Native {
+    /// Builds a program that serves `start` and runs it until the value is dropped.
+    fn new(functions: &str, start: &str) -> Native {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let binary = std::env::temp_dir().join(format!("axiom-http-{}-{id}", std::process::id()));
+        let gate = Gate::new();
+        support::cli(
+            &program(functions, start, gate.port()),
+            &["build", "-o", binary.to_str().unwrap()],
+            0,
+        );
+        let mut child = Command::new(&binary)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let told = std::panic::catch_unwind(|| gate.told());
+        let Ok((port, gate)) = told else {
+            let _ = child.kill();
+            panic!("the server did not start");
+        };
+        Native {
+            child,
+            binary,
+            port,
+            _gate: gate,
+        }
+    }
+
+    fn assert_runs(&mut self) {
+        assert_eq!(self.child.try_wait().unwrap(), None, "the server ended");
+    }
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.binary);
+    }
+}
+
+fn program(functions: &str, start: &str, gate: u16) -> String {
+    format!(
+        r#"module m
+        {functions}
+        fn main() -> u64 uses {{ Net }} {{
+            {start}
+            let go = sanitize(Net.http_get("127.0.0.1", {gate}, f"/{{port}}"));
+            port + Str.len(go) - 2
+        }}"#
+    )
+}
+
+fn connect(port: u16) -> TcpStream {
+    let socket = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), TIMEOUT).unwrap();
+    socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+    socket.set_write_timeout(Some(TIMEOUT)).unwrap();
+    socket
+}
+
+fn read_reply(socket: &mut TcpStream) -> (u16, String) {
+    let mut reply = Vec::new();
+    socket.read_to_end(&mut reply).unwrap();
+    let reply = String::from_utf8(reply).unwrap();
+    let (head, body) = reply.split_once("\r\n\r\n").expect(&reply);
+    let length = format!("Content-Length: {}", body.len());
+    assert!(head.lines().any(|l| l == length), "{head}: {}", body.len());
+    (head[9..12].parse().unwrap(), body.to_string())
+}
+
+fn ask(port: u16, request: &[u8]) -> (u16, String) {
+    let mut socket = connect(port);
+    socket.write_all(request).unwrap();
+    read_reply(&mut socket)
+}
+
+fn post(path: &str, body: &str) -> Vec<u8> {
+    let length = body.len();
+    format!("POST {path} HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{body}").into_bytes()
+}
+
+/// Closing then resets the connection, and does not end it in order.
+fn reset(socket: TcpStream) {
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const [i32; 2], size: u32) -> i32;
+    }
+    let (level, name) = if cfg!(target_os = "macos") {
+        (0xffff, 0x80)
+    } else {
+        (1, 13)
+    };
+    assert_eq!(
+        unsafe { setsockopt(socket.as_raw_fd(), level, name, &[1, 0], 8) },
+        0
+    );
+}
+
+#[test]
+fn the_client_sends_exactly_its_request() {
+    let long = "a".repeat(3000);
+    for (call, head, body) in [
+        (
+            "Net.http_get(\"127.0.0.1\", PORT, p)",
+            format!("GET /{long} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+            String::new(),
+        ),
+        (
+            "Net.http_post(\"127.0.0.1\", PORT, \"/x\", p)",
+            "POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3001\r\nConnection: close\r\n\r\n"
+                .to_string(),
+            format!("/{long}"),
+        ),
+    ] {
+        let gate = Gate::new();
+        let source = format!(
+            r#"module m
+            fn main() -> u64 uses {{ Net }} {{
+                let mut p = "/";
+                for i in 0..300 {{ p = f"{{p}}aaaaaaaaaa"; }}
+                Str.len(sanitize({}))
+            }}"#,
+            call.replace("PORT", &gate.port().to_string())
+        );
+        let run = std::thread::spawn(move || jit(&source));
+        let mut socket = gate.accept();
+        let expected = head + &body;
+        let mut request = vec![0; expected.len()];
+        socket.read_exact(&mut request).unwrap();
+        assert_eq!(String::from_utf8_lossy(&request), expected);
+        // Nothing else follows, not even a moment later.
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(socket.read(&mut [0]).is_err());
+        go_on(socket);
+        assert_eq!(run.join().unwrap(), Ok(2));
+    }
+}
+
+fn jit(source: &str) -> Result<u64, String> {
+    match jit_run_native(&parse_module(source).unwrap())?.value {
+        JitValue::U64(value) => Ok(value),
+        other => panic!("{other:?}"),
+    }
+}
+
+const HANDLERS: &str = r#"
+    fn hello(param: str, _body: str) -> str { f"hi {param}" }
+    fn less(param: str, _body: str) -> str { let n: u64 = Str.to_u64(param); f"{n - 1}" }
+    fn dump(_param: str, _body: str) -> str {
+        let mut s = "0123456789abcdef";
+        for i in 0..19 { s = f"{s}{s}"; }
+        s
+    }
+    fn later(param: str, _body: str) -> str {
+        let ch = Channel.new();
+        spawn { ch.send(Str.len(param)); }
+        f"{ch.recv()}"
+    }"#;
+
+fn router(serve: &str) -> String {
+    format!(
+        r#"let r = HttpRouter.new();
+        r.route_fn("GET", "/hi/:n", hello);
+        r.route_fn("GET", "/less/:n", less);
+        r.route_fn("GET", "/later/:n", later);
+        r.route_fn("GET", "/dump", dump);
+        {serve}"#
+    )
+}
+
+/// Runs a program in this process, calls `during` while it serves, and checks that nothing is left.
+fn jit_server<T>(start: &str, during: impl FnOnce(u16) -> T) -> Result<u64, String> {
+    let gate = Gate::new();
+    let source = program(HANDLERS, start, gate.port());
+    let run = std::thread::spawn(move || jit(&source));
+    let (port, waiting) = gate.told();
+    // The clients stay connected until the run has ended.
+    let clients = during(port);
+    let start = Instant::now();
+    go_on(waiting);
+    let result = run.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5), "{result:?}");
+    drop(clients);
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    if let Ok(value) = result {
+        assert_eq!(value, u64::from(port));
+    }
+    result
+}
+
+#[test]
+fn a_jit_server_ends_with_its_program() {
+    for mode in MODES {
+        let start = router(&format!("let port = r.{mode}(0);"));
+        for request in ["/hi/x", "/later/abc"] {
+            let run = jit_server(&start, |port| {
+                ask(port, format!("GET {request} HTTP/1.1\r\n\r\n").as_bytes())
+            });
+            assert!(run.is_ok(), "{run:?}");
+        }
+        // Clients that send nothing, half a request, or do not read their reply.
+        let run = jit_server(&start, |port| {
+            let mut partial = connect(port);
+            partial.write_all(b"GET /hi/x HT").unwrap();
+            let mut stalled = connect(port);
+            stalled.write_all(b"GET /dump HTTP/1.1\r\n\r\n").unwrap();
+            stalled.read_exact(&mut [0]).unwrap();
+            [connect(port), partial, stalled]
+        });
+        assert!(run.is_ok(), "{run:?}");
+    }
+    let run = jit_server("let port: u64 = Net.http_serve(0, \"fixed\");", |port| {
+        assert_eq!(
+            ask(port, b"GET /any HTTP/1.1\r\n\r\n"),
+            (200, "fixed".into())
+        );
+        connect(port)
+    });
+    assert!(run.is_ok(), "{run:?}");
+    let run = jit_server(
+        r#"let ch = Channel.new();
+        spawn {
+            let r = HttpRouter.new();
+            r.route_fn("GET", "/hi/:n", hello);
+            ch.send(r.serve(0));
+        }
+        let port: u64 = ch.recv();"#,
+        |port| {
+            assert_eq!(
+                ask(port, b"GET /hi/x HTTP/1.1\r\n\r\n"),
+                (200, "hi x".into())
+            );
+            connect(port)
+        },
+    );
+    assert!(run.is_ok(), "{run:?}");
+}
+
+#[test]
+fn a_fault_in_a_jit_handler_fails_the_program_and_not_the_process() {
+    for mode in MODES {
+        let start = router(&format!("let port = r.{mode}(0);"));
+        let run = jit_server(&start, |port| {
+            let (status, _) = ask(port, b"GET /less/0 HTTP/1.1\r\n\r\n");
+            assert_eq!(status, 500);
+        });
+        assert_eq!(run, Err("arithmetic underflow".into()));
+    }
+}
+
+const PAGES: &str = r#"
+    fn pay(param: str, body: str) -> str { f"{param}:{Str.len(body)}:{body}" }
+    fn root(_param: str, _body: str) -> str { "ROOT" }
+    fn dump(_param: str, _body: str) -> str {
+        let mut s = "0123456789abcdef";
+        for i in 0..17 { s = f"{s}{s}"; }
+        s
+    }"#;
+
+fn pages(mode: &str) -> String {
+    format!(
+        r#"let mut page = "0123456789abcdef";
+        for i in 0..8 {{ page = f"{{page}}{{page}}"; }}
+        let r = HttpRouter.new();
+        r.route_fn("POST", "/pay/:id", pay);
+        r.route_fn("GET", "/", root);
+        r.route_fn("GET", "/dump", dump);
+        r.route("/page", page);
+        r.route("/t/:id", "id=:id idx=:idx");
+        let port = r.{mode}(0);"#
+    )
+}
+
+#[test]
+fn whole_requests_get_whole_replies() {
+    for mode in MODES {
+        let mut server = Native::new(PAGES, &pages(mode));
+        let port = server.port;
+
+        let body = "y".repeat(5000);
+        let long = "v".repeat(1000);
+        for (request, expected) in [
+            (post("/pay/7", "x=100"), "7:5:x=100".to_string()),
+            (post("/pay/7", &body), format!("7:5000:{body}")),
+            (post(&format!("/pay/{long}"), ""), format!("{long}:0:")),
+            (
+                b"GET /page HTTP/1.1\r\n\r\n".to_vec(),
+                "0123456789abcdef".repeat(256),
+            ),
+            (
+                b"GET /t/42 HTTP/1.1\r\n\r\n".to_vec(),
+                "id=42 idx=:idx".to_string(),
+            ),
+        ] {
+            assert_eq!(ask(port, &request), (200, expected), "{mode}");
+        }
+
+        // In pieces, first of one byte and then with the body on its own.
+        let mut socket = connect(port);
+        socket.set_nodelay(true).unwrap();
+        let request = post("/pay/7", "x=100");
+        for byte in &request[..request.len() - 5] {
+            socket.write_all(&[*byte]).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        socket.write_all(b"x=100").unwrap();
+        assert_eq!(read_reply(&mut socket), (200, "7:5:x=100".into()), "{mode}");
+
+        // The reply is larger than the buffers of both sockets.
+        let mut socket = connect(port);
+        socket.write_all(b"GET /dump HTTP/1.1\r\n\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let (status, dump) = read_reply(&mut socket);
+        assert_eq!((status, dump.len()), (200, 2 << 20), "{mode}");
+
+        let mut socket = connect(port);
+        socket
+            .write_all(b"POST /pay/7 HTTP/1.1\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n")
+            .unwrap();
+        let mut interim = [0; 25];
+        socket.read_exact(&mut interim).unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        socket.write_all(b"ok").unwrap();
+        assert_eq!(read_reply(&mut socket), (200, "7:2:ok".into()), "{mode}");
+        server.assert_runs();
+    }
+}
+
+#[test]
+fn a_request_that_cannot_be_read_never_reaches_a_handler() {
+    let head = |lines: &str| format!("POST /pay/7 HTTP/1.1\r\n{lines}\r\n\r\n");
+    let cases = [
+        (404, format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(300))),
+        (414, format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(9000))),
+        (400, "\x16\x03\x01garbage".into()),
+        (400, "GET /\r\n\r\n".into()),
+        (400, "GET / HTTP/1.1\n\n".into()),
+        (400, "GET / HTTP/1.1\r\nno colon\r\n\r\n".into()),
+        (
+            501,
+            head("Transfer-Encoding: chunked") + "5\r\nx=100\r\n0\r\n\r\n",
+        ),
+        // These do not send the body.
+        (413, head("Content-Length: 16777217")),
+        (413, head("Content-Length: 99999999999999999999999999")),
+        (400, head("Content-Length: 5\r\nContent-Length: 6")),
+        (400, head("Content-Length: -5")),
+        (400, head("Content-Length: ")),
+        (400, head("Content-Length: 5") + "a\0b=1"),
+    ];
+    for mode in MODES {
+        let mut server = Native::new(PAGES, &pages(mode));
+        for (status, request) in &cases {
+            let (got, body) = ask(server.port, request.as_bytes());
+            let shown: String = request.chars().take(80).collect();
+            assert_eq!(got, *status, "{mode} {shown:?}");
+            assert!(!body.contains("ROOT") && !body.contains("7:"), "{body}");
+        }
+        // The client ends in the middle of the body.
+        let mut socket = connect(server.port);
+        socket
+            .write_all(head("Content-Length: 5").as_bytes())
+            .unwrap();
+        socket.write_all(b"x=1").unwrap();
+        socket.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(read_reply(&mut socket).0, 400, "{mode}");
+        server.assert_runs();
+    }
+}
+
+#[test]
+fn a_native_server_goes_on_whatever_its_clients_do() {
+    let fixed = "let port: u64 = Net.http_serve(0, \"ROOT\");";
+    let starts = MODES.map(pages);
+    for start in [starts[0].as_str(), starts[1].as_str(), fixed] {
+        let mut server = Native::new(PAGES, start);
+        let port = server.port;
+        let get = || ask(port, b"GET / HTTP/1.1\r\n\r\n");
+        for _ in 0..200 {
+            let mut socket = connect(port);
+            // An earlier reset is no error of this client.
+            let _ = socket.write_all(b"GET / HTTP/1.1\r\n\r\n");
+            reset(socket);
+        }
+        for i in 0..600 {
+            assert_eq!(get(), (200, "ROOT".into()), "request {i}: {start}");
+        }
+        let silent: Vec<_> = (0..100).map(|_| connect(port)).collect();
+        assert_eq!(get(), (200, "ROOT".into()), "{start}");
+        // Closed without a byte, more often than there may ever be handler threads.
+        drop(silent);
+        for _ in 0..300 {
+            drop(connect(port));
+        }
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(get(), (200, "ROOT".into()), "after a pause: {start}");
+        server.assert_runs();
+    }
+}
