@@ -444,6 +444,7 @@ impl Parser {
         Ok(TableDef {
             tier,
             durable,
+            declared: name.clone(),
             name,
             fields,
             span,

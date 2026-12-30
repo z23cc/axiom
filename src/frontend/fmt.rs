@@ -324,6 +324,7 @@ fn format_table(t: &TableDef) -> String {
         tier,
         durable,
         name,
+        declared: _,
         fields,
         span: _,
     } = t;

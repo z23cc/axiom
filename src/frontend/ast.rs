@@ -179,6 +179,8 @@ pub struct TableDef {
     pub tier: Tier,
     pub durable: bool,
     pub name: String,
+    /// The name in the source. Joining modules can change `name`.
+    pub declared: String,
     pub fields: Vec<FieldDef>,
     pub span: Span,
 }
