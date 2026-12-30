@@ -329,11 +329,11 @@ pub fn __json_is_u64_text(s: str) -> bool {
     true
 }
 
-struct JsonUtf8 {
+struct __JsonUtf8 {
     priv data: Vec<u8>,
 }
 
-impl JsonUtf8 {
+impl __JsonUtf8 {
     // `c` is a Unicode scalar value, so the bytes stay valid UTF-8.
     priv fn push_scalar(mut self, c: u64) -> unit {
         if c < 0x80 {
@@ -371,10 +371,14 @@ fn __json_hex4(s: str, pos: u64) -> u64 {
     v
 }
 
-// Decodes the string token `s[start..end]`, which `__json_skip_string` accepted. The result keeps
-// its quotes. It is empty if a `str` cannot hold the text: U+0000, or half of a surrogate pair.
+// Decodes the string token `s[start..end]`. The result keeps its quotes. It is empty if there is
+// no such token, or if a `str` cannot hold the text: U+0000, or half of a surrogate pair.
 pub fn __json_decode_str(s: str, start: u64, end: u64) -> str {
-    let mut out = JsonUtf8 { data: Vec<u8>.with_capacity(end - start) };
+    let n: u64 = Str.len(s);
+    if end > n || __json_skip_string(s, start, n) != end {
+        return "";
+    }
+    let mut out = __JsonUtf8 { data: Vec<u8>.with_capacity(end - start) };
     let mut i: u64 = start;
     while i < end {
         let b: u64 = Str.byte_at(s, i);

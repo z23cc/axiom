@@ -584,10 +584,8 @@ impl Parser {
                     .rsplit("::")
                     .next()
                     .unwrap_or(&name)
-                    .chars()
-                    .next()
-                    .map(|c| c.is_uppercase())
-                    .unwrap_or(false);
+                    .trim_start_matches('_')
+                    .starts_with(char::is_uppercase);
                 if is_upper_head && self.check(&TokenKind::Lt) {
                     if let Some(targs) = self.try_parse_expr_type_args() {
                         if name == "Channel" && targs == "u64" {
