@@ -253,7 +253,7 @@ fn par_for_covers_a_range_that_ends_at_the_largest_integer() {
             n
         }";
     runs(source, ALL, "2001");
-    stops(
+    stops_native(
         "module wide
          fn main() -> u64 {
              let v = [1, 2, 3];
