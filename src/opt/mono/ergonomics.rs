@@ -1,15 +1,15 @@
-use super::closures::{changes_in_place, free_vars};
+use super::closures::free_vars;
+use super::loop_vectors::{gives_new_value, Names};
 use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
-use crate::opt::egraph::{collect_expr_mutated_vars, collect_loop_mutated_vars, MutatedVars};
+use crate::opt::egraph::collect_expr_mutated_vars;
 use crate::opt::generic_fns::{lookup, Env};
 use crate::opt::operands::{
     cannot_fail, is_constant, move_out, only_reads, operands, InOrder, Role,
 };
 use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes, TryKind};
-use std::rc::Rc;
 
 // PART 0A-0: REAL `?` (`Expr::Try`) PROPAGATION LOWERING FOR `Option<T>` / `Result<T, E>`
 // ============================================================================
@@ -769,120 +769,81 @@ fn lower_try_expr(
 // PART 0A: ERGONOMIC LOWERING (`[a,b,c]`, `for x in vec`, `v[i]`) + BOUNDS ELISION
 // ============================================================================
 
-#[derive(Clone)]
+/// What is known about the variables of a function, which all have different names.
 struct Bounds<'a> {
-    indices: BTreeMap<String, String>,
     limits: BTreeSet<&'a str>,
     presize: bool,
-    /// The variables whose vectors can get shorter wherever a closure runs.
-    in_closures: Rc<BTreeSet<String>>,
-}
-
-/// Finds what the closures of a function use, if they change anything in place.
-struct ClosureChanges(BTreeSet<String>);
-
-impl MutatedVars for ClosureChanges {
-    fn rebound(&mut self, _name: &str) {}
-
-    fn changed_in_place(&mut self, _name: &str) {}
-
-    fn closure(&mut self, params: &[String], body: &Expr) {
-        if changes_in_place(body) {
-            self.0.extend(free_vars(params, body));
-        }
-    }
-}
-
-/// What some code does with the variable `name`, which holds a vector.
-struct VectorChanges<'a> {
-    name: &'a str,
-    /// The name stands for another vector.
-    rebound: bool,
-    /// The length of what the name stands for is not the same any more.
-    resized: bool,
-    /// An element is gone or has another value.
-    replaced: bool,
-}
-
-impl<'a> VectorChanges<'a> {
-    fn of(name: &'a str, body: &Block) -> Self {
-        let mut changes = Self {
-            name,
-            rebound: false,
-            resized: false,
-            replaced: false,
-        };
-        collect_loop_mutated_vars(body, &mut changes);
-        changes
-    }
-}
-
-impl MutatedVars for VectorChanges<'_> {
-    fn rebound(&mut self, name: &str) {
-        if name == self.name {
-            self.rebound = true;
-            self.resized = true;
-        }
-    }
-
-    fn changed_in_place(&mut self, name: &str) {
-        self.resized |= name == self.name;
-        self.replaced |= name == self.name;
-    }
-
-    fn element_set(&mut self, name: &str) {
-        self.replaced |= name == self.name;
-    }
-
-    fn pushed(&mut self, name: &str) {
-        self.resized |= name == self.name;
-    }
+    names: Names,
+    /// Whether a closure of the module changes anything in place.
+    closures_change: bool,
 }
 
 impl<'a> Bounds<'a> {
-    fn new(params: &'a [Param], body: &Block, presize: bool) -> Self {
-        let mut changes = ClosureChanges(BTreeSet::new());
-        collect_loop_mutated_vars(body, &mut changes);
+    fn new(params: &'a [Param], names: Names, (presize, closures_change): (bool, bool)) -> Self {
         Self {
-            indices: BTreeMap::new(),
             limits: (if presize { params } else { &[] })
                 .iter()
                 .filter(|p| p.mode == ParamMode::Read && p.ty == TypeExpr::U64)
                 .map(|p| p.name.as_str())
                 .collect(),
             presize,
-            in_closures: Rc::new(changes.0),
+            names,
+            closures_change,
         }
     }
+}
 
-    /// The bounds for code where any name can stand for a new variable.
-    fn unknown(&self) -> Self {
-        Self {
-            indices: BTreeMap::new(),
-            limits: BTreeSet::new(),
-            presize: self.presize,
-            in_closures: self.in_closures.clone(),
-        }
+fn method_call<const N: usize>(receiver: &str, method: &str, args: [Expr; N], span: Span) -> Expr {
+    let arg = |expr| CallArg {
+        mode: ParamMode::Read,
+        expr,
+        span,
+    };
+    Expr::MethodCall {
+        receiver: receiver.to_string(),
+        method: method.to_string(),
+        args: args.into_iter().map(arg).collect(),
+        span,
     }
+}
 
-    /// Whether `body` can change the length of `vector`, which has the name `name` in it.
-    fn resizes(&self, body: &Block, vector: &Expr, name: &str) -> bool {
-        let used = free_vars(&[], vector);
-        !self.in_closures.is_disjoint(&used) || VectorChanges::of(name, body).resized
-    }
-
-    /// Whether `body` can change or remove an element of `vector`.
-    fn replaces(&self, body: &Block, vector: &Expr) -> bool {
-        let used = free_vars(&[], vector);
-        !self.in_closures.is_disjoint(&used)
-            || (used.iter()).any(|name| VectorChanges::of(name, body).replaced)
-    }
-
-    /// Forgets what is known about `name`, which stands for a new variable from here on.
-    fn hide(&mut self, name: &str) {
-        self.indices
-            .retain(|index, vec| index != name && vec != name);
-        self.limits.remove(name);
+/// Makes the variable `copy` with the elements of `vector`, which has the type `ty`.
+fn copy_vector(vector: &str, copy: &str, ty: Option<&TypeExpr>, span: Span, out: &mut Vec<Stmt>) {
+    let len = method_call(vector, "len", [], span);
+    let packed = match ty {
+        Some(TypeExpr::Named(name)) if name == "Vec<u8>" => Some("new_u8"),
+        Some(TypeExpr::Named(name)) if name == "Vec<f32>" => Some("new_f32"),
+        _ => None,
+    };
+    let value = match packed {
+        Some(ctor) => method_call("Vec", ctor, [], span),
+        None => method_call(vector, "slice", [Expr::IntLit(0, span), len.clone()], span),
+    };
+    out.push(Stmt::Let {
+        mutable: packed.is_some(),
+        name: copy.to_string(),
+        ty: None,
+        value,
+        span,
+    });
+    // No packed vector has a `slice`.
+    if packed.is_some() {
+        let var = format!("{copy}_i");
+        let elem = method_call(vector, "get", [Expr::Var(var.clone(), span)], span);
+        out.push(Stmt::ForRange {
+            var,
+            start: Expr::IntLit(0, span),
+            end: len,
+            body: Block {
+                stmts: vec![Stmt::ExprStmt {
+                    expr: method_call(copy, "push", [elem], span),
+                    span,
+                }],
+                tail: None,
+                span,
+            },
+            span,
+        });
     }
 }
 
@@ -915,49 +876,37 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
             _ => None,
         })
         .collect();
-    let mut counter = 0usize;
+    let mut bodies: Vec<(&[Param], Option<&str>, &mut Block)> = Vec::new();
     for item in &mut m.items {
         match item {
-            Item::Fn(f) => {
-                let mut locals = locals_of(&f.params, None);
-                let mut safe_bounds = Bounds::new(&f.params, &f.body, presize);
-                lower_ergo_block(
+            Item::Fn(f) => bodies.push((&f.params, None, &mut f.body)),
+            Item::Test(t) => bodies.push((&[], None, &mut t.body)),
+            Item::Impl(im) => bodies.extend((im.methods.iter_mut()).map(|f| {
+                (
+                    f.params.as_slice(),
+                    Some(im.target_ty.as_str()),
                     &mut f.body,
-                    &table_names,
-                    &mut locals,
-                    &mut safe_bounds,
-                    &mut counter,
-                    stats,
-                );
-            }
-            Item::Test(t) => {
-                let mut locals = locals_of(&[], None);
-                let mut safe_bounds = Bounds::new(&[], &t.body, presize);
-                lower_ergo_block(
-                    &mut t.body,
-                    &table_names,
-                    &mut locals,
-                    &mut safe_bounds,
-                    &mut counter,
-                    stats,
-                );
-            }
-            Item::Impl(im) => {
-                for mf in &mut im.methods {
-                    let mut locals = locals_of(&mf.params, Some(&im.target_ty));
-                    let mut safe_bounds = Bounds::new(&mf.params, &mf.body, presize);
-                    lower_ergo_block(
-                        &mut mf.body,
-                        &table_names,
-                        &mut locals,
-                        &mut safe_bounds,
-                        &mut counter,
-                        stats,
-                    );
-                }
-            }
+                )
+            })),
             _ => {}
         }
+    }
+    let names: Vec<_> = (bodies.iter_mut())
+        .map(|(.., body)| Names::of(body))
+        .collect();
+    let closures_change = names.iter().any(|names| names.closures_change);
+    let mut counter = 0usize;
+    for ((params, target, body), names) in bodies.into_iter().zip(names) {
+        let mut locals = locals_of(params, target);
+        let bounds = Bounds::new(params, names, (presize, closures_change));
+        lower_ergo_block(
+            body,
+            &table_names,
+            &mut locals,
+            &bounds,
+            &mut counter,
+            stats,
+        );
     }
 }
 
@@ -973,19 +922,6 @@ struct Locals<'t> {
 impl Locals<'_> {
     fn ty_of(&self, e: &Expr) -> Option<TypeExpr> {
         self.types.expr_ty(e, &lookup(&self.vars))
-    }
-
-    /// The name of the type of `var`, if it is one of the vectors that have a type of their own in
-    /// the runtime.
-    fn vector(&self, var: &str) -> Option<&str> {
-        let ty = self.vars.get(var)?.as_ref()?;
-        let TypeExpr::Named(name) = self.types.resolve(ty) else {
-            return None;
-        };
-        let known = [
-            "Vec", "Vec<u64>", "Vec<f64>", "Vec<str>", "Vec<u8>", "Vec<f32>",
-        ];
-        known.contains(&name.as_str()).then_some(name)
     }
 
     /// Gives the operand `e` a variable. A variable with a container stays where it is, because a
@@ -1058,7 +994,7 @@ fn lower_ergo_in_place(
     e: &mut Expr,
     table_names: &BTreeSet<String>,
     locals: &mut Locals<'_>,
-    safe_bounds: &Bounds<'_>,
+    bounds: &Bounds<'_>,
     counter: &mut usize,
     stats: &mut MonoStats,
 ) {
@@ -1067,7 +1003,7 @@ fn lower_ergo_in_place(
         e,
         table_names,
         locals,
-        safe_bounds,
+        bounds,
         &mut literals,
         counter,
         stats,
@@ -1115,7 +1051,7 @@ fn lower_ergo_operands<'e>(
     operands: impl IntoIterator<Item = (&'e mut Expr, Role)>,
     table_names: &BTreeSet<String>,
     locals: &mut Locals<'_>,
-    safe_bounds: &Bounds<'_>,
+    bounds: &Bounds<'_>,
     hoist: &mut Vec<Stmt>,
     counter: &mut usize,
     stats: &mut MonoStats,
@@ -1124,17 +1060,9 @@ fn lower_ergo_operands<'e>(
     for (e, role) in operands {
         let mut moved = Vec::new();
         if role == Role::InPlace {
-            lower_ergo_in_place(e, table_names, locals, safe_bounds, counter, stats);
+            lower_ergo_in_place(e, table_names, locals, bounds, counter, stats);
         } else {
-            lower_ergo_expr(
-                e,
-                table_names,
-                locals,
-                safe_bounds,
-                &mut moved,
-                counter,
-                stats,
-            );
+            lower_ergo_expr(e, table_names, locals, bounds, &mut moved, counter, stats);
         }
         order.add((e, role), moved, hoist, |e, hoist| {
             locals.bind_operand(e, counter, hoist);
@@ -1146,7 +1074,7 @@ fn lower_ergo_expr(
     e: &mut Expr,
     table_names: &BTreeSet<String>,
     locals: &mut Locals<'_>,
-    safe_bounds: &Bounds<'_>,
+    bounds: &Bounds<'_>,
     hoist: &mut Vec<Stmt>,
     counter: &mut usize,
     stats: &mut MonoStats,
@@ -1158,7 +1086,7 @@ fn lower_ergo_expr(
                 elems.iter_mut().map(|e| (e, Role::Value)),
                 table_names,
                 locals,
-                safe_bounds,
+                bounds,
                 hoist,
                 counter,
                 stats,
@@ -1184,40 +1112,14 @@ fn lower_ergo_expr(
             *e = Expr::Var(tmp, s);
         }
         Expr::TableIndex { table, key, span } if !table_names.contains(table) => {
-            let tname = table.clone();
-            let s = *span;
-            lower_ergo_expr(key, table_names, locals, safe_bounds, hoist, counter, stats);
-            let is_safe = locals.vector(&tname).is_some()
-                && matches!(key.as_ref(), Expr::Var(kv, _) if safe_bounds.indices.get(kv) == Some(&tname));
-            let method = if is_safe {
-                stats.bounds_checks_elided += 1;
-                "get_unchecked"
-            } else {
-                "get"
-            };
-            *e = Expr::MethodCall {
-                receiver: tname,
-                method: method.into(),
-                args: vec![CallArg {
-                    mode: ParamMode::Read,
-                    expr: (**key).clone(),
-                    span: s,
-                }],
-                span: s,
-            };
+            lower_ergo_expr(key, table_names, locals, bounds, hoist, counter, stats);
+            *e = method_call(table, "get", [(**key).clone()], *span);
         }
         // The literals in the arguments of a call are made in the arguments: a variable made before
         // the statement would keep a literal that the call takes.
         Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
             for a in args {
-                lower_ergo_in_place(
-                    &mut a.expr,
-                    table_names,
-                    locals,
-                    safe_bounds,
-                    counter,
-                    stats,
-                );
+                lower_ergo_in_place(&mut a.expr, table_names, locals, bounds, counter, stats);
             }
             make_closures_first(e, locals, hoist, counter);
         }
@@ -1227,7 +1129,7 @@ fn lower_ergo_expr(
                 [(receiver.as_mut(), Role::Value)].into_iter().chain(args),
                 table_names,
                 locals,
-                safe_bounds,
+                bounds,
                 hoist,
                 counter,
                 stats,
@@ -1239,19 +1141,9 @@ fn lower_ergo_expr(
             else_blk,
             ..
         } => {
-            lower_ergo_expr(
-                cond,
-                table_names,
-                locals,
-                safe_bounds,
-                hoist,
-                counter,
-                stats,
-            );
-            let mut sb1 = safe_bounds.clone();
-            lower_ergo_block(then_blk, table_names, locals, &mut sb1, counter, stats);
-            let mut sb2 = safe_bounds.clone();
-            lower_ergo_block(else_blk, table_names, locals, &mut sb2, counter, stats);
+            lower_ergo_expr(cond, table_names, locals, bounds, hoist, counter, stats);
+            lower_ergo_block(then_blk, table_names, locals, bounds, counter, stats);
+            lower_ergo_block(else_blk, table_names, locals, bounds, counter, stats);
         }
         Expr::Match {
             scrutinee, arms, ..
@@ -1268,59 +1160,43 @@ fn lower_ergo_expr(
                 scrutinee,
                 table_names,
                 locals,
-                safe_bounds,
+                bounds,
                 hoist,
                 counter,
                 stats,
             );
-            // The variables of a pattern can hide an index or its vector.
-            let unknown = safe_bounds.unknown();
             for (a, bound) in arms.iter_mut().zip(bound) {
-                let bounds = match a.pattern {
-                    Pattern::Bind(_) | Pattern::Tuple(_) | Pattern::Or(_) => &unknown,
-                    Pattern::Variant { bind: Some(_), .. } => &unknown,
-                    _ => safe_bounds,
-                };
-                let hidden = bind(&mut locals.vars, bound);
+                locals.vars.extend(bound);
                 for e in a.guard.iter_mut().chain([&mut a.body]) {
                     lower_ergo_in_place(e, table_names, locals, bounds, counter, stats);
                 }
-                unbind(&mut locals.vars, hidden);
             }
         }
         Expr::Closure { params, body, .. } => {
-            let hidden = bind(&mut locals.vars, params.iter().map(|p| (p.clone(), None)));
-            let bounds = safe_bounds.unknown();
-            lower_ergo_in_place(body, table_names, locals, &bounds, counter, stats);
-            unbind(&mut locals.vars, hidden);
+            locals.vars.extend(params.iter().map(|p| (p.clone(), None)));
+            lower_ergo_in_place(body, table_names, locals, bounds, counter, stats);
         }
         Expr::Handle {
             body, effect, arms, ..
         } => {
-            lower_ergo_in_place(body, table_names, locals, safe_bounds, counter, stats);
-            let bounds = safe_bounds.unknown();
+            lower_ergo_in_place(body, table_names, locals, bounds, counter, stats);
             for arm in arms {
                 let op = locals.types.effect_op(effect, &arm.op_name);
                 let tys = op.into_iter().flat_map(|op| &op.params);
                 let tys = tys.map(|p| Some(p.ty.clone()));
                 let params = arm.params.iter().cloned();
-                let hidden = bind(
-                    &mut locals.vars,
-                    params.zip(tys.chain(std::iter::repeat(None))),
-                );
-                lower_ergo_in_place(&mut arm.body, table_names, locals, &bounds, counter, stats);
-                unbind(&mut locals.vars, hidden);
+                (locals.vars).extend(params.zip(tys.chain(std::iter::repeat(None))));
+                lower_ergo_in_place(&mut arm.body, table_names, locals, bounds, counter, stats);
             }
         }
         Expr::TierRpc { body, .. } => {
-            let mut bounds = safe_bounds.unknown();
-            lower_ergo_block(body, table_names, locals, &mut bounds, counter, stats);
+            lower_ergo_block(body, table_names, locals, bounds, counter, stats);
         }
         _ => lower_ergo_operands(
             operands(e),
             table_names,
             locals,
-            safe_bounds,
+            bounds,
             hoist,
             counter,
             stats,
@@ -1651,13 +1527,12 @@ fn lower_ergo_block(
     blk: &mut Block,
     table_names: &BTreeSet<String>,
     locals: &mut Locals<'_>,
-    safe_bounds: &mut Bounds<'_>,
+    bounds: &Bounds<'_>,
     counter: &mut usize,
     stats: &mut MonoStats,
 ) {
     let orig = std::mem::take(&mut blk.stmts);
     let mut out = Vec::with_capacity(orig.len());
-    let mut hidden = Hidden::new();
     for mut stmt in orig {
         let mut hoist = Vec::new();
         match &mut stmt {
@@ -1689,7 +1564,7 @@ fn lower_ergo_block(
                         elems.iter_mut().map(|e| (e, Role::Value)),
                         table_names,
                         locals,
-                        safe_bounds,
+                        bounds,
                         &mut hoist,
                         counter,
                         stats,
@@ -1700,14 +1575,8 @@ fn lower_ergo_block(
                     if ty.is_none() {
                         *ty = vty.clone();
                     }
-                    hidden.extend(bind(&mut locals.vars, [(name.clone(), vty)]));
-                    safe_bounds.hide(name);
-                    *value = Expr::MethodCall {
-                        receiver: "Vec".into(),
-                        method: ctor.into(),
-                        args: Vec::new(),
-                        span: s,
-                    };
+                    locals.vars.insert(name.clone(), vty);
+                    *value = method_call("Vec", ctor, [], s);
                     out.extend(hoist);
                     out.push(stmt);
                     out.extend(pushes);
@@ -1718,13 +1587,12 @@ fn lower_ergo_block(
                     value,
                     table_names,
                     locals,
-                    safe_bounds,
+                    bounds,
                     &mut hoist,
                     counter,
                     stats,
                 );
-                hidden.extend(bind(&mut locals.vars, [(name.clone(), known)]));
-                safe_bounds.hide(name);
+                locals.vars.insert(name.clone(), known);
                 out.extend(hoist);
                 out.push(stmt);
             }
@@ -1734,9 +1602,6 @@ fn lower_ergo_block(
                 value,
                 span,
             } => {
-                let is_safe = matches!(&*target, LValue::Index { base, index, .. }
-                    if locals.vector(base).is_some()
-                        && matches!(&**index, Expr::Var(kv, _) if safe_bounds.indices.get(kv) == Some(base)));
                 let place = match target {
                     LValue::Index { index: at, .. } | LValue::TableField { key: at, .. } => {
                         Some(at.as_mut())
@@ -1748,7 +1613,7 @@ fn lower_ergo_block(
                     operands.iter_mut().map(|e| (&mut **e, Role::Value)),
                     table_names,
                     locals,
-                    safe_bounds,
+                    bounds,
                     &mut hoist,
                     counter,
                     stats,
@@ -1768,7 +1633,6 @@ fn lower_ergo_block(
                 }
                 if let LValue::Index { base, index, .. } = target {
                     let s = *span;
-                    let bname = base.clone();
                     let idx_expr = (**index).clone();
                     let new_val = match op {
                         AssignOp::Assign => value.clone(),
@@ -1778,45 +1642,14 @@ fn lower_ergo_block(
                             } else {
                                 BinOp::Sub
                             },
-                            lhs: Box::new(Expr::MethodCall {
-                                receiver: bname.clone(),
-                                method: if is_safe { "get_unchecked" } else { "get" }.into(),
-                                args: vec![CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: idx_expr.clone(),
-                                    span: s,
-                                }],
-                                span: s,
-                            }),
+                            lhs: Box::new(method_call(base, "get", [idx_expr.clone()], s)),
                             rhs: Box::new(value.clone()),
                             span: s,
                         },
                     };
-                    let set_m = if is_safe {
-                        stats.bounds_checks_elided += 1;
-                        "set_unchecked"
-                    } else {
-                        "set"
-                    };
                     out.extend(hoist);
                     out.push(Stmt::ExprStmt {
-                        expr: Expr::MethodCall {
-                            receiver: bname,
-                            method: set_m.into(),
-                            args: vec![
-                                CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: idx_expr,
-                                    span: s,
-                                },
-                                CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: new_val,
-                                    span: s,
-                                },
-                            ],
-                            span: s,
-                        },
+                        expr: method_call(base, "set", [idx_expr, new_val], s),
                         span: s,
                     });
                     continue;
@@ -1839,7 +1672,7 @@ fn lower_ergo_block(
                     iter,
                     table_names,
                     locals,
-                    safe_bounds,
+                    bounds,
                     &mut hoist,
                     counter,
                     stats,
@@ -1847,8 +1680,11 @@ fn lower_ergo_block(
                 *counter += 1;
                 let idx_name = format!("__forin_i_{}", *counter);
                 let len_name = format!("__forin_n_{}", *counter);
+                let ty = locals.ty_of(iter);
+                locals.vars.insert(var.clone(), elem);
+                lower_ergo_block(body, table_names, locals, bounds, counter, stats);
                 let own_name = match iter {
-                    Expr::Var(name, _) if !VectorChanges::of(name, body).rebound => Some(name),
+                    Expr::Var(name, _) if !gives_new_value(body, name) => Some(name),
                     _ => None,
                 };
                 let mut recv_name = if let Some(name) = own_name {
@@ -1864,67 +1700,28 @@ fn lower_ergo_block(
                     });
                     vn
                 };
-                // The loop gives the elements that were there at its start. No packed vector has a
-                // `slice`: the loop stops when an element of one is gone.
-                let packed = matches!(iter, Expr::Var(name, _)
-                    if matches!(locals.vector(name), Some("Vec<u8>" | "Vec<f32>")));
-                let copied = !packed && safe_bounds.replaces(body, iter);
-                if copied {
+                // The loop gives the elements that were there at its start.
+                let Bounds {
+                    names,
+                    closures_change,
+                    ..
+                } = bounds;
+                if names.can_replace(
+                    (body, *closures_change),
+                    (iter, ty.as_ref()),
+                    &locals.vars,
+                    locals.types,
+                ) {
                     let copy = format!("__forin_c_{}", *counter);
-                    let arg = |expr| CallArg {
-                        mode: ParamMode::Read,
-                        expr,
-                        span: s,
-                    };
-                    let len = Expr::MethodCall {
-                        receiver: recv_name.clone(),
-                        method: "len".into(),
-                        args: Vec::new(),
-                        span: s,
-                    };
-                    hoist.push(Stmt::Let {
-                        mutable: false,
-                        name: copy.clone(),
-                        ty: None,
-                        value: Expr::MethodCall {
-                            receiver: recv_name,
-                            method: "slice".into(),
-                            args: vec![arg(Expr::IntLit(0, s)), arg(len)],
-                            span: s,
-                        },
-                        span: s,
-                    });
+                    copy_vector(&recv_name, &copy, ty.as_ref(), s, &mut hoist);
                     recv_name = copy;
-                }
-                let mut child_sb = safe_bounds.clone();
-                child_sb.hide(var);
-                let hidden = bind(&mut locals.vars, [(var.clone(), elem)]);
-                lower_ergo_block(body, table_names, locals, &mut child_sb, counter, stats);
-                unbind(&mut locals.vars, hidden);
-                let use_unchecked = copied || !safe_bounds.resizes(body, iter, &recv_name);
-                if use_unchecked {
-                    stats.bounds_checks_elided += 1;
                 }
                 let mut loop_stmts = Vec::with_capacity(1 + body.stmts.len());
                 loop_stmts.push(Stmt::Let {
                     mutable: false,
                     name: var.clone(),
                     ty: None,
-                    value: Expr::MethodCall {
-                        receiver: recv_name.clone(),
-                        method: if use_unchecked {
-                            "get_unchecked"
-                        } else {
-                            "get"
-                        }
-                        .into(),
-                        args: vec![CallArg {
-                            mode: ParamMode::Read,
-                            expr: Expr::Var(idx_name.clone(), s),
-                            span: s,
-                        }],
-                        span: s,
-                    },
+                    value: method_call(&recv_name, "get", [Expr::Var(idx_name.clone(), s)], s),
                     span: s,
                 });
                 loop_stmts.extend(std::mem::take(&mut body.stmts));
@@ -1964,30 +1761,17 @@ fn lower_ergo_block(
                     [&mut *start, end].map(|e| (e, Role::Value)),
                     table_names,
                     locals,
-                    safe_bounds,
+                    bounds,
                     &mut hoist,
                     counter,
                     stats,
                 );
-                let mut child_sb = safe_bounds.clone();
-                child_sb.hide(var);
-                if matches!(start, Expr::IntLit(0, _)) {
-                    if let Expr::MethodCall {
-                        receiver, method, ..
-                    } = &*end
-                    {
-                        if method == "len" && !safe_bounds.resizes(body, end, receiver) {
-                            child_sb.indices.insert(var.clone(), receiver.clone());
-                        }
-                    }
-                }
-                let hidden = bind(&mut locals.vars, [(var.clone(), Some(TypeExpr::U64))]);
-                lower_ergo_block(body, table_names, locals, &mut child_sb, counter, stats);
-                unbind(&mut locals.vars, hidden);
+                locals.vars.insert(var.clone(), Some(TypeExpr::U64));
+                lower_ergo_block(body, table_names, locals, bounds, counter, stats);
                 out.extend(hoist);
                 out.push(stmt);
-                if safe_bounds.presize {
-                    presize_fill(&mut out, safe_bounds, stats);
+                if bounds.presize {
+                    presize_fill(&mut out, bounds, stats);
                 }
             }
             Stmt::ParFor {
@@ -2001,16 +1785,13 @@ fn lower_ergo_block(
                     [&mut *start, end].map(|e| (e, Role::Value)),
                     table_names,
                     locals,
-                    safe_bounds,
+                    bounds,
                     &mut hoist,
                     counter,
                     stats,
                 );
-                let mut child_sb = safe_bounds.clone();
-                child_sb.hide(var);
-                let hidden = bind(&mut locals.vars, [(var.clone(), Some(TypeExpr::U64))]);
-                lower_ergo_block(body, table_names, locals, &mut child_sb, counter, stats);
-                unbind(&mut locals.vars, hidden);
+                locals.vars.insert(var.clone(), Some(TypeExpr::U64));
+                lower_ergo_block(body, table_names, locals, bounds, counter, stats);
                 out.extend(hoist);
                 out.push(stmt);
             }
@@ -2024,32 +1805,28 @@ fn lower_ergo_block(
                     cond,
                     table_names,
                     locals,
-                    safe_bounds,
+                    bounds,
                     &mut hoist,
                     counter,
                     stats,
                 );
-                let mut sb1 = safe_bounds.clone();
-                lower_ergo_block(then_blk, table_names, locals, &mut sb1, counter, stats);
+                lower_ergo_block(then_blk, table_names, locals, bounds, counter, stats);
                 if let Some(eb) = else_blk {
-                    let mut sb2 = safe_bounds.clone();
-                    lower_ergo_block(eb, table_names, locals, &mut sb2, counter, stats);
+                    lower_ergo_block(eb, table_names, locals, bounds, counter, stats);
                 }
                 out.extend(hoist);
                 out.push(stmt);
             }
             Stmt::While { cond, body, .. } => {
-                lower_ergo_in_place(cond, table_names, locals, safe_bounds, counter, stats);
-                let mut sb = safe_bounds.clone();
-                lower_ergo_block(body, table_names, locals, &mut sb, counter, stats);
+                lower_ergo_in_place(cond, table_names, locals, bounds, counter, stats);
+                lower_ergo_block(body, table_names, locals, bounds, counter, stats);
                 out.push(stmt);
-                if safe_bounds.presize {
-                    presize_fill(&mut out, safe_bounds, stats);
+                if bounds.presize {
+                    presize_fill(&mut out, bounds, stats);
                 }
             }
             Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-                let mut sb = safe_bounds.clone();
-                lower_ergo_block(body, table_names, locals, &mut sb, counter, stats);
+                lower_ergo_block(body, table_names, locals, bounds, counter, stats);
                 out.extend(hoist);
                 out.push(stmt);
             }
@@ -2058,15 +1835,7 @@ fn lower_ergo_block(
                 message: Some(v), ..
             }
             | Stmt::ExprStmt { expr: v, .. } => {
-                lower_ergo_expr(
-                    v,
-                    table_names,
-                    locals,
-                    safe_bounds,
-                    &mut hoist,
-                    counter,
-                    stats,
-                );
+                lower_ergo_expr(v, table_names, locals, bounds, &mut hoist, counter, stats);
                 out.extend(hoist);
                 out.push(stmt);
             }
@@ -2082,14 +1851,13 @@ fn lower_ergo_block(
             tail,
             table_names,
             locals,
-            safe_bounds,
+            bounds,
             &mut hoist,
             counter,
             stats,
         );
         out.extend(hoist);
     }
-    unbind(&mut locals.vars, hidden);
     blk.stmts = out;
 }
 

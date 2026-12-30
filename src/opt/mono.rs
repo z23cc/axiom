@@ -20,7 +20,6 @@ pub struct MonoStats {
     pub refinement_types_lowered: usize,
     pub comptime_exprs_folded: usize,
     pub trait_methods_monomorphized: usize,
-    pub bounds_checks_elided: usize,
     pub vector_fills_presized: usize,
     pub auto_drops_inserted: usize,
     pub ownership_moves_tracked: usize,
@@ -178,6 +177,7 @@ mod closures;
 mod comptime;
 mod effects;
 mod ergonomics;
+mod loop_vectors;
 mod pipelines;
 mod traits;
 

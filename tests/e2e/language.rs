@@ -292,14 +292,22 @@ fn main() -> u64 {
     );
 
     let m = parse_module(src).expect("parse v19_ergo_all");
-    // Verify `mono::specialize_module` elides bounds checks across `for x in`, `nums[i] += 1`, and `nums[i]`!
-    let mut m_mono = m.clone();
-    let mstats = specialize_module(&mut m_mono);
-    assert!(
-        mstats.bounds_checks_elided >= 4,
-        "expected >=4 bounds checks elided, got {:?}",
-        mstats
-    );
+    // The optimiser proves every index of these loops.
+    let loops = r#"module v19_loops
+fn main() -> u64 {
+    let mut nums = [10, 20, 30, 40, 50];
+    let mut total: u64 = 0;
+    for x in nums { total += x; }
+    for i in 0..nums.len() { nums[i] += 1; }
+    for i in 0..nums.len() { total += nums[i]; }
+    total
+}
+"#;
+    let (ir, ..) = emit_llvm_ir(&parse_module(loops).unwrap(), &Default::default()).unwrap();
+    let checks: Vec<_> = (ir.lines())
+        .filter(|line| line.ends_with(':') && line.contains("_oob"))
+        .collect();
+    assert_eq!(checks, [""; 0]);
 
     // Interpreter
     let mut interp = Interpreter::new(&m, 0x1902);
