@@ -6,7 +6,7 @@
 use super::*;
 use crate::backend::jit_rt::{
     ax_mem_track_alloc, ax_mem_track_free, axiom_arena_freed_bytes, axiom_mem_freed_allocs,
-    axiom_mem_live_allocs, axiom_tensor_drop,
+    axiom_mem_live_allocs, axiom_tensor_drop, checked_call,
 };
 use std::alloc::{alloc, dealloc, Layout};
 use std::hint::black_box;
@@ -50,6 +50,12 @@ impl Counters {
             }
         }
     }
+}
+
+/// Calls `f`, a function of the C runtime. Its fault ends the program and not the process. It jumps
+/// over the frame of `f`, which must not own anything that has to be dropped.
+pub(super) fn checked<R: Copy>(f: impl Fn() -> R) -> Result<R, RuntimeFault> {
+    checked_call(f).map_err(|fault| RuntimeFault::RuntimeError(fault.to_string()))
 }
 
 /// Asks the system for the memory that a native program gets for `count` elements of `size` bytes.

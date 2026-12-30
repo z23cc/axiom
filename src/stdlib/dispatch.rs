@@ -387,7 +387,7 @@ fn serve_interpreter_dynamic_router(
             let body = body_part.to_string();
 
             let mut resp_status = "404 Not Found";
-            let mut resp_body = "not found".to_string();
+            let mut resp_body = Text::from("not found");
 
             for (rm, pat, hname) in &fn_routes {
                 if rm == "*" || rm == method {
@@ -398,15 +398,15 @@ fn serve_interpreter_dynamic_router(
                         match interp.call_fn(hname, &mut call_args) {
                             Ok(Value::Str(s)) => {
                                 resp_status = "200 OK";
-                                resp_body = s.to_string();
+                                resp_body = s;
                             }
                             Ok(other) => {
                                 resp_status = "200 OK";
-                                resp_body = other.display();
+                                resp_body = other.display().into();
                             }
                             Err(e) => {
                                 resp_status = "500 Internal Server Error";
-                                resp_body = e.display();
+                                resp_body = e.display().into();
                             }
                         }
                         break;
@@ -418,18 +418,18 @@ fn serve_interpreter_dynamic_router(
                     if (rm == "*" || rm == method) && match_http_route_pattern(pat, path).is_some()
                     {
                         resp_status = "200 OK";
-                        resp_body = sbody.replace(":body", &body);
+                        resp_body = sbody.replace(":body", &body).into();
                         break;
                     }
                 }
             }
-            let http = format!(
-                "HTTP/1.1 {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            let resp_body = resp_body.c_str().to_bytes();
+            let head = format!(
+                "HTTP/1.1 {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 resp_status,
                 resp_body.len(),
-                resp_body
             );
-            let _ = stream.write_all(http.as_bytes());
+            let _ = stream.write_all(&[head.as_bytes(), resp_body].concat());
         }
     };
     let thread = crate::parser::pass_thread().spawn(serve);

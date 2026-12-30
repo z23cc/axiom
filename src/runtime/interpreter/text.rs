@@ -47,7 +47,7 @@ impl Text {
         &self.0[..self.0.len() - 1]
     }
 
-    pub(super) fn c_str(&self) -> &CStr {
+    pub(crate) fn c_str(&self) -> &CStr {
         CStr::from_bytes_until_nul(&self.0).expect("a NUL is at the end")
     }
 
@@ -59,9 +59,9 @@ impl Text {
         std::str::from_utf8(self.bytes()).ok()
     }
 
-    /// For people. Bytes that are not UTF-8 are replaced.
+    /// The text for people. Bytes that are not UTF-8 are replaced.
     pub fn to_str(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(self.bytes())
+        self.c_str().to_string_lossy()
     }
 }
 
@@ -146,10 +146,23 @@ pub(super) fn arg_text(args: &[Value], nth: usize) -> Text {
 impl VirtualWorld {
     /// Runs `f`, which copies what it needs out of the memory that the runtime gives it.
     fn in_own_arena<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        // Native code uses the arena of the program, too, and counts these bytes when it ends.
+        if tasks::in_arena() {
+            return f();
+        }
         unsafe { axiom_arena_enter() };
         let result = f();
         self.exit_own_arena(|| unsafe { axiom_arena_exit() });
         result
+    }
+
+    /// The string that `f`, a function of the C runtime, returns.
+    fn new_str(&mut self, f: impl Fn() -> *const c_char) -> Result<Value, RuntimeFault> {
+        self.in_own_arena(|| {
+            let text = memory::checked(f)?;
+            // SAFETY: `f` returned a string, and the arena that has it did not end yet.
+            Ok(Value::Str(unsafe { Text::copy_of(text) }))
+        })
     }
 
     /// `Str.method(args)`, or nothing if `Str` has no such method.
@@ -176,10 +189,6 @@ impl VirtualWorld {
     ) -> Result<Option<Value>, RuntimeFault> {
         let [a, b, c, d] = texts.each_ref().map(Text::as_ptr);
         let n = |nth| arg_u64(args, nth);
-        let mut text = |f: &dyn Fn() -> *const c_char| {
-            // SAFETY: the functions below return a string.
-            Value::Str(self.in_own_arena(|| unsafe { Text::copy_of(f()) }))
-        };
         // SAFETY: every pointer is a string of `texts` or of the list that `join` gets.
         let value = unsafe {
             match method {
@@ -195,12 +204,15 @@ impl VirtualWorld {
                 "find_byte" => Value::I64(axiom_str_find_byte(a, n(1), n(2))),
                 "count_byte" => Value::U64(axiom_str_count_byte(a, n(1))),
                 "parse_u64_at" => Value::U64(axiom_str_parse_u64_at(a, n(1))),
-                "concat" => text(&|| axiom_str_concat(a, b)),
-                "slice" => text(&|| axiom_str_slice(a, n(1), n(2))),
-                "trim" => text(&|| axiom_str_trim(a)),
-                "replace" => text(&|| axiom_str_replace(a, b, c)),
-                "to_lower" => text(&|| axiom_str_to_lower(a)),
-                "to_upper" => text(&|| axiom_str_to_upper(a)),
+                "concat" => self.new_str(|| axiom_str_concat(a, b))?,
+                "slice" => {
+                    let (start, end) = (n(1), n(2));
+                    self.new_str(|| axiom_str_slice(a, start, end))?
+                }
+                "trim" => self.new_str(|| axiom_str_trim(a))?,
+                "replace" => self.new_str(|| axiom_str_replace(a, b, c))?,
+                "to_lower" => self.new_str(|| axiom_str_to_lower(a))?,
+                "to_upper" => self.new_str(|| axiom_str_to_upper(a))?,
                 "join" => {
                     let parts = match args.first() {
                         Some(Value::VecHandle(id)) => self.vecs[*id].iter().collect(),
@@ -210,16 +222,15 @@ impl VirtualWorld {
                     let mut words = parts.iter().map(|part| part.as_ptr() as u64).collect();
                     let mut list = AxVec::over(&mut words);
                     let list = std::ptr::from_mut(&mut list).cast();
-                    let joined = self.in_own_arena(|| Text::copy_of(axiom_str_join(list, b)));
-                    Value::Str(joined)
+                    self.new_str(|| axiom_str_join(list, b))?
                 }
                 "split" => {
                     let parts = self.in_own_arena(|| {
-                        let parts = axiom_str_split(a, b);
+                        let parts = memory::checked(|| axiom_str_split(a, b))?;
                         let part = |n| Text::copy_of(axiom_vec_get(parts, n) as *const c_char);
                         let parts = (0..axiom_vec_len(parts)).map(part).map(Value::Str);
-                        parts.collect::<Vec<_>>()
-                    });
+                        Ok::<_, RuntimeFault>(parts.collect::<Vec<_>>())
+                    })?;
                     let parts = Vector::holding(Elem::Str, &parts)?;
                     self.new_vec(parts)
                 }

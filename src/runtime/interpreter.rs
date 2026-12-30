@@ -125,7 +125,8 @@ impl MapKey {
             Value::U64(n) | Value::Key(_, n) => Ok(MapKey::Int(n)),
             Value::I64(n) => Ok(MapKey::Int(n as u64)),
             Value::Bool(b) => Ok(MapKey::Int(b.into())),
-            Value::Str(s) => Ok(MapKey::Str(s)),
+            // A native map copies the key up to its first NUL.
+            Value::Str(s) => Ok(MapKey::Str(Text::new(s.c_str().to_bytes()))),
             other => Err(RuntimeFault::RuntimeError(format!(
                 "{} cannot be the key of a Map",
                 other.display()

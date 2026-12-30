@@ -287,8 +287,9 @@ impl<'a> Interpreter<'a> {
                 Stmt::ForIn {
                     var, iter, body, ..
                 } => {
+                    let items = self.eval_expr(iter, env)?;
                     let before = vec![(var.clone(), env.get(var).cloned())];
-                    let flow = self.exec_for_in(var, iter, body, env)?;
+                    let flow = self.exec_for_in(var, iter, items, body, env)?;
                     end_scope(env, before);
                     if let ControlFlow::Return(v) = flow {
                         return Ok(ControlFlow::Return(v));
@@ -332,11 +333,11 @@ impl<'a> Interpreter<'a> {
         &mut self,
         var: &str,
         iter: &Expr,
+        items: Value,
         body: &Block,
         env: &mut BTreeMap<String, Value>,
     ) -> Result<ControlFlow, RuntimeFault> {
-        let iv = self.eval_expr(iter, env)?;
-        let (container, items) = match iv {
+        let (container, items) = match items {
             Value::VecHandle(id) => (Container::Vec(id), self.world.vecs[id].clone()),
             other => {
                 return Err(RuntimeFault::RuntimeError(format!(

@@ -3,10 +3,15 @@ use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
 use std::io::Write;
 
-/// `axiom_map_with_capacity` stores 16 bytes for each entry.
+/// `axiom_map_with_capacity` stores 16 bytes for each entry, and takes memory for at most 2^30 of
+/// them before they are there.
 fn check_map_capacity(args: &[Value]) -> Result<(), RuntimeFault> {
     let refused = "Map allocation failed or capacity exceeded";
-    memory::reserve(arg_u64(args, 0), 16, refused)
+    let wanted = arg_u64(args, 0);
+    match wanted > i64::MAX as u64 / 16 {
+        true => Err(RuntimeFault::RuntimeError(refused.into())),
+        false => memory::reserve(wanted.min(1 << 30), 16, refused),
+    }
 }
 
 impl<'a> Interpreter<'a> {
@@ -447,7 +452,8 @@ impl<'a> Interpreter<'a> {
             (tbl, "fill_seq") if self.tables_def.contains_key(tbl) => {
                 let n = arg_u64(&eval_args, 0);
                 let start = arg_u64(&eval_args, 1);
-                memory::reserve(n, 8, "table capacity exceeded")?;
+                let rows = self.world.tables.get(tbl).map_or(0, Vec::len) as u64;
+                memory::reserve(rows.saturating_add(n), 8, "table capacity exceeded")?;
                 self.spend(n as usize)?;
                 let tdef = self.tables_def[tbl].clone();
                 let mut filled = Vec::new();
@@ -665,7 +671,14 @@ impl<'a> Interpreter<'a> {
             ("StrBuf", "new") => Ok(self.world.new_strbuf()),
             ("StrBuf", "with_capacity") => {
                 let need = arg_u64(&eval_args, 0).saturating_add(1);
-                memory::reserve(need, 1, "StrBuf capacity overflow")?;
+                memory::reserve(
+                    need,
+                    1,
+                    match need > i64::MAX as u64 {
+                        true => "StrBuf capacity overflow",
+                        false => "Vec allocation failed",
+                    },
+                )?;
                 Ok(self.world.new_strbuf())
             }
             ("Tensor", "zeros") => {

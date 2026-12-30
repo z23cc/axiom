@@ -236,7 +236,8 @@ fn fold_comptime_expr(expr: &mut Expr, snapshot: &Module, mod_sig: &str, stats: 
                 crate::runtime::Value::F64(f) => Some(ComptimeCachedLit::Float(f.to_bits())),
                 crate::runtime::Value::Bool(b) => Some(ComptimeCachedLit::Bool(b)),
                 crate::runtime::Value::Str(st) => {
-                    let text = st.as_utf8();
+                    // The literals of native code end at their first NUL.
+                    let text = st.as_utf8().filter(|text| !text.contains('\0'));
                     text.map(|text| ComptimeCachedLit::Str(text.to_string()))
                 }
                 _ => None,
