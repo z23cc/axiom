@@ -635,7 +635,7 @@ fn rename_refuses_a_name_that_another_module_uses() {
                 ("a.ax", "module a\npub fn foo(x: u64) -> u64 { x + 100 }\npub fn count(x: u64) -> u64 { x * 999 }"),
             ][..],
             "count",
-            "it is not clear what each 'foo' means here",
+            "a module here defines 'count'",
         ),
         (
             &[
@@ -709,9 +709,81 @@ fn draft() -> u64 { todo_later() }",
             "assert_eq",
             "the program would be wrong after it: function 'assert_eq' has the name of a built-in function",
         ),
+        (
+            &[
+                ("a.ax", "module a\npub fn @foo(x: u64) -> u64 { x + 100 }"),
+                ("b.ax", "module b\npub fn foo(x: u64) -> u64 { x + 200 }\npub fn bar(x: u64) -> u64 { x + 900 }"),
+                ("c.ax", "module c\npub fn viac(x: u64) -> u64 { foo(x) }"),
+                ("m1.ax", "module m1\nimport a;\nimport c;\nfn main() -> u64 { viac(1) }"),
+                ("m2.ax", "module m2\nimport b;\nimport c;\nfn main() -> u64 { viac(1) }"),
+            ],
+            "bar",
+            "'foo' is another symbol in 'm2.ax'",
+        ),
+        (
+            &[
+                (
+                    "lib.ax",
+                    "module lib
+pub fn both(f: fn(u64) -> u64, @g: fn(u64) -> u64, x: u64) -> u64 { f(x) * 100 + g(x) }",
+                ),
+                (
+                    "main.ax",
+                    "module main
+import lib;
+fn double(x: u64) -> u64 { x * 2 }
+fn inc(x: u64) -> u64 { x + 1 }
+fn main() -> u64 { both(inc, double, 5) }",
+                ),
+            ],
+            "inc",
+            "a module here defines 'inc'",
+        ),
+        (
+            &[
+                ("lib0.ax", "module lib0\npub fn total(@scale: u64) -> u64 { scale(scale) + 1 }"),
+                (
+                    "main.ax",
+                    "module main
+import lib0;
+fn scale(x: u64) -> u64 { x * 10 }
+fn main() -> u64 { total(4) }",
+                ),
+            ],
+            "size",
+            "it is not clear what each 'scale' means here",
+        ),
+        (
+            &[
+                ("net/mod.ax", "module network\npub fn @foo(x: u64) -> u64 { x + 100 }"),
+                (
+                    "main.ax",
+                    "module main
+import net;
+fn main() -> u64 { foo(1) }
+fn todo() -> u64 { 1 + }",
+                ),
+            ],
+            "bar",
+            "cannot tell what 'foo' means in other files: ",
+        ),
+        (
+            &[(
+                "main.ax",
+                "module main
+type Aa = Bb;
+type Bb = Aa;
+enum Wrap<T> { Item { v: T }, Empty }
+struct @Item { x: u64 }
+fn mk() -> Wrap<Item> { Wrap<Item>.Item { v: Item { x: 4 } } }
+fn main() -> u64 { let w = mk(); 1 }",
+            )],
+            "Thing",
+            "the types in 'main.ax' have no end",
+        ),
     ] {
         let found = rename_marked("refused", &[""], files, new);
-        if found != Err(message.to_owned()) {
+        if !matches!(&found, Err(e) if e.starts_with(message)) {
             wrong.push((message, found));
         }
     }
@@ -807,6 +879,36 @@ fn main() -> u64 { let p = same(paid(3)); mk() }",
                 ("app/main.ax", "module main\nimport mylib::math;\nfn main() -> u64 { @foo(1) }"),
                 ("app/axiom.toml", "[dependencies]\nmylib = \"../lib\""),
                 ("lib/other.ax", "module other\nimport math;\nfn main() -> u64 { @foo(5) }"),
+            ],
+            "bar",
+        ),
+        (
+            &[""],
+            &[(
+                "main.ax",
+                "module main
+enum Wrap<T> { Item { v: T }, Empty }
+struct @Item { x: u64 }
+fn mk() -> Wrap<@Item> { Wrap<@Item>.Item { v: @Item { x: 4 } } }
+fn main() -> u64 { let w = mk(); 1 }",
+            )],
+            "Thing",
+        ),
+        (
+            &[],
+            &[
+                ("src/math.ax", "module math\npub fn @foo(x: u64) -> u64 { x + 100 }"),
+                ("main.ax", "module main\nimport src::math;\nfn main() -> u64 { @foo(1) }"),
+            ],
+            "bar",
+        ),
+        (
+            &[],
+            &[
+                ("sub/math.ax", "module math\npub fn @foo(x: u64) -> u64 { x + 100 }"),
+                ("sub/axiom.toml", "[package]\nname = \"sub\""),
+                ("main.ax", "module main\nimport sub::math;\nfn main() -> u64 { @foo(1) }"),
+                ("axiom.toml", "[package]\nname = \"outer\""),
             ],
             "bar",
         ),
