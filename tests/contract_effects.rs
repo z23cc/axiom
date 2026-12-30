@@ -1,3 +1,5 @@
+#[path = "support/engines.rs"]
+mod engines;
 mod support;
 
 use axiom::check::{check_module, CheckResult};
@@ -185,6 +187,119 @@ fn contracts_allow_reads_pure_calls_local_mutation_and_local_handlers() {
         ensures |r| { r == old(x) } { x }",
     );
     assert!(!result.has_errors(), "{result:?}");
+}
+
+#[test]
+fn the_predicate_of_a_type_is_checked_like_a_contract() {
+    for predicate in [
+        r#"Str.len(#Fs.read_text("/etc/hosts")) < self"#,
+        "#Clock.now() < self",
+        "#save(self) == self",
+        "apply(self, #save) == self",
+        "#E.op(self)",
+        "handle E.op(self) with E { op(y) => #save(y) == y, }",
+    ] {
+        // Also a type that nothing uses.
+        reject(&format!("type t = u64 where {predicate};"));
+        reject(&format!(
+            "type t = u64 where {predicate};\nfn f(x: t) -> u64 {{ x }}"
+        ));
+    }
+    for (predicate, code) in [
+        ("self + 1", "CONTRACT_NOT_BOOL"),
+        (r#"self == "a""#, "TYPE_MISMATCH"),
+        ("append(self)", "TYPE_MISMATCH"),
+        ("nothing(self)", "UNKNOWN_FUNCTION"),
+    ] {
+        let result = check(&format!("type t = u64 where {predicate};"));
+        let mut errors = result.diagnostics.iter().filter(|d| d.severity == "ERROR");
+        assert!(
+            errors.any(|d| (d.code.as_str(), d.symbol.as_str()) == (code, "t")),
+            "{predicate}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn an_effect_cannot_have_the_name_of_a_built_in_one() {
+    let hidden = r#"effect Fs { }
+        fn main() -> u64 { handle Str.len(Fs.read_text("/etc/hosts")) with Fs { } }"#;
+    let mut cases = vec![("Fs", hidden.to_owned())];
+    for name in [
+        "AuditLog", "Clock", "Console", "Ffi", "Fs", "Gpu", "Io", "Mem", "Net", "Out", "Rand",
+        "Task", "Time",
+    ] {
+        for operations in ["", "fn op(x: u64) -> u64;"] {
+            cases.push((name, format!("effect {name} {{ {operations} }}")));
+        }
+    }
+    let mut wrong = Vec::new();
+    for (name, source) in cases {
+        let result = check_module(&parse_module(&format!("module m\n{source}")).unwrap());
+        let errors = result.diagnostics.iter().filter(|d| d.severity == "ERROR");
+        let errors: Vec<_> = errors.map(|d| (&*d.code, &*d.symbol)).collect();
+        if errors != [("RESERVED_SYMBOL", name)] {
+            wrong.push(format!("{source}: {errors:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn pure_predicates_and_handlers_of_other_effects_keep_working() {
+    for (items, value) in [
+        (
+            "type A = u64 where self < 10;
+             fn f(x: A) -> u64 { x + 1 }
+             fn main() -> u64 { f(6) }",
+            "7",
+        ),
+        (
+            "type A = str where Str.len(self) > 0;
+             fn f(x: A) -> u64 { Str.len(x) }
+             fn main() -> u64 { f(\"abc\") }",
+            "3",
+        ),
+        (
+            "struct P { x: u64, y: u64 }
+             type A = P where self.x > 0;
+             fn f(p: A) -> u64 { p.x }
+             fn main() -> u64 { f(P { x: 4, y: 1 }) }",
+            "4",
+        ),
+        (
+            "type B = u64 where self < 10;
+             type A = B where self < 5;
+             fn f(x: A) -> u64 { x + 1 }
+             fn main() -> u64 { f(4) }",
+            "5",
+        ),
+        (
+            "fn limit() -> u64 { 7 }
+             type A = u64 where self < limit();
+             fn f(x: A) -> u64 { x }
+             fn main() -> u64 { f(6) }",
+            "6",
+        ),
+        (
+            "type A = u64 where self < 10;
+             fn f<T>(v: T, x: A) -> u64 { x }
+             fn main() -> u64 { f(true, 4) * 10 + f(\"a\", 5) }",
+            "45",
+        ),
+        (
+            "effect Disk { fn read(x: u64) -> u64; }
+             fn work() -> u64 uses { Disk } { Disk.read(4) + 1 }
+             fn main() -> u64 { handle work() with Disk { read(x) => x * 5, } }",
+            "21",
+        ),
+    ] {
+        engines::runs(&format!("module m\n{items}"), engines::ENGINES, value);
+    }
+    let tainted = "module m
+        type K = Tainted<str> where Str.len(self) > 0;
+        fn main() -> u64 { 1 }";
+    support::cli(tainted, &["check"], 0);
 }
 
 #[test]
