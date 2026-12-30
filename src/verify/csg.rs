@@ -1,6 +1,6 @@
 use crate::ast::*;
 use crate::fmt;
-use crate::frontend::fn_key::item_keys;
+use crate::frontend::fn_key::{item_keys, module_digest};
 use crate::util::sha256::{sha256_bytes, to_hex};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -78,6 +78,41 @@ fn node_kind_and_name(item: &Item) -> (&'static str, String) {
     }
 }
 
+/// What a module says outside of its items. It is a symbol of its own, so that a new import does
+/// not change the hash of each item. Every field is named, so a new one cannot be left out.
+fn module_node(m: &Module) -> SymbolNode {
+    let Module {
+        name,
+        imports,
+        items: _,
+        public_symbols,
+        private_symbols,
+        pure_modules,
+        // Found when modules are merged. No text says it.
+        visibility_violations: _,
+    } = m;
+    // The order of imports means nothing.
+    let imports: BTreeSet<_> = imports.iter().cloned().collect();
+    let head = Module {
+        name: name.clone(),
+        imports: imports.into_iter().collect(),
+        items: Vec::new(),
+        public_symbols: public_symbols.clone(),
+        private_symbols: private_symbols.clone(),
+        pure_modules: pure_modules.clone(),
+        visibility_violations: Vec::new(),
+    };
+    let text = fmt::format_module(&head).trim_end().to_string();
+    SymbolNode {
+        name: format!("module::{name}"),
+        kind: "module".into(),
+        hash: format!("#{}", &to_hex(&module_digest(&head))[..12]),
+        deps: Vec::new(),
+        signature: text.clone(),
+        full_canonical: text,
+    }
+}
+
 impl SemanticGraph {
     pub fn build(m: &Module) -> Self {
         let keys = item_keys(m);
@@ -112,10 +147,18 @@ impl SemanticGraph {
             };
             (name.to_string(), node)
         };
+        let mut nodes: BTreeMap<_, _> = symbols.into_iter().map(node).collect();
+        let head = module_node(m);
+        nodes.insert(head.name.clone(), head);
         SemanticGraph {
             module_name: m.name.clone(),
-            nodes: symbols.into_iter().map(node).collect(),
+            nodes,
         }
+    }
+
+    /// How many symbols the module declares, without the one for the module itself.
+    pub fn symbol_count(&self) -> usize {
+        self.nodes.values().filter(|n| n.kind != "module").count()
     }
 
     /// Minimal context slice for an AI agent targeting a specific function/symbol.

@@ -508,7 +508,7 @@ pub fn build_context_pack(m: &Module) -> ContextPack {
         raw_tokens,
         pack_tokens,
         compression_ratio,
-        symbol_count: csg.nodes.len(),
+        symbol_count: csg.symbol_count(),
         skeleton: skel,
     }
 }

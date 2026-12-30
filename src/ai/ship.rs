@@ -571,7 +571,7 @@ fn analyze_modules_impact(
         found,
         defining_file,
         files_scanned: parsed_files.len(),
-        repo_total_symbols: csg.nodes.len(),
+        repo_total_symbols: csg.symbol_count(),
         direct_callers,
         transitive_callers,
         affected_files: affected_files_set.into_iter().collect(),

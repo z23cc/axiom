@@ -214,7 +214,7 @@ pub fn render_check_human(report: &FullCheckReport) -> String {
     ));
     out.push_str(&format!(
         "Semantic Graph: {} content-addressed symbols\n",
-        report.csg.nodes.len()
+        report.csg.symbol_count()
     ));
 
     if !report.tier0.diagnostics.is_empty() {
