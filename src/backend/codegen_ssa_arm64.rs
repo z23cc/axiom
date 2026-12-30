@@ -817,39 +817,6 @@ fn emit_ssa_fn_arm64_inner(
                 store_gpr(words, dst, rd);
             }
             SsaOp::RuntimeCall { callee, args }
-                if callee == "axiom_str_parse_u64_at" && args.len() == 2 =>
-            {
-                // Inline AArch64 digit parser (ZERO FFI overhead!): X15 = s, X16 = pos -> X0 = acc
-                let rs = mat_gpr(words, args[0].1, 15)?;
-                if rs != 15 {
-                    words.push(enc_mov_reg(15, rs));
-                }
-                let rp = mat_gpr(words, args[1].1, 16)?;
-                if rp != 16 {
-                    words.push(enc_mov_reg(16, rp));
-                }
-                words.push(0xd280_0000); // MOVZ X0, #0
-                let j_null = words.len();
-                words.push(0); // CBZ X15, .done
-                words.push(enc_add_reg(15, 15, 16)); // p = s + pos
-                let loop_top = words.len();
-                words.push(0x3840_15f0); // LDRB W16, [X15], #1
-                words.push(enc_sub_imm(16, 16, 48)); // d = ch - '0'
-                words.push(enc_cmp_imm(16, 9));
-                let j_done = words.len();
-                words.push(0); // B.HI .done
-                words.push(enc_add_reg_lsl(17, 0, 0, 2)); // X17 = acc * 5
-                words.push(enc_add_reg_lsl(0, 16, 17, 1)); // X0 = d + acc * 10
-                let back = words.len();
-                words.push(enc_b(back, loop_top));
-                let done = words.len();
-                words[j_null] = enc_cbz(15, j_null, done);
-                words[j_done] = enc_b_cond(j_done, done, COND_HI);
-                if let Some(dst) = dst_opt {
-                    store_gpr(words, dst, 0);
-                }
-            }
-            SsaOp::RuntimeCall { callee, args }
                 if callee == "axiom_strbuf_len" && args.len() == 1 =>
             {
                 let rsb = mat_gpr(words, args[0].1, 15)?;
@@ -864,7 +831,10 @@ fn emit_ssa_fn_arm64_inner(
                 }
             }
             SsaOp::RuntimeCall { callee, args }
-                if callee == "axiom_str_find_byte" && args.len() == 3 =>
+                if matches!(
+                    callee.as_str(),
+                    "axiom_str_find_byte" | "axiom_str_parse_u64_at" | "axiom_strbuf_push_str"
+                ) =>
             {
                 // Runtime calls allocate live values in callee-saved registers.
                 for (i, (_, arg)) in args.iter().enumerate() {
@@ -878,56 +848,6 @@ fn emit_ssa_fn_arm64_inner(
                 if let Some(dst) = dst_opt {
                     store_gpr(words, dst, 0);
                 }
-            }
-            SsaOp::RuntimeCall { callee, args }
-                if callee == "axiom_strbuf_push_str" && args.len() == 2 =>
-            {
-                let rsb = mat_gpr(words, args[0].1, 15)?;
-                if rsb != 15 {
-                    words.push(enc_mov_reg(15, rsb));
-                }
-                let rs = mat_gpr(words, args[1].1, 16)?;
-                if rs != 16 {
-                    words.push(enc_mov_reg(16, rs));
-                }
-                let j_null1 = words.len();
-                words.push(0);
-                let j_null2 = words.len();
-                words.push(0);
-                words.push(enc_ldr_x_uoff(14, 15, 1)); // X14 = len
-                words.push(enc_ldr_x_uoff(13, 15, 2)); // X13 = cap
-                words.push(enc_sub_reg(12, 13, 14)); // X12 = avail
-                words.push(enc_cmp_imm(12, 32));
-                let j_slow1 = words.len();
-                words.push(0); // B.LO .slow
-                words.push(enc_ldr_x_uoff(11, 15, 0)); // X11 = data
-                words.push(enc_add_reg(10, 11, 14)); // X10 = dst
-                words.push(enc_mov_reg(9, 16)); // X9 = src
-                words.push(0xd280_03ec); // MOVZ X12, #31
-                let cpy_top = words.len();
-                words.push(0x3840_1528); // LDRB W8, [X9], #1
-                words.push(0x3800_1548); // STRB W8, [X10], #1
-                let j_fit = words.len();
-                words.push(0); // CBZ W8, .fit
-                words.push(0xf100_058c); // SUBS X12, X12, #1
-                let back = words.len();
-                words.push(enc_b_cond(back, cpy_top, COND_NE));
-                let slow_pos = words.len();
-                words.push(enc_mov_reg(0, 15));
-                words.push(enc_mov_reg(1, 16));
-                emit_rt_call(words, ext_call_patches, "axiom_strbuf_push_str")?;
-                let j_after_slow = words.len();
-                words.push(0);
-                let fit_pos = words.len();
-                words.push(enc_sub_imm(10, 10, 1));
-                words.push(enc_sub_reg(14, 10, 11));
-                words.push(enc_str_x_uoff(14, 15, 1));
-                let done = words.len();
-                words[j_null1] = enc_cbz(15, j_null1, done);
-                words[j_null2] = enc_cbz(16, j_null2, done);
-                words[j_slow1] = enc_b_cond(j_slow1, slow_pos, COND_CC);
-                words[j_fit] = enc_cbz_w(8, j_fit, fit_pos);
-                words[j_after_slow] = enc_b(j_after_slow, done);
             }
             SsaOp::RuntimeCall { callee, args }
                 if callee == "axiom_strbuf_push_u64" && args.len() == 2 =>

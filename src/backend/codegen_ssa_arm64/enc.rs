@@ -171,11 +171,6 @@ pub(super) fn enc_cbnz(rt: u32, from: usize, to: usize) -> u32 {
     0xb500_0000 | (((off as u32) & 0x7ffff) << 5) | (rt & 31)
 }
 #[inline]
-pub(super) fn enc_cbz_w(rt: u32, from: usize, to: usize) -> u32 {
-    let off = (to as isize - from as isize) as i32;
-    0x3400_0000 | (((off as u32) & 0x7ffff) << 5) | (rt & 31)
-}
-#[inline]
 pub(super) fn enc_tst_imm1(rn: u32) -> u32 {
     // ANDS XZR, Xn, #1
     0xf240_001f | ((rn & 31) << 5)
