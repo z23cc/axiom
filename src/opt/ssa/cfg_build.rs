@@ -125,7 +125,7 @@ fn block_is_pure_for_dce<'a>(blk: &'a Block, pure_fns: PureFns<'_, 'a>) -> bool 
 /// release a caller only after every callee qualifies. This leaves cycles,
 /// unbounded loops and callers of fallible functions live in linear time.
 pub(super) fn compute_pure_fns(m: &Module) -> HashSet<&str> {
-    let candidates: HashMap<&str, &FnDef> = m
+    let candidates: BTreeMap<&str, &FnDef> = m
         .items
         .iter()
         .filter_map(|it| match it {

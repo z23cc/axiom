@@ -78,7 +78,7 @@ impl OptStats {
 
 type EId = usize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ENode<'e> {
     Const(i128),
     Var(&'e str),
@@ -97,7 +97,7 @@ enum ENode<'e> {
 struct EGraph<'e> {
     parent: Vec<EId>,
     classes: BTreeMap<EId, Vec<ENode<'e>>>,
-    memo: HashMap<ENode<'e>, EId>,
+    memo: BTreeMap<ENode<'e>, EId>,
     worklist: Vec<EId>,
 }
 
@@ -106,7 +106,7 @@ impl<'e> EGraph<'e> {
         EGraph {
             parent: Vec::new(),
             classes: BTreeMap::new(),
-            memo: HashMap::new(),
+            memo: BTreeMap::new(),
             worklist: Vec::new(),
         }
     }
@@ -171,8 +171,7 @@ impl<'e> EGraph<'e> {
     fn rebuild(&mut self) {
         while !self.worklist.is_empty() {
             self.worklist.clear();
-            let old_memo: Vec<(ENode, EId)> = self.memo.drain().collect();
-            for (node, id) in old_memo {
+            for (node, id) in std::mem::take(&mut self.memo) {
                 let cnode = self.canonicalize(&node);
                 let cid = self.find(id);
                 if let Some(&existing) = self.memo.get(&cnode) {
@@ -705,21 +704,7 @@ fn smt_real(v: i128) -> String {
 }
 
 fn run_z3_unsat(script: &str) -> bool {
-    use std::sync::{OnceLock, RwLock};
-    static CACHE: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(guard) = cache.read() {
-        if let Some(&res) = guard.get(script) {
-            return res;
-        }
-    }
-    let res = solver::query(script, None).is_ok_and(|answer| answer.status == "unsat");
-    if let Ok(mut guard) = cache.write() {
-        if guard.len() < 4096 {
-            guard.insert(script.to_string(), res);
-        }
-    }
-    res
+    solver::query(script, None).is_ok_and(|answer| answer.status == "unsat")
 }
 
 /// Optimize an entire Axiom module:

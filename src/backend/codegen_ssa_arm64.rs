@@ -15,7 +15,7 @@
 
 use crate::ast::{BinOp, UnaryOp};
 use crate::opt::ssa::{BlockId, SsaFn, SsaInst, SsaOp, SsaType, Terminator, ValueId};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub struct SsaArm64Code {
     pub words: Vec<u32>,

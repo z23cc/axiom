@@ -22,7 +22,7 @@ use crate::opt::ssa::{
     SsaSimdLoop, SsaType, Terminator, ValueId, VecSimdOp,
 };
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -117,7 +117,7 @@ struct CompiledX86Fn {
 
 struct X86Emitter {
     code: Vec<u8>,
-    fn_offsets: HashMap<String, usize>,
+    fn_offsets: BTreeMap<String, usize>,
     layout: NativeTypeLayout,
     tables: Tables,
     call_patches: Vec<(usize, String)>,
@@ -155,7 +155,7 @@ impl X86Emitter {
 
         Ok(Self {
             code: Vec::with_capacity(2048),
-            fn_offsets: HashMap::new(),
+            fn_offsets: BTreeMap::new(),
             layout,
             tables,
             call_patches: Vec::new(),
@@ -453,7 +453,7 @@ impl X86Emitter {
     fn new_scratch(layout: NativeTypeLayout, tables: Tables, jit_mode: bool) -> Self {
         Self {
             code: Vec::with_capacity(512),
-            fn_offsets: HashMap::new(),
+            fn_offsets: BTreeMap::new(),
             layout,
             tables,
             call_patches: Vec::new(),
@@ -1206,7 +1206,7 @@ pub fn compile_to_x86_64_fast_linked(
 }
 
 fn compute_x86_elf64_pc_ranges(
-    fn_offsets: &HashMap<String, usize>,
+    fn_offsets: &BTreeMap<String, usize>,
     code_end_bytes: usize,
     text_base: u64,
 ) -> Vec<(String, u64, u64)> {

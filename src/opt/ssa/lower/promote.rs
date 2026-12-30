@@ -292,7 +292,7 @@ fn sroa_local_structs(ssa: &mut SsaFn, structs: &HashMap<&str, &StructDef>) -> b
     }
 
     // 4. Rewrite instructions in one pass, snapshotting field loads at the exact `Load(aid)` point.
-    let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut remap: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let mut load_snaps: HashMap<(ValueId, usize), ValueId> = HashMap::new();
 
     for bb in &mut ssa.blocks {

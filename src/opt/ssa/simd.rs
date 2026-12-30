@@ -266,9 +266,9 @@ fn expr_calls_fn(e: &Expr, name: &str) -> bool {
 }
 
 /// Detect all NEON/SSE2 vectorizable reduction loops directly on a lowered `SsaFn`.
-pub fn detect_ssa_simd_loops(ssa: &SsaFn, jit_mode: bool) -> HashMap<BlockId, SsaSimdLoop> {
+pub fn detect_ssa_simd_loops(ssa: &SsaFn, jit_mode: bool) -> BTreeMap<BlockId, SsaSimdLoop> {
     let mut slots = None;
-    let mut out = HashMap::new();
+    let mut out = BTreeMap::new();
     for bb in &ssa.blocks {
         if bb.insts.len() != 2
             || !bb.phis.is_empty()

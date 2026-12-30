@@ -24,7 +24,7 @@ use crate::mono::specialize_module;
 use crate::opt::ssa::{detect_ssa_simd_loops, SsaFn, SsaLowering, SsaOp};
 use fn_cache::{CachedFnCode, Mode};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -440,7 +440,7 @@ struct CompiledArm64Fn {
 
 struct Arm64Emitter {
     words: Vec<u32>,
-    fn_offsets: HashMap<String, usize>,
+    fn_offsets: BTreeMap<String, usize>,
     layout: NativeTypeLayout,
     tables: Tables,
     call_patches: Vec<(usize, String)>,
@@ -480,7 +480,7 @@ impl Arm64Emitter {
 
         Ok(Self {
             words: Vec::with_capacity(512),
-            fn_offsets: HashMap::new(),
+            fn_offsets: BTreeMap::new(),
             layout,
             tables,
             call_patches: Vec::new(),
@@ -659,7 +659,7 @@ impl Arm64Emitter {
     fn new_scratch(layout: NativeTypeLayout, tables: Tables, jit_mode: bool) -> Self {
         Self {
             words: Vec::with_capacity(256),
-            fn_offsets: HashMap::new(),
+            fn_offsets: BTreeMap::new(),
             layout,
             tables,
             call_patches: Vec::new(),
@@ -1554,7 +1554,7 @@ pub fn compile_to_arm64_fast_linked(
 }
 
 fn compute_arm64_macho_pc_ranges(
-    fn_offsets: &HashMap<String, usize>,
+    fn_offsets: &BTreeMap<String, usize>,
     code_end_words: usize,
     text_base: u64,
 ) -> Vec<(String, u64, u64)> {

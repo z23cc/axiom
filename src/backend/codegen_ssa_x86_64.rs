@@ -13,7 +13,7 @@
 
 use crate::ast::{BinOp, UnaryOp};
 use crate::opt::ssa::{BlockId, SsaFn, SsaInst, SsaOp, SsaType, Terminator, ValueId};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub struct SsaX86Code {
     pub bytes: Vec<u8>,

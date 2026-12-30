@@ -12,7 +12,7 @@ pub(super) struct Arm64RegAlloc<'a> {
     pub(super) val_types: HashMap<ValueId, SsaType>,
     pub(super) inst_by_id: HashMap<ValueId, &'a SsaInst>,
     pub(super) fused_cmps: BTreeSet<ValueId>,
-    pub(super) loc_of: HashMap<ValueId, PhysLoc>,
+    pub(super) loc_of: BTreeMap<ValueId, PhysLoc>,
     pub(super) used_callee_gpr: BTreeSet<u32>,
     pub(super) used_callee_fpr: BTreeSet<u32>,
     pub(super) spill_frame: usize,
@@ -209,7 +209,7 @@ pub(super) fn allocate_arm64_regs<'a>(
         vec![16, 17, 18, 19, 20, 21, 22, 23, 8, 9, 10, 11, 12, 13, 14, 15]
     };
 
-    let mut loc_of: HashMap<ValueId, PhysLoc> = HashMap::new();
+    let mut loc_of: BTreeMap<ValueId, PhysLoc> = BTreeMap::new();
     let mut used_callee_gpr: BTreeSet<u32> = BTreeSet::new();
     let mut used_callee_fpr: BTreeSet<u32> = BTreeSet::new();
     let mut next_spill_slot = 0usize;
@@ -223,9 +223,8 @@ pub(super) fn allocate_arm64_regs<'a>(
             sorted_gpr.push((vid, s, e));
         }
     }
-    // `intervals` iterates in random order; the id breaks ties so equal input gives equal code.
-    sorted_gpr.sort_by_key(|&(vid, s, e)| (s, e, vid));
-    sorted_fpr.sort_by_key(|&(vid, s, e)| (s, e, vid));
+    sorted_gpr.sort_by_key(|&(_, s, e)| (s, e));
+    sorted_fpr.sort_by_key(|&(_, s, e)| (s, e));
 
     // Allocate GPRs with longest-end eviction spilling!
     {

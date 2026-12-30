@@ -38,7 +38,7 @@ impl Arm64Emitter {
         &mut self,
         ssa: &SsaFn,
         memo_idx: Option<usize>,
-        simd_loops: &HashMap<BlockId, SsaSimdLoop>,
+        simd_loops: &BTreeMap<BlockId, SsaSimdLoop>,
     ) -> Result<(), String> {
         let skip_blocks: BTreeSet<BlockId> = simd_loops.values().map(|s| s.body_bb).collect();
         let layout = self.build_full_ssa_layout(ssa, memo_idx.is_some());

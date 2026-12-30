@@ -143,10 +143,10 @@ impl<'a> LiveRanges<'a> {
     /// The first and the last position of each value that needs a location, with the blocks one after
     /// the other in `rpo`. A definition comes before all its uses in this order. The phis of a block
     /// are defined at its start, and all parameters at 0.
-    pub(crate) fn intervals(&self) -> HashMap<ValueId, (usize, usize)> {
-        let mut intervals = HashMap::new();
+    pub(crate) fn intervals(&self) -> BTreeMap<ValueId, (usize, usize)> {
+        let mut intervals = BTreeMap::new();
         let mut pos = 0;
-        let lives_to = |intervals: &mut HashMap<ValueId, (usize, usize)>, v, pos: usize| {
+        let lives_to = |intervals: &mut BTreeMap<ValueId, (usize, usize)>, v, pos: usize| {
             if let Some((_, end)) = intervals.get_mut(&v) {
                 *end = pos.max(*end);
             }
@@ -179,8 +179,8 @@ impl<'a> LiveRanges<'a> {
     pub(crate) fn in_place_updates(
         &self,
         loops: &[(BlockId, BlockId, BTreeSet<BlockId>)],
-    ) -> HashMap<ValueId, ValueId> {
-        let mut updates = HashMap::new();
+    ) -> BTreeMap<ValueId, ValueId> {
+        let mut updates = BTreeMap::new();
         for (_, header, body) in loops {
             let bb = &self.ssa.blocks[*header];
             // The new values of two latches would share the location with each other as well.

@@ -1283,7 +1283,7 @@ impl SsaFn {
             }
 
             // Collect all `push` instructions inside `loop_blocks` grouped by receiver Vec ValueId.
-            let mut loop_pushes: HashMap<ValueId, Vec<(BlockId, usize)>> = HashMap::new();
+            let mut loop_pushes: BTreeMap<ValueId, Vec<(BlockId, usize)>> = BTreeMap::new();
             for &lb in loop_blocks {
                 for (idx, inst) in self.blocks[lb].insts.iter().enumerate() {
                     if let SsaOp::MethodCall {
@@ -2023,8 +2023,8 @@ impl SsaFn {
         }
         let rpo = self.compute_rpo();
 
-        let mut inst_map: HashMap<ValueId, SsaOp> = HashMap::new();
-        let mut phi_map: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        let mut inst_map: BTreeMap<ValueId, SsaOp> = BTreeMap::new();
+        let mut phi_map: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
         let mut const_ints: HashMap<ValueId, i128> = HashMap::new();
         for &bid in &rpo {
             for p in &self.blocks[bid].phis {
