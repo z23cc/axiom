@@ -93,6 +93,8 @@ fn an_element_equals_a_value_of_its_type() {
     // So far only the interpreter runs a vector of these types.
     for body in [
         "let v = flags(); if v[0] == true && v[1] != true { 1 } else { 0 }",
+        "let v: Vec<bool> = [true, false]; if v[0] && !v[1] && v.get(0) { 1 } else { 0 }",
+        "let v: Vec<bool> = [false, true, false]; let mut n = 0; for x in v { if x { n += 1; } } n",
         "let c = Color.Red; if [Color.Red].get(0) == c { 1 } else { 0 }",
         "let v = [Color.Red, Color.Green]; let c = Color.Red; if v[1] != c { 1 } else { 0 }",
     ] {

@@ -288,6 +288,29 @@ fn workspace_reports_an_alias_cycle_across_imports() {
 }
 
 #[test]
+fn a_function_type_can_have_functions_in_its_parameters() {
+    // The native engines do not run these programs yet.
+    for (items, value) in [
+        (
+            "fn two(f: fn(fn(u64) -> u64, u64) -> u64, g: fn(u64) -> u64) -> u64 { f(g, 5) * 10 }
+             fn call(g: fn(u64) -> u64, x: u64) -> u64 { g(g(x)) }
+             fn inc(x: u64) -> u64 { x + 1 }
+             fn main() -> u64 { two(call, inc) }",
+            "70",
+        ),
+        (
+            "fn pair(f: fn(u64, fn(u64) -> (u64, u64)) -> u64, g: fn(u64) -> (u64, u64)) -> u64 { f(3, g) }
+             fn sum(x: u64, g: fn(u64) -> (u64, u64)) -> u64 { let (a, b) = g(x); a * 10 + b }
+             fn both(x: u64) -> (u64, u64) { (x, x * 2) }
+             fn main() -> u64 { pair(sum, both) }",
+            "36",
+        ),
+    ] {
+        engines::runs(&format!("module m\n{items}"), &[&["run"]], value);
+    }
+}
+
+#[test]
 fn bracketed_types_round_trip_with_their_structure() {
     use axiom::ast::TypeExpr::*;
     use axiom::opt::generic_types::parse_generic_inst_str;

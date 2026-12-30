@@ -245,6 +245,33 @@ fn texts() -> u64 {
     if !refused("{\"a\":\"\\uD800\\u0041\"}") || !refused("{\"a\":\"\\uD800\\n\"}") || !refused("{\"a\":\"\\uDBFF\\uE000\"}") { return 5; }
     0
 }
+
+fn only_objects() -> u64 {
+    if !refused("[1,2]") || !refused("7") || !refused("\"a\"") || !refused(" [ ] ") || !refused("") { return 1; }
+    if refused("{}") || refused(" { } ") || refused("{\"a\":[1,2]}") { return 2; }
+    0
+}
+
+fn id(text: str) -> u64 { sanitize(Json.get_u64(text, "id")) }
+
+fn whole_numbers() -> u64 {
+    if id("{\"id\":7abc}") != 0 || id("{\"id\":7 8}") != 0 || id("{\"id\":7]") != 0 || id("{\"id\":07}") != 0 { return 1; }
+    if id("{\"id\":7") != 0 || id("{\"id\":7  ") != 0 { return 2; }
+    if id("{\"id\":7}") != 7 || id("{\"id\":7 }") != 7 || id("{\"id\":7,\"b\":1}") != 7 || id("{\"id\":7\n}") != 7 { return 3; }
+    0
+}
+
+fn levels() -> u64 {
+    let mut value = "1";
+    for level in 1..70 {
+        let text = Str.concat("{\"a\":", Str.concat(value, "}"));
+        let o = JsonObj.parse(text);
+        let fits = level <= 64;
+        if o.is_valid() != fits || Json.is_valid(text) != fits { return level; }
+        value = Str.concat("[", Str.concat(value, "]"));
+    }
+    0
+}
 "#;
 
 fn objects(main: &str) -> String {
@@ -268,6 +295,16 @@ fn json_object_keeps_every_number_and_text() {
 #[test]
 fn json_integer_above_u64_does_not_stop_the_program() {
     engines::agree(&objects("big_integers()"), 0);
+}
+
+#[test]
+fn json_takes_only_an_object_and_whole_numbers() {
+    engines::agree(&objects("only_objects() * 10 + whole_numbers()"), 0);
+}
+
+#[test]
+fn json_has_one_limit_of_depth() {
+    engines::agree(&objects("levels()"), 0);
 }
 
 #[test]
