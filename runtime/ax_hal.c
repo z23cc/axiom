@@ -77,7 +77,11 @@ static uint64_t ax_real_rand_u64(void* ctx) {
         return out;
     }
 #endif
+#ifdef O_CLOEXEC
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+#else
     int fd = open("/dev/urandom", O_RDONLY);
+#endif
     if (fd >= 0) {
         while (got < need) {
             ssize_t r = read(fd, dst + got, need - got);

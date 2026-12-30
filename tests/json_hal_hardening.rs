@@ -1,7 +1,8 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 struct Program(PathBuf);
 
@@ -72,6 +73,11 @@ fn invalid_docs() -> u64 {
     if !rejected("{\"k\":\"\\uD800\"}") { return 13; }
     if !rejected("[\"\\uDC00\"]") { return 14; }
     if !rejected("{\"\\uDC00\":1}") { return 15; }
+    let nul_val = Json.parse("{\"role\":\"admin\\u0000-not\"}");
+    if nul_val.is_valid() || nul_val.len() != 0 || !Str.eq(sanitize(nul_val.get_str("role")), "") { return 37; }
+    if !rejected("{\"a\\u0000b\":1}") { return 38; }
+    if !rejected("{\"a\":[\"x\\u0000y\"]}") { return 39; }
+    if !rejected("\"\\u0000\"") { return 40; }
     0
 }
 
@@ -236,6 +242,54 @@ fn hal_llvm() {
         return;
     }
     check_hal(&["--target", "native"]);
+}
+
+#[test]
+fn json_large_object_linear_scaling() {
+    if !has_clang() {
+        eprintln!("skipping LLVM large JSON test: clang unavailable");
+        return;
+    }
+    const KEYS: usize = 30_000;
+    let src = r#"module json_large
+fn parse_once(raw: str) -> u64 {
+    let doc = Json.parse(raw);
+    if !doc.is_valid() || doc.len() != 30000 { return 1; }
+    if sanitize(doc.get_u64("k0")) != 999999 { return 2; }
+    if sanitize(doc.get_u64("k15000")) != 15000 { return 3; }
+    if sanitize(doc.get_u64("k29999")) != 888888 { return 4; }
+    if doc.has("missing") { return 5; }
+    42
+}
+fn main() -> u64 uses { Fs } {
+    let raw = sanitize(Fs.read_text("./large.json"));
+    let before = Mem.live_allocs();
+    let res = parse_once(raw);
+    if Mem.live_allocs() != before { return 6; }
+    res
+}
+"#;
+    let program = Program::new(src);
+    let mut payload = String::with_capacity(KEYS * 16 + 64);
+    payload.push('{');
+    for i in 0..KEYS {
+        if i > 0 {
+            payload.push(',');
+        }
+        let _ = write!(&mut payload, "\"k{i}\":{i}");
+    }
+    payload.push_str(",\"k0\":999999,\"k29999\":888888}");
+    fs::write(program.0.join("large.json"), payload).unwrap();
+
+    program.cli("build", &["--target", "native", "-o", "./program"]);
+    let start = Instant::now();
+    let out = stdout(Command::new(program.0.join("program")).current_dir(&program.0));
+    let elapsed = start.elapsed();
+    assert!(out.trim_end().ends_with("[Axiom Native] 42"), "{out}");
+    assert!(
+        elapsed.as_secs_f64() < 2.0,
+        "30k-key Json.parse took {elapsed:?} (expected linear-time milliseconds)"
+    );
 }
 
 #[test]

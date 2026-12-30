@@ -91,8 +91,29 @@ typedef struct {
     AxJsonField* fields;
     uint64_t count;
     uint64_t cap;
+    uint64_t* buckets;
+    uint64_t bucket_cap;
+    uint64_t hash_seed;
     uint8_t valid;
 } AxJsonDoc;
+
+static inline uint64_t ax_json_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static inline uint64_t ax_json_hash_key(const char* key, size_t len, uint64_t seed) {
+    uint64_t h = seed ^ ((uint64_t)len * 0x9E3779B97F4A7C15ULL);
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(unsigned char)key[i];
+        h *= 0x100000001B3ULL;
+    }
+    return ax_json_mix64(h);
+}
 
 static inline const char* ax_json_skip_ws(const char* p) {
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
@@ -154,7 +175,7 @@ static const char* ax_json_skip_string(const char* p) {
             if (!*p) return NULL;
             if (*p == 'u') {
                 uint32_t cp = 0;
-                if (!ax_json_parse_hex4(p + 1, &cp)) return NULL;
+                if (!ax_json_parse_hex4(p + 1, &cp) || cp == 0u) return NULL;
                 p += 5;
                 if (cp >= 0xD800u && cp <= 0xDBFFu) {
                     if (p[0] != '\\' || p[1] != 'u') return NULL;
@@ -207,7 +228,7 @@ static char* ax_json_decode_string(const char* start, const char* end, size_t* o
             case 't':  buf[w++] = '\t'; p++; break;
             case 'u': {
                 uint32_t cp = 0;
-                if (p + 5 > limit || !ax_json_parse_hex4(p + 1, &cp)) {
+                if (p + 5 > limit || !ax_json_parse_hex4(p + 1, &cp) || cp == 0u) {
                     free(buf);
                     return NULL;
                 }
@@ -301,17 +322,48 @@ static const char* ax_json_skip_value(const char* p, int depth) {
     return NULL;
 }
 
+static int ax_json_doc_rehash(AxJsonDoc* doc, uint64_t new_cap) {
+    if (new_cap == 0 || new_cap > SIZE_MAX / sizeof(uint64_t)) return 0;
+    uint64_t* nb = (uint64_t*)calloc((size_t)new_cap, sizeof(uint64_t));
+    if (!nb) return 0;
+    uint64_t mask = new_cap - 1;
+    for (uint64_t i = 0; i < doc->count; i++) {
+        uint64_t slot = ax_json_hash_key(doc->fields[i].key, doc->fields[i].key_len, doc->hash_seed) & mask;
+        while (nb[slot] != 0) slot = (slot + 1) & mask;
+        nb[slot] = i + 1;
+    }
+    free(doc->buckets);
+    doc->buckets = nb;
+    doc->bucket_cap = new_cap;
+    return 1;
+}
+
 // Takes ownership of heap-allocated `key` and optional `str_val`. Overwrites in place on
 // duplicate keys (last-wins, deduplicated `len()`). Frees both buffers on allocation failure.
 static int ax_json_doc_set(AxJsonDoc* doc, char* key, size_t klen, uint8_t kind, uint64_t num, char* str_val) {
-    for (uint64_t i = 0; i < doc->count; i++) {
-        if (doc->fields[i].key_len == klen && memcmp(doc->fields[i].key, key, klen) == 0) {
+    uint64_t hash = ax_json_hash_key(key, klen, doc->hash_seed);
+    if (doc->bucket_cap > 0) {
+        uint64_t mask = doc->bucket_cap - 1;
+        uint64_t slot = hash & mask;
+        while (doc->buckets[slot] != 0) {
+            uint64_t idx = doc->buckets[slot] - 1;
+            if (doc->fields[idx].key_len == klen && memcmp(doc->fields[idx].key, key, klen) == 0) {
+                free(key);
+                free(doc->fields[idx].str_val);
+                doc->fields[idx].kind = kind;
+                doc->fields[idx].num_val = num;
+                doc->fields[idx].str_val = str_val;
+                return 1;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    if ((doc->count + 1) * 2 > doc->bucket_cap) {
+        uint64_t nbcap = doc->bucket_cap == 0 ? 32 : doc->bucket_cap * 2;
+        if (nbcap <= doc->bucket_cap || !ax_json_doc_rehash(doc, nbcap)) {
             free(key);
-            free(doc->fields[i].str_val);
-            doc->fields[i].kind = kind;
-            doc->fields[i].num_val = num;
-            doc->fields[i].str_val = str_val;
-            return 1;
+            free(str_val);
+            return 0;
         }
     }
     if (doc->count == doc->cap) {
@@ -330,18 +382,27 @@ static int ax_json_doc_set(AxJsonDoc* doc, char* key, size_t klen, uint8_t kind,
         doc->fields = nf;
         doc->cap = nc;
     }
-    AxJsonField* f = &doc->fields[doc->count++];
+    uint64_t idx = doc->count++;
+    AxJsonField* f = &doc->fields[idx];
     f->key = key;
     f->key_len = klen;
     f->kind = kind;
     f->num_val = num;
     f->str_val = str_val;
+
+    uint64_t mask = doc->bucket_cap - 1;
+    uint64_t slot = hash & mask;
+    while (doc->buckets[slot] != 0) slot = (slot + 1) & mask;
+    doc->buckets[slot] = idx + 1;
     return 1;
 }
 
 void* axiom_json_parse(const char* json) {
     AxJsonDoc* doc = (AxJsonDoc*)calloc(1, sizeof(AxJsonDoc));
-    if (doc) ax_mem_track_alloc();
+    if (doc) {
+        ax_mem_track_alloc();
+        doc->hash_seed = ax_json_mix64((uint64_t)(uintptr_t)doc ^ ax_platform_timer_us() ^ 0x9E3779B97F4A7C15ULL);
+    }
     if (!doc || !json) return doc;
     const char* p = ax_json_skip_ws(json);
     if (*p != '{') {
@@ -441,8 +502,24 @@ void axiom_json_doc_drop(void* dp) {
         free(doc->fields[i].str_val);
     }
     free(doc->fields);
+    free(doc->buckets);
     free(doc);
     ax_mem_track_free();
+}
+
+static const AxJsonField* ax_json_doc_find(const AxJsonDoc* doc, const char* key) {
+    if (!doc || !doc->valid || !key || doc->bucket_cap == 0) return NULL;
+    size_t klen = strlen(key);
+    uint64_t mask = doc->bucket_cap - 1;
+    uint64_t slot = ax_json_hash_key(key, klen, doc->hash_seed) & mask;
+    while (doc->buckets[slot] != 0) {
+        uint64_t idx = doc->buckets[slot] - 1;
+        if (doc->fields[idx].key_len == klen && memcmp(doc->fields[idx].key, key, klen) == 0) {
+            return &doc->fields[idx];
+        }
+        slot = (slot + 1) & mask;
+    }
+    return NULL;
 }
 
 uint64_t axiom_json_doc_is_valid(void* dp) {
@@ -456,37 +533,17 @@ uint64_t axiom_json_doc_len(void* dp) {
 }
 
 uint64_t axiom_json_doc_has(void* dp, const char* key) {
-    AxJsonDoc* doc = (AxJsonDoc*)dp;
-    if (!doc || !doc->valid || !key) return 0;
-    size_t klen = strlen(key);
-    for (uint64_t i = 0; i < doc->count; i++) {
-        if (doc->fields[i].key_len == klen && memcmp(doc->fields[i].key, key, klen) == 0) return 1;
-    }
-    return 0;
+    return ax_json_doc_find((const AxJsonDoc*)dp, key) != NULL ? 1 : 0;
 }
 
 uint64_t axiom_json_doc_get_u64(void* dp, const char* key) {
-    AxJsonDoc* doc = (AxJsonDoc*)dp;
-    if (!doc || !doc->valid || !key) return 0;
-    size_t klen = strlen(key);
-    for (uint64_t i = 0; i < doc->count; i++) {
-        if (doc->fields[i].key_len == klen && memcmp(doc->fields[i].key, key, klen) == 0) {
-            return doc->fields[i].kind == 1 ? doc->fields[i].num_val : 0;
-        }
-    }
-    return 0;
+    const AxJsonField* f = ax_json_doc_find((const AxJsonDoc*)dp, key);
+    return (f && f->kind == 1) ? f->num_val : 0;
 }
 
 const char* ax_json_doc_borrow_str(void* dp, const char* key) {
-    AxJsonDoc* doc = (AxJsonDoc*)dp;
-    if (!doc || !doc->valid || !key) return "";
-    size_t klen = strlen(key);
-    for (uint64_t i = 0; i < doc->count; i++) {
-        if (doc->fields[i].key_len == klen && memcmp(doc->fields[i].key, key, klen) == 0) {
-            return (doc->fields[i].kind == 2 && doc->fields[i].str_val) ? doc->fields[i].str_val : "";
-        }
-    }
-    return "";
+    const AxJsonField* f = ax_json_doc_find((const AxJsonDoc*)dp, key);
+    return (f && f->kind == 2 && f->str_val) ? f->str_val : "";
 }
 
 const char* axiom_json_doc_get_str(void* dp, const char* key) {
@@ -496,14 +553,7 @@ const char* axiom_json_doc_get_str(void* dp, const char* key) {
 }
 
 uint64_t axiom_json_doc_get_bool(void* dp, const char* key) {
-    AxJsonDoc* doc = (AxJsonDoc*)dp;
-    if (!doc || !doc->valid || !key) return 0;
-    size_t klen = strlen(key);
-    for (uint64_t i = 0; i < doc->count; i++) {
-        if (doc->fields[i].key_len == klen && memcmp(doc->fields[i].key, key, klen) == 0) {
-            return (doc->fields[i].kind == 3 && doc->fields[i].num_val != 0) ? 1 : 0;
-        }
-    }
-    return 0;
+    const AxJsonField* f = ax_json_doc_find((const AxJsonDoc*)dp, key);
+    return (f && f->kind == 3 && f->num_val != 0) ? 1 : 0;
 }
 
