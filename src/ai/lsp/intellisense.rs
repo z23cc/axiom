@@ -1,9 +1,7 @@
-//! LSP completions, signature help, and workspace-aware symbol rename.
+//! LSP completions and signature help.
 
-use super::navigation::{
-    collect_local_lets, collect_workspace_docs, enclosing_fn, find_local_def_span,
-    format_lsp_range, ident_at_position,
-};
+use super::navigation::{collect_local_lets, collect_workspace_docs, enclosing_fn};
+use super::position::LineIndex;
 use super::LspState;
 use crate::ast::{FnDef, Item, Module, Param, Stmt};
 use crate::fmt;
@@ -263,13 +261,11 @@ pub(super) fn build_completions(
     state: &LspState,
     uri: &str,
     src: &str,
-    line0: usize,
-    char0: usize,
+    offset: usize,
 ) -> Vec<String> {
-    let line_str = src.lines().nth(line0).unwrap_or("");
-    let prefix_slice = line_str
-        .get(..char0.min(line_str.len()))
-        .unwrap_or(line_str);
+    let index = LineIndex::new(src);
+    let line0 = index.position(offset).0;
+    let prefix_slice = &src[index.offset(line0, 0)..offset];
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let bytes = prefix_slice.as_bytes();
     let mut pstart = bytes.len();
@@ -325,7 +321,7 @@ pub(super) fn build_completions(
         }
         if let Some(ref m) = m_opt {
             let mut all_mods = vec![m.clone()];
-            for (_, osrc) in collect_workspace_docs(state, uri, m) {
+            for (_, osrc) in collect_workspace_docs(state, uri) {
                 if let Ok(om) = parse_module(&osrc) {
                     all_mods.push(om);
                 }
@@ -376,7 +372,7 @@ pub(super) fn build_completions(
             }
         }
         let mut all_mods = vec![m.clone()];
-        for (_, osrc) in collect_workspace_docs(state, uri, m) {
+        for (_, osrc) in collect_workspace_docs(state, uri) {
             if let Ok(om) = parse_module(&osrc) {
                 all_mods.push(om);
             }
@@ -420,19 +416,9 @@ pub(super) fn build_completions(
 
 pub(super) fn find_call_context(
     src: &str,
-    line0: usize,
-    char0: usize,
+    offset: usize,
 ) -> Option<(Option<String>, String, usize)> {
-    let mut byte_off = 0usize;
-    for (idx, line) in src.split_inclusive('\n').enumerate() {
-        if idx == line0 {
-            let line_no_nl = line.trim_end_matches(&['\r', '\n'][..]);
-            byte_off += char0.min(line_no_nl.len());
-            break;
-        }
-        byte_off += line.len();
-    }
-    let prefix = src.get(..byte_off)?.as_bytes();
+    let prefix = &src.as_bytes()[..offset];
     let mut depth = 0i32;
     let mut active_param = 0usize;
     let mut in_str = false;
@@ -502,8 +488,8 @@ pub(super) fn format_param_label(p: &Param) -> String {
     format!("{}{}: {}", mode, p.name, p.ty.display())
 }
 
-pub(super) fn build_signature_help(src: &str, line0: usize, char0: usize) -> Option<String> {
-    let (qual, callee, active_param) = find_call_context(src, line0, char0)?;
+pub(super) fn build_signature_help(src: &str, offset: usize) -> Option<String> {
+    let (qual, callee, active_param) = find_call_context(src, offset)?;
     let m = parse_module(src).ok()?;
 
     let mut found: Option<(String, Vec<String>)> = None;
@@ -624,6 +610,18 @@ pub(super) fn is_reserved_or_builtin(name: &str) -> bool {
             | "str"
             | "unit"
             | "Ptr"
+            | "Option"
+            | "Some"
+            | "None"
+            | "Result"
+            | "Ok"
+            | "Err"
+            | "Key"
+            | "Secret"
+            | "Tainted"
+            | "as"
+            | "pure"
+            | "reduce"
             | "pub"
             | "priv"
             | "trait"
@@ -704,65 +702,4 @@ pub(super) fn next_item_line(m: &Module, after_line1: usize) -> usize {
         }
     }
     next
-}
-
-pub(super) fn build_rename_edit(
-    uri: &str,
-    src: &str,
-    line0: usize,
-    char0: usize,
-    new_name: &str,
-) -> Result<Option<String>, String> {
-    if !is_valid_rename_ident(new_name) {
-        return Err(format!(
-            "invalid rename identifier '{}': must be a non-reserved Axiom identifier",
-            new_name
-        ));
-    }
-    let Some((ident, _qualifier)) = ident_at_position(src, line0, char0) else {
-        return Ok(None);
-    };
-    if is_reserved_or_builtin(&ident) {
-        return Err(format!(
-            "cannot rename reserved keyword or builtin '{}'",
-            ident
-        ));
-    }
-    let Ok(m) = parse_module(src) else {
-        return Ok(None);
-    };
-    let line1 = line0 + 1;
-    let scope_lines: Option<(usize, usize)> = enclosing_fn(&m, line1)
-        .filter(|f| find_local_def_span(f, &ident, line1).is_some())
-        .map(|f| (f.span.line, next_item_line(&m, f.span.line)));
-
-    let Ok(toks) = tokenize(src) else {
-        return Ok(None);
-    };
-    let mut edits = Vec::new();
-    for tok in toks {
-        if let TokenKind::Ident(ref s) = tok.kind {
-            if s != &ident {
-                continue;
-            }
-            if let Some((lo, hi)) = scope_lines {
-                if tok.span.line < lo || tok.span.line >= hi {
-                    continue;
-                }
-            }
-            edits.push(format!(
-                "{{\"range\":{},\"newText\":{}}}",
-                format_lsp_range(tok.span.line, tok.span.col, ident.len()),
-                esc(new_name)
-            ));
-        }
-    }
-    if edits.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "{{\"changes\":{{{}:[{}]}}}}",
-        esc(uri),
-        edits.join(",")
-    )))
 }

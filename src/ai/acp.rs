@@ -10,6 +10,7 @@ use crate::codegen_arm64::compile_to_arm64_fast;
 use crate::codegen_x86_64::jit_run_native;
 use crate::csg::{ContextSlice, SemanticGraph};
 use crate::fmt;
+use crate::frontend::workspace::{LoadError, Origins, Sources};
 use crate::json;
 use crate::migrate::{migrate_to_axiom, render_migrate_json};
 use crate::oracle::{
@@ -34,6 +35,8 @@ pub struct FullCheckReport {
     pub csg: SemanticGraph,
     pub tier0: CheckResult,
     pub tier1: Vec<FnVerification>,
+    /// The files of the symbols, when the module comes from files.
+    pub origins: Origins,
 }
 
 fn allows_codegen(tier0: &CheckResult, tier1: &[FnVerification]) -> bool {
@@ -154,6 +157,7 @@ impl Verification {
             csg: SemanticGraph::build(m),
             tier0: self.tier0,
             tier1: self.tier1,
+            origins: Origins::default(),
         }
     }
 }
@@ -174,6 +178,7 @@ pub fn analyze_module_incremental(
         csg,
         tier0: inc.tier0,
         tier1: inc.verifications,
+        origins: Origins::default(),
     };
     (
         report,
@@ -196,13 +201,15 @@ pub fn analyze_module_with_disk_cache(
             csg,
             tier0,
             tier1,
+            origins: Origins::default(),
         },
         stats,
     )
 }
 
 pub fn render_check_json(report: &FullCheckReport) -> String {
-    let diags: Vec<String> = report.tier0.diagnostics.iter().map(diag_to_json).collect();
+    let diags = report.tier0.diagnostics.iter();
+    let diags: Vec<String> = diags.map(|d| diag_to_json(d, &report.origins)).collect();
     let holes: Vec<String> = report.tier0.holes.iter().map(hole_to_json).collect();
     let verifs: Vec<String> = report
         .tier1
@@ -278,8 +285,11 @@ pub fn render_check_human(report: &FullCheckReport) -> String {
         out.push_str("\n[Tier 0 Static Safety Errors]\n");
         for d in &report.tier0.diagnostics {
             out.push_str(&format!(
-                "  ✗ [{}] {}:{}: {} — {}\n",
-                d.code, d.line, d.col, d.symbol, d.message
+                "  ✗ [{}] {}: {} — {}\n",
+                d.code,
+                report.origins.at(&d.symbol, d.line, d.col),
+                d.symbol,
+                d.message
             ));
             for s in &d.suggestions {
                 out.push_str(&format!("      hint: {}\n", s));
@@ -299,11 +309,10 @@ pub fn render_check_human(report: &FullCheckReport) -> String {
         out.push_str("\n[Typed Holes for AI Completion]\n");
         for h in &report.tier0.holes {
             out.push_str(&format!(
-                "  ?{} in `{}` ({}:{}) -> expects `{}` | uses: [{}]\n",
+                "  ?{} in `{}` ({}) -> expects `{}` | uses: [{}]\n",
                 h.id,
                 h.fn_name,
-                h.line,
-                h.col,
+                report.origins.at(&h.fn_name, h.line, h.col),
                 h.expected_type,
                 h.available_effects.join(", ")
             ));
@@ -516,7 +525,11 @@ pub fn render_audit_manifest(src: &str, as_json: bool) -> Result<String, String>
     Ok(out)
 }
 
-fn diag_to_json(d: &Diagnostic) -> String {
+fn diag_to_json(d: &Diagnostic, origins: &Origins) -> String {
+    let file = match origins.display(&d.symbol, d.line) {
+        Some(file) => format!("\"file\": {}, ", json::esc(&file)),
+        None => String::new(),
+    };
     let patches: Vec<String> = d
         .auto_patches
         .iter()
@@ -533,7 +546,7 @@ fn diag_to_json(d: &Diagnostic) -> String {
         })
         .collect();
     format!(
-        "{{\"code\": {}, \"severity\": {}, \"symbol\": {}, \"line\": {}, \"col\": {}, \"message\": {}, \"suggestions\": {}, \"auto_patches\": {}}}",
+        "{{\"code\": {}, \"severity\": {}, \"symbol\": {}, {file}\"line\": {}, \"col\": {}, \"message\": {}, \"suggestions\": {}, \"auto_patches\": {}}}",
         json::esc(&d.code),
         json::esc(&d.severity),
         json::esc(&d.symbol),
@@ -1347,6 +1360,11 @@ pub struct McpState {
     pub proof_db: crate::incremental::IncrementalDb,
 }
 
+/// The program of a request that gives only its text.
+fn linked(source: &str) -> Result<Module, LoadError> {
+    Sources::link_text(source).map(|ws| ws.merged)
+}
+
 /// Native MCP JSON-RPC 2.0 stdio server for AI Coding Agents!
 pub fn run_mcp_stdio_server() {
     let stdin = io::stdin();
@@ -1406,7 +1424,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                     "axiom_captures" | "axiom_prove" => proof::call(tool_name, args)
                         .unwrap_or_else(|error| serde_json::json!({"status":"ERROR","error":error}))
                         .to_string(),
-                    "axiom_check" => match parse_module(&source) {
+                    "axiom_check" => match linked(&source) {
                         Ok(m) => {
                             let (r, hits, z3_calls, cutoffs) =
                                 analyze_module_incremental(&mut state.proof_db, &m);
@@ -1418,13 +1436,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                                 trimmed, hits, z3_calls, cutoffs
                             )
                         }
-                        Err(e) => format!(
-                            "{{\"error\": {}}}",
-                            json::esc(&format!(
-                                "parse error at {}:{}: {}",
-                                e.span.line, e.span.col, e.message
-                            ))
-                        ),
+                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
                     },
                     "axiom_fix" => match auto_fix_source(&source) {
                         Ok(r) => render_autofix_json(&r),
@@ -1550,11 +1562,11 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                             Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
                         }
                     }
-                    "axiom_debug_trace" => match parse_module(&source) {
+                    "axiom_debug_trace" => match linked(&source) {
                         Ok(m) => render_debug_trace_json(&trace_module_counterexamples(&m)),
                         Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
                     },
-                    "axiom_jit_run" => match parse_module(&source) {
+                    "axiom_jit_run" => match linked(&source) {
                         Ok(m) => {
                             let use_inc =
                                 matches!(args.get("incremental"), Some(json::Value::Bool(true)));
@@ -1604,7 +1616,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                         }
                         Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
                     },
-                    "axiom_perf_explain" => match parse_module(&source) {
+                    "axiom_perf_explain" => match linked(&source) {
                         Ok(m) => render_perf_explain_json(&explain_module_perf(&m)),
                         Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
                     },
@@ -1639,7 +1651,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                             }
                         }
                     }
-                    "axiom_build_fast" => match parse_module(&source) {
+                    "axiom_build_fast" => match linked(&source) {
                         Ok(m) => {
                             let tmp_bin = std::env::temp_dir()
                                 .join(format!("axiom_mcp_fast_{}", std::process::id()));
@@ -1661,7 +1673,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                         }
                         Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
                     },
-                    "axiom_test" => match parse_module(&source) {
+                    "axiom_test" => match linked(&source) {
                         Ok(m) => {
                             let mut passed = 0usize;
                             let mut failures = Vec::new();
@@ -1714,7 +1726,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                             Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
                         }
                     }
-                    "axiom_sim" => match parse_module(&source) {
+                    "axiom_sim" => match linked(&source) {
                         Ok(m) => {
                             let seeds = number("seeds")
                                 .and_then(|s| usize::try_from(s).ok())
@@ -1729,7 +1741,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                         }
                         Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
                     },
-                    "axiom_cluster_sim" => match parse_module(&source) {
+                    "axiom_cluster_sim" => match linked(&source) {
                         Ok(m) => {
                             let defaults = ChaosConfig::default();
                             let cfg = ChaosConfig {

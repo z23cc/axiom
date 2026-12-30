@@ -1,104 +1,130 @@
 //! LSP diagnostics, CodeLens, hover, code actions, formatting, inlay hints, and workspace symbols.
 
-use super::navigation::{collect_workspace_docs, format_lsp_range};
+use super::navigation::collect_workspace_docs;
+use super::position::LineIndex;
 use super::LspState;
 use crate::acp;
 use crate::ast::{Block, FnDef, Item, Module, Span, Stmt};
 use crate::autofix::auto_fix_source;
 use crate::fmt;
+use crate::frontend::workspace::{import_span, LoadError, LoadedWorkspace};
 use crate::json::esc;
 use crate::oracle::explain_module_perf;
 use crate::parser::parse_module;
 use crate::smt::VerifyStatus;
 use crate::synth::synth_from_spec;
 use std::collections::BTreeMap;
+use std::path::Path;
 
-pub(super) fn build_publish_diagnostics(
+/// What `axiom check` says about the document with the text `src` at `path`. A problem of a file it
+/// imports is at the import.
+pub(super) fn build_diagnostics(
     proof_db: &mut crate::incremental::IncrementalDb,
-    uri: &str,
+    path: &Path,
     src: &str,
-) -> String {
-    let mut diags: Vec<String> = Vec::new();
-    let parsed = parse_module(src).map_err(|e| {
-        format!(
-            "parse error at {}:{}: {}",
-            e.span.line, e.span.col, e.message
-        )
-    });
-    let analyzed = parsed.map(|m| acp::analyze_module_incremental(proof_db, &m).0);
-    match analyzed {
+    loaded: &Result<LoadedWorkspace, LoadError>,
+) -> Vec<String> {
+    const ERROR: u8 = 1;
+    const WARNING: u8 = 2;
+    let index = LineIndex::new(src);
+    let mut out = Vec::new();
+    let mut push = |file: Option<&Path>,
+                    (line, col): (usize, usize),
+                    severity,
+                    source: &str,
+                    code: Option<&str>,
+                    message: &str| {
+        let (range, message) = match file {
+            Some(file) if file != path => (
+                index.line_range(import_span(src, 0).line),
+                format!("{}:{line}:{col}: {message}", file.display()),
+            ),
+            _ if col == 0 => (index.line_range(line), message.to_owned()),
+            _ => (index.diagnostic_range(line, col), message.to_owned()),
+        };
+        let code = match code {
+            Some(code) => format!("\"code\":{},", esc(code)),
+            None => String::new(),
+        };
+        out.push(format!(
+            "{{\"range\":{range},\"severity\":{severity},\"source\":\"{source}\",{code}\"message\":{}}}",
+            esc(&message)
+        ));
+    };
+    let ws = match loaded {
+        Ok(ws) => ws,
         Err(e) => {
-            diags.push(format!(
-                "{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":1}}}},\"severity\":1,\"source\":\"axiom-parser\",\"message\":{}}}",
-                esc(&e)
-            ));
+            let place = (e.span.line, e.span.col);
+            let file = e.file.as_deref();
+            push(file, place, ERROR, "axiom-parser", None, &e.message);
+            return out;
         }
-        Ok(rep) => {
-            for d in &rep.tier0.diagnostics {
-                let l = d.line.saturating_sub(1);
-                let c = d.col.saturating_sub(1);
-                let msg = format!("[{}] {}", d.code, d.message);
-                diags.push(format!(
-                    "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"severity\":1,\"source\":\"axiom-tier0\",\"code\":{},\"message\":{}}}",
-                    l, c, l, c + 1, esc(&d.code), esc(&msg)
-                ));
-            }
-            let fn_lines = collect_fn_lines(src);
-            for v in &rep.tier1 {
-                if v.status == VerifyStatus::ProofFailed {
-                    let l = fn_lines
-                        .get(&v.fn_name)
-                        .copied()
-                        .unwrap_or(1)
-                        .saturating_sub(1);
-                    let ce = v
-                        .counterexample
-                        .as_ref()
-                        .map(|c| {
-                            let assigns: Vec<String> = c
-                                .values
-                                .iter()
-                                .map(|(k, val)| format!("{}={}", k, val))
-                                .collect();
-                            format!(" [counterexample: {}]", assigns.join(", "))
-                        })
-                        .unwrap_or_default();
-                    let note = v.note.as_deref().unwrap_or("proof obligation violated");
-                    let msg = format!("Z3 ProofFailed for `{}`: {}{}", v.fn_name, note, ce);
-                    diags.push(format!(
-                        "{{\"range\":{{\"start\":{{\"line\":{},\"character\":0}},\"end\":{{\"line\":{},\"character\":80}}}},\"severity\":1,\"source\":\"axiom-z3\",\"message\":{}}}",
-                        l, l, esc(&msg)
-                    ));
-                }
-            }
-        }
+    };
+    let rep = acp::analyze_module_incremental(proof_db, &ws.merged).0;
+    let origins = ws.origins();
+    for d in &rep.tier0.diagnostics {
+        let severity = if d.severity == "ERROR" {
+            ERROR
+        } else {
+            WARNING
+        };
+        let message = format!("[{}] {}", d.code, d.message);
+        let file = origins.file(&d.symbol, d.line);
+        let place = (d.line, d.col);
+        push(
+            file,
+            place,
+            severity,
+            "axiom-tier0",
+            Some(&d.code),
+            &message,
+        );
     }
-    format!(
-        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{},\"diagnostics\":[{}]}}}}",
-        esc(uri),
-        diags.join(",")
-    )
+    for v in rep.tier1.iter().filter(|v| v.status.blocks_codegen()) {
+        let (file, line) = origins.place(&v.fn_name).unzip();
+        let failed = v.status == VerifyStatus::ProofFailed;
+        let values = v.counterexample.iter().flat_map(|c| &c.values);
+        let values: Vec<String> = values.map(|(k, val)| format!("{k}={val}")).collect();
+        let message = format!(
+            "Z3 {} for `{}`: {}{}",
+            if failed {
+                "ProofFailed"
+            } else {
+                "found no proof"
+            },
+            v.fn_name,
+            v.note.as_deref().unwrap_or("proof obligation violated"),
+            if values.is_empty() {
+                String::new()
+            } else {
+                format!(" [counterexample: {}]", values.join(", "))
+            }
+        );
+        let severity = if failed { ERROR } else { WARNING };
+        let place = (line.unwrap_or(1), 0);
+        push(file, place, severity, "axiom-z3", None, &message);
+    }
+    out
 }
 
-pub(super) fn build_code_lenses(src: &str) -> Vec<String> {
+pub(super) fn build_code_lenses(state: &LspState, uri: &str) -> Vec<String> {
     let mut lenses = Vec::new();
-    let Ok(m) = parse_module(src) else {
+    let Some(Ok(ws)) = state.load(uri) else {
         return lenses;
     };
-    let rep = acp::analyze_module(&m);
-    let perf = explain_module_perf(&m);
+    let rep = acp::analyze_module(&ws.merged);
+    let perf = explain_module_perf(&ws.merged);
     let perf_map: BTreeMap<String, Vec<String>> = perf
         .functions
         .into_iter()
         .map(|f| (f.fn_name, f.optimizations_fired))
         .collect();
-    let fn_lines = collect_fn_lines(src);
+    let origins = ws.origins();
     for v in &rep.tier1 {
-        let l = fn_lines
-            .get(&v.fn_name)
-            .copied()
-            .unwrap_or(1)
-            .saturating_sub(1);
+        let l = match origins.place(&v.fn_name) {
+            Some((file, line)) if file == ws.entry().0 => line.saturating_sub(1),
+            _ => continue,
+        };
         let hash = rep
             .csg
             .nodes
@@ -182,8 +208,13 @@ fn guidance(f: &FnDef, report: &crate::check::CheckResult) -> Vec<(String, &'sta
     tips
 }
 
-pub(super) fn build_hover_markdown(src: &str, target_line_1based: usize) -> Option<String> {
-    let m = parse_module(src).ok()?;
+pub(super) fn build_hover_markdown(
+    state: &LspState,
+    uri: &str,
+    target_line_1based: usize,
+) -> Option<String> {
+    let ws = state.load(uri)?.ok()?;
+    let m = &ws.entry().2;
     // First check if hovering directly on a Z3 Refinement Type declaration!
     for item in &m.items {
         if let Item::TypeAlias(td) = item {
@@ -198,9 +229,9 @@ pub(super) fn build_hover_markdown(src: &str, target_line_1based: usize) -> Opti
             }
         }
     }
-    let rep = acp::analyze_module(&m);
-    let perf = explain_module_perf(&m);
-    let f = function_at(&m, target_line_1based)?;
+    let rep = acp::analyze_module(&ws.merged);
+    let perf = explain_module_perf(&ws.merged);
+    let f = function_at(m, target_line_1based)?;
     let sig = fmt::format_fn_signature(f);
     let hash = rep
         .csg
@@ -254,64 +285,58 @@ pub(super) fn build_hover_markdown(src: &str, target_line_1based: usize) -> Opti
 
 pub(super) fn build_code_actions(uri: &str, src: &str, line: usize) -> Vec<String> {
     let mut actions = Vec::new();
-    let line_count = src.lines().count() + 1;
-    if src.contains('?') {
-        if let Ok(srep) = synth_from_spec(src) {
-            if !srep.synthesized_fns.is_empty() && srep.synthesized_source != src {
+    let Ok(m) = parse_module(src) else {
+        return actions;
+    };
+    // The tools that rewrite see one file. What it imports would be unknown to them.
+    let mut rewrites = Vec::new();
+    if m.imports.is_empty() {
+        if src.contains('?') {
+            if let Ok(rep) = synth_from_spec(src) {
                 let title = format!(
                     "✨ Synthesize ?synth via Z3 ({} fn(s))",
-                    srep.synthesized_fns.len()
+                    rep.synthesized_fns.len()
                 );
-                actions.push(format!(
-                    "{{\"title\":{},\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
-                    esc(&title),
-                    esc(uri),
-                    line_count,
-                    esc(&srep.synthesized_source)
-                ));
+                let any = !rep.synthesized_fns.is_empty();
+                rewrites.push((any, title, "quickfix", rep.synthesized_source));
             }
         }
-    }
-    if let Ok(irep) = crate::infer_specs::infer_specs_source(src) {
-        if !irep.inferred.is_empty() && irep.annotated_source != src {
+        if let Ok(rep) = crate::infer_specs::infer_specs_source(src) {
             let title = format!(
                 "✨ Infer Z3-proven specs ({} clause(s), {} -> {} proven)",
-                irep.inferred.len(),
-                irep.proven_before,
-                irep.proven_after
+                rep.inferred.len(),
+                rep.proven_before,
+                rep.proven_after
             );
-            actions.push(format!(
-                "{{\"title\":{},\"kind\":\"refactor.rewrite\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
-                esc(&title),
-                esc(uri),
-                line_count,
-                esc(&irep.annotated_source)
-            ));
+            let any = !rep.inferred.is_empty();
+            rewrites.push((any, title, "refactor.rewrite", rep.annotated_source));
         }
-    }
-    if let Ok(rep) = auto_fix_source(src) {
-        if !rep.applied_fixes.is_empty() && rep.fixed_source != src {
+        if let Ok(rep) = auto_fix_source(src) {
             let title = format!("Axiom Auto-Fix ({} repair(s))", rep.applied_fixes.len());
+            let any = !rep.applied_fixes.is_empty();
+            rewrites.push((any, title, "quickfix", rep.fixed_source));
+        }
+    }
+    let whole = LineIndex::new(src).whole();
+    for (any, title, kind, text) in rewrites {
+        if any && text != src {
             actions.push(format!(
-                "{{\"title\":{},\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}]}}}}}}",
+                "{{\"title\":{},\"kind\":\"{kind}\",\"edit\":{{\"changes\":{{{}:[{{\"range\":{whole},\"newText\":{}}}]}}}}}}",
                 esc(&title),
                 esc(uri),
-                line_count,
-                esc(&rep.fixed_source)
+                esc(&text)
             ));
         }
     }
-    if let Ok(m) = parse_module(src) {
-        if let Some(f) = function_at(&m, line) {
-            for (title, reason) in guidance(f, &crate::check::check_module(&m)) {
-                actions.push(
-                    serde_json::json!({
-                        "title":title, "kind":"source.axiom.guidance",
-                        "disabled":{"reason":format!("Run manually. {reason}")}
-                    })
-                    .to_string(),
-                );
-            }
+    if let Some(f) = function_at(&m, line) {
+        for (title, reason) in guidance(f, &crate::check::check_module(&m)) {
+            actions.push(
+                serde_json::json!({
+                    "title":title, "kind":"source.axiom.guidance",
+                    "disabled":{"reason":format!("Run manually. {reason}")}
+                })
+                .to_string(),
+            );
         }
     }
     actions
@@ -325,10 +350,9 @@ pub(super) fn build_formatting_edits(src: &str) -> Vec<String> {
     if formatted == src {
         return Vec::new();
     }
-    let line_count = src.lines().count() + 1;
     vec![format!(
-        "{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{},\"character\":0}}}},\"newText\":{}}}",
-        line_count,
+        "{{\"range\":{},\"newText\":{}}}",
+        LineIndex::new(src).whole(),
         esc(&formatted)
     )]
 }
@@ -405,7 +429,7 @@ pub(super) fn infer_inlay_expr_ty(m: &Module, e: &crate::ast::Expr) -> Option<St
 
 pub(super) fn collect_inlay_hints_block(
     m: &Module,
-    src_lines: &[&str],
+    index: &LineIndex<'_>,
     blk: &Block,
     start_line1: usize,
     end_line1: usize,
@@ -422,16 +446,12 @@ pub(super) fn collect_inlay_hints_block(
             } => {
                 if span.line >= start_line1 && span.line <= end_line1 {
                     if let Some(inferred) = infer_inlay_expr_ty(m, value) {
-                        if let Some(line_txt) = src_lines.get(span.line.saturating_sub(1)) {
-                            if let Some(pos) = line_txt.find(name.as_str()) {
-                                let char_after = pos + name.len();
-                                out.push(format!(
-                                    "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":{},\"kind\":1,\"paddingLeft\":false,\"paddingRight\":true}}",
-                                    span.line.saturating_sub(1),
-                                    char_after,
-                                    esc(&format!(": {inferred}"))
-                                ));
-                            }
+                        if let Some((_, end)) = index.name(*span, name) {
+                            out.push(format!(
+                                "{{\"position\":{},\"label\":{},\"kind\":1,\"paddingLeft\":false,\"paddingRight\":true}}",
+                                index.position_json(end),
+                                esc(&format!(": {inferred}"))
+                            ));
                         }
                     }
                 }
@@ -439,9 +459,9 @@ pub(super) fn collect_inlay_hints_block(
             Stmt::If {
                 then_blk, else_blk, ..
             } => {
-                collect_inlay_hints_block(m, src_lines, then_blk, start_line1, end_line1, out);
+                collect_inlay_hints_block(m, index, then_blk, start_line1, end_line1, out);
                 if let Some(eb) = else_blk {
-                    collect_inlay_hints_block(m, src_lines, eb, start_line1, end_line1, out);
+                    collect_inlay_hints_block(m, index, eb, start_line1, end_line1, out);
                 }
             }
             Stmt::While { body, .. }
@@ -451,30 +471,36 @@ pub(super) fn collect_inlay_hints_block(
             | Stmt::Parallel { body, .. }
             | Stmt::Spawn { body, .. }
             | Stmt::Arena { body, .. } => {
-                collect_inlay_hints_block(m, src_lines, body, start_line1, end_line1, out);
+                collect_inlay_hints_block(m, index, body, start_line1, end_line1, out);
             }
             _ => {}
         }
     }
 }
 
-pub(super) fn build_inlay_hints(src: &str, start_line0: usize, end_line0: usize) -> Vec<String> {
-    let Ok(m) = parse_module(src) else {
+pub(super) fn build_inlay_hints(
+    state: &LspState,
+    uri: &str,
+    start_line0: usize,
+    end_line0: usize,
+) -> Vec<String> {
+    let Some(Ok(ws)) = state.load(uri) else {
         return Vec::new();
     };
-    let lines: Vec<&str> = src.lines().collect();
+    let (_, src, m) = ws.entry();
+    let index = LineIndex::new(src);
     let lo = start_line0.saturating_add(1);
     let hi = end_line0.saturating_add(1);
     let mut hints = Vec::new();
 
     // AI-Native 6.0 inline verification & memory optimization badges on fn declarations
-    let rep = acp::analyze_module(&m);
+    let rep = acp::analyze_module(&ws.merged);
     let z3_map: BTreeMap<&str, &VerifyStatus> = rep
         .tier1
         .iter()
         .map(|v| (v.fn_name.as_str(), &v.status))
         .collect();
-    let mem_rep = crate::mem_profile::profile_memory_module(&m, false).ok();
+    let mem_rep = crate::mem_profile::profile_memory_module(&ws.merged, false).ok();
     let mem_fn_map: BTreeMap<&str, &crate::mem_profile::FnMemProfile> = mem_rep
         .as_ref()
         .map(|mr| {
@@ -511,21 +537,18 @@ pub(super) fn build_inlay_hints(src: &str, start_line0: usize, end_line0: usize)
                         }
                     }
                     if !badges.is_empty() {
-                        if let Some(line_txt) = lines.get(f.span.line.saturating_sub(1)) {
-                            hints.push(format!(
-                                "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":{},\"kind\":1,\"paddingLeft\":true,\"paddingRight\":false}}",
-                                f.span.line.saturating_sub(1),
-                                line_txt.len(),
-                                esc(&format!("/* {} */", badges.join(" · ")))
-                            ));
-                        }
+                        hints.push(format!(
+                            "{{\"position\":{},\"label\":{},\"kind\":1,\"paddingLeft\":true,\"paddingRight\":false}}",
+                            index.position_json(index.line_end(f.span.line - 1)),
+                            esc(&format!("/* {} */", badges.join(" · ")))
+                        ));
                     }
                 }
-                collect_inlay_hints_block(&m, &lines, &f.body, lo, hi, &mut hints);
+                collect_inlay_hints_block(&ws.merged, &index, &f.body, lo, hi, &mut hints);
             }
             Item::Impl(im) => {
                 for mf in &im.methods {
-                    collect_inlay_hints_block(&m, &lines, &mf.body, lo, hi, &mut hints);
+                    collect_inlay_hints_block(&ws.merged, &index, &mf.body, lo, hi, &mut hints);
                 }
             }
             _ => {}
@@ -536,18 +559,9 @@ pub(super) fn build_inlay_hints(src: &str, start_line0: usize, end_line0: usize)
 
 pub(crate) fn build_workspace_symbols(state: &LspState, query: &str) -> Vec<String> {
     let q = query.to_ascii_lowercase();
-    let mut docs: BTreeMap<String, String> = state.docs.clone();
-    let open_uris: Vec<(String, String)> = state
-        .docs
-        .iter()
-        .map(|(u, s)| (u.clone(), s.clone()))
-        .collect();
-    for (uri, src) in open_uris {
-        if let Ok(m) = parse_module(&src) {
-            for (other_uri, other_src) in collect_workspace_docs(state, &uri, &m) {
-                docs.entry(other_uri).or_insert(other_src);
-            }
-        }
+    let mut docs = state.docs.clone();
+    for uri in state.docs.keys() {
+        docs.extend(collect_workspace_docs(state, uri));
     }
 
     let mut out = Vec::new();
@@ -555,6 +569,7 @@ pub(crate) fn build_workspace_symbols(state: &LspState, query: &str) -> Vec<Stri
         let Ok(m) = parse_module(&src) else {
             continue;
         };
+        let index = LineIndex::new(&src);
         let mut push_sym = |name: &str, kind: u8, span: Span, container: Option<&str>| {
             if !q.is_empty() && !name.to_ascii_lowercase().contains(&q) {
                 return;
@@ -562,7 +577,7 @@ pub(crate) fn build_workspace_symbols(state: &LspState, query: &str) -> Vec<Stri
             let loc = format!(
                 "{{\"uri\":{},\"range\":{}}}",
                 esc(&uri),
-                format_lsp_range(span.line, span.col, name.len())
+                index.name_range(span, name)
             );
             let cname = container.unwrap_or(&m.name);
             out.push(format!(
@@ -591,16 +606,4 @@ pub(crate) fn build_workspace_symbols(state: &LspState, query: &str) -> Vec<Stri
         }
     }
     out
-}
-
-pub(super) fn collect_fn_lines(src: &str) -> BTreeMap<String, usize> {
-    let mut map = BTreeMap::new();
-    if let Ok(m) = parse_module(src) {
-        for item in &m.items {
-            if let Item::Fn(f) = item {
-                map.insert(f.name.clone(), f.span.line);
-            }
-        }
-    }
-    map
 }

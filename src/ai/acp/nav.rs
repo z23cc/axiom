@@ -7,32 +7,14 @@ use crate::ai::lsp::hierarchy::{
     find_fn_def_in_workspace, format_call_hierarchy_item,
 };
 use crate::ai::lsp::navigation::{
-    build_definition, build_document_symbols, build_references, find_top_level_def_in_module,
-    format_lsp_range, path_to_file_uri,
+    build_definition, build_document_symbols, build_name_references, build_references,
+    find_top_level_def_in_module, path_to_file_uri,
 };
 use crate::ai::lsp::LspState;
+use crate::frontend::workspace::walk_ax_files;
 use crate::json::{self, esc, Value};
-use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_module;
-use std::path::{Path, PathBuf};
-
-fn collect_ax_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut sorted: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    sorted.sort();
-    for p in sorted {
-        if p.is_dir() {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !name.starts_with('.') && name != "target" && name != "node_modules" {
-                collect_ax_files(&p, out);
-            }
-        } else if p.extension().and_then(|e| e.to_str()) == Some("ax") {
-            out.push(p);
-        }
-    }
-}
+use std::path::Path;
 
 /// Build a transient `LspState` from an optional workspace `root`, optional active `file`,
 /// and/or inline `source`. Returns `(state, active_uri, active_source)`.
@@ -42,17 +24,7 @@ fn build_nav_state(
 ) -> Result<(LspState, String, String), String> {
     let mut lsp = LspState::default();
     if let Some(root_str) = args.get("root").and_then(Value::as_str) {
-        let root = Path::new(root_str);
-        if !root.exists() {
-            return Err(format!("workspace root does not exist: {root_str}"));
-        }
-        let mut files = Vec::new();
-        if root.is_file() {
-            files.push(root.to_path_buf());
-        } else {
-            collect_ax_files(root, &mut files);
-        }
-        for f in files {
+        for f in walk_ax_files(Path::new(root_str))? {
             if let Ok(text) = std::fs::read_to_string(&f) {
                 lsp.docs.insert(path_to_file_uri(&f), text);
             }
@@ -90,6 +62,17 @@ fn opt_usize(args: &Value, key: &str) -> Option<usize> {
     args.get(key)
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
+}
+
+/// The offset of a line and a column that count from 1, as in a message of `axiom check`.
+fn offset_of(src: &str, line1: usize, col1: usize) -> usize {
+    let line = src.split_inclusive('\n').take(line1.saturating_sub(1));
+    let start: usize = line.map(str::len).sum();
+    let chars = src[start..].char_indices();
+    let mut chars = chars.take_while(|(_, c)| *c != '\n');
+    let column = chars.nth(col1.saturating_sub(1)).map(|(at, _)| at);
+    let length = src[start..].find('\n').unwrap_or(src.len() - start);
+    start + column.unwrap_or(length)
 }
 
 pub(super) fn handle_axiom_symbols(args: &Value, inline_source: &str) -> String {
@@ -152,13 +135,7 @@ pub(super) fn handle_axiom_definition(args: &Value, inline_source: &str) -> Stri
         }
         found
     } else if let (Some(line1), Some(col1)) = (opt_usize(args, "line"), opt_usize(args, "col")) {
-        build_definition(
-            &lsp,
-            &uri,
-            &src,
-            line1.saturating_sub(1),
-            col1.saturating_sub(1),
-        )
+        build_definition(&lsp, &uri, &src, offset_of(&src, line1, col1))
     } else {
         return "{\"error\": \"provide either `symbol` or 1-indexed `line` and `col`\"}".into();
     };
@@ -181,14 +158,7 @@ pub(super) fn handle_axiom_references(args: &Value, inline_source: &str) -> Stri
 
     let refs = if let (Some(line1), Some(col1)) = (opt_usize(args, "line"), opt_usize(args, "col"))
     {
-        build_references(
-            &lsp,
-            &uri,
-            &src,
-            line1.saturating_sub(1),
-            col1.saturating_sub(1),
-            include_decl,
-        )
+        build_references(&lsp, &uri, &src, offset_of(&src, line1, col1), include_decl)
     } else if let Some(sym) = args.get("symbol").and_then(Value::as_str) {
         let ident = sym.rsplit('.').next().unwrap_or(sym);
         let decl_loc = (!include_decl)
@@ -205,25 +175,8 @@ pub(super) fn handle_axiom_references(args: &Value, inline_source: &str) -> Stri
                 None
             })
             .flatten();
-        let mut out = Vec::new();
-        for (doc_uri, doc_src) in &lsp.docs {
-            if let Ok(toks) = tokenize(doc_src) {
-                for tok in toks {
-                    if let TokenKind::Ident(ref s) = tok.kind {
-                        if s == ident {
-                            let loc = format!(
-                                "{{\"uri\":{},\"range\":{}}}",
-                                esc(doc_uri),
-                                format_lsp_range(tok.span.line, tok.span.col, ident.len())
-                            );
-                            if decl_loc.as_deref() != Some(loc.as_str()) {
-                                out.push(loc);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let mut out = build_name_references(&lsp, ident);
+        out.retain(|loc| decl_loc.as_ref() != Some(loc));
         out
     } else {
         return "{\"error\": \"provide either `symbol` or 1-indexed `line` and `col`\"}".into();
@@ -247,7 +200,7 @@ pub(super) fn handle_axiom_call_hierarchy(args: &Value, inline_source: &str) -> 
     {
         match find_fn_def_in_workspace(&lsp, &uri, sym) {
             Some((def_uri, f)) => {
-                let item = format_call_hierarchy_item(&def_uri, &f);
+                let item = format_call_hierarchy_item(&def_uri, &lsp.docs[&def_uri], &f);
                 (item, def_uri, f.name)
             }
             None => {
@@ -258,13 +211,8 @@ pub(super) fn handle_axiom_call_hierarchy(args: &Value, inline_source: &str) -> 
             }
         }
     } else if let (Some(line1), Some(col1)) = (opt_usize(args, "line"), opt_usize(args, "col")) {
-        let items = build_prepare_call_hierarchy(
-            &lsp,
-            &uri,
-            &src,
-            line1.saturating_sub(1),
-            col1.saturating_sub(1),
-        );
+        let offset = offset_of(&src, line1, col1);
+        let items = build_prepare_call_hierarchy(&lsp, &uri, &src, offset);
         let Some(first) = items.into_iter().next() else {
             return "{\"found\": false, \"item\": null, \"incoming\": [], \"outgoing\": []}".into();
         };

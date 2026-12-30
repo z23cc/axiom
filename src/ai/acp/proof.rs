@@ -1,5 +1,5 @@
 //! Source-only requests. Evidence export needs external checkers and stays in the CLI.
-use crate::{check, json::Value, parser::parse_module, smt};
+use crate::{check, json::Value, smt};
 use serde_json::json;
 
 pub(super) fn call(tool: &str, args: &Value) -> Result<serde_json::Value, String> {
@@ -21,7 +21,7 @@ pub(super) fn call(tool: &str, args: &Value) -> Result<serde_json::Value, String
             .ok_or_else(|| format!("expected string argument: {key}"))
     };
     let source = string("source")?;
-    let module = parse_module(source).map_err(|e| e.message)?;
+    let module = super::linked(source)?;
     let report = check::check_module(&module);
     if let Some(d) = report.diagnostics.iter().find(|d| d.severity == "ERROR") {
         return Err(format!("{}: {}", d.code, d.message));

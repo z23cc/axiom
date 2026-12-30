@@ -1,13 +1,14 @@
 //! LSP call hierarchy (`prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`).
 
-use super::navigation::{format_lsp_range, ident_at_position};
+use super::names::name_at;
+use super::position::LineIndex;
 use super::LspState;
 use crate::ast::{Block, FnDef, Item, Span, Stmt};
 use crate::json::esc;
 use crate::parser::parse_module;
 use std::collections::BTreeMap;
 
-pub(crate) fn format_call_hierarchy_item(uri: &str, f: &FnDef) -> String {
+pub(crate) fn format_call_hierarchy_item(uri: &str, src: &str, f: &FnDef) -> String {
     let sig = format!(
         "fn {}({}) -> {}",
         f.name,
@@ -18,7 +19,7 @@ pub(crate) fn format_call_hierarchy_item(uri: &str, f: &FnDef) -> String {
             .join(", "),
         f.ret_ty.display()
     );
-    let range = format_lsp_range(f.span.line, f.span.col, f.name.len());
+    let range = LineIndex::new(src).name_range(f.span, &f.name);
     format!(
         "{{\"name\":{},\"kind\":12,\"detail\":{},\"uri\":{},\"range\":{},\"selectionRange\":{}}}",
         esc(&f.name),
@@ -192,16 +193,11 @@ pub(crate) fn build_prepare_call_hierarchy(
     state: &LspState,
     uri: &str,
     src: &str,
-    line0: usize,
-    char0: usize,
+    offset: usize,
 ) -> Vec<String> {
-    let Some((ident, _)) = ident_at_position(src, line0, char0) else {
-        return Vec::new();
-    };
-    if let Some((def_uri, f)) = find_fn_def_in_workspace(state, uri, &ident) {
-        return vec![format_call_hierarchy_item(&def_uri, &f)];
-    }
-    Vec::new()
+    let found = name_at(src, offset).and_then(|name| find_fn_def_in_workspace(state, uri, name));
+    let item = |(uri, f): (String, FnDef)| format_call_hierarchy_item(&uri, &state.docs[&uri], &f);
+    found.map(item).into_iter().collect()
 }
 
 pub(crate) fn build_incoming_calls(state: &LspState, target_name: &str) -> Vec<String> {
@@ -213,6 +209,7 @@ pub(crate) fn build_incoming_calls(state: &LspState, target_name: &str) -> Vec<S
         let Ok(m) = parse_module(doc_src) else {
             continue;
         };
+        let index = LineIndex::new(doc_src);
         for it in &m.items {
             if let Item::Fn(f) = it {
                 let mut calls = Vec::new();
@@ -220,12 +217,12 @@ pub(crate) fn build_incoming_calls(state: &LspState, target_name: &str) -> Vec<S
                 let ranges: Vec<String> = calls
                     .into_iter()
                     .filter(|(c, _)| c == target_name)
-                    .map(|(c, sp)| format_lsp_range(sp.line, sp.col, c.len()))
+                    .map(|(c, sp)| index.name_range(sp, &c))
                     .collect();
                 if !ranges.is_empty() {
                     out.push(format!(
                         "{{\"from\":{},\"fromRanges\":[{}]}}",
-                        format_call_hierarchy_item(doc_uri, f),
+                        format_call_hierarchy_item(doc_uri, doc_src, f),
                         ranges.join(",")
                     ));
                 }
@@ -237,9 +234,10 @@ pub(crate) fn build_incoming_calls(state: &LspState, target_name: &str) -> Vec<S
 
 pub(crate) fn build_outgoing_calls(state: &LspState, item_uri: &str, fn_name: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let Some((_, f)) = find_fn_def_in_workspace(state, item_uri, fn_name) else {
+    let Some((uri, f)) = find_fn_def_in_workspace(state, item_uri, fn_name) else {
         return out;
     };
+    let index = LineIndex::new(&state.docs[&uri]);
     let mut calls = Vec::new();
     collect_call_sites_in_block(&f.body, &mut calls);
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -247,13 +245,13 @@ pub(crate) fn build_outgoing_calls(state: &LspState, item_uri: &str, fn_name: &s
         grouped
             .entry(callee.clone())
             .or_default()
-            .push(format_lsp_range(sp.line, sp.col, callee.len()));
+            .push(index.name_range(sp, &callee));
     }
     for (callee, ranges) in grouped {
         if let Some((callee_uri, callee_fn)) = find_fn_def_in_workspace(state, item_uri, &callee) {
             out.push(format!(
                 "{{\"to\":{},\"fromRanges\":[{}]}}",
-                format_call_hierarchy_item(&callee_uri, &callee_fn),
+                format_call_hierarchy_item(&callee_uri, &state.docs[&callee_uri], &callee_fn),
                 ranges.join(",")
             ));
         }

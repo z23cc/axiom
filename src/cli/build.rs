@@ -18,7 +18,7 @@ use crate::server;
 use crate::sim::simulate_with_replay;
 use crate::smt::VerifyStatus;
 use crate::tier_split::{split_fullstack, write_split_bundle};
-use crate::workspace::load_workspace;
+use crate::workspace::{load_workspace, Origins};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -31,6 +31,7 @@ struct BuildInput {
     merged: Module,
     root_dir: PathBuf,
     file_count: usize,
+    origins: Origins,
 }
 
 fn build_input(path: &Path) -> BuildInput {
@@ -39,6 +40,7 @@ fn build_input(path: &Path) -> BuildInput {
         process::exit(1);
     });
     BuildInput {
+        origins: ws.origins(),
         merged: ws.merged,
         root_dir: ws.root_dir,
         file_count: ws.files.len(),
@@ -169,7 +171,8 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 );
                 if rep.tier0.has_errors() {
                     for d in &rep.tier0.diagnostics {
-                        println!("  ✗ [{}] {}:{}: {}", d.code, d.line, d.col, d.message);
+                        let place = ws.origins.at(&d.symbol, d.line, d.col);
+                        println!("  ✗ [{}] {place}: {}", d.code, d.message);
                     }
                     process::exit(2);
                 }
@@ -193,11 +196,12 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
             }
 
             let no_cache = args.iter().any(|a| a == "--no-cache");
-            let report = if no_cache {
+            let mut report = if no_cache {
                 acp::analyze_module(&ws.merged)
             } else {
                 acp::analyze_module_with_disk_cache(&ws.merged, &ws.root_dir).0
             };
+            report.origins = ws.origins;
             let rows = check_strength.then(|| strength::assess(&ws.merged, &report.tier1));
             if json_flag {
                 println!(
@@ -229,10 +233,9 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                 acp::Verification { tier0, tier1 }
             };
             if !checks.allows_codegen() {
-                print!(
-                    "{}",
-                    acp::render_check_human(&checks.into_report(&ws.merged))
-                );
+                let mut report = checks.into_report(&ws.merged);
+                report.origins = ws.origins;
+                print!("{}", acp::render_check_human(&report));
                 eprintln!("Build aborted: resolve verification errors or run unsupported contracts in the interpreter.");
                 process::exit(2);
             }

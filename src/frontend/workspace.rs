@@ -1,15 +1,209 @@
 use crate::ast::*;
+use crate::frontend::namespaces::merge_namespaced_modules_with_aliases;
+use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_module;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+type Files = BTreeMap<String, (PathBuf, String, Module)>;
+
 #[derive(Debug, Clone)]
 pub struct LoadedWorkspace {
     pub root_dir: PathBuf,
     pub entry_module: String,
-    pub files: BTreeMap<String, (PathBuf, String, Module)>,
+    pub files: Files,
+    /// What each name before `::` means, by the module that uses it.
+    pub aliases: BTreeMap<(String, String), String>,
     pub merged: Module,
+}
+
+/// Why a workspace has no module, and where. `message` alone is complete.
+#[derive(Debug, Clone)]
+pub struct LoadError {
+    pub message: String,
+    pub file: Option<PathBuf>,
+    pub span: Span,
+}
+
+impl From<LoadError> for String {
+    fn from(e: LoadError) -> String {
+        e.message
+    }
+}
+
+impl From<String> for LoadError {
+    fn from(message: String) -> Self {
+        LoadError {
+            message,
+            file: None,
+            span: Span::default(),
+        }
+    }
+}
+
+/// The file name of a text that came without one.
+const SOURCE: &str = "<source>";
+
+/// Where the text of a file comes from: the documents that are open in an editor, then the disk.
+#[derive(Debug, Default, Clone)]
+pub struct Sources {
+    open: BTreeMap<PathBuf, String>,
+    disk: bool,
+}
+
+/// One name for a file, also for one that is not saved yet.
+pub fn canonical(path: &Path) -> PathBuf {
+    let in_parent = || {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent = fs::canonicalize(parent.unwrap_or(Path::new("."))).ok()?;
+        Some(parent.join(path.file_name()?))
+    };
+    fs::canonicalize(path)
+        .ok()
+        .or_else(in_parent)
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+impl Sources {
+    pub fn disk() -> Self {
+        Sources {
+            open: BTreeMap::new(),
+            disk: true,
+        }
+    }
+
+    pub fn insert(&mut self, path: &Path, text: String) {
+        self.open.insert(canonical(path), text);
+    }
+
+    pub fn is_file(&self, path: &Path) -> bool {
+        self.open.contains_key(&canonical(path)) || self.disk && path.is_file()
+    }
+
+    pub fn read(&self, path: &Path) -> Result<String, String> {
+        if let Some(text) = self.open.get(&canonical(path)) {
+            return Ok(text.clone());
+        }
+        if !self.disk {
+            return Err(format!("no source for '{}'", path.display()));
+        }
+        fs::read_to_string(path).map_err(|e| format!("error reading '{}': {}", path.display(), e))
+    }
+
+    /// The module `text` with its imports of the standard library. Reads no file.
+    pub fn link_text(text: &str) -> Result<LoadedWorkspace, LoadError> {
+        let entry = Path::new(SOURCE);
+        let mut sources = Sources::default();
+        sources.insert(entry, text.to_owned());
+        sources.load(entry)
+    }
+
+    /// Load either a single `.ax` file (recursively resolving `import foo::bar [as alias];`
+    /// from sibling paths, `src/`, `axiom.toml` `[dependencies]`, or embedded stdlib)
+    /// or a package/directory containing `axiom.toml` or `.ax` modules.
+    pub fn load(&self, path: &Path) -> Result<LoadedWorkspace, LoadError> {
+        let mut loader = Loader {
+            sources: self,
+            visited: BTreeMap::new(),
+            files: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+        };
+        if !(self.disk && path.is_dir()) {
+            let entry = loader.file(path)?;
+            let root = path.parent().unwrap_or(Path::new("."));
+            return Ok(loader.finish(root, entry));
+        }
+        if let Some(manifest) = self.manifest(path)? {
+            if let Some(file) = self.package_entry(path, &manifest)? {
+                let entry = loader.file(&file)?;
+                return Ok(loader.finish(path, entry));
+            }
+        }
+        let mut ax_files: Vec<PathBuf> = fs::read_dir(path)
+            .map_err(|e| format!("failed reading dir '{}': {}", path.display(), e))?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| is_ax(p))
+            .collect();
+        ax_files.sort();
+        let mut entry = None;
+        for file in ax_files {
+            let name = loader.file(&file)?;
+            if entry.is_none() || name == "main" {
+                entry = Some(name);
+            }
+        }
+        let entry = entry.ok_or_else(|| format!("no .ax files found in '{}'", path.display()))?;
+        Ok(loader.finish(path, entry))
+    }
+
+    fn manifest(&self, dir: &Path) -> Result<Option<toml::Table>, LoadError> {
+        let path = dir.join("axiom.toml");
+        if !self.is_file(&path) {
+            return Ok(None);
+        }
+        parse_manifest(&self.read(&path)?)
+            .map(Some)
+            .map_err(|e| format!("error in '{}': {e}", path.display()).into())
+    }
+
+    fn package_entry(
+        &self,
+        dir: &Path,
+        manifest: &toml::Table,
+    ) -> Result<Option<PathBuf>, LoadError> {
+        if let Some(entry) = manifest.get("package").and_then(|p| p.get("entry")) {
+            let file = entry.as_str().map(|e| dir.join(e));
+            return match file.filter(|f| self.is_file(f)) {
+                Some(file) => Ok(Some(file)),
+                None => Err(format!(
+                    "the `entry` of `[package]` in '{}' is not a file",
+                    dir.join("axiom.toml").display()
+                )
+                .into()),
+            };
+        }
+        Ok(["src/main.ax", "main.ax", "src/lib.ax", "lib.ax"]
+            .iter()
+            .map(|f| dir.join(f))
+            .find(|f| self.is_file(f)))
+    }
+
+    fn module_in(&self, base: &Path, segs: &[&str]) -> Option<PathBuf> {
+        let (last, parents) = segs.split_last()?;
+        let dir = parents
+            .iter()
+            .fold(base.to_path_buf(), |dir, p| dir.join(p));
+        [
+            dir.join(format!("{last}.ax")),
+            dir.join(last).join("mod.ax"),
+        ]
+        .into_iter()
+        .find(|f| self.is_file(f))
+    }
+}
+
+pub(crate) fn parse_manifest(text: &str) -> Result<toml::Table, String> {
+    text.parse::<toml::Table>().map_err(|e| e.to_string())
+}
+
+/// The path of the dependency `name`: `name = "path"` or `name = { path = "path" }`.
+fn dependency_path(
+    dir: &Path,
+    manifest: &toml::Table,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    let Some(dep) = manifest.get("dependencies").and_then(|d| d.get(name)) else {
+        return Ok(None);
+    };
+    let path = dep.as_str().or_else(|| dep.get("path")?.as_str());
+    match path.map(|p| dir.join(p)).filter(|p| p.exists()) {
+        Some(path) => Ok(Some(path)),
+        None => Err(format!(
+            "the dependency '{name}' in '{}' has no `path` that exists",
+            dir.join("axiom.toml").display()
+        )),
+    }
 }
 
 /// Parse an import spec string (`"foo"`, `"pkg::submod"`, or `"pkg::submod as alias"`)
@@ -21,358 +215,367 @@ pub fn parse_import_spec(spec: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Convert a `::`-delimited import path (`"net::http"`) into a relative filesystem subpath.
-pub fn import_path_to_rel_ax(imp_path: &str) -> PathBuf {
-    let mut pb = PathBuf::new();
-    let segs: Vec<&str> = imp_path.split("::").filter(|s| !s.is_empty()).collect();
-    if let Some((last, parents)) = segs.split_last() {
-        for p in parents {
-            pb.push(p);
-        }
-        pb.push(format!("{last}.ax"));
-    }
-    pb
+/// Load the workspace of `path` from the disk.
+pub fn load_workspace(path: &Path) -> Result<LoadedWorkspace, String> {
+    Ok(Sources::disk().load(path)?)
 }
 
-/// Load either a single `.ax` file (recursively resolving `import foo::bar [as alias];`
-/// from sibling paths, `src/`, `axiom.toml` `[dependencies]`, or embedded stdlib)
-/// or a package/directory containing `axiom.toml` or `.ax` modules.
-pub fn load_workspace(path: &Path) -> Result<LoadedWorkspace, String> {
-    let mut files: BTreeMap<String, (PathBuf, String, Module)> = BTreeMap::new();
-    let mut aliases: BTreeMap<(String, String), String> = BTreeMap::new();
-    let mut visited = BTreeMap::new();
+struct Loader<'a> {
+    sources: &'a Sources,
+    /// The declared name of each file, before its imports are followed, for import cycles.
+    visited: BTreeMap<PathBuf, String>,
+    files: Files,
+    aliases: BTreeMap<(String, String), String>,
+}
 
-    if path.is_dir() {
-        // Package root with `axiom.toml`: honor `[package] entry` or `src/main.ax` / `main.ax`.
-        let manifest = path.join("axiom.toml");
-        if manifest.is_file() {
-            if let Some(entry_path) = discover_package_entry(path, &manifest) {
-                let entry =
-                    load_file_recursive(&entry_path, &mut visited, &mut files, &mut aliases)?;
-                let merged = merge_modules(&entry, &files, &aliases);
-                return Ok(LoadedWorkspace {
-                    root_dir: path.to_path_buf(),
-                    entry_module: entry,
-                    files,
-                    merged,
+impl Loader<'_> {
+    fn finish(self, root: &Path, entry: String) -> LoadedWorkspace {
+        let merged = merge_namespaced_modules_with_aliases(&entry, &self.files, &self.aliases);
+        LoadedWorkspace {
+            root_dir: root.to_path_buf(),
+            entry_module: entry,
+            files: self.files,
+            aliases: self.aliases,
+            merged,
+        }
+    }
+
+    /// One name, one file.
+    fn own(&mut self, name: &str, file: (PathBuf, String, Module)) -> Result<(), String> {
+        match self.files.get(name) {
+            Some((other, ..)) if *other != file.0 => Err(format!(
+                "module '{name}' has two files: '{}' and '{}'",
+                other.display(),
+                file.0.display()
+            )),
+            _ => {
+                self.files.insert(name.to_owned(), file);
+                Ok(())
+            }
+        }
+    }
+
+    fn file(&mut self, fpath: &Path) -> Result<String, LoadError> {
+        let canon = canonical(fpath);
+        if let Some(name) = self.visited.get(&canon) {
+            return Ok(name.clone());
+        }
+        let at = |message: String, span: Span| LoadError {
+            message,
+            file: Some(canon.clone()),
+            span,
+        };
+        let src = self
+            .sources
+            .read(fpath)
+            .map_err(|e| at(e, Span::default()))?;
+        let mut m = parse_module(&src).map_err(|e| {
+            let place = if fpath == Path::new(SOURCE) {
+                String::new()
+            } else {
+                format!("in '{}' ", fpath.display())
+            };
+            let (line, col) = (e.span.line, e.span.col);
+            at(
+                format!("parse error {place}at {line}:{col}: {}", e.message),
+                e.span,
+            )
+        })?;
+        // Checking the standard library file directly must use the same intrinsic
+        // boundary as an import. The declared name alone grants no privileges.
+        let embedded = crate::stdlib::module_source(&m.name);
+        if m.name == "std_bytes" && embedded == Some(src.as_str()) {
+            crate::stdlib::stamp_stdlib_origin(&mut m, "std_bytes", false);
+        }
+        let name = m.name.clone();
+        let is_entry = self.visited.is_empty();
+        if !is_entry && embedded.is_some_and(|text| text != src) {
+            return Err(at(
+                format!(
+                    "'{}' declares module '{name}', which is a module of the standard library",
+                    canon.display()
+                ),
+                Span::default(),
+            ));
+        }
+        self.visited.insert(canon.clone(), name.clone());
+
+        let package = if m.imports.is_empty() {
+            None
+        } else {
+            self.package_of(canon.parent().unwrap_or(Path::new(".")))?
+        };
+        for (nth, import) in m.imports.iter().enumerate() {
+            self.import(&canon, &name, import, package.as_ref())
+                .map_err(|e| match e.file {
+                    Some(_) => e,
+                    None => at(e.message, import_span(&src, nth)),
+                })?;
+        }
+        self.own(&name, (canon.clone(), src, m))
+            .map_err(|e| at(e, Span::default()))?;
+        Ok(name)
+    }
+
+    /// The nearest `axiom.toml`, at most three directories up.
+    fn package_of(&self, dir: &Path) -> Result<Option<(PathBuf, toml::Table)>, LoadError> {
+        for dir in dir.ancestors().take(4) {
+            if let Some(manifest) = self.sources.manifest(dir)? {
+                return Ok(Some((dir.to_path_buf(), manifest)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn import(
+        &mut self,
+        importer: &Path,
+        module: &str,
+        spec: &str,
+        package: Option<&(PathBuf, toml::Table)>,
+    ) -> Result<(), LoadError> {
+        let (path, alias) = parse_import_spec(spec);
+        let segs: Vec<&str> = path.split("::").collect();
+        let dir = importer.parent().unwrap_or(Path::new("."));
+        let sources = self.sources;
+        let mut found = sources.module_in(dir, &segs);
+        if let (None, Some((root, manifest))) = (&found, package) {
+            found = sources
+                .module_in(&root.join("src"), &segs)
+                .or_else(|| sources.module_in(root, &segs));
+            if found.is_none() {
+                found = match dependency_path(root, manifest, segs[0])? {
+                    Some(dep) if segs.len() == 1 && sources.is_file(&dep) => Some(dep),
+                    Some(dep) => {
+                        let root = if sources.is_file(&dep) {
+                            dep.parent().unwrap_or(root).to_path_buf()
+                        } else {
+                            dep
+                        };
+                        let names: &[&[&str]] = match segs.len() {
+                            1 => &[&segs, &["lib"]],
+                            _ => &[&segs[1..]],
+                        };
+                        names.iter().find_map(|segs| {
+                            sources
+                                .module_in(&root, segs)
+                                .or_else(|| sources.module_in(&root.join("src"), segs))
+                        })
+                    }
+                    None => None,
+                };
+            }
+        }
+
+        let target = if let Some(found) = found {
+            self.file(&found)?
+        } else if let Some(text) = crate::stdlib::module_source(path) {
+            let mut m = parse_module(text)
+                .map_err(|e| format!("invalid standard library module {path}: {}", e.message))?;
+            crate::stdlib::stamp_stdlib_origin(&mut m, path, path != "std_ffi");
+            let file = PathBuf::from(format!("<stdlib>/{path}.ax"));
+            self.own(path, (file, text.into(), m))?;
+            path.to_owned()
+        } else if !sources.disk {
+            return Err(format!(
+                "module '{module}' imports '{path}', which is not in the source that was given. Name its folder or file."
+            )
+            .into());
+        } else {
+            return Err(format!(
+                "module '{module}' imports '{path}', but neither '{}' nor an `axiom.toml` [dependencies] entry was found",
+                dir.join(format!("{}.ax", segs.join("/"))).display()
+            )
+            .into());
+        };
+
+        // `a::util`, and `util` or the name after `as`.
+        let short = alias.unwrap_or(segs[segs.len() - 1]);
+        for name in [path, short] {
+            let key = (module.to_owned(), name.to_owned());
+            match self.aliases.get(&key) {
+                Some(other) if *other != target => {
+                    return Err(format!(
+                        "module '{module}' imports both '{other}' and '{target}' as '{name}'. Give one of them another name with `as`."
+                    )
+                    .into());
+                }
+                _ => self.aliases.insert(key, target.clone()),
+            };
+        }
+        Ok(())
+    }
+}
+
+/// The path after the `nth` `import` of `src`.
+pub(crate) fn import_span(src: &str, nth: usize) -> Span {
+    let tokens = tokenize(src).unwrap_or_default();
+    let mut imports = tokens
+        .iter()
+        .zip(tokens.iter().skip(1))
+        .filter(|(t, _)| t.kind == TokenKind::Import);
+    imports.nth(nth).map(|(_, t)| t.span).unwrap_or_default()
+}
+
+/// The file of each symbol of a merged module. Spans have a line, but no file.
+#[derive(Debug, Clone, Default)]
+pub struct Origins {
+    root: PathBuf,
+    entry: PathBuf,
+    symbols: BTreeMap<String, Vec<Origin>>,
+}
+
+#[derive(Debug, Clone)]
+struct Origin {
+    file: PathBuf,
+    first_line: usize,
+    /// Of the next item.
+    end_line: usize,
+}
+
+pub(crate) fn item_span(item: &Item) -> Span {
+    match item {
+        Item::Struct(x) => x.span,
+        Item::Table(x) => x.span,
+        Item::Typestate(x) => x.span,
+        Item::Effect(x) => x.span,
+        Item::Fn(x) => x.span,
+        Item::ExternFn(x) => x.span,
+        Item::Test(x) => x.span,
+        Item::TypeAlias(x) => x.span,
+        Item::Trait(x) => x.span,
+        Item::Impl(x) => x.span,
+    }
+}
+
+fn item_symbols(item: &Item) -> Vec<&str> {
+    match item {
+        Item::Struct(x) => vec![&x.name],
+        Item::Table(x) => vec![&x.name],
+        Item::Typestate(x) => vec![&x.name],
+        Item::Effect(x) => vec![&x.name],
+        Item::Fn(x) => vec![&x.name],
+        Item::ExternFn(x) => vec![&x.name],
+        Item::Test(x) => vec![&x.name],
+        Item::TypeAlias(x) => vec![&x.name],
+        Item::Trait(x) => vec![&x.name],
+        Item::Impl(x) => {
+            let methods = x.methods.iter().map(|m| m.name.as_str());
+            methods.chain([x.target_ty.as_str()]).collect()
+        }
+    }
+}
+
+impl LoadedWorkspace {
+    /// The path, the text and the module of the entry file, before the merge.
+    pub fn entry(&self) -> &(PathBuf, String, Module) {
+        &self.files[&self.entry_module]
+    }
+
+    pub fn origins(&self) -> Origins {
+        let mut symbols: BTreeMap<String, Vec<Origin>> = BTreeMap::new();
+        let entry = self.files.get(&self.entry_module);
+        let others = self.files.iter().filter(|(n, _)| **n != self.entry_module);
+        // The merge keeps the items of a file together and puts the entry last.
+        let mut merged = self.merged.items.iter();
+        for (file, _, m) in others.map(|(_, f)| f).chain(entry) {
+            for (nth, item) in merged.by_ref().take(m.items.len()).enumerate() {
+                let next = m.items.get(nth + 1);
+                for symbol in item_symbols(item) {
+                    symbols.entry(symbol.to_owned()).or_default().push(Origin {
+                        file: file.clone(),
+                        first_line: item_span(item).line,
+                        end_line: next.map_or(usize::MAX, |i| item_span(i).line),
+                    });
+                }
+            }
+        }
+        for v in &self.merged.visibility_violations {
+            if let Some((file, ..)) = self.files.get(&v.caller_module) {
+                symbols.entry(v.symbol.clone()).or_default().push(Origin {
+                    file: file.clone(),
+                    first_line: v.span.line,
+                    end_line: v.span.line,
                 });
             }
         }
-        let mut ax_files: Vec<PathBuf> = fs::read_dir(path)
-            .map_err(|e| format!("failed reading dir '{}': {}", path.display(), e))?
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("ax"))
-            .collect();
-        ax_files.sort();
-        if ax_files.is_empty() {
-            return Err(format!("no .ax files found in '{}'", path.display()));
+        Origins {
+            root: canonical(&self.root_dir.join(".")),
+            entry: self.entry().0.clone(),
+            symbols,
         }
-        let mut entry = String::new();
-        for fpath in ax_files {
-            let mname = load_file_recursive(&fpath, &mut visited, &mut files, &mut aliases)?;
-            if entry.is_empty() || mname == "main" {
-                entry = mname;
-            }
-        }
-        let merged = merge_modules(&entry, &files, &aliases);
-        Ok(LoadedWorkspace {
-            root_dir: path.to_path_buf(),
-            entry_module: entry,
-            files,
-            merged,
-        })
-    } else {
-        let root_dir = path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let entry = load_file_recursive(path, &mut visited, &mut files, &mut aliases)?;
-        let merged = merge_modules(&entry, &files, &aliases);
-        Ok(LoadedWorkspace {
-            root_dir,
-            entry_module: entry,
-            files,
-            merged,
-        })
     }
 }
 
-fn discover_package_entry(pkg_dir: &Path, manifest: &Path) -> Option<PathBuf> {
-    if let Ok(text) = fs::read_to_string(manifest) {
-        let mut in_pkg = false;
-        for raw_line in text.lines() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
+impl Origins {
+    /// The file that has `line` of `symbol`.
+    pub fn file(&self, symbol: &str, line: usize) -> Option<&Path> {
+        let found = self.symbols.get(symbol)?;
+        let has_line = |o: &&Origin| o.first_line <= line && line <= o.end_line;
+        found.iter().find(has_line).map(|o| o.file.as_path())
+    }
+
+    /// The file and the first line of the function `symbol`.
+    pub fn place(&self, symbol: &str) -> Option<(&Path, usize)> {
+        let o = self.symbols.get(symbol)?.first()?;
+        Some((&o.file, o.first_line))
+    }
+
+    /// `line:col`, after the file if that is not the entry.
+    pub fn at(&self, symbol: &str, line: usize, col: usize) -> String {
+        match self.display(symbol, line) {
+            Some(file) if self.file(symbol, line) != Some(&self.entry) => {
+                format!("{file}:{line}:{col}")
+            }
+            _ => format!("{line}:{col}"),
+        }
+    }
+
+    /// `file`, as a reader in the folder of the workspace writes it.
+    pub fn display(&self, symbol: &str, line: usize) -> Option<String> {
+        let file = self.file(symbol, line)?;
+        let short = file.strip_prefix(&self.root).unwrap_or(file);
+        Some(short.display().to_string())
+    }
+}
+
+fn is_ax(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "ax")
+}
+
+/// The `.ax` files at or below `root`, in order of their paths. Follows no symbolic link, so each
+/// file comes once and none is outside.
+pub fn walk_ax_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    const MAX_ENTRIES: usize = 200_000;
+    const MAX_DEPTH: usize = 64;
+    if root.is_file() {
+        return Ok(vec![root.to_path_buf()]);
+    }
+    fs::read_dir(root).map_err(|e| format!("cannot read '{}': {e}", root.display()))?;
+    let mut files = Vec::new();
+    let mut dirs = vec![(root.to_path_buf(), 0)];
+    let mut seen = 0;
+    while let Some((dir, depth)) = dirs.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > MAX_ENTRIES || depth > MAX_DEPTH {
+                return Err(format!(
+                    "'{}' has more than {MAX_ENTRIES} files or {MAX_DEPTH} levels of folders",
+                    root.display()
+                ));
+            }
+            let Ok(kind) = entry.file_type() else {
                 continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                in_pkg = line == "[package]";
-                continue;
-            }
-            if in_pkg {
-                if let Some((k, v)) = line.split_once('=') {
-                    if k.trim() == "entry" {
-                        let rel = v.trim().trim_matches('"');
-                        let p = pkg_dir.join(rel);
-                        if p.is_file() {
-                            return Some(p);
-                        }
-                    }
-                }
+            };
+            let name = entry.file_name();
+            let skipped = name == "target" || name == "node_modules";
+            if kind.is_dir() && !skipped && !name.as_encoded_bytes().starts_with(b".") {
+                dirs.push((entry.path(), depth + 1));
+            } else if kind.is_file() && is_ax(&entry.path()) {
+                files.push(entry.path());
             }
         }
     }
-    [
-        pkg_dir.join("src").join("main.ax"),
-        pkg_dir.join("main.ax"),
-        pkg_dir.join("src").join("lib.ax"),
-        pkg_dir.join("lib.ax"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-}
-
-fn resolve_subpath_candidates(base: &Path, segs: &[&str]) -> Option<PathBuf> {
-    if segs.is_empty() {
-        return None;
-    }
-    let mut direct = base.to_path_buf();
-    let (last, parents) = segs.split_last()?;
-    for p in parents {
-        direct.push(p);
-    }
-    let as_file = direct.join(format!("{last}.ax"));
-    if as_file.is_file() {
-        return Some(as_file);
-    }
-    let as_mod = direct.join(last).join("mod.ax");
-    if as_mod.is_file() {
-        return Some(as_mod);
-    }
-    None
-}
-
-fn load_file_recursive(
-    fpath: &Path,
-    visited: &mut BTreeMap<PathBuf, String>,
-    files: &mut BTreeMap<String, (PathBuf, String, Module)>,
-    aliases: &mut BTreeMap<(String, String), String>,
-) -> Result<String, String> {
-    let canon = fs::canonicalize(fpath).unwrap_or_else(|_| fpath.to_path_buf());
-    // Cache the declared name before following imports, including cycles.
-    if let Some(name) = visited.get(&canon) {
-        return Ok(name.clone());
-    }
-    let src = fs::read_to_string(&canon)
-        .map_err(|e| format!("error reading '{}': {}", fpath.display(), e))?;
-    let mut m = parse_module(&src).map_err(|e| {
-        format!(
-            "parse error in '{}' at {}:{}: {}",
-            fpath.display(),
-            e.span.line,
-            e.span.col,
-            e.message
-        )
-    })?;
-    // Checking the standard library file directly must use the same intrinsic
-    // boundary as an import. The declared name alone grants no privileges.
-    if m.name == "std_bytes" && crate::stdlib::module_source("std_bytes") == Some(src.as_str()) {
-        crate::stdlib::stamp_stdlib_origin(&mut m, "std_bytes", false);
-    }
-    let mname = m.name.clone();
-    visited.insert(canon.clone(), mname.clone());
-
-    let dir = canon.parent().unwrap_or_else(|| Path::new("."));
-    let (manifest_dir, manifest_deps, manifest_dep_dirs) = if m.imports.is_empty() {
-        Default::default()
-    } else {
-        discover_manifest_info(dir)
-    };
-    for imp_raw in &m.imports {
-        let (imp_path, alias) = parse_import_spec(imp_raw);
-        let segs: Vec<&str> = imp_path.split("::").filter(|s| !s.is_empty()).collect();
-
-        let local_hit = resolve_subpath_candidates(dir, &segs).or_else(|| {
-            manifest_dir.as_ref().and_then(|md| {
-                resolve_subpath_candidates(&md.join("src"), &segs)
-                    .or_else(|| resolve_subpath_candidates(md, &segs))
-            })
-        });
-
-        let dep_hit = if local_hit.is_some() {
-            None
-        } else if segs.len() == 1 {
-            manifest_deps.get(segs[0]).cloned()
-        } else if segs.len() > 1 {
-            manifest_dep_dirs.get(segs[0]).and_then(|dep_root| {
-                resolve_subpath_candidates(&dep_root.join("src"), &segs[1..])
-                    .or_else(|| resolve_subpath_candidates(dep_root, &segs[1..]))
-            })
-        } else {
-            None
-        };
-
-        let target_mod = if let Some(found) = local_hit.or(dep_hit) {
-            load_file_recursive(&found, visited, files, aliases)?
-        } else if let Some(src) = crate::stdlib::module_source(imp_path) {
-            if !files.contains_key(imp_path) {
-                let mut module = parse_module(src).map_err(|e| {
-                    format!(
-                        "invalid standard library module {}: {}",
-                        imp_path, e.message
-                    )
-                })?;
-                crate::stdlib::stamp_stdlib_origin(&mut module, imp_path, imp_path != "std_ffi");
-                files.insert(
-                    imp_path.to_string(),
-                    (
-                        PathBuf::from(format!("<stdlib>/{}.ax", imp_path)),
-                        src.into(),
-                        module,
-                    ),
-                );
-            }
-            imp_path.to_string()
-        } else {
-            let candidate = dir.join(import_path_to_rel_ax(imp_path));
-            return Err(format!(
-                "module '{}' imports '{}', but neither '{}' nor an `axiom.toml` [dependencies] entry was found",
-                mname,
-                imp_path,
-                candidate.display()
-            ));
-        };
-
-        // Bind both the full import path (e.g. `util::math`), leaf segment (`math`),
-        // and any explicit `as alias` (`m`) for qualified resolution in `namespaces.rs`.
-        if imp_path != target_mod {
-            aliases.insert((mname.clone(), imp_path.to_string()), target_mod.clone());
-        }
-        if let Some(&last) = segs.last() {
-            if last != target_mod {
-                aliases.insert((mname.clone(), last.to_string()), target_mod.clone());
-            }
-        }
-        if let Some(al) = alias {
-            aliases.insert((mname.clone(), al.to_string()), target_mod);
-        }
-    }
-
-    if let Some((other, ..)) = files.get(&mname) {
-        return Err(format!(
-            "module '{mname}' has two files: '{}' and '{}'",
-            other.display(),
-            canon.display()
-        ));
-    }
-    files.insert(mname.clone(), (canon, src, m));
-    Ok(mname)
-}
-
-/// Walk up from `start_dir` (up to 3 levels) looking for `axiom.toml`, parse its `[dependencies]`
-/// table (`dep = { path = "../dep_pkg" }` or `dep = "../dep_pkg"`), and map each dependency name
-/// to its `.ax` entry file (`<dep>/<name>.ax`, `<dep>/src/<name>.ax`, `<dep>/lib.ax`, `<dep>/src/lib.ax`).
-pub fn discover_manifest_dependencies(start_dir: &Path) -> BTreeMap<String, PathBuf> {
-    discover_manifest_info(start_dir).1
-}
-
-fn discover_manifest_info(
-    start_dir: &Path,
-) -> (
-    Option<PathBuf>,
-    BTreeMap<String, PathBuf>,
-    BTreeMap<String, PathBuf>,
-) {
-    let mut deps = BTreeMap::new();
-    let mut dep_dirs = BTreeMap::new();
-    let mut found_dir = None;
-    let mut cur = Some(start_dir);
-    for _ in 0..4 {
-        let Some(d) = cur else {
-            break;
-        };
-        let manifest = d.join("axiom.toml");
-        if manifest.is_file() {
-            found_dir = Some(d.to_path_buf());
-            if let Ok(text) = fs::read_to_string(&manifest) {
-                parse_toml_dependencies(&text, d, &mut deps, &mut dep_dirs);
-            }
-            break;
-        }
-        cur = d.parent();
-    }
-    (found_dir, deps, dep_dirs)
-}
-
-fn parse_toml_dependencies(
-    text: &str,
-    base_dir: &Path,
-    out: &mut BTreeMap<String, PathBuf>,
-    out_dirs: &mut BTreeMap<String, PathBuf>,
-) {
-    let mut in_deps = false;
-    for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_deps = line == "[dependencies]";
-            continue;
-        }
-        if !in_deps {
-            continue;
-        }
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let dep_name = lhs.trim().trim_matches('"').to_string();
-        let rhs_trim = rhs.trim();
-        let rel_path = if rhs_trim.starts_with('{') {
-            extract_toml_inline_str(rhs_trim, "path")
-        } else {
-            Some(rhs_trim.trim_matches('"').to_string())
-        };
-        if let Some(rp) = rel_path {
-            let dep_path = base_dir.join(rp);
-            if dep_path.is_file() {
-                if let Some(parent) = dep_path.parent() {
-                    out_dirs.insert(dep_name.clone(), parent.to_path_buf());
-                }
-                out.insert(dep_name, dep_path);
-            } else if dep_path.is_dir() {
-                out_dirs.insert(dep_name.clone(), dep_path.clone());
-                let candidates = [
-                    dep_path.join(format!("{}.ax", dep_name)),
-                    dep_path.join("src").join(format!("{}.ax", dep_name)),
-                    dep_path.join("lib.ax"),
-                    dep_path.join("src").join("lib.ax"),
-                ];
-                if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-                    out.insert(dep_name, found);
-                }
-            }
-        }
-    }
-}
-
-fn extract_toml_inline_str(inline: &str, key: &str) -> Option<String> {
-    let idx = inline.find(key)?;
-    let rest = &inline[idx + key.len()..];
-    let eq = rest.find('=')?;
-    let after = rest[eq + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let inner = &after[1..];
-    let end = inner.find('"')?;
-    Some(inner[..end].to_string())
-}
-
-fn merge_modules(
-    entry: &str,
-    files: &BTreeMap<String, (PathBuf, String, Module)>,
-    aliases: &BTreeMap<(String, String), String>,
-) -> Module {
-    crate::frontend::namespaces::merge_namespaced_modules_with_aliases(entry, files, aliases)
+    files.sort();
+    Ok(files)
 }
