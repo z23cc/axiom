@@ -771,3 +771,36 @@ fn a_guard_in_a_loop_does_not_cover_the_code_after_it() {
         101,
     );
 }
+
+#[test]
+fn a_crc_loop_keeps_the_fault_of_its_condition() {
+    stops(
+        "module crc
+         fn crc(x: u64, y: u64) -> u64 {
+             let mut c = x & 4294967295;
+             let mut k = 0;
+             while k + ((y + 1) - (y + 1)) < 8 {
+                 if (c & 1) == 1 { c = (c >> 1) ^ 3988292384; } else { c = c >> 1; }
+                 k = k + 1;
+             }
+             c
+         }
+         fn main() -> u64 { crc(123, 18446744073709551615) }",
+        "arithmetic overflow",
+        101,
+    );
+}
+
+#[test]
+fn the_result_of_a_parallel_loop_can_overflow() {
+    stops(
+        "module reduce
+         fn main() -> u64 {
+             let mut x: u64 = 0;
+             par_for i in 0..1 reduce(+%: x) { x = x +% 18446744073709551615; }
+             x + 1
+         }",
+        "arithmetic overflow",
+        101,
+    );
+}
