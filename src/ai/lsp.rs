@@ -5,9 +5,10 @@
 //! and 1-click Auto-Fix CodeActions natively into VS Code, Cursor, Neovim, and Zed.
 
 use crate::frontend::workspace::{canonical, LoadError, LoadedWorkspace, Sources};
-use crate::json::{self, esc, Value};
+use crate::json::{esc, Value};
+use crate::util::rpc::{self, INVALID_PARAMS, METHOD_NOT_FOUND};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod features;
@@ -36,6 +37,7 @@ pub struct LspState {
     pub docs: BTreeMap<String, String>,
     pub proof_db: crate::incremental::IncrementalDb,
     pub shutdown_requested: bool,
+    exited: bool,
     /// The folders that the client has open.
     roots: Vec<PathBuf>,
     /// No file is read, because the request gives the whole text.
@@ -126,81 +128,42 @@ impl LspState {
     }
 }
 
-pub fn run_lsp_stdio_server() {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut out = stdout.lock();
+pub fn run_lsp_stdio_server() -> io::Result<()> {
+    let mut reader = io::stdin().lock();
+    let mut out = io::stdout().lock();
     let mut state = LspState::default();
 
-    while let Some(body) = read_lsp_frame(&mut reader) {
-        let Some(message) = json::parse(&body) else {
-            continue;
-        };
-        let replies = dispatch(&mut state, &message);
-        for reply in replies {
-            let header = format!("Content-Length: {}\r\n\r\n", reply.len());
-            if out.write_all(header.as_bytes()).is_err()
-                || out.write_all(reply.as_bytes()).is_err()
-                || out.flush().is_err()
-            {
-                return;
-            }
+    while let Some(body) = rpc::read_frame(&mut reader)? {
+        for reply in dispatch(&mut state, &body) {
+            write!(out, "Content-Length: {}\r\n\r\n{reply}", reply.len())?;
         }
-        if message.get("method").and_then(Value::as_str) == Some("exit") {
-            break;
+        out.flush()?;
+        if state.exited {
+            return match state.shutdown_requested {
+                true => Ok(()),
+                false => Err(io::Error::other("the client sent exit without shutdown")),
+            };
         }
     }
-}
-
-fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Option<String> {
-    let mut content_length: Option<usize> = None;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).ok()?;
-        if n == 0 {
-            return None;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            content_length = rest.trim().parse::<usize>().ok();
-        }
-    }
-    let len = content_length?;
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
+    Ok(())
 }
 
 /// Process a single JSON-RPC 2.0 LSP message and return 0..N outgoing JSON-RPC payloads.
 pub fn handle_lsp_message(state: &mut LspState, msg: &str) -> Vec<String> {
-    let Some(message) = json::parse(msg) else {
-        return Vec::new();
-    };
-    dispatch(state, &message)
+    dispatch(state, msg.as_bytes())
 }
 
-fn dispatch(state: &mut LspState, message: &Value) -> Vec<String> {
-    let Some(method) = message.get("method").and_then(Value::as_str) else {
-        return Vec::new();
-    };
-    let params = message.get("params").unwrap_or(&Value::Null);
-    let Some(id) = message.rpc_id() else {
-        return notification(state, method, params);
-    };
-    let reply = match request(state, method, params) {
-        Ok(result) => format!("\"result\":{result}"),
-        Err((code, message)) => {
-            format!(
-                "\"error\":{{\"code\":{code},\"message\":{}}}",
-                esc(&message)
-            )
+fn dispatch(state: &mut LspState, message: &[u8]) -> Vec<String> {
+    let mut messages = Vec::new();
+    let reply = rpc::answer(message, |call| match call.id {
+        Some(_) => request(state, call.method, call.params),
+        None => {
+            messages.extend(notification(state, call.method, call.params));
+            Ok("null".into())
         }
-    };
-    vec![format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{reply}}}")]
+    });
+    messages.extend(reply);
+    messages
 }
 
 fn at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
@@ -221,7 +184,7 @@ fn notification(state: &mut LspState, method: &str, params: &Value) -> Vec<Strin
     let uri = text_at(params, &["textDocument", "uri"]);
     let (uri, text) = match (method, uri) {
         ("exit", _) => {
-            state.shutdown_requested = true;
+            state.exited = true;
             return Vec::new();
         }
         ("textDocument/didOpen", Some(uri)) => (uri, text_at(params, &["textDocument", "text"])),
@@ -246,11 +209,7 @@ fn notification(state: &mut LspState, method: &str, params: &Value) -> Vec<Strin
 
 const CAPABILITIES: &str = r#"{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"documentSymbolProvider":true,"workspaceSymbolProvider":true,"documentFormattingProvider":true,"inlayHintProvider":true,"callHierarchyProvider":true,"completionProvider":{"triggerCharacters":["."]},"signatureHelpProvider":{"triggerCharacters":["(",","]},"renameProvider":true,"codeLensProvider":{"resolveProvider":false},"codeActionProvider":true}"#;
 
-const INVALID_PARAMS: i32 = -32602;
-const METHOD_NOT_FOUND: i32 = -32601;
-
-/// The result of a request as JSON, or a code and a message.
-fn request(state: &mut LspState, method: &str, params: &Value) -> Result<String, (i32, String)> {
+fn request(state: &mut LspState, method: &str, params: &Value) -> rpc::Answer {
     let list = |items: Vec<String>| Ok(format!("[{}]", items.join(",")));
     let or_null = |item: Option<String>| Ok(item.unwrap_or_else(|| "null".into()));
     match method {

@@ -353,10 +353,9 @@ pub(super) fn build_code_actions(uri: &str, src: &str, line: usize) -> Vec<Strin
 }
 
 pub(super) fn build_formatting_edits(src: &str) -> Vec<String> {
-    let Ok(m) = parse_module(src) else {
+    let Ok(formatted) = fmt::format_source(src) else {
         return Vec::new();
     };
-    let formatted = fmt::format_module(&m);
     if formatted == src {
         return Vec::new();
     }

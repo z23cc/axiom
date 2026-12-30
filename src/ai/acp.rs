@@ -1,6 +1,7 @@
 pub(crate) mod holes;
 mod nav;
 mod proof;
+pub(crate) mod tools;
 
 use crate::ast::*;
 use crate::autofix::{auto_fix_source, render_autofix_json};
@@ -26,9 +27,11 @@ use crate::runtime::Interpreter;
 use crate::sim::FnSimReport;
 use crate::smt::{verify_module, FnVerification, VerifyStatus};
 use crate::synth::strength;
+use crate::util::rpc;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone)]
 pub struct FullCheckReport {
@@ -1373,39 +1376,29 @@ fn linked(source: &str) -> Result<Module, LoadError> {
 /// Native MCP JSON-RPC 2.0 stdio server for AI Coding Agents!
 ///
 /// A tool can run a program of the user, so every tool runs in the worker.
-pub fn run_mcp_stdio_server() {
-    let stdin = io::stdin();
+pub fn run_mcp_stdio_server() -> io::Result<()> {
+    let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout();
     let mut worker = Worker::new(vec!["mcp".into()]);
 
-    for line in stdin.lock().lines().map_while(Result::ok) {
-        let message = json::parse(&line).unwrap_or(json::Value::Null);
-        let method = message.get("method").and_then(json::Value::as_str);
-        let resp = match method {
-            Some("tools/call") => Some(call_in_worker(&mut worker, &message, &line)),
-            _ => handle_mcp_message(&mut McpState::default(), &line),
-        };
-        if let Some(resp) = resp {
-            let _ = writeln!(stdout, "{}", resp);
-            let _ = stdout.flush();
+    while let Some(line) = rpc::read_line(&mut stdin, rpc::LIMIT)? {
+        let reply = rpc::answer(&line, |call| {
+            answer_mcp(call, |params| call_in_worker(&mut worker, params))
+        });
+        if let Some(reply) = reply {
+            writeln!(stdout, "{reply}")?;
+            stdout.flush()?;
         }
     }
+    Ok(())
 }
 
-fn call_in_worker(worker: &mut Worker, message: &json::Value, line: &str) -> String {
-    let writes = message
-        .get("params")
-        .and_then(|p| p.get("arguments")?.get("write"));
+fn call_in_worker(worker: &mut Worker, params: &json::Value) -> String {
+    let writes = params.get("arguments").and_then(|args| args.get("write"));
     // Never stop a tool in the middle of the files that it writes.
     let limit = (writes != Some(&json::Value::Bool(true))).then_some(worker::REQUEST);
-    let outcome = worker.ask(line, limit);
-    let mut reply = match outcome.result {
-        Ok(reply) => reply,
-        Err(e) => tool_reply(
-            &message.rpc_id().unwrap_or_else(|| "null".into()),
-            &format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e)),
-        ),
-    };
+    let outcome = worker.ask(&params.to_string(), limit);
+    let mut reply = outcome.result.unwrap_or_else(|e| tool_result(Err(e)));
     if !outcome.output.is_empty() {
         let block = format!(
             ",{{\"type\":\"text\",\"text\":{}}}",
@@ -1418,544 +1411,79 @@ fn call_in_worker(worker: &mut Worker, message: &json::Value, line: &str) -> Str
     reply
 }
 
-fn tool_reply(id: &str, text: &str) -> String {
+fn tool_result(result: Result<String, String>) -> String {
+    let failed = result.is_err();
+    let text =
+        result.unwrap_or_else(|e| format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e)));
     format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
-        json::esc(text)
+        "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":{failed}}}",
+        json::esc(&text)
     )
+}
+
+fn call_tool(state: &mut McpState, params: &json::Value) -> String {
+    let name = params.get("name").and_then(json::Value::as_str);
+    let args = params.get("arguments").unwrap_or(&json::Value::Null);
+    tool_result(tools::run(state, name.unwrap_or_default(), args))
 }
 
 /// The process that `run_mcp_stdio_server` starts for the tools.
 pub fn run_mcp_worker() -> io::Result<()> {
     let mut state = McpState::default();
-    worker::serve(|line| handle_mcp_message(&mut state, line).unwrap_or_default())
+    worker::serve(|params| {
+        let params = json::parse(params).unwrap_or(json::Value::Null);
+        call_tool(&mut state, &params)
+    })
 }
 
 /// Process one JSON-RPC 2.0 MCP line against `state` and return an optional JSON response line.
 pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
-    fn checked_jit_run(module: &Module) -> Result<crate::codegen_arm64::Arm64JitResult, String> {
-        let report = analyze_module(module);
-        if !report.allows_codegen() {
-            return Err(render_check_human(&report));
+    rpc::answer(line.as_bytes(), |call| {
+        answer_mcp(call, |params| call_tool(state, params))
+    })
+}
+
+fn answer_mcp(call: &rpc::Call, run: impl FnOnce(&json::Value) -> String) -> rpc::Answer {
+    match call.method {
+        "initialize" => Ok("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"axiomd\",\"version\":\"3.2.0\"}}".into()),
+        "ping" => Ok("{}".into()),
+        "tools/list" => Ok(TOOLS.0.clone()),
+        // Nobody would read the result.
+        "tools/call" if call.id.is_some() => {
+            let name = call.params.get("name").and_then(json::Value::as_str);
+            let tools = TOOLS.1.get("tools").and_then(json::Value::as_array);
+            let mut tools = tools.into_iter().flatten();
+            let tool = tools.find(|t| t.get("name").and_then(json::Value::as_str) == name);
+            let schema = tool.and_then(|tool| tool.get("inputSchema"));
+            let name = name.unwrap_or_default();
+            let schema = schema.ok_or_else(|| {
+                (rpc::INVALID_PARAMS, format!("unknown tool '{name}'"))
+            })?;
+            let none = json::Value::Object(BTreeMap::new());
+            let args = call.params.get("arguments").unwrap_or(&none);
+            rpc::check_arguments(schema, args)
+                .map_err(|e| (rpc::INVALID_PARAMS, format!("{name}: {e}")))?;
+            Ok(run(call.params))
         }
-        worker::program_starts();
-        Ok(jit_run_native(module)?)
+        method => Err((rpc::METHOD_NOT_FOUND, format!("unknown method '{method}'"))),
     }
+}
 
-    let Some(message) = json::parse(line) else {
-        return Some(
-            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
-                .to_string(),
-        );
-    };
-    let id = message.rpc_id().unwrap_or_else(|| "null".into());
-    let method = message.get("method").and_then(json::Value::as_str)?;
+/// The tools with the schemas of their arguments, as the client gets them and parsed.
+static TOOLS: LazyLock<(String, json::Value)> = LazyLock::new(|| {
+    let list = tool_list();
+    let parsed = json::parse(&list).expect("the list of tools is JSON");
+    (list, parsed)
+});
 
-    match method {
-            "initialize" => Some(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"axiomd\",\"version\":\"3.2.0\"}}}}}}",
-                id
-            )),
-            "notifications/initialized" => None,
-            "tools/list" => Some(format!(
-                concat!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":{{"tools":["#,
+#[rustfmt::skip]
+fn tool_list() -> String {
+    format!(concat!(
+                r#"{{"tools":["#,
                 r#"{{"name":"axiom_prove","description":"Prove a postcondition or use noninterference=true (--noninterference) to check public return independence with Secret inputs and no requires. Pure loop-free scalar functions without calls only. No timing guarantee. --alethe NEW_DIR is CLI-only (cvc5 and Carcara).","inputSchema":{{"type":"object","properties":{{"source":{{"type":"string"}},"fn":{{"type":"string"}},"noninterference":{{"type":"boolean"}}}},"required":["source","fn"],"additionalProperties":false}}}},"#,
                 r#"{{"name":"axiom_captures","description":"Conservative effects, callback and parameter escape summaries for complete source. Inspect limitations. Empty captures do not prove purity.","inputSchema":{{"type":"object","properties":{{"source":{{"type":"string"}}}},"required":["source"],"additionalProperties":false}}}},"#,
-                "{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 Z3 proofs and return counterexamples and typed holes. Set check_strength=true for bounded --strength checks.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"check_strength\":{{\"type\":\"boolean\",\"description\":\"Like --strength, run bounded scalar postcondition vacuity and mutation checks\"}},\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Auto-normalize AI cross-language syntax slips, repair effects/failures, run Z3 CEGIS branched hole synthesis & loop invariants to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_holes\",\"description\":\"List typed holes and constraints. Supply live=true (holes --live) for tests or fn and inputs for bounded executions until the first hole in each run. No external or method calls.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"live\":{{\"type\":\"boolean\"}},\"fn\":{{\"type\":\"string\"}},\"inputs\":{{\"type\":\"array\",\"minItems\":1,\"maxItems\":16,\"items\":{{\"type\":\"object\"}}}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_synth\",\"description\":\"Spec-driven whole-module synthesis: takes requires/ensures/test + ?synth holes and synthesizes a Z3-proven, test-passing implementation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_verify\",\"description\":\"Z3 mathematical equivalence & Axiom-Lock diff prover: proves ∀x old(x)==new(x) across refactors/optimizations or returns exact diverging counterexample\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}},{{\"name\":\"axiom_migrate\",\"description\":\"Migrate Python/Go/Rust/Blood source code directly into Z3-verified, optimized Axiom with performance report\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"from\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_debug_trace\",\"description\":\"Time-travel counterexample debugger: replays Z3 ProofFailed counterexamples and failing tests step-by-step and returns line-by-line branch/variable JSON traces\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_jit_run\",\"description\":\"Zero-disk in-process native JIT compile+execute (Apple Silicon MAP_JIT + Linux x86_64 mmap) with optional warm incremental function cache (`incremental: true`)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"incremental\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_perf_explain\",\"description\":\"AI Performance Oracle: explain which optimizations fired (Z3 O(1) loops, k-order O(log n) matrix fast-pow, auto-@memo, Metal 3 GPU fusion) and give actionable hints\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_tournament\",\"description\":\"Speculative Parallel Patch Tournament: evaluate K candidate bodies in parallel with Axiom Lock + Z3 + sub-ms ARM64 codegen and return the mathematically proven fastest winner\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"candidates\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"source\",\"fn_name\",\"candidates\"]}}}},{{\"name\":\"axiom_context_pack\",\"description\":\"Zero-redundancy AI workspace pack (supports single-file `source` or multi-file `root` + optional `focus` symbol blast-radius slicing; saves 85-99% tokens)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"focus\":{{\"type\":\"string\"}},\"hops\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_build_fast\",\"description\":\"Sub-millisecond direct ARM64 Mach-O compilation (ZERO LLVM/clang/ld/codesign) returning instruction count, compile_us & optimization stats\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_test\",\"description\":\"Run Tier 0 + Z3 proofs + all embedded `test` blocks deterministically\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole, replace_body, add_fn, add_test) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\",\"add_fn\",\"add_test\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay, input shrinking, and optional native JIT acceleration (`jit: true`) under Virtual OS/Fs HAL\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seed\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\"}},\"jit\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_cluster_sim\",\"description\":\"Run multi-node deterministic distributed chaos simulation (drops, duplicates, reorders) with automatic trace shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"nodes\":{{\"type\":\"integer\"}},\"seed\":{{\"type\":\"string\"}},\"drop_pct\":{{\"type\":\"integer\"}},\"dup_pct\":{{\"type\":\"integer\"}},\"seeds\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fuzz\",\"description\":\"In-process --jit million-exec/s concolic fuzzer with delta shrinking and regression test generation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_bindgen\",\"description\":\"Zero-Trust C header (.h) bindgen into Tainted/uses{{Ffi}} Axiom extern fn declarations\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"header\":{{\"type\":\"string\"}},\"module_name\":{{\"type\":\"string\"}}}},\"required\":[\"header\"]}}}},{{\"name\":\"axiom_verify_loop\",\"description\":\"Single-call Autonomous AI Verification Loop: Auto-Fix + Spec Synth + Tier 0 + Multi-Core Z3 + Tests + --jit Concolic Fuzzer + Perf Oracle + Proof Certificate metadata\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_verify_bin\",\"description\":\"Check binary and certificate integrity only. Use the CLI with --trusted-key to authenticate a signer.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"binary_path\":{{\"type\":\"string\"}}}},\"required\":[\"binary_path\"]}}}},{{\"name\":\"axiom_ship\",\"description\":\"One-command autonomous shipping: Auto-Fix + Spec Synth + Z3 Safety/Termination + --jit Concolic Fuzz-Heal + Native Build + SHA-256 AXCERT01 Certified Binary\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"out_path\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\"}},\"fast\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_impact\",\"description\":\"Whole-repository semantic blast-radius analyzer: computes direct & transitive callers, affected files, affected Z3 theorems, affected tests, capabilities & token savings\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}}}},\"required\":[\"symbol\"]}}}},{{\"name\":\"axiom_repo_map\",\"description\":\"Spec-First Whole-Repo Semantic Index: strips 100% of function bodies to emit types, contracts, effects & CSG hashes (85-99% token savings)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_superopt\",\"description\":\"Z3-Verified Auto-Superoptimizer & Live JIT Microbenchmark Tournament: proves ∀x equivalence and races SSA-Direct 4x Unrolled JIT & Z3 O(1) rewrites on bare metal\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_apply_patches\",\"description\":\"Apply all compiler-emitted Tier 0 AutoPatches (ownership take, mutability, effects, impl stubs) in 1 deterministic round\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_fuzz\",\"description\":\"Zero-Miscompilation Differential Compiler Fuzzer: generates random stress programs across 9 families (spilling, 4x unroll, IEEE-754 f64, signed i64, nested calls, structs/mut, payload enums, Vec/take/Drop, generics), or with suite `ownership` programs with moves, second names and closure captures, and cross-verifies Interpreter vs SSA vs ARM64/x86_64 Native JIT\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"suite\":{{\"type\":\"string\",\"enum\":[\"stress\",\"ownership\"]}},\"seeds\":{{\"type\":\"integer\"}},\"seed\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_audit_diff\",\"description\":\"Axiom Lock PR/Agent hard gate: verifies 0 axiom violations, 0 Z3 proof regressions, and optional memory/perf regressions (`check_mem`, `check_perf`) across revisions\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"check_strength\":{{\"type\":\"boolean\",\"description\":\"Like --strength, run bounded scalar postcondition vacuity and mutation checks\"}},\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}},\"check_mem\":{{\"type\":\"boolean\"}},\"check_perf\":{{\"type\":\"boolean\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}},{{\"name\":\"axiom_fmt\",\"description\":\"Format an Axiom source file into canonical style\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_symbols\",\"description\":\"List semantic symbols (functions, structs, tables, typestates, effects, impl methods) in a source file or multi-file workspace with optional query filter\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_definition\",\"description\":\"Go to definition for an Axiom symbol by name (`Type.method` or `ident`) or 1-indexed (`line`, `col`) across single-file or multi-file workspace\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"col\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_references\",\"description\":\"Find all semantic references to an Axiom symbol (scope-aware for locals, workspace-wide for top-level symbols) by name or 1-indexed (`line`, `col`)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"col\":{{\"type\":\"integer\"}},\"include_declaration\":{{\"type\":\"boolean\"}}}}}}}},{{\"name\":\"axiom_call_hierarchy\",\"description\":\"Return full incoming callers and outgoing callees with call-site ranges for an Axiom function in one roundtrip (single file or multi-file workspace)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\"}},\"col\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_autofix_and_bench\",\"description\":\"Single-round AI optimization loop: AutoFix 3.0 (syntax, effects, types, Z3 guards, invariants, decreases, cross-fn contracts) + Z3 verification + native in-process JIT benchmark\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_infer_specs\",\"description\":\"AI-Native 6.0 Automatic Specification Inference: synthesizes and Z3-proves missing requires, ensures, decreases, and loop invariants bottom-up across a single file (`source`) or multi-file workspace (`root`, optional `write`: true)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"check_strength\":{{\"type\":\"boolean\",\"description\":\"Like --strength, run bounded scalar postcondition vacuity and mutation checks\"}},\"source\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"write\":{{\"type\":\"boolean\"}}}}}}}},{{\"name\":\"axiom_heal_workspace\",\"description\":\"AI-Native 6.0 Autonomous Workspace Heal: chains AutoFix + bottom-up cross-file Z3 infer-specs + static memory non-regression gate across a workspace (`root`) or `source` with optional atomic disk writeback (`write`: true)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"write\":{{\"type\":\"boolean\"}},\"check_mem\":{{\"type\":\"boolean\"}}}}}}}},{{\"name\":\"axiom_profile_mem\",\"description\":\"AI-Native 4.5 Memory Profiler: reports Auto-SoA DCE columns, Auto-Arena promotions, deterministic MVS drops, Metal linking status, allocation hints, and live OS RSS / peak footprint / heap leak delta\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"live\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}}]}}}}",
-                ), id
-            )),
-            "tools/call" => {
-                let params = message.get("params").unwrap_or(&json::Value::Null);
-                let tool_name = params.get("name").and_then(json::Value::as_str).unwrap_or_default();
-                let args = params.get("arguments").unwrap_or(&json::Value::Null);
-                let string = |key: &str| args.get(key)?.as_str().map(str::to_owned);
-                let number = |key: &str| args.get(key)?.as_u64();
-                let source = string("source").unwrap_or_default();
-                let check_strength = matches!(args.get("check_strength"), Some(json::Value::Bool(true)));
-                let result_text = match tool_name {
-                    "axiom_captures" | "axiom_prove" => proof::call(tool_name, args)
-                        .unwrap_or_else(|error| serde_json::json!({"status":"ERROR","error":error}))
-                        .to_string(),
-                    "axiom_check" => match linked(&source) {
-                        Ok(m) => {
-                            let (r, hits, z3_calls, cutoffs) =
-                                analyze_module_incremental(&mut state.proof_db, &m);
-                            let rows = check_strength.then(|| strength::assess(&m, &r.tier1));
-                            let base = strength::append_json(render_check_json(&r), rows.as_deref());
-                            let trimmed = base.trim_end().strip_suffix('}').unwrap_or(&base);
-                            format!(
-                                "{},\n  \"z3_cache_hits\": {},\n  \"z3_invocations\": {},\n  \"early_cutoffs\": {}\n}}",
-                                trimmed, hits, z3_calls, cutoffs
-                            )
-                        }
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                    },
-                    "axiom_fix" => match auto_fix_source(&source) {
-                        Ok(r) => render_autofix_json(&r),
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                    },
-                    "axiom_autofix_and_bench" => match auto_fix_source(&source) {
-                        Ok(rep) => {
-                            let fixes_json: Vec<String> =
-                                rep.applied_fixes.iter().map(|s| json::esc(s)).collect();
-                            let proven = rep
-                                .final_check
-                                .tier1
-                                .iter()
-                                .filter(|v| v.status == VerifyStatus::Proven)
-                                .count();
-                            let jit_json = if rep.fully_clean && rep.fully_proven {
-                                match parse_module(&rep.fixed_source)
-                                    .map_err(|e| e.message)
-                                    .and_then(|m| checked_jit_run(&m))
-                                {
-                                    Ok(jr) => format!(
-                                        "{{\"ok\":true,\"value\":{},\"compile_us\":{},\"exec_ns\":{},\"insn_count\":{}}}",
-                                        json::esc(&jr.value.display()),
-                                        jr.compile_us,
-                                        jr.exec_ns,
-                                        jr.insn_count
-                                    ),
-                                    Err(e) => {
-                                        format!("{{\"ok\":false,\"error\":{}}}", json::esc(&e))
-                                    }
-                                }
-                            } else {
-                                "null".into()
-                            };
-                            format!(
-                                "{{\"fully_clean\":{},\"fully_proven\":{},\"proven_fns\":{},\"applied_fixes\":[{}],\"fixed_source\":{},\"jit\":{}}}",
-                                rep.fully_clean,
-                                rep.fully_proven,
-                                proven,
-                                fixes_json.join(","),
-                                json::esc(&rep.fixed_source),
-                                jit_json
-                            )
-                        }
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                    },
-                    "axiom_infer_specs" => {
-                        if let Some(root) = string("root") {
-                            let write_disk =
-                                matches!(args.get("write"), Some(json::Value::Bool(true)));
-                            match crate::infer_specs::infer_workspace_with_strength(std::path::Path::new(&root), check_strength) {
-                                Ok(r) => {
-                                    if write_disk {
-                                        if let Err(e) =
-                                            crate::infer_specs::write_workspace_infer_specs(&r)
-                                        {
-                                            format!("{{\"error\": {}}}", json::esc(&e))
-                                        } else {
-                                            crate::infer_specs::render_workspace_infer_specs_json(
-                                                &r,
-                                            )
-                                        }
-                                    } else {
-                                        crate::infer_specs::render_workspace_infer_specs_json(&r)
-                                    }
-                                }
-                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                            }
-                        } else {
-                            match crate::infer_specs::infer_source_with_strength(&source, check_strength) {
-                                Ok(r) => crate::infer_specs::render_infer_specs_json(&r),
-                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                            }
-                        }
-                    }
-                    "axiom_heal_workspace" => {
-                        let write_disk = matches!(args.get("write"), Some(json::Value::Bool(true)));
-                        let check_mem =
-                            !matches!(args.get("check_mem"), Some(json::Value::Bool(false)));
-                        if let Some(root) = string("root") {
-                            match crate::heal::heal_workspace(
-                                std::path::Path::new(&root),
-                                write_disk,
-                                check_mem,
-                            ) {
-                                Ok(r) => crate::heal::render_heal_json(&r),
-                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                            }
-                        } else {
-                            match crate::heal::heal_source(&source, check_mem) {
-                                Ok(r) => crate::heal::render_heal_json(&r),
-                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                            }
-                        }
-                    }
-                    "axiom_profile_mem" => {
-                        let live = !matches!(args.get("live"), Some(json::Value::Bool(false)));
-                        match crate::mem_profile::profile_memory_source(&source, live) {
-                            Ok(r) => crate::mem_profile::render_mem_profile_json(&r),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_holes" => holes::mcp(args, &source).unwrap_or_else(|e| format!("{{\"error\": {}}}", json::esc(&e))),
-                    "axiom_synth" => match crate::ai::synth::synth_from_spec(&source) {
-                        Ok(r) => crate::ai::synth::render_synth_json(&r),
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                    },
-                    "axiom_diff_verify" => {
-                        let old_s = string("old_source")
-                            .unwrap_or_default();
-                        let new_s = string("new_source")
-                            .unwrap_or_default();
-                        match crate::ai::synth::diff_verify_modules(&old_s, &new_s) {
-                            Ok(r) => crate::ai::synth::render_diff_verify_json(&r),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_migrate" => {
-                        let from = string("from")
-                            .unwrap_or_else(|| "auto".into());
-                        match migrate_to_axiom(&source, &from) {
-                            Ok(r) => render_migrate_json(&r),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_debug_trace" => match linked(&source) {
-                        Ok(m) => render_debug_trace_json(&trace_module_counterexamples(&m)),
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                    },
-                    "axiom_jit_run" => match linked(&source) {
-                        Ok(m) => {
-                            let use_inc =
-                                matches!(args.get("incremental"), Some(json::Value::Bool(true)));
-                            if use_inc {
-                                let (report, z3_hits, _, _) =
-                                    analyze_module_incremental(&mut state.proof_db, &m);
-                                if !report.allows_codegen() {
-                                    format!(
-                                        "{{\"ok\": false, \"error\": {}}}",
-                                        json::esc(&render_check_human(&report))
-                                    )
-                                } else {
-                                    worker::program_starts();
-                                    match state.jit.run_incremental(&m) {
-                                        Ok(r) => format!(
-                                            "{{\"ok\": true, \"value\": {}, \"compile_us\": {}, \"exec_ns\": {}, \"total_us\": {}, \"insn_count\": {}, \"fn_cache_hits\": {}, \"recompiled_fns\": {}, \"z3_cache_hits\": {}}}",
-                                            json::esc(&r.value.display()),
-                                            r.compile_us,
-                                            r.exec_ns,
-                                            r.total_us,
-                                            r.code_units,
-                                            r.cache_hits,
-                                            r.recompiled_fns,
-                                            z3_hits
-                                        ),
-                                        Err(e) => format!(
-                                            "{{\"ok\": false, \"error\": {}}}",
-                                            json::esc(&e.to_string())
-                                        ),
-                                    }
-                                }
-                            } else {
-                                match checked_jit_run(&m) {
-                                    Ok(r) => format!(
-                                        "{{\"ok\": true, \"value\": {}, \"compile_us\": {}, \"exec_ns\": {}, \"total_us\": {}, \"insn_count\": {}, \"fn_cache_hits\": {}}}",
-                                        json::esc(&r.value.display()),
-                                        r.compile_us,
-                                        r.exec_ns,
-                                        r.total_us,
-                                        r.insn_count,
-                                        r.fn_cache_hits
-                                    ),
-                                    Err(e) => {
-                                        format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e))
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                    },
-                    "axiom_perf_explain" => match linked(&source) {
-                        Ok(m) => render_perf_explain_json(&explain_module_perf(&m)),
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                    },
-                    "axiom_tournament" => {
-                        let fn_name = string("fn_name").unwrap_or_default();
-                        let cands = args.get("candidates").and_then(json::Value::as_array)
-                            .and_then(|items| items.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
-                            .unwrap_or_default();
-                        match run_patch_tournament(&source, &fn_name, &cands) {
-                            Ok(rep) => render_tournament_json(&rep),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_context_pack" => {
-                        if let Some(root_str) = string("root") {
-                            let focus = string("focus");
-                            let hops = number("hops")
-                                .and_then(|s| usize::try_from(s).ok())
-                                .unwrap_or(1);
-                            match build_workspace_context_pack(
-                                std::path::Path::new(&root_str),
-                                focus.as_deref(),
-                                hops,
-                            ) {
-                                Ok(cp) => render_workspace_context_pack_json(&cp),
-                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                            }
-                        } else {
-                            match parse_module(&source) {
-                                Ok(m) => render_context_pack_json(&build_context_pack(&m)),
-                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                            }
-                        }
-                    }
-                    "axiom_build_fast" => match linked(&source) {
-                        Ok(m) => {
-                            let tmp_bin = std::env::temp_dir()
-                                .join(format!("axiom_mcp_fast_{}", std::process::id()));
-                            let res = compile_to_arm64_fast(&m, &tmp_bin);
-                            let _ = std::fs::remove_file(&tmp_bin);
-                            match res {
-                                Ok(r) => format!(
-                                    "{{\"ok\": true, \"compile_us\": {}, \"insn_count\": {}, \"macho_bytes\": {}, \"closed_form_loops\": {}, \"auto_memoized\": {}, \"inlined_calls\": {}, \"fn_cache_hits\": {}}}",
-                                    r.compile_us,
-                                    r.insn_count,
-                                    r.macho_bytes,
-                                    r.opt_stats.closed_form_loops_synthesized,
-                                    r.opt_stats.auto_memoized_fns,
-                                    r.inlined_calls,
-                                    r.fn_cache_hits
-                                ),
-                                Err(e) => format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e)),
-                            }
-                        }
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                    },
-                    "axiom_test" => match linked(&source) {
-                        Ok(m) => {
-                            let mut passed = 0usize;
-                            let mut failures = Vec::new();
-                            for item in &m.items {
-                                if let Item::Test(t) = item {
-                                    let mut interp = Interpreter::new(&m, 0xA10_7E57);
-                                    match interp.run_test(t) {
-                                        Ok(()) => passed += 1,
-                                        Err(f) => failures.push(format!("{}: {}", t.name, f.display())),
-                                    }
-                                }
-                            }
-                            format!(
-                                "{{\"passed\": {}, \"failed\": {}, \"failures\": {}}}",
-                                passed,
-                                failures.len(),
-                                json::str_array(&failures)
-                            )
-                        }
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                    },
-                    "axiom_slice" => {
-                        let sym = string("symbol").unwrap_or_default();
-                        match parse_module(&source) {
-                            Ok(m) => {
-                                let csg = SemanticGraph::build(&m);
-                                match csg.slice(&sym, 600) {
-                                    Some(s) => render_slice_json(&s),
-                                    None => format!("{{\"error\": \"symbol not found: {}\"}}", sym),
-                                }
-                            }
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                        }
-                    }
-                    "axiom_patch" => {
-                        let fn_name = string("fn_name").unwrap_or_default();
-                        let op_str = string("op").unwrap_or_else(|| "fill_hole".into());
-                        let code = string("code").unwrap_or_default();
-                        let op = match op_str.as_str() {
-                            "replace_body" => PatchOp::ReplaceBody { fn_name, body_src: code },
-                            "add_fn" => PatchOp::AddFn { fn_src: code },
-                            "add_test" => PatchOp::AddTest { test_src: code },
-                            _ => {
-                                let hole_id = string("hole_id").unwrap_or_else(|| "*".into());
-                                PatchOp::FillHole { fn_name, hole_id, expr_src: code }
-                            }
-                        };
-                        match apply_transactional_patch(&source, &op) {
-                            Ok(outcome) => render_patch_json(&outcome),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_sim" => match linked(&source) {
-                        Ok(m) => {
-                            let seeds = number("seeds")
-                                .and_then(|s| usize::try_from(s).ok())
-                                .unwrap_or(200);
-                            let use_jit = matches!(args.get("jit"), Some(json::Value::Bool(true)));
-                            match crate::runtime::sim::simulate_with_replay(
-                                &m, seeds, string("seed").as_deref(), use_jit,
-                            ) {
-                                Ok(reports) => render_sim_json(&reports),
-                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                            }
-                        }
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                    },
-                    "axiom_cluster_sim" => match linked(&source) {
-                        Ok(m) => {
-                            let defaults = ChaosConfig::default();
-                            let cfg = ChaosConfig {
-                                num_nodes: number("nodes").and_then(|v| v.try_into().ok()).unwrap_or(defaults.num_nodes),
-                                seeds: number("seeds").and_then(|v| v.try_into().ok()).unwrap_or(defaults.seeds),
-                                drop_pct: number("drop_pct").unwrap_or(defaults.drop_pct),
-                                dup_pct: number("dup_pct").unwrap_or(defaults.dup_pct),
-                                fixed_seed: None,
-                            };
-                            match cfg.with_replay(string("seed").as_deref()).and_then(|cfg| simulate_cluster(&m, cfg)) {
-                                Ok(rep) => render_cluster_sim_json(&rep),
-                                Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                            }
-                        }
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e.message)),
-                    },
-                    "axiom_audit" => match render_audit_manifest(&source, true) {
-                        Ok(s) => s,
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                    },
-                    "axiom_fuzz" => {
-                        let fn_name = string("fn_name");
-                        let iters = number("iters")
-                            .unwrap_or(100_000);
-                        match crate::ai::fuzzer::fuzz_source(&source, fn_name.as_deref(), iters) {
-                            Ok(rep) => crate::ai::fuzzer::render_fuzz_json(&rep),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_bindgen" => {
-                        let header = string("header")
-                            .unwrap_or(source);
-                        let mname = string("module_name")
-                            .unwrap_or_else(|| "c_ffi".into());
-                        let rep = crate::ai::bindgen::bindgen_c_header(&header, &mname);
-                        crate::ai::bindgen::render_bindgen_json(&rep)
-                    }
-                    "axiom_verify_loop" => {
-                        let iters = number("iters")
-                            .unwrap_or(50_000);
-                        match crate::ai::cert::run_verify_loop(&source, iters) {
-                            Ok(rep) => crate::ai::cert::render_verify_loop_json(&rep),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_verify_bin" => {
-                        let bpath = string("binary_path")
-                            .unwrap_or_default();
-                        match crate::ai::cert::verify_proof_binary(std::path::Path::new(&bpath)) {
-                            Ok(rep) => crate::ai::cert::render_cert_verify_json(&rep),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_ship" => {
-                        let out_p = string("out_path")
-                            .unwrap_or_else(|| {
-                                std::env::temp_dir()
-                                    .join("axiom_mcp_shipped_bin")
-                                    .display()
-                                    .to_string()
-                            });
-                        let iters = number("iters")
-                            .unwrap_or(50_000);
-                        let fast = matches!(args.get("fast"), Some(json::Value::Bool(true)));
-                        match crate::ai::ship::ship_project(
-                            &source,
-                            std::path::Path::new(&out_p),
-                            iters,
-                            fast,
-                        ) {
-                            Ok(rep) => crate::ai::ship::render_ship_json(&rep),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_impact" => {
-                        let sym =
-                            string("symbol").unwrap_or_default();
-                        let res = if let Some(root) = string("root") {
-                            crate::ai::ship::analyze_workspace_impact(
-                                std::path::Path::new(&root),
-                                &sym,
-                            )
-                        } else {
-                            crate::ai::ship::analyze_source_impact(&source, &sym)
-                        };
-                        match res {
-                            Ok(rep) => crate::ai::ship::render_impact_json(&rep),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_repo_map" => {
-                        let res = if let Some(root) = string("root") {
-                            crate::ai::superopt::build_repo_spec_index(std::path::Path::new(&root))
-                        } else {
-                            crate::ai::superopt::build_source_spec_index(&source)
-                        };
-                        match res {
-                            Ok(idx) => crate::ai::superopt::render_repo_spec_json(&idx),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_superopt" => match crate::ai::superopt::superoptimize_source(&source) {
-                        Ok(rep) => crate::ai::superopt::render_superopt_json(&rep),
-                        Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                    },
-                    "axiom_apply_patches" => {
-                        match crate::ai::superopt::apply_diagnostic_patches(&source) {
-                            Ok(rep) => crate::ai::superopt::render_autopatch_json(&rep),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_diff_fuzz" => {
-                        let count = number("seeds")
-                            .and_then(|s| usize::try_from(s).ok())
-                            .unwrap_or(100);
-                        let base_seed = number("seed")
-                            .unwrap_or(0x0310_0A10);
-                        let suite = match args.get("suite") {
-                            Some(name) => crate::ai::diff_fuzz::Suite::parse(name.as_str().unwrap_or_default()),
-                            None => Ok(Default::default()),
-                        };
-                        match suite {
-                            Ok(suite) => crate::ai::diff_fuzz::render_diff_fuzz_json(
-                                &crate::ai::diff_fuzz::run_suite(suite, count, base_seed),
-                            ),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_audit_diff" => {
-                        let old_s = string("old_source").unwrap_or_default();
-                        let new_s = string("new_source").unwrap_or_default();
-                        let check_mem =
-                            matches!(args.get("check_mem"), Some(json::Value::Bool(true)));
-                        let check_perf =
-                            matches!(args.get("check_perf"), Some(json::Value::Bool(true)));
-                        match audit_diff_with_strength(&old_s, &new_s, check_mem, check_perf, check_strength) {
-                            Ok(rep) => render_audit_diff_json(&rep),
-                            Err(e) => format!("{{\"error\": {}}}", json::esc(&e)),
-                        }
-                    }
-                    "axiom_fmt" => match parse_module(&source) {
-                        Ok(m) => format!(
-                            "{{\"ok\": true, \"formatted\": {}}}",
-                            json::esc(&fmt::format_module(&m))
-                        ),
-                        Err(e) => format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e.message)),
-                    },
-                    "axiom_symbols" => nav::handle_axiom_symbols(args, &source),
-                    "axiom_definition" => nav::handle_axiom_definition(args, &source),
-                    "axiom_references" => nav::handle_axiom_references(args, &source),
-                    "axiom_call_hierarchy" => nav::handle_axiom_call_hierarchy(args, &source),
-                    other => format!("{{\"error\": \"unknown tool {}\"}}", other),
-                };
-                Some(tool_reply(&id, &result_text))
-            }
-            _ => Some(format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32601,\"message\":\"method not found\"}}}}",
-                id
-            )),
-    }
+                "{{\"name\":\"axiom_check\",\"description\":\"Run Tier 0 static safety + Tier 1 Z3 proofs and return counterexamples and typed holes. Set check_strength=true for bounded --strength checks.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"check_strength\":{{\"type\":\"boolean\",\"description\":\"Like --strength, run bounded scalar postcondition vacuity and mutation checks\"}},\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fix\",\"description\":\"Auto-normalize AI cross-language syntax slips, repair effects/failures, run Z3 CEGIS branched hole synthesis & loop invariants to ✓ Proven\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_holes\",\"description\":\"List typed holes and constraints. Supply live=true (holes --live) for tests or fn and inputs for bounded executions until the first hole in each run. No external or method calls.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"live\":{{\"type\":\"boolean\"}},\"fn\":{{\"type\":\"string\"}},\"inputs\":{{\"type\":\"array\",\"minItems\":1,\"maxItems\":16,\"items\":{{\"type\":\"object\"}}}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_synth\",\"description\":\"Spec-driven whole-module synthesis: takes requires/ensures/test + ?synth holes and synthesizes a Z3-proven, test-passing implementation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_verify\",\"description\":\"Z3 mathematical equivalence & Axiom-Lock diff prover: proves ∀x old(x)==new(x) across refactors/optimizations or returns exact diverging counterexample\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}},{{\"name\":\"axiom_migrate\",\"description\":\"Migrate Python/Go/Rust source code directly into Z3-verified, optimized Axiom with performance report\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"from\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_debug_trace\",\"description\":\"Time-travel counterexample debugger: replays Z3 ProofFailed counterexamples and failing tests step-by-step and returns line-by-line branch/variable JSON traces\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_jit_run\",\"description\":\"Zero-disk in-process native JIT compile+execute (Apple Silicon MAP_JIT + Linux x86_64 mmap) with optional warm incremental function cache (`incremental: true`)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"incremental\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_perf_explain\",\"description\":\"AI Performance Oracle: explain which optimizations fired (Z3 O(1) loops, k-order O(log n) matrix fast-pow, auto-@memo, Metal 3 GPU fusion) and give actionable hints\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_tournament\",\"description\":\"Speculative Parallel Patch Tournament: evaluate K candidate bodies in parallel with Axiom Lock + Z3 + sub-ms ARM64 codegen and return the mathematically proven fastest winner\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"candidates\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"required\":[\"source\",\"fn_name\",\"candidates\"]}}}},{{\"name\":\"axiom_context_pack\",\"description\":\"Zero-redundancy AI workspace pack (supports single-file `source` or multi-file `root` + optional `focus` symbol blast-radius slicing; saves 85-99% tokens)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"focus\":{{\"type\":\"string\"}},\"hops\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_build_fast\",\"description\":\"Sub-millisecond direct ARM64 Mach-O compilation (ZERO LLVM/clang/ld/codesign) returning instruction count, compile_us & optimization stats\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_test\",\"description\":\"Run Tier 0 + Z3 proofs + all embedded `test` blocks deterministically\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_slice\",\"description\":\"Return minimal token-budgeted context slice for a target Axiom symbol\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"budget\":{{\"type\":\"integer\"}}}},\"required\":[\"source\",\"symbol\"]}}}},{{\"name\":\"axiom_patch\",\"description\":\"Apply an atomic transactional AST patch (fill_hole, replace_body, add_fn, add_test) with Axiom Lock and automatic Z3 verification rollback\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"op\":{{\"type\":\"string\",\"enum\":[\"fill_hole\",\"replace_body\",\"add_fn\",\"add_test\"]}},\"hole_id\":{{\"type\":\"string\"}},\"code\":{{\"type\":\"string\"}}}},\"required\":[\"source\",\"op\",\"code\"]}}}},{{\"name\":\"axiom_sim\",\"description\":\"Run Tier 2 deterministic virtual world simulation with seed replay, input shrinking, and optional native JIT acceleration (`jit: true`) under Virtual OS/Fs HAL\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"seed\":{{\"type\":\"string\"}},\"seeds\":{{\"type\":\"integer\",\"minimum\":1}},\"jit\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_cluster_sim\",\"description\":\"Run multi-node deterministic distributed chaos simulation (drops, duplicates, reorders) with automatic trace shrinking\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"nodes\":{{\"type\":\"integer\",\"minimum\":1}},\"seed\":{{\"type\":\"string\"}},\"drop_pct\":{{\"type\":\"integer\",\"maximum\":100}},\"dup_pct\":{{\"type\":\"integer\",\"maximum\":100}},\"seeds\":{{\"type\":\"integer\",\"minimum\":1}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_audit\",\"description\":\"Generate 5% Human Audit Manifest (specs, policies, effects, proof badges)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_fuzz\",\"description\":\"In-process --jit million-exec/s concolic fuzzer with delta shrinking and regression test generation\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"fn_name\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\",\"minimum\":1}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_bindgen\",\"description\":\"Zero-Trust C header (.h) bindgen into Tainted/uses{{Ffi}} Axiom extern fn declarations\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"header\":{{\"type\":\"string\"}},\"module_name\":{{\"type\":\"string\"}}}},\"required\":[\"header\"]}}}},{{\"name\":\"axiom_verify_loop\",\"description\":\"Single-call Autonomous AI Verification Loop: Auto-Fix + Spec Synth + Tier 0 + Multi-Core Z3 + Tests + --jit Concolic Fuzzer + Perf Oracle + Proof Certificate metadata\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\",\"minimum\":1}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_verify_bin\",\"description\":\"Check binary and certificate integrity only. Use the CLI with --trusted-key to authenticate a signer.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"binary_path\":{{\"type\":\"string\"}}}},\"required\":[\"binary_path\"]}}}},{{\"name\":\"axiom_ship\",\"description\":\"One-command autonomous shipping: Auto-Fix + Spec Synth + Z3 Safety/Termination + --jit Concolic Fuzz-Heal + Native Build + SHA-256 AXCERT01 Certified Binary\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"out_path\":{{\"type\":\"string\"}},\"iters\":{{\"type\":\"integer\",\"minimum\":1}},\"fast\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_impact\",\"description\":\"Whole-repository semantic blast-radius analyzer: computes direct & transitive callers, affected files, affected Z3 theorems, affected tests, capabilities & token savings\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}}}},\"required\":[\"symbol\"]}}}},{{\"name\":\"axiom_repo_map\",\"description\":\"Spec-First Whole-Repo Semantic Index: strips 100% of function bodies to emit types, contracts, effects & CSG hashes (85-99% token savings)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_superopt\",\"description\":\"Z3-Verified Auto-Superoptimizer & Live JIT Microbenchmark Tournament: proves ∀x equivalence and races SSA-Direct 4x Unrolled JIT & Z3 O(1) rewrites on bare metal\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_apply_patches\",\"description\":\"Apply all compiler-emitted Tier 0 AutoPatches (ownership take, mutability, effects, impl stubs) in 1 deterministic round\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_diff_fuzz\",\"description\":\"Zero-Miscompilation Differential Compiler Fuzzer: generates random stress programs across 9 families (spilling, 4x unroll, IEEE-754 f64, signed i64, nested calls, structs/mut, payload enums, Vec/take/Drop, generics), or with suite `ownership` programs with moves, second names and closure captures, and cross-verifies Interpreter vs SSA vs ARM64/x86_64 Native JIT\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"suite\":{{\"type\":\"string\",\"enum\":[\"stress\",\"ownership\"]}},\"seeds\":{{\"type\":\"integer\",\"minimum\":1}},\"seed\":{{\"type\":\"integer\"}}}}}}}},{{\"name\":\"axiom_audit_diff\",\"description\":\"Axiom Lock PR/Agent hard gate: verifies 0 axiom violations, 0 Z3 proof regressions, and optional memory/perf regressions (`check_mem`, `check_perf`) across revisions\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"check_strength\":{{\"type\":\"boolean\",\"description\":\"Like --strength, run bounded scalar postcondition vacuity and mutation checks\"}},\"old_source\":{{\"type\":\"string\"}},\"new_source\":{{\"type\":\"string\"}},\"check_mem\":{{\"type\":\"boolean\"}},\"check_perf\":{{\"type\":\"boolean\"}}}},\"required\":[\"old_source\",\"new_source\"]}}}},{{\"name\":\"axiom_fmt\",\"description\":\"Format an Axiom source file into canonical style\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_symbols\",\"description\":\"List semantic symbols (functions, structs, tables, typestates, effects, impl methods) in a source file or multi-file workspace with optional query filter\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"query\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"axiom_definition\",\"description\":\"Go to definition for an Axiom symbol by name (`Type.method` or `ident`) or 1-indexed (`line`, `col`) across single-file or multi-file workspace\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\",\"minimum\":1}},\"col\":{{\"type\":\"integer\",\"minimum\":1}}}}}}}},{{\"name\":\"axiom_references\",\"description\":\"Find all semantic references to an Axiom symbol (scope-aware for locals, workspace-wide for top-level symbols) by name or 1-indexed (`line`, `col`)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\",\"minimum\":1}},\"col\":{{\"type\":\"integer\",\"minimum\":1}},\"include_declaration\":{{\"type\":\"boolean\"}}}}}}}},{{\"name\":\"axiom_call_hierarchy\",\"description\":\"Return full incoming callers and outgoing callees with call-site ranges for an Axiom function in one roundtrip (single file or multi-file workspace)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"file\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"symbol\":{{\"type\":\"string\"}},\"line\":{{\"type\":\"integer\",\"minimum\":1}},\"col\":{{\"type\":\"integer\",\"minimum\":1}}}}}}}},{{\"name\":\"axiom_autofix_and_bench\",\"description\":\"Single-round AI optimization loop: AutoFix 3.0 (syntax, effects, types, Z3 guards, invariants, decreases, cross-fn contracts) + Z3 verification + native in-process JIT benchmark\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}}}},\"required\":[\"source\"]}}}},{{\"name\":\"axiom_infer_specs\",\"description\":\"AI-Native 6.0 Automatic Specification Inference: synthesizes and Z3-proves missing requires, ensures, decreases, and loop invariants bottom-up across a single file (`source`) or multi-file workspace (`root`, optional `write`: true)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"check_strength\":{{\"type\":\"boolean\",\"description\":\"Like --strength, run bounded scalar postcondition vacuity and mutation checks\"}},\"source\":{{\"type\":\"string\"}},\"root\":{{\"type\":\"string\"}},\"write\":{{\"type\":\"boolean\"}}}}}}}},{{\"name\":\"axiom_heal_workspace\",\"description\":\"AI-Native 6.0 Autonomous Workspace Heal: chains AutoFix + bottom-up cross-file Z3 infer-specs + static memory non-regression gate across a workspace (`root`) or `source` with optional atomic disk writeback (`write`: true)\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"root\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"write\":{{\"type\":\"boolean\"}},\"check_mem\":{{\"type\":\"boolean\"}}}}}}}},{{\"name\":\"axiom_profile_mem\",\"description\":\"AI-Native 4.5 Memory Profiler: reports Auto-SoA DCE columns, Auto-Arena promotions, deterministic MVS drops, Metal linking status, allocation hints, and live OS RSS / peak footprint / heap leak delta\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"source\":{{\"type\":\"string\"}},\"live\":{{\"type\":\"boolean\"}}}},\"required\":[\"source\"]}}}}]}}",
+    ))
 }
 
 #[cfg(test)]

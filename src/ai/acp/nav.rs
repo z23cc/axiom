@@ -18,10 +18,8 @@ use std::path::Path;
 
 /// Build a transient `LspState` from an optional workspace `root`, optional active `file`,
 /// and/or inline `source`. Returns `(state, active_uri, active_source)`.
-fn build_nav_state(
-    args: &Value,
-    inline_source: &str,
-) -> Result<(LspState, String, String), String> {
+fn build_nav_state(args: &Value) -> Result<(LspState, String, String), String> {
+    let inline_source = args.get("source").and_then(Value::as_str);
     let mut lsp = LspState::default();
     if let Some(root_str) = args.get("root").and_then(Value::as_str) {
         for f in walk_ax_files(Path::new(root_str))? {
@@ -34,16 +32,16 @@ fn build_nav_state(
     if let Some(file_str) = args.get("file").and_then(Value::as_str) {
         let p = Path::new(file_str);
         let uri = path_to_file_uri(p);
-        let text = if !inline_source.is_empty() {
-            inline_source.to_string()
-        } else {
-            std::fs::read_to_string(p).map_err(|e| format!("failed to read `{file_str}`: {e}"))?
+        let text = match inline_source {
+            Some(text) => text.to_string(),
+            None => std::fs::read_to_string(p)
+                .map_err(|e| format!("failed to read `{file_str}`: {e}"))?,
         };
         lsp.docs.insert(uri.clone(), text.clone());
         return Ok((lsp, uri, text));
     }
 
-    if !inline_source.is_empty() {
+    if let Some(inline_source) = inline_source {
         let uri = "file:///memory.ax".to_string();
         lsp.only_docs = lsp.docs.is_empty();
         lsp.docs.insert(uri.clone(), inline_source.to_string());
@@ -56,8 +54,10 @@ fn build_nav_state(
         return Ok((lsp, u, s));
     }
 
-    Err("provide either `source`, `file`, or `root`".into())
+    Err("no .ax file was found under `root`".into())
 }
+
+const NO_PLACE: &str = "provide either `symbol` or 1-indexed `line` and `col`";
 
 fn opt_usize(args: &Value, key: &str) -> Option<usize> {
     args.get(key)
@@ -76,39 +76,27 @@ fn offset_of(src: &str, line1: usize, col1: usize) -> usize {
     start + column.unwrap_or(length)
 }
 
-pub(super) fn handle_axiom_symbols(args: &Value, inline_source: &str) -> String {
-    let (lsp, _uri, src) = match build_nav_state(args, inline_source) {
-        Ok(v) => v,
-        Err(e) => return format!("{{\"error\": {}}}", esc(&e)),
-    };
+pub(super) fn handle_axiom_symbols(args: &Value) -> Result<String, String> {
+    let (lsp, _uri, src) = build_nav_state(args)?;
     let query = args
         .get("query")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if args.get("root").and_then(Value::as_str).is_some() || !query.is_empty() {
-        let syms = build_workspace_symbols(&lsp, query);
-        format!(
-            "{{\"files_indexed\": {}, \"count\": {}, \"symbols\": [{}]}}",
-            lsp.docs.len(),
-            syms.len(),
-            syms.join(",")
-        )
+    let syms = if args.get("root").is_some() || !query.is_empty() {
+        build_workspace_symbols(&lsp, query)
     } else {
-        let syms = build_document_symbols(&src);
-        format!(
-            "{{\"files_indexed\": {}, \"count\": {}, \"symbols\": [{}]}}",
-            lsp.docs.len(),
-            syms.len(),
-            syms.join(",")
-        )
-    }
+        build_document_symbols(&src)
+    };
+    Ok(format!(
+        "{{\"files_indexed\": {}, \"count\": {}, \"symbols\": [{}]}}",
+        lsp.docs.len(),
+        syms.len(),
+        syms.join(",")
+    ))
 }
 
-pub(super) fn handle_axiom_definition(args: &Value, inline_source: &str) -> String {
-    let (lsp, uri, src) = match build_nav_state(args, inline_source) {
-        Ok(v) => v,
-        Err(e) => return format!("{{\"error\": {}}}", esc(&e)),
-    };
+pub(super) fn handle_axiom_definition(args: &Value) -> Result<String, String> {
+    let (lsp, uri, src) = build_nav_state(args)?;
 
     let loc = if let Some(sym) = args.get("symbol").and_then(Value::as_str) {
         let (qual, ident) = match sym.split_once('.') {
@@ -138,20 +126,17 @@ pub(super) fn handle_axiom_definition(args: &Value, inline_source: &str) -> Stri
     } else if let (Some(line1), Some(col1)) = (opt_usize(args, "line"), opt_usize(args, "col")) {
         build_definition(&lsp, &uri, &src, offset_of(&src, line1, col1))
     } else {
-        return "{\"error\": \"provide either `symbol` or 1-indexed `line` and `col`\"}".into();
+        return Err(NO_PLACE.into());
     };
 
-    match loc {
+    Ok(match loc {
         Some(l) => format!("{{\"found\": true, \"location\": {}}}", l),
         None => "{\"found\": false, \"location\": null}".into(),
-    }
+    })
 }
 
-pub(super) fn handle_axiom_references(args: &Value, inline_source: &str) -> String {
-    let (lsp, uri, src) = match build_nav_state(args, inline_source) {
-        Ok(v) => v,
-        Err(e) => return format!("{{\"error\": {}}}", esc(&e)),
-    };
+pub(super) fn handle_axiom_references(args: &Value) -> Result<String, String> {
+    let (lsp, uri, src) = build_nav_state(args)?;
     let include_decl = match args.get("include_declaration") {
         Some(Value::Bool(b)) => *b,
         _ => true,
@@ -180,21 +165,18 @@ pub(super) fn handle_axiom_references(args: &Value, inline_source: &str) -> Stri
         out.retain(|loc| decl_loc.as_ref() != Some(loc));
         out
     } else {
-        return "{\"error\": \"provide either `symbol` or 1-indexed `line` and `col`\"}".into();
+        return Err(NO_PLACE.into());
     };
 
-    format!(
+    Ok(format!(
         "{{\"count\": {}, \"references\": [{}]}}",
         refs.len(),
         refs.join(",")
-    )
+    ))
 }
 
-pub(super) fn handle_axiom_call_hierarchy(args: &Value, inline_source: &str) -> String {
-    let (lsp, uri, src) = match build_nav_state(args, inline_source) {
-        Ok(v) => v,
-        Err(e) => return format!("{{\"error\": {}}}", esc(&e)),
-    };
+pub(super) fn handle_axiom_call_hierarchy(args: &Value) -> Result<String, String> {
+    let (lsp, uri, src) = build_nav_state(args)?;
 
     let (item_json, target_uri, target_name) = if let Some(sym) =
         args.get("symbol").and_then(Value::as_str)
@@ -205,17 +187,19 @@ pub(super) fn handle_axiom_call_hierarchy(args: &Value, inline_source: &str) -> 
                 (item, def_uri, f.name)
             }
             None => {
-                return format!(
+                return Ok(format!(
                     "{{\"found\": false, \"item\": null, \"incoming\": [], \"outgoing\": [], \"error\": {}}}",
                     esc(&format!("function `{sym}` not found"))
-                );
+                ));
             }
         }
     } else if let (Some(line1), Some(col1)) = (opt_usize(args, "line"), opt_usize(args, "col")) {
         let offset = offset_of(&src, line1, col1);
         let items = build_prepare_call_hierarchy(&lsp, &uri, &src, offset);
         let Some(first) = items.into_iter().next() else {
-            return "{\"found\": false, \"item\": null, \"incoming\": [], \"outgoing\": []}".into();
+            return Ok(
+                "{\"found\": false, \"item\": null, \"incoming\": [], \"outgoing\": []}".into(),
+            );
         };
         let parsed = json::parse(&first).unwrap_or(Value::Null);
         let name = parsed
@@ -230,15 +214,15 @@ pub(super) fn handle_axiom_call_hierarchy(args: &Value, inline_source: &str) -> 
             .to_string();
         (first, def_uri, name)
     } else {
-        return "{\"error\": \"provide either `symbol` or 1-indexed `line` and `col`\"}".into();
+        return Err(NO_PLACE.into());
     };
 
     let incoming = build_incoming_calls(&lsp, &target_name);
     let outgoing = build_outgoing_calls(&lsp, &target_uri, &target_name);
-    format!(
+    Ok(format!(
         "{{\"found\": true, \"item\": {}, \"incoming\": [{}], \"outgoing\": [{}]}}",
         item_json,
         incoming.join(","),
         outgoing.join(",")
-    )
+    ))
 }

@@ -85,7 +85,7 @@ AI Agent Tools
   axiom verify-loop  <file.ax> [--iters 50000] [--write] [--json]
   axiom ship         <spec.ax> [-o out]
                      [--iters 50000] [--fast] [--write] [--json]
-  axiom migrate      <file> [--from auto|python|go|rust|blood] [--json]
+  axiom migrate      <file> [--from auto|python|go|rust] [--json]
   axiom lsp
   axiom mcp
 
@@ -159,19 +159,17 @@ pub fn run() {
     }
     let json_flag = args.iter().any(|a| a == "--json");
 
-    if cmd == "mcp" {
-        acp::run_mcp_stdio_server();
-        return;
-    }
-    if cmd == "worker" {
-        let served = match args.get(3).map(String::as_str) {
-            Some("mcp") => acp::run_mcp_worker(),
-            Some("daemon") => crate::daemon::run_worker(args.get(4).map(Path::new)),
-            Some("studio") => studio::run_worker(),
+    if matches!(cmd, "mcp" | "lsp" | "worker") {
+        let served = match (cmd, args.get(3).map(String::as_str)) {
+            ("mcp", _) => acp::run_mcp_stdio_server(),
+            ("lsp", _) => lsp::run_lsp_stdio_server(),
+            (_, Some("mcp")) => acp::run_mcp_worker(),
+            (_, Some("daemon")) => crate::daemon::run_worker(args.get(4).map(Path::new)),
+            (_, Some("studio")) => studio::run_worker(),
             _ => Err(std::io::Error::other("only a server starts a worker")),
         };
         if let Err(e) = served {
-            eprintln!("worker: {e}");
+            eprintln!("{cmd}: {e}");
             process::exit(1);
         }
         return;
@@ -191,7 +189,7 @@ pub fn run() {
             process::exit(1);
         }
         let manifest = format!(
-            "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.ax\"\n\n[capabilities]\nallowed = [\"Console\"]\n\n[dependencies]\n"
+            "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.ax\"\n\n[capabilities]\nallow = [\"Console\"]\n\n[dependencies]\n"
         );
         let util_src = "module util\n\npub fn add_safe(a: u64, b: u64) -> u64\n    requires { a <= 1000000, b <= 1000000 }\n    ensures |r| { r == a + b }\n{\n    a + b\n}\n";
         let main_src = format!(
@@ -213,11 +211,6 @@ pub fn run() {
             "Initialized Axiom package `{pkg_name}` in {} (axiom.toml + src/main.ax + src/util.ax)",
             dir.display()
         );
-        return;
-    }
-
-    if cmd == "lsp" {
-        lsp::run_lsp_stdio_server();
         return;
     }
 

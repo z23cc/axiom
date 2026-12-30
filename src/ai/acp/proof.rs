@@ -3,18 +3,7 @@ use crate::{check, json::Value, smt};
 use serde_json::json;
 
 pub(super) fn call(tool: &str, args: &Value) -> Result<serde_json::Value, String> {
-    let Value::Object(fields) = args else {
-        return Err("expected arguments".into());
-    };
     let prove = tool == "axiom_prove";
-    for key in fields.keys() {
-        match key.as_str() {
-            "source" => (),
-            "fn" | "noninterference" if prove => (),
-            "alethe" => return Err("--alethe NEW_DIR is CLI-only".into()),
-            _ => return Err(format!("unsupported argument: {key}")),
-        }
-    }
     let string = |key| {
         args.get(key)
             .and_then(Value::as_str)
@@ -33,11 +22,7 @@ pub(super) fn call(tool: &str, args: &Value) -> Result<serde_json::Value, String
         return serde_json::to_value(check::capture_report(&module)).map_err(|e| e.to_string());
     }
     let name = string("fn")?;
-    let ni = match args.get("noninterference") {
-        Some(Value::Bool(b)) => *b,
-        None => false,
-        _ => return Err("expected boolean noninterference".into()),
-    };
+    let ni = args.get("noninterference") == Some(&Value::Bool(true));
     let (result, _) = smt::proof::run(&module, name, ni, false)?;
     let property = if ni {
         "public_return_independence"
