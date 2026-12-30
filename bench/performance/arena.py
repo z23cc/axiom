@@ -91,7 +91,7 @@ def main():
         base, new = [stats(sample[key]) for sample in samples]
         delta = 100 * (new["p50"] / base["p50"] - 1) if base["p50"] else None
         if limit is not None and metric == "run_ms":
-            failed |= delta is None or delta > limit
+            failed |= delta is None or (delta > limit and not math.isclose(delta, limit, abs_tol=1e-10))
         results.append(dict(workload=name, engine=engine, metric=metric, baseline=base,
                             candidate=new, p50_change_pct=delta))
     print(json.dumps(dict(pairs=args.runs, checksums=reference[2], results=results), indent=2))
