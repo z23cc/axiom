@@ -80,13 +80,13 @@ fn wide_rows_and_column_operations_without_external_tools() {
             if Rows.sum(total) != 21 { return 9; }
 
             Rows.fill_seq(4, 3);
-            if Rows.len() != 4 || Rows[3].id != 6 || Rows[0].total != 3 { return 10; }
+            if Rows.len() != 6 || Rows[5].id != 6 || Rows[2].total != 3 { return 10; }
             if Rows[first].title != "alpha" || !Rows[first].active || Rows[first].rate != 2.5 { return 11; }
             if Rows[second].title != "beta" || !Rows[second].active || Rows[second].rate != 3.25 { return 12; }
             if Rows[2].title != "" || Rows[2].active || Rows[2].rate != 0.0 { return 13; }
-            if Rows[3].title != "" || Rows[3].active || Rows[3].rate != 0.0 { return 14; }
+            if Rows[5].title != "" || Rows[5].active || Rows[5].rate != 0.0 { return 14; }
             Rows.add_all(total, 6);
-            if Rows.sum(id) != 18 || Rows[3].total != 12 { return 15; }
+            if Rows.sum(id) != 51 || Rows[5].total != 12 { return 15; }
             let result = Rows.sum(total);
             Rows.clear();
             if Rows.len() != 0 || Rows.sum(total) != 0 { return 16; }
@@ -99,7 +99,7 @@ fn wide_rows_and_column_operations_without_external_tools() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap().trim(),
-        "[Axiom Native] 42"
+        "[Axiom Native] 75"
     );
 }
 

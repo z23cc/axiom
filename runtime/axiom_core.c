@@ -372,10 +372,16 @@ uint64_t axiom_arena_freed_bytes(void) {
 }
 
 void* axiom_realloc_aligned(void* old_ptr, uint64_t old_bytes, uint64_t new_bytes) {
+    if (new_bytes > (uint64_t)PTRDIFF_MAX) {
+        axiom_fault(5);
+    }
     size_t aligned = ax_buffer_size((size_t)new_bytes);
+    if (aligned < (size_t)new_bytes) {
+        axiom_fault(5);
+    }
     void* fresh = NULL;
-    if (posix_memalign(&fresh, AX_BUFFER_ALIGNMENT, aligned) != 0) {
-        return NULL;
+    if (posix_memalign(&fresh, AX_BUFFER_ALIGNMENT, aligned) != 0 || !fresh) {
+        axiom_fault(5);
     }
     if (old_ptr != NULL && old_bytes > 0) {
         size_t copy_n = (size_t)(old_bytes < new_bytes ? old_bytes : new_bytes);
@@ -383,6 +389,24 @@ void* axiom_realloc_aligned(void* old_ptr, uint64_t old_bytes, uint64_t new_byte
         free(old_ptr);
     }
     return fresh;
+}
+
+void* axiom_table_realloc_col(void* old_ptr, uint64_t old_cap, uint64_t new_cap) {
+    if (new_cap > (uint64_t)PTRDIFF_MAX / sizeof(uint64_t)) {
+        axiom_fault(5);
+    }
+    uint64_t old_bytes = old_cap * sizeof(uint64_t);
+    uint64_t new_bytes = new_cap * sizeof(uint64_t);
+    return axiom_realloc_aligned(old_ptr, old_bytes, new_bytes);
+}
+
+void axiom_table_fill_const(uint64_t* col, uint64_t len, uint64_t val) {
+    if (len == 0 || col == NULL) return;
+    if (val == 0) {
+        memset(col, 0, (size_t)len * sizeof(uint64_t));
+        return;
+    }
+    for (uint64_t i = 0; i < len; i++) col[i] = val;
 }
 
 // 16-byte SIMD byte search (ARM64 NEON / x86_64 SSE2) — returns offset in [0, len) or -1.

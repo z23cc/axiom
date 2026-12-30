@@ -61,9 +61,13 @@ void axiom_tables_drop(AxTables* set) {
 
 static void reserve(AxTable* t, uint64_t n) {
     if (n <= t->capacity) return;
-    if (n > SIZE_MAX / sizeof(uint64_t)) fail(5);
+    size_t bytes;
+    if (n > (uint64_t)PTRDIFF_MAX / sizeof(uint64_t) ||
+        __builtin_mul_overflow((size_t)n, sizeof(uint64_t), &bytes)) {
+        fail(5);
+    }
     for (size_t c = 0; c < t->width; c++) {
-        uint64_t* data = realloc(t->columns[c], n * sizeof(uint64_t));
+        uint64_t* data = realloc(t->columns[c], bytes);
         if (!data) fail(5);
         t->columns[c] = data;
     }
@@ -72,7 +76,13 @@ static void reserve(AxTable* t, uint64_t n) {
 
 uint64_t axiom_table_insert(uint64_t id, uint64_t width, const uint64_t* row) {
     AxTable* t = acquire(id, width);
-    if (t->len == t->capacity) reserve(t, t->capacity ? t->capacity * 2 : 1024);
+    if (t->len == t->capacity) {
+        uint64_t next_cap = 1024;
+        if (t->capacity != 0 && __builtin_add_overflow(t->capacity, t->capacity, &next_cap)) {
+            fail(5);
+        }
+        reserve(t, next_cap);
+    }
     uint64_t key = t->len++;
     for (size_t c = 0; c < width; c++) t->columns[c][key] = row[c];
     pthread_mutex_unlock(&tables_lock);
@@ -113,19 +123,24 @@ void axiom_table_reserve(uint64_t id, uint64_t width, uint64_t n) {
 void axiom_table_fill_seq(uint64_t id, uint64_t width, uint64_t n, uint64_t start,
                           const uint64_t* kinds) {
     AxTable* t = acquire(id, width);
-    reserve(t, n);
+    if (n == 0) {
+        pthread_mutex_unlock(&tables_lock);
+        return;
+    }
+    uint64_t old_len = t->len;
+    uint64_t new_len;
+    if (__builtin_add_overflow(old_len, n, &new_len)) fail(5);
+    reserve(t, new_len);
     for (size_t c = 0; c < width; c++) {
         uint64_t* data = t->columns[c];
-        // LLVM overwrites only integer columns. Initialize other columns only
-        // for newly exposed rows, so no read sees uninitialized bits.
         if (kinds[c] == 0) {
-            for (size_t i = 0; i < n; i++) data[i] = start + i;
+            for (uint64_t i = 0; i < n; i++) data[old_len + i] = start + i;
         } else {
-            uint64_t value = kinds[c] == 1 ? (uintptr_t)"" : 0;
-            for (size_t i = t->len; i < n; i++) data[i] = value;
+            uint64_t value = kinds[c] == 1 ? (uint64_t)(uintptr_t)"" : 0ULL;
+            for (uint64_t i = 0; i < n; i++) data[old_len + i] = value;
         }
     }
-    t->len = n;
+    t->len = new_len;
     pthread_mutex_unlock(&tables_lock);
 }
 

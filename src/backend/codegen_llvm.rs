@@ -141,7 +141,8 @@ pub fn emit_llvm_ir_with_debug(
     body_ir.push('\n');
 
     // 2. Emit TRUE SoA (Structure-of-Arrays) Columnar Globals + Insert Helpers for every `table`!
-    for t in cg.tables.values() {
+    let table_defs: Vec<_> = cg.tables.values().copied().collect();
+    for t in table_defs {
         body_ir.push_str(&cg.emit_soa_table(t));
     }
 
@@ -221,6 +222,8 @@ pub fn emit_llvm_ir_with_debug(
     header.push_str("declare void @free(ptr)\n");
     header.push_str("declare i64 @axiom_timer_us()\n");
     header.push_str("declare ptr @axiom_realloc_aligned(ptr, i64, i64)\n");
+    header.push_str("declare ptr @axiom_table_realloc_col(ptr, i64, i64)\n");
+    header.push_str("declare void @axiom_table_fill_const(ptr, i64, i64)\n");
     header.push_str("declare void @axiom_parallel_fill_seq(ptr, i64, i64)\n");
     header.push_str("declare i64 @axiom_parallel_sum_u64(ptr, i64)\n");
     header.push_str("declare void @axiom_parallel_for(i64, i64, ptr, ptr)\n");
@@ -1061,7 +1064,7 @@ impl LlvmCodegen<'_> {
         }
     }
 
-    fn emit_soa_table(&self, t: &TableDef) -> String {
+    fn emit_soa_table(&mut self, t: &TableDef) -> String {
         let mut out = format!("; === True SoA Columnar Table `{}` ===\n", t.name);
         out.push_str(&format!("@tbl_{}_len = internal global i64 0\n", t.name));
         out.push_str(&format!("@tbl_{}_cap = internal global i64 0\n", t.name));
@@ -1078,16 +1081,20 @@ impl LlvmCodegen<'_> {
              entry:\n\
                %cap = load i64, ptr @tbl_{t}_cap\n\
                %enough = icmp uge i64 %cap, %req\n\
-               br i1 %enough, label %done, label %grow\n\n\
-             grow:\n\
-               %old_bytes = mul i64 %cap, 8\n\
-               %new_bytes = mul i64 %req, 8\n",
+               br i1 %enough, label %done, label %check\n\n\
+             check:\n\
+               %too_big = icmp ugt i64 %req, 1152921504606846975\n\
+               br i1 %too_big, label %oom, label %grow\n\n\
+             oom:\n\
+               call void @axiom_fault(i32 5)\n\
+               unreachable\n\n\
+             grow:\n",
             t = t.name
         ));
         for col in &t.fields {
             out.push_str(&format!(
                 "  %old_{c} = load ptr, ptr @tbl_{t}_col_{c}\n\
-                   %new_{c} = call ptr @axiom_realloc_aligned(ptr %old_{c}, i64 %old_bytes, i64 %new_bytes)\n\
+                   %new_{c} = call ptr @axiom_table_realloc_col(ptr %old_{c}, i64 %cap, i64 %req)\n\
                    store ptr %new_{c}, ptr @tbl_{t}_col_{c}\n",
                 t = t.name,
                 c = col.name
@@ -1102,25 +1109,60 @@ impl LlvmCodegen<'_> {
             t = t.name
         ));
 
-        // Parallel bulk fill helper across Apple Silicon cores
+        // Append `n` rows: integer columns get `start..start+n`, other columns get their zero default.
+        let empty_str = t
+            .fields
+            .iter()
+            .any(|col| col.ty == TypeExpr::Str)
+            .then(|| self.intern_str(""));
         out.push_str(&format!(
             "define internal void @__axiom_tbl_{t}_fill_seq(i64 %n, i64 %start) {{\n\
              entry:\n\
-               call void @__axiom_tbl_{t}_reserve(i64 %n)\n",
+               %is_z = icmp eq i64 %n, 0\n\
+               br i1 %is_z, label %done, label %run\n\n\
+             run:\n\
+               %old_len = load i64, ptr @tbl_{t}_len\n\
+               %sum = call {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64 %old_len, i64 %n)\n\
+               %new_len = extractvalue {{ i64, i1 }} %sum, 0\n\
+               %ov = extractvalue {{ i64, i1 }} %sum, 1\n\
+               br i1 %ov, label %oom, label %fill\n\n\
+             oom:\n\
+               call void @axiom_fault(i32 5)\n\
+               unreachable\n\n\
+             fill:\n\
+               call void @__axiom_tbl_{t}_reserve(i64 %new_len)\n",
             t = t.name
         ));
         for col in &t.fields {
+            out.push_str(&format!(
+                "  %col_{c} = load ptr, ptr @tbl_{t}_col_{c}\n\
+                   %dst_{c} = getelementptr inbounds i64, ptr %col_{c}, i64 %old_len\n",
+                t = t.name,
+                c = col.name
+            ));
             if self.llvm_ty(&col.ty) == "i64" {
                 out.push_str(&format!(
-                    "  %col_{c} = load ptr, ptr @tbl_{t}_col_{c}\n\
-                       call void @axiom_parallel_fill_seq(ptr %col_{c}, i64 %n, i64 %start)\n",
-                    t = t.name,
+                    "  call void @axiom_parallel_fill_seq(ptr %dst_{c}, i64 %n, i64 %start)\n",
+                    c = col.name
+                ));
+            } else if col.ty == TypeExpr::Str {
+                let empty = empty_str.as_deref().unwrap();
+                out.push_str(&format!(
+                    "  %empty_{c} = ptrtoint ptr {empty} to i64\n\
+                       call void @axiom_table_fill_const(ptr %dst_{c}, i64 %n, i64 %empty_{c})\n",
+                    c = col.name
+                ));
+            } else {
+                out.push_str(&format!(
+                    "  call void @axiom_table_fill_const(ptr %dst_{c}, i64 %n, i64 0)\n",
                     c = col.name
                 ));
             }
         }
         out.push_str(&format!(
-            "  store i64 %n, ptr @tbl_{t}_len\n\
+            "  store i64 %new_len, ptr @tbl_{t}_len\n\
+               br label %done\n\n\
+             done:\n\
                ret void\n\
              }}\n\n",
             t = t.name
@@ -1143,7 +1185,13 @@ impl LlvmCodegen<'_> {
         out.push_str("  %need_grow = icmp eq i64 %len, %cap\n");
         out.push_str("  br i1 %need_grow, label %grow, label %write\n\ngrow:\n");
         out.push_str("  %is_zero = icmp eq i64 %cap, 0\n");
-        out.push_str("  %doubled = mul i64 %cap, 2\n");
+        out.push_str(
+            "  %dbl = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %cap, i64 %cap)\n",
+        );
+        out.push_str("  %doubled = extractvalue { i64, i1 } %dbl, 0\n");
+        out.push_str("  %dbl_ov = extractvalue { i64, i1 } %dbl, 1\n");
+        out.push_str("  br i1 %dbl_ov, label %grow_oom, label %grow_ok\n\ngrow_oom:\n");
+        out.push_str("  call void @axiom_fault(i32 5)\n  unreachable\n\ngrow_ok:\n");
         out.push_str("  %new_cap = select i1 %is_zero, i64 1024, i64 %doubled\n");
         out.push_str(&format!(
             "  call void @__axiom_tbl_{}_reserve(i64 %new_cap)\n  br label %write\n\nwrite:\n",

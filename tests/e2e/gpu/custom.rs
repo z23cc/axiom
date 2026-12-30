@@ -212,7 +212,7 @@ fn main() -> u64 uses { D, Gpu, Console } {
     ] {
         maps.push((name, "completed", 0));
         let f = &name[1..];
-        src.push_str(&format!("D.fill_seq(100000, 1); D.gpu_apply(a, {f}{extra}); Console.print(\"{f}\", D.sum(a));\n"));
+        src.push_str(&format!("D.clear(); D.fill_seq(100000, 1); D.gpu_apply(a, {f}{extra}); Console.print(\"{f}\", D.sum(a));\n"));
     }
     src.push_str("0 }");
     let bin = build("safe", &src);
@@ -303,15 +303,19 @@ fn main() -> u64 uses { D, Gpu, Io, Console } {
     Console.print("LOCAL", D.sum(a));
     D.gpu_apply(a, extra, 1.5);
     Console.print("EXTRA", D.sum(a));
+    D.clear();
     D.fill_seq(n, 5);
     D.gpu_apply(a, param);
     Console.print("PARAM", D.sum(a));
+    D.clear();
     D.fill_seq(n, 5);
     D.gpu_apply(a, scale);
     Console.print("SCALE", D.sum(a));
+    D.clear();
     D.fill_seq(n, 5);
     D.gpu_apply(a, constant);
     Console.print("CONSTANT", D.sum(a));
+    D.clear();
     D.fill_seq(n, 5);
     D.gpu_apply(a, saturate);
     D.gpu_apply(b, saturate);
