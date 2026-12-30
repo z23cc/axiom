@@ -92,7 +92,26 @@ pub(crate) fn with_concrete_types(m: &Module) -> Cow<'_, Module> {
         crate::opt::generic_types::monomorphize_generic_types(concrete.to_mut());
     }
     rename_hiding_type_params(&mut concrete);
+    let methods = methods_as_functions(&concrete);
+    if !methods.is_empty() {
+        concrete.to_mut().items.extend(methods);
+    }
     concrete
+}
+
+/// A method is proven like a function with the name `Type.method`, which no function can have.
+fn methods_as_functions(m: &Module) -> Vec<Item> {
+    let mut functions = Vec::new();
+    for item in &m.items {
+        let Item::Impl(i) = item else { continue };
+        for f in &i.methods {
+            if i.type_params.is_empty() && f.type_params.is_empty() {
+                let name = format!("{}.{}", i.target_ty, f.name);
+                functions.push(Item::Fn(FnDef { name, ..f.clone() }));
+            }
+        }
+    }
+    functions
 }
 
 /// In `fn f<T>` the name `T` is the parameter, also where the module declares a type `T`. Gives

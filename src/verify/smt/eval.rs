@@ -1076,8 +1076,20 @@ impl<'a> SmtBuilder<'a> {
             return self.eval_extern_call(f, args, state, initial);
         }
         let callee_fn = self.called_fn(callee, state)?;
-        let eval_args = self.eval_args(args, state, initial)?;
-        let eval_args = self.conform_args(&callee_fn.params, eval_args);
+        let values = self.eval_args(args, state, initial)?;
+        self.call_fn(&callee_fn, args, values, state)
+    }
+
+    /// `values` are the values of `args`.
+    fn call_fn(
+        &mut self,
+        callee_fn: &FnDef,
+        args: &[CallArg],
+        values: Vec<SymVal>,
+        state: &mut SymState,
+    ) -> Option<SymVal> {
+        let callee = callee_fn.name.as_str();
+        let eval_args = self.conform_args(&callee_fn.params, values);
 
         // A contract says what is true after a run, and a measure never runs.
         if self.mode == Mode::Ghost
@@ -1341,17 +1353,59 @@ impl<'a> SmtBuilder<'a> {
             if p.mode != ParamMode::Mut {
                 continue;
             }
-            let Expr::Var(name, _) = &arg.expr else {
+            let Some((root, path)) = place_path(&arg.expr) else {
                 self.unsupported_reason = Some(format!(
-                    "`mut {}` is not a variable",
+                    "`mut {}` is not a variable or a field of one",
                     fmt::format_expr(&arg.expr)
                 ));
                 return None;
             };
+            let ty = current_place(state, &arg.expr)?.ty();
             let v = done.vars.remove(&p.name)?;
-            self.set_var(name, v, state)?;
+            let v = self.conform(v, &ty);
+            self.store(root, &path, v, state)?;
         }
         Some(())
+    }
+
+    /// Follows the body of `Type.method`, if a proof can follow it to its end. `owner` is the
+    /// type if there is no `receiver`. `None` changes nothing.
+    fn eval_method_body(
+        &mut self,
+        owner: &str,
+        receiver: Option<(&Expr, &SymVal)>,
+        method: &str,
+        args: &[CallArg],
+        values: &[SymVal],
+        state: &mut SymState,
+    ) -> Option<SymVal> {
+        let owner = match receiver.map(|(_, value)| value.ty()) {
+            Some(TypeExpr::Named(owner) | TypeExpr::Typestate(owner, _)) => owner,
+            Some(_) => return None,
+            None => owner.to_string(),
+        };
+        let f = self.fns.get(&format!("{owner}.{method}"))?;
+        let (mut args, mut values) = (args.to_vec(), values.to_vec());
+        if let Some((place, value)) = receiver {
+            if current_place(state, place).is_some_and(|now| now != value) {
+                return None;
+            }
+            args.insert(0, CallArg::read(place.clone()));
+            values.insert(0, value.clone());
+        }
+        if values.len() != f.params.len() {
+            return None;
+        }
+        let mut next = state.clone();
+        let (known, earlier) = (self.obligations.len(), self.unsupported_reason.clone());
+        let result = self.call_fn(f, &args, values, &mut next);
+        if result.is_some() {
+            *state = next;
+        } else {
+            self.obligations.truncate(known);
+            self.unsupported_reason = earlier;
+        }
+        result
     }
 
     // A missing translation must invalidate the whole proof, even if other
@@ -1714,6 +1768,13 @@ impl<'a> SmtBuilder<'a> {
                         return Some(v);
                     }
                 }
+                let place = Expr::Var(receiver.clone(), expr.span());
+                let known = recv_val.as_ref().map(|value| (&place, value));
+                if let Some(v) =
+                    self.eval_method_body(receiver, known, method, args, &values, state)
+                {
+                    return Some(v);
+                }
                 let effects = self.call_method(receiver, recv_val, method, args, values, state)?;
                 self.untracked(|this| this.havoc(&effects, method, state))?;
                 self.fresh_val_of(method, expr, state)
@@ -1762,10 +1823,20 @@ impl<'a> SmtBuilder<'a> {
                 if let Some(v) = text_method(method, &[&recv_val], state) {
                     return Some(v);
                 }
+                let known = Some((receiver.as_ref(), &recv_val));
+                if let Some(v) = self.eval_method_body("", known, method, args, &values, state) {
+                    return Some(v);
+                }
                 let root = root_var(receiver).unwrap_or("");
                 let effects =
                     self.call_method(root, Some(recv_val), method, args, values, state)?;
                 self.untracked(|this| this.havoc(&effects, method, state))?;
+                if let (true, Some((root, path))) =
+                    (effects.vars.contains(root), place_path(receiver))
+                {
+                    let changed = current_place(state, receiver)?.clone();
+                    self.store(root, &path, changed, state)?;
+                }
                 self.fresh_val_of(method, expr, state)
             }
             Expr::VecLit { elems, .. } => {

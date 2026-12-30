@@ -31,7 +31,10 @@ pub(super) fn supports(f: &FnDef) -> bool {
         has_float: f.ret_ty == TypeExpr::F64 || f.params.iter().any(|p| p.ty == TypeExpr::F64),
     };
     fragment.block(&f.body)
-        && f.requires.iter().chain(&f.ensures).all(|e| fragment.expr(e))
+        && f.requires
+            .iter()
+            .chain(&f.ensures)
+            .all(|e| fragment.expr(e))
         && fragment.has_float
 }
 
