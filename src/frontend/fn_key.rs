@@ -47,11 +47,12 @@ pub(crate) fn codegen_keys(m: &Module, is_pure: impl Fn(&str) -> bool) -> Vec<Fn
 pub(crate) fn proof_keys(m: &Module) -> Vec<FnKey<'_>> {
     fn_keys(m, |f, h| {
         if f.requires.is_empty() && f.ensures.is_empty() {
-            // The summary is rank + full function. The rank is numeric, so
-            // the body digest can also reuse all the names collected here.
+            // Rust can hash a rank slice via write(bytes). It may name a symbol
+            // (e.g. an inherent impl's empty trait name) absent from the body.
+            let reuse = h.mentions.len() == h.symbols.ambient.len();
             let start = h.bytes.len();
             f.hash(h);
-            Some(sha256_bytes(&h.bytes[start..]))
+            reuse.then(|| sha256_bytes(&h.bytes[start..]))
         } else {
             hash_without_body(f, h);
             None
@@ -94,6 +95,22 @@ fn hash_without_body(f: &FnDef, h: &mut KeyHasher) {
         .hash(h);
     (type_params, type_bounds, params, ret_ty, uses, fails).hash(h);
     (requires, ensures_bind, ensures, decreases).hash(h);
+}
+
+#[test]
+fn proof_body_dependencies_exclude_mentions_from_the_rank() {
+    let m = crate::parser::parse_module(
+        "module demo
+         struct X { x: u64 }
+         impl X { fn get(self) -> u64 { self.x } }
+         fn main() -> u64 { 42 }",
+    )
+    .unwrap();
+    let separate = fn_keys(&m, |f, h| {
+        f.hash(h);
+        None
+    });
+    assert_eq!(proof_keys(&m)[0].key, separate[0].key);
 }
 
 struct Summary {
