@@ -194,23 +194,15 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
         }
         "audit-diff" => {
             if args.len() < 4 {
-                eprintln!("usage: axiom audit-diff <old.ax> <new.ax> [--mem] [--perf] [--strength] [--json]");
+                eprintln!("usage: axiom audit-diff <old.ax|dir> <new.ax|dir> [--mem] [--perf] [--strength] [--json]");
                 process::exit(1);
             }
-            let old_src = fs::read_to_string(&args[2]).unwrap_or_else(|e| {
-                eprintln!("error reading '{}': {}", args[2], e);
-                process::exit(1);
-            });
-            let new_src = fs::read_to_string(&args[3]).unwrap_or_else(|e| {
-                eprintln!("error reading '{}': {}", args[3], e);
-                process::exit(1);
-            });
             let check_mem = args.iter().any(|a| a == "--mem");
             let check_perf = args.iter().any(|a| a == "--perf");
             let check_strength = args.iter().any(|a| a == "--strength");
-            match acp::audit_diff_with_strength(
-                &old_src,
-                &new_src,
+            match acp::audit_diff_paths(
+                Path::new(&args[2]),
+                Path::new(&args[3]),
                 check_mem,
                 check_perf,
                 check_strength,

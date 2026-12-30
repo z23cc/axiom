@@ -2,13 +2,13 @@
 
 use super::*;
 
-pub(super) enum Node<'a> {
+pub(crate) enum Node<'a> {
     Stmt(&'a Stmt),
     Expr(&'a Expr),
 }
 
 /// Calls `visit` with every statement and expression in `block`.
-pub(super) fn walk_block<'a>(block: &'a Block, visit: &mut dyn FnMut(Node<'a>)) {
+pub(crate) fn walk_block<'a>(block: &'a Block, visit: &mut dyn FnMut(Node<'a>)) {
     for stmt in &block.stmts {
         visit(Node::Stmt(stmt));
         match stmt {

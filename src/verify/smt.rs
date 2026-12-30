@@ -2,7 +2,7 @@ mod bv;
 mod containers;
 mod eval;
 mod fp;
-mod index;
+pub(crate) mod index;
 mod octagon;
 pub(crate) mod proof;
 mod stmt;

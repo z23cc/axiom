@@ -18,6 +18,13 @@ use std::path::PathBuf;
 
 type Files = BTreeMap<String, (PathBuf, String, Module)>;
 
+/// Whether no other module may use the item `name` of `m`: a `priv` one, and once something is
+/// `pub`, each that is not.
+pub(crate) fn is_private(m: &Module, name: &str) -> bool {
+    m.private_symbols.contains(name)
+        || (!m.public_symbols.is_empty() && !m.public_symbols.contains(name))
+}
+
 pub fn merge_namespaced_modules(entry: &str, files: &Files) -> Module {
     merge_namespaced_modules_with_aliases(entry, files, &BTreeMap::new())
 }
@@ -346,12 +353,6 @@ impl<'a> Program<'a> {
             .is_some_and(|definitions| definitions.contains_key(name))
     }
 
-    fn is_private(&self, module: &str, name: &str) -> bool {
-        let module = &self.files[module].2;
-        module.private_symbols.contains(name)
-            || (!module.public_symbols.is_empty() && !module.public_symbols.contains(name))
-    }
-
     /// The name of an item in the joined module.
     fn text(&self, module: &str, name: &str) -> String {
         self.texts[&(module, name)].clone()
@@ -479,7 +480,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
         }
         let imports = self.imports.iter().copied();
         imports
-            .filter(|m| self.program.has(m, name) && !self.program.is_private(m, name))
+            .filter(|m| self.program.has(m, name) && !is_private(&self.program.files[*m].2, name))
             .collect()
     }
 
@@ -495,7 +496,7 @@ impl<'p, 'a> Resolver<'p, 'a> {
                 self.report(module, name, NameProblem::Missing);
                 return None;
             }
-            if module != self.module && program.is_private(module, name) {
+            if module != self.module && is_private(&program.files[module].2, name) {
                 self.report(module, name, NameProblem::Private);
             }
             return Some((module, name.to_string()));

@@ -62,7 +62,7 @@ Verify & Proof
   axiom verify-bin   <binary> (--trusted-key public.bin | --integrity-only)
                      [--json]
   axiom audit        <file.ax|dir> [--json]
-  axiom audit-diff   <old.ax> <new.ax> [--mem] [--perf] [--strength] [--json]
+  axiom audit-diff   <old.ax|dir> <new.ax|dir> [--mem] [--perf] [--strength] [--json]
       --strength fails on contract warnings in the new module.
   axiom diff-verify  <old.ax> <new.ax> [--json]
   axiom fuzz         <file.ax> [--fn <name>] [--iters 100000] [--json]
