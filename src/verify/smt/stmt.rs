@@ -996,9 +996,17 @@ pub(super) fn known_vec_len(len: &str, state: &SymState, symbols: &Symbols) -> O
             }
             upper = Some(upper.map_or(max, |old| old.min(max)));
         }
-        if let Some(max) = upper.filter(|&n| n <= 16) {
-            return Some(VecLen { max, exact: false });
+        // A pop can bring a larger input back under the expansion limit.
+        // Apply that limit only to the final length at the sum site.
+        let derived = from_update(len, state, symbols, next);
+        match (derived, upper) {
+            (Some(old), Some(max)) if old.max <= max => Some(old),
+            (_, Some(max)) => Some(VecLen { max, exact: false }),
+            (old, None) => old,
         }
+    }
+
+    fn from_update(len: &str, state: &SymState, symbols: &Symbols, next: u8) -> Option<VecLen> {
         let previous = |term| resolve(term, state, symbols, next);
         if let Some(&idx) = symbols.by_name.get(len) {
             return previous(symbols.list[idx].term.as_deref()?);
