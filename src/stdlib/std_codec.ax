@@ -1,0 +1,215 @@
+pure module std_codec
+
+pub struct Codec {
+    priv _unused: u64,
+}
+
+impl Codec {
+    pub fn varint_encode(value: u64) -> Bytes {
+        let mut out = Bytes.with_capacity(10);
+        let mut x: u64 = value;
+        while x >= 128 {
+            out.push((x & 127) | 128);
+            x = x >> 7;
+        }
+        out.push(x);
+        out
+    }
+
+    pub fn varint_decode(input: Bytes) -> Result<u64, BytesError> {
+        let n = input.len();
+        let mut value: u64 = 0;
+        let mut i: u64 = 0;
+        while i < n {
+            let b = input.get(i);
+            // The tenth group has just one payload bit left and cannot continue.
+            if (i == 9 && b > 1) || (i > 0 && b == 0) {
+                return Result<u64, BytesError>.Err { error: BytesError { offset: i } };
+            }
+            value = value | ((b & 127) << (7 * i));
+            i = i + 1;
+            if b < 128 {
+                if i != n {
+                    return Result<u64, BytesError>.Err { error: BytesError { offset: i } };
+                }
+                return Result<u64, BytesError>.Ok { value: value };
+            }
+        }
+        Result<u64, BytesError>.Err { error: BytesError { offset: n } }
+    }
+
+    pub fn zigzag_encode(value: i64) -> u64 {
+        // Axiom has no signed-to-unsigned cast. A Vec word preserves all 64 bits.
+        let mut word = Vec.with_capacity(1);
+        word.push((value << 1) ^ (value >> 63));
+        word.get(0)
+    }
+
+    pub fn zigzag_decode(value: u64) -> i64 {
+        (value >> 1) ^ (0 -% (value & 1))
+    }
+
+    pub fn url_encode(input: Bytes) -> Bytes {
+        let mut out = Bytes.with_capacity(input.len());
+        let mut i: u64 = 0;
+        while i < input.len() {
+            let b = input.get(i);
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126 {
+                out.push(b);
+            } else {
+                out.push(37);
+                out.push(Str.byte_at("0123456789ABCDEF", b >> 4));
+                out.push(Str.byte_at("0123456789ABCDEF", b & 15));
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    pub fn url_decode(input: Bytes) -> Result<Bytes, BytesError> {
+        let n = input.len();
+        let mut out = Bytes.with_capacity(n);
+        let mut i: u64 = 0;
+        while i < n {
+            let b = input.get(i);
+            if b == 37 {
+                if n - i < 3 {
+                    return Result<Bytes, BytesError>.Err { error: BytesError { offset: n } };
+                }
+                let hi = __codec_hex(input.get(i + 1));
+                let lo = __codec_hex(input.get(i + 2));
+                if hi == 16 || lo == 16 {
+                    let pos = if hi == 16 { i + 1 } else { i + 2 };
+                    return Result<Bytes, BytesError>.Err { error: BytesError { offset: pos } };
+                }
+                out.push((hi << 4) | lo);
+                i = i + 2;
+            } else {
+                out.push(b);
+            }
+            i = i + 1;
+        }
+        Result<Bytes, BytesError>.Ok { value: out }
+    }
+
+    pub fn csv_encode_field(input: Bytes) -> Bytes {
+        let mut quote = false;
+        let mut i: u64 = 0;
+        while i < input.len() {
+            let b = input.get(i);
+            if b == 34 || b == 44 || b == 10 || b == 13 {
+                quote = true;
+                break;
+            }
+            i = i + 1;
+        }
+        let mut out = Bytes.with_capacity(input.len());
+        if quote { out.push(34); }
+        i = 0;
+        while i < input.len() {
+            let b = input.get(i);
+            if b == 34 { out.push(34); }
+            out.push(b);
+            i = i + 1;
+        }
+        if quote { out.push(34); }
+        out
+    }
+
+    pub fn csv_decode(input: Bytes) -> Result<Csv, BytesError> {
+        let n = input.len();
+        let mut data = Bytes.with_capacity(n);
+        let mut fields = Vec.new();
+        let mut rows = Vec.new();
+        fields.push(0);
+        rows.push(0);
+        let mut i: u64 = 0;
+        while i < n {
+            let mut quoted = false;
+            if input.get(i) == 34 {
+                quoted = true;
+                i = i + 1;
+            }
+            while i < n {
+                let b = input.get(i);
+                if quoted {
+                    if b == 34 {
+                        i = i + 1;
+                        if i == n || input.get(i) != 34 {
+                            quoted = false;
+                            break;
+                        }
+                    }
+                } else {
+                    if b == 44 || b == 10 || b == 13 { break; }
+                    if b == 34 {
+                        return Result<Csv, BytesError>.Err { error: BytesError { offset: i } };
+                    }
+                }
+                data.push(b);
+                i = i + 1;
+            }
+            if quoted {
+                return Result<Csv, BytesError>.Err { error: BytesError { offset: n } };
+            }
+            fields.push(data.len());
+            if i == n {
+                rows.push(fields.len() - 1);
+                break;
+            }
+            let sep = input.get(i);
+            if sep == 44 {
+                i = i + 1;
+                if i == n {
+                    fields.push(data.len());
+                    rows.push(fields.len() - 1);
+                }
+            } else {
+                if sep == 13 {
+                    if i + 1 == n || input.get(i + 1) != 10 {
+                        return Result<Csv, BytesError>.Err { error: BytesError { offset: i } };
+                    }
+                    i = i + 1;
+                } else {
+                    if sep != 10 {
+                        return Result<Csv, BytesError>.Err { error: BytesError { offset: i } };
+                    }
+                }
+                rows.push(fields.len() - 1);
+                i = i + 1;
+            }
+        }
+        Result<Csv, BytesError>.Ok { value: Csv { data: data, fields: fields, row_offsets: rows } }
+    }
+}
+
+// Each index includes a final sentinel so empty fields need no special storage.
+pub struct Csv {
+    priv data: Bytes,
+    priv fields: Vec,
+    priv row_offsets: Vec,
+}
+
+impl Csv {
+    pub fn rows(self) -> u64 {
+        self.row_offsets.len() - 1
+    }
+
+    pub fn cols(self, row: u64) -> u64 {
+        if row >= self.rows() { return 0; }
+        self.row_offsets.get(row + 1) - self.row_offsets.get(row)
+    }
+
+    pub fn field(self, row: u64, col: u64) -> Option<Bytes> {
+        if col >= self.cols(row) { return Option<Bytes>.None; }
+        let i = self.row_offsets.get(row) + col;
+        Option<Bytes>.Some { value: self.data.slice(self.fields.get(i), self.fields.get(i + 1)) }
+    }
+}
+
+fn __codec_hex(b: u64) -> u64 {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    16
+}

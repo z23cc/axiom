@@ -1,0 +1,279 @@
+pure module std_math
+
+pub fn min(a: i64, b: i64) -> i64
+    ensures |r| { r <= a && r <= b && (r == a || r == b) }
+{
+    if a <= b { a } else { b }
+}
+
+pub fn max(a: i64, b: i64) -> i64
+    ensures |r| { r >= a && r >= b && (r == a || r == b) }
+{
+    if a >= b { a } else { b }
+}
+
+pub fn clamp(x: i64, lo: i64, hi: i64) -> Option<i64>
+    ensures |r| {
+        match r {
+            Option<i64>.Some(s) => lo <= hi && s.value == min(max(x, lo), hi),
+            Option<i64>.None => lo > hi,
+        }
+    }
+{
+    if lo > hi {
+        return Option<i64>.None {};
+    }
+    Option<i64>.Some { value: min(max(x, lo), hi) }
+}
+
+pub fn abs(x: i64) -> Option<i64>
+    ensures |r| {
+        match r {
+            Option<i64>.Some(s) => if x < 0 { s.value == -x } else { s.value == x },
+            Option<i64>.None => x == -9223372036854775808,
+        }
+    }
+{
+    if x == -9223372036854775808 {
+        return Option<i64>.None {};
+    }
+    Option<i64>.Some { value: if x < 0 { -x } else { x } }
+}
+
+pub fn gcd(a: i64, b: i64) -> Option<i64>
+    ensures |r| {
+        match r {
+            Option<i64>.Some(s) => if s.value == 0 { a == 0 && b == 0 } else {
+                s.value > 0 && a % s.value == 0 && b % s.value == 0
+            },
+            Option<i64>.None => (a == -9223372036854775808 && (b == 0 || b == a))
+                || (b == -9223372036854775808 && a == 0),
+        }
+    }
+{
+    if a == 0 && b == 0 {
+        return Option<i64>.Some { value: 0 };
+    }
+    if (a == -9223372036854775808 && (b == 0 || b == a))
+        || (b == -9223372036854775808 && a == 0) {
+        return Option<i64>.None {};
+    }
+    // Start with a representable nonzero magnitude. Each candidate is a
+    // multiple of the gcd. The nearer remainder at least halves it.
+    let seed: i64 = if a == 0 || a == -9223372036854775808 { b } else { a };
+    let mut d: i64 = if seed < 0 { -seed } else { seed };
+    while a % d != 0 || b % d != 0
+        invariant { d > 0 }
+    {
+        let rem: i64 = if a % d != 0 { a % d } else { b % d };
+        let mag: i64 = if rem < 0 { -rem } else { rem };
+        d = min(mag, d - mag);
+    }
+    Option<i64>.Some { value: d }
+}
+
+pub fn isqrt(n: i64) -> Option<i64>
+    ensures |r| {
+        match r {
+            Option<i64>.Some(s) => if n < 0 { false } else {
+                if s.value == 0 { n == 0 } else {
+                    s.value > 0 && s.value <= n / s.value && s.value + 1 > n / (s.value + 1)
+                }
+            },
+            Option<i64>.None => n < 0,
+        }
+    }
+{
+    if n < 0 {
+        return Option<i64>.None {};
+    }
+    let mut lo: i64 = 0;
+    let mut hi: i64 = 3037000500;
+    while lo + 1 < hi
+        invariant {
+            lo >= 0, lo < hi, hi <= 3037000500,
+            if lo == 0 { true } else { lo <= n / lo },
+            hi > n / hi,
+        }
+    {
+        let mid: i64 = (lo + hi) / 2;
+        if mid <= n / mid {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Option<i64>.Some { value: lo }
+}
+
+fn math_add_mod(a: i64, b: i64, m: i64) -> i64
+    requires { a >= 0, a < m, b >= 0, b < m }
+    ensures |r| { r >= 0, r < m, if a >= m - b { r == a - (m - b) } else { r == a + b } }
+{
+    if a >= m - b { a - (m - b) } else { a + b }
+}
+
+// Add reduced residues instead of forming a potentially 126-bit product.
+fn math_mul_mod(a: i64, b: i64, m: i64) -> i64
+    requires { a >= 0, a < m, b >= 0, b < m }
+    ensures |r| { r >= 0, r < m }
+{
+    if a == 1 { return b; }
+    if b == 1 { return a; }
+    let mut x: i64 = a;
+    let mut y: i64 = b;
+    let mut acc: i64 = 0;
+    while y > 0
+        invariant { x >= 0, x < m, acc >= 0, acc < m, y >= 0 }
+    {
+        if y % 2 == 1 {
+            acc = math_add_mod(acc, x, m);
+        }
+        x = math_add_mod(x, x, m);
+        y = y / 2;
+    }
+    acc
+}
+
+pub fn pow_mod(base: i64, exp: i64, m: i64) -> Option<i64>
+    ensures |r| {
+        match r {
+            Option<i64>.Some(s) => exp >= 0 && s.value >= 0 && s.value < m
+                && (if exp == 0 { s.value == 1 % m } else { true }),
+            Option<i64>.None => exp < 0 || m <= 0,
+        }
+    }
+{
+    if exp < 0 || m <= 0 {
+        return Option<i64>.None {};
+    }
+    let rem: i64 = base % m;
+    let mut x: i64 = if rem < 0 { rem + m } else { rem };
+    let mut y: i64 = exp;
+    let mut acc: i64 = 1 % m;
+    while y > 0
+        invariant {
+            x >= 0, x < m, acc >= 0, acc < m, y >= 0, y <= exp,
+            if exp == 0 { acc == 1 % m } else { true },
+        }
+    {
+        if y % 2 == 1 {
+            acc = math_mul_mod(acc, x, m);
+        }
+        x = math_mul_mod(x, x, m);
+        y = y / 2;
+    }
+    Option<i64>.Some { value: acc }
+}
+
+fn math_add_overflows(a: i64, b: i64) -> bool
+    ensures |r| { r == (if b > 0 { a > 9223372036854775807 - b } else { a < -9223372036854775808 - b }) }
+{
+    if b > 0 { a > 9223372036854775807 - b } else { a < -9223372036854775808 - b }
+}
+
+pub fn checked_add(a: i64, b: i64) -> Option<i64>
+    ensures |r| {
+        match r {
+            Option<i64>.Some(s) => s.value == a + b,
+            Option<i64>.None => math_add_overflows(a, b),
+        }
+    }
+{
+    if math_add_overflows(a, b) {
+        return Option<i64>.None {};
+    }
+    Option<i64>.Some { value: a + b }
+}
+
+pub fn saturating_add(a: i64, b: i64) -> i64
+    ensures |r| {
+        if math_add_overflows(a, b) {
+            if b > 0 { r == 9223372036854775807 } else { r == -9223372036854775808 }
+        } else { r == a + b }
+    }
+{
+    if math_add_overflows(a, b) {
+        if b > 0 { 9223372036854775807 } else { -9223372036854775808 }
+    } else { a + b }
+}
+
+fn math_sub_overflows(a: i64, b: i64) -> bool
+    ensures |r| { r == (if b > 0 { a < -9223372036854775808 + b } else { a > 9223372036854775807 + b }) }
+{
+    if b > 0 { a < -9223372036854775808 + b } else { a > 9223372036854775807 + b }
+}
+
+pub fn checked_sub(a: i64, b: i64) -> Option<i64>
+    ensures |r| {
+        match r {
+            Option<i64>.Some(s) => s.value == a - b,
+            Option<i64>.None => math_sub_overflows(a, b),
+        }
+    }
+{
+    if math_sub_overflows(a, b) {
+        return Option<i64>.None {};
+    }
+    Option<i64>.Some { value: a - b }
+}
+
+pub fn saturating_sub(a: i64, b: i64) -> i64
+    ensures |r| {
+        if math_sub_overflows(a, b) {
+            if b < 0 { r == 9223372036854775807 } else { r == -9223372036854775808 }
+        } else { r == a - b }
+    }
+{
+    if math_sub_overflows(a, b) {
+        if b < 0 { 9223372036854775807 } else { -9223372036854775808 }
+    } else { a - b }
+}
+
+fn math_mul_overflows(a: i64, b: i64) -> bool
+    ensures |r| { r == (if b > 0 {
+            a > 9223372036854775807 / b || a < -9223372036854775808 / b
+        } else {
+            if b == 0 { false } else {
+                if a < 0 { a < 9223372036854775807 / b } else {
+                    if a == 0 { false } else { b < -9223372036854775808 / a }
+                }
+            }
+        }) }
+{
+    if b > 0 {
+        a > 9223372036854775807 / b || a < -9223372036854775808 / b
+    } else {
+        if b == 0 { false } else {
+            if a < 0 { a < 9223372036854775807 / b } else {
+                if a == 0 { false } else { b < -9223372036854775808 / a }
+            }
+        }
+    }
+}
+
+pub fn checked_mul(a: i64, b: i64) -> Option<i64>
+    ensures |r| {
+        match r {
+            Option<i64>.Some(s) => s.value == a * b,
+            Option<i64>.None => math_mul_overflows(a, b),
+        }
+    }
+{
+    if math_mul_overflows(a, b) {
+        return Option<i64>.None {};
+    }
+    Option<i64>.Some { value: a * b }
+}
+
+pub fn saturating_mul(a: i64, b: i64) -> i64
+    ensures |r| {
+        if math_mul_overflows(a, b) {
+            if (a < 0) == (b < 0) { r == 9223372036854775807 } else { r == -9223372036854775808 }
+        } else { r == a * b }
+    }
+{
+    if math_mul_overflows(a, b) {
+        if (a < 0) == (b < 0) { 9223372036854775807 } else { -9223372036854775808 }
+    } else { a * b }
+}

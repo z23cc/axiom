@@ -17,6 +17,9 @@ use std::{
 pub(crate) fn module_source(name: &str) -> Option<&'static str> {
     match name {
         "std_ffi" => Some(include_str!("std_ffi.ax")),
+        "std_math" => Some(include_str!("std_math.ax")),
+        "std_collections" => Some(include_str!("std_collections.ax")),
+        "std_codec" => Some(include_str!("std_codec.ax")),
         "std_bytes" => Some(include_str!("std_bytes.ax")),
         "std_json" => Some(include_str!("std_json.ax")),
         "std_http" => Some(include_str!("std_http.ax")),
@@ -31,7 +34,11 @@ pub(crate) fn module_source(name: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn stamp_stdlib_origin(m: &mut Module, mod_name: &str, trusted_externs: bool) {
-    let origin = Some(format!("<stdlib>/{}", mod_name));
+    let origin = format!("<stdlib>/{mod_name}");
+    if m.pure_modules.remove(&m.name) {
+        m.pure_modules.insert(origin.clone());
+    }
+    let origin = Some(origin);
     for item in &mut m.items {
         match item {
             Item::Struct(s) => s.origin_module = origin.clone(),

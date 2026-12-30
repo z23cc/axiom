@@ -372,6 +372,172 @@ impl Bytes {
         }
         Bytes { data: out }
     }
+
+    // RFC 3629. The first continuation byte also excludes overlong forms,
+    // UTF-16 surrogates and code points above U+10FFFF.
+    pub fn is_valid_utf8(self) -> bool {
+        let n: u64 = self.data.len();
+        let mut i: u64 = 0;
+        while i < n {
+            let lead: u64 = self.data.get(i);
+            i = i + 1;
+            if lead >= 0x80 {
+                if lead < 0xC2 || lead > 0xF4 { return false; }
+                let mut need: u64 = 1;
+                if lead >= 0xE0 { need = 2; }
+                if lead >= 0xF0 { need = 3; }
+                if n - i < need { return false; }
+                let second: u64 = self.data.get(i);
+                if lead == 0xE0 && second < 0xA0 { return false; }
+                if lead == 0xED && second >= 0xA0 { return false; }
+                if lead == 0xF0 && second < 0x90 { return false; }
+                if lead == 0xF4 && second >= 0x90 { return false; }
+                while need > 0 {
+                    if (self.data.get(i) & 0xC0) != 0x80 { return false; }
+                    i = i + 1;
+                    need = need - 1;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn crc32(self) -> u64 {
+        let mut crc: u64 = 0xFFFFFFFF;
+        let mut i: u64 = 0;
+        while i < self.data.len() {
+            crc = crc ^ self.data.get(i);
+            let mut bit: u64 = 0;
+            while bit < 8 {
+                if (crc & 1) == 1 {
+                    crc = (crc >> 1) ^ 0xEDB88320;
+                } else {
+                    crc = crc >> 1;
+                }
+                bit = bit + 1;
+            }
+            i = i + 1;
+        }
+        crc ^ 0xFFFFFFFF
+    }
+
+    pub fn sha256(self) -> Bytes {
+        let k: Vec<u64> = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+            0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+            0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+            0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+            0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+            0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+            0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+            0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+        ];
+        let mut w = Vec<u64>.with_capacity(64);
+        let mut j: u64 = 0;
+        while j < 64 {
+            w.push(0);
+            j = j + 1;
+        }
+        let mut h0: u64 = 0x6a09e667;
+        let mut h1: u64 = 0xbb67ae85;
+        let mut h2: u64 = 0x3c6ef372;
+        let mut h3: u64 = 0xa54ff53a;
+        let mut h4: u64 = 0x510e527f;
+        let mut h5: u64 = 0x9b05688c;
+        let mut h6: u64 = 0x1f83d9ab;
+        let mut h7: u64 = 0x5be0cd19;
+
+        // Synthesize padding as we read each block, without copying the input.
+        let n: u64 = self.data.len();
+        let total: u64 = ((n + 72) / 64) * 64;
+        let mut pos: u64 = 0;
+        while pos < total {
+            let mut t: u64 = 0;
+            while t < 16 {
+                let mut word: u64 = 0;
+                let mut count: u64 = 0;
+                while count < 4 {
+                    let mut octet: u64 = 0;
+                    if pos < n {
+                        octet = self.data.get(pos);
+                    } else if pos == n {
+                        octet = 0x80;
+                    } else if pos >= total - 8 {
+                        octet = ((n * 8) >> ((total - 1 - pos) * 8)) & 0xFF;
+                    }
+                    word = (word << 8) | octet;
+                    pos = pos + 1;
+                    count = count + 1;
+                }
+                w.set(t, word);
+                t = t + 1;
+            }
+            while t < 64 {
+                let x: u64 = w.get(t - 15);
+                let y: u64 = w.get(t - 2);
+                let s0: u64 = __bytes_rotr(x, 7) ^ __bytes_rotr(x, 18) ^ (x >> 3);
+                let s1: u64 = __bytes_rotr(y, 17) ^ __bytes_rotr(y, 19) ^ (y >> 10);
+                w.set(t, (w.get(t - 16) + s0 + w.get(t - 7) + s1) & 0xFFFFFFFF);
+                t = t + 1;
+            }
+
+            let mut a: u64 = h0;
+            let mut b: u64 = h1;
+            let mut c: u64 = h2;
+            let mut d: u64 = h3;
+            let mut e: u64 = h4;
+            let mut f: u64 = h5;
+            let mut g: u64 = h6;
+            let mut h: u64 = h7;
+            t = 0;
+            while t < 64 {
+                let upper: u64 = __bytes_rotr(e, 6) ^ __bytes_rotr(e, 11) ^ __bytes_rotr(e, 25);
+                let choose: u64 = (e & f) ^ ((e ^ 0xFFFFFFFF) & g);
+                let temp1: u64 = h + upper + choose + k.get(t) + w.get(t);
+                let lower: u64 = __bytes_rotr(a, 2) ^ __bytes_rotr(a, 13) ^ __bytes_rotr(a, 22);
+                let majority: u64 = (a & b) ^ (a & c) ^ (b & c);
+                h = g;
+                g = f;
+                f = e;
+                e = (d + temp1) & 0xFFFFFFFF;
+                d = c;
+                c = b;
+                b = a;
+                a = (temp1 + lower + majority) & 0xFFFFFFFF;
+                t = t + 1;
+            }
+            h0 = (h0 + a) & 0xFFFFFFFF;
+            h1 = (h1 + b) & 0xFFFFFFFF;
+            h2 = (h2 + c) & 0xFFFFFFFF;
+            h3 = (h3 + d) & 0xFFFFFFFF;
+            h4 = (h4 + e) & 0xFFFFFFFF;
+            h5 = (h5 + f) & 0xFFFFFFFF;
+            h6 = (h6 + g) & 0xFFFFFFFF;
+            h7 = (h7 + h) & 0xFFFFFFFF;
+        }
+        let mut out = Bytes.with_capacity(32);
+        out.push_u32_be(h0);
+        out.push_u32_be(h1);
+        out.push_u32_be(h2);
+        out.push_u32_be(h3);
+        out.push_u32_be(h4);
+        out.push_u32_be(h5);
+        out.push_u32_be(h6);
+        out.push_u32_be(h7);
+        out
+    }
+}
+
+fn __bytes_rotr(x: u64, bits: u64) -> u64 {
+    (x >> bits) | ((x << (32 - bits)) & 0xFFFFFFFF)
 }
 
 fn __bytes_hex_nibble(b: u64) -> u64 {

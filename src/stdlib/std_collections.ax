@@ -1,0 +1,186 @@
+module std_collections
+
+pub struct U64Set {
+    priv keys: Map<u64, u64>,
+}
+
+impl U64Set {
+    pub fn new() -> U64Set {
+        U64Set { keys: Map<u64, u64>.new() }
+    }
+
+    pub fn len(self) -> u64 {
+        self.keys.len()
+    }
+
+    pub fn contains(self, key: u64) -> bool {
+        self.keys.has(key)
+    }
+
+    pub fn insert(mut self, key: u64) -> bool {
+        if self.keys.has(key) { return false; }
+        self.keys.set(key, 1);
+        true
+    }
+
+    pub fn remove(mut self, key: u64) -> bool {
+        self.keys.remove(key)
+    }
+}
+
+pub struct StrSet {
+    priv keys: Map<str, u64>,
+}
+
+impl StrSet {
+    pub fn new() -> StrSet {
+        StrSet { keys: Map<str, u64>.new() }
+    }
+
+    pub fn len(self) -> u64 {
+        self.keys.len()
+    }
+
+    pub fn contains(self, key: str) -> bool {
+        self.keys.has(key)
+    }
+
+    pub fn insert(mut self, key: str) -> bool {
+        if self.keys.has(key) { return false; }
+        self.keys.set(key, 1);
+        true
+    }
+
+    pub fn remove(mut self, key: str) -> bool {
+        self.keys.remove(key)
+    }
+}
+
+pub struct Deque {
+    priv slots: Vec<u64>,
+    priv head: u64,
+    priv count: u64,
+}
+
+impl Deque {
+    pub fn new() -> Deque {
+        Deque { slots: [0, 0, 0, 0], head: 0, count: 0 }
+    }
+
+    pub fn len(self) -> u64 {
+        self.count
+    }
+
+    fn make_room(mut self) -> unit {
+        if self.count == self.slots.len() {
+            // Move the wrapped prefix to the new half, keeping head fixed.
+            let mut i: u64 = 0;
+            while i < self.count {
+                let x = if i < self.head { self.slots.get(i) } else { 0 };
+                self.slots.push(x);
+                i = i + 1;
+            }
+        }
+    }
+
+    pub fn push_back(mut self, x: u64) -> unit {
+        self.make_room();
+        let i = (self.head + self.count) % self.slots.len();
+        self.slots.set(i, x);
+        self.count = self.count + 1;
+    }
+
+    pub fn push_front(mut self, x: u64) -> unit {
+        self.make_room();
+        let n = self.slots.len();
+        self.head = (self.head + n - 1) % n;
+        self.slots.set(self.head, x);
+        self.count = self.count + 1;
+    }
+
+    pub fn pop_front(mut self) -> Option<u64> {
+        if self.count == 0 { return Option<u64>.None; }
+        let x = self.slots.get(self.head);
+        self.head = (self.head + 1) % self.slots.len();
+        self.count = self.count - 1;
+        Option<u64>.Some { value: x }
+    }
+
+    pub fn pop_back(mut self) -> Option<u64> {
+        if self.count == 0 { return Option<u64>.None; }
+        self.count = self.count - 1;
+        let i = (self.head + self.count) % self.slots.len();
+        Option<u64>.Some { value: self.slots.get(i) }
+    }
+}
+
+pub struct MinHeap {
+    priv data: Vec<u64>,
+}
+
+impl MinHeap {
+    pub fn new() -> MinHeap {
+        MinHeap { data: Vec<u64>.new() }
+    }
+
+    pub fn len(self) -> u64 {
+        self.data.len()
+    }
+
+    pub fn peek(self) -> Option<u64> {
+        if self.data.len() == 0 { return Option<u64>.None; }
+        Option<u64>.Some { value: self.data.get(0) }
+    }
+
+    pub fn push(mut self, x: u64) -> unit {
+        let mut i = self.data.len();
+        self.data.push(x);
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            let p = self.data.get(parent);
+            if p <= x { break; }
+            self.data.set(i, p);
+            i = parent;
+        }
+        self.data.set(i, x);
+    }
+
+    pub fn pop(mut self) -> Option<u64> {
+        if self.data.len() == 0 { return Option<u64>.None; }
+        let root = self.data.get(0);
+        let last = self.data.pop();
+        let n = self.data.len();
+        let mut i: u64 = 0;
+        while i < n / 2 {
+            let mut child = 2 * i + 1;
+            if child + 1 < n {
+                if self.data.get(child + 1) < self.data.get(child) {
+                    child = child + 1;
+                }
+            }
+            let x = self.data.get(child);
+            if last <= x { break; }
+            self.data.set(i, x);
+            i = child;
+        }
+        if n > 0 { self.data.set(i, last); }
+        Option<u64>.Some { value: root }
+    }
+}
+
+pub fn binary_search(values: Vec<u64>, key: u64) -> Option<u64> {
+    let mut lo: u64 = 0;
+    let mut hi = values.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if values.get(mid) < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < values.len() {
+        if values.get(lo) == key { return Option<u64>.Some { value: lo }; }
+    }
+    Option<u64>.None
+}
