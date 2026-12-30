@@ -453,7 +453,7 @@ impl SsaOp {
     }
 
     /// Walk uses in evaluation order without allocating an operand list.
-    fn visit_operands(&self, mut use_val: impl FnMut(ValueId)) {
+    pub(crate) fn visit_operands(&self, mut use_val: impl FnMut(ValueId)) {
         match self {
             SsaOp::Copy(v)
             | SsaOp::UnaryOp { val: v, .. }

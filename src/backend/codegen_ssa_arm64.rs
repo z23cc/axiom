@@ -1402,6 +1402,11 @@ fn emit_ssa_fn_arm64_inner(
                                 .iter()
                                 .find(|(p, _)| *p == plan.latch)?
                                 .1;
+                            // Split lanes advance the index once per group and skip both
+                            // recurrence instructions. Neither index is a per-lane value.
+                            let uses_state = |v| {
+                                v == plan.iv_phi || v == iv_next || v == acc_phi.id || v == acc_next
+                            };
                             let body_insts = &ssa.blocks[plan.body_chain[0]].insts;
                             let mut vget_info: Option<(ValueId, u32, u32)> = None;
                             let mut acc_op_info: Option<(ValueId, bool)> = None;
@@ -1454,7 +1459,7 @@ fn emit_ssa_fn_arm64_inner(
                                         } else {
                                             return None;
                                         };
-                                        if delta == acc_phi.id {
+                                        if uses_state(delta) {
                                             return None;
                                         }
                                         acc_op_info = Some((delta, is_xor));
@@ -1466,11 +1471,10 @@ fn emit_ssa_fn_arm64_inner(
                                 if inst.id == iv_next {
                                     continue;
                                 }
-                                // Body ops must not reference iv_phi, acc_phi, or acc_next
-                                for opv in inst.op.operands() {
-                                    if opv == plan.iv_phi || opv == acc_phi.id || opv == acc_next {
-                                        return None;
-                                    }
+                                let mut dependent = false;
+                                inst.op.visit_operands(|v| dependent |= uses_state(v));
+                                if dependent {
+                                    return None;
                                 }
                             }
                             let (vget_id, vec_reg, vget_reg) = vget_info?;

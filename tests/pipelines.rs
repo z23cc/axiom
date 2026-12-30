@@ -31,6 +31,30 @@ fn all_give_with(fns: &str, cases: &[(&str, &str, &str)]) {
 }
 
 #[test]
+fn a_filtered_sum_uses_each_elements_own_position() {
+    let source = "module positions
+        fn sum_at(v: Vec) -> u64 {
+            let mut total = 0;
+            let mut i = 0;
+            let n = v.len();
+            while i < n {
+                let x = v.get(i);
+                let next = i + 1;
+                if x != 0 { total = total +% next; }
+                i = next;
+            }
+            total
+        }
+        fn main() -> u64 {
+            let mut v = Vec.new();
+            for i in 0..35 { v.push(i % 3); }
+            sum_at(v)
+        }";
+    runs(source, ENGINES, "420");
+    runs(source, &[LLVM], "420");
+}
+
+#[test]
 fn a_pipeline_over_numbers_below_zero_is_signed() {
     all_give(&[
         ("i64", "(-2..7).map(|x| x * 2).sum()", "36"),
