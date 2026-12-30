@@ -2275,3 +2275,45 @@ fn an_inner_vector_does_not_change_the_outer_map_of_its_name() {
         agree(&logged("", &body), value);
     }
 }
+
+/// A call runs the nearest function or closure of that name, not the callback that had it before.
+#[test]
+fn a_local_name_hides_a_callback_or_a_function() {
+    // The digits are the results 400, 1007, 302, 13, 20 and 18 of the calls in `main`.
+    agree(
+        "module m
+         enum O { A { x: u64 }, B }
+         fn ap(f: fn(u64) -> u64, x: u64) -> u64 { let y = f(x); let f = |z| z * 100; f(y) }
+         fn inner(f: fn(u64) -> u64, x: u64) -> u64 {
+             let mut t = 0;
+             if x > 0 { let f = |z| z + 1000; t += f(x); }
+             t + f(x)
+         }
+         fn round(f: fn(u64) -> u64) -> u64 {
+             let mut t = 0; for f in 0..3 { t += f; } t * 100 + f(1)
+         }
+         fn param(f: fn(u64) -> u64, x: u64) -> u64 { let g = |f| f * 3; g(x) + f(x) }
+         fn arm(f: fn(u64) -> u64, o: O) -> u64 { match o { O.A(f) => f.x * 2, O.B => f(5) } }
+         fn double(x: u64) -> u64 { x * 2 }
+         fn local(double: u64) -> u64 { double + 1 }
+         fn main() -> u64 {
+             let mut r = ap(|x| x + 1, 3);
+             r = r * 10000 + inner(|x| x + 1, 3);
+             r = r * 1000 + round(|x| x + 1);
+             r = r * 100 + param(|x| x + 1, 3);
+             r = r * 100 + arm(|x| x + 1, O.A { x: 7 }) + arm(|x| x + 1, O.B);
+             let k = double(2);
+             let double = |x| x * 5;
+             r * 100 + double(2) + k + local(3)
+         }",
+        4001007302132018,
+    );
+    // The callback is `double`, and the function that gets it has a `double` of its own.
+    agree(
+        "module m
+         fn double(x: u64) -> u64 { x * 2 }
+         fn ap(f: fn(u64) -> u64, x: u64) -> u64 { let double = |z| z * 7; f(x) + double(1) }
+         fn main() -> u64 { ap(double, 3) }",
+        13,
+    );
+}
