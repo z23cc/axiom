@@ -1780,17 +1780,15 @@ fn emit_ssa_fn_arm64_inner(
         let rounds = match &cold.kernel {
             Kernel::Affine(red) => emit_affine_reduction(&mut words, red, regs),
             Kernel::LaneSum(sum) => {
-                let mask = match sum.mask {
-                    Some(m) => Some(mat_gpr(&mut words, m, 0)?),
-                    None => None,
-                };
-                let rounds = emit_lane_sum(&mut words, mask);
+                let rounds = emit_lane_sum(&mut words, &sum.ops, |w, v| mat_gpr(w, v, 0))?;
                 // Runs the map with X0 as the lane value.
                 let mut map_x0 = |words: &mut Vec<u32>| -> Option<u32> {
                     for inst in cold.body {
                         if inst.id == sum.lane {
                             store_gpr(words, *loc_of.get(&inst.id)?, 0);
-                        } else if ![vals.elem, vals.acc_next, vals.iv_next].contains(&inst.id) {
+                        } else if ![vals.elem, vals.acc_next, vals.iv_next].contains(&inst.id)
+                            && !sum.inner.contains(&inst.id)
+                        {
                             emit_inst(
                                 words,
                                 &mut call_patches,

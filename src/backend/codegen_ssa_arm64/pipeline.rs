@@ -5,8 +5,8 @@
 //!   `sum(a * x + b)` over the kept `x` is `a * sum(x) + b * count`.
 //! The equation is exact modulo 2^64, so it holds for each map that wraps or cannot overflow.
 //!
-//! Loops without a filter can also mask the element, and use values from before the loop.
-//! See [`LaneSum`].
+//! Loops without a filter can also shift and combine the bits of the element first, and use values
+//! from before the loop. See [`LaneSum`].
 
 use super::*;
 
@@ -91,7 +91,7 @@ pub(super) fn match_kernel(
 ) -> Option<Kernel> {
     match_affine_reduction(ssa, body, vals, const_ints, val_types)
         .map(Kernel::Affine)
-        .or_else(|| match_lane_sum(ssa, body, vals, val_types).map(Kernel::LaneSum))
+        .or_else(|| match_lane_sum(ssa, body, vals, const_ints, val_types).map(Kernel::LaneSum))
 }
 
 struct Matcher<'a> {
@@ -274,19 +274,33 @@ fn match_affine_reduction(
     Some(AffineReduction { filter, map })
 }
 
-/// A loop that adds `f(t)` for each element, where `t` is the element or `element & mask` and `f`
+/// A loop that adds `f(t)` for each element, where `t` is the element after some [`LaneOp`]s and `f`
 /// is affine, with coefficients that can be values from before the loop.
 ///
 /// The lanes only sum `t`. The scalar instructions of `f` then give the total, because modulo 2^64
 ///   `f(t1) + ... + f(tn)` is `f(t1 + ... + tn) + (n - 1) * f(0)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LaneSum {
     /// The value `t`, which the body computes.
     pub(super) lane: ValueId,
-    /// A constant or a value from before the loop.
-    pub(super) mask: Option<ValueId>,
+    /// The steps from the element to `t`.
+    pub(super) ops: Vec<LaneOp>,
+    /// The values between the element and `t`. `f` does not use them.
+    pub(super) inner: Vec<ValueId>,
     /// Whether `f(0)` can be other than zero.
     pub(super) offset: bool,
+}
+
+/// An operation on each element. An operand is a constant or a value from before the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LaneOp {
+    And(ValueId),
+    Or(ValueId),
+    Xor(ValueId),
+    /// A shift right by 1 to 63.
+    Shr {
+        count: u32,
+        signed: bool,
+    },
 }
 
 /// How a value of the body depends on the lane value.
@@ -298,10 +312,11 @@ enum Shape {
 
 struct LaneMatcher<'a> {
     body: &'a [SsaInst],
+    const_ints: &'a HashMap<ValueId, i128>,
     val_types: &'a HashMap<ValueId, SsaType>,
     proven: &'a BTreeSet<ValueId>,
     elem: ValueId,
-    lane: Option<(ValueId, Option<ValueId>)>,
+    lane: Option<ValueId>,
     shapes: HashMap<ValueId, Shape>,
 }
 
@@ -314,14 +329,68 @@ impl LaneMatcher<'_> {
     }
 
     /// Only one value can be the lane value: `f` has one variable.
-    fn as_lane(&mut self, v: ValueId, mask: Option<ValueId>) -> Option<Shape> {
-        let lane = *self.lane.get_or_insert((v, mask));
-        (lane == (v, mask)).then_some(Shape::Affine { offset: false })
+    fn as_lane(&mut self, v: ValueId) -> Option<Shape> {
+        let lane = *self.lane.get_or_insert(v);
+        (lane == v).then_some(Shape::Affine { offset: false })
+    }
+
+    /// The steps from the element to `lane`, and the values between them.
+    fn steps(&self, lane: ValueId) -> Option<(Vec<LaneOp>, Vec<ValueId>)> {
+        let (mut ops, mut inner) = (Vec::new(), Vec::new());
+        let mut v = lane;
+        while v != self.elem {
+            if v != lane {
+                inner.push(v);
+            }
+            let inst = self.body.iter().find(|i| i.id == v)?;
+            if !matches!(inst.ty, SsaType::U64 | SsaType::I64) {
+                return None;
+            }
+            let (op, lhs, rhs) = match inst.op {
+                SsaOp::Copy(src) => {
+                    v = src;
+                    continue;
+                }
+                SsaOp::BinOp { op, lhs, rhs } => (op, lhs, rhs),
+                _ => return None,
+            };
+            if op == BinOp::Shr {
+                let count = *self.const_ints.get(&rhs)?;
+                if !(1..64).contains(&count) {
+                    return None;
+                }
+                let is_i64 = |v| self.val_types.get(v) == Some(&SsaType::I64);
+                ops.push(LaneOp::Shr {
+                    count: count as u32,
+                    signed: [lhs, rhs].iter().any(is_i64),
+                });
+                v = lhs;
+                continue;
+            }
+            let (next, operand) = if self.is_invariant(rhs) {
+                (lhs, rhs)
+            } else {
+                (rhs, lhs)
+            };
+            if !self.is_invariant(operand) {
+                return None;
+            }
+            ops.push(match op {
+                BinOp::BitAnd => LaneOp::And(operand),
+                BinOp::BitOr => LaneOp::Or(operand),
+                BinOp::BitXor => LaneOp::Xor(operand),
+                _ => return None,
+            });
+            v = next;
+        }
+        ops.reverse();
+        let operands = ops.iter().filter(|op| !matches!(op, LaneOp::Shr { .. }));
+        (operands.count() <= LANE_OPERANDS.len()).then_some((ops, inner))
     }
 
     fn shape(&mut self, v: ValueId) -> Option<Shape> {
         if v == self.elem {
-            return self.as_lane(v, None);
+            return self.as_lane(v);
         }
         if self.is_invariant(v) {
             return Some(Shape::Invariant);
@@ -348,16 +417,11 @@ impl LaneMatcher<'_> {
             SsaOp::BinOp { op, lhs, rhs } => (op, lhs, rhs),
             _ => return None,
         };
-        if op == BinOp::BitAnd {
-            let mask = match (lhs == self.elem, rhs == self.elem) {
-                (true, false) => rhs,
-                (false, true) => lhs,
-                _ => return None,
-            };
-            if !self.is_invariant(mask) {
-                return None;
-            }
-            return self.as_lane(v, Some(mask));
+        if matches!(
+            op,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shr
+        ) {
+            return self.as_lane(v);
         }
         let (l, r) = (self.shape(lhs)?, self.shape(rhs)?);
         match op {
@@ -379,10 +443,12 @@ fn match_lane_sum(
     ssa: &SsaFn,
     body: &[SsaInst],
     vals: &ReductionValues,
+    const_ints: &HashMap<ValueId, i128>,
     val_types: &HashMap<ValueId, SsaType>,
 ) -> Option<LaneSum> {
     let mut m = LaneMatcher {
         body,
+        const_ints,
         val_types,
         proven: &ssa.proven_ops,
         elem: vals.elem,
@@ -392,16 +458,21 @@ fn match_lane_sum(
     let Shape::Affine { offset } = m.shape(vals.delta)? else {
         return None;
     };
-    let (lane, mask) = m.lane?;
-    // The scalar instructions run again after the lanes, so each one must be a part of `f`.
+    let lane = m.lane?;
+    let (ops, inner) = m.steps(lane)?;
+    // The scalar instructions run again after the lanes, so each one must be a part of `f` or `t`.
     let covered = |i: &SsaInst| {
         [vals.elem, vals.acc_next, vals.iv_next].contains(&i.id)
             || m.shapes.contains_key(&i.id)
+            || inner.contains(&i.id)
             || matches!(i.op, SsaOp::ConstInt(_))
     };
-    body.iter()
-        .all(covered)
-        .then_some(LaneSum { lane, mask, offset })
+    body.iter().all(covered).then_some(LaneSum {
+        lane,
+        ops,
+        inner,
+        offset,
+    })
 }
 
 /// Starts a kernel, which needs `X17 = limit - 4`, and `X16 = X17 - iv` for [`MIN_ELEMS`] or more
@@ -433,17 +504,34 @@ fn emit_total(words: &mut Vec<u32>, first: u32, rd: u32) {
     words.push(enc_fmov_x_from_d(rd, first));
 }
 
-/// After [`begin_rounds`], sets `X0` to the sum of the elements, each with the mask in the register
-/// `mask`. Returns the register that then has the number of rounds, which is not `X16` because the
-/// scalar instructions can use it.
+/// The registers for the operands of the [`LaneOp`]s.
+const LANE_OPERANDS: [u32; 4] = [5, 4, 6, 7];
+
+/// After [`begin_rounds`], sets `X0` to the sum of the elements, each after `ops`. `load` gives the
+/// register of an operand, which can be `X0`. Returns the register that then has the number of
+/// rounds, which is not `X16` because the scalar instructions can use it.
 ///
-/// Uses `X0`, `X1`, `X3`, `X4`, `V0..V3`, `V5` and `V24..V27`: the register allocator gives them to
-/// no value.
-pub(super) fn emit_lane_sum(words: &mut Vec<u32>, mask: Option<u32>) -> u32 {
-    const MASK: u32 = 5;
+/// Uses `X0`, `X1`, `X3`, `X4`, `V0..V7` and `V24..V27`: the register allocator gives them to no
+/// value.
+pub(super) fn emit_lane_sum(
+    words: &mut Vec<u32>,
+    ops: &[LaneOp],
+    load: impl Fn(&mut Vec<u32>, ValueId) -> Option<u32>,
+) -> Option<u32> {
     const SUMS: u32 = 24;
-    if let Some(mask) = mask {
-        words.push(enc_dup_2d(MASK, mask));
+    const ROUNDS: u32 = 4;
+    let mut free = LANE_OPERANDS.iter();
+    let mut steps = Vec::new();
+    for &op in ops {
+        let vm = match op {
+            LaneOp::And(v) | LaneOp::Or(v) | LaneOp::Xor(v) => {
+                let (vm, from) = (*free.next()?, load(words, v)?);
+                words.push(enc_dup_2d(vm, from));
+                vm
+            }
+            LaneOp::Shr { .. } => 0,
+        };
+        steps.push((op, vm));
     }
     for reg in 0..4 {
         words.push(enc_movi_2d_zero(SUMS + reg));
@@ -453,8 +541,13 @@ pub(super) fn emit_lane_sum(words: &mut Vec<u32>, mask: Option<u32>) -> u32 {
     words.push(enc_ldp_q_post32(0, 1, 3));
     words.push(enc_ldp_q_post32(2, 3, 3));
     for reg in 0..4 {
-        if mask.is_some() {
-            words.push(enc_and_16b(reg, reg, MASK));
+        for &(op, vm) in &steps {
+            words.push(match op {
+                LaneOp::And(_) => enc_and_16b(reg, reg, vm),
+                LaneOp::Or(_) => enc_orr_16b(reg, reg, vm),
+                LaneOp::Xor(_) => enc_eor_16b(reg, reg, vm),
+                LaneOp::Shr { count, signed } => enc_shr_2d(reg, reg, count, signed),
+            });
         }
         words.push(enc_add_2d(SUMS + reg, SUMS + reg, reg));
     }
@@ -463,9 +556,8 @@ pub(super) fn emit_lane_sum(words: &mut Vec<u32>, mask: Option<u32>) -> u32 {
     words.push(enc_b_cond(back, top, COND_NE));
 
     emit_total(words, SUMS, 0);
-    const ROUNDS: u32 = 4;
     words.push(enc_mov_reg(ROUNDS, 16));
-    ROUNDS
+    Some(ROUNDS)
 }
 
 /// After [`emit_lane_sum`], adds `of_zero` to `acc` for each element but one.
@@ -759,8 +851,10 @@ mod tests {
             ("x *% x", Scalar),
             ("x +% i", Scalar),
             ("x % 1000", Scalar),
-            ("x ^ k", Scalar),
-            ("x >> 7", Scalar),
+            ("x >> k", Scalar),
+            ("(x *% 3) ^ k", Scalar),
+            ("(x ^ k) +% x", Scalar),
+            ("(x >> 7) +% ((x >> 7) & 255)", Scalar),
         ] {
             check_lane_sum(
                 &format!(

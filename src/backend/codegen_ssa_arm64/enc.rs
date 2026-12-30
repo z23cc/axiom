@@ -259,6 +259,20 @@ pub(super) fn enc_bic_16b(vd: u32, vn: u32, vm: u32) -> u32 {
     enc_neon_3same(0x4e60_1c00, vd, vn, vm)
 }
 #[inline]
+pub(super) fn enc_orr_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    enc_neon_3same(0x4ea0_1c00, vd, vn, vm)
+}
+#[inline]
+pub(super) fn enc_eor_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    enc_neon_3same(0x6e20_1c00, vd, vn, vm)
+}
+#[inline]
+pub(super) fn enc_shr_2d(vd: u32, vn: u32, count: u32, signed: bool) -> u32 {
+    // SSHR or USHR by 1 to 64
+    let base = if signed { 0x4f00_0400 } else { 0x6f00_0400 };
+    base | ((128 - count) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+#[inline]
 pub(super) fn enc_cmtst_2d(vd: u32, vn: u32, vm: u32) -> u32 {
     // Vd = (Vn & Vm) != 0 ? -1 : 0
     enc_neon_3same(0x4ee0_8c00, vd, vn, vm)
