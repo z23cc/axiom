@@ -2,6 +2,7 @@
 #[path = "support/engines.rs"]
 mod engines;
 mod support;
+use axiom::ast::{Item, Tier};
 use axiom::parser::parse_module;
 use engines::{agree, runs, ENGINES};
 
@@ -317,4 +318,110 @@ fn an_operator_cannot_follow_the_value_of_an_if() {
         &format!("module m\nfn g() -> i64 {{ 7 }}\n{functions}fn main() -> u64 {{ {checks} 42 }}"),
         42,
     );
+}
+
+#[test]
+fn an_item_takes_only_the_modifiers_that_it_supports() {
+    for (item, kind, refuses) in [
+        (
+            "struct P { a: u64 }",
+            "a struct",
+            "@server @gpu @memo @fast_math durable reactive",
+        ),
+        ("enum S { A }", "an enum", "@client @memo durable reactive"),
+        (
+            "typestate S { A }",
+            "a typestate",
+            "@edge @memo durable reactive",
+        ),
+        ("table T { a: u64 }", "a table", "@memo @fast_math reactive"),
+        (
+            "effect L { fn n() -> u64; }",
+            "an effect",
+            "@server @memo durable reactive",
+        ),
+        (
+            "extern fn f() -> u64;",
+            "an extern fn",
+            "@server @memo durable reactive",
+        ),
+        ("type A = u64;", "a type", "@server @memo durable reactive"),
+        (
+            "trait T { fn f(self) -> u64; }",
+            "a trait",
+            "@server @memo durable reactive",
+        ),
+        (
+            "impl P { fn f(self) -> u64 { 1 } }",
+            "an impl",
+            "priv pub @client @memo durable reactive",
+        ),
+        (
+            "test \"t\" { assert(1 == 1); }",
+            "a test",
+            "priv pub @server @memo durable reactive",
+        ),
+        ("fn f() -> u64 { 1 }", "a function", "durable"),
+    ] {
+        parse_module(&format!("module m\n{item}")).unwrap();
+        for modifier in refuses.split(' ') {
+            refused(
+                &format!("module m\n§{modifier} {item}"),
+                &format!("{kind} cannot be `{modifier}`"),
+            );
+        }
+    }
+    refused(
+        "module m\npub @server §@memo durable table T { a: u64 }",
+        "a table cannot be `@memo`",
+    );
+    for (modifiers, message) in [
+        (
+            "@server §@client",
+            "`@client` after `@server`: an item has only one tier",
+        ),
+        (
+            "@gpu @memo §@gpu",
+            "`@gpu` after `@gpu`: an item has only one tier",
+        ),
+        (
+            "@memo §@memo",
+            "`@memo` after `@memo`: an item has only one memo",
+        ),
+        (
+            "reactive §reactive",
+            "`reactive` after `reactive`: an item has only one reactive",
+        ),
+    ] {
+        refused(
+            &format!("module m\n{modifiers} fn f() -> u64 {{ 1 }}"),
+            message,
+        );
+    }
+}
+
+#[test]
+fn an_item_has_every_modifier_that_it_takes() {
+    for (modifiers, expected) in [
+        ("", (Tier::Shared, false, false, false)),
+        ("@server @memo", (Tier::Server, true, false, false)),
+        ("@memo @fast_math @edge", (Tier::Edge, true, true, false)),
+        ("priv @client reactive", (Tier::Client, false, false, true)),
+        ("pub @gpu @fast_math", (Tier::Gpu, false, true, false)),
+    ] {
+        let source = format!("module m\n{modifiers} fn f(x: u64) -> u64 {{ x }}");
+        let Item::Fn(f) = parse_module(&source).unwrap().items.remove(0) else {
+            panic!("{source}")
+        };
+        assert_eq!(
+            (f.tier, f.memo, f.fast_math, f.reactive),
+            expected,
+            "{source}"
+        );
+    }
+    let table = "module m\npub @server durable table T { a: u64 }";
+    let Item::Table(t) = parse_module(table).unwrap().items.remove(0) else {
+        panic!("{table}")
+    };
+    assert!(t.durable && t.tier == Tier::Server);
 }
