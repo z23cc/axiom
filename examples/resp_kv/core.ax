@@ -1,0 +1,503 @@
+pure module resp_kv
+import std_bytes;
+
+// A RESP2 key-value store as a value. The host gives it the bytes that a client sent, in pieces of
+// any size, and sends back `reply()`. Nothing here reads, writes or waits.
+
+// What a frame may ask for. Larger ones end the connection, so a client cannot make the host keep
+// more than `max_frame` bytes for it.
+fn max_args() -> u64 { 1024 }
+fn max_bulk() -> u64 { 1048576 }
+fn max_frame() -> u64 { 2097152 }
+
+// `feed` stops after the command that makes the reply this long. The rest waits for the next call.
+fn reply_limit() -> u64 { 262144 }
+
+fn increment(n: i64) -> i64
+    requires { n < I64.MAX }
+    ensures |r| { r == n + 1, r > n }
+{
+    n + 1
+}
+
+fn decrement(n: i64) -> i64
+    requires { n > I64.MIN }
+    ensures |r| { r == n - 1, r < n }
+{
+    n - 1
+}
+
+// The distance from zero, which for the smallest integer is not an i64.
+fn magnitude(n: i64) -> u64 {
+    if n >= 0 { U64.from_bits(n) } else { U64.from_bits(-(n + 1)) + 1 }
+}
+
+// Whether a payload of `len` bytes from `start`, and the CRLF after it, are among the first `have`
+// bytes. The sizes come from the client, so this must not overflow.
+fn payload_fits(start: u64, len: u64, have: u64) -> bool
+    ensures |r| { if r { len < have && start < have - len && have - len - start >= 2 } else { len >= have || start >= have - len || have - len - start < 2 } }
+{
+    start <= have && have - start >= 2 && len <= have - start - 2
+}
+
+// Appends a decimal digit to the length in a frame header.
+fn append_digit(n: u64, digit: u64) -> u64
+    requires { n <= 1048576, digit <= 9 }
+    ensures |r| { r == n * 10 + digit, r >= n, r <= 10485769 }
+{
+    n * 10 + digit
+}
+
+// Integers are read below zero, where one more value fits.
+fn append_negative_digit(n: i64, digit: i64) -> i64
+    requires { n >= -922337203685477580, n <= 0, digit >= 0, digit <= 9, n > -922337203685477580 || digit <= 8 }
+    ensures |r| { r == n * 10 - digit, r <= n }
+{
+    n * 10 - digit
+}
+
+// The size of the block for a value. Doubling leaves few sizes, so that a freed block fits again.
+fn block_size(len: u64) -> u64
+    requires { len <= 1048576 }
+    ensures |r| { r >= len, r >= 16, r <= 2097152 }
+{
+    let mut size = 16;
+    while size < len
+        invariant { size >= 16, size <= 2097152 }
+    {
+        size = size * 2;
+    }
+    size
+}
+
+enum Command { Ping, Echo, Set, Get, Del, Exists, Incr, Decr, DbSize, Unknown }
+
+// Whether the command can have `argc` words, with its name.
+fn takes(command: Command, argc: u64) -> bool {
+    match command {
+        Command.Ping => argc <= 2,
+        Command.DbSize => argc == 1,
+        Command.Set => argc >= 3,
+        Command.Del | Command.Exists => argc >= 2,
+        Command.Unknown => true,
+        _ => argc == 2,
+    }
+}
+
+pub struct Fed {
+    // The bytes of complete frames. Feed the others again, together with what follows them.
+    used: u64,
+    commands: u64,
+    // The client broke the protocol. Send the reply and hang up.
+    close: bool,
+}
+
+pub struct Kv {
+    // Each key has a slot, counted from 1. The columns below are indexed by the slot minus 1.
+    priv index: Map<str, u64>,
+    priv starts: Vec<u64>,
+    priv sizes: Vec<u64>,
+    // The length of the value. In a free slot, the next free slot of the same size or 0.
+    priv lens: Vec<u64>,
+    // The first free slot by block size.
+    priv free: Map<u64, u64>,
+    priv heap: Vec<u8>,
+    // The start and end of each argument of the current frame.
+    priv args: Vec<u64>,
+    // The number that `header` read.
+    priv number: u64,
+    // The input broke the protocol, and `out` ends with the reason.
+    priv broken: bool,
+    priv out: StrBuf,
+}
+
+impl Kv {
+    pub fn new() -> Kv {
+        Kv {
+            index: Map<str, u64>.new(),
+            starts: Vec<u64>.new(),
+            sizes: Vec<u64>.new(),
+            lens: Vec<u64>.new(),
+            free: Map<u64, u64>.new(),
+            heap: Vec<u8>.new(),
+            args: Vec<u64>.new(),
+            number: 0,
+            broken: false,
+            out: StrBuf.new(),
+        }
+    }
+
+    pub fn len(self) -> u64 {
+        self.index.len()
+    }
+
+    // The replies to the last `feed`. The next one overwrites them.
+    pub fn reply(self) -> str {
+        self.out.as_str()
+    }
+
+    // Runs the complete frames at the start of `input`, at most `max_commands` of them. An
+    // incomplete frame has no effect.
+    pub fn feed(mut self, input: str, max_commands: u64) -> Fed {
+        self.out.clear();
+        // The last input can be from another client.
+        self.broken = false;
+        let have = Str.len(input);
+        let mut used = 0;
+        let mut commands = 0;
+        while used < have && commands < max_commands && self.out.len() < reply_limit() {
+            let end = self.parse(input, used, have);
+            let size = if end == 0 { have - used } else { end - used };
+            if size > max_frame() && !self.broken { self.reject("too big request"); }
+            if end == 0 || self.broken { break; }
+            used = end;
+            if self.args.len() > 0 {
+                self.execute(input);
+                commands = commands + 1;
+            }
+        }
+        Fed { used, commands, close: self.broken }
+    }
+
+    // Finds the arguments of the frame at `at`. Returns where the next frame starts, or 0 if this
+    // one is incomplete or broken.
+    fn parse(mut self, input: str, at: u64, have: u64) -> u64 {
+        self.args.clear();
+        if Str.byte_at(input, at) != 42 { return self.parse_inline(input, at, have); }
+        let mut next = self.header(input, at + 1, have, max_args());
+        if next == 0 { return 0; }
+        let mut count = self.number;
+        while count > 0 {
+            if next >= have { return 0; }
+            if Str.byte_at(input, next) != 36 { return self.reject("expected '$'"); }
+            let start = self.header(input, next + 1, have, max_bulk());
+            if start == 0 || !payload_fits(start, self.number, have) { return 0; }
+            let end = start + self.number;
+            if Str.byte_at(input, end) != 13 || Str.byte_at(input, end + 1) != 10 {
+                return self.reject("expected CRLF after bulk");
+            }
+            self.args.push(start);
+            self.args.push(end);
+            next = end + 2;
+            count = count - 1;
+        }
+        next
+    }
+
+    // Reads a decimal length up to `limit` and CRLF into `number`. Returns the end, or 0.
+    fn header(mut self, input: str, start: u64, have: u64, limit: u64) -> u64 {
+        let mut n = 0;
+        let mut i = start;
+        while i < have {
+            let b = Str.byte_at(input, i);
+            if b == 13 && i > start {
+                if i + 1 >= have { return 0; }
+                if Str.byte_at(input, i + 1) != 10 { return self.reject("invalid length"); }
+                self.number = n;
+                return i + 2;
+            }
+            if b < 48 || b > 57 { return self.reject("invalid length"); }
+            n = append_digit(n, b - 48);
+            if n > limit { return self.reject("invalid length"); }
+            i = i + 1;
+        }
+        0
+    }
+
+    // A line of words, as typed into a terminal.
+    fn parse_inline(mut self, input: str, at: u64, have: u64) -> u64 {
+        let mut start = at;
+        let mut i = at;
+        while i < have {
+            let b = Str.byte_at(input, i);
+            if b == 10 || b == 13 || b == 32 || b == 9 {
+                if i > start {
+                    if self.args.len() >= max_args() * 2 || i - start > max_bulk() {
+                        return self.reject("invalid length");
+                    }
+                    self.args.push(start);
+                    self.args.push(i);
+                }
+                start = i + 1;
+            }
+            i = i + 1;
+            if b == 10 { return i; }
+        }
+        0
+    }
+
+    fn reject(mut self, reason: str) -> u64 {
+        self.out.push_str("-ERR Protocol error: ");
+        self.out.push_str(reason);
+        self.out.push_str("\r\n");
+        self.broken = true;
+        0
+    }
+
+    fn execute(mut self, input: str) -> unit {
+        let argc = self.args.len() / 2;
+        let command = self.command(input);
+        if !takes(command, argc) {
+            self.error("ERR wrong number of arguments");
+            return;
+        }
+        match command {
+            Command.Ping => self.ping(input, argc),
+            Command.Echo => self.echo(input),
+            Command.Set => self.set(input, argc),
+            Command.Get => self.get(input),
+            Command.Del => self.delete(input, argc),
+            Command.Exists => self.exists(input, argc),
+            Command.Incr => self.step(input, true),
+            Command.Decr => self.step(input, false),
+            Command.DbSize => self.size(),
+            Command.Unknown => self.error("ERR unknown command"),
+        }
+    }
+
+    fn command(self, input: str) -> Command {
+        let start = self.args.get(0);
+        let end = self.args.get(1);
+        let mut found: Command = Command.Unknown;
+        if end - start > 6 { return found; }
+        arena {
+            let name = Str.to_upper(Str.slice(input, start, end));
+            if Str.eq(name, "GET") { found = Command.Get; }
+            else if Str.eq(name, "SET") { found = Command.Set; }
+            else if Str.eq(name, "INCR") { found = Command.Incr; }
+            else if Str.eq(name, "DECR") { found = Command.Decr; }
+            else if Str.eq(name, "DEL") { found = Command.Del; }
+            else if Str.eq(name, "EXISTS") { found = Command.Exists; }
+            else if Str.eq(name, "PING") { found = Command.Ping; }
+            else if Str.eq(name, "ECHO") { found = Command.Echo; }
+            else if Str.eq(name, "DBSIZE") { found = Command.DbSize; }
+        }
+        found
+    }
+
+    fn ping(mut self, input: str, argc: u64) -> unit {
+        if argc == 2 { self.echo(input); } else { self.out.push_str("+PONG\r\n"); }
+    }
+
+    fn echo(mut self, input: str) -> unit {
+        let start = self.args.get(2);
+        let end = self.args.get(3);
+        self.bulk_header(end - start);
+        self.out.push_slice(input, start, end);
+        self.out.push_str("\r\n");
+    }
+
+    fn set(mut self, input: str, argc: u64) -> unit {
+        if argc > 3 {
+            self.error("ERR syntax error");
+            return;
+        }
+        let start = self.args.get(4);
+        let end = self.args.get(5);
+        self.store(input, input, start, end);
+        self.out.push_str("+OK\r\n");
+    }
+
+    fn get(mut self, input: str) -> unit {
+        let slot = self.find(input, 1);
+        if slot == 0 {
+            self.out.push_str("$-1\r\n");
+            return;
+        }
+        let start = self.starts.get(slot - 1);
+        let len = self.lens.get(slot - 1);
+        self.bulk_header(len);
+        let mut i = start;
+        let mut ascii = true;
+        while i < start + len {
+            if self.heap.get(i) > 127 { ascii = false; }
+            i = i + 1;
+        }
+        if ascii { self.push_bytes(start, start + len); } else { self.push_text(start, start + len); }
+        self.out.push_str("\r\n");
+    }
+
+    fn push_bytes(mut self, start: u64, end: u64) -> unit {
+        let mut i = start;
+        while i < end {
+            self.out.push_byte(self.heap.get(i));
+            i = i + 1;
+        }
+    }
+
+    // The interpreter takes a byte over 127 for a character, so it needs the decoded text. Bytes
+    // that are no text can only come from a native host, which keeps them as they are.
+    fn push_text(mut self, start: u64, end: u64) -> unit {
+        let mut decoded = false;
+        arena {
+            let mut bytes = Bytes.with_capacity(end - start);
+            let mut i = start;
+            while i < end {
+                bytes.push(self.heap.get(i));
+                i = i + 1;
+            }
+            let text = bytes.into_utf8();
+            decoded = text.is_ok();
+            self.out.push_str(text.unwrap_or(""));
+        }
+        if !decoded { self.push_bytes(start, end); }
+    }
+
+    fn delete(mut self, input: str, argc: u64) -> unit {
+        let mut removed = 0;
+        let mut arg = 1;
+        while arg < argc {
+            let slot = self.find(input, arg);
+            if slot != 0 {
+                self.release(slot);
+                arena { self.index.remove(self.key(input, arg)); }
+                removed = removed + 1;
+            }
+            arg = arg + 1;
+        }
+        self.integer(removed);
+    }
+
+    fn exists(mut self, input: str, argc: u64) -> unit {
+        let mut found = 0;
+        let mut arg = 1;
+        while arg < argc {
+            if self.find(input, arg) != 0 { found = found + 1; }
+            arg = arg + 1;
+        }
+        self.integer(found);
+    }
+
+    fn size(mut self) -> unit {
+        let keys = self.index.len();
+        self.integer(keys);
+    }
+
+    fn step(mut self, input: str, up: bool) -> unit {
+        let slot = self.find(input, 1);
+        let mut value: i64 = 0;
+        if slot != 0 {
+            let stored = self.read_integer(slot);
+            if stored.is_none() {
+                self.error("ERR value is not an integer or out of range");
+                return;
+            }
+            value = stored.unwrap_or(0);
+        }
+        if (up && value == I64.MAX) || (!up && value == I64.MIN) {
+            self.error("ERR increment or decrement would overflow");
+            return;
+        }
+        let next = if up { increment(value) } else { decrement(value) };
+        arena {
+            let mut text = StrBuf.new();
+            if next < 0 { text.push_byte(45); }
+            text.push_u64(magnitude(next));
+            self.store(input, text.as_str(), 0, text.len());
+            self.out.push_byte(58);
+            self.out.push_str(text.as_str());
+            self.out.push_str("\r\n");
+        }
+    }
+
+    // Only the form that a number is written in, without spaces, "+" or leading zeros.
+    fn read_integer(self, slot: u64) -> Option<i64> {
+        let start = self.starts.get(slot - 1);
+        let end = start + self.lens.get(slot - 1);
+        if start == end { return Option<i64>.None; }
+        let negative = self.heap.get(start) == 45;
+        let first = if negative { start + 1 } else { start };
+        if first == end { return Option<i64>.None; }
+        if self.heap.get(first) == 48 {
+            if negative || end - first > 1 { return Option<i64>.None; }
+            return Option<i64>.Some { value: 0 };
+        }
+        let mut n: i64 = 0;
+        let mut i = first;
+        while i < end {
+            let b = self.heap.get(i);
+            if b < 48 || b > 57 { return Option<i64>.None; }
+            let digit: i64 = b - 48;
+            if n < -922337203685477580 || (n == -922337203685477580 && digit > 8) {
+                return Option<i64>.None;
+            }
+            n = append_negative_digit(n, digit);
+            i = i + 1;
+        }
+        if negative { return Option<i64>.Some { value: n }; }
+        if n == I64.MIN { return Option<i64>.None; }
+        Option<i64>.Some { value: -n }
+    }
+
+    // A map can keep this string, so it is not a view of a buffer that changes.
+    fn key(self, input: str, arg: u64) -> str {
+        Str.slice(input, self.args.get(arg * 2), self.args.get(arg * 2 + 1))
+    }
+
+    // The slot of the key, or 0.
+    fn find(self, input: str, arg: u64) -> u64 {
+        let mut slot = 0;
+        arena { slot = self.index.get_or(self.key(input, arg), 0); }
+        slot
+    }
+
+    // Sets the key in argument 1 to `text[start..end]`.
+    fn store(mut self, input: str, text: str, start: u64, end: u64) -> unit {
+        let len = end - start;
+        let size = block_size(len);
+        let mut slot = self.find(input, 1);
+        if slot == 0 || self.sizes.get(slot - 1) != size {
+            if slot != 0 { self.release(slot); }
+            slot = self.acquire(size);
+            arena { self.index.set(self.key(input, 1), slot); }
+        }
+        self.lens.set(slot - 1, len);
+        let block = self.starts.get(slot - 1);
+        let mut i = 0;
+        while i < len {
+            self.heap.set(block + i, Str.byte_at(text, start + i));
+            i = i + 1;
+        }
+    }
+
+    fn acquire(mut self, size: u64) -> u64 {
+        let slot = self.free.get_or(size, 0);
+        if slot != 0 {
+            self.free.set(size, self.lens.get(slot - 1));
+            return slot;
+        }
+        self.starts.push(self.heap.len());
+        self.sizes.push(size);
+        self.lens.push(0);
+        let mut i = 0;
+        while i < size {
+            self.heap.push(0);
+            i = i + 1;
+        }
+        self.starts.len()
+    }
+
+    fn release(mut self, slot: u64) -> unit {
+        let size = self.sizes.get(slot - 1);
+        self.lens.set(slot - 1, self.free.get_or(size, 0));
+        self.free.set(size, slot);
+    }
+
+    fn error(mut self, reason: str) -> unit {
+        self.out.push_byte(45);
+        self.out.push_str(reason);
+        self.out.push_str("\r\n");
+    }
+
+    fn integer(mut self, n: u64) -> unit {
+        self.out.push_byte(58);
+        self.out.push_u64(n);
+        self.out.push_str("\r\n");
+    }
+
+    fn bulk_header(mut self, len: u64) -> unit {
+        self.out.push_byte(36);
+        self.out.push_u64(len);
+        self.out.push_str("\r\n");
+    }
+}

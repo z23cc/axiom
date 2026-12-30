@@ -1,0 +1,48 @@
+module server
+import core;
+
+// The host. It moves bytes between the clients and one `Kv`, and decides nothing about them.
+extern fn axiom_tcp_listen(port: u64) -> Ptr uses { Net };
+extern fn axiom_tcp_port(server: Ptr) -> u64 uses { Net };
+extern fn axiom_tcp_wait(server: Ptr) -> u64 uses { Net };
+extern fn axiom_tcp_input(server: Ptr) -> str uses { Net };
+extern fn axiom_tcp_reply(server: Ptr, used: u64, reply: str) -> unit uses { Net };
+extern fn axiom_tcp_hangup(server: Ptr, reply: str) -> unit uses { Net };
+extern fn axiom_tcp_close(server: Ptr) -> unit uses { Net };
+
+// Serves until a signal, or until `limit` commands have run. Returns how many did.
+fn serve(server: Ptr, limit: u64) -> u64 uses { Ffi, Net } {
+    let mut kv = Kv.new();
+    let mut served = 0;
+    while served < limit {
+        let unread = sanitize(axiom_tcp_wait(server));
+        if unread == 0 { break; }
+        let input = sanitize(axiom_tcp_input(server));
+        let fed = kv.feed(input, limit - served);
+        served = served + fed.commands;
+        if fed.close {
+            axiom_tcp_hangup(server, kv.reply());
+        } else if fed.used == 0 && Str.len(input) < unread {
+            axiom_tcp_hangup(server, "-ERR Protocol error: zero byte\r\n");
+        } else {
+            axiom_tcp_reply(server, fed.used, kv.reply());
+        }
+    }
+    served
+}
+
+// server [port] [commands]
+fn main() -> u64 uses { Ffi, Net, Io, Console } {
+    let port = if Io.argc() > 1 { Str.to_u64(Io.arg(1)) } else { 6380 };
+    let commands = if Io.argc() > 2 { Str.to_u64(Io.arg(2)) } else { 0 };
+    let server = sanitize(axiom_tcp_listen(port));
+    let bound = sanitize(axiom_tcp_port(server));
+    if bound == 0 {
+        Console.print("cannot listen on port", port);
+        Io.exit(1);
+    }
+    Console.print("listening on 127.0.0.1 port", bound);
+    let served = serve(server, if commands == 0 { U64.MAX } else { commands });
+    axiom_tcp_close(server);
+    served
+}
