@@ -597,8 +597,16 @@ impl<'a> SmtBuilder<'a> {
             );
         }
 
+        // A found invariant need not say all that is true after the loop, and nobody promised it.
+        let forget = |this: &mut Self, prefix: &str, state: &mut SymState| {
+            if synthesized {
+                this.untracked(|this| this.havoc_proven(effects, prefix, state))
+            } else {
+                this.havoc_proven(effects, prefix, state)
+            }
+        };
         let mut ind_state = cur.clone();
-        self.havoc_proven(effects, "inv", &mut ind_state)?;
+        forget(self, "inv", &mut ind_state)?;
         for inv in invariants {
             let holds =
                 self.in_mode(known, |this| this.eval_scalar(inv, &mut ind_state, initial))?;
@@ -645,7 +653,7 @@ impl<'a> SmtBuilder<'a> {
         }
 
         let mut post_loop = cur;
-        self.havoc_proven(effects, "postloop", &mut post_loop)?;
+        forget(self, "postloop", &mut post_loop)?;
         for inv in invariants {
             let holds =
                 self.in_mode(known, |this| this.eval_scalar(inv, &mut post_loop, initial))?;
