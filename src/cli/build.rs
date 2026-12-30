@@ -664,7 +664,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
 
             interp.world.live_console = true;
             let outcome = interp.run_entry(&fn_name, &mut []);
-            if let (Outcome::Value(_) | Outcome::Exit(0), Some(s)) = (&outcome, &store_opt) {
+            if let (Outcome::Value(_) | Outcome::Exit(_), Some(s)) = (&outcome, &store_opt) {
                 if let Err(e) = s.sync_from_world(&ws.merged, &interp.world) {
                     eprintln!("sqlite persistence failed: {e}");
                     process::exit(1);

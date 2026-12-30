@@ -118,7 +118,7 @@ fn run_db_stores_the_rows_of_a_run_that_succeeds() {
     for (nth, (end, status, rows)) in [
         ("", 0, 2),
         ("Io.exit(0);", 0, 1),
-        ("Io.exit(1);", 1, 0),
+        ("Io.exit(1);", 1, 1),
         ("assert(false);", 1, 0),
     ]
     .into_iter()
