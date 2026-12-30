@@ -1877,3 +1877,401 @@ fn an_assertion_stops_at_its_place_in_the_program() {
         1,
     );
 }
+
+/// A program with `items` and a `main` that has `body`. `lg` adds the digit `n` to the log `c`.
+fn logged(items: &str, body: &str) -> String {
+    format!(
+        "module order
+         fn lg(mut c: u64, n: u64) -> u64 {{ c = c * 10 + n; n }}
+         {items}
+         fn main() -> u64 {{ let mut c = 0; {body} }}"
+    )
+}
+
+/// The operands of an expression run from left to right, also when a later one is a literal.
+#[test]
+fn a_vector_literal_waits_for_the_operands_on_its_left() {
+    for (items, body, value) in [
+        (
+            "",
+            "let s = lg(mut c, 1) + [lg(mut c, 2), 5].len() + lg(mut c, 3); c * 10 + s",
+            1236,
+        ),
+        (
+            "",
+            "let s = lg(mut c, 1) + (lg(mut c, 2) + [lg(mut c, 3), [lg(mut c, 4), 5].len()].len());
+             c * 10 + s",
+            12345,
+        ),
+        (
+            "struct P { a: u64, v: Vec, b: u64 }",
+            "let p = P { a: lg(mut c, 1), v: [lg(mut c, 2), 5], b: lg(mut c, 3) };
+             c * 1000 + p.a * 100 + p.v.get(0) * 10 + p.b",
+            123123,
+        ),
+        (
+            "",
+            "let v = [lg(mut c, 1), [lg(mut c, 2), 5].len(), lg(mut c, 3)];
+             c * 1000 + v[0] * 100 + v[1] * 10 + v[2]",
+            123123,
+        ),
+        (
+            "",
+            "let mut n = 0;
+             for i in lg(mut c, 1)..[lg(mut c, 2), 5, 6, 7].len() { n = n * 10 + i; }
+             c * 1000 + n",
+            12123,
+        ),
+        // A loop makes the literal again in each round.
+        (
+            "",
+            "let mut n = 0;
+             while lg(mut c, 1) + n < [lg(mut c, 2), 5, 6].len() { n = n + 1; }
+             c * 10 + n",
+            1212122,
+        ),
+    ] {
+        agree(&logged(items, body), value);
+    }
+
+    // Wasm does not build this program.
+    let text = "let s = f\"{lg(mut c, 1)}{[lg(mut c, 2), 5].len()}{lg(mut c, 3)}\";
+        c * 1000 + Str.to_u64(s)";
+    runs(&logged("", text), ALL, "123123");
+
+    // Only the interpreter and LLVM have a variant with more than one field.
+    let variant = "let e = E.Some { a: lg(mut c, 1), n: [lg(mut c, 2), 5].len(), b: lg(mut c, 3) };
+        match e { E.Some(s) => c * 1000 + s.a * 100 + s.n * 10 + s.b, E.None => 0 }";
+    runs(
+        &logged("enum E { None, Some { a: u64, n: u64, b: u64 } }", variant),
+        &[ALL[0], ALL[ALL.len() - 1]],
+        "123123",
+    );
+}
+
+/// An operand has the value from before a later operand changes the variable, whatever its type.
+#[test]
+fn an_operand_keeps_its_value_when_a_later_literal_changes_the_variable() {
+    for (field, ty, init, left, change, result, value) in [
+        (
+            "u64",
+            "u64",
+            "1",
+            "x",
+            "x = 9",
+            "r.left * 100 + r.n * 10 + x",
+            129,
+        ),
+        (
+            "f64",
+            "f64",
+            "1.5",
+            "x",
+            "x = 9.0",
+            "if r.left == 1.5 && x == 9.0 { r.n } else { 0 }",
+            2,
+        ),
+        (
+            "i64",
+            "i64",
+            "-7",
+            "x",
+            "x = 9",
+            "if r.left < 0 && r.left == -7 && x == 9 { r.n } else { 0 }",
+            2,
+        ),
+        (
+            "str",
+            "str",
+            "\"12\"",
+            "x",
+            "x = \"3\"",
+            "Str.to_u64(r.left) * 100 + r.n * 10 + Str.to_u64(x)",
+            1223,
+        ),
+        (
+            "P",
+            "P",
+            "P { a: 1, b: 2 }",
+            "x",
+            "x.b = 9",
+            "r.left.b * 100 + r.n * 10 + x.b",
+            229,
+        ),
+        (
+            "u64",
+            "P",
+            "P { a: 1, b: 2 }",
+            "x.b",
+            "x.b = 9",
+            "r.left * 100 + r.n * 10 + x.b",
+            229,
+        ),
+        (
+            "u64",
+            "Vec",
+            "[1, 2]",
+            "x[1]",
+            "x[1] = 9",
+            "r.left * 100 + r.n * 10 + x[1]",
+            229,
+        ),
+    ] {
+        agree(
+            &format!(
+                "module m
+                 struct P {{ a: u64, b: u64 }}
+                 struct R {{ left: {field}, n: u64 }}
+                 fn change(mut x: {ty}) -> u64 {{ {change}; 7 }}
+                 fn main() -> u64 {{
+                     let mut x: {ty} = {init};
+                     let r = R {{ left: {left}, n: [change(mut x), 5].len() }};
+                     {result}
+                 }}"
+            ),
+            value,
+        );
+    }
+}
+
+/// An `if` that is an operand runs in its place, and what it changes is new only after it.
+#[test]
+fn an_if_waits_for_the_operands_on_its_left() {
+    for (items, body, value) in [
+        (
+            "",
+            "let mut k = 1; let s = k + if k == 1 { k = 50; 2 } else { 0 }; s * 100 + k",
+            350,
+        ),
+        (
+            "",
+            "let mut k = 1;
+             let s = k + if k == 1 { k = 2; 10 } else { 0 }
+                 + k * 100 + if k == 2 { k = 3; 1000 } else { 0 };
+             s * 10 + k",
+            12113,
+        ),
+        (
+            "",
+            "let mut x = 1.5;
+             let s = x + if x == 1.5 { x = 9.0; 1.0 } else { 0.0 };
+             if s == 2.5 && x == 9.0 { 1 } else { 0 }",
+            1,
+        ),
+        (
+            "",
+            "let mut x: i64 = -7; let one: i64 = 1; let two: i64 = 2;
+             let q = x / if x < one { x = one; two } else { one };
+             if q == -3 && x == one { 1 } else { 0 }",
+            1,
+        ),
+        (
+            "struct P { a: u64, b: u64 }",
+            "let mut p = P { a: 1, b: 2 };
+             let s = p.a + if p.a == 1 { p.a = 50; p.b } else { 0 };
+             s * 100 + p.a",
+            350,
+        ),
+        (
+            "",
+            "let mut v = [5, 6];
+             let s = v[0] + if v[0] == 5 { v[0] = 9; 1 } else { 0 };
+             s * 10 + v[0]",
+            69,
+        ),
+        (
+            "",
+            "let mut v = [5, 6];
+             let s = v.pop() * 10 + if v.len() == 1 { v.push(7); 3 } else { 4 };
+             s * 10 + v.len()",
+            632,
+        ),
+        (
+            "",
+            "let mut v = [5, 6]; let mut k = 1;
+             v.set(k, if k == 1 { k = 0; 9 } else { 0 });
+             v[0] * 100 + v[1] * 10 + k",
+            590,
+        ),
+        (
+            "fn g(a: u64, b: u64) -> u64 { a * 1000 + b }",
+            "let mut k = 1; g(k, if k == 1 { k = 50; k } else { 0 })",
+            1050,
+        ),
+    ] {
+        agree(&logged(items, body), value);
+    }
+}
+
+/// The right side of `&&` or `||` runs only if the left side says so, and then in its own order.
+#[test]
+fn the_right_side_of_and_and_or_runs_only_if_needed() {
+    for (body, value) in [
+        (
+            "let b = lg(mut c, 1) == 1 && lg(mut c, 2) == [lg(mut c, 3), 5].len();
+             if b { c } else { 0 }",
+            123,
+        ),
+        (
+            "let b = lg(mut c, 1) == 9 || lg(mut c, 2) == [lg(mut c, 3), 5].len();
+             if b { c } else { 0 }",
+            123,
+        ),
+        (
+            "let b = lg(mut c, 1) == 9 && lg(mut c, 2) == [lg(mut c, 3), 5].len();
+             if b { 0 } else { c }",
+            1,
+        ),
+        (
+            "let mut k = 1; let b = k == 9 && if k == 1 { k = 5; true } else { false };
+             if b { 0 } else { k }",
+            1,
+        ),
+        (
+            "let mut k = 1; let b = k == 1 && if k == 1 { k = 5; true } else { false };
+             if b { k } else { 0 }",
+            5,
+        ),
+        (
+            "let mut k = 1; let b = k == 1 || if k == 1 { k = 5; true } else { false };
+             if b { k } else { 0 }",
+            1,
+        ),
+        (
+            "let mut k = 1; let b = k == 9 || if k == 1 { k = 5; true } else { false };
+             if b { k } else { 0 }",
+            5,
+        ),
+    ] {
+        agree(&logged("", body), value);
+    }
+}
+
+/// `v[i] += e` runs `i` once and first, then `e`, and then reads the old element.
+#[test]
+fn an_indexed_assignment_runs_its_index_once_and_first() {
+    let items = "fn next(mut c: u64) -> u64 { let r = c; c = c + 1; r }
+         fn five(mut v: Vec) -> u64 { v[0] = 5; 3 }
+         fn five_in(mut m: Map<u64, u64>) -> u64 { m.set(0, 5); 3 }";
+    let vector = "c * 1000 + v[0] * 100 + v[1] * 10 + v[2]";
+    let map = "let mut m = Map<u64, u64>.new(); m.set(0, 2); m.set(1, 6);";
+    for (body, value) in [
+        (
+            format!("let mut v = [1, 2, 3]; v[next(mut c)] += 6; {vector}"),
+            1723,
+        ),
+        (
+            format!("let mut v = [5, 2, 3]; v[next(mut c)] -= 1; {vector}"),
+            1423,
+        ),
+        (
+            format!("{map} m[next(mut c)] += 2; c * 100 + m.get(0) * 10 + m.get(1)"),
+            146,
+        ),
+        // The value changes the element before `+=` reads it.
+        (
+            format!("let mut v = [1, 2, 3]; v[0] += five(mut v); {vector}"),
+            823,
+        ),
+        (
+            format!("{map} m[0] += five_in(mut m); m.get(0) * 10 + m.get(1)"),
+            86,
+        ),
+    ] {
+        agree(&logged(items, &body), value);
+    }
+
+    // The interpreter still runs the value before the index.
+    for (body, value) in [
+        (
+            format!("let mut v = [1, 2, 3]; v[lg(mut c, 1)] += lg(mut c, 2); {vector}"),
+            "12143",
+        ),
+        (
+            format!("let mut v = [1, 2, 3]; v[lg(mut c, 1)] = [lg(mut c, 2), 5].len(); {vector}"),
+            "12123",
+        ),
+        (
+            format!(
+                "let mut v = [1, 2, 3]; v[c] = if c == 0 {{ c = 2; 7 }} else {{ 0 }}; {vector}"
+            ),
+            "2723",
+        ),
+        (
+            format!("{map} m[lg(mut c, 1)] += lg(mut c, 2); c * 10 + m.get(1)"),
+            "128",
+        ),
+    ] {
+        runs(&logged(items, &body), &ALL[1..], value);
+    }
+}
+
+/// A closure that is an argument has the values from before the arguments after it.
+#[test]
+fn a_closure_reads_what_it_captures_before_the_later_arguments() {
+    let items = "struct S { n: u64 }
+         fn ap(f: fn(u64) -> u64, x: u64) -> u64 { f(x) }
+         fn mid(a: u64, f: fn(u64) -> u64, x: u64) -> u64 { a * 1000 + f(x) }
+         fn two(f: fn(u64) -> u64, x: u64, g: fn(u64) -> u64, y: u64) -> u64 {
+             f(x) * 100 + g(y)
+         }
+         fn half(f: fn(f64) -> f64, x: f64) -> f64 { f(x) }
+         fn set(mut s: S) -> u64 { s.n = 50; 3 }
+         fn nine(mut k: f64) -> f64 { k = 9.0; 3.0 }
+         fn more(mut k: u64) -> u64 { let r = k; k = k + 10; r }";
+    for (body, value) in [
+        (
+            "let mut k = 10; ap(|x| x + k, if k > 1 { k = 50; 3 } else { 4 }) * 100 + k",
+            1350,
+        ),
+        (
+            "let mut s = S { n: 10 }; ap(|x| x + s.n, set(mut s)) * 100 + s.n",
+            1350,
+        ),
+        // The argument before the closure has already changed `k`.
+        (
+            "let mut k = 10; mid(more(mut k), |x| x + k, more(mut k)) * 100 + k",
+            1004030,
+        ),
+        (
+            "let mut k = 1;
+             two(|x| x + k, if k == 1 { k = 5; 2 } else { 0 },
+                 |y| y * k, if k == 5 { k = 9; 3 } else { 0 }) * 10 + k",
+            3159,
+        ),
+        (
+            "let mut k = 1.5; let s = half(|x| x + k, nine(mut k));
+             if s == 4.5 && k == 9.0 { 1 } else { 0 }",
+            1,
+        ),
+    ] {
+        agree(&logged(items, body), value);
+    }
+}
+
+/// A name in an inner block hides the outer one only in that block.
+#[test]
+fn an_inner_vector_does_not_change_the_outer_map_of_its_name() {
+    for (inner, value) in [
+        ("if m.len() == 2 { let m = [7, 8]; s = m[0]; }", 10),
+        (
+            "if m.len() == 9 { s = 5; } else { let m = [7, 8]; s = m[1]; }",
+            11,
+        ),
+        ("for k in 0..1 { let m = [7, 8]; s = m[k]; }", 10),
+        ("while s == 0 { let m = [7, 8]; s = m[0]; }", 10),
+        (
+            "s = if m.len() == 2 { let m = [7, 8]; m[1] } else { 0 };",
+            11,
+        ),
+    ] {
+        let body = format!(
+            "let mut m = Map<u64, u64>.new(); m.set(0, 1); m.set(1, 2);
+             let mut s = 0;
+             {inner}
+             for i in 0..m.len() {{ s += m[i]; }}
+             s"
+        );
+        agree(&logged("", &body), value);
+    }
+}
