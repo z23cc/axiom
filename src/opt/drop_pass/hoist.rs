@@ -331,13 +331,14 @@ impl Scope<'_, '_> {
                 continue;
             }
             let is_new = role == Role::Value && self.ctor(operand, None).is_some();
+            let moves_out = self.needs_place(operand);
             if (is_new && uses[nth] == Use::Reads)
-                || self.to_bind(operand).is_some()
+                || moves_out
                 || (owners_changed && can_leave(operand))
             {
                 count = Some(nth);
             }
-            owners_changed |= role == Role::Value && self.changes_owners(operand);
+            owners_changed |= role == Role::Value && (moves_out || self.changes_owners(operand));
         }
         if owners_changed && branches_can_leave(e) {
             count = Some(1);
@@ -439,9 +440,11 @@ impl Scope<'_, '_> {
 
     /// Moves the new owners out of the operands `first` and `then` of a statement.
     pub(super) fn hoist_in_order(&mut self, first: &mut Expr, then: &mut Expr) {
-        self.hoist(first);
+        self.split_short_circuits(first);
         self.split_short_circuits(then);
-        if self.needs_place(then) || (self.changes_owners(first) && can_leave(then)) {
+        let ends_owners = self.needs_place(first) || self.changes_owners(first);
+        self.hoist_operands(first);
+        if self.needs_place(then) || (ends_owners && can_leave(then)) {
             let mut names = BTreeSet::new();
             collect_all_vars_in_expr(then, &mut names);
             self.bind(first, Use::Keeps, &names);
