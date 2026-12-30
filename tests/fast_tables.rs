@@ -379,6 +379,36 @@ fn preceding_unrelated_table_invalidates_embedded_table_id() {
 }
 
 #[test]
+fn a_compiled_table_refuses_a_column_that_holds_more_than_a_word() {
+    for (ty, value, get) in [
+        ("Vec", "[42]", "v.get(0)"),
+        ("Map", "one()", "v.get(1)"),
+        ("P", "P { a: 42, b: 1 }", "v.a"),
+    ] {
+        let column = if ty == "Map" { "Map<u64, u64>" } else { ty };
+        let source = format!(
+            "module m
+struct P {{ a: u64, b: u64 }}
+table T {{
+    k: u64,
+    v: {column},
+}}
+fn one() -> Map<u64, u64> {{ let mut m = Map<u64, u64>.new(); m.set(1, 42); m }}
+fn add() uses {{ T }} {{ T.insert(1, {value}); }}
+fn main() -> u64 uses {{ T }} {{ add(); T[0].{get} }}"
+        );
+        runs(&source, &ALL[..1], "42");
+        let message = format!(
+            "line 5: a compiled program cannot keep a `{ty}` in the table column T.v; a column holds"
+        );
+        for args in &ALL[1..] {
+            let (_, err) = support::cli(&source, args, 1);
+            assert!(err.contains(&message), "{args:?}: {source}\n{err}");
+        }
+    }
+}
+
+#[test]
 fn fast_rejects_gpu_table_operations() {
     let dir = TestDir::new("gpu");
     let out = dir
