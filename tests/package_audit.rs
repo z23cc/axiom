@@ -248,7 +248,9 @@ fn a_refused_init_writes_nothing() {
         let root = temp_folder();
         let dir = root.join("app");
         let (code, out, err) = axiom(&["init", dir.to_str().unwrap(), "--name", name]);
-        if code != Some(1) || !err.starts_with("axiom init: ") || dir.exists() {
+        // An option without a value is an error of usage.
+        let expected = if name.is_empty() { 2 } else { 1 };
+        if code != Some(expected) || !err.starts_with("axiom init: ") || dir.exists() {
             let written = dir.exists();
             wrong.push(format!(
                 "--name {name:?}: {code:?}, folder {written}\n{out}{err}"
