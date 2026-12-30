@@ -64,11 +64,19 @@ static ssize_t ax_send_some(int fd, const char* bytes, size_t n) {
 // === HttpRouter: the routes ===
 typedef const char* (*AxHttpHandlerFn)(const char* param, const char* body);
 
+// A handler with data of its own. The reply is from malloc, or NULL if the handler failed.
+typedef struct {
+    char* (*call)(void* data, const char* param, const char* body);
+    void (*drop)(void* data);
+    void* data;
+} AxHttpHost;
+
 typedef struct {
     char* methods[64];
     char* paths[64];
     char* bodies[64];
     AxHttpHandlerFn handlers[64];
+    AxHttpHost hosts[64];
     uint64_t count;
     uint64_t refs;
     AxMemScope* owner;
@@ -82,6 +90,7 @@ static void ax_destroy_http_router(void* rp) {
         free(r->methods[i]);
         free(r->paths[i]);
         free(r->bodies[i]);
+        if (r->hosts[i].drop) r->hosts[i].drop(r->hosts[i].data);
     }
     if (r->owner) {
         __atomic_sub_fetch(&r->owner->live, 1, __ATOMIC_RELAXED);
@@ -132,6 +141,20 @@ void axiom_http_router_route_fn(void* rp, const char* method, const char* path, 
     r->bodies[r->count] = ax_strdup("");
     r->handlers[r->count] = (AxHttpHandlerFn)fn_ptr;
     r->count++;
+}
+
+// Takes `data`.
+void axiom_http_router_route_host(
+    void* rp, const char* method, const char* path,
+    char* (*call)(void* data, const char* param, const char* body), void (*drop)(void* data), void* data
+) {
+    AxHttpRouter* r = (AxHttpRouter*)rp;
+    if (!r || r->count >= 64) {
+        drop(data);
+        return;
+    }
+    r->hosts[r->count] = (AxHttpHost){ .call = call, .drop = drop, .data = data };
+    axiom_http_router_route_method(r, method, path, "");
 }
 
 void axiom_http_router_route(void* rp, const char* path, const char* body) {
@@ -737,6 +760,7 @@ enum {
 typedef struct AxHttpJob {
     AxTcpConn* conn;
     AxHttpHandlerFn handler;
+    AxHttpHost host;
     char* param;
     const char* body;
     char* reply;  // NULL if the handler failed.
@@ -876,6 +900,10 @@ static void ax_http_answer(AxTcpServer* s, AxTcpConn* c, const char* status, con
 
 static void ax_http_handle(void* raw) {
     AxHttpJob* job = raw;
+    if (job->host.call) {
+        job->reply = job->host.call(job->host.data, job->param, job->body);
+        return;
+    }
     const char* reply = job->handler(job->param, job->body);
     // It can be in memory that the next handler on this thread uses.
     job->reply = ax_strdup(reply ? reply : "");
@@ -960,7 +988,7 @@ static void ax_http_route(AxHttpServer* h, AxTcpConn* c) {
         ax_http_answer(h->tcp, c, "200 OK", h->fixed, strlen(h->fixed));
     } else if (i == r->count) {
         ax_http_answer(h->tcp, c, "404 Not Found", "Not Found", 9);
-    } else if (r->handlers[i]) {
+    } else if (r->handlers[i] || r->hosts[i].call) {
         AxSpan param = { 0 };
         ax_route_match(r->paths[i], path, NULL, NULL, &param);
         AxHttpJob* job = calloc(1, sizeof(*job));
@@ -973,7 +1001,9 @@ static void ax_http_route(AxHttpServer* h, AxTcpConn* c) {
         }
         if (param.len) memcpy(text, param.text, param.len);
         text[param.len] = '\0';
-        *job = (AxHttpJob){ .conn = c, .handler = r->handlers[i], .param = text, .body = body };
+        *job = (AxHttpJob){
+            .conn = c, .handler = r->handlers[i], .host = r->hosts[i], .param = text, .body = body
+        };
         c->busy = 1;
         h->busy++;
         if (h->concurrent && ax_http_enqueue(h, job)) {

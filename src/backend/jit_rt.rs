@@ -293,6 +293,14 @@ extern "C" {
         path: *const i8,
         fn_ptr: *mut c_void,
     );
+    pub fn axiom_http_router_route_host(
+        r: *mut c_void,
+        method: *const i8,
+        path: *const i8,
+        call: unsafe extern "C" fn(*mut c_void, *const i8, *const i8) -> *mut i8,
+        drop: unsafe extern "C" fn(*mut c_void),
+        data: *mut c_void,
+    );
     pub fn axiom_http_router_serve(r: *mut c_void, port: u64) -> u64;
     pub fn axiom_http_router_serve_async(r: *mut c_void, port: u64) -> u64;
     pub fn axiom_u64_to_str(v: u64) -> *const i8;
