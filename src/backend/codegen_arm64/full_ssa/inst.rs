@@ -1155,17 +1155,45 @@ impl Arm64Emitter {
                         self.emit_str_base_word(0, 31, ci);
                     }
                 }
-                for w in workers {
+                if (self.jit_mode || self.obj_mode) && workers.len() > 1 {
+                    let n = workers.len();
+                    let arr_bytes = (n * 8).div_ceil(16) * 16;
+                    self.emit_sub_sp_imm(2 * arr_bytes);
+                    self.cur_fn_used_abs_addr = true;
                     if cap_bytes > 0 {
-                        self.emit(0x9100_03e0); // MOV X0, SP
+                        self.emit(0x9100_03e9); // MOV X9, SP
+                        self.emit_imm64_reg(10, (2 * arr_bytes) as u64);
+                        self.emit(0x8b0a_0129); // ADD X9, X9, X10 (cap_ptr)
                     } else {
-                        self.emit_imm64_reg(0, 0);
+                        self.emit_imm64_reg(9, 0);
                     }
-                    let site = self.emit(0);
-                    self.call_patches.push((site, w.clone()));
-                }
-                if cap_bytes > 0 {
-                    self.emit_add_sp_imm(cap_bytes);
+                    let ctxs_word_base = arr_bytes / 8;
+                    for (wi, w) in workers.iter().enumerate() {
+                        let site = self.emit(0);
+                        self.emit(0);
+                        self.fn_addr_patches.push((site, w.clone())); // X0 = worker
+                        self.emit_str_base_word(0, 31, wi);
+                        self.emit_str_base_word(9, 31, ctxs_word_base + wi);
+                    }
+                    self.emit_imm64_reg(0, n as u64); // X0 = count
+                    self.emit(0x9100_03e1); // MOV X1, SP (fns)
+                    self.emit_imm64_reg(2, arr_bytes as u64);
+                    self.emit(0x8b02_0022); // ADD X2, X1, X2 (ctxs)
+                    self.emit_ext_rt_call("axiom_ws_parallel_tasks")?;
+                    self.emit_add_sp_imm(2 * arr_bytes + cap_bytes);
+                } else {
+                    for w in workers {
+                        if cap_bytes > 0 {
+                            self.emit(0x9100_03e0); // MOV X0, SP
+                        } else {
+                            self.emit_imm64_reg(0, 0);
+                        }
+                        let site = self.emit(0);
+                        self.call_patches.push((site, w.clone()));
+                    }
+                    if cap_bytes > 0 {
+                        self.emit_add_sp_imm(cap_bytes);
+                    }
                 }
             }
             SsaOp::GlobalClockNow => {

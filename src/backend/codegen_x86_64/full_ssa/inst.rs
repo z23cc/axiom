@@ -1084,20 +1084,52 @@ impl X86Emitter {
                         self.emit_i32((ci * 8) as i32);
                     }
                 }
-                for w in workers {
+                if (self.jit_mode || self.obj_mode) && workers.len() > 1 {
+                    let n = workers.len();
+                    let arr_bytes = (n * 8).div_ceil(16) * 16;
+                    self.emit(&[0x48, 0x81, 0xec]);
+                    self.emit_u32((2 * arr_bytes) as u32);
+                    self.cur_fn_used_abs_addr = true;
                     if cap_bytes > 0 {
-                        self.emit(&[0x48, 0x89, 0xe7]); // MOV RDI, RSP
+                        self.emit(&[0x48, 0x8d, 0x94, 0x24]); // LEA RDX, [RSP + 2*arr_bytes]
+                        self.emit_i32((2 * arr_bytes) as i32);
                     } else {
-                        self.emit(&[0x31, 0xff]); // XOR EDI, EDI
+                        self.emit(&[0x31, 0xd2]); // XOR EDX, EDX
                     }
-                    self.emit(&[0xe8]);
-                    let p = self.code.len();
-                    self.emit_i32(0);
-                    self.call_patches.push((p, w.clone()));
-                }
-                if cap_bytes > 0 {
+                    for (wi, w) in workers.iter().enumerate() {
+                        self.emit(&[0x48, 0x8d, 0x05]); // LEA RAX, [RIP + rel32]
+                        let rel_pos = self.code.len();
+                        self.emit_i32(0);
+                        self.fn_addr_patches.push((rel_pos, w.clone()));
+                        self.emit(&[0x48, 0x89, 0x84, 0x24]); // MOV [RSP + wi*8], RAX
+                        self.emit_i32((wi * 8) as i32);
+                        self.emit(&[0x48, 0x89, 0x94, 0x24]); // MOV [RSP + arr_bytes + wi*8], RDX
+                        self.emit_i32((arr_bytes + wi * 8) as i32);
+                    }
+                    self.emit_imm64_rax(n as u64);
+                    self.emit(&[0x48, 0x89, 0xc7]); // MOV RDI, RAX (count)
+                    self.emit(&[0x48, 0x89, 0xe6]); // MOV RSI, RSP (fns)
+                    self.emit(&[0x48, 0x8d, 0x94, 0x24]); // LEA RDX, [RSP + arr_bytes] (ctxs)
+                    self.emit_i32(arr_bytes as i32);
+                    self.emit_x86_ext_rt_call("axiom_ws_parallel_tasks")?;
                     self.emit(&[0x48, 0x81, 0xc4]);
-                    self.emit_u32(cap_bytes as u32);
+                    self.emit_u32((2 * arr_bytes + cap_bytes) as u32);
+                } else {
+                    for w in workers {
+                        if cap_bytes > 0 {
+                            self.emit(&[0x48, 0x89, 0xe7]); // MOV RDI, RSP
+                        } else {
+                            self.emit(&[0x31, 0xff]); // XOR EDI, EDI
+                        }
+                        self.emit(&[0xe8]);
+                        let p = self.code.len();
+                        self.emit_i32(0);
+                        self.call_patches.push((p, w.clone()));
+                    }
+                    if cap_bytes > 0 {
+                        self.emit(&[0x48, 0x81, 0xc4]);
+                        self.emit_u32(cap_bytes as u32);
+                    }
                 }
             }
             SsaOp::GlobalClockNow => {
