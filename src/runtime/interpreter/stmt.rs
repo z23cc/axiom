@@ -259,9 +259,8 @@ impl<'a> Interpreter<'a> {
                 } => {
                     let s = self.eval_expr(start, env)?.as_i128().unwrap_or(0) as u64;
                     let e = self.eval_expr(end, env)?.as_i128().unwrap_or(0) as u64;
-                    if s < e {
-                        hidden.push((var.clone(), env.get(var).cloned()));
-                    }
+                    let before = vec![(var.clone(), env.get(var).cloned())];
+                    let mut returned = None;
                     for i in s..e {
                         self.tick()?;
                         if let Some(probe) = &mut self.probe {
@@ -271,7 +270,8 @@ impl<'a> Interpreter<'a> {
                         let flow = self.exec_block(body, env)?;
                         match flow {
                             ControlFlow::Return(v) if matches!(stmt, Stmt::ForRange { .. }) => {
-                                return Ok(ControlFlow::Return(v));
+                                returned = Some(v);
+                                break;
                             }
                             ControlFlow::Break => break,
                             ControlFlow::Continue
@@ -279,12 +279,18 @@ impl<'a> Interpreter<'a> {
                             | ControlFlow::Return(_) => {}
                         }
                     }
+                    end_scope(env, before);
+                    if let Some(v) = returned {
+                        return Ok(ControlFlow::Return(v));
+                    }
                 }
                 Stmt::ForIn {
                     var, iter, body, ..
                 } => {
-                    hidden.push((var.clone(), env.get(var).cloned()));
-                    if let ControlFlow::Return(v) = self.exec_for_in(var, iter, body, env)? {
+                    let before = vec![(var.clone(), env.get(var).cloned())];
+                    let flow = self.exec_for_in(var, iter, body, env)?;
+                    end_scope(env, before);
+                    if let ControlFlow::Return(v) = flow {
                         return Ok(ControlFlow::Return(v));
                     }
                 }
