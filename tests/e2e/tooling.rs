@@ -1267,13 +1267,14 @@ fn v17_zero_trust_c_bindgen_and_ai_native_lsp_v2_perf_codelens_synth() {
     let c_hdr = r#"
 // Minimal SQLite / C math header
 #include <stdint.h>
+#include <stddef.h>
 typedef struct sqlite3 sqlite3;
 int sqlite3_open(const char *filename, void **ppDb);
 double fast_hypot(double a, double b);
 uint64_t crc64_update(uint64_t acc, const void *buf, size_t len);
 void cleanup_ctx(void *ctx);
 "#;
-    let bg = bindgen_c_header(c_hdr, "c_interop");
+    let bg = bindgen_c_header(c_hdr, "c_interop").unwrap();
     assert!(
         bg.tier0_verified && bg.functions_bound == 4,
         "expected 4 valid Tier-0 verified extern fns: {:?}\n{}",
@@ -1282,7 +1283,7 @@ void cleanup_ctx(void *ctx);
     );
     assert!(bg
         .axiom_source
-        .contains("extern fn sqlite3_open(filename: str, ppDb: u64) -> i64"));
+        .contains("extern fn sqlite3_open(filename: str, ppDb: u64) -> i32"));
     assert!(bg
         .axiom_source
         .contains("extern fn fast_hypot(a: f64, b: f64) -> f64"));

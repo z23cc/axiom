@@ -85,8 +85,13 @@ pub fn get_str(json: &str, key: &str) -> Option<String> {
 
 /// Parse one complete JSON value, rejecting duplicate names and nesting beyond 128 containers.
 pub fn parse(input: &str) -> Option<Value> {
+    parse_nested(input, 128)
+}
+
+/// Like `parse`, with nesting up to `depth`. The caller needs a stack for it.
+pub(crate) fn parse_nested(input: &str, depth: usize) -> Option<Value> {
     let mut parser = Parser(input);
-    let value = parser.value(128)?;
+    let value = parser.value(depth)?;
     parser.space();
     parser.0.is_empty().then_some(value)
 }

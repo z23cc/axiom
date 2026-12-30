@@ -273,7 +273,7 @@ pub(super) fn run(state: &mut McpState, tool: &str, args: &Value) -> Result<Stri
         "axiom_bindgen" => bindgen::render_bindgen_json(&bindgen::bindgen_c_header(
             a.need("header")?,
             a.text("module_name").unwrap_or("c_ffi"),
-        )),
+        )?),
         "axiom_verify_loop" => cert::render_verify_loop_json(&cert::run_verify_loop(
             a.source()?,
             a.number("iters", 50_000),

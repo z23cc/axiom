@@ -2342,6 +2342,8 @@ fn wave8_c2_disk_csg_z3_proof_cache_and_production_c_bindgen() {
 #include <stdint.h>
 #include <stddef.h>
 
+#define SQLITE_API
+#define ZEXTERN extern
 #define SQLITE_OK 0
 #define SQLITE_ROW 100
 #define SQLITE_ERR_NEG (-1)
@@ -2373,8 +2375,13 @@ ZEXTERN int gzclose(gzFile file);
 
 #endif
 "#;
-    let rep =
-        axiom::ai::bindgen::bindgen_c_header_with_opts(real_c_header, "demo_c_libs", Some("zlib"));
+    let rep = axiom::ai::bindgen::bindgen_c_header_with_opts(
+        real_c_header,
+        "demo_c_libs",
+        Some("zlib"),
+        None,
+    )
+    .unwrap();
     assert!(
         rep.tier0_verified,
         "generated production C bindgen module MUST pass Tier 0 check with 0 errors:\n{}",

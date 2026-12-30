@@ -155,12 +155,20 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                 path.file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("c_ffi")
-                    .replace('-', "_")
+                    .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
             });
             let pkg = flag_val(args, "--pkg-config");
-            let rep =
-                crate::ai::bindgen::bindgen_c_header_with_opts(&hdr, &mod_name, pkg.as_deref());
-            if let Some(out_path) = flag_val(args, "-o") {
+            let rep = crate::ai::bindgen::bindgen_c_header_with_opts(
+                &hdr,
+                &mod_name,
+                pkg.as_deref(),
+                path.parent(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("bindgen error: {e}");
+                process::exit(1);
+            });
+            if let Some(out_path) = flag_val(args, "-o").filter(|_| rep.tier0_verified) {
                 if let Err(e) = write_output(Path::new(&out_path), &rep.axiom_source) {
                     eprintln!("{e}");
                     process::exit(1);
@@ -178,6 +186,10 @@ pub(super) fn dispatch_ai(cmd: &str, path: &Path, args: &[String], json_flag: bo
                     rep.tier0_verified,
                     rep.axiom_source
                 );
+            }
+            if !rep.tier0_verified {
+                eprintln!("bindgen error: the module does not pass Tier 0, so no file is written");
+                process::exit(2);
             }
         }
         "audit-diff" => {
