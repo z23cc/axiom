@@ -364,8 +364,12 @@ impl<'a> Interpreter<'a> {
     pub fn new(m: &'a Module, seed: u64) -> Self {
         let mut lowered = m.clone();
         crate::stdlib::link_referenced_stdlib(&mut lowered);
+        let mut templates = lowered.items.clone();
+        templates.retain(|item| matches!(item, Item::Fn(f) if !f.type_params.is_empty()));
         monomorphize_generic_fns(&mut lowered, OnUnknownType::KeepCall);
         crate::opt::generic_types::monomorphize_generic_types(&mut lowered);
+        // The calls that keep the name of a generic function run it as it is.
+        lowered.items.extend(templates);
         crate::opt::generic_types::erase_labels(&mut lowered);
         crate::opt::mono::lower_tries_and_ranges(&mut lowered);
         crate::opt::mono::mark_merged_stages(&mut lowered);
@@ -489,7 +493,7 @@ impl<'a> Interpreter<'a> {
 
         let mut env: BTreeMap<String, Value> = BTreeMap::new();
         for (p, val) in f.params.iter().zip(args.iter()) {
-            env.insert(p.name.clone(), self.conform(val.clone(), &p.ty));
+            env.insert(p.name.clone(), self.conform_in(&f, val.clone(), &p.ty));
         }
         if self.world.trace_enabled {
             self.world
@@ -566,8 +570,8 @@ impl<'a> Interpreter<'a> {
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Value, RuntimeFault> {
         let ret_val = match self.exec_block(&f.body, env) {
-            Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => self.conform(v, &f.ret_ty),
-            Ok(ControlFlow::Break | ControlFlow::Continue) => self.conform(Value::Unit, &f.ret_ty),
+            Ok(ControlFlow::Normal(v) | ControlFlow::Return(v)) => self.conform_in(f, v, &f.ret_ty),
+            Ok(ControlFlow::Break | ControlFlow::Continue) => Value::Unit,
             Err(fault) => {
                 self.world
                     .record_trace(f.span.line, "fault", fault.display(), env);

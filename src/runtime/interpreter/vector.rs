@@ -135,10 +135,13 @@ impl Vector {
     }
 
     /// The vector of a literal that is in no place with a declared type. A program can only count
-    /// the elements of one that mixes types, as in `[1, [2, 3]]`.
+    /// the elements of one that mixes containers with numbers, as in `[1, [2, 3]]`.
     pub(super) fn literal(items: &[Value]) -> Result<Self, RuntimeFault> {
-        Vector::holding(Elem::of_literal(items), items)
-            .or_else(|_| Vector::holding(Elem::Other, items))
+        let elem = match items.iter().any(|item| item.container().is_some()) {
+            true => Elem::Other,
+            false => Elem::of_literal(items),
+        };
+        Vector::holding(elem, items)
     }
 
     pub(super) fn range(lo: u64, hi: u64) -> Self {

@@ -148,6 +148,15 @@ impl Interpreter<'_> {
         }
     }
 
+    /// `conform` for a type in the signature of `f`. A type parameter says nothing about a value.
+    pub(super) fn conform_in(&mut self, f: &FnDef, v: Value, ty: &TypeExpr) -> Value {
+        if f.type_params.is_empty() {
+            self.conform(v, ty)
+        } else {
+            v
+        }
+    }
+
     pub(super) fn conform_opt(&mut self, v: Value, ty: Option<&TypeExpr>) -> Value {
         match ty {
             Some(ty) => self.conform(v, ty),

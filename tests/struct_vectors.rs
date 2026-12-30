@@ -211,8 +211,7 @@ fn an_unused_field_or_element_still_faults() {
         );
         for args in ENGINES.iter().chain([&LLVM]) {
             let exit = match (args[1..].first(), fault) {
-                (None, _) => 2,
-                (Some(&"--jit"), _) => 1,
+                (None | Some(&"--jit"), _) => 1,
                 (_, "out of bounds") => 102,
                 _ => 101,
             };

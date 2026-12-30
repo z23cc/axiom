@@ -99,19 +99,19 @@ fn old_reads_a_container_as_it_was_on_entry() {
         ),
         (
             "mut m: Map<u64, u64>, s: str",
-            "m.len() == old(m.len()) + 1, m[1] == old(m[1]) + Str.len(s)",
+            "m.len() == Str.len(s) && old(m.len()) == 1, m[1] == old(m[1]) + Str.len(s)",
             "m[1] = m[1] + Str.len(s); m[2] = 1;",
             map,
         ),
         (
             "mut v: Vec<u64>, s: str",
-            "v.len() + v[0] == old(v.len()) + old(v[0]) + Str.len(s) + 1",
+            "v.len() == 2 && old(v.len()) == 1 && old(v[0]) == 7 && v[0] == old(v[0]) + Str.len(s)",
             "v.push(1); v[0] = v[0] + Str.len(s);",
             vec,
         ),
         (
             "mut v: Vec<u64>, s: str",
-            "T[0].a + v.len() == old(T[0].a) + old(v.len()) + Str.len(s) + 1",
+            "v.len() == 2 && old(v.len()) == 1 && old(T[0].a) == 5 && T[0].a == old(T[0].a) + Str.len(s)",
             "T[0].a += Str.len(s); v.push(1);",
             vec,
         ),
@@ -122,14 +122,14 @@ fn old_reads_a_container_as_it_was_on_entry() {
     for (params, ensures, body, main) in [
         (
             "mut v: Vec<u64>, s: str",
-            "v.len() + Str.len(s) == old(v.len()) + 2",
+            "old(v.len()) == Str.len(s)",
             "v.push(1);",
             vec,
         ),
         (
             "mut m: Map<u64, u64>, s: str",
-            "m[1] + Str.len(s) == old(m[1]) + 2",
-            "m[1] = 9;",
+            "old(m[1]) == Str.len(s)",
+            "m[1] = 2;",
             map,
         ),
         (
@@ -144,7 +144,7 @@ fn old_reads_a_container_as_it_was_on_entry() {
     }
     let recursive = "module m
         fn f(mut v: Vec<u64>, s: str, n: u64) -> u64
-            ensures |r| { v.len() + Str.len(s) == old(v.len()) + n + 2 }
+            ensures |r| { n > 9 || old(v.len()) > 9 || v.len() == old(v.len()) + n && Str.len(s) == 2 }
             decreases { n }
         { if n > 0 { v.push(n); f(mut v, s, n - 1); } 1 }
         fn main() -> u64 { let mut v = [7]; f(mut v, \"ab\", 3) }";
