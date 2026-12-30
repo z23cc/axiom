@@ -1,18 +1,18 @@
 //! Axiom v2.2 Concurrent Ownership & Multi-Threaded Lowering Pass (`concurrent.rs`).
 //!
-//! 1. `lower_channel_structs`: Lowers `Channel<MyStruct>` into atomic zero-interleaving heap
-//!    packets (`Ctx.alloc` / `Ctx.set` / `Ctx.get_*` / `Ctx.free`) sent through `AxChannel`'s
-//!    mutex-protected ring buffer (works for MPSC & MPMC with zero word interleaving!).
-//! 2. `outline_spawns`: Outlines every `spawn { ... }` block (AFTER `drop_pass` inserts atomic
-//!    `Channel.__retain()` and worker-side `__drop()`) into a real top-level pthread worker
-//!    `fn __ax_spawn_worker_K(__ctx: Ctx) -> u64` invoked via `Task.spawn(worker, ctx)` —
-//!    unlocking true concurrent OS pthreads across LLVM Native, Apple Silicon ARM64 `MAP_JIT`,
-//!    AND Linux x86_64 `mmap` JIT from a single shared lowering pass!
+//! `outline_spawns`: Outlines every `spawn { ... }` block (AFTER `drop_pass` inserts atomic
+//! `Channel.__retain()` and worker-side `__drop()`) into a real top-level pthread worker
+//! `fn __ax_spawn_worker_K(__ctx: Ctx) -> u64` invoked via `Task.spawn(worker, ctx)` —
+//! unlocking true concurrent OS pthreads across LLVM Native, Apple Silicon ARM64 `MAP_JIT`,
+//! AND Linux x86_64 `mmap` JIT from a single shared lowering pass!
 
 use crate::ast::*;
-use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::expr_ty::DeclaredTypes;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The type of a heap block of words that goes to another thread or through a channel, and the
+/// receiver of its methods. No program can have a type with this name.
+pub(crate) const CTX: &str = "%Ctx";
 
 fn ctx_get_method_for_ty(ty: &TypeExpr) -> &'static str {
     match ty {
@@ -20,7 +20,7 @@ fn ctx_get_method_for_ty(ty: &TypeExpr) -> &'static str {
         TypeExpr::I64 => "get_i64",
         TypeExpr::Bool => "get_bool",
         TypeExpr::Str => "get_ptr",
-        TypeExpr::Named(_) => "get_ptr",
+        TypeExpr::Named(_) | TypeExpr::Typestate(..) | TypeExpr::Union(_) => "get_ptr",
         TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => ctx_get_method_for_ty(inner),
         _ => "get_u64",
     }
@@ -39,9 +39,9 @@ fn infer_local_ty(
         receiver, method, ..
     } = e
     {
-        if receiver == "Ctx" {
+        if receiver == CTX {
             return match method.as_str() {
-                "alloc" | "get_ptr" => TypeExpr::Named("Ctx".into()),
+                "alloc" | "get_ptr" => TypeExpr::Named(CTX.into()),
                 "get_f64" => TypeExpr::F64,
                 "get_i64" => TypeExpr::I64,
                 "get_bool" => TypeExpr::Bool,
@@ -53,592 +53,6 @@ fn infer_local_ty(
         .expr_ty(e, &|name| vars.get(name).cloned().map(Some))
         .unwrap_or(TypeExpr::U64)
 }
-
-// ============================================================================
-// PART 1: `Channel<MyStruct>` Atomic Zero-Interleaving Packet Lowering
-// ============================================================================
-
-/// Lowers `Channel<S>` (where `S` is a user `struct`) into atomic heap-allocated
-/// `Ctx` packets sent over `Channel<Ctx>`, ensuring 100% atomic message framing
-/// across concurrent MPSC/MPMC threads on LLVM, ARM64 JIT, and x86_64 JIT.
-pub fn lower_channel_structs(m: &mut Module) -> usize {
-    let mut struct_defs: BTreeMap<String, Vec<(String, TypeExpr)>> = BTreeMap::new();
-    for item in &m.items {
-        if let Item::Struct(sd) = item {
-            if sd.type_params.is_empty() {
-                struct_defs.insert(
-                    sd.name.clone(),
-                    sd.fields
-                        .iter()
-                        .map(|f| (f.name.clone(), f.ty.clone()))
-                        .collect(),
-                );
-            }
-        }
-    }
-    if struct_defs.is_empty() {
-        return 0;
-    }
-
-    let mut lowered = 0usize;
-    let mut counter = 0usize;
-
-    for item in &mut m.items {
-        match item {
-            Item::Fn(f) if f.type_params.is_empty() => {
-                let mut chan_structs: BTreeMap<String, String> = BTreeMap::new();
-                for p in &mut f.params {
-                    if let Some(sname) = channel_struct_name(&p.ty, &struct_defs) {
-                        chan_structs.insert(p.name.clone(), sname);
-                        p.ty = TypeExpr::Named("Channel<Ctx>".into());
-                    }
-                }
-                if let Some(sname) = channel_struct_name(&f.ret_ty, &struct_defs) {
-                    let _ = sname;
-                    f.ret_ty = TypeExpr::Named("Channel<Ctx>".into());
-                }
-                lower_chan_struct_block(
-                    &mut f.body,
-                    &struct_defs,
-                    &mut chan_structs,
-                    &mut counter,
-                    &mut lowered,
-                );
-            }
-            Item::Test(t) => {
-                let mut chan_structs: BTreeMap<String, String> = BTreeMap::new();
-                lower_chan_struct_block(
-                    &mut t.body,
-                    &struct_defs,
-                    &mut chan_structs,
-                    &mut counter,
-                    &mut lowered,
-                );
-            }
-            Item::Impl(im) if im.type_params.is_empty() => {
-                for mf in &mut im.methods {
-                    let mut chan_structs: BTreeMap<String, String> = BTreeMap::new();
-                    for p in &mut mf.params {
-                        if let Some(sname) = channel_struct_name(&p.ty, &struct_defs) {
-                            chan_structs.insert(p.name.clone(), sname);
-                            p.ty = TypeExpr::Named("Channel<Ctx>".into());
-                        }
-                    }
-                    if channel_struct_name(&mf.ret_ty, &struct_defs).is_some() {
-                        mf.ret_ty = TypeExpr::Named("Channel<Ctx>".into());
-                    }
-                    lower_chan_struct_block(
-                        &mut mf.body,
-                        &struct_defs,
-                        &mut chan_structs,
-                        &mut counter,
-                        &mut lowered,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-    lowered
-}
-
-fn flatten_struct_slots(
-    ty: &TypeExpr,
-    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
-    depth: usize,
-) -> usize {
-    if depth > 16 {
-        return 1;
-    }
-    match ty {
-        TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => {
-            flatten_struct_slots(inner, struct_defs, depth + 1)
-        }
-        TypeExpr::Named(sn) => {
-            if let Some(fields) = struct_defs.get(sn) {
-                fields
-                    .iter()
-                    .map(|(_, fty)| flatten_struct_slots(fty, struct_defs, depth + 1))
-                    .sum()
-            } else {
-                1
-            }
-        }
-        _ => 1,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_pack_packet_field(
-    pkt_tmp: &str,
-    slot_idx: &mut usize,
-    expr: Expr,
-    ty: &TypeExpr,
-    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
-    out: &mut Vec<Stmt>,
-    sp: Span,
-    depth: usize,
-) {
-    if depth <= 16 {
-        let unwrapped = match ty {
-            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner.as_ref(),
-            other => other,
-        };
-        if let TypeExpr::Named(sn) = unwrapped {
-            if let Some(fields) = struct_defs.get(sn) {
-                for (fname, fty) in fields {
-                    emit_pack_packet_field(
-                        pkt_tmp,
-                        slot_idx,
-                        Expr::FieldAccess {
-                            expr: Box::new(expr.clone()),
-                            field: fname.clone(),
-                            span: sp,
-                        },
-                        fty,
-                        struct_defs,
-                        out,
-                        sp,
-                        depth + 1,
-                    );
-                }
-                return;
-            }
-        }
-    }
-    let idx = *slot_idx;
-    *slot_idx += 1;
-    out.push(Stmt::ExprStmt {
-        expr: Expr::MethodCall {
-            receiver: "Ctx".into(),
-            method: "set".into(),
-            args: vec![
-                CallArg {
-                    mode: ParamMode::Read,
-                    expr: Expr::Var(pkt_tmp.to_string(), sp),
-                    span: sp,
-                },
-                CallArg {
-                    mode: ParamMode::Read,
-                    expr: Expr::IntLit(idx as i128, sp),
-                    span: sp,
-                },
-                CallArg {
-                    mode: ParamMode::Read,
-                    expr,
-                    span: sp,
-                },
-            ],
-            span: sp,
-        },
-        span: sp,
-    });
-}
-
-fn emit_unpack_packet_field(
-    pkt: &str,
-    slot_idx: &mut usize,
-    ty: &TypeExpr,
-    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
-    sp: Span,
-    depth: usize,
-) -> Expr {
-    if depth <= 16 {
-        let unwrapped = match ty {
-            TypeExpr::Secret(_, inner) | TypeExpr::Tainted(inner) => inner.as_ref(),
-            other => other,
-        };
-        if let TypeExpr::Named(sn) = unwrapped {
-            if let Some(fields) = struct_defs.get(sn) {
-                let mut slit_fields = Vec::with_capacity(fields.len());
-                for (fname, fty) in fields {
-                    let fexpr =
-                        emit_unpack_packet_field(pkt, slot_idx, fty, struct_defs, sp, depth + 1);
-                    slit_fields.push((fname.clone(), fexpr));
-                }
-                return Expr::StructLit {
-                    name: sn.clone(),
-                    fields: slit_fields,
-                    span: sp,
-                };
-            }
-        }
-    }
-    let idx = *slot_idx;
-    *slot_idx += 1;
-    let getter = ctx_get_method_for_ty(ty);
-    Expr::MethodCall {
-        receiver: "Ctx".into(),
-        method: getter.into(),
-        args: vec![
-            CallArg {
-                mode: ParamMode::Read,
-                expr: Expr::Var(pkt.to_string(), sp),
-                span: sp,
-            },
-            CallArg {
-                mode: ParamMode::Read,
-                expr: Expr::IntLit(idx as i128, sp),
-                span: sp,
-            },
-        ],
-        span: sp,
-    }
-}
-
-fn channel_struct_name(
-    ty: &TypeExpr,
-    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
-) -> Option<String> {
-    if let TypeExpr::Named(n) = ty {
-        if let Some(TypeExpr::Named(inner)) = parse_channel_elem_ty(n) {
-            if struct_defs.contains_key(&inner) {
-                return Some(inner);
-            }
-        }
-    }
-    None
-}
-
-fn lower_chan_struct_block(
-    blk: &mut Block,
-    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
-    chan_structs: &mut BTreeMap<String, String>,
-    counter: &mut usize,
-    lowered: &mut usize,
-) {
-    let orig = std::mem::take(&mut blk.stmts);
-    let mut out = Vec::with_capacity(orig.len());
-
-    for mut stmt in orig {
-        match &mut stmt {
-            Stmt::Let {
-                mutable,
-                name,
-                ty,
-                value,
-                span,
-            } => {
-                // 1. Check `let ch = Channel<Job>.new()` or `let ch: Channel<Job> = Channel.new()`
-                let ctor_struct = match value {
-                    Expr::MethodCall {
-                        receiver, method, ..
-                    } if method == "new" => {
-                        channel_struct_name(&TypeExpr::Named(receiver.clone()), struct_defs)
-                    }
-                    _ => None,
-                };
-                let ann_struct = ty
-                    .as_ref()
-                    .and_then(|t| channel_struct_name(t, struct_defs));
-                if let Some(sname) = ctor_struct.or(ann_struct) {
-                    chan_structs.insert(name.clone(), sname);
-                    if let Some(t) = ty.as_mut() {
-                        *t = TypeExpr::Named("Channel<Ctx>".into());
-                    }
-                    if let Expr::MethodCall { receiver, .. } = value {
-                        *receiver = "Channel<Ctx>".into();
-                    }
-                    out.push(stmt);
-                    continue;
-                }
-
-                // 2. Check `let job = ch.recv()` where `ch: Channel<Job>`!
-                let recv_chan = match value {
-                    Expr::MethodCall {
-                        receiver, method, ..
-                    } if method == "recv" && chan_structs.contains_key(receiver) => {
-                        Some(receiver.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(ch_var) = recv_chan {
-                    let sname = chan_structs[&ch_var].clone();
-                    let sp = *span;
-                    *counter += 1;
-                    let pkt = format!("__ax_cr_pkt_{}", *counter);
-                    out.push(Stmt::Let {
-                        mutable: false,
-                        name: pkt.clone(),
-                        ty: Some(TypeExpr::Named("Ctx".into())),
-                        value: Expr::MethodCall {
-                            receiver: ch_var,
-                            method: "recv".into(),
-                            args: Vec::new(),
-                            span: sp,
-                        },
-                        span: sp,
-                    });
-                    let mut slot_idx = 0usize;
-                    let unpacked = emit_unpack_packet_field(
-                        &pkt,
-                        &mut slot_idx,
-                        &TypeExpr::Named(sname.clone()),
-                        struct_defs,
-                        sp,
-                        0,
-                    );
-                    out.push(Stmt::Let {
-                        mutable: *mutable,
-                        name: name.clone(),
-                        ty: Some(TypeExpr::Named(sname)),
-                        value: unpacked,
-                        span: sp,
-                    });
-                    out.push(Stmt::ExprStmt {
-                        expr: Expr::MethodCall {
-                            receiver: "Ctx".into(),
-                            method: "free".into(),
-                            args: vec![CallArg {
-                                mode: ParamMode::Read,
-                                expr: Expr::Var(pkt, sp),
-                                span: sp,
-                            }],
-                            span: sp,
-                        },
-                        span: sp,
-                    });
-                    *lowered += 1;
-                    continue;
-                }
-                out.push(stmt);
-            }
-            Stmt::ExprStmt { expr, span } => {
-                // Check discarded `ch.recv();` where `ch: Channel<Job>` so the packet is freed
-                // and any owned struct payload is still dropped cleanly!
-                let discard_recv = match expr {
-                    Expr::MethodCall {
-                        receiver, method, ..
-                    } if method == "recv" && chan_structs.contains_key(receiver) => {
-                        Some(receiver.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(ch_var) = discard_recv {
-                    let sname = chan_structs[&ch_var].clone();
-                    let sp = *span;
-                    *counter += 1;
-                    let pkt = format!("__ax_cr_pkt_{}", *counter);
-                    let tmp_val = format!("__ax_cr_discard_{}", *counter);
-                    let mut slot_idx = 0usize;
-                    let unpacked = emit_unpack_packet_field(
-                        &pkt,
-                        &mut slot_idx,
-                        &TypeExpr::Named(sname.clone()),
-                        struct_defs,
-                        sp,
-                        0,
-                    );
-                    let inner_stmts = vec![
-                        Stmt::Let {
-                            mutable: false,
-                            name: pkt.clone(),
-                            ty: Some(TypeExpr::Named("Ctx".into())),
-                            value: Expr::MethodCall {
-                                receiver: ch_var,
-                                method: "recv".into(),
-                                args: Vec::new(),
-                                span: sp,
-                            },
-                            span: sp,
-                        },
-                        Stmt::Let {
-                            mutable: false,
-                            name: tmp_val,
-                            ty: Some(TypeExpr::Named(sname)),
-                            value: unpacked,
-                            span: sp,
-                        },
-                        Stmt::ExprStmt {
-                            expr: Expr::MethodCall {
-                                receiver: "Ctx".into(),
-                                method: "free".into(),
-                                args: vec![CallArg {
-                                    mode: ParamMode::Read,
-                                    expr: Expr::Var(pkt, sp),
-                                    span: sp,
-                                }],
-                                span: sp,
-                            },
-                            span: sp,
-                        },
-                    ];
-                    out.push(Stmt::If {
-                        cond: Expr::BoolLit(true, sp),
-                        then_blk: Block {
-                            stmts: inner_stmts,
-                            tail: None,
-                            span: sp,
-                        },
-                        else_blk: None,
-                        span: sp,
-                    });
-                    *lowered += 1;
-                    continue;
-                }
-                // Check `ch.send(job_expr)` where `ch: Channel<Job>`!
-                let send_info = match expr {
-                    Expr::MethodCall {
-                        receiver,
-                        method,
-                        args,
-                        ..
-                    } if method == "send"
-                        && args.len() == 1
-                        && chan_structs.contains_key(receiver) =>
-                    {
-                        Some((receiver.clone(), args[0].expr.clone()))
-                    }
-                    _ => None,
-                };
-                if let Some((ch_var, arg_expr)) = send_info {
-                    let sname = chan_structs[&ch_var].clone();
-                    let sp = *span;
-                    let slot_count =
-                        flatten_struct_slots(&TypeExpr::Named(sname.clone()), struct_defs, 0)
-                            .max(1);
-                    *counter += 1;
-                    let val_tmp = format!("__ax_cs_val_{}", *counter);
-                    let pkt_tmp = format!("__ax_cs_pkt_{}", *counter);
-                    out.push(Stmt::Let {
-                        mutable: false,
-                        name: val_tmp.clone(),
-                        ty: Some(TypeExpr::Named(sname.clone())),
-                        value: arg_expr,
-                        span: sp,
-                    });
-                    out.push(Stmt::Let {
-                        mutable: false,
-                        name: pkt_tmp.clone(),
-                        ty: Some(TypeExpr::Named("Ctx".into())),
-                        value: Expr::MethodCall {
-                            receiver: "Ctx".into(),
-                            method: "alloc".into(),
-                            args: vec![CallArg {
-                                mode: ParamMode::Read,
-                                expr: Expr::IntLit(slot_count as i128, sp),
-                                span: sp,
-                            }],
-                            span: sp,
-                        },
-                        span: sp,
-                    });
-                    let mut slot_idx = 0usize;
-                    emit_pack_packet_field(
-                        &pkt_tmp,
-                        &mut slot_idx,
-                        Expr::Var(val_tmp, sp),
-                        &TypeExpr::Named(sname),
-                        struct_defs,
-                        &mut out,
-                        sp,
-                        0,
-                    );
-                    out.push(Stmt::ExprStmt {
-                        expr: Expr::MethodCall {
-                            receiver: ch_var,
-                            method: "send".into(),
-                            args: vec![CallArg {
-                                mode: ParamMode::Read,
-                                expr: Expr::Var(pkt_tmp, sp),
-                                span: sp,
-                            }],
-                            span: sp,
-                        },
-                        span: sp,
-                    });
-                    *lowered += 1;
-                    continue;
-                }
-                out.push(stmt);
-            }
-            Stmt::If {
-                then_blk, else_blk, ..
-            } => {
-                let mut c1 = chan_structs.clone();
-                lower_chan_struct_block(then_blk, struct_defs, &mut c1, counter, lowered);
-                if let Some(eb) = else_blk {
-                    let mut c2 = chan_structs.clone();
-                    lower_chan_struct_block(eb, struct_defs, &mut c2, counter, lowered);
-                }
-                out.push(stmt);
-            }
-            Stmt::While { body, .. }
-            | Stmt::ForRange { body, .. }
-            | Stmt::ForIn { body, .. }
-            | Stmt::ParFor { body, .. }
-            | Stmt::Parallel { body, .. }
-            | Stmt::Spawn { body, .. }
-            | Stmt::Arena { body, .. } => {
-                let mut cb = chan_structs.clone();
-                lower_chan_struct_block(body, struct_defs, &mut cb, counter, lowered);
-                out.push(stmt);
-            }
-            Stmt::Return { value: Some(e), .. } => {
-                out.extend(name_received(
-                    e,
-                    struct_defs,
-                    chan_structs,
-                    counter,
-                    lowered,
-                ));
-                out.push(stmt);
-            }
-            _ => out.push(stmt),
-        }
-    }
-    if let Some(tail) = &mut blk.tail {
-        out.extend(name_received(
-            tail,
-            struct_defs,
-            chan_structs,
-            counter,
-            lowered,
-        ));
-    }
-    blk.stmts = out;
-}
-
-/// Only a `let` unpacks what a channel of structs gives, so a `recv()` that is a result gets
-/// one. Returns its statements.
-fn name_received(
-    result: &mut Expr,
-    struct_defs: &BTreeMap<String, Vec<(String, TypeExpr)>>,
-    chan_structs: &BTreeMap<String, String>,
-    counter: &mut usize,
-    lowered: &mut usize,
-) -> Vec<Stmt> {
-    let span = match result {
-        Expr::MethodCall {
-            receiver,
-            method,
-            span,
-            ..
-        } if method == "recv" && chan_structs.contains_key(receiver) => *span,
-        _ => return Vec::new(),
-    };
-    *counter += 1;
-    let name = format!("__ax_cr_result_{}", *counter);
-    let value = std::mem::replace(result, Expr::Var(name.clone(), span));
-    let mut blk = Block {
-        stmts: vec![Stmt::Let {
-            mutable: false,
-            name,
-            ty: None,
-            value,
-            span,
-        }],
-        tail: None,
-        span,
-    };
-    let mut chan_structs = chan_structs.clone();
-    lower_chan_struct_block(&mut blk, struct_defs, &mut chan_structs, counter, lowered);
-    blk.stmts
-}
-
-// ============================================================================
-// PART 2: Real Multi-Threaded Pthread `Stmt::Spawn` Outlining
-// ============================================================================
 
 /// Outlines every `Stmt::Spawn` into a real top-level pthread worker function
 /// `fn __ax_spawn_worker_K(__ctx: Ctx) -> u64` + `Task.spawn(worker, ctx)`.
@@ -788,8 +202,7 @@ fn outline_spawns_in_block(
 
                 // Collect outer variables actually referenced inside `body`
                 let mut free_vars = BTreeSet::new();
-                let mut bound_in_body = BTreeSet::new();
-                collect_free_vars_block(body, &mut bound_in_body, &mut free_vars);
+                collect_free_vars_block(body, &BTreeSet::new(), &mut free_vars);
 
                 let mut captured: Vec<(String, TypeExpr)> = Vec::new();
                 for vn in free_vars {
@@ -829,7 +242,7 @@ fn outline_spawns_in_block(
                                 slit.push((
                                     fname.clone(),
                                     Expr::MethodCall {
-                                        receiver: "Ctx".into(),
+                                        receiver: CTX.into(),
                                         method: getter.into(),
                                         args: vec![
                                             CallArg {
@@ -868,7 +281,7 @@ fn outline_spawns_in_block(
                         name: vn.clone(),
                         ty: Some(ty.clone()),
                         value: Expr::MethodCall {
-                            receiver: "Ctx".into(),
+                            receiver: CTX.into(),
                             method: getter.into(),
                             args: vec![
                                 CallArg {
@@ -892,7 +305,7 @@ fn outline_spawns_in_block(
                 if !inline_eligible {
                     w_stmts.push(Stmt::ExprStmt {
                         expr: Expr::MethodCall {
-                            receiver: "Ctx".into(),
+                            receiver: CTX.into(),
                             method: "free".into(),
                             args: vec![CallArg {
                                 mode: ParamMode::Read,
@@ -925,7 +338,7 @@ fn outline_spawns_in_block(
                     params: vec![Param {
                         mode: ParamMode::Read,
                         name: "__ctx".into(),
-                        ty: TypeExpr::Named("Ctx".into()),
+                        ty: TypeExpr::Named(CTX.into()),
                         span: sp,
                     }],
                     ret_ty: TypeExpr::U64,
@@ -997,9 +410,9 @@ fn outline_spawns_in_block(
                     out.push(Stmt::Let {
                         mutable: false,
                         name: ctx_var.clone(),
-                        ty: Some(TypeExpr::Named("Ctx".into())),
+                        ty: Some(TypeExpr::Named(CTX.into())),
                         value: Expr::MethodCall {
-                            receiver: "Ctx".into(),
+                            receiver: CTX.into(),
                             method: "alloc".into(),
                             args: vec![CallArg {
                                 mode: ParamMode::Read,
@@ -1017,7 +430,7 @@ fn outline_spawns_in_block(
                                 for (fname, _) in flds {
                                     out.push(Stmt::ExprStmt {
                                         expr: Expr::MethodCall {
-                                            receiver: "Ctx".into(),
+                                            receiver: CTX.into(),
                                             method: "set".into(),
                                             args: vec![
                                                 CallArg {
@@ -1051,7 +464,7 @@ fn outline_spawns_in_block(
                         }
                         out.push(Stmt::ExprStmt {
                             expr: Expr::MethodCall {
-                                receiver: "Ctx".into(),
+                                receiver: CTX.into(),
                                 method: "set".into(),
                                 args: vec![
                                     CallArg {
@@ -1105,93 +518,101 @@ fn outline_spawns_in_block(
     blk.stmts = out;
 }
 
-fn collect_free_vars_block(blk: &Block, bound: &mut BTreeSet<String>, free: &mut BTreeSet<String>) {
+fn collect_free_vars_block(blk: &Block, bound: &BTreeSet<String>, free: &mut BTreeSet<String>) {
     let mut local_bound = bound.clone();
     for s in &blk.stmts {
-        match s {
-            Stmt::Let { name, value, .. } => {
-                collect_free_vars_expr(value, &local_bound, free);
-                local_bound.insert(name.clone());
-            }
-            Stmt::Assign { target, value, .. } => {
-                match target {
-                    LValue::Var(v, _) | LValue::Field { base: v, .. } => {
-                        if !local_bound.contains(v) {
-                            free.insert(v.clone());
-                        }
-                    }
-                    LValue::Index { base, index, .. } => {
-                        if !local_bound.contains(base) {
-                            free.insert(base.clone());
-                        }
-                        collect_free_vars_expr(index, &local_bound, free);
-                    }
-                    LValue::TableField { key, .. } => {
-                        collect_free_vars_expr(key, &local_bound, free);
-                    }
-                }
-                collect_free_vars_expr(value, &local_bound, free);
-            }
-            Stmt::ExprStmt { expr, .. } => collect_free_vars_expr(expr, &local_bound, free),
-            Stmt::Return { value: Some(v), .. }
-            | Stmt::Fail {
-                message: Some(v), ..
-            } => collect_free_vars_expr(v, &local_bound, free),
-            Stmt::If {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                collect_free_vars_expr(cond, &local_bound, free);
-                collect_free_vars_block(then_blk, &mut local_bound.clone(), free);
-                if let Some(eb) = else_blk {
-                    collect_free_vars_block(eb, &mut local_bound.clone(), free);
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                collect_free_vars_expr(cond, &local_bound, free);
-                collect_free_vars_block(body, &mut local_bound.clone(), free);
-            }
-            Stmt::ForRange {
-                var,
-                start,
-                end,
-                body,
-                ..
-            }
-            | Stmt::ParFor {
-                var,
-                start,
-                end,
-                body,
-                ..
-            } => {
-                collect_free_vars_expr(start, &local_bound, free);
-                collect_free_vars_expr(end, &local_bound, free);
-                let mut lb = local_bound.clone();
-                lb.insert(var.clone());
-                collect_free_vars_block(body, &mut lb, free);
-            }
-            Stmt::ForIn {
-                var, iter, body, ..
-            } => {
-                collect_free_vars_expr(iter, &local_bound, free);
-                let mut lb = local_bound.clone();
-                lb.insert(var.clone());
-                collect_free_vars_block(body, &mut lb, free);
-            }
-            Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
-                collect_free_vars_block(body, &mut local_bound.clone(), free);
-            }
-            _ => {}
-        }
+        collect_free_vars_stmt(s, &mut local_bound, free);
     }
     if let Some(t) = &blk.tail {
         collect_free_vars_expr(t, &local_bound, free);
     }
 }
 
+/// `collect_free_vars_expr` for `s`. The statements after it see `bound` with what it binds.
+pub(crate) fn collect_free_vars_stmt(
+    s: &Stmt,
+    bound: &mut BTreeSet<String>,
+    free: &mut BTreeSet<String>,
+) {
+    match s {
+        Stmt::Let { name, value, .. } => {
+            collect_free_vars_expr(value, bound, free);
+            bound.insert(name.clone());
+        }
+        Stmt::Assign { target, value, .. } => {
+            match target {
+                LValue::Var(v, _) | LValue::Field { base: v, .. } => {
+                    if !bound.contains(v) {
+                        free.insert(v.clone());
+                    }
+                }
+                LValue::Index { base, index, .. } => {
+                    if !bound.contains(base) {
+                        free.insert(base.clone());
+                    }
+                    collect_free_vars_expr(index, bound, free);
+                }
+                LValue::TableField { key, .. } => collect_free_vars_expr(key, bound, free),
+            }
+            collect_free_vars_expr(value, bound, free);
+        }
+        Stmt::ExprStmt { expr, .. } => collect_free_vars_expr(expr, bound, free),
+        Stmt::Return { value: Some(v), .. }
+        | Stmt::Fail {
+            message: Some(v), ..
+        } => collect_free_vars_expr(v, bound, free),
+        Stmt::If {
+            cond,
+            then_blk,
+            else_blk,
+            ..
+        } => {
+            collect_free_vars_expr(cond, bound, free);
+            collect_free_vars_block(then_blk, bound, free);
+            if let Some(eb) = else_blk {
+                collect_free_vars_block(eb, bound, free);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_free_vars_expr(cond, bound, free);
+            collect_free_vars_block(body, bound, free);
+        }
+        Stmt::ForRange {
+            var,
+            start,
+            end,
+            body,
+            ..
+        }
+        | Stmt::ParFor {
+            var,
+            start,
+            end,
+            body,
+            ..
+        } => {
+            collect_free_vars_expr(start, bound, free);
+            collect_free_vars_expr(end, bound, free);
+            let mut lb = bound.clone();
+            lb.insert(var.clone());
+            collect_free_vars_block(body, &lb, free);
+        }
+        Stmt::ForIn {
+            var, iter, body, ..
+        } => {
+            collect_free_vars_expr(iter, bound, free);
+            let mut lb = bound.clone();
+            lb.insert(var.clone());
+            collect_free_vars_block(body, &lb, free);
+        }
+        Stmt::Parallel { body, .. } | Stmt::Spawn { body, .. } | Stmt::Arena { body, .. } => {
+            collect_free_vars_block(body, bound, free);
+        }
+        _ => {}
+    }
+}
+
+/// Adds the names in `e` that it does not bind itself to `free`, and `fn:name` for what it calls.
 pub(crate) fn collect_free_vars_expr(
     e: &Expr,
     bound: &BTreeSet<String>,
@@ -1219,7 +640,7 @@ pub(crate) fn collect_free_vars_expr(
                     | "Arena"
                     | "Mem"
                     | "Console"
-                    | "Ctx"
+                    | CTX
                     | "Task"
             ) || receiver.starts_with("Vec<")
                 || receiver.starts_with("Map<")
@@ -1237,7 +658,10 @@ pub(crate) fn collect_free_vars_expr(
                 collect_free_vars_expr(&a.expr, bound, free);
             }
         }
-        Expr::Call { args, .. } => {
+        Expr::Call { callee, args, .. } => {
+            if !bound.contains(callee) {
+                free.insert(format!("fn:{callee}"));
+            }
             for a in args {
                 collect_free_vars_expr(&a.expr, bound, free);
             }
@@ -1288,8 +712,8 @@ pub(crate) fn collect_free_vars_expr(
             ..
         } => {
             collect_free_vars_expr(cond, bound, free);
-            collect_free_vars_block(then_blk, &mut bound.clone(), free);
-            collect_free_vars_block(else_blk, &mut bound.clone(), free);
+            collect_free_vars_block(then_blk, bound, free);
+            collect_free_vars_block(else_blk, bound, free);
         }
         Expr::Match {
             scrutinee, arms, ..

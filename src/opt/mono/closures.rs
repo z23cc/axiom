@@ -1,6 +1,8 @@
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
-use crate::opt::egraph::{collect_expr_mutated_vars, collect_stmt_mutated_vars, MutatedVars};
+use crate::opt::egraph::{
+    collect_expr_mutated_vars, collect_loop_mutated_vars, collect_stmt_mutated_vars, MutatedVars,
+};
 use crate::verify::effects::collect_expr_calls;
 use crate::verify::expr_ty::{builtin_method_ty, DeclaredTypes};
 use std::cell::RefCell;
@@ -38,6 +40,25 @@ impl Helpers {
             }
             ty => ty.clone(),
         })
+    }
+
+    /// The variables that `pattern` binds in a `match` on `scrutinee`, and their types.
+    fn pattern_vars<'p>(
+        &self,
+        pattern: &'p Pattern,
+        scrutinee: &'p Expr,
+        var_tys: &VarTys,
+    ) -> Vec<(&'p str, Option<TypeExpr>)> {
+        let var = |name: &str| var_tys.get(name).cloned().map(Some);
+        self.types.pattern_vars(pattern, scrutinee, &var)
+    }
+
+    /// The variables of a handler of an operation of `effect`, and their types.
+    fn handler_vars(&self, effect: &str, arm: &HandlerArm) -> Vec<(String, Option<TypeExpr>)> {
+        let op = self.types.effect_op(effect, &arm.op_name);
+        let ty = |nth: usize| op.and_then(|op| Some(op.params.get(nth)?.ty.clone()));
+        let params = arm.params.iter().cloned().enumerate();
+        params.map(|(nth, name)| (name, ty(nth))).collect()
     }
 
     /// The variables that hold the values of `captures` from statement `at` on. A closure reads
@@ -154,7 +175,7 @@ const HOF_HELPER: &str = "__ax_hof_cb_";
 pub(crate) const CLOSURE_HELPER: &str = "__ax_closure_";
 
 /// Whether the closure with this `body` changes a value in place.
-fn changes_in_place(body: &Expr) -> bool {
+pub(super) fn changes_in_place(body: &Expr) -> bool {
     let mut changes = LastChanges::default();
     collect_expr_mutated_vars(body, &mut changes);
     !changes.in_place.is_empty()
@@ -163,6 +184,15 @@ fn changes_in_place(body: &Expr) -> bool {
 /// The body of a function that was a closure and has these parameters. A closure gives another
 /// value to its own variables only, and these are copies of the ones that it captured.
 fn closure_block(params: &[Param], body: Expr, span: Span) -> Block {
+    Block {
+        stmts: own_copies(params, span),
+        tail: Some(Box::new(body)),
+        span,
+    }
+}
+
+/// Variables that hold the parameters passed by reference.
+fn own_copies(params: &[Param], span: Span) -> Vec<Stmt> {
     let by_reference = params.iter().filter(|p| p.mode == ParamMode::Mut);
     let own = |p: &Param| Stmt::Let {
         mutable: true,
@@ -171,11 +201,7 @@ fn closure_block(params: &[Param], body: Expr, span: Span) -> Block {
         value: Expr::Var(p.name.clone(), span),
         span,
     };
-    Block {
-        stmts: by_reference.map(own).collect(),
-        tail: Some(Box::new(body)),
-        span,
-    }
+    by_reference.map(own).collect()
 }
 
 /// The last statement of a block that changes each variable, for a block that makes closures. The
@@ -234,6 +260,62 @@ fn bind_ty(var_tys: &mut VarTys, name: &str, ty: Option<TypeExpr>) {
         Some(ty) => var_tys.insert(name.to_string(), ty),
         None => var_tys.remove(name),
     };
+}
+
+/// Makes `name` a variable of type `ty`. It hides a closure with the same name.
+fn bind_local<C>(
+    name: &str,
+    ty: Option<TypeExpr>,
+    locals: &mut BTreeSet<String>,
+    var_tys: &mut VarTys,
+    local_closures: &mut BTreeMap<String, C>,
+) {
+    locals.insert(name.to_string());
+    bind_ty(var_tys, name, ty);
+    local_closures.remove(name);
+}
+
+/// The start of the name of a call that no engine can run. The reason follows.
+pub(crate) const REFUSED_CALL: &str = "__refused: ";
+
+/// Refuses a call of `callee`. The name cannot stay, because a function can have it, too.
+fn refuse_call(callee: &mut String, reason: &str) {
+    *callee = format!("{REFUSED_CALL}cannot call `{callee}` here: {reason}");
+}
+
+/// The closure that `value` is another name for.
+fn same_closure<C: Clone>(value: &Expr, local_closures: &BTreeMap<String, C>) -> Option<C> {
+    match value {
+        Expr::Var(name, _) => local_closures.get(name).cloned(),
+        _ => None,
+    }
+}
+
+/// The variables that the closure with these `params` and this `body` uses.
+pub(super) fn free_vars(params: &[String], body: &Expr) -> BTreeSet<String> {
+    let bound = params.iter().cloned().collect();
+    let mut used = BTreeSet::new();
+    collect_free_vars_expr(body, &bound, &mut used);
+    used
+}
+
+/// The ones of `local_closures` that the closure with these `params` and this `body` runs.
+fn callees_of<C: Clone>(
+    params: &[String],
+    body: &Expr,
+    local_closures: &BTreeMap<String, C>,
+) -> BTreeMap<String, C> {
+    let mut called = BTreeSet::new();
+    collect_expr_calls(body, &mut called);
+    let called = called.iter().filter_map(|name| name.strip_prefix("fn:"));
+    let called = called.filter(|name| params.iter().all(|param| param != name));
+    // `v.map(f)` uses `f`.
+    let used = free_vars(params, body);
+    let names = called.chain(used.iter().map(String::as_str));
+    names
+        .filter_map(|name| local_closures.get_key_value(name))
+        .map(|(name, closure)| (name.clone(), closure.clone()))
+        .collect()
 }
 
 struct ClosureDefunc {
@@ -892,6 +974,8 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
         captures: Vec<String>,
         /// The variables that hold the values of `captures`.
         kept: Vec<String>,
+        /// Whether the body runs another closure in a variable.
+        is_nested: bool,
     }
 
     struct HofMono<'a> {
@@ -908,10 +992,8 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
             locals: &BTreeSet<String>,
             local_closures: &BTreeMap<String, LocalClosure>,
         ) -> Vec<String> {
-            let bound: BTreeSet<String> = params.iter().cloned().collect();
-            let mut free = BTreeSet::new();
-            collect_free_vars_expr(body, &bound, &mut free);
-            free.into_iter()
+            free_vars(params, body)
+                .into_iter()
                 .filter(|v| locals.contains(v) && !local_closures.contains_key(v))
                 .collect()
         }
@@ -953,13 +1035,29 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                                         body: (**body).clone(),
                                         kept: captures.clone(),
                                         captures,
+                                        is_nested: !callees_of(params, body, local_closures)
+                                            .is_empty(),
                                     })
                                 }
-                                Expr::Var(vn, _) => local_closures.get(vn).cloned(),
-                                _ => None,
+                                arg => same_closure(arg, local_closures),
                             };
                             if let Some(closure) = closure_opt {
                                 let (cparams, cbody) = (closure.params, closure.body);
+                                if closure.is_nested {
+                                    let reason = "the closure that it gets runs another closure; \
+                                                  make that one in it, or a function out of it";
+                                    refuse_call(callee, reason);
+                                    return;
+                                }
+                                let mut kept = closure.kept.iter();
+                                if let Some(name) = kept.find(|c| !var_tys.contains_key(*c)) {
+                                    let reason = format!(
+                                        "the closure that it gets uses `{name}`, and the type of \
+                                         that is not known; give the variable a type"
+                                    );
+                                    refuse_call(callee, &reason);
+                                    return;
+                                }
                                 self.counter += 1;
                                 let helper_name = format!("{HOF_HELPER}{}", self.counter);
                                 let changes = changes_in_place(&cbody);
@@ -1068,7 +1166,8 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                 | Expr::Declassify { expr, .. }
                 | Expr::Sanitize { expr, .. }
                 | Expr::Comptime { expr, .. }
-                | Expr::Try { expr, .. } => {
+                | Expr::Try { expr, .. }
+                | Expr::Old(expr, _) => {
                     self.rewrite_expr(expr, locals, var_tys, local_closures);
                 }
                 Expr::MethodCall { args, .. } => {
@@ -1089,18 +1188,8 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                     ..
                 } => {
                     self.rewrite_expr(cond, locals, var_tys, local_closures);
-                    self.rewrite_block(
-                        then_blk,
-                        &mut locals.clone(),
-                        &mut var_tys.clone(),
-                        &mut local_closures.clone(),
-                    );
-                    self.rewrite_block(
-                        else_blk,
-                        &mut locals.clone(),
-                        &mut var_tys.clone(),
-                        &mut local_closures.clone(),
-                    );
+                    self.rewrite_inner(then_blk, None, locals, var_tys, local_closures);
+                    self.rewrite_inner(else_blk, None, locals, var_tys, local_closures);
                 }
                 Expr::Match {
                     scrutinee, arms, ..
@@ -1108,19 +1197,14 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                     self.rewrite_expr(scrutinee, locals, var_tys, local_closures);
                     for a in arms {
                         let (mut locals, mut var_tys) = (locals.clone(), var_tys.clone());
-                        let bound = {
-                            let var = |name: &str| var_tys.get(name).cloned().map(Some);
-                            let types = &self.helpers.types;
-                            types.pattern_vars(&a.pattern, scrutinee, &var)
-                        };
-                        for (name, ty) in bound {
-                            locals.insert(name.to_string());
-                            bind_ty(&mut var_tys, name, ty);
+                        let mut closures = local_closures.clone();
+                        let vars = self.helpers.pattern_vars(&a.pattern, scrutinee, &var_tys);
+                        for (name, ty) in vars {
+                            bind_local(name, ty, &mut locals, &mut var_tys, &mut closures);
                         }
-                        if let Some(g) = &mut a.guard {
-                            self.rewrite_expr(g, &locals, &var_tys, local_closures);
+                        for e in a.guard.iter_mut().chain([&mut a.body]) {
+                            self.rewrite_expr(e, &locals, &var_tys, &closures);
                         }
-                        self.rewrite_expr(&mut a.body, &locals, &var_tys, local_closures);
                     }
                 }
                 Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
@@ -1133,8 +1217,73 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                         self.rewrite_expr(el, locals, var_tys, local_closures);
                     }
                 }
-                _ => {}
+                Expr::FormatStr { parts, .. } => {
+                    for part in parts {
+                        if let FormatPart::Expr(e) = part {
+                            self.rewrite_expr(e, locals, var_tys, local_closures);
+                        }
+                    }
+                }
+                Expr::TierRpc { body, .. } => {
+                    self.rewrite_inner(body, None, locals, var_tys, local_closures);
+                }
+                Expr::Handle {
+                    body, effect, arms, ..
+                } => {
+                    self.rewrite_expr(body, locals, var_tys, local_closures);
+                    for a in arms {
+                        let vars = self.helpers.handler_vars(effect, a);
+                        self.rewrite_body(&mut a.body, vars, locals, var_tys, local_closures);
+                    }
+                }
+                // Each call decides the types of the parameters.
+                Expr::Closure { params, body, .. } => {
+                    let vars = params.iter().map(|name| (name.clone(), None)).collect();
+                    self.rewrite_body(body, vars, locals, var_tys, local_closures);
+                }
+                Expr::IntLit(..)
+                | Expr::FloatLit(..)
+                | Expr::BoolLit(..)
+                | Expr::StrLit(..)
+                | Expr::UnitLit(_)
+                | Expr::Var(..)
+                | Expr::Hole { .. } => {}
             }
+        }
+
+        /// `rewrite_expr` for a `body` that has the variables `bound`, too.
+        fn rewrite_body(
+            &mut self,
+            body: &mut Expr,
+            bound: Vec<(String, Option<TypeExpr>)>,
+            locals: &BTreeSet<String>,
+            var_tys: &VarTys,
+            local_closures: &BTreeMap<String, LocalClosure>,
+        ) {
+            let (mut locals, mut var_tys) = (locals.clone(), var_tys.clone());
+            let mut closures = local_closures.clone();
+            for (name, ty) in bound {
+                bind_local(&name, ty, &mut locals, &mut var_tys, &mut closures);
+            }
+            self.rewrite_expr(body, &locals, &var_tys, &closures);
+        }
+
+        /// `rewrite_block` for a block in the one with these variables, and with a variable
+        /// `bound` of its own.
+        fn rewrite_inner(
+            &mut self,
+            blk: &mut Block,
+            bound: Option<(&str, Option<TypeExpr>)>,
+            locals: &BTreeSet<String>,
+            var_tys: &VarTys,
+            local_closures: &BTreeMap<String, LocalClosure>,
+        ) {
+            let (mut locals, mut var_tys) = (locals.clone(), var_tys.clone());
+            let mut closures = local_closures.clone();
+            if let Some((name, ty)) = bound {
+                bind_local(name, ty, &mut locals, &mut var_tys, &mut closures);
+            }
+            self.rewrite_block(blk, &mut locals, &mut var_tys, &mut closures);
         }
 
         fn rewrite_block(
@@ -1156,7 +1305,10 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                         ..
                     } => {
                         if let Expr::Closure { params, body, .. } = value {
+                            let unknown = params.iter().map(|name| (name.clone(), None)).collect();
+                            self.rewrite_body(body, unknown, locals, var_tys, local_closures);
                             let captures = Self::captures(params, body, locals, local_closures);
+                            let is_nested = !callees_of(params, body, local_closures).is_empty();
                             self.counter += 1;
                             let prefix = format!("__hof_captured_{}_", self.counter);
                             let kept = self.helpers.keep_captures(
@@ -1173,7 +1325,10 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                                 body: (**body).clone(),
                                 captures,
                                 kept,
+                                is_nested,
                             };
+                            local_closures.insert(name.clone(), closure);
+                        } else if let Some(closure) = same_closure(value, local_closures) {
                             local_closures.insert(name.clone(), closure);
                         } else {
                             self.rewrite_expr(value, locals, var_tys, local_closures);
@@ -1183,10 +1338,18 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                         let ty = ty.clone().or_else(|| self.helpers.ty_of(value, var_tys));
                         bind_ty(var_tys, name, ty);
                     }
-                    Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                    Stmt::Assign { target, value, .. } => {
+                        match target {
+                            LValue::Index { index: at, .. }
+                            | LValue::TableField { key: at, .. } => {
+                                self.rewrite_expr(at, locals, var_tys, local_closures);
+                            }
+                            LValue::Var(..) | LValue::Field { .. } => {}
+                        }
                         self.rewrite_expr(value, locals, var_tys, local_closures);
                     }
-                    Stmt::Return { value: Some(v), .. }
+                    Stmt::ExprStmt { expr: v, .. }
+                    | Stmt::Return { value: Some(v), .. }
                     | Stmt::Fail {
                         message: Some(v), ..
                     } => {
@@ -1199,29 +1362,15 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                         ..
                     } => {
                         self.rewrite_expr(cond, locals, var_tys, local_closures);
-                        self.rewrite_block(
-                            then_blk,
-                            &mut locals.clone(),
-                            &mut var_tys.clone(),
-                            &mut local_closures.clone(),
-                        );
+                        self.rewrite_inner(then_blk, None, locals, var_tys, local_closures);
                         if let Some(eb) = else_blk {
-                            self.rewrite_block(
-                                eb,
-                                &mut locals.clone(),
-                                &mut var_tys.clone(),
-                                &mut local_closures.clone(),
-                            );
+                            self.rewrite_inner(eb, None, locals, var_tys, local_closures);
                         }
                     }
+                    // Native code does not run the invariants.
                     Stmt::While { cond, body, .. } => {
                         self.rewrite_expr(cond, locals, var_tys, local_closures);
-                        self.rewrite_block(
-                            body,
-                            &mut locals.clone(),
-                            &mut var_tys.clone(),
-                            &mut local_closures.clone(),
-                        );
+                        self.rewrite_inner(body, None, locals, var_tys, local_closures);
                     }
                     Stmt::ForRange {
                         var,
@@ -1239,36 +1388,25 @@ fn monomorphize_hof_fns(m: &mut Module) -> usize {
                     } => {
                         self.rewrite_expr(start, locals, var_tys, local_closures);
                         self.rewrite_expr(end, locals, var_tys, local_closures);
-                        let mut il = locals.clone();
-                        il.insert(var.clone());
-                        let mut ivt = var_tys.clone();
-                        ivt.insert(var.clone(), TypeExpr::U64);
-                        self.rewrite_block(body, &mut il, &mut ivt, &mut local_closures.clone());
+                        let var = Some((var.as_str(), Some(TypeExpr::U64)));
+                        self.rewrite_inner(body, var, locals, var_tys, local_closures);
                     }
                     Stmt::ForIn {
                         var, iter, body, ..
                     } => {
                         self.rewrite_expr(iter, locals, var_tys, local_closures);
-                        let mut il = locals.clone();
-                        il.insert(var.clone());
-                        self.rewrite_block(
-                            body,
-                            &mut il,
-                            &mut var_tys.clone(),
-                            &mut local_closures.clone(),
-                        );
+                        let var = Some((var.as_str(), None));
+                        self.rewrite_inner(body, var, locals, var_tys, local_closures);
                     }
                     Stmt::Parallel { body, .. }
                     | Stmt::Spawn { body, .. }
                     | Stmt::Arena { body, .. } => {
-                        self.rewrite_block(
-                            body,
-                            &mut locals.clone(),
-                            &mut var_tys.clone(),
-                            &mut local_closures.clone(),
-                        );
+                        self.rewrite_inner(body, None, locals, var_tys, local_closures);
                     }
-                    _ => {}
+                    Stmt::Return { value: None, .. }
+                    | Stmt::Fail { message: None, .. }
+                    | Stmt::Break(_)
+                    | Stmt::Continue(_) => {}
                 }
                 stmts.push(st);
             }
@@ -1434,11 +1572,12 @@ impl ClosureDefunc {
         local_closures: &LocalClosureMap,
     ) {
         let (mut locals, mut var_tys) = (locals.clone(), var_tys.clone());
+        let mut closures = local_closures.clone();
         for param in params {
-            locals.insert(param.to_string());
-            var_tys.insert(param.to_string(), TypeExpr::U64);
+            let ty = Some(TypeExpr::U64);
+            bind_local(param, ty, &mut locals, &mut var_tys, &mut closures);
         }
-        let _ = self.rewrite_expr(body, &locals, &var_tys, local_closures);
+        let _ = self.rewrite_expr(body, &locals, &var_tys, &closures);
     }
 
     fn rewrite_block(
@@ -1461,19 +1600,8 @@ impl ClosureDefunc {
                 } => {
                     // First-class local capturing closure: `let f = |x, y| x * scale + y + bias;`
                     if let Expr::Closure { params, body, .. } = value {
-                        let bound: BTreeSet<String> = params.iter().cloned().collect();
-                        let mut used = BTreeSet::new();
-                        collect_free_vars_expr(body, &bound, &mut used);
-                        let mut called = BTreeSet::new();
-                        collect_expr_calls(body, &mut called);
-                        let called = called.iter().filter_map(|name| name.strip_prefix("fn:"));
-                        // `v.map(f)` uses `f`.
-                        let callees: LocalClosureMap = called
-                            .filter(|name| !bound.contains(*name))
-                            .chain(used.iter().map(String::as_str))
-                            .filter_map(|name| local_closures.get_key_value(name))
-                            .map(|(name, closure)| (name.clone(), closure.clone()))
-                            .collect();
+                        let callees = callees_of(params, body, local_closures);
+                        let mut used = free_vars(params, body);
                         used.retain(|v| locals.contains(v) && !local_closures.contains_key(v));
                         used.extend(callees.values().flat_map(|f| f.kept.iter().cloned()));
                         let used: Vec<String> = used.into_iter().collect();
@@ -1501,8 +1629,14 @@ impl ClosureDefunc {
                             callees,
                             helpers: RefCell::default(),
                         };
+                        bind_ty(var_tys, name, None);
                         local_closures.insert(name.clone(), Rc::new(closure));
                         continue; // Erase zero-cost closure binding!
+                    }
+                    if let Some(closure) = same_closure(value, local_closures) {
+                        bind_ty(var_tys, name, None);
+                        local_closures.insert(name.clone(), closure);
+                        continue;
                     }
 
                     let produced_vec = self.rewrite_expr(value, locals, var_tys, local_closures);
@@ -1510,15 +1644,26 @@ impl ClosureDefunc {
                         *ty = Some(TypeExpr::Named("Vec".into()));
                     }
                     let ty = ty.clone().or_else(|| self.helpers.ty_of(value, var_tys));
-                    bind_ty(var_tys, name, ty);
-                    locals.insert(name.clone());
-                    local_closures.remove(name);
+                    bind_local(name, ty, locals, var_tys, local_closures);
                 }
-                Stmt::Assign { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                Stmt::Assign { target, value, .. } => {
+                    match target {
+                        LValue::Index { index: at, .. } | LValue::TableField { key: at, .. } => {
+                            let _ = self.rewrite_expr(at, locals, var_tys, local_closures);
+                        }
+                        LValue::Var(..) | LValue::Field { .. } => {}
+                    }
                     let _ = self.rewrite_expr(value, locals, var_tys, local_closures);
                 }
-                Stmt::Return { value: Some(v), .. } => {
-                    let _ = self.rewrite_expr(v, locals, var_tys, local_closures);
+                Stmt::ExprStmt { expr: value, .. }
+                | Stmt::Return {
+                    value: Some(value), ..
+                }
+                | Stmt::Fail {
+                    message: Some(value),
+                    ..
+                } => {
+                    let _ = self.rewrite_expr(value, locals, var_tys, local_closures);
                 }
                 Stmt::If {
                     cond,
@@ -1527,29 +1672,15 @@ impl ClosureDefunc {
                     ..
                 } => {
                     let _ = self.rewrite_expr(cond, locals, var_tys, local_closures);
-                    self.rewrite_block(
-                        then_blk,
-                        &mut locals.clone(),
-                        &mut var_tys.clone(),
-                        &mut local_closures.clone(),
-                    );
+                    self.rewrite_inner(then_blk, None, locals, var_tys, local_closures);
                     if let Some(eb) = else_blk {
-                        self.rewrite_block(
-                            eb,
-                            &mut locals.clone(),
-                            &mut var_tys.clone(),
-                            &mut local_closures.clone(),
-                        );
+                        self.rewrite_inner(eb, None, locals, var_tys, local_closures);
                     }
                 }
+                // Native code does not run the invariants.
                 Stmt::While { cond, body, .. } => {
                     let _ = self.rewrite_expr(cond, locals, var_tys, local_closures);
-                    self.rewrite_block(
-                        body,
-                        &mut locals.clone(),
-                        &mut var_tys.clone(),
-                        &mut local_closures.clone(),
-                    );
+                    self.rewrite_inner(body, None, locals, var_tys, local_closures);
                 }
                 Stmt::ForRange {
                     var,
@@ -1567,21 +1698,24 @@ impl ClosureDefunc {
                 } => {
                     let _ = self.rewrite_expr(start, locals, var_tys, local_closures);
                     let _ = self.rewrite_expr(end, locals, var_tys, local_closures);
-                    let mut inner = locals.clone();
-                    inner.insert(var.clone());
-                    let mut ivt = var_tys.clone();
-                    ivt.insert(var.clone(), TypeExpr::U64);
-                    self.rewrite_block(body, &mut inner, &mut ivt, &mut local_closures.clone());
+                    let var = Some((var.as_str(), Some(TypeExpr::U64)));
+                    self.rewrite_inner(body, var, locals, var_tys, local_closures);
                 }
-                Stmt::Parallel { body, .. } => {
-                    self.rewrite_block(
-                        body,
-                        &mut locals.clone(),
-                        &mut var_tys.clone(),
-                        &mut local_closures.clone(),
-                    );
+                Stmt::ForIn {
+                    var, iter, body, ..
+                } => {
+                    let _ = self.rewrite_expr(iter, locals, var_tys, local_closures);
+                    self.rewrite_inner(body, Some((var, None)), locals, var_tys, local_closures);
                 }
-                _ => {}
+                Stmt::Parallel { body, .. }
+                | Stmt::Spawn { body, .. }
+                | Stmt::Arena { body, .. } => {
+                    self.rewrite_inner(body, None, locals, var_tys, local_closures);
+                }
+                Stmt::Return { value: None, .. }
+                | Stmt::Fail { message: None, .. }
+                | Stmt::Break(_)
+                | Stmt::Continue(_) => {}
             }
             if let (true, Some(made)) = (self.was_closure, kept_stmts.last_mut()) {
                 self.helpers.retype_literal(made, &stmt, var_tys);
@@ -1592,6 +1726,24 @@ impl ClosureDefunc {
         if let Some(t) = &mut blk.tail {
             let _ = self.rewrite_expr(t, locals, var_tys, local_closures);
         }
+    }
+
+    /// `rewrite_block` for a block in the one with these variables, and with a variable `bound` of
+    /// its own.
+    fn rewrite_inner(
+        &mut self,
+        blk: &mut Block,
+        bound: Option<(&str, Option<TypeExpr>)>,
+        locals: &BTreeSet<String>,
+        var_tys: &VarTys,
+        local_closures: &LocalClosureMap,
+    ) {
+        let (mut locals, mut var_tys) = (locals.clone(), var_tys.clone());
+        let mut local_closures = local_closures.clone();
+        if let Some((name, ty)) = bound {
+            bind_local(name, ty, &mut locals, &mut var_tys, &mut local_closures);
+        }
+        self.rewrite_block(blk, &mut locals, &mut var_tys, &mut local_closures);
     }
 
     #[inline(never)]
@@ -2821,9 +2973,10 @@ impl ClosureDefunc {
                         }
                     }
                 } else if method == "fold" && args.len() == 2 {
-                    let init_expr = args[0].expr.clone();
+                    let mut init_expr = args[0].expr.clone();
                     if let Expr::Closure { params, body, .. } = &mut args[1].expr {
                         if params.len() == 2 {
+                            self.rewrite_expr(&mut init_expr, locals, var_tys, local_closures);
                             let acc_var = params[0].clone();
                             let elem_var = params[1].clone();
                             let params = [&acc_var, &elem_var];
@@ -2971,10 +3124,47 @@ impl ClosureDefunc {
                         }
                     }
                 }
-                return false;
+                // A method of another type can have one of these names, too.
+                for a in args {
+                    self.rewrite_expr(&mut a.expr, locals, var_tys, local_closures);
+                }
             }
         }
         false
+    }
+
+    /// If `call` runs the newest helper, which is a pipeline with a closure that changes a value in
+    /// place, passes what the closure captured as `Helpers::capture` does.
+    fn pass_changed_captures(&mut self, call: &mut Expr) {
+        let Expr::Call { callee, args, span } = call else {
+            return;
+        };
+        let Some(helper) = self.helpers.fns.pop_if(|f| f.name == *callee) else {
+            return;
+        };
+        let mut changes = LastChanges::default();
+        collect_loop_mutated_vars(&helper.body, &mut changes);
+        let is_result = |name: &String| matches!(name.as_str(), "__out" | "__fuse_out");
+        let changes = !changes.in_place.keys().all(is_result);
+        let mut params = Vec::new();
+        for (param, arg) in helper.params.into_iter().zip(args) {
+            let is_captured = matches!(&arg.expr, Expr::Var(name, _) if *name == param.name);
+            let ty = Some(param.ty.clone());
+            let captured = self.helpers.capture(&param.name, ty, changes, *span);
+            if is_captured && captured.mode == ParamMode::Mut {
+                arg.mode = captured.mode;
+                params.push(captured);
+            } else {
+                params.push(param);
+            }
+        }
+        let mut body = helper.body;
+        body.stmts.splice(0..0, own_copies(&params, *span));
+        self.helpers.fns.push(FnDef {
+            params,
+            body,
+            ..helper
+        });
     }
 
     /// Rewrites chained `Vec` iterator pipelines (fusing into 1 zero-intermediate-allocation loop),
@@ -2989,7 +3179,7 @@ impl ClosureDefunc {
     ) -> bool {
         // Zero-Cost Chained Iterator Fusion (`v.filter(...).map(...).fold/sum/collect`)
         if let Some((src_expr, stages, sink, s)) = extract_iter_chain(expr) {
-            return self.lower_iter_chain(
+            let gives_vec = self.lower_iter_chain(
                 expr,
                 src_expr,
                 stages,
@@ -2999,6 +3189,8 @@ impl ClosureDefunc {
                 var_tys,
                 local_closures,
             );
+            self.pass_changed_captures(expr);
+            return gives_vec;
         }
 
         match expr {
@@ -3008,7 +3200,9 @@ impl ClosureDefunc {
                     "map" | "filter" | "fold" | "any" | "all" | "find"
                 ) =>
             {
-                self.lower_method_combinator(expr, locals, var_tys, local_closures)
+                let gives_vec = self.lower_method_combinator(expr, locals, var_tys, local_closures);
+                self.pass_changed_captures(expr);
+                gives_vec
             }
             Expr::Binary { lhs, rhs, .. } => {
                 let _ = self.rewrite_expr(lhs, locals, var_tys, local_closures);
@@ -3016,8 +3210,13 @@ impl ClosureDefunc {
                 false
             }
             Expr::Unary { expr: inner, .. }
+            | Expr::FieldAccess { expr: inner, .. }
+            | Expr::TableIndex { key: inner, .. }
             | Expr::Declassify { expr: inner, .. }
-            | Expr::Sanitize { expr: inner, .. } => {
+            | Expr::Sanitize { expr: inner, .. }
+            | Expr::Comptime { expr: inner, .. }
+            | Expr::Try { expr: inner, .. }
+            | Expr::Old(inner, _) => {
                 let _ = self.rewrite_expr(inner, locals, var_tys, local_closures);
                 false
             }
@@ -3028,8 +3227,21 @@ impl ClosureDefunc {
                 if let Some(closure) = local_closures.get(callee) {
                     if args.len() == closure.params.len() {
                         let ty_of = |a: &CallArg| self.helpers.ty_of(&a.expr, var_tys);
-                        let tys = args.iter().map(|a| ty_of(a).unwrap_or(TypeExpr::U64));
-                        let tys = tys.collect();
+                        let tys: Option<Vec<_>> = args.iter().map(ty_of).collect();
+                        let Some(tys) = tys else {
+                            let reason = "the type of an argument is not known; put the argument \
+                                          in a variable with a type first";
+                            refuse_call(callee, reason);
+                            return false;
+                        };
+                        if let Some((name, _)) = closure.captures.iter().find(|c| c.1.is_none()) {
+                            let reason = format!(
+                                "the closure uses `{name}`, and the type of that is not known; \
+                                 give the variable a type"
+                            );
+                            refuse_call(callee, &reason);
+                            return false;
+                        }
                         *callee = self.helper_of(closure, tys);
                         let captures = self.captures(closure);
                         let kept = closure.kept.iter().zip(captures).map(|(c, p)| CallArg {
@@ -3061,21 +3273,77 @@ impl ClosureDefunc {
                 ..
             } => {
                 let _ = self.rewrite_expr(cond, locals, var_tys, local_closures);
-                self.rewrite_block(
-                    then_blk,
-                    &mut locals.clone(),
-                    &mut var_tys.clone(),
-                    &mut local_closures.clone(),
-                );
-                self.rewrite_block(
-                    else_blk,
-                    &mut locals.clone(),
-                    &mut var_tys.clone(),
-                    &mut local_closures.clone(),
-                );
+                self.rewrite_inner(then_blk, None, locals, var_tys, local_closures);
+                self.rewrite_inner(else_blk, None, locals, var_tys, local_closures);
                 false
             }
-            _ => false,
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let _ = self.rewrite_expr(scrutinee, locals, var_tys, local_closures);
+                for a in arms {
+                    let (mut locals, mut var_tys) = (locals.clone(), var_tys.clone());
+                    let mut closures = local_closures.clone();
+                    for (name, ty) in self.helpers.pattern_vars(&a.pattern, scrutinee, &var_tys) {
+                        bind_local(name, ty, &mut locals, &mut var_tys, &mut closures);
+                    }
+                    for e in a.guard.iter_mut().chain([&mut a.body]) {
+                        let _ = self.rewrite_expr(e, &locals, &var_tys, &closures);
+                    }
+                }
+                false
+            }
+            Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
+                for (_, value) in fields {
+                    let _ = self.rewrite_expr(value, locals, var_tys, local_closures);
+                }
+                false
+            }
+            Expr::VecLit { elems, .. } => {
+                for elem in elems {
+                    let _ = self.rewrite_expr(elem, locals, var_tys, local_closures);
+                }
+                false
+            }
+            Expr::FormatStr { parts, .. } => {
+                for part in parts {
+                    if let FormatPart::Expr(e) = part {
+                        let _ = self.rewrite_expr(e, locals, var_tys, local_closures);
+                    }
+                }
+                false
+            }
+            Expr::TierRpc { body, .. } => {
+                self.rewrite_inner(body, None, locals, var_tys, local_closures);
+                false
+            }
+            Expr::Handle {
+                body, effect, arms, ..
+            } => {
+                let _ = self.rewrite_expr(body, locals, var_tys, local_closures);
+                for a in arms {
+                    let (mut locals, mut var_tys) = (locals.clone(), var_tys.clone());
+                    let mut closures = local_closures.clone();
+                    for (name, ty) in self.helpers.handler_vars(effect, a) {
+                        bind_local(&name, ty, &mut locals, &mut var_tys, &mut closures);
+                    }
+                    let _ = self.rewrite_expr(&mut a.body, &locals, &var_tys, &closures);
+                }
+                false
+            }
+            // A step of a pipeline that has no loop of its own.
+            Expr::Closure { params, body, .. } => {
+                let params: Vec<_> = params.iter().collect();
+                self.rewrite_stage(&params, body, locals, var_tys, local_closures);
+                false
+            }
+            Expr::IntLit(..)
+            | Expr::FloatLit(..)
+            | Expr::BoolLit(..)
+            | Expr::StrLit(..)
+            | Expr::UnitLit(_)
+            | Expr::Var(..)
+            | Expr::Hole { .. } => false,
         }
     }
 }

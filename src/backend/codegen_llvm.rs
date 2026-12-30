@@ -1049,7 +1049,7 @@ impl LlvmCodegen<'_> {
                             | "StrBuf"
                             | "HttpHandler"
                             | "Ptr"
-                            | "Ctx"
+                            | crate::opt::concurrent::CTX
                             | "__slot"
                     )
                 {

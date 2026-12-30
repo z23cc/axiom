@@ -1,6 +1,9 @@
 //! Full-SSA builtin/stdlib method & instance method lowering.
 
 use super::*;
+use crate::verify::expr_ty::{
+    converts_to_elem, only_counts, vec_elem_arg, vec_elem_ty, wrong_elem_in_closure,
+};
 
 impl<'m, 'c> FullLowerCtx<'m, 'c> {
     pub(super) fn emit_rt(
@@ -37,6 +40,46 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         span: Span,
     ) -> ValueId {
         self.emit_rt(callee, args, TypeExpr::Bool, span)
+    }
+
+    /// The word that takes `val` through a channel or into a spawned task. A struct or an enum goes
+    /// in a heap packet, a `Ctx`, which `coerce` opens for the receiver.
+    fn message_word(&mut self, val: ValueId, span: Span) -> ValueId {
+        let mut message = val;
+        if let Some(words) = self.packet_words(&self.val_ty(val)) {
+            let words = self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(words as i128), span);
+            let ctx = TypeExpr::Named(CTX.into());
+            message = self.emit_rt("axiom_ctx_alloc", &[words], ctx, span);
+            self.emit_store(message, val, span);
+        }
+        self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(message), span)
+    }
+
+    /// The words that a packet with a value of type `ty` needs on every backend, or `None` for a
+    /// type that is a word itself.
+    pub(super) fn packet_words(&self, ty: &TypeExpr) -> Option<usize> {
+        let ty = unwrap_ty(ty);
+        let name = match &ty {
+            TypeExpr::Named(name) | TypeExpr::Typestate(name, _) => name,
+            TypeExpr::Union(states) => {
+                let states = states
+                    .iter()
+                    .filter(|ty| matches!(ty, TypeExpr::Typestate(..)));
+                return states.filter_map(|state| self.packet_words(state)).max();
+            }
+            _ => return None,
+        };
+        let words = |fields: &[FieldDef]| -> usize {
+            let field_words = |field: &FieldDef| self.packet_words(&field.ty).unwrap_or(1);
+            fields.iter().map(field_words).sum()
+        };
+        if let Some(def) = self.module.structs.get(name.as_str()) {
+            return Some(words(&def.fields));
+        }
+        // LLVM keeps a payload word also in an enum without fields.
+        let def = self.module.typestates.get(name.as_str())?;
+        let payload = def.variants.iter().map(|v| words(&v.fields)).max();
+        Some(1 + payload.unwrap_or(0).max(1))
     }
 
     pub(super) fn lower_method_call(
@@ -248,8 +291,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 call_args.push(faddr);
                 for a in args.iter().skip(1).take(4) {
                     let v = self.lower_expr(&a.expr, env)?;
-                    let boxed = self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(v), span);
-                    call_args.push(boxed);
+                    call_args.push(self.message_word(v, span));
                 }
                 while call_args.len() < 5 {
                     call_args.push(self.emit_ty(TypeExpr::U64, SsaOp::ConstInt(0), span));
@@ -284,14 +326,14 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 }
                 return Ok(self.emit_ty(TypeExpr::U64, SsaOp::GlobalAuditRecord, span));
             }
-            ("Ctx", "set") => {
+            (CTX, "set") => {
                 let p = self.lower_expr(&args[0].expr, env)?;
                 let idx = self.lower_expr(&args[1].expr, env)?;
                 let val = self.lower_expr(&args[2].expr, env)?;
-                let boxed = self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(val), span);
+                let boxed = self.message_word(val, span);
                 return Ok(self.emit_rt("axiom_ctx_set", &[p, idx, boxed], TypeExpr::Unit, span));
             }
-            ("Ctx", m)
+            (CTX, m)
                 if matches!(
                     m,
                     "get_u64" | "get_i64" | "get_f64" | "get_bool" | "get_ptr"
@@ -304,7 +346,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     "get_f64" => TypeExpr::F64,
                     "get_i64" => TypeExpr::I64,
                     "get_bool" => TypeExpr::Bool,
-                    "get_ptr" => TypeExpr::Named("Ctx".into()),
+                    "get_ptr" => TypeExpr::Named(CTX.into()),
                     _ => TypeExpr::U64,
                 };
                 return Ok(self.emit_ty(
@@ -746,15 +788,13 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 };
                 Some(self.emit_rt(sym, &[cap], TypeExpr::Named(r.to_string()), span))
             }
-            ("Ctx", "alloc") => Some(self.emit_rt(
+            (CTX, "alloc") => Some(self.emit_rt(
                 "axiom_ctx_alloc",
                 &eval_args,
-                TypeExpr::Named("Ctx".into()),
+                TypeExpr::Named(CTX.into()),
                 span,
             )),
-            ("Ctx", "free") => {
-                Some(self.emit_rt("axiom_ctx_free", &eval_args, TypeExpr::Unit, span))
-            }
+            (CTX, "free") => Some(self.emit_rt("axiom_ctx_free", &eval_args, TypeExpr::Unit, span)),
             ("StrBuf", "new") => Some(self.emit_rt(
                 "axiom_strbuf_new",
                 &[],
@@ -852,6 +892,31 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         }
 
         if let TypeExpr::Named(ref n) = recv_ty {
+            // The checker does not know the types of all values that a closure gets or returns, or
+            // that a generic function gets.
+            if let (
+                "Vec" | "Vec<f64>" | "Vec<str>" | "Vec<u8>" | "Vec<f32>",
+                Some(elem),
+                Some(&v),
+            ) = (
+                n.as_str(),
+                vec_elem_ty(n),
+                vec_elem_arg(method).and_then(|nth| eval_args.get(nth)),
+            ) {
+                let found = unwrap_ty(&self.val_ty(v));
+                let only_counts = n == "Vec" && only_counts(&found);
+                if found != elem && !only_counts && !converts_to_elem(&found, &elem) {
+                    let wrong = match &found {
+                        TypeExpr::Named(name) | TypeExpr::Typestate(name, _)
+                            if self.module.typestates.contains_key(name.as_str()) =>
+                        {
+                            format!("only the interpreter runs a vector of `{name}` so far")
+                        }
+                        _ => wrong_elem_in_closure(n, &found.display()),
+                    };
+                    return Err(format!("[TYPE_MISMATCH] line {}: {wrong}", span.line));
+                }
+            }
             match n.as_str() {
                 "Vec" => {
                     return match method {
@@ -1575,19 +1640,33 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 return match method {
                     "__retain" => Ok(self.emit_rt("axiom_chan_retain", &[h], TypeExpr::Unit, span)),
                     "send" => {
-                        let boxed = self.emit_ty(TypeExpr::U64, SsaOp::BoxI64(eval_args[0]), span);
+                        let sent = self.val_ty(eval_args[0]);
+                        if self.packet_words(&sent).is_some()
+                            != self.packet_words(&elem_ty).is_some()
+                        {
+                            return Err(format!(
+                                "ssa lower: a value of type `{}` cannot go through a `{n}`; use a channel of one enum",
+                                sent.display()
+                            ));
+                        }
+                        let boxed = self.message_word(eval_args[0], span);
                         Ok(self.emit_rt("axiom_chan_send", &[h, boxed], TypeExpr::Unit, span))
                     }
                     "recv" => {
                         let raw = self.emit_rt("axiom_chan_recv", &[h], TypeExpr::U64, span);
-                        Ok(self.emit_ty(
-                            elem_ty.clone(),
+                        let word_ty = match self.packet_words(&elem_ty) {
+                            Some(_) => TypeExpr::Named(CTX.into()),
+                            None => elem_ty.clone(),
+                        };
+                        let word = self.emit_ty(
+                            word_ty.clone(),
                             SsaOp::UnboxI64 {
                                 val: raw,
-                                to_ty: elem_ty,
+                                to_ty: word_ty,
                             },
                             span,
-                        ))
+                        );
+                        Ok(self.coerce(word, &elem_ty, span))
                     }
                     "len" => Ok(self.emit_rt("axiom_chan_len", &[h], TypeExpr::U64, span)),
                     _ => Err(format!("ssa lower: unknown Channel method '{method}'")),

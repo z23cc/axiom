@@ -1011,6 +1011,10 @@ pub fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> Typ
             if let Some(rep) = subst.get(n) {
                 return rep.clone();
             }
+            if let Some((params, ret)) = ty.parse_fn_type() {
+                let params: Vec<_> = params.iter().map(|p| subst_type_expr(p, subst)).collect();
+                return TypeExpr::fn_type(&params, &subst_type_expr(&ret, subst));
+            }
             if let Some((base, args)) = parse_generic_inst_str(n) {
                 let new_args: Vec<String> = args
                     .iter()

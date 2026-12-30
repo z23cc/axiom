@@ -10,6 +10,8 @@ mod stmt;
 
 use self::promote::optimize_full_ssa;
 use super::*;
+use crate::opt::concurrent::CTX;
+use crate::opt::mono::REFUSED_CALL;
 
 fn join_branch_ty(acc: Option<TypeExpr>, next: TypeExpr) -> TypeExpr {
     match (acc, next) {
@@ -307,6 +309,12 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let to = unwrap_ty(target);
         if from == to {
             return val;
+        }
+        // A packet of `message_word`. It has one receiver, which frees it.
+        if from == TypeExpr::Named(CTX.into()) && self.packet_words(&to).is_some() {
+            let value = self.emit_load(val, &to, span);
+            self.emit_rt("axiom_ctx_free", &[val], TypeExpr::Unit, span);
+            return value;
         }
         self.emit_ty(to.clone(), SsaOp::Coerce { val, to_ty: to }, span)
     }

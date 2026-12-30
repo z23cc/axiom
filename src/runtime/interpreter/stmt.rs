@@ -1,3 +1,4 @@
+use super::methods::{float_elem, str_elem, word_elem};
 use super::*;
 
 impl<'a> Interpreter<'a> {
@@ -8,6 +9,8 @@ impl<'a> Interpreter<'a> {
     ) -> Result<ControlFlow, RuntimeFault> {
         match self.exec_stmts(blk, env) {
             Err(RuntimeFault::ReturnFromExpr(v)) => Ok(ControlFlow::Return(*v)),
+            Err(RuntimeFault::BreakFromExpr) => Ok(ControlFlow::Break),
+            Err(RuntimeFault::ContinueFromExpr) => Ok(ControlFlow::Continue),
             flow => flow,
         }
     }
@@ -23,6 +26,7 @@ impl<'a> Interpreter<'a> {
     ) -> Result<Value, RuntimeFault> {
         match self.eval_expr(body, env, old_env, old_tables) {
             Err(RuntimeFault::ReturnFromExpr(v)) => Ok(*v),
+            Err(RuntimeFault::BreakFromExpr | RuntimeFault::ContinueFromExpr) => Ok(Value::Unit),
             res => res,
         }
     }
@@ -205,11 +209,10 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 // Tasks run sequentially, in order, so a Tier 2 run can be replayed exactly.
-                Stmt::Parallel { body, .. } => {
-                    if let ControlFlow::Return(v) = self.exec_block(body, env)? {
-                        return Ok(ControlFlow::Return(v));
-                    }
-                }
+                Stmt::Parallel { body, .. } => match self.exec_block(body, env)? {
+                    ControlFlow::Normal(_) => {}
+                    other => return Ok(other),
+                },
                 Stmt::Spawn { body, .. } => self.spawn(body, env)?,
                 Stmt::Arena { body, .. } => {
                     if self.probe.is_some() {
@@ -438,7 +441,7 @@ impl<'a> Interpreter<'a> {
                         }
                         let old = Value::U64(v[idx]);
                         let nv = apply_assign_op(&old, op, &rhs, base)?;
-                        v[idx] = nv.as_i128().unwrap_or(0) as u64;
+                        v[idx] = word_elem("Vec", Some(&nv))?;
                     }
                     Value::VecF64Handle(vid) => {
                         let idx = iv.as_i128().unwrap_or(0) as usize;
@@ -452,10 +455,11 @@ impl<'a> Interpreter<'a> {
                                 v.len()
                             )));
                         }
+                        let rhs = float_elem("Vec<f64>", Some(&rhs))?;
                         let nv = match op {
-                            AssignOp::Assign => rhs.as_f64().unwrap_or(0.0),
-                            AssignOp::AddAssign => v[idx] + rhs.as_f64().unwrap_or(0.0),
-                            AssignOp::SubAssign => v[idx] - rhs.as_f64().unwrap_or(0.0),
+                            AssignOp::Assign => rhs,
+                            AssignOp::AddAssign => v[idx] + rhs,
+                            AssignOp::SubAssign => v[idx] - rhs,
                         };
                         v[idx] = nv;
                     }
@@ -471,9 +475,7 @@ impl<'a> Interpreter<'a> {
                                 v.len()
                             )));
                         }
-                        if let Value::Str(s) = rhs {
-                            v[idx] = s;
-                        }
+                        v[idx] = str_elem(Some(&rhs))?.clone();
                     }
                     Value::VecU8Handle(vid) => {
                         let idx = iv.as_i128().unwrap_or(0) as usize;
@@ -489,7 +491,7 @@ impl<'a> Interpreter<'a> {
                         }
                         let old = Value::U64(v[idx] as u64);
                         let nv = apply_assign_op(&old, op, &rhs, base)?;
-                        v[idx] = nv.as_i128().unwrap_or(0) as u8;
+                        v[idx] = word_elem("Vec<u8>", Some(&nv))? as u8;
                     }
                     Value::VecF32Handle(vid) => {
                         let idx = iv.as_i128().unwrap_or(0) as usize;
@@ -504,10 +506,11 @@ impl<'a> Interpreter<'a> {
                             )));
                         }
                         let cur = v[idx] as f64;
+                        let rhs = float_elem("Vec<f32>", Some(&rhs))?;
                         let nv = match op {
-                            AssignOp::Assign => rhs.as_f64().unwrap_or(0.0),
-                            AssignOp::AddAssign => cur + rhs.as_f64().unwrap_or(0.0),
-                            AssignOp::SubAssign => cur - rhs.as_f64().unwrap_or(0.0),
+                            AssignOp::Assign => rhs,
+                            AssignOp::AddAssign => cur + rhs,
+                            AssignOp::SubAssign => cur - rhs,
                         };
                         v[idx] = nv as f32;
                     }

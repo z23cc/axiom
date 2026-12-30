@@ -81,13 +81,8 @@ pub(super) fn collect_cond_moved_in_block(
     let record_here = in_branch && !block_always_terminates(blk);
     for s in &blk.stmts {
         match s {
-            Stmt::Let { name, value, .. } => {
+            Stmt::Let { value, .. } => {
                 if record_here {
-                    if name.starts_with("__ax_cs_val_") {
-                        if let Expr::Var(vn, _) = peel_transparent(value) {
-                            out.insert(vn.clone());
-                        }
-                    }
                     collect_moved_in_expr(value, ip, var_types, out);
                 }
                 collect_cond_moved_in_expr(value, ip, var_types, out);
@@ -296,11 +291,9 @@ pub(super) fn collect_escaped_in_block(
     let top_level = top_level || block_always_terminates(blk);
     for s in &blk.stmts {
         match s {
-            Stmt::Let { name, value, .. } => {
+            Stmt::Let { value, .. } => {
                 if let Expr::Var(v, _) = peel_transparent(value) {
-                    if !name.starts_with("__ax_cs_val_") {
-                        escaped.insert(v.clone());
-                    }
+                    escaped.insert(v.clone());
                 }
                 collect_escaped_in_expr(value, ip, var_types, !top_level, cond_moved, escaped);
             }
@@ -939,12 +932,7 @@ pub(super) fn collect_uncond_moved_in_block(
 ) {
     for s in &blk.stmts {
         match s {
-            Stmt::Let { name, value, .. } => {
-                if name.starts_with("__ax_cs_val_") {
-                    if let Expr::Var(vn, _) = peel_transparent(value) {
-                        moved.insert(vn.clone());
-                    }
-                }
+            Stmt::Let { value, .. } => {
                 collect_moved_in_expr(value, ip, var_types, moved);
             }
             Stmt::Assign { target, value, .. } => {
@@ -993,12 +981,7 @@ pub(super) fn collect_moved_in_block(
 ) {
     for s in &blk.stmts {
         match s {
-            Stmt::Let { name, value, .. } => {
-                if name.starts_with("__ax_cs_val_") {
-                    if let Expr::Var(vn, _) = peel_transparent(value) {
-                        moved.insert(vn.clone());
-                    }
-                }
+            Stmt::Let { value, .. } => {
                 collect_moved_in_expr(value, ip, var_types, moved);
             }
             Stmt::Assign { target, value, .. } => {

@@ -1,6 +1,129 @@
 use super::*;
+use crate::opt::concurrent::collect_free_vars_stmt;
+use crate::opt::egraph::{collect_expr_mutated_vars, collect_loop_mutated_vars, MutatedVars};
+
+/// The variables that some code changes in place.
+struct Changed(BTreeSet<String>);
+
+impl MutatedVars for Changed {
+    fn rebound(&mut self, _name: &str) {}
+
+    fn changed_in_place(&mut self, name: &str) {
+        self.0.insert(name.to_string());
+    }
+}
+
+/// The variables that some code binds, and the vectors and maps that it can make longer or shorter.
+#[derive(Default)]
+struct Resized {
+    bound: BTreeSet<String>,
+    vectors: BTreeSet<String>,
+    maps: BTreeSet<String>,
+}
+
+impl MutatedVars for Resized {
+    fn rebound(&mut self, name: &str) {
+        self.bound.insert(name.to_string());
+    }
+
+    fn changed_in_place(&mut self, _name: &str) {}
+
+    fn method_called(&mut self, receiver: &str, method: &str) {
+        if matches!(method, "push" | "pop" | "clear" | "reserve") {
+            self.vectors.insert(receiver.to_string());
+        }
+        if matches!(method, "set" | "remove" | "clear" | "reserve") {
+            self.maps.insert(receiver.to_string());
+        }
+    }
+}
 
 impl Checker<'_> {
+    /// Adds the containers that the closures of `env` which `stmt` uses change and read.
+    pub(super) fn collect_closure_rw(
+        &self,
+        stmt: &Stmt,
+        env: &BTreeMap<String, VarInfo>,
+        writes: &mut BTreeSet<String>,
+        reads: &mut BTreeSet<String>,
+    ) {
+        let mut names = BTreeSet::new();
+        collect_free_vars_stmt(stmt, &mut BTreeSet::new(), &mut names);
+        let mut seen = BTreeSet::new();
+        self.collect_captured_rw(&names, env, env, writes, reads, &mut seen);
+    }
+
+    /// `names` are of `closure_env`. A closure can have the value of a variable that `env` hides.
+    fn collect_captured_rw(
+        &self,
+        names: &BTreeSet<String>,
+        closure_env: &BTreeMap<String, VarInfo>,
+        env: &BTreeMap<String, VarInfo>,
+        writes: &mut BTreeSet<String>,
+        reads: &mut BTreeSet<String>,
+        seen: &mut BTreeSet<usize>,
+    ) {
+        for name in names {
+            let info = closure_env.get(name.strip_prefix("fn:").unwrap_or(name));
+            let id = info.map(|info| info.binding_id);
+            let code = id.and_then(|id| self.closure_code.get(&id).filter(|_| seen.insert(id)));
+            let Some(code) = code else {
+                continue;
+            };
+            let mut names = BTreeSet::new();
+            collect_free_vars_expr(&code.body, &code.params, &mut names);
+            let mut changed = Changed(BTreeSet::new());
+            collect_expr_mutated_vars(&code.body, &mut changed);
+            for name in &names {
+                let info = code.env.get(name);
+                let info = info.filter(|info| self.is_non_channel_owned_handle_ty(&info.ty));
+                let Some(info) = info else {
+                    continue;
+                };
+                let hidden = env
+                    .get(name)
+                    .is_some_and(|other| other.binding_id != info.binding_id);
+                let container = match hidden {
+                    true => format!("{name} (hidden by another variable {})", info.binding_id),
+                    false => name.clone(),
+                };
+                if changed.0.contains(name) {
+                    writes.insert(container.clone());
+                }
+                reads.insert(container);
+            }
+            self.collect_captured_rw(&names, &code.env, env, writes, reads, seen);
+        }
+    }
+
+    /// The containers of `env` that the `body` of a `par_for` can make longer or shorter. The
+    /// other turns use their memory at the same time.
+    pub(super) fn resized_by_turns(
+        &self,
+        body: &Block,
+        env: &BTreeMap<String, VarInfo>,
+    ) -> Vec<String> {
+        let mut resized = Resized::default();
+        collect_loop_mutated_vars(body, &mut resized);
+        let is_map = |ty: &TypeExpr| match self.resolve_alias(ty) {
+            TypeExpr::Named(n) => n == "Map" || n == "StrMap" || n.starts_with("Map<"),
+            _ => false,
+        };
+        let is_resized = |(name, info): &(&String, &VarInfo)| {
+            let names = match is_map(&info.ty) {
+                true => &resized.maps,
+                false => &resized.vectors,
+            };
+            names.contains(*name)
+                && !resized.bound.contains(*name)
+                && self.is_container_ty(&info.ty)
+        };
+        env.iter()
+            .filter(is_resized)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     pub(super) fn check_spawn_race_freedom(
         &mut self,
         blk: &Block,
@@ -242,6 +365,51 @@ impl Checker<'_> {
         }
     }
 
+    /// Refuses in the closure `name` of the enclosing function what the block that uses it could not
+    /// do itself.
+    fn check_spawn_closure_races(
+        &mut self,
+        name: &str,
+        env: &BTreeMap<String, VarInfo>,
+        fn_name: &str,
+    ) {
+        let id = env.get(name).map(|info| info.binding_id);
+        let Some(code) = id.and_then(|id| self.closure_code.get(&id).cloned()) else {
+            return;
+        };
+        let is_first = self.spawned_closures.is_empty();
+        if !id.is_some_and(|id| self.spawned_closures.insert(id)) {
+            return;
+        }
+        let before = self.diagnostics.len();
+        let outer_vars = code.env.keys().cloned().collect();
+        self.check_spawn_expr_races(
+            &code.body,
+            &outer_vars,
+            &code.params,
+            &mut BTreeSet::new(),
+            &code.env,
+            fn_name,
+        );
+        if is_first {
+            self.spawned_closures.clear();
+        }
+        for mut d in self.diagnostics.split_off(before) {
+            let place = |d: &Diagnostic| (d.code.clone(), d.line, d.col);
+            if self.diagnostics.iter().any(|old| place(old) == place(&d)) {
+                continue;
+            }
+            d.message += &format!(" (a `spawn` block runs the closure '{name}')");
+            d.suggestions = vec![
+                "read what the closure needs into a variable before the closure, or make the \
+                 closure in the `spawn` block"
+                    .into(),
+            ];
+            d.auto_patches.clear();
+            self.diagnostics.push(d);
+        }
+    }
+
     fn check_spawn_expr_races(
         &mut self,
         e: &Expr,
@@ -254,6 +422,7 @@ impl Checker<'_> {
         match e {
             Expr::Var(v, span) => {
                 if outer_vars.contains(v) && !inner_vars.contains(v) {
+                    self.check_spawn_closure_races(v, env, fn_name);
                     if let Some(vi) = env.get(v) {
                         if self.is_non_channel_owned_handle_ty(&vi.ty) {
                             self.error(
@@ -300,7 +469,10 @@ impl Checker<'_> {
                 }
                 self.check_spawn_expr_races(key, outer_vars, inner_vars, taken_outer, env, fn_name);
             }
-            Expr::Call { args, .. } => {
+            Expr::Call { callee, args, .. } => {
+                if outer_vars.contains(callee) && !inner_vars.contains(callee) {
+                    self.check_spawn_closure_races(callee, env, fn_name);
+                }
                 for a in args {
                     if a.mode == ParamMode::Mut {
                         if let Some(root) = expr_root_var(&a.expr) {

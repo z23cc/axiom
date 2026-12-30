@@ -986,13 +986,27 @@ pub(crate) trait MutatedVars {
     /// The value in `name` can change in place.
     fn changed_in_place(&mut self, name: &str);
 
+    /// The container in `name` gets another value for one of its elements.
+    fn element_set(&mut self, name: &str) {
+        self.changed_in_place(name);
+    }
+
+    /// The vector in `name` gets one more element at its end.
+    fn pushed(&mut self, name: &str) {
+        self.changed_in_place(name);
+    }
+
     fn bound(&mut self, name: &str, _ty: Option<&TypeExpr>, _value: &Expr) {
         self.rebound(name);
     }
 
     fn method_called(&mut self, receiver: &str, method: &str) {
         let is_module = matches!(receiver, "Str" | "Vec" | "Map" | "StrMap" | "StrBuf");
-        if !is_module && !is_readonly_method(method) {
+        if matches!(method, "set" | "set_unchecked") {
+            self.element_set(receiver);
+        } else if method == "push" {
+            self.pushed(receiver);
+        } else if !is_module && !is_readonly_method(method) {
             self.changed_in_place(receiver);
         }
     }
@@ -1001,6 +1015,9 @@ pub(crate) trait MutatedVars {
     fn called(&mut self, _callee: &str, _args: &[CallArg]) {}
 
     fn used(&mut self, _name: &str) {}
+
+    /// What the body does follows.
+    fn closure(&mut self, _params: &[String], _body: &Expr) {}
 }
 
 impl MutatedVars for BTreeSet<String> {
@@ -1013,7 +1030,7 @@ impl MutatedVars for BTreeSet<String> {
     }
 }
 
-fn collect_loop_mutated_vars(blk: &Block, mutated: &mut impl MutatedVars) {
+pub(crate) fn collect_loop_mutated_vars(blk: &Block, mutated: &mut impl MutatedVars) {
     for s in &blk.stmts {
         collect_stmt_mutated_vars(s, mutated);
     }
@@ -1033,13 +1050,12 @@ pub(crate) fn collect_stmt_mutated_vars(s: &Stmt, mutated: &mut impl MutatedVars
         Stmt::Assign { target, value, .. } => {
             match target {
                 LValue::Var(v, _) => mutated.rebound(v),
-                LValue::Field { base: v, .. } | LValue::Index { base: v, .. } => {
-                    mutated.changed_in_place(v);
+                LValue::Field { base, .. } => mutated.changed_in_place(base),
+                LValue::Index { base, index, .. } => {
+                    mutated.element_set(base);
+                    collect_expr_mutated_vars(index, mutated);
                 }
                 LValue::TableField { key, .. } => collect_expr_mutated_vars(key, mutated),
-            }
-            if let LValue::Index { index, .. } = target {
-                collect_expr_mutated_vars(index, mutated);
             }
             collect_expr_mutated_vars(value, mutated);
         }
@@ -1170,6 +1186,7 @@ pub(crate) fn collect_expr_mutated_vars(e: &Expr, mutated: &mut impl MutatedVars
         | Expr::Sanitize { expr, .. }
         | Expr::Comptime { expr, .. } => collect_expr_mutated_vars(expr, mutated),
         Expr::Closure { params, body, .. } => {
+            mutated.closure(params, body);
             params.iter().for_each(|name| mutated.rebound(name));
             collect_expr_mutated_vars(body, mutated);
         }

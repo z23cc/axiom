@@ -7,12 +7,14 @@ mod desugar;
 mod emit;
 mod hoist;
 mod provenance;
+mod views;
 
 use collect::*;
 use desugar::*;
 use emit::*;
 use hoist::*;
 use provenance::*;
+use views::*;
 
 use crate::ast::*;
 use crate::opt::mono::CLOSURE_HELPER;

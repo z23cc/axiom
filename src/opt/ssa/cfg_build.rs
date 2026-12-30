@@ -1,4 +1,5 @@
 use super::*;
+use crate::opt::concurrent::CTX;
 
 // ============================================================================
 
@@ -139,7 +140,7 @@ pub(super) fn compute_pure_fns(m: &Module) -> HashSet<&str> {
                         &p.ty,
                         TypeExpr::Named(n)
                             if normalize::is_map(n)
-                                || matches!(n.as_str(), "Ptr" | "Ctx" | "Tensor" | "StrBuf")
+                                || matches!(n.as_str(), "Ptr" | CTX | "Tensor" | "StrBuf")
                                 || n.starts_with("Channel")
                     )
             });
@@ -341,7 +342,7 @@ fn expr_is_ssa_eligible(e: &Expr) -> bool {
                     | "Channel"
                     | "Arena"
                     | "Mem"
-                    | "Ctx"
+                    | CTX
                     | "Task"
             ) || receiver.starts_with("Map<")
                 || receiver.starts_with("Channel<")

@@ -1,3 +1,4 @@
+use super::methods::{float_elem, str_elem, word_elem};
 use super::*;
 use crate::verify::expr_ty::vec_elem_ty;
 
@@ -165,7 +166,8 @@ impl<'a> Interpreter<'a> {
                 match self.exec_block(blk, env)? {
                     ControlFlow::Normal(v) => Ok(self.join_if(v, other, env)),
                     ControlFlow::Return(v) => Err(RuntimeFault::ReturnFromExpr(Box::new(v))),
-                    ControlFlow::Break | ControlFlow::Continue => Ok(Value::Unit),
+                    ControlFlow::Break => Err(RuntimeFault::BreakFromExpr),
+                    ControlFlow::Continue => Err(RuntimeFault::ContinueFromExpr),
                 }
             }
             Expr::Handle {
@@ -180,7 +182,8 @@ impl<'a> Interpreter<'a> {
                 Err(live::unsupported("closures or string interpolation"))
             }
             Expr::Closure { params, body, .. } => {
-                Ok(Value::ClosureVal(params.clone(), body.clone(), env.clone()))
+                let captured = Arc::new(env.clone());
+                Ok(Value::ClosureVal(params.clone(), body.clone(), captured))
             }
             Expr::Comptime { expr: inner, .. } => {
                 self.eval_own_body(inner, env, old_env, old_tables)
@@ -522,23 +525,14 @@ impl<'a> Interpreter<'a> {
         let vec = match vals.first() {
             first if of_floats || matches!(first, Some(Value::F64(_))) => {
                 let id = self.world.vec_f64s.len();
-                self.world.vec_f64s.push(
-                    vals.into_iter()
-                        .map(|v| v.as_f64().unwrap_or(0.0))
-                        .collect(),
-                );
+                let floats = vals.iter().map(|v| float_elem("Vec<f64>", Some(v)));
+                self.world.vec_f64s.push(floats.collect::<Result<_, _>>()?);
                 Value::VecF64Handle(id)
             }
             Some(Value::Str(_)) => {
                 let id = self.world.vec_strs.len();
-                self.world.vec_strs.push(
-                    vals.into_iter()
-                        .map(|v| match v {
-                            Value::Str(s) => s,
-                            o => o.display(),
-                        })
-                        .collect(),
-                );
+                let strs = vals.iter().map(|v| str_elem(Some(v)).cloned());
+                self.world.vec_strs.push(strs.collect::<Result<_, _>>()?);
                 Value::VecStrHandle(id)
             }
             Some(Value::Struct(_, _)) | Some(Value::Variant(_, _, _)) => {
@@ -548,11 +542,13 @@ impl<'a> Interpreter<'a> {
             }
             _ => {
                 let id = self.world.vecs.len();
-                self.world.vecs.push(
-                    vals.into_iter()
-                        .map(|v| v.as_i128().unwrap_or(0) as u64)
-                        .collect(),
-                );
+                let words = vals.iter().map(|v| match v {
+                    // See `only_counts`.
+                    Value::Unit | Value::TensorPtr(_) => Ok(0),
+                    v if v.container().is_some() => Ok(0),
+                    v => word_elem("Vec", Some(v)),
+                });
+                self.world.vecs.push(words.collect::<Result<_, _>>()?);
                 Value::VecHandle(id)
             }
         };
@@ -693,7 +689,7 @@ impl<'a> Interpreter<'a> {
             for a in args {
                 eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
             }
-            let mut cenv = captured;
+            let mut cenv = Arc::unwrap_or_clone(captured);
             for (p, v) in cparams.into_iter().zip(eval_args) {
                 cenv.insert(p, v);
             }

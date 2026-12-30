@@ -1,7 +1,33 @@
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
 use crate::opt::mono::merged_stage;
-use crate::verify::expr_ty::vec_elem_ty;
+use crate::verify::expr_ty::{vec_elem_ty, wrong_elem_in_closure};
+
+fn wrong_elem(vec: &str, value: Option<&Value>) -> RuntimeFault {
+    let found = value.unwrap_or(&Value::Unit).display();
+    RuntimeFault::RuntimeError(wrong_elem_in_closure(vec, &found))
+}
+
+/// `value` as an element of a `vec` of integers.
+pub(super) fn word_elem(vec: &str, value: Option<&Value>) -> Result<u64, RuntimeFault> {
+    let word = value.and_then(|v| v.as_i128().or(v.as_bool().map(i128::from)));
+    Ok(word.ok_or_else(|| wrong_elem(vec, value))? as u64)
+}
+
+/// `value` as an element of a `vec` of floats.
+pub(super) fn float_elem(vec: &str, value: Option<&Value>) -> Result<f64, RuntimeFault> {
+    value
+        .and_then(Value::as_f64)
+        .ok_or_else(|| wrong_elem(vec, value))
+}
+
+/// `value` as an element of a `Vec<str>`.
+pub(super) fn str_elem(value: Option<&Value>) -> Result<&String, RuntimeFault> {
+    match value {
+        Some(Value::Str(s)) => Ok(s),
+        _ => Err(wrong_elem("Vec<str>", value)),
+    }
+}
 
 /// A value of a pipeline, for the `Vec` that keeps it. `lower_tries_and_ranges` makes a loop of
 /// every pipeline whose values do not fit.
@@ -61,7 +87,7 @@ impl<'a> Interpreter<'a> {
                     }
                     match this.eval_expr(expr, env, old_env, old_tables)? {
                         Value::ClosureVal(params, body, cap_env) => {
-                            Ok((params, body, cap_env, None))
+                            Ok((params, body, Arc::unwrap_or_clone(cap_env), None))
                         }
                         Value::FnRef(fname) => Ok((
                             Vec::new(),
@@ -1188,8 +1214,7 @@ impl<'a> Interpreter<'a> {
                         })?;
                     return match method {
                         "push" => {
-                            let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
-                            vec.push(v);
+                            vec.push(word_elem("Vec", eval_args.first())?);
                             Ok(Value::Unit)
                         }
                         "get" | "get_unchecked" => {
@@ -1207,8 +1232,7 @@ impl<'a> Interpreter<'a> {
                         "set" | "set_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let val =
-                                eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let val = word_elem("Vec", eval_args.get(1))?;
                             let vlen = vec.len();
                             let slot = vec.get_mut(idx).ok_or_else(|| {
                                 RuntimeFault::RuntimeError(format!(
@@ -1234,8 +1258,7 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Unit)
                         }
                         "contains" => {
-                            let needle =
-                                eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u64;
+                            let needle = word_elem("Vec", eval_args.first())?;
                             Ok(Value::Bool(vec.contains(&needle)))
                         }
                         "slice" => {
@@ -1393,8 +1416,7 @@ impl<'a> Interpreter<'a> {
                     })?;
                     return match method {
                         "push" => {
-                            let v = eval_args.first().and_then(|x| x.as_f64()).unwrap_or(0.0);
-                            vec.push(v);
+                            vec.push(float_elem("Vec<f64>", eval_args.first())?);
                             Ok(Value::Unit)
                         }
                         "get" | "get_unchecked" => {
@@ -1405,7 +1427,7 @@ impl<'a> Interpreter<'a> {
                         "set" | "set_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let v = eval_args.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let v = float_elem("Vec<f64>", eval_args.get(1))?;
                             if let Some(slot) = vec.get_mut(idx) {
                                 *slot = v;
                             }
@@ -1425,7 +1447,7 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Unit)
                         }
                         "contains" => {
-                            let needle = eval_args.first().and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let needle = float_elem("Vec<f64>", eval_args.first())?;
                             Ok(Value::Bool(vec.contains(&needle)))
                         }
                         "slice" => {
@@ -1474,8 +1496,7 @@ impl<'a> Interpreter<'a> {
                     })?;
                     return match method {
                         "push" => {
-                            let v = eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as u8;
-                            vec.push(v);
+                            vec.push(word_elem("Vec<u8>", eval_args.first())? as u8);
                             Ok(Value::Unit)
                         }
                         "get" | "get_unchecked" => {
@@ -1493,7 +1514,7 @@ impl<'a> Interpreter<'a> {
                         "set" | "set_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let val = eval_args.get(1).and_then(|x| x.as_i128()).unwrap_or(0) as u8;
+                            let val = word_elem("Vec<u8>", eval_args.get(1))? as u8;
                             let vlen = vec.len();
                             let slot = vec.get_mut(idx).ok_or_else(|| {
                                 RuntimeFault::RuntimeError(format!(
@@ -1532,8 +1553,7 @@ impl<'a> Interpreter<'a> {
                     })?;
                     return match method {
                         "push" => {
-                            let v = eval_args.first().and_then(|x| x.as_f64()).unwrap_or(0.0);
-                            vec.push(v as f32);
+                            vec.push(float_elem("Vec<f32>", eval_args.first())? as f32);
                             Ok(Value::Unit)
                         }
                         "get" | "get_unchecked" => {
@@ -1551,7 +1571,7 @@ impl<'a> Interpreter<'a> {
                         "set" | "set_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let val = eval_args.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let val = float_elem("Vec<f32>", eval_args.get(1))?;
                             let vlen = vec.len();
                             let slot = vec.get_mut(idx).ok_or_else(|| {
                                 RuntimeFault::RuntimeError(format!(
@@ -1590,11 +1610,7 @@ impl<'a> Interpreter<'a> {
                     })?;
                     return match method {
                         "push" => {
-                            let s = match eval_args.first() {
-                                Some(Value::Str(s)) => s.clone(),
-                                _ => String::new(),
-                            };
-                            vec.push(s);
+                            vec.push(str_elem(eval_args.first())?.clone());
                             Ok(Value::Unit)
                         }
                         "get" | "get_unchecked" => {
@@ -1605,10 +1621,7 @@ impl<'a> Interpreter<'a> {
                         "set" | "set_unchecked" => {
                             let idx =
                                 eval_args.first().and_then(|x| x.as_i128()).unwrap_or(0) as usize;
-                            let s = match eval_args.get(1) {
-                                Some(Value::Str(s)) => s.clone(),
-                                _ => String::new(),
-                            };
+                            let s = str_elem(eval_args.get(1))?.clone();
                             if let Some(slot) = vec.get_mut(idx) {
                                 *slot = s;
                             }
@@ -1628,11 +1641,8 @@ impl<'a> Interpreter<'a> {
                             Ok(Value::Unit)
                         }
                         "contains" => {
-                            let needle = match eval_args.first() {
-                                Some(Value::Str(s)) => s.as_str(),
-                                _ => "",
-                            };
-                            Ok(Value::Bool(vec.iter().any(|s| s == needle)))
+                            let needle = str_elem(eval_args.first())?;
+                            Ok(Value::Bool(vec.contains(needle)))
                         }
                         "slice" => {
                             let s = eval_args

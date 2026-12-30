@@ -507,7 +507,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 }
                 let red_cap_idx = if let Some(buf) = red_buf {
                     let idx = captured.len();
-                    captured.push(("__ax_red_ptr".into(), TypeExpr::Named("Ctx".into()), buf));
+                    captured.push(("__ax_red_ptr".into(), TypeExpr::Named(CTX.into()), buf));
                     Some(idx)
                 } else {
                     None
@@ -732,8 +732,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let lo = sub.emit_ty(TypeExpr::U64, SsaOp::Param(0, "lo".into()), span);
         let hi = sub.emit_ty(TypeExpr::U64, SsaOp::Param(1, "hi".into()), span);
         let ctx_ptr = sub.emit(
-            SsaType::Ptr("Ctx".into()),
-            TypeExpr::Named("Ctx".into()),
+            SsaType::Ptr(CTX.into()),
+            TypeExpr::Named(CTX.into()),
             SsaOp::Param(2, "ctx".into()),
             span,
         );
@@ -854,7 +854,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             params: vec![
                 ("lo".into(), SsaType::U64, lo),
                 ("hi".into(), SsaType::U64, hi),
-                ("ctx".into(), SsaType::Ptr("Ctx".into()), ctx_ptr),
+                ("ctx".into(), SsaType::Ptr(CTX.into()), ctx_ptr),
             ],
             ret_ty: SsaType::Unit,
             blocks: sub.blocks,
@@ -893,8 +893,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let entry = sub.new_block("entry");
         sub.cur_bb = entry;
         let ctx_ptr = sub.emit(
-            SsaType::Ptr("Ctx".into()),
-            TypeExpr::Named("Ctx".into()),
+            SsaType::Ptr(CTX.into()),
+            TypeExpr::Named(CTX.into()),
             SsaOp::Param(0, "ctx".into()),
             span,
         );
@@ -937,7 +937,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let extra = std::mem::take(&mut sub.extra_workers);
         let mut ssa = SsaFn {
             name: wname.to_string(),
-            params: vec![("ctx".into(), SsaType::Ptr("Ctx".into()), ctx_ptr)],
+            params: vec![("ctx".into(), SsaType::Ptr(CTX.into()), ctx_ptr)],
             ret_ty: SsaType::Unit,
             blocks: sub.blocks,
             entry,

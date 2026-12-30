@@ -953,9 +953,8 @@ impl Checker<'_> {
                         vec![],
                     );
                 }
-                let base_moved = self.moved_bindings.clone();
+                let base = self.moves.clone();
                 let mut then_env = env.clone();
-                self.moved_bindings = base_moved.clone();
                 let t1 = self.check_block(then_blk, f, active_tier, &mut then_env, expected);
                 if let Some(ref tail) = then_blk.tail {
                     if self.is_owned_heap_handle_ty(&t1) {
@@ -995,10 +994,9 @@ impl Checker<'_> {
                         }
                     }
                 }
-                let then_moved = self.moved_bindings.clone();
+                let then_moves = std::mem::replace(&mut self.moves, base.clone());
 
                 let mut else_env = env.clone();
-                self.moved_bindings = base_moved.clone();
                 let t2 = self.check_block(else_blk, f, active_tier, &mut else_env, expected);
                 if let Some(ref tail) = else_blk.tail {
                     if self.is_owned_heap_handle_ty(&t2) {
@@ -1038,7 +1036,7 @@ impl Checker<'_> {
                         }
                     }
                 }
-                let else_moved = self.moved_bindings.clone();
+                let else_moves = std::mem::take(&mut self.moves);
 
                 let then_term = block_always_terminates(then_blk);
                 let else_term = block_always_terminates(else_blk);
@@ -1055,17 +1053,11 @@ impl Checker<'_> {
                         vec![],
                     );
                 }
-                self.moved_bindings = base_moved;
-                if !then_term {
-                    for (bid, line) in &then_moved {
-                        self.moved_bindings.entry(*bid).or_insert(*line);
-                    }
-                }
-                if !else_term {
-                    for (bid, line) in &else_moved {
-                        self.moved_bindings.entry(*bid).or_insert(*line);
-                    }
-                }
+                let paths = [
+                    (!block_always_leaves(then_blk)).then_some(then_moves),
+                    (!block_always_leaves(else_blk)).then_some(else_moves),
+                ];
+                self.moves = Moves::after_paths(paths.into_iter().flatten()).unwrap_or(base);
                 self.sync_env_moved(env);
                 if then_term && else_term {
                     for v in env.values_mut() {
@@ -1166,7 +1158,8 @@ impl Checker<'_> {
             Expr::Closure { params, body, span } => {
                 let mut cenv = self.captured_env(env);
                 for p in params {
-                    let vi = self.new_var(TypeExpr::U64, false, false, true);
+                    let mut vi = self.new_var(TypeExpr::U64, false, false, true);
+                    vi.guessed = true;
                     self.bind(&mut cenv, p, vi, f, *span);
                 }
                 let ret_ty = self.check_closure_body(body, f, active_tier, cenv, None, in_contract);

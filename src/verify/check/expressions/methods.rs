@@ -1,10 +1,98 @@
 use super::super::*;
+use crate::opt::generic_types::unlabelled;
 use crate::verify::expr_ty::{
-    builtin_method_ty, is_pipeline_method, pipeline_elem_ty, pipeline_ty, table_method_ty,
-    view_projection_ty, view_receiver,
+    builtin_method_ty, converts_to_elem, is_pipeline_method, pipeline_elem_ty, pipeline_ty,
+    table_method_ty, vec_elem_arg, vec_elem_ty, view_projection_ty, view_receiver, wrong_elem,
 };
 
 impl Checker<'_> {
+    /// Checks the arguments of `method` on `vector`, which has the type `vec_ty`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_vec_args(
+        &mut self,
+        (vector, vec_ty): (&Expr, &str),
+        method: &str,
+        args: &[CallArg],
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        in_contract: bool,
+    ) {
+        // `vec_elem_ty` has its own names for some scalar types.
+        let elem = vec_elem_ty(vec_ty).map(|elem| TypeExpr::parse(&elem.display()));
+        for (nth, a) in args.iter().enumerate() {
+            let elem = elem.as_ref().filter(|_| vec_elem_arg(method) == Some(nth));
+            let index = (vec_ty == "Vec").then_some(&TypeExpr::U64);
+            let expected = elem.or(index);
+            let found = self.check_expr(&a.expr, f, active_tier, env, expected, in_contract);
+            let Some(elem) = elem else { continue };
+            // Only `u64` is a guess, and what is made of it: `-x`, `[x]`. The native backends and the
+            // interpreter refuse the wrong values among these.
+            let found_guess = matches!(found, TypeExpr::U64 | TypeExpr::I64 | TypeExpr::Named(_))
+                && Self::is_guess(&a.expr, env);
+            if found_guess || Self::is_guess(vector, env) {
+                continue;
+            }
+            if !self.vec_takes(&found, elem, method == "contains") {
+                self.refuse_elem((vector, vec_ty), &found, f, a.span);
+            }
+        }
+    }
+
+    /// Whether a vector of `elem` takes a value of type `found`, or only compares with it.
+    fn vec_takes(&self, found: &TypeExpr, elem: &TypeExpr, compares: bool) -> bool {
+        let [mut found, mut elem] = [found, elem].map(|ty| self.resolve_alias(ty).clone());
+        if compares {
+            // No label gets into the vector.
+            [found, elem] = [found, elem].map(|ty| self.resolve_alias(&unlabelled(&ty)).clone());
+        }
+        // The engines refuse the copies of a generic function that get a wrong type.
+        let is_param =
+            |ty: &TypeExpr| matches!(ty, TypeExpr::Named(n) if self.active_type_params.contains(n));
+        self.type_assignable(&found, &elem)
+            || converts_to_elem(&found, &elem)
+            || closure_sig(&found).is_some() && closure_sig(&elem).is_some()
+            || is_param(&found)
+            || is_param(&elem)
+    }
+
+    /// Refuses to put a value of type `found` into `vector`, which has the type `vec_ty`.
+    pub(in crate::verify::check) fn refuse_elem(
+        &mut self,
+        (vector, vec_ty): (&Expr, &str),
+        found: &TypeExpr,
+        f: &FnDef,
+        span: Span,
+    ) {
+        let advice = match self.resolve_alias(found) {
+            TypeExpr::Tainted(_) => "use `sanitize(...)` on the value first".into(),
+            TypeExpr::Secret(..) => "use `audit declassify(...)` on the value first".into(),
+            TypeExpr::Unit => "put a value in the vector".into(),
+            ty if vec_ty == "Vec" && !converts_to_elem(ty, &TypeExpr::U64) => {
+                let elem = match ty {
+                    TypeExpr::Typestate(name, _) => name.clone(),
+                    ty => ty.display(),
+                };
+                let is_native =
+                    matches!(ty, TypeExpr::Str | TypeExpr::F64) || self.structs.contains_key(&elem);
+                let limit = if is_native {
+                    ""
+                } else {
+                    " (only the interpreter runs this vector so far)"
+                };
+                match vector {
+                    Expr::Var(name, _) => {
+                        format!("make the vector with `let mut {name} = Vec<{elem}>.new();`{limit}")
+                    }
+                    _ => format!("make the vector with `Vec<{elem}>.new()`{limit}"),
+                }
+            }
+            _ => "convert the value, or make a vector of its type".into(),
+        };
+        let message = wrong_elem(vec_ty, &found.display());
+        self.error("TYPE_MISMATCH", &f.name, span, message, vec![advice]);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_method_call(
         &mut self,
@@ -280,6 +368,7 @@ impl Checker<'_> {
                                     )],
                                 );
                     }
+                    let vector = Expr::Var(other.to_string(), *span);
                     if vinfo.ty == TypeExpr::Named("Vec".into()) {
                         if let Some(ty) = self.check_pipeline_method(
                             &TypeExpr::U64,
@@ -293,16 +382,8 @@ impl Checker<'_> {
                         ) {
                             return ty;
                         }
-                        for a in args {
-                            self.check_expr(
-                                &a.expr,
-                                f,
-                                active_tier,
-                                env,
-                                Some(&TypeExpr::U64),
-                                in_contract,
-                            );
-                        }
+                        let vec = (&vector, "Vec");
+                        self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
                         if matches!(
                             method.as_str(),
                             "push" | "set" | "pop" | "reserve" | "sort" | "reverse" | "clear"
@@ -322,9 +403,8 @@ impl Checker<'_> {
                         return self.container_method_ty("Vec", method, &f.name, *span);
                     }
                     if vinfo.ty == TypeExpr::Named("Vec<f64>".into()) {
-                        for a in args {
-                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                        }
+                        let vec = (&vector, "Vec<f64>");
+                        self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
                         if matches!(
                             method.as_str(),
                             "push" | "set" | "reserve" | "sort" | "reverse" | "clear"
@@ -344,9 +424,8 @@ impl Checker<'_> {
                         return self.container_method_ty("Vec<f64>", method, &f.name, *span);
                     }
                     if vinfo.ty == TypeExpr::Named("Vec<str>".into()) {
-                        for a in args {
-                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                        }
+                        let vec = (&vector, "Vec<str>");
+                        self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
                         if matches!(
                             method.as_str(),
                             "push" | "set" | "reserve" | "sort" | "reverse" | "clear"
@@ -366,9 +445,8 @@ impl Checker<'_> {
                         return self.container_method_ty("Vec<str>", method, &f.name, *span);
                     }
                     if vinfo.ty == TypeExpr::Named("Vec<u8>".into()) {
-                        for a in args {
-                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                        }
+                        let vec = (&vector, "Vec<u8>");
+                        self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
                         if matches!(
                             method.as_str(),
                             "push" | "set" | "set_unchecked" | "pop" | "reserve"
@@ -388,9 +466,8 @@ impl Checker<'_> {
                         return self.container_method_ty("Vec<u8>", method, &f.name, *span);
                     }
                     if vinfo.ty == TypeExpr::Named("Vec<f32>".into()) {
-                        for a in args {
-                            self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                        }
+                        let vec = (&vector, "Vec<f32>");
+                        self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
                         if matches!(
                             method.as_str(),
                             "push" | "set" | "set_unchecked" | "pop" | "reserve"
@@ -417,9 +494,16 @@ impl Checker<'_> {
                             && vn != "Vec<u8>"
                             && vn != "Vec<f32>"
                         {
-                            for a in args {
-                                self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                            }
+                            let vec = (&vector, vn.as_str());
+                            self.check_vec_args(
+                                vec,
+                                method,
+                                args,
+                                f,
+                                active_tier,
+                                env,
+                                in_contract,
+                            );
                             if matches!(
                                 method.as_str(),
                                 "push" | "set" | "set_unchecked" | "reserve"
@@ -471,87 +555,15 @@ impl Checker<'_> {
                         if let Some(elem_ty) = parse_channel_elem_ty(cn) {
                             if method == "send" {
                                 if let Some(a) = args.first() {
-                                    let aty = self.check_expr(
-                                        &a.expr,
+                                    self.check_sent(
+                                        a,
+                                        &elem_ty,
+                                        other,
                                         f,
                                         active_tier,
                                         env,
-                                        Some(&elem_ty),
                                         in_contract,
                                     );
-                                    if !self.type_assignable(&aty, &elem_ty) {
-                                        self.error(
-                                            "TYPE_MISMATCH",
-                                            &f.name,
-                                            a.span,
-                                            format!(
-                                                "Channel send type mismatch: expected {}, found {}",
-                                                elem_ty.display(),
-                                                aty.display()
-                                            ),
-                                            vec![],
-                                        );
-                                    }
-                                    if self.is_non_channel_owned_handle_ty(&elem_ty) {
-                                        if !matches!(
-                                            Self::peel_transparent_expr(&a.expr),
-                                            Expr::Var(_, _)
-                                        ) && self.expr_may_borrow_handle(&a.expr, env)
-                                        {
-                                            self.error(
-                                                        "MVS_MOVE_FROM_BORROW",
-                                                        &f.name,
-                                                        a.span,
-                                                        format!(
-                                                            "cannot transfer ownership of borrowed container element into '{}'",
-                                                            other
-                                                        ),
-                                                        vec![],
-                                                    );
-                                        } else if a.mode != ParamMode::Take {
-                                            if let Some(vn) = expr_root_var(&a.expr) {
-                                                self.error(
-                                                            "CONCURRENT_SEND_REQUIRES_TAKE",
-                                                            &f.name,
-                                                            a.span,
-                                                            format!(
-                                                                "sending owned heap handle '{}' ({}) over '{}' requires explicit ownership transfer `take {}` (prevents cross-thread data race & double-free!)",
-                                                                vn,
-                                                                elem_ty.display(),
-                                                                other,
-                                                                vn
-                                                            ),
-                                                            vec![format!("{}.send(take {})", other, vn)],
-                                                        );
-                                            }
-                                        } else if let Some(vn) = expr_root_var(&a.expr) {
-                                            let not_owned = env
-                                                .get(&vn)
-                                                .filter(|si| !si.owned)
-                                                .map(|si| si.ty.display());
-                                            if let Some(ty_disp) = not_owned {
-                                                self.error(
-                                                            "MVS_MOVE_FROM_BORROW",
-                                                            &f.name,
-                                                            a.span,
-                                                            format!(
-                                                                "cannot transfer ownership via `take {}` into '{}' because '{}' is borrowed",
-                                                                vn, other, vn
-                                                            ),
-                                                            vec![format!(
-                                                                "accept parameter as `take {}: {}`",
-                                                                vn, ty_disp
-                                                            )],
-                                                        );
-                                            } else {
-                                                self.mark_var_moved(env, &vn, a.span.line);
-                                            }
-                                        }
-                                    } else if a.mode == ParamMode::Take {
-                                        if let Some(vn) = expr_root_var(&a.expr) {
-                                            self.mark_var_moved(env, &vn, a.span.line);
-                                        }
-                                    }
                                 }
                             } else {
                                 for a in args {
@@ -1053,16 +1065,8 @@ impl Checker<'_> {
 
         if let TypeExpr::Named(ref n) = resolved_rty {
             if n == "Vec" {
-                for a in args {
-                    self.check_expr(
-                        &a.expr,
-                        f,
-                        active_tier,
-                        env,
-                        Some(&TypeExpr::U64),
-                        in_contract,
-                    );
-                }
+                let vec = (receiver, "Vec");
+                self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
                 if matches!(
                     method.as_str(),
                     "push"
@@ -1089,9 +1093,8 @@ impl Checker<'_> {
                 return self.container_method_ty("Vec", method, &f.name, *span);
             }
             if n == "Vec<f64>" || n == "Vec<str>" || (n.starts_with("Vec<") && n.ends_with('>')) {
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
-                }
+                let vec = (receiver, n.as_str());
+                self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
                 if matches!(
                     method.as_str(),
                     "push"
@@ -1155,8 +1158,15 @@ impl Checker<'_> {
                         vec![format!("declare `mut {}`", recv_label)],
                     );
                 }
-                for a in args {
-                    self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                if let (Some(elem_ty), "send", [a]) =
+                    (parse_channel_elem_ty(n), method.as_str(), args)
+                {
+                    let channel = expr_path(receiver);
+                    self.check_sent(a, &elem_ty, &channel, f, active_tier, env, in_contract);
+                } else {
+                    for a in args {
+                        self.check_expr(&a.expr, f, active_tier, env, None, in_contract);
+                    }
                 }
                 return self.container_method_ty(n, method, &f.name, *span);
             }
@@ -1264,5 +1274,91 @@ impl Checker<'_> {
             vec![],
         );
         TypeExpr::Unit
+    }
+
+    /// Checks the message `a` that goes into `channel`, which owns it from then on.
+    #[allow(clippy::too_many_arguments)]
+    fn check_sent(
+        &mut self,
+        a: &CallArg,
+        elem_ty: &TypeExpr,
+        channel: &str,
+        f: &FnDef,
+        active_tier: Tier,
+        env: &mut BTreeMap<String, VarInfo>,
+        in_contract: bool,
+    ) {
+        let aty = self.check_expr(&a.expr, f, active_tier, env, Some(elem_ty), in_contract);
+        if !self.type_assignable(&aty, elem_ty) {
+            self.error(
+                "TYPE_MISMATCH",
+                &f.name,
+                a.span,
+                format!(
+                    "Channel send type mismatch: expected {}, found {}",
+                    elem_ty.display(),
+                    aty.display()
+                ),
+                vec![],
+            );
+        }
+        let root = expr_root_var(&a.expr);
+        if !self.is_owned_heap_handle_ty(elem_ty) {
+            if let (ParamMode::Take, Some(vn)) = (a.mode, root) {
+                self.mark_var_moved(env, &vn, a.span.line);
+            }
+            return;
+        }
+        if !matches!(Self::peel_transparent_expr(&a.expr), Expr::Var(_, _))
+            && self.expr_may_borrow_handle(&a.expr, env)
+        {
+            self.error(
+                "MVS_MOVE_FROM_BORROW",
+                &f.name,
+                a.span,
+                format!("cannot transfer ownership of borrowed container element into '{channel}'"),
+                vec![],
+            );
+            return;
+        }
+        let Some(vn) = root else {
+            return;
+        };
+        if a.mode != ParamMode::Take {
+            self.error(
+                "CONCURRENT_SEND_REQUIRES_TAKE",
+                &f.name,
+                a.span,
+                format!(
+                    "sending owned heap handle '{vn}' ({}) over '{channel}' requires explicit ownership transfer `take {vn}` (prevents cross-thread data race & double-free!)",
+                    elem_ty.display()
+                ),
+                vec![format!("{channel}.send(take {vn})")],
+            );
+            return;
+        }
+        let not_owned = env.get(&vn).filter(|info| !info.owned);
+        if let Some(ty_disp) = not_owned.map(|info| info.ty.display()) {
+            self.error(
+                "MVS_MOVE_FROM_BORROW",
+                &f.name,
+                a.span,
+                format!(
+                    "cannot transfer ownership via `take {vn}` into '{channel}' because '{vn}' is borrowed"
+                ),
+                vec![format!("accept parameter as `take {vn}: {ty_disp}`")],
+            );
+        } else {
+            self.mark_var_moved(env, &vn, a.span.line);
+        }
+    }
+}
+
+/// How the program names a variable or a field.
+fn expr_path(e: &Expr) -> String {
+    match e.transparent() {
+        Expr::Var(name, _) => name.clone(),
+        Expr::FieldAccess { expr, field, .. } => format!("{}.{field}", expr_path(expr)),
+        _ => "<expr>".into(),
     }
 }

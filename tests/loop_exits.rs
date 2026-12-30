@@ -1,0 +1,243 @@
+//! `continue` and `break` drop what was made since the start of the body of their loop, and nothing
+//! else, on every engine.
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+use axiom::{parser::parse_module, runtime::Interpreter};
+use engines::{runs, ENGINES};
+use support::cli;
+
+const LLVM: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
+
+const FNS: &str = r#"
+struct P { v: Vec<u64>, n: u64 }
+enum O { Has { v: Vec<u64> }, No }
+fn mk(i: u64) -> Vec<u64> { let mut v = Vec.new(); v.push(i); v.push(i + 1); v }
+fn eat(take v: Vec<u64>) -> u64 { v.len() }
+fn len(v: Vec<u64>) -> u64 { v.len() }
+fn opt(i: u64) -> O { if i == 1 { O.No } else { O.Has { v: mk(i) } } }
+fn twice(f: fn(u64) -> u64) -> u64 { f(1) + f(2) }
+"#;
+
+/// A program with a function for each body. `main` returns the number of bodies when each one gives
+/// its value and leaves no allocation.
+fn no_leaks(cases: &[(&str, u64)]) -> String {
+    let bodies: String = (cases.iter().enumerate())
+        .map(|(nth, (body, _))| format!("fn case_{nth}() -> u64 {{ let mut s = 0; {body} s }}\n"))
+        .collect();
+    let checks: String = (cases.iter().enumerate())
+        .map(|(nth, (_, value))| {
+            format!(
+                "let live_{nth} = Mem.live_allocs(); let got_{nth} = case_{nth}();
+                 if got_{nth} != {value} {{ return {nth}000000 + got_{nth}; }}
+                 if Mem.live_allocs() != live_{nth} {{ return {nth}999999; }}\n"
+            )
+        })
+        .collect();
+    let count = cases.len();
+    format!("module m\n{FNS}{bodies}fn main() -> u64 {{ {checks} {count} }}")
+}
+
+fn all_free(cases: &[(&str, u64)]) {
+    let source = no_leaks(cases);
+    let count = cases.len().to_string();
+    runs(&source, ENGINES, &count);
+    runs(&source, &[LLVM], &count);
+}
+
+/// The lines that `main` prints, before the report of the engine.
+fn prints(body: &str, lines: &[&str]) {
+    let source = format!(
+        "module m
+         struct G {{ id: u64 }}
+         impl Drop for G {{ fn drop(self) uses {{ Console }} {{ Console.print(self.id); }} }}
+         fn main() -> u64 uses {{ Console }} {{ {body} 7 }}"
+    );
+    for args in ENGINES.iter().chain([&LLVM]) {
+        let (out, _) = cli(&source, args, 0);
+        let printed: Vec<&str> = (out.lines())
+            .filter(|line| line.parse::<u64>().is_ok())
+            .collect();
+        assert_eq!(printed, lines, "{args:?}: {body}\n{out}");
+    }
+}
+
+#[test]
+fn an_exit_frees_what_the_body_of_the_loop_has_made() {
+    all_free(&[
+        ("for i in 0..10 { let v = [i, 1]; if i % 2 == 0 { continue; } s += v[1]; }", 5),
+        ("for i in 0..10 { let v = [\"a\", \"bcd\"]; if i == 7 { break; } if i > 1 { continue; } s += Str.len(v[1]); }", 6),
+        ("for i in 0..10 { let p = P { v: mk(i), n: i }; if i == 3 { continue; } if i > 5 { break; } s += p.n; }", 12),
+        ("for i in 0..10 { let mut k = Map.new(); k.set(i, 2); if i == 3 { continue; } s += k.get(i); }", 18),
+        ("for i in 0..10 { let mut b = StrBuf.new(); b.push_str(\"ab\"); if i == 3 { continue; } s += Str.len(b.as_str()); }", 18),
+        ("let mut i = 0; while len(mk(i)) == 2 { i += 1; let v = mk(i); if i == 2 { continue; } if i == 5 { break; } s += v[0]; }", 8),
+        ("for i in 0..6 { arena { let w = mk(i); if i == 2 { continue; } s += w[1]; } let v = mk(i); s += v[0]; }", 31),
+        ("for i in 0..6 { let v = mk(i); arena { let w = mk(i); if i == 2 { continue; } if i == 4 { break; } s += w[1]; } s += v[0]; }", 11),
+    ]);
+}
+
+#[test]
+fn an_exit_in_a_closure_frees_what_the_body_of_the_loop_has_made() {
+    // The interpreter frees nothing that a closure makes, with or without an exit.
+    let body = "s = twice(|x| if x > 0 { let mut t = 0; for j in 0..4 { let v = [j, x]; if j == x { continue; } t += v[0]; } t } else { 0 });";
+    let source = no_leaks(&[(body, 9)]);
+    runs(&source, &ENGINES[1..], "1");
+    runs(&source, &[LLVM], "1");
+}
+
+#[test]
+fn an_exit_keeps_what_is_outside_of_the_loop() {
+    all_free(&[
+        ("for i in 0..5 { let v = mk(i); for j in 0..5 { let w = mk(j); if j == 1 { continue; } if j == 3 { break; } s += w[0]; } s += v[1]; }", 25),
+        ("let o = mk(7); for i in 0..5 { let v = mk(i); if i == 1 { continue; } if i == 3 { break; } s += v[0] + o[0]; } s += o[1];", 24),
+        ("for k in 0..3 { for x in mk(k) { let v = mk(x); if x == 1 { continue; } if x == 3 { break; } s += v[0]; } }", 4),
+        ("for k in 0..4 { let q = mk(k); for x in q { if x == 2 { break; } s += x; } if k == 1 { continue; } s += 100 + q[0]; }", 314),
+        ("let mut k = Map.new(); k.set(1, 2); k.set(3, 4); for r in 0..3 { for (a, b) in k { let v = mk(a); if a == 1 { continue; } s += b + v[0]; } if r == 1 { break; } }", 14),
+        ("for i in 0..6 { let v = mk(i); if i > 1 { let v = mk(50); if i == 3 { continue; } s += v[0]; } s += v[0]; }", 162),
+        // The vectors made later do not share memory with the ones that are still in use.
+        ("let o = mk(7); for i in 0..6 { let v = mk(i); if i == 2 { break; } } let mut a = mk(40); let mut b = mk(50); a[0] = 1; b[0] = 2; s = a[0] * 100 + b[0] * 10 + o[0];", 127),
+    ]);
+}
+
+#[test]
+fn an_exit_drops_no_value_that_is_not_there() {
+    all_free(&[
+        // Made after the exit.
+        ("for i in 0..6 { if i == 1 { continue; } let v = mk(i); if i == 2 { continue; } let w = mk(i); s += w[0] + v[0]; }", 24),
+        // Moved before it, on some turns or on all of them, or after it.
+        ("for i in 0..6 { let v = mk(i); if i % 2 == 0 { s += eat(take v); } if i > 3 { continue; } s += 10; }", 46),
+        ("for i in 0..6 { let v = mk(i); let p = P { v: v, n: 3 }; if i == 2 { continue; } s += p.n; }", 15),
+        ("for i in 0..6 { let v = mk(i); if i == 2 { continue; } s += eat(take v); }", 10),
+        // Borrowed on some turns.
+        ("for i in 0..6 { let v = mk(i); let w = if i > 2 { mk(8) } else { v }; if i % 3 == 1 { continue; } s += w[0]; }", 18),
+    ]);
+}
+
+#[test]
+fn an_exit_can_be_in_a_value() {
+    all_free(&[
+        ("for i in 0..4 { let x = if i == 1 { continue; 5 } else { i }; s += x + 1; }", 8),
+        ("let mut i = 0; while i < 4 { i += 1; let v = mk(i); let x = if i == 3 { break; 3 } else { v[1] }; s += x; }", 5),
+        ("for i in 0..6 { let v = mk(i); let x = if i == 2 { let t = mk(9); if t[0] == 9 { continue; } t } else { mk(i) }; s += x[1] + v[0]; }", 31),
+        ("for i in 0..4 { let v = mk(i); s += match i { 1 => if v[0] == 1 { continue; 5 } else { 3 }, _ => v[1] }; }", 8),
+        ("for i in 0..6 { let o = opt(i); s += match o { O.Has(h) => if i == 2 { continue; 5 } else { len(h.v) }, O.No => 100 }; }", 108),
+        // With temporaries in the same statement.
+        ("for i in 0..6 { s += len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }); }", 15),
+        ("for i in 0..6 { if len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }) == 3 { s += 1; } }", 5),
+        ("for i in 0..6 { let z = len(mk(i)) + len(if i == 2 { continue; mk(1) } else { mk(2) }); s += z; }", 20),
+        ("for i in 0..6 { s += len(mk(i)) + (if i == 2 { continue; 5 } else { 1 }) + len(mk(3)); }", 25),
+        ("for i in 0..6 { s += match opt(i) { O.Has(h) => if i == 2 { continue; 5 } else { len(h.v) }, O.No => 1 }; }", 9),
+        // The condition of a loop is not in the body of the loop.
+        ("for i in 0..4 { let v = mk(i); let mut n = 0; while (if i == 1 { continue; true } else { n < 2 }) { let w = mk(n); n += 1; s += w[0]; } s += v[0]; }", 8),
+    ]);
+}
+
+/// What a variable outside of the block still points into is not freed with the block. The new
+/// buffer or vector after it would get that memory.
+#[test]
+fn a_view_outlives_the_block_of_its_owner() {
+    let text = [
+        "let mut o = \"\"; FOR { o = b.as_str(); EXIT } } NEW s = Str.byte_at(o, 0);",
+        "let mut o = \"\"; FOR { let t = b.as_str(); o = f\"{t}\"; EXIT } } NEW s = Str.byte_at(o, 0);",
+        "let mut o = \"\"; FOR { o = same(b.as_str()); EXIT } } NEW s = Str.byte_at(o, 0);",
+        "let mut o = \"\"; FOR { o = text(b); EXIT } } NEW s = Str.byte_at(o, 0);",
+        "let mut o = Vec.new_str(); FOR { o.push(b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
+        "let mut o = Vec.new_str(); FOR { add(mut o, b.as_str()); EXIT } } NEW s = Str.byte_at(o[0], 0);",
+        "let mut o = Name { s: \"\" }; FOR { o = Name { s: b.as_str() }; EXIT } } NEW s = Str.byte_at(o.s, 0);",
+        "let mut o = Name { s: \"\" }; FOR { o.s = b.as_str(); EXIT } } NEW s = Str.byte_at(o.s, 0);",
+        "let mut o = mk(0); for i in 0..3 { let p = P { v: mk(96 + i), n: i }; if i == 1 { o = p.v; EXIT } } let z = mk(40); s = o[0] + z[0] - 40;",
+    ];
+    let cases: Vec<String> = (text.iter())
+        .flat_map(|body| ["break;", "continue;", ""].map(|exit| body.replace("EXIT", exit)))
+        .map(|body| {
+            body.replace(
+                "FOR",
+                "for i in 0..2 { let mut b = StrBuf.new(); b.push_str(\"abcd\"); if i == 1",
+            )
+            .replace("NEW", "let mut c = StrBuf.new(); c.push_str(\"zzzz\");")
+        })
+        .collect();
+    let bodies: String = (cases.iter().enumerate())
+        .map(|(nth, body)| format!("fn case_{nth}() -> u64 {{ let mut s = 0; {body} s }}\n"))
+        .collect();
+    let checks: String = (0..cases.len())
+        .map(|nth| format!("if case_{nth}() != 97 {{ return {nth}000000; }}\n"))
+        .collect();
+    let count = cases.len().to_string();
+    let source = format!(
+        "module m\n{FNS}
+         struct Name {{ s: str }}
+         fn same(s: str) -> str {{ s }}
+         fn text(b: StrBuf) -> str {{ b.as_str() }}
+         fn add(mut all: Vec<str>, s: str) {{ all.push(s); }}
+         {bodies}fn main() -> u64 {{ {checks} {count} }}"
+    );
+    runs(&source, ENGINES, &count);
+    runs(&source, &[LLVM], &count);
+
+    // These are no views: numbers, new text, and text that a map copies.
+    all_free(&[
+        ("let mut o = mk(9); for i in 0..5 { let p = P { v: mk(i), n: i }; s += len(p.v); if i == 3 { break; } } s += o[0];", 17),
+        ("let mut o = \"\"; for i in 0..5 { let p = P { v: mk(i), n: i }; o = f\"n{p.n}\"; if i == 3 { break; } } s = Str.len(o);", 2),
+        ("let mut o = \"\"; for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o = Str.concat(b.as_str(), \"x\"); if i == 3 { break; } } s = Str.len(o);", 3),
+        ("let mut o = Map.new_str(); for i in 0..5 { let mut b = StrBuf.new(); b.push_str(\"ab\"); o.set(b.as_str(), i); if i == 3 { break; } } s = o.get(\"ab\");", 3),
+        ("for i in 0..5 { let mut t = \"\"; let mut b = StrBuf.new(); b.push_str(\"ab\"); t = b.as_str(); if i == 3 { continue; } s += Str.len(t); }", 8),
+    ]);
+}
+
+#[test]
+fn drop_runs_once_with_the_last_value_first() {
+    prints(
+        "for i in 0..3 { let g = G { id: i }; if i == 1 { continue; } if i == 2 { break; } Console.print(100 + i); }",
+        &["100", "0", "1", "2"],
+    );
+    prints(
+        "let o = G { id: 90 };
+         for i in 0..2 {
+             let a = G { id: 10 + i };
+             let b = G { id: 20 + i };
+             for j in 0..3 {
+                 let c = G { id: 30 + j };
+                 if j == 1 { let d = G { id: 40 }; if i == 0 { continue; } break; }
+             }
+             if i == 0 { let e = G { id: 50 }; continue; }
+             Console.print(60);
+         }",
+        &[
+            "30", "40", "31", "32", "50", "20", "10", // i == 0
+            "30", "40", "31", "60", "21", "11", "90",
+        ],
+    );
+    prints(
+        "for i in 0..2 { let a = G { id: i }; arena { let b = G { id: 10 + i }; if i == 0 { continue; } } Console.print(60); }",
+        &["10", "0", "11", "60", "1"],
+    );
+    prints(
+        "for i in 0..2 { let a = G { id: i }; let x = if i == 0 { continue; 5 } else { 6 }; Console.print(60 + x); }",
+        &["0", "66", "1"],
+    );
+}
+
+/// The checker refuses to use a variable after a branch that moves it, also when that branch
+/// leaves the loop. The drops have to be right without it.
+#[test]
+fn an_exit_does_not_drop_what_its_branch_moved() {
+    let cases = &[
+        ("for i in 0..6 { let v = mk(i); let w = mk(1); if i == 2 { s += eat(take v); continue; } s += v[0] + w[0]; }", 20),
+        ("let o = mk(1); for i in 0..6 { let v = mk(i); if i == 3 { s += eat(take o); break; } s += v[1]; }", 8),
+        ("let o = mk(1); for i in 0..6 { let v = mk(i); if i == 9 { s += eat(take o); break; } s += v[1]; } s += 100;", 121),
+        ("let o = mk(1); for i in 0..6 { s += eat(take o); break; }", 2),
+        ("for i in 0..6 { let v = mk(i); for j in 0..3 { if j == i { s += eat(take v); break; } s += 10; } }", 126),
+    ];
+    let module = parse_module(&no_leaks(cases)).unwrap();
+    let value = Interpreter::new(&module, 1).call_fn("main", &mut []);
+    assert_eq!(value.unwrap().as_i128(), Some(cases.len() as i128));
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let native = axiom::codegen_x86_64::jit_run_native(&module).unwrap();
+        assert_eq!(native.value.display(), cases.len().to_string());
+    }
+}

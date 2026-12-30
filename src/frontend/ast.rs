@@ -421,38 +421,66 @@ pub struct Block {
     pub span: Span,
 }
 
-pub(crate) fn expr_always_terminates(e: &Expr) -> bool {
+/// What ends a path before the end of a block.
+#[derive(Clone, Copy, PartialEq)]
+enum PathEnd {
+    /// `return` and `fail`.
+    Function,
+    /// Also `break` and `continue`.
+    LoopTurn,
+}
+
+fn expr_always_ends(e: &Expr, at: PathEnd) -> bool {
     match e.transparent() {
         Expr::IfExpr {
             then_blk, else_blk, ..
-        } => block_always_terminates(then_blk) && block_always_terminates(else_blk),
+        } => block_always_ends(then_blk, at) && block_always_ends(else_blk, at),
         Expr::Match { arms, .. } => {
-            !arms.is_empty() && arms.iter().all(|a| expr_always_terminates(&a.body))
+            !arms.is_empty() && arms.iter().all(|a| expr_always_ends(&a.body, at))
         }
         _ => false,
     }
 }
 
+fn stmts_always_end(stmts: &[Stmt], at: PathEnd) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Return { .. } | Stmt::Fail { .. } => true,
+        Stmt::Break(_) | Stmt::Continue(_) => at == PathEnd::LoopTurn,
+        Stmt::If {
+            then_blk,
+            else_blk: Some(eb),
+            ..
+        } => block_always_ends(then_blk, at) && block_always_ends(eb, at),
+        Stmt::ExprStmt { expr, .. } => expr_always_ends(expr, at),
+        _ => false,
+    })
+}
+
+fn block_always_ends(b: &Block, at: PathEnd) -> bool {
+    let tail = b.tail.as_deref();
+    stmts_always_end(&b.stmts, at) || tail.is_some_and(|e| expr_always_ends(e, at))
+}
+
+pub(crate) fn expr_always_terminates(e: &Expr) -> bool {
+    expr_always_ends(e, PathEnd::Function)
+}
+
 pub(crate) fn stmts_always_terminate(stmts: &[Stmt]) -> bool {
-    for s in stmts {
-        match s {
-            Stmt::Return { .. } | Stmt::Fail { .. } => return true,
-            Stmt::If {
-                then_blk,
-                else_blk: Some(eb),
-                ..
-            } if block_always_terminates(then_blk) && block_always_terminates(eb) => {
-                return true;
-            }
-            Stmt::ExprStmt { expr, .. } if expr_always_terminates(expr) => return true,
-            _ => {}
-        }
-    }
-    false
+    stmts_always_end(stmts, PathEnd::Function)
 }
 
 pub(crate) fn block_always_terminates(b: &Block) -> bool {
-    stmts_always_terminate(&b.stmts) || b.tail.as_deref().is_some_and(expr_always_terminates)
+    block_always_ends(b, PathEnd::Function)
+}
+
+/// Whether nothing after `b` runs in the same turn of the loop.
+pub(crate) fn block_always_leaves(b: &Block) -> bool {
+    block_always_ends(b, PathEnd::LoopTurn)
+}
+
+/// Whether nothing after `e` runs in the same turn of the loop.
+pub(crate) fn expr_always_leaves(e: &Expr) -> bool {
+    expr_always_ends(e, PathEnd::LoopTurn)
 }
 
 impl Block {

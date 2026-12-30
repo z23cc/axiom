@@ -225,15 +225,15 @@ impl Checker<'_> {
     ) -> TypeExpr {
         let sty = self.check_expr(scrutinee, f, active_tier, env, None, in_contract);
         let base_env = env.clone();
-        let base_moved = self.moved_bindings.clone();
-        let mut merged_moved = base_moved.clone();
+        let base = self.moves.clone();
+        let mut paths = Vec::new();
         let mut arm_ty: Option<TypeExpr> = None;
         let mut covered_variants: BTreeSet<String> = BTreeSet::new();
         let mut has_wildcard = false;
         let scrut_is_owned = self.is_owned_heap_handle_ty(&sty);
         for arm in arms {
             let mut arm_env = base_env.clone();
-            self.moved_bindings = base_moved.clone();
+            self.moves = base.clone();
             match &arm.pattern {
                 Pattern::Wildcard => {
                     if arm.guard.is_none() {
@@ -245,7 +245,9 @@ impl Checker<'_> {
                         has_wildcard = true;
                     }
                     // Binding an owned scrutinee in `match` borrows it; it does not transfer ownership.
-                    let vi = self.new_var(sty.clone(), false, false, !scrut_is_owned);
+                    let mut vi = self.new_var(sty.clone(), false, false, !scrut_is_owned);
+                    vi.guessed = Self::is_guess(scrutinee, &base_env);
+                    self.note_value(&vi, scrutinee, &base_env);
                     self.bind(&mut arm_env, bname, vi, f, span);
                 }
                 Pattern::Variant {
@@ -263,6 +265,7 @@ impl Checker<'_> {
                             false,
                             true,
                         );
+                        self.note_value(&vi, scrutinee, &base_env);
                         self.bind(&mut arm_env, bname, vi, f, span);
                     }
                 }
@@ -457,8 +460,8 @@ impl Checker<'_> {
                     }
                 }
             }
-            for (bid, line) in &self.moved_bindings {
-                merged_moved.entry(*bid).or_insert(*line);
+            if !expr_always_leaves(&arm.body) {
+                paths.push(std::mem::take(&mut self.moves));
             }
             if !discarded && !arm_diverges {
                 if let Some(exp) = expected {
@@ -490,7 +493,7 @@ impl Checker<'_> {
                 });
             }
         }
-        self.moved_bindings = merged_moved;
+        self.moves = Moves::after_paths(paths.into_iter()).unwrap_or(base);
         self.sync_env_moved(env);
         // Exhaustiveness check for `enum` sum types!
         if !has_wildcard {
@@ -688,7 +691,7 @@ impl Checker<'_> {
                             );
                         }
                         let closure = self.new_var(param.ty.clone(), false, false, false);
-                        self.note_borrows(&closure, &arg.expr, env);
+                        self.note_value(&closure, &arg.expr, env);
                         closures.push((closure.binding_id, *cspan));
                         let mut cenv = self.captured_env(env);
                         for (pn, pty) in params.iter().zip(fparams.iter()) {

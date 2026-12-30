@@ -104,24 +104,114 @@ fn a_range_can_start_or_end_below_zero() {
 }
 
 #[test]
-fn a_negative_index_from_a_range_is_out_of_bounds() {
-    let source = "module m
-        fn main() -> u64 {
-            let v = [7, 8, 9]; let mut s = 0;
-            for i in -1..v.len() { s = s + v[i]; }
-            s
-        }";
+fn an_index_from_a_range_can_be_out_of_bounds() {
     let dir = std::env::temp_dir().join(format!("axiom-loops-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("main.ax"), source).unwrap();
-    for args in ENGINES {
-        let mut axiom = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
-        let axiom = axiom.current_dir(&dir).args([args[0], "main.ax"]);
-        let out = axiom.args(&args[1..]).output().unwrap();
-        // The native programs have another exit code than the interpreter.
-        assert!(!out.status.success(), "{args:?}: {out:?}");
+    for body in [
+        "for i in -1..v.len() { s = s + v[i]; }",
+        // The body makes the vector shorter than the range.
+        "for i in 0..v.len() { v = [9]; s = s + v[i]; }",
+        "for i in 0..v.len() { s = s + v[i]; if i == 1 { v = [9]; } }",
+        "for i in 0..v.len() { v.clear(); s = s + v[i]; }",
+        "for i in 0..v.len() { let e = v.pop(); s = s + v[i] + e; }",
+        "for i in 0..v.len() { let e = match i { 0 => v.pop(), _ => 0 }; s = s + v[i] + e; }",
+        "for i in 0..v.len() { s = s + empty(mut v) + v[i]; }",
+    ] {
+        let source = format!(
+            "module m
+             fn empty(mut v: Vec<u64>) -> u64 {{ v.clear(); 0 }}
+             fn main() -> u64 {{ let mut v = [7, 8, 9]; let mut s = 0; {body} s }}"
+        );
+        std::fs::write(dir.join("main.ax"), source).unwrap();
+        for args in ENGINES {
+            let mut axiom = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
+            let axiom = axiom.current_dir(&dir).args([args[0], "main.ax"]);
+            let out = axiom.args(&args[1..]).output().unwrap();
+            // The native programs have another exit code than the interpreter.
+            assert!(!out.status.success(), "{args:?}: {body}\n{out:?}");
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The loop goes on with the vector that it started with.
+#[test]
+fn the_body_can_give_the_variable_another_vector() {
+    for (body, value) in [
+        ("for e in v { v = mk(7); s = s * 10 + e; }", "123"),
+        ("for e in v { v = [9]; s = s * 10 + e; }", "123"),
+        (
+            "for e in v { s = s * 10 + e; if e == 1 { v = mk(7); } else { v.push(3); } }
+             s = s * 10 + v.len();",
+            "1235",
+        ),
+        (
+            "for i in 0..2 { for e in v { v = mk(e + i); s = s * 10 + e; } }",
+            "123345",
+        ),
+        (
+            "for a in v { for b in v { v = mk(b + 1); s = s * 10 + b; } s = s * 10 + a; }",
+            "123145627893",
+        ),
+        (
+            "let mut t = [\"a\", \"bc\"]; for e in t { t = [\"def\"]; s = s * 10 + Str.len(e); }",
+            "12",
+        ),
+        // Another variable with the same name.
+        (
+            "for e in v { let v = mk(7); s = s * 10 + e + v[0]; }",
+            "900",
+        ),
+    ] {
+        runs(
+            &format!(
+                "fn mk(n: u64) -> Vec<u64> {{ [n, n + 1, n + 2] }}
+                 fn main() -> u64 {{ let mut v = mk(1); let mut s = 0; {body} s }}"
+            ),
+            value,
+        );
+    }
+}
+
+/// The loop goes on with the elements that the vector had at the start.
+#[test]
+fn the_body_can_change_the_vector_in_place() {
+    for (body, value) in [
+        ("for e in v { v[2] = 9; s = s * 10 + e; }", "123"),
+        ("for e in v { let w = v; v.set(1, 8); s = s * 10 + e; }", "123"),
+        ("for e in v { v.pop(); s = s * 10 + e; }", "123"),
+        ("for e in v { v.clear(); v.push(7); s = s * 10 + e; } s = s * 10 + v.len();", "1231"),
+        ("for e in v { v.push(e); s = s * 10 + e; } s = s * 10 + v.len();", "1236"),
+        ("for e in v { empty(mut v); s = s * 10 + e; }", "123"),
+        ("let g = |x| v.pop() + x; for e in v { s = s * 10 + e; g(1); } s = s * 10 + v.len();", "1230"),
+        ("for a in v { for b in v { v[2] = b; s = s * 10 + b; } }", "123123123"),
+        ("for e in v { v = mk(5); v.clear(); s = s * 10 + e; }", "123"),
+        ("let mut h = H { v: mk(4) }; for e in h.v { h.v.clear(); h.v.push(9); s = s * 10 + e; }", "456"),
+        (
+            "let mut t = [f\"a{1}\", \"bcd\"]; for e in t { t.clear(); t.push(\"zzzzz\"); s = s * 10 + Str.len(e); }",
+            "23",
+        ),
+        (
+            "let mut t = [1.5, 2.5]; let mut f = 0.0; for e in t { t.clear(); f = f + e; } if f == 4.0 { s = 7; }",
+            "7",
+        ),
+        (
+            "let before = Mem.live_allocs();
+             for i in 0..9 { let mut w = mk(i); for e in w { w.pop(); if e == 3 { break; } s += e; } }
+             s = s * 10 + Mem.live_allocs() - before;",
+            "1130",
+        ),
+    ] {
+        runs(
+            &format!(
+                "struct H {{ v: Vec<u64> }}
+                 fn mk(n: u64) -> Vec<u64> {{ [n, n + 1, n + 2] }}
+                 fn empty(mut v: Vec<u64>) -> u64 {{ v.clear(); 0 }}
+                 fn main() -> u64 {{ let mut v = mk(1); let mut s = 0; {body} s }}"
+            ),
+            value,
+        );
+    }
 }
 
 #[test]

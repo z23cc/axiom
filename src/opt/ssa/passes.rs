@@ -1325,32 +1325,22 @@ impl SsaFn {
                 continue;
             }
 
-            // Mark all VecGet / VecSet on `(vname, iv_id)` inside the loop as unchecked!
+            // The name is not enough: the body can give it another vector.
             for &lb in loop_blocks {
                 for inst in &mut self.blocks[lb].insts {
                     match &mut inst.op {
                         SsaOp::VecGet {
-                            vec_name,
-                            vec_val,
-                            idx,
-                            unchecked,
-                        } if (vec_name == &vname || *vec_val == len_vec_val)
-                            && *idx == iv_id
-                            && !*unchecked =>
-                        {
-                            *unchecked = true;
-                            self.stats.bounds_elided += 1;
-                        }
-                        SsaOp::VecSet {
-                            vec_name,
                             vec_val,
                             idx,
                             unchecked,
                             ..
-                        } if (vec_name == &vname || *vec_val == len_vec_val)
-                            && *idx == iv_id
-                            && !*unchecked =>
-                        {
+                        }
+                        | SsaOp::VecSet {
+                            vec_val,
+                            idx,
+                            unchecked,
+                            ..
+                        } if *vec_val == len_vec_val && *idx == iv_id && !*unchecked => {
                             *unchecked = true;
                             self.stats.bounds_elided += 1;
                         }

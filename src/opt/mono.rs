@@ -25,7 +25,6 @@ pub struct MonoStats {
     pub auto_drops_inserted: usize,
     pub ownership_moves_tracked: usize,
     pub auto_arenas_promoted: usize,
-    pub channel_structs_lowered: usize,
     pub spawns_outlined: usize,
 }
 
@@ -66,7 +65,6 @@ fn lower_high_level_constructs(m: &mut Module) -> MonoStats {
     specialize_effects(m, &mut stats);
     defunctionalize_vec_closures(m, &mut stats);
     eval_comptime_exprs(m, &mut stats);
-    stats.channel_structs_lowered = crate::opt::concurrent::lower_channel_structs(m);
     stats
 }
 
@@ -176,7 +174,7 @@ mod pipelines;
 mod traits;
 
 use closures::defunctionalize_vec_closures;
-pub(crate) use closures::{mark_merged_stages, merged_stage, CLOSURE_HELPER};
+pub(crate) use closures::{mark_merged_stages, merged_stage, CLOSURE_HELPER, REFUSED_CALL};
 use comptime::{eval_comptime_exprs, lower_refinement_types};
 use effects::specialize_effects;
 use ergonomics::lower_ergonomics_and_bounds;

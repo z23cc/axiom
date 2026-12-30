@@ -1,9 +1,12 @@
+use super::closures::{changes_in_place, free_vars};
 use super::pipelines::{typed_pipeline, Pipeline};
 use super::*;
 use crate::opt::concurrent::collect_free_vars_expr;
+use crate::opt::egraph::{collect_loop_mutated_vars, MutatedVars};
 use crate::opt::generic_fns::{lookup, Env};
 use crate::verify::check::parse_channel_elem_ty;
 use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes, TryKind};
+use std::rc::Rc;
 
 // PART 0A-0: REAL `?` (`Expr::Try`) PROPAGATION LOWERING FOR `Option<T>` / `Result<T, E>`
 // ============================================================================
@@ -712,10 +715,75 @@ struct Bounds<'a> {
     indices: BTreeMap<String, String>,
     limits: BTreeSet<&'a str>,
     presize: bool,
+    /// The variables whose vectors can get shorter wherever a closure runs.
+    in_closures: Rc<BTreeSet<String>>,
+}
+
+/// Finds what the closures of a function use, if they change anything in place.
+struct ClosureChanges(BTreeSet<String>);
+
+impl MutatedVars for ClosureChanges {
+    fn rebound(&mut self, _name: &str) {}
+
+    fn changed_in_place(&mut self, _name: &str) {}
+
+    fn closure(&mut self, params: &[String], body: &Expr) {
+        if changes_in_place(body) {
+            self.0.extend(free_vars(params, body));
+        }
+    }
+}
+
+/// What some code does with the variable `name`, which holds a vector.
+struct VectorChanges<'a> {
+    name: &'a str,
+    /// The name stands for another vector.
+    rebound: bool,
+    /// The length of what the name stands for is not the same any more.
+    resized: bool,
+    /// An element is gone or has another value.
+    replaced: bool,
+}
+
+impl<'a> VectorChanges<'a> {
+    fn of(name: &'a str, body: &Block) -> Self {
+        let mut changes = Self {
+            name,
+            rebound: false,
+            resized: false,
+            replaced: false,
+        };
+        collect_loop_mutated_vars(body, &mut changes);
+        changes
+    }
+}
+
+impl MutatedVars for VectorChanges<'_> {
+    fn rebound(&mut self, name: &str) {
+        if name == self.name {
+            self.rebound = true;
+            self.resized = true;
+        }
+    }
+
+    fn changed_in_place(&mut self, name: &str) {
+        self.resized |= name == self.name;
+        self.replaced |= name == self.name;
+    }
+
+    fn element_set(&mut self, name: &str) {
+        self.replaced |= name == self.name;
+    }
+
+    fn pushed(&mut self, name: &str) {
+        self.resized |= name == self.name;
+    }
 }
 
 impl<'a> Bounds<'a> {
-    fn new(params: &'a [Param], presize: bool) -> Self {
+    fn new(params: &'a [Param], body: &Block, presize: bool) -> Self {
+        let mut changes = ClosureChanges(BTreeSet::new());
+        collect_loop_mutated_vars(body, &mut changes);
         Self {
             indices: BTreeMap::new(),
             limits: (if presize { params } else { &[] })
@@ -724,7 +792,31 @@ impl<'a> Bounds<'a> {
                 .map(|p| p.name.as_str())
                 .collect(),
             presize,
+            in_closures: Rc::new(changes.0),
         }
+    }
+
+    /// The bounds for code where any name can stand for a new variable.
+    fn unknown(&self) -> Self {
+        Self {
+            indices: BTreeMap::new(),
+            limits: BTreeSet::new(),
+            presize: self.presize,
+            in_closures: self.in_closures.clone(),
+        }
+    }
+
+    /// Whether `body` can change the length of `vector`, which has the name `name` in it.
+    fn resizes(&self, body: &Block, vector: &Expr, name: &str) -> bool {
+        let used = free_vars(&[], vector);
+        !self.in_closures.is_disjoint(&used) || VectorChanges::of(name, body).resized
+    }
+
+    /// Whether `body` can change or remove an element of `vector`.
+    fn replaces(&self, body: &Block, vector: &Expr) -> bool {
+        let used = free_vars(&[], vector);
+        !self.in_closures.is_disjoint(&used)
+            || (used.iter()).any(|name| VectorChanges::of(name, body).replaced)
     }
 
     /// Forgets what is known about `name`, which stands for a new variable from here on.
@@ -755,7 +847,7 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
                         vec_kinds.insert(p.name.clone(), n.clone());
                     }
                 }
-                let mut safe_bounds = Bounds::new(&f.params, presize);
+                let mut safe_bounds = Bounds::new(&f.params, &f.body, presize);
                 lower_ergo_block(
                     &mut f.body,
                     &table_names,
@@ -767,7 +859,7 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
             }
             Item::Test(t) => {
                 let mut vec_kinds = BTreeMap::new();
-                let mut safe_bounds = Bounds::new(&[], presize);
+                let mut safe_bounds = Bounds::new(&[], &t.body, presize);
                 lower_ergo_block(
                     &mut t.body,
                     &table_names,
@@ -785,7 +877,7 @@ pub(super) fn lower_ergonomics_and_bounds(m: &mut Module, stats: &mut MonoStats)
                             vec_kinds.insert(p.name.clone(), n.clone());
                         }
                     }
-                    let mut safe_bounds = Bounds::new(&mf.params, presize);
+                    let mut safe_bounds = Bounds::new(&mf.params, &mf.body, presize);
                     lower_ergo_block(
                         &mut mf.body,
                         &table_names,
@@ -834,43 +926,6 @@ fn veclit_pushes(name: &str, elems: &mut Vec<Expr>, span: Span) -> Vec<Stmt> {
         span,
     };
     std::mem::take(elems).into_iter().map(push).collect()
-}
-
-fn block_resizes_vec(blk: &Block, vname: &str) -> bool {
-    for s in &blk.stmts {
-        match s {
-            Stmt::ExprStmt {
-                expr: Expr::MethodCall {
-                    receiver, method, ..
-                },
-                ..
-            } if receiver == vname && matches!(method.as_str(), "push" | "pop") => return true,
-            Stmt::If {
-                then_blk, else_blk, ..
-            } => {
-                if block_resizes_vec(then_blk, vname)
-                    || else_blk
-                        .as_ref()
-                        .is_some_and(|e| block_resizes_vec(e, vname))
-                {
-                    return true;
-                }
-            }
-            Stmt::While { body, .. }
-            | Stmt::ForRange { body, .. }
-            | Stmt::ForIn { body, .. }
-            | Stmt::ParFor { body, .. }
-            | Stmt::Parallel { body, .. }
-            | Stmt::Spawn { body, .. }
-            | Stmt::Arena { body, .. }
-                if block_resizes_vec(body, vname) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 /// `lower_ergo_expr` for an `e` that runs several times, or not at all, while the statement around
@@ -1116,7 +1171,7 @@ fn lower_ergo_expr(
                 stats,
             );
             // The variables of a pattern can hide an index or its vector.
-            let unknown = Bounds::new(&[], safe_bounds.presize);
+            let unknown = safe_bounds.unknown();
             for a in arms {
                 let bounds = match a.pattern {
                     Pattern::Bind(_) | Pattern::Tuple(_) | Pattern::Or(_) => &unknown,
@@ -1132,7 +1187,7 @@ fn lower_ergo_expr(
             // The parameters hide what these names stand for around the closure.
             let mut kinds = vec_kinds.clone();
             kinds.retain(|name, _| !params.contains(name));
-            let bounds = Bounds::new(&[], safe_bounds.presize);
+            let bounds = safe_bounds.unknown();
             lower_ergo_in_place(body, table_names, &mut kinds, &bounds, counter, stats);
         }
         _ => {}
@@ -1663,8 +1718,12 @@ fn lower_ergo_block(
                 *counter += 1;
                 let idx_name = format!("__forin_i_{}", *counter);
                 let len_name = format!("__forin_n_{}", *counter);
-                let recv_name = if let Expr::Var(vn, _) = iter {
-                    vn.clone()
+                let own_name = match iter {
+                    Expr::Var(name, _) if !VectorChanges::of(name, body).rebound => Some(name),
+                    _ => None,
+                };
+                let mut recv_name = if let Some(name) = own_name {
+                    name.clone()
                 } else {
                     let vn = format!("__forin_v_{}", *counter);
                     hoist.push(Stmt::Let {
@@ -1676,10 +1735,43 @@ fn lower_ergo_block(
                     });
                     vn
                 };
+                // The loop gives the elements that were there at its start. No packed vector has a
+                // `slice`: the loop stops when an element of one is gone.
+                let packed = matches!(iter, Expr::Var(name, _) if vec_kinds
+                    .get(name)
+                    .is_some_and(|kind| matches!(kind.as_str(), "Vec<u8>" | "Vec<f32>")));
+                let copied = !packed && safe_bounds.replaces(body, iter);
+                if copied {
+                    let copy = format!("__forin_c_{}", *counter);
+                    let arg = |expr| CallArg {
+                        mode: ParamMode::Read,
+                        expr,
+                        span: s,
+                    };
+                    let len = Expr::MethodCall {
+                        receiver: recv_name.clone(),
+                        method: "len".into(),
+                        args: Vec::new(),
+                        span: s,
+                    };
+                    hoist.push(Stmt::Let {
+                        mutable: false,
+                        name: copy.clone(),
+                        ty: None,
+                        value: Expr::MethodCall {
+                            receiver: recv_name,
+                            method: "slice".into(),
+                            args: vec![arg(Expr::IntLit(0, s)), arg(len)],
+                            span: s,
+                        },
+                        span: s,
+                    });
+                    recv_name = copy;
+                }
                 let mut child_sb = safe_bounds.clone();
                 child_sb.hide(var);
                 lower_ergo_block(body, table_names, vec_kinds, &mut child_sb, counter, stats);
-                let use_unchecked = !block_resizes_vec(body, &recv_name);
+                let use_unchecked = copied || !safe_bounds.resizes(body, iter, &recv_name);
                 if use_unchecked {
                     stats.bounds_checks_elided += 1;
                 }
@@ -1761,9 +1853,9 @@ fn lower_ergo_block(
                 if matches!(start, Expr::IntLit(0, _)) {
                     if let Expr::MethodCall {
                         receiver, method, ..
-                    } = end
+                    } = &*end
                     {
-                        if method == "len" && !block_resizes_vec(body, receiver) {
+                        if method == "len" && !safe_bounds.resizes(body, end, receiver) {
                             child_sb.indices.insert(var.clone(), receiver.clone());
                         }
                     }

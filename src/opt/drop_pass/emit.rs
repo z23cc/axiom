@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// No variable has this name. In `outer_live` it is before the owners that were made since the
+/// start of the body of a loop.
+const LOOP_BODY: &str = "";
+
+/// The owners to drop on a jump out of a block, the last made first: a `return` leaves all of
+/// `outer_live`, a `break` or `continue` the part of it that is in the body of the loop.
+fn owners_left(
+    stmt_temps: &[(String, Span)],
+    local_owned: &[(String, Span)],
+    outer_live: &[(String, Span)],
+    escaped: &BTreeSet<String>,
+    returned: Option<&str>,
+) -> Vec<(String, Span)> {
+    let outer =
+        (outer_live.iter().rev()).filter(|(name, _)| name != LOOP_BODY && !escaped.contains(name));
+    let owners =
+        (local_owned.iter().rev().chain(outer)).filter(|(name, _)| returned != Some(name.as_str()));
+    stmt_temps.iter().rev().chain(owners).cloned().collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process_block(
     blk: &mut Block,
@@ -25,6 +45,7 @@ pub(super) fn process_block(
 
     let mut escaped = BTreeSet::new();
     collect_escaped_in_block(blk, ip, var_types, true, &cond_moved, &mut escaped);
+    escaped.extend(collect_viewed_outside(blk, ip, var_types, &initial_owned));
 
     let stmts_terminate = stmts_always_terminate(&blk.stmts);
     let ends_with_return =
@@ -83,7 +104,7 @@ pub(super) fn process_block(
                     moves_tracked,
                 );
                 let is_soa_read = is_soa_read_binding(&bname);
-                let pre_owned_ctor = if !is_soa_read && !bname.starts_with("__ax_cs_val_") {
+                let pre_owned_ctor = if !is_soa_read {
                     infer_owned_ctor(
                         value,
                         ty.as_ref(),
@@ -157,33 +178,6 @@ pub(super) fn process_block(
                     &flags,
                     moves_tracked,
                 );
-                // Packetized `Channel<Struct>.send(...)` binds `__ax_cs_val_*` temporarily to
-                // serialize its fields into the `Ctx` packet; ownership transfers to the receiver.
-                if bname.starts_with("__ax_cs_val_") {
-                    if let Expr::Var(vn, _) = peel_transparent(value) {
-                        disarm_var_name(
-                            vn,
-                            sp,
-                            &mut out,
-                            &mut local_owned,
-                            &mut outer_live,
-                            &flags,
-                            moves_tracked,
-                        );
-                    }
-                    if let Some(t) = ty
-                        .clone()
-                        .or_else(|| infer_expr_type(value, None, var_types, soa_ret_vars, ip))
-                    {
-                        var_types.insert(bname, t);
-                    }
-                    out.push(stmt);
-                    for (tn, tsp) in stmt_temps.iter().rev() {
-                        out.push(make_guarded_drop_stmt(tn, *tsp, var_kinds, &flags, ip));
-                        *inserted += 1;
-                    }
-                    continue;
-                }
                 if let Expr::Call { callee, .. } = value {
                     if ip.soa_ret_fns.contains(callee) {
                         soa_ret_vars.insert(bname.clone());
@@ -397,6 +391,7 @@ pub(super) fn process_block(
                             borrowed_vars,
                             soa_ret_vars,
                             &mut out,
+                            &stmt_temps,
                             &mut local_owned,
                             &mut outer_live,
                             &mut flags,
@@ -426,6 +421,7 @@ pub(super) fn process_block(
                 {
                     let mut live = outer_live.to_vec();
                     live.extend(local_owned.iter().cloned());
+                    live.extend(stmt_temps.iter().cloned());
                     let mut nested = |body: &mut Block, val_branch: bool| {
                         process_block(
                             body,
@@ -531,24 +527,11 @@ pub(super) fn process_block(
                     );
                 }
                 let ret_var = value.as_ref().and_then(|rv| match peel_transparent(rv) {
-                    Expr::Var(vn, _) => Some(vn.clone()),
+                    Expr::Var(vn, _) => Some(vn.as_str()),
                     _ => None,
                 });
-                // Drop all live owned handles (stmt_temps + local + outer) EXCEPT the returned var!
-                let mut to_drop: Vec<(String, Span)> = Vec::new();
-                for item in stmt_temps.iter().rev() {
-                    to_drop.push(item.clone());
-                }
-                for item in local_owned.iter().rev() {
-                    if ret_var.as_deref() != Some(item.0.as_str()) {
-                        to_drop.push(item.clone());
-                    }
-                }
-                for item in outer_live.iter().rev() {
-                    if !escaped.contains(&item.0) && ret_var.as_deref() != Some(item.0.as_str()) {
-                        to_drop.push(item.clone());
-                    }
-                }
+                let to_drop =
+                    owners_left(&stmt_temps, &local_owned, &outer_live, &escaped, ret_var);
                 if !to_drop.is_empty() {
                     if let Some(rv) = value.as_ref() {
                         // A local string may still refer to a StrBuf via as_str().
@@ -614,6 +597,7 @@ pub(super) fn process_block(
                 {
                     let mut live = outer_live.to_vec();
                     live.extend(local_owned.iter().cloned());
+                    live.extend(stmt_temps.iter().cloned());
                     let mut nested = |body: &mut Block, val_branch: bool| {
                         process_block(
                             body,
@@ -739,6 +723,7 @@ pub(super) fn process_block(
                 );
                 let mut live = outer_live.to_vec();
                 live.extend(local_owned.iter().cloned());
+                live.push((LOOP_BODY.into(), sp));
                 process_block(
                     body,
                     in_arena,
@@ -811,6 +796,7 @@ pub(super) fn process_block(
                 inner_borrowed.insert(var.clone());
                 let mut live = outer_live.to_vec();
                 live.extend(local_owned.iter().cloned());
+                live.push((LOOP_BODY.into(), sp));
                 process_block(
                     body,
                     in_arena,
@@ -892,6 +878,7 @@ pub(super) fn process_block(
                 );
                 let mut live = outer_live.to_vec();
                 live.extend(local_owned.iter().cloned());
+                live.push((LOOP_BODY.into(), sp));
                 process_block(
                     body,
                     in_arena,
@@ -1012,8 +999,10 @@ pub(super) fn process_block(
                 out.push(stmt);
             }
             Stmt::Break(_) | Stmt::Continue(_) => {
-                for (v, dsp) in local_owned.iter().rev() {
-                    out.push(make_guarded_drop_stmt(v, *dsp, var_kinds, &flags, ip));
+                let body = (outer_live.iter()).rposition(|(name, _)| name == LOOP_BODY);
+                let in_loop = &outer_live[body.unwrap_or(outer_live.len())..];
+                for (v, dsp) in owners_left(&[], &local_owned, in_loop, &escaped, None) {
+                    out.push(make_guarded_drop_stmt(&v, dsp, var_kinds, &flags, ip));
                     *inserted += 1;
                 }
                 local_owned.clear();

@@ -1229,7 +1229,7 @@ impl<'a, 'm> Walk<'a, 'm> {
     fn run_code(
         &mut self,
         code: Code<'m>,
-        tys: &[TypeExpr],
+        tys: &[Option<TypeExpr>],
         args: &[Arg<'m>],
         span: Span,
     ) -> Memory {
@@ -1242,9 +1242,9 @@ impl<'a, 'm> Walk<'a, 'm> {
         let hidden = self.frame.vars.split_off(closure.scope);
         self.frame.outside_task = outside_task.min(closure.scope);
         for (nth, name) in closure.params.iter().enumerate() {
-            let ty = tys.get(nth).unwrap_or(&TypeExpr::U64).clone();
+            let ty = tys.get(nth).cloned().unwrap_or(Some(TypeExpr::U64));
             let value = args.get(nth).map_or(Memory::PLAIN, |arg| arg.value);
-            self.bind(name, Some(ty), value, span);
+            self.bind(name, ty, value, span);
         }
         let result = self.expr(closure.body);
         self.frame.vars.truncate(closure.scope);
@@ -1299,9 +1299,10 @@ impl<'a, 'm> Walk<'a, 'm> {
         let program = self.program;
         let function = || program.fns.get(callee).map(|f| Code::Function(*f));
         let code = self.code_of(callee).or_else(function);
+        let tys: Vec<_> = args.iter().map(|arg| self.ty(&arg.expr)).collect();
         let args = self.args(args);
         if let Some(code) = code {
-            return self.run_code(code, &[], &args, span);
+            return self.run_code(code, &tys, &args, span);
         }
         match program.types.extern_fn(callee) {
             // Foreign code cannot allocate in an arena, but it can give back an argument.
@@ -1393,6 +1394,7 @@ impl<'a, 'm> Walk<'a, 'm> {
                     code: None,
                 };
                 let given: Vec<_> = tys.iter().map(given).collect();
+                let tys: Vec<_> = tys.iter().cloned().map(Some).collect();
                 walk.run_code(code, &tys, &given, span);
             };
             let run = |walk: &mut Self| match call.in_arena {

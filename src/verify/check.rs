@@ -16,11 +16,11 @@ use crate::opt::concurrent::collect_free_vars_expr;
 use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns, OnUnknownType};
 use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
 use crate::opt::generic_types::alias_cycles;
-use crate::verify::effects::collect_expr_calls;
 use crate::verify::expr_ty::{builtin_method_ty, closure_sig};
 pub(crate) use arenas::unsafe_arenas;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// Machine-executable auto-patch emitted directly by the Tier 0 compiler alongside a diagnostic.
 /// Allows AI coding agents (or `apply_diagnostic_patches`) to fix ownership, mutability,
@@ -85,11 +85,21 @@ impl CheckResult {
 struct VarInfo {
     binding_id: usize,
     ty: TypeExpr,
+    /// Whether `ty` can be wrong: it comes from a parameter or the result of a closure in a
+    /// variable, which are `u64` here whatever the calls pass.
+    guessed: bool,
     mutable: bool,
     linear: bool,
     owned: bool,
     moved: bool,
     moved_line: Option<usize>,
+}
+
+/// What a closure runs, and the variables that it uses from around it.
+struct ClosureCode {
+    params: BTreeSet<String>,
+    body: Expr,
+    env: BTreeMap<String, VarInfo>,
 }
 
 pub fn check_module(m: &Module) -> CheckResult {
@@ -356,8 +366,10 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         has_arena: false,
         loop_depth: 0,
         next_binding_id: 1,
-        moved_bindings: BTreeMap::new(),
-        borrowing_closures: BTreeMap::new(),
+        moves: Moves::default(),
+        loop_exits: LoopExits::default(),
+        closure_code: BTreeMap::new(),
+        spawned_closures: BTreeSet::new(),
         diagnostics: Vec::new(),
         holes: Vec::new(),
         hole_counter: 0,
@@ -717,12 +729,137 @@ struct Checker<'m> {
     has_arena: bool,
     loop_depth: usize,
     next_binding_id: usize,
-    moved_bindings: BTreeMap<usize, usize>,
-    /// The closures that borrow the value of a variable.
-    borrowing_closures: BTreeMap<usize, Vec<usize>>,
+    moves: Moves,
+    loop_exits: LoopExits,
+    /// By the binding id of the variable that holds the closure.
+    closure_code: BTreeMap<usize, Rc<ClosureCode>>,
+    /// The closures already looked into for one use of a closure in a `spawn` block.
+    spawned_closures: BTreeSet<usize>,
     diagnostics: Vec<Diagnostic>,
     holes: Vec<TypedHoleInfo>,
     hole_counter: usize,
+}
+
+#[derive(Clone, PartialEq)]
+struct Move {
+    line: usize,
+    /// The value was moved by its name in this variable, not by the name in another one.
+    direct: bool,
+}
+
+/// What is known about the values of the variables at one point of a function.
+#[derive(Clone, Default, PartialEq)]
+struct Moves {
+    /// The variables whose value was moved.
+    moved: BTreeMap<usize, Move>,
+    /// Two variables that have the same value on one of the paths to this point, or of which one
+    /// borrows from the other.
+    shared: Pairs,
+}
+
+/// Pairs of variables. `b` is a bit at `(a, b / 64)` and `a` is one at `(b, a / 64)`, because the
+/// pairs of many variables are copied at each branch.
+#[derive(Clone, Default, PartialEq)]
+struct Pairs(BTreeMap<(usize, usize), u64>);
+
+impl Pairs {
+    fn insert(&mut self, a: usize, b: usize) {
+        for (a, b) in [(a, b), (b, a)] {
+            *self.0.entry((a, b / 64)).or_default() |= 1 << (b % 64);
+        }
+    }
+
+    fn others(&self, var: usize) -> impl Iterator<Item = usize> + '_ {
+        let words = self.0.range((var, 0)..=(var, usize::MAX));
+        words.flat_map(|((_, word), bits)| {
+            let set = (0..64).filter(move |bit| bits >> bit & 1 == 1);
+            set.map(move |bit| word * 64 + bit)
+        })
+    }
+
+    fn remove_all_of(&mut self, var: usize) {
+        for other in self.others(var).collect::<Vec<_>>() {
+            for (a, b) in [(var, other), (other, var)] {
+                if let Entry::Occupied(mut bits) = self.0.entry((a, b / 64)) {
+                    *bits.get_mut() &= !(1 << (b % 64));
+                    if *bits.get() == 0 {
+                        bits.remove();
+                    }
+                }
+            }
+        }
+    }
+
+    fn join(&mut self, other: &Pairs) {
+        for (place, bits) in &other.0 {
+            *self.0.entry(*place).or_default() |= bits;
+        }
+    }
+
+    fn among(&self, vars: &BTreeSet<usize>) -> Pairs {
+        let mut pairs = Pairs::default();
+        for a in vars {
+            for b in self.others(*a).filter(|b| b > a && vars.contains(b)) {
+                pairs.insert(*a, b);
+            }
+        }
+        pairs
+    }
+}
+
+/// The moves on each path that jumps out of the body of the current loop.
+#[derive(Default)]
+struct LoopExits {
+    breaks: Vec<Moves>,
+    continues: Vec<Moves>,
+}
+
+impl Moves {
+    /// Gives `var` a new value, which it shares with the variables `others`.
+    fn set_value(&mut self, var: usize, others: BTreeSet<usize>) {
+        self.shared.remove_all_of(var);
+        for other in others.into_iter().filter(|other| *other != var) {
+            self.shared.insert(var, other);
+        }
+        self.moved.remove(&var);
+    }
+
+    /// Moves the value of `var` away from all variables that share it.
+    fn move_value(&mut self, var: usize, line: usize) {
+        let direct = Move { line, direct: true };
+        self.moved.entry(var).or_insert(direct).direct = true;
+        for other in self.shared.others(var) {
+            let direct = false;
+            self.moved.entry(other).or_insert(Move { line, direct });
+        }
+    }
+
+    /// What can be true after one of the `paths` to the same point. `None` if there is no path.
+    fn after_paths(mut paths: impl Iterator<Item = Moves>) -> Option<Moves> {
+        let mut moves = paths.next()?;
+        paths.for_each(|path| moves.join(&path));
+        Some(moves)
+    }
+
+    /// Adds what can be true on another path to the same point.
+    fn join(&mut self, other: &Moves) {
+        for (var, there) in &other.moved {
+            let here = self.moved.entry(*var).or_insert_with(|| there.clone());
+            here.direct |= there.direct;
+        }
+        self.shared.join(&other.shared);
+    }
+
+    /// What the next turn of a loop starts with after this one, for the variables `outer` from
+    /// before the loop. A direct move of one of them is an error, so it is not here.
+    fn for_next_turn(&self, outer: &BTreeSet<usize>) -> Moves {
+        let moved = self.moved.iter();
+        let moved = moved.filter(|(var, m)| !m.direct && outer.contains(var));
+        Moves {
+            moved: moved.map(|(var, m)| (*var, m.clone())).collect(),
+            shared: self.shared.among(outer),
+        }
+    }
 }
 
 impl Checker<'_> {
@@ -746,6 +883,7 @@ impl Checker<'_> {
         VarInfo {
             binding_id: id,
             ty,
+            guessed: false,
             mutable,
             linear,
             owned,
@@ -791,54 +929,83 @@ impl Checker<'_> {
         name: &str,
         line: usize,
     ) {
-        if let Some(info) = env.get_mut(name) {
-            info.moved = true;
-            if info.moved_line.is_none() {
-                info.moved_line = Some(line);
-            }
-            self.moved_bindings.entry(info.binding_id).or_insert(line);
-            // A closure cannot run without the value that it borrows.
-            let mut moved = vec![info.binding_id];
-            while let Some(id) = moved.pop() {
-                for closure in self.borrowing_closures.get(&id).into_iter().flatten() {
-                    self.moved_bindings.entry(*closure).or_insert(line);
-                    moved.push(*closure);
-                }
-            }
+        if let Some(info) = env.get(name) {
+            self.moves.move_value(info.binding_id, line);
             self.sync_env_moved(env);
         }
     }
 
-    /// Notes which variables of `env` the new `closure` with this `value` borrows.
-    pub(super) fn note_borrows(
+    /// Notes that the variable `var` gets the `value`. A container or a closure can be another name
+    /// for what a variable of `env` has, or borrow from it.
+    pub(super) fn note_value(
         &mut self,
-        closure: &VarInfo,
+        var: &VarInfo,
         value: &Expr,
         env: &BTreeMap<String, VarInfo>,
     ) {
-        let Expr::Closure { params, body, .. } = value else {
+        let borrows = |ty| self.is_owned_heap_handle_ty(ty) || closure_sig(ty).is_some();
+        if !borrows(&var.ty) {
             return;
-        };
-        let params = params.iter().cloned().collect();
-        let mut used = BTreeSet::new();
-        collect_free_vars_expr(body, &params, &mut used);
-        let mut called = BTreeSet::new();
-        collect_expr_calls(body, &mut called);
-        let called = called.iter().filter_map(|name| name.strip_prefix("fn:"));
-        for name in used.iter().map(String::as_str).chain(called) {
-            let Some(info) = env.get(name).filter(|_| !params.contains(name)) else {
-                continue;
-            };
-            if self.is_owned_heap_handle_ty(&info.ty) || closure_sig(&info.ty).is_some() {
-                let closures = self.borrowing_closures.entry(info.binding_id).or_default();
-                closures.push(closure.binding_id);
-            }
         }
+        let value = Self::peel_transparent_expr(value);
+        let mut names = BTreeSet::new();
+        if matches!(value, Expr::Var(..) | Expr::Closure { .. })
+            || self.expr_may_borrow_handle(value, env)
+        {
+            collect_free_vars_expr(value, &BTreeSet::new(), &mut names);
+        }
+        let sources = names
+            .iter()
+            .filter_map(|name| env.get(name.strip_prefix("fn:").unwrap_or(name)))
+            .filter(|source| borrows(&source.ty));
+        let mut others = BTreeSet::new();
+        for source in sources {
+            others.insert(source.binding_id);
+            others.extend(self.moves.shared.others(source.binding_id));
+        }
+        // Nothing moves a closure, so two of them do not have to know each other.
+        if closure_sig(&var.ty).is_some() {
+            others.retain(|other| !self.closure_code.contains_key(other));
+        }
+        self.moves.set_value(var.binding_id, others);
+        let code = match value {
+            Expr::Closure { params, body, .. } => {
+                let names = names.iter().map(|n| n.strip_prefix("fn:").unwrap_or(n));
+                Some(Rc::new(ClosureCode {
+                    params: params.iter().cloned().collect(),
+                    body: (**body).clone(),
+                    env: names
+                        .filter_map(|name| env.get_key_value(name))
+                        .map(|(name, info)| (name.clone(), info.clone()))
+                        .collect(),
+                }))
+            }
+            Expr::Var(name, _) => env
+                .get(name)
+                .and_then(|same| self.closure_code.get(&same.binding_id))
+                .cloned(),
+            _ => None,
+        };
+        if let Some(code) = code {
+            self.closure_code.insert(var.binding_id, code);
+        }
+    }
+
+    /// Whether the type of `e` can come from a type that is guessed.
+    pub(super) fn is_guess(e: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+        let mut used = BTreeSet::new();
+        collect_free_vars_expr(e, &BTreeSet::new(), &mut used);
+        let is_closure =
+            |ty: &TypeExpr| matches!(ty, TypeExpr::Named(n) if n.starts_with("__Closure<"));
+        used.iter().any(|name| match name.strip_prefix("fn:") {
+            Some(callee) => env.get(callee).is_some_and(|info| is_closure(&info.ty)),
+            None => env.get(name).is_some_and(|info| info.guessed),
+        })
     }
 
     /// Refuses to run a closure when a value that it borrows is gone. `closure` is its binding id.
     pub(super) fn refuse_moved_closure(&mut self, closure: usize, f: &FnDef, span: Span) {
-        if let Some(line) = self.moved_bindings.get(&closure) {
+        if let Some(Move { line, .. }) = self.moves.moved.get(&closure) {
             self.error(
                 "AFFINE_USE_AFTER_MOVE",
                 &f.name,
@@ -851,11 +1018,9 @@ impl Checker<'_> {
 
     pub(super) fn sync_env_moved(&self, env: &mut BTreeMap<String, VarInfo>) {
         for info in env.values_mut() {
-            if let Some(&line) = self.moved_bindings.get(&info.binding_id) {
+            if let Some(Move { line, .. }) = self.moves.moved.get(&info.binding_id) {
                 info.moved = true;
-                if info.moved_line.is_none() {
-                    info.moved_line = Some(line);
-                }
+                info.moved_line.get_or_insert(*line);
             }
         }
     }
@@ -917,6 +1082,7 @@ impl Checker<'_> {
                 let inferred_ty = ty.clone().unwrap_or(TypeExpr::Unit);
                 let vi = VarInfo {
                     ty: inferred_ty,
+                    guessed: false,
                     mutable: *mutable,
                     linear: false,
                     moved: false,
@@ -986,7 +1152,10 @@ impl Checker<'_> {
         in_contract: bool,
     ) -> TypeExpr {
         let before = self.diagnostics.len();
+        let moves = self.moves.clone();
         let ty = self.check_expr(body, f, active_tier, &mut env, expected, in_contract);
+        // What it assigns to a variable that it captures changes only its own copy.
+        self.moves = moves;
         let borrows = match Self::peel_transparent_expr(body) {
             // The check of the arm refuses to move a field out of a variant that is borrowed.
             Expr::Match { arms, .. } => arms.iter().any(|arm| {
@@ -1174,8 +1343,8 @@ impl Checker<'_> {
                 .or_default()
                 .push(tr.clone());
         }
-        self.moved_bindings.clear();
-        self.borrowing_closures.clear();
+        self.moves = Moves::default();
+        self.closure_code.clear();
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
         for p in &f.params {
             let linear = p.mode == ParamMode::Take || self.is_linear_type(&p.ty);
@@ -1194,7 +1363,7 @@ impl Checker<'_> {
 
         // Typecheck requires clauses (read-only)
         for req in &f.requires {
-            let saved_moved = self.moved_bindings.clone();
+            let saved_moved = self.moves.clone();
             let rty = self.check_expr(
                 req,
                 f,
@@ -1203,7 +1372,7 @@ impl Checker<'_> {
                 Some(&TypeExpr::Bool),
                 true,
             );
-            self.moved_bindings = saved_moved;
+            self.moves = saved_moved;
             if rty != TypeExpr::Bool {
                 self.error(
                     "CONTRACT_NOT_BOOL",
@@ -1225,7 +1394,7 @@ impl Checker<'_> {
             self.bind(&mut ens_env, bind, vi, f, f.span);
         }
         for ens in &f.ensures {
-            let saved_moved = self.moved_bindings.clone();
+            let saved_moved = self.moves.clone();
             let ety = self.check_expr(
                 ens,
                 f,
@@ -1234,7 +1403,7 @@ impl Checker<'_> {
                 Some(&TypeExpr::Bool),
                 true,
             );
-            self.moved_bindings = saved_moved;
+            self.moves = saved_moved;
             if ety != TypeExpr::Bool {
                 self.error(
                     "CONTRACT_NOT_BOOL",
@@ -1361,20 +1530,75 @@ impl Checker<'_> {
         }
     }
 
-    fn check_loop_moves(
+    /// Checks the `body` of a loop, which sees the variables of `body_env`. A `while` has a `cond`,
+    /// which is checked already. Before the loop there were the variables of `outer`, with the
+    /// values of `before`.
+    fn check_loop_body(
         &mut self,
+        cond: Option<&Expr>,
         body: &Block,
         f: &FnDef,
-        before: &BTreeMap<String, VarInfo>,
-        before_moved: &BTreeMap<usize, usize>,
-        after_moved: &BTreeMap<usize, usize>,
+        active_tier: Tier,
+        body_env: &BTreeMap<String, VarInfo>,
+        (outer, before): (&BTreeMap<String, VarInfo>, &Moves),
     ) {
-        if block_always_terminates(body) {
-            return;
+        // With what the condition of a `while` moved.
+        let no_turn = self.moves.clone();
+        let outer_exits = std::mem::take(&mut self.loop_exits);
+        let reported = (self.diagnostics.len(), self.holes.len(), self.hole_counter);
+        self.loop_depth += 1;
+        let outer_vars = outer.values().map(|var| var.binding_id).collect();
+        let (next_turn, breaks) = loop {
+            let start = self.moves.clone();
+            let mut env = body_env.clone();
+            self.sync_env_moved(&mut env);
+            self.check_block(body, f, active_tier, &mut env, None);
+            let exits = std::mem::take(&mut self.loop_exits);
+            let end = (!block_always_leaves(body)).then(|| self.moves.clone());
+            let next_turn = Moves::after_paths(exits.continues.into_iter().chain(end));
+            let mut next = start.clone();
+            if let Some(moves) = &next_turn {
+                next.join(&moves.for_next_turn(&outer_vars));
+            }
+            if next == start {
+                break (next_turn, exits.breaks);
+            }
+            self.moves = next;
+            self.diagnostics.truncate(reported.0);
+            self.holes.truncate(reported.1);
+            self.hole_counter = reported.2;
+        };
+        self.loop_depth -= 1;
+        self.loop_exits = outer_exits;
+        self.moves = before.clone();
+        if let Some(moves) = next_turn {
+            self.check_loop_moves(cond, body, f, outer, &moves);
+            self.moves.join(&moves);
         }
-        for (name, owner) in before {
-            if !before_moved.contains_key(&owner.binding_id)
-                && after_moved.contains_key(&owner.binding_id)
+        for path in breaks.iter().chain([&no_turn]) {
+            self.moves.join(path);
+        }
+    }
+
+    /// Refuses the `moves` in the `body` of a loop that are not possible in the next turn, too. The
+    /// body can give a new value to a variable that was not moved by its name, but only after the
+    /// `cond` of a `while` reads it. `self.moves` are from before the loop.
+    fn check_loop_moves(
+        &mut self,
+        cond: Option<&Expr>,
+        body: &Block,
+        f: &FnDef,
+        outer: &BTreeMap<String, VarInfo>,
+        moves: &Moves,
+    ) {
+        let mut in_cond = BTreeSet::new();
+        if let Some(cond) = cond {
+            collect_free_vars_expr(cond, &BTreeSet::new(), &mut in_cond);
+        }
+        for (name, owner) in outer {
+            let moved = moves.moved.get(&owner.binding_id);
+            if moved.is_some_and(|m| m.direct || in_cond.contains(name))
+                && !self.moves.moved.contains_key(&owner.binding_id)
                 && self.is_owned_heap_handle_ty(&owner.ty)
             {
                 self.error(

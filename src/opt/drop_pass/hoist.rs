@@ -378,6 +378,7 @@ pub(super) fn bind_ord_prefix_expr(
     borrowed_vars: &mut BTreeSet<String>,
     soa_ret_vars: &BTreeSet<String>,
     out: &mut Vec<Stmt>,
+    stmt_temps: &[(String, Span)],
     local_owned: &mut Vec<(String, Span)>,
     outer_live: &mut Vec<(String, Span)>,
     flags: &mut BTreeMap<String, String>,
@@ -406,6 +407,7 @@ pub(super) fn bind_ord_prefix_expr(
     {
         let mut live = outer_live.to_vec();
         live.extend(local_owned.iter().cloned());
+        live.extend(stmt_temps.iter().cloned());
         let mut nested = |body: &mut Block, val_branch: bool| {
             process_block(
                 body,
@@ -516,6 +518,7 @@ pub(super) fn hoist_single_owned_temp(
     {
         let mut live = outer_live.to_vec();
         live.extend(local_owned.iter().cloned());
+        live.extend(stmt_temps.iter().cloned());
         let mut nested = |body: &mut Block, val_branch: bool| {
             process_block(
                 body,
@@ -678,6 +681,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                         borrowed_vars,
                         soa_ret_vars,
                         out,
+                        stmt_temps,
                         local_owned,
                         outer_live,
                         flags,
@@ -922,6 +926,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                         borrowed_vars,
                         soa_ret_vars,
                         out,
+                        stmt_temps,
                         local_owned,
                         outer_live,
                         flags,
@@ -1029,6 +1034,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                         borrowed_vars,
                         soa_ret_vars,
                         out,
+                        stmt_temps,
                         local_owned,
                         outer_live,
                         flags,
@@ -1286,6 +1292,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                         borrowed_vars,
                         soa_ret_vars,
                         out,
+                        stmt_temps,
                         local_owned,
                         outer_live,
                         flags,
@@ -1345,6 +1352,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                         borrowed_vars,
                         soa_ret_vars,
                         out,
+                        stmt_temps,
                         local_owned,
                         outer_live,
                         flags,
@@ -1393,6 +1401,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                         borrowed_vars,
                         soa_ret_vars,
                         out,
+                        stmt_temps,
                         local_owned,
                         outer_live,
                         flags,
@@ -1447,6 +1456,7 @@ pub(super) fn hoist_owned_temps_in_expr(
                             borrowed_vars,
                             soa_ret_vars,
                             out,
+                            stmt_temps,
                             local_owned,
                             outer_live,
                             flags,

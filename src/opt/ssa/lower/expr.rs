@@ -630,11 +630,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                         *span,
                     ));
                 }
-                let target = *self
-                    .module
-                    .fns
-                    .get(callee.as_str())
-                    .ok_or_else(|| format!("ssa lower: unknown fn '{callee}'"))?;
+                let unknown = || match callee.strip_prefix(REFUSED_CALL) {
+                    Some(reason) => format!("ssa lower: {reason}"),
+                    None => format!("ssa lower: unknown fn '{callee}'"),
+                };
+                let target = *self.module.fns.get(callee.as_str()).ok_or_else(unknown)?;
                 let mut cargs = Vec::with_capacity(args.len());
                 for (arg, param) in args.iter().zip(target.params.iter()) {
                     if param.mode == ParamMode::Mut {

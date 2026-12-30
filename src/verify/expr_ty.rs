@@ -550,8 +550,9 @@ impl DeclaredTypes {
     }
 
     /// The types that a call with arguments of types `args` gives to `type_params`. A type
-    /// parameter that no parameter mentions gets none. `Err` holds what is known when an
-    /// argument that decides one of the others has an unknown or a wrong type.
+    /// parameter that no parameter mentions, or only what a function returns, can get none. `Err`
+    /// holds what is known when an argument that decides one of the others has an unknown or a
+    /// wrong type.
     pub(crate) fn type_args(
         &self,
         type_params: &[String],
@@ -563,7 +564,9 @@ impl DeclaredTypes {
         };
         let mut subst = Subst::new();
         let mut complete = true;
-        for (param, arg) in params.iter().zip(args) {
+        let (fns, values): (Vec<_>, Vec<_>) =
+            (params.iter().zip(args)).partition(|(param, _)| param.parse_fn_type().is_some());
+        for (param, arg) in values {
             let open = |s: &Subst| {
                 type_params
                     .iter()
@@ -583,6 +586,16 @@ impl DeclaredTypes {
                 unify_type_params(param, &arg, type_params, &mut subst);
             }
             complete &= !open(&subst);
+        }
+        // The values decide what a closure gets. That decides what it returns.
+        for (param, arg) in fns {
+            let sig = arg.as_ref().and_then(closure_sig);
+            if let (Some((takes, ret)), Some((_, returned))) = (param.parse_fn_type(), sig) {
+                let takes = takes.iter().map(|ty| subst_type_expr(ty, &subst));
+                let takes = takes.enumerate().map(|(nth, ty)| (closure_param(nth), ty));
+                let returned = subst_type_expr(&returned, &takes.collect());
+                unify_type_params(&ret, &returned, type_params, &mut subst);
+            }
         }
         if complete {
             Ok(subst)
@@ -1297,6 +1310,49 @@ pub(crate) fn vec_elem_ty(container: &str) -> Option<TypeExpr> {
         "i64" | "bool" | "unit" => TypeExpr::Named(elem.into()),
         _ => TypeExpr::parse(elem),
     })
+}
+
+/// Which argument of `method` a vector keeps, or compares with its elements.
+pub(crate) fn vec_elem_arg(method: &str) -> Option<usize> {
+    match method {
+        "push" | "contains" => Some(0),
+        "set" | "set_unchecked" => Some(1),
+        _ => None,
+    }
+}
+
+/// Whether a vector of `elem` takes a value of the other type `found`, which every engine converts
+/// in the same way.
+pub(crate) fn converts_to_elem(found: &TypeExpr, elem: &TypeExpr) -> bool {
+    match elem {
+        TypeExpr::U64 => matches!(found, TypeExpr::I64 | TypeExpr::Bool | TypeExpr::Key(_)),
+        TypeExpr::F64 => matches!(found, TypeExpr::U64 | TypeExpr::I64),
+        _ => false,
+    }
+}
+
+/// Whether a literal or a pipeline can put a value of type `found` into a vector of words, as in
+/// `[[1, 2], [3]].len()`. The program cannot use such an element, but it counts.
+pub(crate) fn only_counts(found: &TypeExpr) -> bool {
+    match found {
+        TypeExpr::Unit => true,
+        TypeExpr::Named(n) => n == "Tensor" || container_method_ty(n, "len").is_some(),
+        _ => false,
+    }
+}
+
+/// What is wrong when a value `found` goes into a vector of type `vec`.
+pub(crate) fn wrong_elem(vec: &str, found: &str) -> String {
+    let elem = vec.strip_prefix("Vec<").and_then(|v| v.strip_suffix('>'));
+    let elem = elem.unwrap_or("u64");
+    format!("a `{vec}` holds {elem}, found {found}")
+}
+
+/// `wrong_elem` for the engines. They see the types of what a closure gets and returns, which the
+/// checker does not know.
+pub(crate) fn wrong_elem_in_closure(vec: &str, found: &str) -> String {
+    let wrong = wrong_elem(vec, found);
+    format!("{wrong}; make a vector for the type of the value, as `Vec<str>.new()` for strings")
 }
 
 /// The type of `x[i]` for an `x` of type `container`.

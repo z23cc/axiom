@@ -41,7 +41,8 @@ pub enum Value {
     Ptr(Arc<ForeignPtr>),
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
-    ClosureVal(Vec<String>, Box<Expr>, BTreeMap<String, Value>),
+    /// The variables are shared: each closure keeps the closures that were made before it.
+    ClosureVal(Vec<String>, Box<Expr>, Arc<BTreeMap<String, Value>>),
 }
 
 impl Value {
@@ -147,6 +148,9 @@ pub enum RuntimeFault {
     /// Not a failure: a `return` inside an expression, on its way to the enclosing block.
     /// The interpreter never hands it to a caller.
     ReturnFromExpr(Box<Value>),
+    /// The same for a `break` or a `continue`.
+    BreakFromExpr,
+    ContinueFromExpr,
     /// Not a failure: the end of a task that waits for a message when the program ends.
     ProgramEnded,
 }
@@ -167,6 +171,8 @@ impl RuntimeFault {
             RuntimeFault::RuntimeError(s) => format!("runtime error: {}", s),
             RuntimeFault::StepLimitExceeded => "deterministic step fuel exhausted".into(),
             RuntimeFault::ReturnFromExpr(v) => format!("return {}", v.display()),
+            RuntimeFault::BreakFromExpr => "break".into(),
+            RuntimeFault::ContinueFromExpr => "continue".into(),
             RuntimeFault::ProgramEnded => "the program has ended".into(),
         }
     }

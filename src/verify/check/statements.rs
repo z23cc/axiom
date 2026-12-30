@@ -71,8 +71,9 @@ impl Checker<'_> {
                 let linear = self.is_linear_type(&final_ty);
                 let owned = !(self.is_owned_heap_handle_ty(&final_ty)
                     && self.expr_may_borrow_handle(value, env));
-                let vi = self.new_var(final_ty, *mutable, linear, owned);
-                self.note_borrows(&vi, value, env);
+                let mut vi = self.new_var(final_ty, *mutable, linear, owned);
+                vi.guessed = ty.is_none() && Self::is_guess(value, env);
+                self.note_value(&vi, value, env);
                 self.bind(env, name, vi, f, *span);
             }
             Stmt::Assign {
@@ -93,7 +94,8 @@ impl Checker<'_> {
                                     vec![],
                                 );
                             }
-                            if info.moved {
+                            let moved = self.moves.moved.get(&info.binding_id);
+                            if info.moved && moved.is_none_or(|m| m.direct) {
                                 self.error(
                                     "AFFINE_USE_AFTER_MOVE",
                                     &f.name,
@@ -259,7 +261,20 @@ impl Checker<'_> {
                     }
                 };
                 let vty = self.check_expr(value, f, active_tier, env, Some(&target_ty), false);
-                if vty.is_tainted() && !target_ty.is_tainted() {
+                if closure_sig(self.resolve_alias(&target_ty)).is_some() {
+                    // What a call runs must be known at the call.
+                    self.error(
+                        "CLOSURE_ASSIGNMENT",
+                        &f.name,
+                        *span,
+                        "a variable that holds a closure cannot get another one".into(),
+                        vec![
+                            "give the new closure a name of its own with `let`, or decide in the \
+                             body of one closure what to do"
+                                .into(),
+                        ],
+                    );
+                } else if vty.is_tainted() && !target_ty.is_tainted() {
                     self.error(
                         "INFO_FLOW_TAINTED_SINK",
                         &f.name,
@@ -272,17 +287,40 @@ impl Checker<'_> {
                         vec!["wrap untrusted input with `sanitize(...)` before storing".into()],
                     );
                 } else if !self.type_assignable(&vty, &target_ty) {
-                    self.error(
-                        "TYPE_MISMATCH",
-                        &f.name,
-                        *span,
-                        format!(
-                            "cannot assign {} to target of type {}",
-                            vty.display(),
-                            target_ty.display()
+                    let vector = match target {
+                        LValue::Index { base, .. } => env.get(base).map(|v| (base, v.ty.clone())),
+                        _ => None,
+                    };
+                    match vector {
+                        Some((base, TypeExpr::Named(vec))) if vec_elem_ty(&vec).is_some() => {
+                            let vector = Expr::Var(base.clone(), *span);
+                            self.refuse_elem((&vector, &vec), &vty, f, *span);
+                        }
+                        _ => self.error(
+                            "TYPE_MISMATCH",
+                            &f.name,
+                            *span,
+                            format!(
+                                "cannot assign {} to target of type {}",
+                                vty.display(),
+                                target_ty.display()
+                            ),
+                            vec![],
                         ),
-                        vec![],
-                    );
+                    }
+                }
+                if let LValue::Var(name, _) = target {
+                    if let Some(info) = env.get(name).cloned() {
+                        self.note_value(&info, value, env);
+                        if !self.moves.moved.contains_key(&info.binding_id) {
+                            let info = VarInfo {
+                                moved: false,
+                                moved_line: None,
+                                ..info
+                            };
+                            env.insert(name.clone(), info);
+                        }
+                    }
                 }
             }
             Stmt::Return { value, span } => {
@@ -390,32 +428,22 @@ impl Checker<'_> {
                         vec![],
                     );
                 }
-                let base_moved = self.moved_bindings.clone();
-                let mut then_env = env.clone();
-                self.moved_bindings = base_moved.clone();
-                self.check_block(then_blk, f, active_tier, &mut then_env, None);
-                let then_moved = self.moved_bindings.clone();
-
-                let mut else_env = env.clone();
-                self.moved_bindings = base_moved.clone();
+                let base = self.moves.clone();
+                self.check_block(then_blk, f, active_tier, &mut env.clone(), None);
+                let then_moves = std::mem::replace(&mut self.moves, base.clone());
                 if let Some(eb) = else_blk {
-                    self.check_block(eb, f, active_tier, &mut else_env, None);
+                    self.check_block(eb, f, active_tier, &mut env.clone(), None);
                 }
-                let else_moved = self.moved_bindings.clone();
+                let else_moves = std::mem::take(&mut self.moves);
 
                 let then_term = block_always_terminates(then_blk);
                 let else_term = else_blk.as_ref().is_some_and(block_always_terminates);
-                self.moved_bindings = base_moved;
-                if !then_term {
-                    for (bid, line) in &then_moved {
-                        self.moved_bindings.entry(*bid).or_insert(*line);
-                    }
-                }
-                if !else_term {
-                    for (bid, line) in &else_moved {
-                        self.moved_bindings.entry(*bid).or_insert(*line);
-                    }
-                }
+                let else_leaves = else_blk.as_ref().is_some_and(block_always_leaves);
+                let paths = [
+                    (!block_always_leaves(then_blk)).then_some(then_moves),
+                    (!else_leaves).then_some(else_moves),
+                ];
+                self.moves = Moves::after_paths(paths.into_iter().flatten()).unwrap_or(base);
                 self.sync_env_moved(env);
                 if then_term && else_term {
                     for v in env.values_mut() {
@@ -430,8 +458,8 @@ impl Checker<'_> {
                 body,
                 ..
             } => {
-                let before_loop_env = env.clone();
-                let before_loop_moved = self.moved_bindings.clone();
+                let outer = env.clone();
+                let before = self.moves.clone();
                 let cty = self.check_expr(cond, f, active_tier, env, Some(&TypeExpr::Bool), false);
                 if cty != TypeExpr::Bool {
                     self.error(
@@ -443,7 +471,7 @@ impl Checker<'_> {
                     );
                 }
                 for inv in invariants {
-                    let saved = self.moved_bindings.clone();
+                    let saved = self.moves.clone();
                     self.check_expr(
                         inv,
                         f,
@@ -452,10 +480,10 @@ impl Checker<'_> {
                         Some(&TypeExpr::Bool),
                         true,
                     );
-                    self.moved_bindings = saved;
+                    self.moves = saved;
                 }
                 if let Some(dec) = decreases {
-                    let saved = self.moved_bindings.clone();
+                    let saved = self.moves.clone();
                     let dty = self.check_expr(
                         dec,
                         f,
@@ -464,7 +492,7 @@ impl Checker<'_> {
                         Some(&TypeExpr::U64),
                         true,
                     );
-                    self.moved_bindings = saved;
+                    self.moves = saved;
                     if !dty.is_numeric() {
                         self.error(
                             "TYPE_MISMATCH",
@@ -478,18 +506,8 @@ impl Checker<'_> {
                         );
                     }
                 }
-                let mut body_env = env.clone();
-                self.loop_depth += 1;
-                self.check_block(body, f, active_tier, &mut body_env, None);
-                self.loop_depth -= 1;
-                let after_loop_moved = self.moved_bindings.clone();
-                self.check_loop_moves(
-                    body,
-                    f,
-                    &before_loop_env,
-                    &before_loop_moved,
-                    &after_loop_moved,
-                );
+                let cond = Some(cond);
+                self.check_loop_body(cond, body, f, active_tier, env, (&outer, &before));
                 self.sync_env_moved(env);
             }
             Stmt::ForIn {
@@ -517,15 +535,12 @@ impl Checker<'_> {
                     );
                     TypeExpr::U64
                 });
-                let before_loop_moved = self.moved_bindings.clone();
+                let before = self.moves.clone();
                 let mut body_env = env.clone();
-                let vi = self.new_var(elem_ty, false, false, true);
+                let mut vi = self.new_var(elem_ty, false, false, true);
+                vi.guessed = Self::is_guess(iter, env);
                 self.bind(&mut body_env, var, vi, f, *span);
-                self.loop_depth += 1;
-                self.check_block(body, f, active_tier, &mut body_env, None);
-                self.loop_depth -= 1;
-                let after_loop_moved = self.moved_bindings.clone();
-                self.check_loop_moves(body, f, env, &before_loop_moved, &after_loop_moved);
+                self.check_loop_body(None, body, f, active_tier, &body_env, (env, &before));
                 self.sync_env_moved(env);
             }
             Stmt::ForRange {
@@ -537,15 +552,11 @@ impl Checker<'_> {
                 ..
             } => {
                 let var_ty = self.check_range(start, end, f, active_tier, env, false);
-                let before_loop_moved = self.moved_bindings.clone();
+                let before = self.moves.clone();
                 let mut body_env = env.clone();
                 let vi = self.new_var(var_ty, false, false, true);
                 self.bind(&mut body_env, var, vi, f, *span);
-                self.loop_depth += 1;
-                self.check_block(body, f, active_tier, &mut body_env, None);
-                self.loop_depth -= 1;
-                let after_loop_moved = self.moved_bindings.clone();
-                self.check_loop_moves(body, f, env, &before_loop_moved, &after_loop_moved);
+                self.check_loop_body(None, body, f, active_tier, &body_env, (env, &before));
                 self.sync_env_moved(env);
             }
             Stmt::ParFor {
@@ -617,11 +628,49 @@ impl Checker<'_> {
                     inner_vars.insert(acc.clone());
                 }
                 self.check_par_for_race_freedom(body, var, &outer_vars, &mut inner_vars, &f.name);
+                let mut writes = BTreeSet::new();
+                self.collect_closure_rw(stmt, env, &mut writes, &mut BTreeSet::new());
+                for changed in writes {
+                    self.error(
+                        "DATA_RACE_SHARED_MUT",
+                        &f.name,
+                        *span,
+                        format!(
+                            "par_for cannot run a closure that changes outer variable '{changed}' across parallel threads"
+                        ),
+                        vec!["send the values over a `Channel`, or use a `for` loop".into()],
+                    );
+                }
+                for resized in self.resized_by_turns(body, env) {
+                    self.error(
+                        "DATA_RACE_SHARED_MUT",
+                        &f.name,
+                        *span,
+                        format!(
+                            "par_for cannot make outer variable '{resized}' longer or shorter across parallel threads"
+                        ),
+                        vec!["send the values over a `Channel`, or use a `for` loop".into()],
+                    );
+                }
 
+                let before = self.moves.clone();
                 let mut body_env = env.clone();
                 let vi = self.new_var(var_ty, false, false, true);
                 self.bind(&mut body_env, var, vi, f, *span);
                 self.check_block(body, f, active_tier, &mut body_env, None);
+                let after = std::mem::replace(&mut self.moves, before);
+                for (name, info) in env.iter() {
+                    let is_new = |moves: &Moves| moves.moved.contains_key(&info.binding_id);
+                    if is_new(&after) && !is_new(&self.moves) && self.is_container_ty(&info.ty) {
+                        self.error(
+                            "AFFINE_USE_AFTER_MOVE",
+                            &f.name,
+                            *span,
+                            format!("par_for cannot move outer variable '{name}' in every turn"),
+                            vec!["make the value in the body".into()],
+                        );
+                    }
+                }
             }
             Stmt::Parallel { body, span } => {
                 // Static Zero-Data-Race Disjointness Proof across all concurrent branches!
@@ -630,6 +679,7 @@ impl Checker<'_> {
                     let mut writes = BTreeSet::new();
                     let mut reads = BTreeSet::new();
                     self.collect_stmt_rw(s, &mut writes, &mut reads);
+                    self.collect_closure_rw(s, env, &mut writes, &mut reads);
                     branch_rw.push((writes, reads));
                 }
                 for i in 0..branch_rw.len() {
@@ -702,6 +752,7 @@ impl Checker<'_> {
                         vec![],
                     );
                 }
+                self.loop_exits.breaks.push(self.moves.clone());
             }
             Stmt::Continue(span) => {
                 if self.loop_depth == 0 {
@@ -713,6 +764,7 @@ impl Checker<'_> {
                         vec![],
                     );
                 }
+                self.loop_exits.continues.push(self.moves.clone());
             }
             Stmt::ExprStmt { expr, .. } => {
                 if let Expr::Match {
