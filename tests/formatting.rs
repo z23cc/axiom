@@ -1,6 +1,7 @@
 //! The formatter, the printer of programs and the tools that edit source text, over the programs in
 //! the repository.
 
+use axiom::ast::{Item, Module};
 use axiom::autofix::auto_fix_source;
 use axiom::check::check_module;
 use axiom::fmt::{comments, format_module, format_source, same_program};
@@ -8,6 +9,7 @@ use axiom::infer_specs::infer_specs_source;
 use axiom::lexer::{tokenize, TokenKind};
 use axiom::parser::parse_module;
 use axiom::runtime::Interpreter;
+use axiom::workspace::load_workspace;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -203,6 +205,7 @@ trait Show { fn a(take self) -> u64  fn b(self: Self); }
 enum Shape { Empty, Dot { priv x: u64, y: Key<T> } A }
 durable table T { priv id: Key<T>, name: Secret<Bob, Tainted<str>> } struct P<T> { priv a: (T), b: Vec<fn() -> u64> }
 extern fn puts(s: str) uses { } extern fn quiet(); extern fn io() -> u64 uses { Io, Net };
+extern fn lib__labs(x: i64) -> i64 uses { } = labs; extern fn same() = same extern fn other()=quiet
 type Small = u64 where self < 10 type Alias = fn(u64) -> u64;
 effect E { fn op(a: u64) -> u64 fn stop(); }
 test "the \"low\" \\ case" { } test ident { ?; }
@@ -212,6 +215,420 @@ priv fn last() { } /* the end */ // of it"##;
 fn every_form_of_the_language_survives_formatting_and_printing() {
     let faults = check("hard", HARD);
     assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+}
+
+/// The forms of each part of a random program, first the short ones. `$t` stands for one of the forms
+/// of `t`, `$q` for an expression in a format string, and `#` for the number of this place.
+const GRAMMAR: &[(char, &[&str], &[&str])] = &[
+    (
+        'i',
+        &[
+            "struct S# { }",
+            "extern fn f#();",
+            "extern fn f#() = puts;",
+            "type A# = $t;",
+            "impl $y { }",
+        ],
+        &[
+            "pub struct S#<A, B> { priv a: $t, b: $t }",
+            "@server durable table T# { a: $t, priv b: $t }",
+            "enum E# { A, B { a: $t, priv b: $t }, C { a: $t } }",
+            "typestate D#<A> { A { a: $t } }",
+            "effect E# { fn a(x: $t) -> $t; fn b(); }",
+            "trait R# { fn a(self) -> $t; fn b(mut self, x: $t); }",
+            "impl<A> $y for $y { fn a(self, x: $t) -> $t uses { E } $b priv fn b(take self: $t) $b }",
+            "priv type A# = $t where $e;",
+            "extern fn f#(a: $t, b: $t) -> $t uses { Ffi, lib::E };",
+            "pub extern fn f#(a: $t) -> $t uses { } = c_f#;",
+            "test \"a \\\"#\\\"\" $b",
+            "fn f#(a: $t, mut b: $t, take c: $t) -> $t $b",
+            "pub @memo @fast_math @gpu fn f#(a: $t) $b",
+            "reactive fn f#() -> $t $b",
+            "priv fn f#<A, B: Show + lib::Ord>(a: A) -> $t uses { E, lib::E } fails { Bad } requires { $e, $e } requires { $e } ensures |r| { $e } decreases { $e } $b",
+            "fn f#() ensures { $e } decreases $c ensures { $e, $e } $b",
+        ],
+    ),
+    (
+        't',
+        &[
+            "u64", "i64", "f64", "bool", "str", "unit", "()", "T", "lib::T", "Vec", "Key<T>",
+        ],
+        &[
+            "Vec<$t>",
+            "Map<$t, $t>",
+            "Option<$t>",
+            "Pair<$t, $t>",
+            "lib::Box<$t>",
+            "Secret<Bob, $t>",
+            "Tainted<$t>",
+            "fn() -> $t",
+            "fn($t)",
+            "fn($t, $t) -> $t",
+            "($t, $t)",
+            "($t, $t, $t)",
+            "($t)",
+            "$t | $t",
+        ],
+    ),
+    // A type that does not go on after a `|`.
+    (
+        'y',
+        &["T", "u64"],
+        &["Box<$t>", "Vec<$t>", "fn($t) -> $t", "($t | $t)", "($t, $t)"],
+    ),
+    (
+        'e',
+        &[
+            "1", "0xF_F", "2.50", "true", "\"a {b}\"", "\"\\\"q\\\" \\\\ \\n\\té\"", "()", "x", "T",
+            "T.A", "i64.MIN", "u64.MAX", "?", "?h", "lib::x", "[]", "T { }", "Map { }", "x.0",
+        ],
+        &[
+            "$e $o $e",
+            "$e $o $e",
+            "$l",
+            "$l",
+            "$l $o $l",
+            "-$e",
+            "!$e",
+            "- -$e",
+            "!-$e",
+            "-(-$r).f",
+            "$r",
+            "|| $e",
+            "|x, y| $e",
+            "(0..$e)",
+            "Map { $e: $e, $e: $e }",
+            "Vec<$t>.new($a)",
+            "T.b($a)",
+            "match $c { $k }",
+            "if $c $b else $b",
+            "if $c $b else if $c $b else $b",
+            "handle $e with lib::E { a => $e, b(x, y) => $e }",
+            "@server $b",
+            "audit declassify($e)",
+            "sanitize($e)",
+            "old($e)",
+            "comptime($e)",
+            "($e, $e, $e)",
+        ],
+    ),
+    // A chain of operators, of one level and of two levels.
+    (
+        'l',
+        &["x + 1 -% x - x +% 2", "x * x / x % x *% x"],
+        &[
+            "$r + $r - $e -% $r +% $r",
+            "$r * $r / ($l) % $r *% $r",
+            "$r == $r < ($l) >= $r != $r",
+            "$r << $r >> $r << $r",
+            "$r - $r * $r / $r + $r % $r - $r",
+            "$r && $r || $r || $r && $r",
+            "$r < $r - $r - $r == $r + $r",
+            "- -$r - -$r - !-$r",
+            "$r - ($l) - ($r - $r)",
+            "$r - (|x| $r) - $r && (|| $r) && $r",
+        ],
+    ),
+    // An expression in front of a `.` or a `?`.
+    (
+        'r',
+        &["x", "1", "2.5", "\"s\"", "?h", "T.A"],
+        &[
+            "($e)",
+            "$r.f",
+            "$r.0",
+            "$r.m($a)",
+            "$r?",
+            "x[$e]",
+            "f($a)",
+            "[$e, $e]",
+            "($e, $e)",
+            "T { a: $e, b: $e }",
+            "Box<$t> { a: $e }",
+            "Opt<$t>.A",
+            "Opt<$t>.A { a: $e }",
+            "f\"a{$q}{{b}}\\n{$q}\"",
+            "match $c { $k }",
+            "if $c $b else $b",
+        ],
+    ),
+    // An expression in front of a block, where `T { }` would be a type and the block.
+    (
+        'c',
+        &["x", "T", "T.A", "x.0", "1", "(T { })"],
+        &[
+            "($e)",
+            "($e)",
+            "$c $o $c",
+            "!$c",
+            "|x| $c",
+            "f($a)",
+            "[$e]",
+            "T { a: $e }",
+            "(T { }).f",
+            "Vec<$t>.new()",
+            "@edge $b",
+            "if $c $b else $b",
+            "match $c { $p => $c, _ if $c => $c }",
+        ],
+    ),
+    // An expression at the start of a statement.
+    (
+        'x',
+        &["x", "1", "T.A"],
+        &[
+            "($e)",
+            "-$e",
+            "[$e]",
+            "|x| $e",
+            "x $o $e",
+            "f($a).m($a)",
+            "match $c { $k }",
+            "match $c { $k }.f",
+        ],
+    ),
+    (
+        'o',
+        &[
+            "||", "&&", "|", "^", "&", "==", "!=", "<", "<=", ">", ">=", "<<", ">>", "+", "-",
+            "+%", "-%", "*", "*%", "/", "%",
+        ],
+        &[],
+    ),
+    ('a', &["", "x"], &["$e", "mut x, $e", "take $e, $e, $e"]),
+    ('k', &["_ => $e"], &["$p => $e, $k", "$p if $e => $e, $k"]),
+    (
+        'p',
+        &[
+            "_", "1", "-2", "true", "\"s\"", "None", "v#", "Some(v#)", "Ok(_)", "T.A", "T.A(v#)",
+        ],
+        &[
+            "($p, $p)",
+            "($p, $p, $p)",
+            "1 | -3..=-2 | 5..9",
+            "Some(v#) | T.B(v#)",
+            "T<S>(v#)",
+            "T<$t>",
+            "Opt<$t>.Some(v#)",
+            "lib::Opt<$t, $t>.A",
+            "lib::T<S>(_)",
+        ],
+    ),
+    (
+        'b',
+        &["{ }", "{ x }", "{ x = 1; }"],
+        &[
+            "{ $x }",
+            "{ $s }",
+            "{ $s $s }",
+            "{ $s $s $x }",
+            "{ $s if $c $b else $b }",
+        ],
+    ),
+    // A block without a value.
+    ('n', &["{ }"], &["{ $s f(); }"]),
+    (
+        's',
+        &[
+            "x = 1;", "return;", "break;", "continue;", "fail Bad;",
+        ],
+        &[
+            "let x = $e;",
+            "let mut y: $t = $e;",
+            "let (a, mut b, _): $t = $e;",
+            "let (a, b) = ($e, $e);",
+            "x += $e;",
+            "x.f -= $e;",
+            "t[$e].f *= $e;",
+            "t[$e] /= $e;",
+            "t.0 +%= $e;",
+            "return $e;",
+            "fail Bad($e);",
+            "$x;",
+            "$x;",
+            "if $c $b",
+            "if $c $n else $n",
+            "if $c $b else $b;",
+            "if $c $b else if $c $b;",
+            "while $c $b",
+            "while $c invariant { $e, $e } decreases { $e } $b",
+            "while $c decreases $c invariant { $e } $b",
+            "for i in $c..$c $b",
+            "for v in $c $b",
+            "for (a, b) in $c $b",
+            "for (_, b) in f($a).enumerate() $b",
+            "par_for i in $c..$c $b",
+            "par_for i in $c..$c reduce(+%: x) $b",
+            "parallel $b",
+            "spawn $b",
+            "arena $b",
+        ],
+    ),
+];
+
+/// Writes random programs. The same start gives the same programs.
+struct Writer {
+    state: u64,
+    places: usize,
+}
+
+impl Writer {
+    fn below(&mut self, end: usize) -> usize {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut n = self.state;
+        n = (n ^ (n >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        n = (n ^ (n >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((n ^ (n >> 31)) % end as u64) as usize
+    }
+
+    fn write(&mut self, part: char, depth: usize, out: &mut String) {
+        let (_, short, long) = GRAMMAR.iter().find(|(name, ..)| *name == part).unwrap();
+        let is_short = depth == 0 || long.is_empty() || self.below(4) == 0;
+        let forms = if is_short { short } else { long };
+        let form = forms[self.below(forms.len())];
+        self.places += 1;
+        let place = self.places.to_string();
+        let mut chars = form.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '#' => out.push_str(&place),
+                '$' => match chars.next().unwrap() {
+                    'q' => {
+                        let mut hole = String::new();
+                        self.write('e', depth.saturating_sub(1), &mut hole);
+                        out.push_str(&hole.replace('\\', "\\\\").replace('"', "\\\""));
+                    }
+                    part => self.write(part, depth.saturating_sub(1), out),
+                },
+                ch => out.push(ch),
+            }
+        }
+    }
+}
+
+#[test]
+fn long_chains_closures_in_chains_and_variables_named_par_for_survive_printing() {
+    with_large_stack(|| {
+        let chain = |ops: &str| ops.repeat(480 / ops.matches('x').count());
+        for body in [
+            format!("x{}", chain(" - x")),
+            format!("x{}", chain(" + x -% x")),
+            format!("x{}", chain(" * x + x")),
+            format!("x{}", chain(" && x == x || x")),
+            format!("{}x", "!".repeat(300)),
+            format!("{}x", "- ".repeat(300)),
+            format!("{}x", "!-".repeat(150)),
+            "let mut par_for = 2; par_for = 3; par_for += 1; par_for; par_for.f; par_for - 1"
+                .into(),
+            "par_for par_for in par_for..(par_for) { par_for(par_for); }".into(),
+            "x - (|y| y) - x && (|| x) && (|| x)".into(),
+            "for par_for in 0..3 { par_for[0] = par_for; } (par_for)".into(),
+        ] {
+            let faults = check(&body, &format!("module m\nfn f() {{ {body} }}"));
+            assert!(faults.is_empty(), "{}", faults.join("\n\n"));
+        }
+    });
+}
+
+#[test]
+fn random_programs_survive_formatting_and_printing() {
+    with_large_stack(|| {
+        let mut writer = Writer {
+            state: 1,
+            places: 0,
+        };
+        let mut faults = Vec::new();
+        for nth in 0..3000 {
+            let mut src = "module m\n".to_owned();
+            writer.write('i', nth % 6, &mut src);
+            if let Err(e) = parse_module(&src) {
+                panic!("{e:?}\n{src}");
+            }
+            faults.extend(
+                check(&src, &src)
+                    .into_iter()
+                    .map(|fault| (src.len(), fault)),
+            );
+        }
+        faults.sort();
+        let shortest: Vec<_> = faults.iter().take(3).map(|(_, fault)| &fault[..]).collect();
+        assert!(
+            faults.is_empty(),
+            "{} faults\n{}",
+            faults.len(),
+            shortest.join("\n\n")
+        );
+    });
+}
+
+/// The items of `module` without what they know of the modules that they come from.
+fn items_alone(module: &Module) -> Module {
+    let mut alone = parse_module("module m").unwrap();
+    alone.items = module.items.clone();
+    for item in &mut alone.items {
+        match item {
+            Item::Struct(s) => s.origin_module = None,
+            Item::Test(t) => t.origin_module = None,
+            Item::Table(t) => t.declared = t.name.clone(),
+            Item::Impl(im) => im.methods.iter_mut().for_each(|f| f.origin_module = None),
+            Item::Fn(f) => (f.origin_module, f.is_priv) = (None, false),
+            Item::ExternFn(f) => {
+                (f.origin_module, f.is_priv) = (None, false);
+                (f.trusted_stdlib, f.c_signature) = (false, None);
+            }
+            Item::Typestate(_) | Item::Effect(_) | Item::TypeAlias(_) | Item::Trait(_) => {}
+        }
+    }
+    alone
+}
+
+#[test]
+fn a_program_of_several_modules_survives_printing() {
+    with_large_stack(|| {
+        let root = std::env::temp_dir().join(format!("axiom-joined-{}", std::process::id()));
+        let lib = "module lib
+            pub extern fn labs(x: i64) -> i64 uses { Ffi };
+            pub extern fn size(x: i64) -> i64 = llabs;
+            pub struct P<T> { v: T, f: fn(fn(P<T>) -> u64, u64) -> (u64, T) }
+            pub struct G { n: u64 }
+            pub enum S { A, B { p: P<S> } }
+            pub table T { k: Key<T>, s: Secret<Bob, Vec<P<S>>> }
+            pub fn p() -> P<S> { P<S> { v: S.A, f: |g, x| (x, S.A) } }
+            pub fn f(s: S) -> u64 { match s { S.A => 1, S.B(b) => 2 } }
+            impl P<u64> { fn g(self) -> u64 { self.v } }
+            test \"a\" { let (a, b) = (1, 2); assert(f(S.A) == a); }";
+        let main = "module main
+            import lib;
+            struct S { p: lib::P<u64> }
+            fn q(p: S) -> lib::G { let g = lib::G { n: 1 }; g }
+            fn labs(x: lib::S) -> u64 uses { lib::T } { let s = lib::S.B { p: lib::p() }; lib::T.len() }
+            fn main() -> i64 uses { Ffi } { sanitize(lib::labs(-3)) }
+            test \"a\" { let (a, b) = (1, 2); }";
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("lib.ax"), lib).unwrap();
+        std::fs::write(root.join("main.ax"), main).unwrap();
+        let mut paths = vec![root.join("main.ax")];
+        for dir in ["examples", "bootstrap", "src", "tests", "bench"] {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+            files(&dir, "ax", &mut paths);
+        }
+        let mut joined = 0;
+        let mut faults = Vec::new();
+        for path in paths {
+            let Ok(program) = load_workspace(&path) else {
+                continue;
+            };
+            joined += usize::from(program.files.len() > 1);
+            let printed = format_module(&program.merged);
+            match parse_module(&printed) {
+                Ok(again) if same_program(&items_alone(&program.merged), &items_alone(&again)) => {}
+                found => faults.push(format!("{}: {:?}\n{printed}", path.display(), found.err())),
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(joined > 10, "{joined}");
+        assert!(faults.is_empty(), "{} faults\n{}", faults.len(), faults[0]);
+    });
 }
 
 #[test]
@@ -239,6 +656,7 @@ fn a_lost_marker_or_comment_is_a_difference() {
             "impl A { fn f(self) { } }",
         ),
         ("extern fn f() uses { };", "extern fn f();"),
+        ("extern fn f() = g;", "extern fn f();"),
         (r#"fn f() { f"{{n}}"; }"#, r#"fn f() { f"{n}"; }"#),
         ("fn f(mut v: u64) { }", "fn f(v: u64) { }"),
         ("fn f() { g(mut v); }", "fn f() { g(v); }"),
