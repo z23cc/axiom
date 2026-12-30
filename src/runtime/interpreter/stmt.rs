@@ -72,6 +72,23 @@ impl<'a> Interpreter<'a> {
         value
     }
 
+    pub(super) fn call_closure(
+        &mut self,
+        closure: &Closure,
+        mut args: Vec<Value>,
+    ) -> Result<Value, RuntimeFault> {
+        let Some((params, ret)) = &closure.ty else {
+            let args = closure.params.iter().cloned().zip(args);
+            return self.eval_in(&closure.body, closure.captured.clone(), args);
+        };
+        for (arg, ty) in args.iter_mut().zip(params) {
+            *arg = self.conform(std::mem::replace(arg, Value::Unit), ty);
+        }
+        let args = closure.params.iter().cloned().zip(args);
+        let value = self.eval_in(&closure.body, closure.captured.clone(), args)?;
+        Ok(self.conform(value, ret))
+    }
+
     /// The value of a clause of a contract. No native program runs it, so it changes neither the
     /// variables nor what the program can count.
     pub(super) fn eval_contract(

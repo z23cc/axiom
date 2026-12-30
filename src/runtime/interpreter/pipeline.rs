@@ -6,7 +6,7 @@ use super::*;
 /// What a stage calls for each item.
 enum Callable {
     Fn(String),
-    Closure(Vec<String>, Box<Expr>, Scope),
+    Closure(Arc<Closure>),
 }
 
 /// A value that a stage gives to the next one. `lower_tries_and_ranges` makes a loop of every
@@ -113,18 +113,9 @@ impl Interpreter<'_> {
         arg: Option<&CallArg>,
         env: &mut BTreeMap<String, Value>,
     ) -> Result<Callable, RuntimeFault> {
-        let arg = arg.map(|arg| &arg.expr);
-        if let Some(Expr::Closure { params, body, .. }) = arg {
-            let captured = self.scope(env);
-            return Ok(Callable::Closure(params.clone(), body.clone(), captured));
-        }
-        let value = arg.map(|arg| self.eval_expr(arg, env)).transpose()?;
+        let value = arg.map(|arg| self.eval_expr(&arg.expr, env)).transpose()?;
         match value {
-            Some(Value::ClosureVal(params, body, captured)) => Ok(Callable::Closure(
-                params,
-                body,
-                Arc::unwrap_or_clone(captured),
-            )),
+            Some(Value::ClosureVal(closure)) => Ok(Callable::Closure(closure)),
             Some(Value::FnRef(name)) => Ok(Callable::Fn(name)),
             _ => Err(RuntimeFault::RuntimeError(
                 "a stage of a pipeline expects a function".into(),
@@ -139,9 +130,7 @@ impl Interpreter<'_> {
     ) -> Result<Value, RuntimeFault> {
         match call {
             Callable::Fn(name) => self.call_fn(name, &mut args),
-            Callable::Closure(params, body, captured) => {
-                self.eval_in(body, captured.clone(), params.iter().cloned().zip(args))
-            }
+            Callable::Closure(closure) => self.call_closure(closure, args.into()),
         }
     }
 }

@@ -167,8 +167,13 @@ impl<'a> Interpreter<'a> {
                 Err(live::unsupported("closures or string interpolation"))
             }
             Expr::Closure { params, body, .. } => {
-                let captured = Arc::new(self.scope(env));
-                Ok(Value::ClosureVal(params.clone(), body.clone(), captured))
+                let closure = Closure {
+                    params: params.clone(),
+                    body: body.clone(),
+                    captured: self.scope(env),
+                    ty: None,
+                };
+                Ok(Value::ClosureVal(Arc::new(closure)))
             }
             Expr::Comptime { expr: inner, .. } => self.eval_own_body(inner, env),
             Expr::Try { expr: inner, .. } => self.eval_try(inner, env),
@@ -532,15 +537,13 @@ impl<'a> Interpreter<'a> {
         let target = match env.get(callee) {
             Some(Value::FnRef(target)) if self.probe.is_none() => Some(target.clone()),
             Some(Value::FnRef(_)) => return Err(live::unsupported("indirect calls")),
-            Some(Value::ClosureVal(cparams, cbody, captured)) => {
-                let (cparams, cbody) = (cparams.clone(), cbody.clone());
-                let captured = captured.clone();
+            Some(Value::ClosureVal(closure)) => {
+                let closure = closure.clone();
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
                     eval_args.push(self.eval_expr(&a.expr, env)?);
                 }
-                let captured = Arc::unwrap_or_clone(captured);
-                return self.eval_in(&cbody, captured, cparams.into_iter().zip(eval_args));
+                return self.call_closure(&closure, eval_args);
             }
             _ => None,
         };

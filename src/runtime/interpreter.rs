@@ -51,8 +51,17 @@ pub enum Value {
     Ptr(Arc<ForeignPtr>),
     Struct(String, BTreeMap<String, Value>),
     Variant(String, String, BTreeMap<String, Value>),
-    /// The variables are shared: each closure keeps the closures that were made before it.
-    ClosureVal(Vec<String>, Box<Expr>, Arc<Scope>),
+    /// It is shared: each closure keeps the closures that were made before it.
+    ClosureVal(Arc<Closure>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Closure {
+    params: Vec<String>,
+    body: Box<Expr>,
+    captured: Scope,
+    /// The types of the parameters and of the result, from the place that holds the closure.
+    ty: Option<(Vec<TypeExpr>, TypeExpr)>,
 }
 
 impl Value {
@@ -86,7 +95,7 @@ impl Value {
                     .collect();
                 format!("{}.{} {{ {} }}", ts, v, parts.join(", "))
             }
-            Value::ClosureVal(ps, _, _) => format!("|{}| <closure>", ps.join(", ")),
+            Value::ClosureVal(f) => format!("|{}| <closure>", f.params.join(", ")),
         }
     }
 
