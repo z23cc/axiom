@@ -19,8 +19,8 @@ mod dead_columns;
 mod layout;
 mod lower;
 mod replaced;
-mod walk;
 
+use crate::opt::walk;
 use layout::*;
 pub(crate) use layout::{name_in_columns, vector_of_column};
 use lower::*;

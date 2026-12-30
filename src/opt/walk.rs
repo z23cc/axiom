@@ -1,14 +1,35 @@
 //! The parts of a statement and of an expression. Both lists are complete, so that a new kind of
-//! syntax cannot hide a use of a column.
+//! syntax cannot hide from a pass that uses them.
 
-use super::*;
+use crate::ast::*;
 
-pub(super) enum Part<'a> {
+pub(crate) enum Part<'a> {
     Expr(&'a mut Expr),
     Block(&'a mut Block),
 }
 
-pub(super) fn stmt_parts(stmt: &mut Stmt, visit: &mut dyn FnMut(Part<'_>)) {
+/// Calls `visit` for each expression in `body`, from the outside in. It goes on into the parts of
+/// those for which `visit` returns true.
+pub(crate) fn each_expr(body: &mut Block, visit: &mut dyn FnMut(&mut Expr) -> bool) {
+    fn part(of: Part<'_>, visit: &mut dyn FnMut(&mut Expr) -> bool) {
+        match of {
+            Part::Expr(e) => {
+                if visit(e) {
+                    expr_parts(e, &mut |inner| part(inner, visit));
+                }
+            }
+            Part::Block(b) => each_expr(b, visit),
+        }
+    }
+    for stmt in &mut body.stmts {
+        stmt_parts(stmt, &mut |inner| part(inner, visit));
+    }
+    if let Some(tail) = &mut body.tail {
+        part(Part::Expr(tail), visit);
+    }
+}
+
+pub(crate) fn stmt_parts(stmt: &mut Stmt, visit: &mut dyn FnMut(Part<'_>)) {
     match stmt {
         Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => visit(Part::Expr(value)),
         Stmt::Assign { target, value, .. } => {
@@ -71,7 +92,7 @@ pub(super) fn stmt_parts(stmt: &mut Stmt, visit: &mut dyn FnMut(Part<'_>)) {
     }
 }
 
-pub(super) fn expr_parts(expr: &mut Expr, visit: &mut dyn FnMut(Part<'_>)) {
+pub(crate) fn expr_parts(expr: &mut Expr, visit: &mut dyn FnMut(Part<'_>)) {
     match expr {
         Expr::IntLit(..)
         | Expr::FloatLit(..)

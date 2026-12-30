@@ -16,6 +16,7 @@ pub mod soa_vec;
 pub mod ssa;
 pub(crate) mod struct_eq;
 pub(crate) mod unique_names;
+pub(crate) mod walk;
 
 /// Number of iterations of an unsigned, exclusive-end fill. Reject a
 /// stride whose final increment would overflow, even after the last push.
