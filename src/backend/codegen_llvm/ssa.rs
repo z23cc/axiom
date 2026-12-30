@@ -1687,8 +1687,8 @@ impl LlvmCodegen<'_> {
             .get(gpu_fn)
             .copied()
             .ok_or_else(|| format!("codegen: unknown @gpu fn '{gpu_fn}'"))?;
-        let compiled = compile_gpu_fn(f, columns.len())?;
-        let kernel = format!("@__{}", compiled.kernel_name);
+        let prefix = crate::backend::codegen_metal::kernel_prefix(columns.len());
+        let kernel = format!("@__{prefix}{}", f.name);
         // The CPU row function also depends on whether each column holds u64 or i64.
         let mut fallback = "@__axiom_cpu_row".to_string();
         let mut column_tys = Vec::new();
@@ -1714,6 +1714,7 @@ impl LlvmCodegen<'_> {
             _ => "0".into(),
         };
         if self.gpu_symbols.insert(kernel.clone()) {
+            let compiled = compile_gpu_fn(f, columns.len())?;
             let name = self.intern_str(&compiled.kernel_name);
             let short = u64::from(compiled.short) << 1;
             let (source, reason, flags) = match &compiled.body {

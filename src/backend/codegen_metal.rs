@@ -32,6 +32,14 @@ pub struct CompiledGpuKernel {
     pub short: bool,
 }
 
+pub(crate) fn kernel_prefix(columns: usize) -> &'static str {
+    if columns == 1 {
+        "axiom_kernel_"
+    } else {
+        "axiom_kernel2_"
+    }
+}
+
 /// Compile a `@gpu fn` mapping `columns` table columns (1 or 2) and an optional
 /// scalar argument onto the first of those columns.
 pub fn compile_gpu_fn(f: &FnDef, columns: usize) -> Result<CompiledGpuKernel, String> {
@@ -48,11 +56,7 @@ pub fn compile_gpu_fn(f: &FnDef, columns: usize) -> Result<CompiledGpuKernel, St
             )
         });
     }
-    let kernel_name = if columns == 1 {
-        format!("axiom_kernel_{}", f.name)
-    } else {
-        format!("axiom_kernel2_{}", f.name)
-    };
+    let kernel_name = format!("{}{}", kernel_prefix(columns), f.name);
     let mut emitter = Emitter::default();
     let body = match emitter.function(f) {
         Ok(()) => {
