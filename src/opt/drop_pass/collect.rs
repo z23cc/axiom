@@ -666,7 +666,8 @@ pub(super) fn collect_moved_in_expr(
             let takes = ip.method_take_params(receiver, method, var_types);
             for (idx, a) in args.iter().enumerate() {
                 let is_take = a.mode == ParamMode::Take
-                    || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false));
+                    || takes.is_some_and(|tv| tv.get(idx).copied().unwrap_or(false))
+                    || is_container_store_arg(var_types.get(receiver), method, idx, ip);
                 if is_take {
                     if let Expr::Var(v, _) = peel_transparent(&a.expr) {
                         moved.insert(v.clone());
@@ -675,10 +676,17 @@ pub(super) fn collect_moved_in_expr(
                 collect_moved_in_expr(&a.expr, ip, var_types, moved);
             }
         }
-        Expr::MethodCallExpr { receiver, args, .. } => {
+        Expr::MethodCallExpr {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
             collect_moved_in_expr(receiver, ip, var_types, moved);
-            for a in args {
-                if a.mode == ParamMode::Take {
+            let of = infer_expr_type(receiver, None, var_types, &BTreeSet::new(), ip);
+            for (idx, a) in args.iter().enumerate() {
+                if a.mode == ParamMode::Take || is_container_store_arg(of.as_ref(), method, idx, ip)
+                {
                     if let Expr::Var(v, _) = peel_transparent(&a.expr) {
                         moved.insert(v.clone());
                     }
