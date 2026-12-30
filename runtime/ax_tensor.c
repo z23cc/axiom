@@ -6,8 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-_Noreturn void axiom_fault(int fault);
-
 // Proving the full extent at construction bounds every in-range row-major index.
 static int ax_tensor_bytes(uint64_t rows, uint64_t cols, size_t elem, size_t* bytes) {
     size_t count;
@@ -42,8 +40,11 @@ static void* ax_tensor_buffer(size_t bytes, int arena, int zero) {
 
 typedef struct {
     AxTensor base;
+    uint32_t jit_slot;
     uint8_t q4_dirty;
 } AxTensorBox;
+
+void axiom_tensor_drop(void* tp);
 
 static AxTensor* ax_tensor_alloc_impl(uint64_t rows, uint64_t cols, int zero_init) {
     size_t bytes = ax_float_bytes(rows, cols);
@@ -60,7 +61,7 @@ static AxTensor* ax_tensor_alloc_impl(uint64_t rows, uint64_t cols, int zero_ini
     t->rows = rows;
     t->cols = cols;
     t->is_arena = arena;
-    if (!arena) ax_mem_track_alloc();
+    if (!arena) ax_handle_open(t, &box->jit_slot, axiom_tensor_drop);
     return t;
 }
 
@@ -79,10 +80,11 @@ static void ax_tensor_mark_q4_dirty(AxTensor* t) {
 void axiom_tensor_drop(void* tp) {
     AxTensor* t = (AxTensor*)tp;
     if (!t || t->is_arena) return;
+    AxTensorBox* box = (AxTensorBox*)t;
     free(t->data);
     free(t->q4_data);
-    free((AxTensorBox*)t);
-    ax_mem_track_free();
+    ax_handle_close(box, &box->jit_slot);
+    free(box);
 }
 
 static AxTensor* ax_tensor_alloc(uint64_t rows, uint64_t cols) {
@@ -506,7 +508,10 @@ typedef struct {
     uint64_t max_seq;
     uint64_t head_dim;
     uint64_t len;
+    uint32_t jit_slot;
 } AxKvCache;
+
+void axiom_kv_drop(void* kvp);
 
 void* axiom_kv_new(uint64_t max_seq, uint64_t head_dim) {
     if (!max_seq) max_seq = 1;
@@ -524,7 +529,7 @@ void* axiom_kv_new(uint64_t max_seq, uint64_t head_dim) {
         free(kv);
         axiom_fault(1);
     }
-    ax_mem_track_alloc();
+    ax_handle_open(kv, &kv->jit_slot, axiom_kv_drop);
     return kv;
 }
 
@@ -533,8 +538,8 @@ void axiom_kv_drop(void* kvp) {
     if (!kv) return;
     free(kv->k_data);
     free(kv->v_data);
+    ax_handle_close(kv, &kv->jit_slot);
     free(kv);
-    ax_mem_track_free();
 }
 
 void axiom_kv_append(void* kvp, void* kp, void* vp) {
@@ -637,7 +642,10 @@ typedef struct {
     AxGgufMeta* meta;
     size_t* meta_index;
     size_t count, capacity, meta_count, meta_capacity, meta_buckets;
+    uint32_t jit_slot;
 } AxGguf;
+
+void axiom_gguf_drop(void* gp);
 
 static uint64_t ax_gguf_hash(const char* s) {
     uint64_t h = 14695981039346656037ULL;
@@ -700,8 +708,13 @@ static AxGgufEntry* ax_gguf_entry(AxGguf* g, const char* name) {
 void* axiom_gguf_new(void) {
     AxGguf* g = calloc(1, sizeof(*g));
     if (!g) axiom_fault(1);
-    ax_mem_track_alloc();
+    ax_handle_open(g, &g->jit_slot, axiom_gguf_drop);
     return g;
+}
+
+static AxTensor* ax_gguf_own(AxGgufEntry* e, AxTensor* t) {
+    ax_handle_give(t, &((AxTensorBox*)t)->jit_slot);
+    return e->tensor = t;
 }
 
 void axiom_gguf_drop(void* gp) {
@@ -715,8 +728,8 @@ void axiom_gguf_drop(void* gp) {
     free(g->entries);
     free(g->meta);
     free(g->meta_index);
+    ax_handle_close(g, &g->jit_slot);
     free(g);
-    ax_mem_track_free();
 }
 
 static AxGgufMeta* ax_gguf_meta(AxGguf* g, const char* key) {
@@ -763,7 +776,7 @@ static void ax_gguf_add(AxGguf* g, const char* name, AxTensor* t, int q4) {
     if (!g || !name || !t) return;
     AxGgufEntry* e = ax_gguf_entry(g, name);
     void* arena = ax_arena_leave();
-    e->tensor = q4 && !ax_tensor_has_q4(t) ? axiom_tensor_quantize_q4(t) : ax_tensor_clone(t);
+    ax_gguf_own(e, q4 && !ax_tensor_has_q4(t) ? axiom_tensor_quantize_q4(t) : ax_tensor_clone(t));
     ax_arena_return(arena);
     e->q4 = q4 && ax_tensor_has_q4(e->tensor);
 }
@@ -1002,7 +1015,7 @@ static int ax_read_entries(AxGgufReader* r, AxGguf* g, AxGgufSpan* spans,
         AxGgufSpan* s = &spans[i];
         AxGgufEntry* e = &g->entries[s->index];
         if (!ax_skip(r, s->offset - r->pos)) return 0;
-        AxTensor* t = e->tensor = ax_tensor_alloc_impl(s->rows, s->cols, 0);
+        AxTensor* t = ax_gguf_own(e, ax_tensor_alloc_impl(s->rows, s->cols, 0));
         if (e->q4) {
             ax_alloc_q4(t);
             if (!ax_read(r, t->q4_data, s->bytes)) return 0;
@@ -1059,6 +1072,7 @@ void* axiom_tensor_load_gguf(const char* path) {
         } else {
             t = g->entries[0].tensor;
             g->entries[0].tensor = NULL;
+            ax_handle_keep(t, &((AxTensorBox*)t)->jit_slot, axiom_tensor_drop);
         }
     }
     axiom_gguf_drop(g);

@@ -50,9 +50,11 @@ static inline float ax_f16_to_f32(uint16_t h) {
 }
 #endif
 
+// What the threads that work for one program share.
 typedef struct {
     int64_t live;
     uint64_t freed;
+    uint64_t arena_freed;  // Bytes.
     int64_t active_spawns;
     int32_t join_waiters;
     pthread_mutex_t spawn_mu;
@@ -72,6 +74,16 @@ void ax_str_len_forget(const void* from, size_t bytes);
 AxMemScope* ax_cur_mem_scope(void);
 void ax_mem_track_alloc(void);
 void ax_mem_track_free(void);
+// Counts a new object of the program on the heap, and keeps it. The object holds `slot`, 0 at first.
+void ax_handle_open(void* handle, uint32_t* slot, void (*drop)(void*));
+// The other end of it: `drop` calls this before it frees the object.
+void ax_handle_close(void* handle, uint32_t* slot);
+// A JIT invocation that ends early releases what it keeps with `drop`. An object that gets into
+// another one is given to that one, whose own `drop` releases it.
+void ax_handle_keep(void* handle, uint32_t* slot, void (*drop)(void*));
+void ax_handle_give(void* handle, uint32_t* slot);
+// Stops the program. The numbers are those of `Fault` in src/backend/integer.rs and of ax_table.c.
+_Noreturn void axiom_fault(int fault);
 
 typedef void (*axiom_par_chunk_fn)(uint64_t lo, uint64_t hi, void* ctx);
 typedef void (*axiom_par_task_fn)(void* ctx);

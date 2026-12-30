@@ -208,6 +208,7 @@ fn main() -> u64 { choose(18446744073709551615, 0) }
 fn cached_jit_arithmetic_fault_returns_to_the_same_host() {
     use axiom::codegen_arm64::JitValue;
     use axiom::codegen_x86_64::jit_run_native_entry;
+    use axiom::jit_rt::JitError;
     let module = axiom::parser::parse_module(
         r#"module recover
         fn bad(x: u64) -> u64 { x + 1 }
@@ -218,7 +219,7 @@ fn cached_jit_arithmetic_fault_returns_to_the_same_host() {
     .unwrap();
     for _ in 0..2 {
         let err = jit_run_native_entry(&module, "main").expect_err("checked overflow");
-        assert!(err.contains("overflow"), "{err}");
+        assert_eq!(err, JitError::Fault("arithmetic overflow".into()));
         assert_eq!(
             jit_run_native_entry(&module, "good").unwrap().value,
             JitValue::U64(42)

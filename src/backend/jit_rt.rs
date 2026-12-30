@@ -7,11 +7,57 @@
 
 use std::ffi::{c_char, c_void, CStr};
 
-/// The same constant as in runtime/axiom_core.c.
+/// The same constants as in runtime/axiom_core.c.
 const AX_FAULT_TEXT: usize = 128;
+const AX_RUN_EXIT: i32 = -1;
+
+/// Why native code gave no value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JitError {
+    /// Nothing ran: the backend does not support the module, or the system gave no memory for it.
+    Unsupported(String),
+    /// The program stopped with this fault.
+    Fault(String),
+    /// The program ended itself with this status.
+    Exit(i32),
+}
+
+impl std::fmt::Display for JitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(text) | Self::Fault(text) => f.write_str(text),
+            Self::Exit(status) => write!(f, "the program ended itself with status {status}"),
+        }
+    }
+}
+
+impl std::error::Error for JitError {}
+
+impl From<String> for JitError {
+    fn from(reason: String) -> Self {
+        Self::Unsupported(reason)
+    }
+}
+
+impl From<&str> for JitError {
+    fn from(reason: &str) -> Self {
+        Self::Unsupported(reason.into())
+    }
+}
+
+impl From<JitError> for String {
+    fn from(error: JitError) -> Self {
+        error.to_string()
+    }
+}
 
 extern "C" {
-    fn axiom_checked_entry(entry: extern "C" fn() -> u64, out: *mut u64, text: *mut c_char) -> i32;
+    fn axiom_checked_entry(
+        entry: extern "C" fn(*mut c_void) -> u64,
+        ctx: *mut c_void,
+        out: *mut u64,
+        text: *mut c_char,
+    ) -> i32;
     pub(super) fn axiom_fault(fault: i32) -> !;
     pub fn malloc(size: usize) -> *mut c_void;
     pub fn free(ptr: *mut c_void);
@@ -308,18 +354,46 @@ extern "C" {
     pub fn axiom_json_doc_get_bool(doc: *mut c_void, key: *const i8) -> u64;
 }
 
-/// The JIT owns the entry buffer until the guarded call returns.
+/// Runs compiled code that starts at `code` and takes no arguments.
+/// The JIT owns the buffer of the code until this returns.
 /// The C invocation drains child tasks before returning. The caller
 /// can then unmap its code on both the success and error paths.
-pub(crate) fn checked_entry(entry: extern "C" fn() -> u64) -> Result<u64, String> {
+pub(crate) unsafe fn run_code(code: *const c_void) -> Result<u64, JitError> {
+    let entry = std::mem::transmute::<*const c_void, extern "C" fn(*mut c_void) -> u64>(code);
+    checked_entry(entry, std::ptr::null_mut())
+}
+
+fn checked_entry(
+    entry: extern "C" fn(*mut c_void) -> u64,
+    ctx: *mut c_void,
+) -> Result<u64, JitError> {
     let mut value = 0;
     let mut text: [c_char; AX_FAULT_TEXT] = [0; AX_FAULT_TEXT];
-    match unsafe { axiom_checked_entry(entry, &mut value, text.as_mut_ptr()) } {
+    match unsafe { axiom_checked_entry(entry, ctx, &mut value, text.as_mut_ptr()) } {
         0 => Ok(value),
-        _ => Err(unsafe { CStr::from_ptr(text.as_ptr()) }
-            .to_string_lossy()
-            .into_owned()),
+        AX_RUN_EXIT => Err(JitError::Exit(value as i32)),
+        _ => {
+            let text = unsafe { CStr::from_ptr(text.as_ptr()) };
+            Err(JitError::Fault(text.to_string_lossy().into_owned()))
+        }
     }
+}
+
+/// Calls the C runtime for the interpreter. A fault comes back as an error and does not end the
+/// process. It jumps over the frame of `f`, which must not own anything that has to be dropped.
+pub fn checked_call<R: Copy, F: Fn() -> R>(f: F) -> Result<R, JitError> {
+    struct Call<F, R> {
+        f: F,
+        result: Option<R>,
+    }
+    extern "C" fn entry<R, F: Fn() -> R>(call: *mut c_void) -> u64 {
+        let call = unsafe { &mut *call.cast::<Call<F, R>>() };
+        call.result = Some((call.f)());
+        0
+    }
+    let mut call = Call { f, result: None };
+    checked_entry(entry::<R, F>, std::ptr::from_mut(&mut call).cast())?;
+    Ok(call.result.expect("the call returned"))
 }
 
 /// Resolve a native runtime symbol address for zero-LLVM in-process JIT dispatch.

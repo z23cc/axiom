@@ -10,6 +10,7 @@ pub(crate) mod intrinsics;
 
 use self::fn_cache::{CachedX86FnCode, Mode};
 use crate::ast::*;
+use crate::backend::jit_rt::JitError;
 use crate::backend::layout::NativeTypeLayout;
 use crate::backend::table::{codegen_keys, Tables};
 use crate::codegen_arm64::Arm64JitResult;
@@ -1404,12 +1405,12 @@ fn compile_x86_64_jit_entry(
 
 /// Zero-Disk In-Process Linux x86_64 `mmap(RWX)` JIT compilation & execution!
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
+pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, JitError> {
     jit_run_x86_64_entry(Cow::Borrowed(module), "main")
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn jit_run_x86_64_entry(module: Cow<'_, Module>, entry: &str) -> Result<Arm64JitResult, String> {
+fn jit_run_x86_64_entry(module: Cow<'_, Module>, entry: &str) -> Result<Arm64JitResult, JitError> {
     use crate::codegen_arm64::JitValue;
     use std::ffi::c_void;
 
@@ -1457,9 +1458,8 @@ fn jit_run_x86_64_entry(module: Cow<'_, Module>, entry: &str) -> Result<Arm64Jit
             ptr as *mut u8,
             compiled.bytes.len(),
         );
-        let entry: extern "C" fn() -> u64 = std::mem::transmute(ptr);
         let t_exec = Instant::now();
-        raw_ret = crate::backend::jit_rt::checked_entry(entry);
+        raw_ret = crate::backend::jit_rt::run_code(ptr);
         exec_ns = t_exec.elapsed().as_nanos();
         munmap(ptr, map_sz);
     }
@@ -1493,18 +1493,18 @@ fn jit_run_x86_64_entry(module: Cow<'_, Module>, entry: &str) -> Result<Arm64Jit
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, String> {
+pub fn jit_run_x86_64(module: &Module) -> Result<Arm64JitResult, JitError> {
     let _compiled = compile_to_x86_64_jit_bytes(module)?;
     Err("in-process Linux x86_64 mmap JIT requires x86_64-unknown-linux-gnu".into())
 }
 
 /// Platform-dispatching native zero-disk JIT (`MAP_JIT` on Apple Silicon, `mmap(RWX)` on Linux x86_64)!
-pub fn jit_run_native(module: &Module) -> Result<Arm64JitResult, String> {
+pub fn jit_run_native(module: &Module) -> Result<Arm64JitResult, JitError> {
     jit_run_native_entry(module, "main")
 }
 
 /// Bind the JIT stub to a named entry without rewriting calls or cached function bodies.
-pub fn jit_run_native_entry(module: &Module, entry: &str) -> Result<Arm64JitResult, String> {
+pub fn jit_run_native_entry(module: &Module, entry: &str) -> Result<Arm64JitResult, JitError> {
     jit_run_native_input(Cow::Borrowed(module), entry)
 }
 
@@ -1513,7 +1513,7 @@ pub fn jit_run_native_entry(module: &Module, entry: &str) -> Result<Arm64JitResu
 pub(crate) fn jit_run_native_input(
     module: Cow<'_, Module>,
     entry: &str,
-) -> Result<Arm64JitResult, String> {
+) -> Result<Arm64JitResult, JitError> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         crate::codegen_arm64::jit_run_arm64_entry(module, entry)

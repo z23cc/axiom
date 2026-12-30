@@ -21,21 +21,22 @@
 
 // JIT workers share the first fault and live handles. Each callback
 // catches on its own stack, so a fault never jumps through a scheduler frame.
-// A nonlocal exit bypasses generated drops. Keep the live collection
+// A nonlocal exit bypasses generated drops. Keep the live
 // handles for just this JIT invocation, including work executed by its
 // children. The common case uses only the inline entries. Native code
 // has no registry, and arena objects are reclaimed by ax_restore_arenas.
 typedef struct {
     void* handle;
     void (*drop)(void*);
-    uint32_t* index;
+    uint32_t* slot;
 } AxJitHandle;
 
-enum { AX_JIT_INLINE_HANDLES = 8, AX_FAULT_TEXT = 128 };
+enum { AX_JIT_INLINE_HANDLES = 8, AX_FAULT_TEXT = 128, AX_RUN_EXIT = -1 };
 
 typedef struct {
-    _Atomic int code;
-    char text[AX_FAULT_TEXT];
+    _Atomic int code;             // 0, AX_RUN_EXIT, or the exit code that a native program has.
+    char text[AX_FAULT_TEXT];     // Of the fault.
+    uint64_t exit_status;         // Of `Io.exit`.
     pthread_mutex_t lock;
     uint32_t count;
     uint32_t capacity;
@@ -66,7 +67,7 @@ void axiom_tables_drop(struct AxTables*);
 
 // One-based slots are independent of arena ownership. Swap-remove keeps
 // release constant-time regardless of the order in which values die.
-static void ax_jit_track(void* handle, uint32_t* index, void (*drop)(void*)) {
+void ax_handle_keep(void* handle, uint32_t* slot, void (*drop)(void*)) {
     AxJitFault* run = ax_current_fault();
     if (!run) return;
     pthread_mutex_lock(&run->lock);
@@ -83,24 +84,34 @@ static void ax_jit_track(void* handle, uint32_t* index, void (*drop)(void*)) {
         run->handles = next;
         run->capacity = cap;
     }
-    run->handles[run->count++] = (AxJitHandle){handle, drop, index};
-    *index = run->count;
+    run->handles[run->count++] = (AxJitHandle){handle, drop, slot};
+    *slot = run->count;
     pthread_mutex_unlock(&run->lock);
 }
 
-static void ax_jit_untrack(void* handle, uint32_t* index) {
+void ax_handle_give(void* handle, uint32_t* slot) {
     AxJitFault* run = ax_current_fault();
     if (!run) return;
     pthread_mutex_lock(&run->lock);
-    uint32_t i = *index - 1;
+    uint32_t i = *slot - 1;
     if (i < run->count && run->handles[i].handle == handle) {
         run->count--;
         if (i != run->count) {
             run->handles[i] = run->handles[run->count];
-            *run->handles[i].index = i + 1;
+            *run->handles[i].slot = i + 1;
         }
     }
     pthread_mutex_unlock(&run->lock);
+}
+
+void ax_handle_open(void* handle, uint32_t* slot, void (*drop)(void*)) {
+    ax_mem_track_alloc();
+    ax_handle_keep(handle, slot, drop);
+}
+
+void ax_handle_close(void* handle, uint32_t* slot) {
+    ax_mem_track_free();
+    ax_handle_give(handle, slot);
 }
 
 void axiom_vec_drop(void*);
@@ -115,6 +126,19 @@ static inline void ax_jit_propagate_fault(void) {
         siglongjmp(tl_jit_guard->target, 1);
 }
 
+// Ends the JIT invocation that this thread works for. The first reason counts. The entry reads it
+// after it has joined the thread that writes it.
+static _Noreturn void ax_jit_end(int code, const char* text, uint64_t exit_status) {
+    AxJitFault* run = tl_jit_guard->fault;
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&run->code, &expected, code,
+                                                memory_order_release, memory_order_relaxed)) {
+        if (text) memcpy(run->text, text, sizeof(run->text));
+        run->exit_status = exit_status;
+    }
+    siglongjmp(tl_jit_guard->target, 1);
+}
+
 // Every fault of compiled code ends here. A JIT invocation belongs to a tool that goes on, so it
 // returns the text of its first fault. A native program prints the text and exits with `status`.
 static _Noreturn void ax_fault(int status, const char* format, ...) {
@@ -123,15 +147,7 @@ static _Noreturn void ax_fault(int status, const char* format, ...) {
     va_start(args, format);
     vsnprintf(text, sizeof(text), format, args);
     va_end(args);
-    if (tl_jit_guard) {
-        AxJitFault* run = tl_jit_guard->fault;
-        int expected = 0;
-        // The entry reads the text after it has joined the thread that writes it.
-        if (atomic_compare_exchange_strong_explicit(&run->code, &expected, status,
-                                                    memory_order_release, memory_order_relaxed))
-            memcpy(run->text, text, sizeof(text));
-        siglongjmp(tl_jit_guard->target, 1);
-    }
+    if (tl_jit_guard) ax_jit_end(status, text, 0);
     fprintf(stderr, "[Axiom Panic] %s\n", text);
     exit(status);
 }
@@ -141,7 +157,6 @@ static _Noreturn void ax_index_fault(const char* access, uint64_t index, uint64_
              (unsigned long long)index, (unsigned long long)len);
 }
 
-// The numbers are those of `Fault` in src/backend/integer.rs and of ax_table.c.
 _Noreturn void axiom_fault(int fault) {
     switch (fault) {
     case 1: ax_fault(101, "arithmetic overflow");
@@ -185,7 +200,6 @@ typedef struct AxArenaFrame {
 static __thread AxArenaFrame* tl_arena = NULL;
 static __thread AxArenaSlab* tl_arena_slab_cache = NULL;
 static __thread AxArenaFrame* tl_arena_frame_cache = NULL;
-static uint64_t g_arena_freed_bytes = 0;
 
 /* Keep several recent lengths so interleaved scans don't repeatedly measure both strings.
    Whoever releases or rewrites a string forgets it here, or the next string at the address
@@ -331,7 +345,8 @@ void axiom_arena_exit(void) {
         }
         s = nxt;
     }
-    __atomic_fetch_add(&g_arena_freed_bytes, reclaimed, __ATOMIC_RELAXED);
+    AxMemScope* scope = ax_cur_mem_scope();
+    if (scope) __atomic_fetch_add(&scope->arena_freed, reclaimed, __ATOMIC_RELAXED);
     if (tl_arena_frame_cache == NULL) {
         f->head = NULL;
         f->prev = NULL;
@@ -352,7 +367,8 @@ void ax_arena_return(void* arena) {
 }
 
 uint64_t axiom_arena_freed_bytes(void) {
-    return __atomic_load_n(&g_arena_freed_bytes, __ATOMIC_RELAXED);
+    AxMemScope* scope = ax_cur_mem_scope();
+    return scope ? __atomic_load_n(&scope->arena_freed, __ATOMIC_RELAXED) : 0u;
 }
 
 void* axiom_realloc_aligned(void* old_ptr, uint64_t old_bytes, uint64_t new_bytes) {
@@ -557,10 +573,7 @@ void* axiom_strbuf_new(void) {
         return sb;
     }
     AxStrBuf* h = (AxStrBuf*)calloc(1, sizeof(AxStrBuf));
-    if (h) {
-        ax_mem_track_alloc();
-        ax_jit_track(h, &h->jit_slot, axiom_strbuf_drop);
-    }
+    if (h) ax_handle_open(h, &h->jit_slot, axiom_strbuf_drop);
     return h;
 }
 
@@ -681,9 +694,8 @@ void axiom_strbuf_drop(void* sbp) {
     if (!sb || sb->arena) return;
     ax_str_len_forget(sb->data, sb->cap);
     free(sb->data);
-    ax_jit_untrack(sb, &sb->jit_slot);
+    ax_handle_close(sb, &sb->jit_slot);
     free(sb);
-    ax_mem_track_free();
 }
 
 
@@ -750,43 +762,69 @@ static void ax_restore_arenas(AxArenaFrame* saved) {
 
 // The shared atomic lives in the caller of sigsetjmp. It must remain valid
 // throughout the join, including when the entry itself faults first.
-static void ax_run_entry(uint64_t (*entry)(void), uint64_t* out, AxJitFault* fault) {
+static void ax_run_entry(uint64_t (*entry)(void*), void* ctx, uint64_t* out, AxJitFault* fault) {
     AxJitGuard guard;
     AxJitGuard* previous = tl_jit_guard;
     guard.fault = fault;
     tl_jit_guard = &guard;
-    if (sigsetjmp(guard.target, 0) == 0) *out = entry();
+    if (sigsetjmp(guard.target, 0) == 0) *out = entry(ctx);
     tl_jit_guard = previous;
 }
 
-// Returns 0, or another number with the reason in `text`, which has room for AX_FAULT_TEXT bytes.
-int axiom_checked_entry(uint64_t (*entry)(void), uint64_t* out, char* text) {
-    AxJitHandle local[AX_JIT_INLINE_HANDLES];
-    AxJitFault fault = { .code = 0, .lock = PTHREAD_MUTEX_INITIALIZER,
-                         .count = 0, .capacity = AX_JIT_INLINE_HANDLES, .handles = local };
-    AxArenaFrame* arena = tl_arena;
-    ax_run_entry(entry, out, &fault);
-    if (g_ax_mem_scope && __atomic_load_n(&g_ax_mem_scope->active_spawns, __ATOMIC_ACQUIRE) > 0)
-        ax_wait_for_spawns(g_ax_mem_scope, NULL);
+// Releases what the invocation leaves behind, when every task of it has joined. This works for the
+// invocation too: what is dropped here leaves its registry, and after a fault here the rest goes on.
+static void ax_jit_clean_up(AxJitFault* run, AxArenaFrame* arena) {
+    AxJitGuard guard;
+    AxJitGuard* previous = tl_jit_guard;
+    guard.fault = run;
+    tl_jit_guard = &guard;
+    sigsetjmp(guard.target, 0);
     // Only now can no task start a server or wait for the reply of one.
-    ax_jit_stop_servers(&fault);
+    ax_jit_stop_servers(run);
     // A child may already have finished before the join check. Discard
     // cached lengths before JIT handles or code addresses can be reused.
     ax_str_len_forget_all();
     ax_restore_arenas(arena);
-    int code = atomic_load_explicit(&fault.code, memory_order_acquire);
-    // Only the failed invocation owns these handles. None can reach
-    // the caller, and every task that could use one has joined.
-    if (code) {
-        memcpy(text, fault.text, sizeof(fault.text));
-        while (fault.count) {
-            AxJitHandle h = fault.handles[--fault.count];
-            h.drop(h.handle);
-        }
+    // Only the invocation that ended early owns these handles. None can reach the caller.
+    while (run->count && atomic_load_explicit(&run->code, memory_order_acquire)) {
+        AxJitHandle h = run->handles[--run->count];
+        h.drop(h.handle);
     }
-    if (fault.tables) axiom_tables_drop(fault.tables);
-    if (fault.handles != local) free(fault.handles);
-    pthread_mutex_destroy(&fault.lock);
+    tl_jit_guard = previous;
+}
+
+// Runs `entry` for a tool that goes on afterwards, whatever the entry does. Returns
+//   0             and the value in `out`
+//   AX_RUN_EXIT   and the status of `Io.exit` in `out`
+//   another code  and the fault in `text`, which has room for AX_FAULT_TEXT bytes.
+int axiom_checked_entry(uint64_t (*entry)(void*), void* ctx, uint64_t* out, char* text) {
+    AxJitHandle local[AX_JIT_INLINE_HANDLES];
+    AxJitFault run = { .code = 0, .lock = PTHREAD_MUTEX_INITIALIZER,
+                       .count = 0, .capacity = AX_JIT_INLINE_HANDLES, .handles = local };
+    AxArenaFrame* arena = tl_arena;
+    AxMemScope* scope = ax_cur_mem_scope();
+    // A program counts from zero, whatever ran in this process before.
+    AxMemScope outer = {0};
+    if (scope) {
+        outer.live = __atomic_exchange_n(&scope->live, 0, __ATOMIC_RELAXED);
+        outer.freed = __atomic_exchange_n(&scope->freed, 0, __ATOMIC_RELAXED);
+        outer.arena_freed = __atomic_exchange_n(&scope->arena_freed, 0, __ATOMIC_RELAXED);
+    }
+    ax_run_entry(entry, ctx, out, &run);
+    if (scope && __atomic_load_n(&scope->active_spawns, __ATOMIC_ACQUIRE) > 0)
+        ax_wait_for_spawns(scope, NULL);
+    ax_jit_clean_up(&run, arena);
+    int code = atomic_load_explicit(&run.code, memory_order_acquire);
+    if (code == AX_RUN_EXIT) *out = run.exit_status;
+    else if (code) memcpy(text, run.text, sizeof(run.text));
+    if (scope) {
+        __atomic_add_fetch(&scope->live, outer.live, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&scope->freed, outer.freed, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&scope->arena_freed, outer.arena_freed, __ATOMIC_RELAXED);
+    }
+    if (run.tables) axiom_tables_drop(run.tables);
+    if (run.handles != local) free(run.handles);
+    pthread_mutex_destroy(&run.lock);
     return code;
 }
 
@@ -875,8 +913,7 @@ void* axiom_vec_new(void) {
     }
     AxVec* hv = (AxVec*)calloc(1, sizeof(AxVec));
     if (!hv) ax_vec_alloc_failed();
-    ax_mem_track_alloc();
-    ax_jit_track(hv, &hv->jit_slot, axiom_vec_drop);
+    ax_handle_open(hv, &hv->jit_slot, axiom_vec_drop);
     return hv;
 }
 
@@ -897,9 +934,8 @@ void axiom_vec_drop(void* vp) {
     AxVec* v = (AxVec*)vp;
     if (!v || v->arena) return;
     free(v->data);
-    ax_jit_untrack(v, &v->jit_slot);
+    ax_handle_close(v, &v->jit_slot);
     free(v);
-    ax_mem_track_free();
 }
 
 void axiom_vec_push(void* vp, uint64_t val) {
@@ -1403,8 +1439,7 @@ void* axiom_vec_u8_new(void) {
     }
     AxVecU8* hv = (AxVecU8*)calloc(1, sizeof(AxVecU8));
     if (!hv) ax_vec_alloc_failed();
-    ax_mem_track_alloc();
-    ax_jit_track(hv, &hv->jit_slot, axiom_vec_u8_drop);
+    ax_handle_open(hv, &hv->jit_slot, axiom_vec_u8_drop);
     return hv;
 }
 
@@ -1450,9 +1485,8 @@ void axiom_vec_u8_drop(void* vp) {
     AxVecU8* v = (AxVecU8*)vp;
     if (!v || v->arena) return;
     free(v->data);
-    ax_jit_untrack(v, &v->jit_slot);
+    ax_handle_close(v, &v->jit_slot);
     free(v);
-    ax_mem_track_free();
 }
 
 void axiom_vec_u8_push(void* vp, uint64_t val) {
@@ -1527,8 +1561,7 @@ void* axiom_vec_f32_new(void) {
     }
     AxVecF32* hv = (AxVecF32*)calloc(1, sizeof(AxVecF32));
     if (!hv) ax_vec_alloc_failed();
-    ax_mem_track_alloc();
-    ax_jit_track(hv, &hv->jit_slot, axiom_vec_f32_drop);
+    ax_handle_open(hv, &hv->jit_slot, axiom_vec_f32_drop);
     return hv;
 }
 
@@ -1549,9 +1582,8 @@ void axiom_vec_f32_drop(void* vp) {
     AxVecF32* v = (AxVecF32*)vp;
     if (!v || v->arena) return;
     free(v->data);
-    ax_jit_untrack(v, &v->jit_slot);
+    ax_handle_close(v, &v->jit_slot);
     free(v);
-    ax_mem_track_free();
 }
 
 void axiom_vec_f32_push(void* vp, double val) {
@@ -1769,8 +1801,7 @@ void* axiom_map_with_capacity(uint64_t cap_elems) {
     } else {
         m = (AxMap*)calloc(1, sizeof(AxMap));
         if (!m) ax_map_alloc_failed();
-        ax_mem_track_alloc();
-        ax_jit_track(m, &m->jit_slot, axiom_map_drop);
+        ax_handle_open(m, &m->jit_slot, axiom_map_drop);
     }
     uint64_t init_cap = ax_swiss_next_pow2_for(cap_elems);
     ax_map_alloc_table(m, init_cap);
@@ -1796,9 +1827,8 @@ void axiom_map_drop(void* mp) {
     if (m->arena) return;
     free(m->ctrl);
     free(m->entries);
-    ax_jit_untrack(m, &m->jit_slot);
+    ax_handle_close(m, &m->jit_slot);
     free(m);
-    ax_mem_track_free();
 }
 
 void* axiom_map_keys(void* mp) {
@@ -1991,6 +2021,7 @@ const char* axiom_io_env(const char* name) {
 }
 
 void axiom_io_exit(uint64_t code) {
+    if (tl_jit_guard) ax_jit_end(AX_RUN_EXIT, NULL, code);
     exit((int)code);
 }
 
@@ -2794,8 +2825,7 @@ void* axiom_smap_with_capacity(uint64_t cap_elems) {
     } else {
         m = (AxStrMap*)calloc(1, sizeof(AxStrMap));
         if (!m) ax_map_alloc_failed();
-        ax_mem_track_alloc();
-        ax_jit_track(m, &m->jit_slot, axiom_smap_drop);
+        ax_handle_open(m, &m->jit_slot, axiom_smap_drop);
     }
     uint64_t init_cap = ax_swiss_next_pow2_for(cap_elems);
     ax_smap_alloc_table(m, init_cap);
@@ -2825,9 +2855,8 @@ void axiom_smap_drop(void* mp) {
     free(m->ctrl);
     free(m->keys);
     free(m->vals);
-    ax_jit_untrack(m, &m->jit_slot);
+    ax_handle_close(m, &m->jit_slot);
     free(m);
-    ax_mem_track_free();
 }
 
 void axiom_smap_set(void* mp, const char* key, uint64_t val) {
@@ -3179,8 +3208,7 @@ void* axiom_chan_new(void) {
     pthread_mutex_init(&ch->seg_mu, NULL);
     pthread_mutex_init(&ch->mu, NULL);
     pthread_cond_init(&ch->cv, NULL);
-    ax_mem_track_alloc();
-    ax_jit_track(ch, &ch->jit_slot, ax_destroy_channel);
+    ax_handle_open(ch, &ch->jit_slot, ax_destroy_channel);
     return ch;
 }
 
@@ -3213,9 +3241,8 @@ static void ax_destroy_channel(void* cp) {
         }
     }
     if (ch->buckets != ch->local) free(ch->buckets);
-    ax_jit_untrack(ch, &ch->jit_slot);
+    ax_handle_close(ch, &ch->jit_slot);
     free(ch);
-    ax_mem_track_free();
 }
 
 // One message needs one receiver. The sender takes it off `waiters`, so that the next message wakes
@@ -3926,7 +3953,7 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
         fn(start, end, ctx);
         return;
     }
-    AxMemScope* scope = tl_jit_guard ? ax_cur_mem_scope() : g_ax_mem_scope;
+    AxMemScope* scope = ax_cur_mem_scope();
     AxGcdParForCtx pctx = { fn, ctx, scope, start, end, chunk_sz, pthread_self(), ax_current_fault() };
     dispatch_apply_f((size_t)actual, DISPATCH_APPLY_AUTO, &pctx, ax_gcd_parfor_cb);
 #else
@@ -3951,7 +3978,7 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
         return;
     }
     atomic_store_explicit(&remaining, (int64_t)actual, memory_order_relaxed);
-    AxMemScope* scope = tl_jit_guard ? ax_cur_mem_scope() : g_ax_mem_scope;
+    AxMemScope* scope = ax_cur_mem_scope();
 
     for (uint64_t c = 1; c < actual; c++) {
         uint64_t lo = start + c * chunk_sz;
@@ -3995,7 +4022,7 @@ void axiom_ws_parallel_tasks(uint64_t count, axiom_par_task_fn* fns, void** ctxs
     int w = g_ws_pool.num_workers;
     _Atomic int64_t remaining;
     atomic_store_explicit(&remaining, (int64_t)count, memory_order_relaxed);
-    AxMemScope* scope = tl_jit_guard ? ax_cur_mem_scope() : g_ax_mem_scope;
+    AxMemScope* scope = ax_cur_mem_scope();
 
     for (uint64_t i = 1; i < count; i++) {
         AxWsTask t = {

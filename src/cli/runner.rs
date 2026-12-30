@@ -2,6 +2,7 @@
 
 use crate::acp;
 use crate::ast::Item;
+use crate::backend::jit_rt::JitError;
 use crate::codegen_llvm::{compile_to_native_with_opt_level, link_llvm_ir_with_runtime_level};
 use crate::inc_jit::IncrementalJitEngine;
 use crate::incremental::IncrementalDb;
@@ -144,17 +145,16 @@ pub(super) fn run_fixed_point_bootstrap(self_path: &Path) -> Result<(), String> 
     Ok(())
 }
 
-/// Run the unchanged body of a test natively. `false` leaves the verdict and its message to the
-/// interpreter: the test failed, or the JIT does not support the module.
-fn passes_with_jit(
+/// Run the unchanged body of a test natively.
+fn run_with_jit(
     engine: &mut IncrementalJitEngine,
     m: &crate::ast::Module,
     t: &crate::ast::TestDef,
-) -> bool {
+) -> Result<(), JitError> {
     // Source code cannot name this function, so the test can still call its module's `main`.
     const ENTRY: &str = "$test";
     if m.items.iter().any(|it| matches!(it, Item::Table(_))) {
-        return false;
+        return Err("tests with tables run in the interpreter".into());
     }
     let mut body = t.body.clone();
     if let Some(last) = body.tail.take() {
@@ -193,7 +193,7 @@ fn passes_with_jit(
         span: t.span,
     }));
     let _hal = crate::backend::jit_rt::VirtualHalGuard::enter(0xA10_7E57);
-    engine.run_incremental_entry(&test_mod, ENTRY).is_ok()
+    engine.run_incremental_entry(&test_mod, ENTRY).map(|_| ())
 }
 
 pub(super) fn run_axiom_tests(
@@ -251,28 +251,38 @@ pub(super) fn run_axiom_tests(
     for item in &ws.merged.items {
         if let Item::Test(t) = item {
             let tt = Instant::now();
-            if jit_flag && passes_with_jit(&mut jit_engine, &ws.merged, t) {
-                passed += 1;
-                println!(
-                    "  ✓ test \"{}\" [JIT] ... ok ({:.2} ms)",
-                    t.name,
-                    tt.elapsed().as_secs_f64() * 1000.0
-                );
-                continue;
-            }
-            let mut interp = Interpreter::new(&ws.merged, 0xA10_7E57);
-            match interp.run_test(t) {
+            let native = jit_flag.then(|| run_with_jit(&mut jit_engine, &ws.merged, t));
+            let tag = if matches!(native, Some(Ok(()))) {
+                " [JIT]"
+            } else {
+                ""
+            };
+            // The interpreter runs what the JIT does not support. After a failure of JIT code it
+            // only looks for a better explanation.
+            let verdict = match native {
+                Some(Ok(())) => Ok(()),
+                native => Interpreter::new(&ws.merged, 0xA10_7E57)
+                    .run_test(t)
+                    .map_err(|fault| fault.display())
+                    .and(match native {
+                        Some(Err(e @ (JitError::Fault(_) | JitError::Exit(_)))) => {
+                            Err(format!("only in JIT code: {e}"))
+                        }
+                        _ => Ok(()),
+                    }),
+            };
+            match verdict {
                 Ok(()) => {
                     passed += 1;
                     println!(
-                        "  ✓ test \"{}\" ... ok ({:.2} ms)",
+                        "  ✓ test \"{}\"{tag} ... ok ({:.2} ms)",
                         t.name,
                         tt.elapsed().as_secs_f64() * 1000.0
                     );
                 }
-                Err(fault) => {
+                Err(reason) => {
                     failed += 1;
-                    println!("  ✗ test \"{}\" ... FAILED: {}", t.name, fault.display());
+                    println!("  ✗ test \"{}\" ... FAILED: {reason}", t.name);
                 }
             }
         }

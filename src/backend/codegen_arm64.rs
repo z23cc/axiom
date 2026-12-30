@@ -15,6 +15,7 @@ use crate::backend::codegen_ssa_arm64::{
     emit_ssa_fn_arm64_obj, emit_ssa_fn_arm64_with_rt,
     is_ssa_direct_arm64_eligible_with_rt as is_direct_eligible,
 };
+use crate::backend::jit_rt::JitError;
 use crate::backend::layout::NativeTypeLayout;
 use crate::backend::table::{codegen_keys, Tables};
 use crate::egraph::{optimize_module_for_codegen, OptStats};
@@ -1853,7 +1854,7 @@ fn compile_arm64_jit_entry(
 /// Compile and execute an Axiom module **in-process** in Apple Silicon `MAP_JIT` executable memory:
 /// ZERO disk I/O, ZERO Mach-O packaging, ZERO SHA-256 signing, ZERO `fork`/`execve`!
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
+pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, JitError> {
     jit_run_arm64_entry(Cow::Borrowed(module), "main")
 }
 
@@ -1861,7 +1862,7 @@ pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
 pub(super) fn jit_run_arm64_entry(
     module: Cow<'_, Module>,
     entry: &str,
-) -> Result<Arm64JitResult, String> {
+) -> Result<Arm64JitResult, JitError> {
     use std::ffi::c_void;
 
     const PROT_READ: i32 = 1;
@@ -1958,9 +1959,8 @@ pub(super) fn jit_run_arm64_entry(
         pthread_jit_write_protect_np(1);
         sys_icache_invalidate(code_ptr, code_bytes);
 
-        let entry: extern "C" fn() -> u64 = std::mem::transmute(code_ptr);
         let t_exec = Instant::now();
-        raw_ret = crate::backend::jit_rt::checked_entry(entry);
+        raw_ret = crate::backend::jit_rt::run_code(code_ptr);
         exec_ns = t_exec.elapsed().as_nanos();
 
         if !data_ptr.is_null() {
@@ -1999,7 +1999,7 @@ pub(super) fn jit_run_arm64_entry(
 
 /// Non-Apple-Silicon fallback: validates JIT AArch64 compilation cleanly and explains platform requirement.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, String> {
+pub fn jit_run_arm64(module: &Module) -> Result<Arm64JitResult, JitError> {
     let _compiled = compile_to_arm64_jit_words(module)?;
     Err(
         "in-process ARM64 MAP_JIT execution requires Apple Silicon macOS (aarch64-apple-darwin)"

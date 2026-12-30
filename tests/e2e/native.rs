@@ -407,7 +407,7 @@ fn v14_arm64_map_jit_zero_disk_and_struct_payload_enum_match() {
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
         let err = jit_run_arm64(&m).expect_err("non-macOS should explain platform requirement");
-        assert!(err.contains("Apple Silicon"));
+        assert!(err.to_string().contains("Apple Silicon"));
     }
 }
 

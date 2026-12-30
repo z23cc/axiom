@@ -1213,15 +1213,9 @@ impl<'a> Interpreter<'a> {
                 let p = unsafe { crate::backend::jit_rt::axiom_tensor_load_gguf(cp.as_ptr()) };
                 Ok(Value::TensorPtr(p as usize))
             }
-            ("Arena", "freed_bytes") => Ok(Value::U64(unsafe {
-                crate::backend::jit_rt::axiom_arena_freed_bytes()
-            })),
-            ("Mem", "live_allocs") => Ok(Value::U64(unsafe {
-                crate::backend::jit_rt::axiom_mem_live_allocs()
-            })),
-            ("Mem", "freed_allocs") => Ok(Value::U64(unsafe {
-                crate::backend::jit_rt::axiom_mem_freed_allocs()
-            })),
+            ("Arena", "freed_bytes") => Ok(Value::U64(self.world.counters().freed_bytes)),
+            ("Mem", "live_allocs") => Ok(Value::U64(self.world.counters().live_allocs)),
+            ("Mem", "freed_allocs") => Ok(Value::U64(self.world.counters().freed_allocs)),
             _ => {
                 if let Some(Value::VecHandle(vid)) = env.get(receiver).cloned() {
                     let vec =

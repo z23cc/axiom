@@ -4,7 +4,10 @@
 //! here until the program ends, but `Mem.live_allocs()` counts as in a native program.
 
 use super::*;
-use crate::backend::jit_rt::{ax_mem_track_alloc, ax_mem_track_free, axiom_tensor_drop};
+use crate::backend::jit_rt::{
+    ax_mem_track_alloc, ax_mem_track_free, axiom_arena_freed_bytes, axiom_mem_freed_allocs,
+    axiom_mem_live_allocs, axiom_tensor_drop,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Container {
@@ -36,13 +39,46 @@ impl Value {
     }
 }
 
-#[derive(Debug, Default)]
+/// What the runtime counts in a thread: `Mem.live_allocs()`, `Mem.freed_allocs()` and
+/// `Arena.freed_bytes()`.
+#[derive(Debug)]
+pub(super) struct Counters {
+    pub(super) live_allocs: u64,
+    pub(super) freed_allocs: u64,
+    pub(super) freed_bytes: u64,
+}
+
+impl Counters {
+    fn now() -> Self {
+        unsafe {
+            Counters {
+                live_allocs: axiom_mem_live_allocs(),
+                freed_allocs: axiom_mem_freed_allocs(),
+                freed_bytes: axiom_arena_freed_bytes(),
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Owners {
     /// The number of owners of each container. The runtime counts the containers in here as live.
     count: BTreeMap<Container, usize>,
     /// The vector that a place holds instead of one it was given, see `retype_vec`. Whoever gave
     /// the old one may still have to drop it.
     retyped: BTreeMap<Container, Container>,
+    /// The counters when the program started. Other programs ran in this thread before.
+    start: Counters,
+}
+
+impl Default for Owners {
+    fn default() -> Self {
+        Owners {
+            count: BTreeMap::new(),
+            retyped: BTreeMap::new(),
+            start: Counters::now(),
+        }
+    }
 }
 
 impl Clone for Owners {
@@ -62,6 +98,16 @@ impl Drop for Owners {
 }
 
 impl VirtualWorld {
+    /// What the runtime counted for this program.
+    pub(super) fn counters(&self) -> Counters {
+        let (start, now) = (&self.owners.start, Counters::now());
+        Counters {
+            live_allocs: now.live_allocs.saturating_sub(start.live_allocs),
+            freed_allocs: now.freed_allocs.saturating_sub(start.freed_allocs),
+            freed_bytes: now.freed_bytes.saturating_sub(start.freed_bytes),
+        }
+    }
+
     pub(super) fn new_vec(&mut self, ty: &str) -> Value {
         let vec = self.empty_vec(ty);
         self.own(vec)

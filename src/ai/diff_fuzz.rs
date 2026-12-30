@@ -736,7 +736,8 @@ fn check_case(
     report.spilled_x86_slots += x86.ssa_spills_used;
     report.f64_ops_verified += x86.ssa_f64_ops;
 
-    let jr = jit_run_native(&m).map_err(|e| ("native_jit_exec", ref_val.display(), e))?;
+    let jr =
+        jit_run_native(&m).map_err(|e| ("native_jit_exec", ref_val.display(), e.to_string()))?;
     let jit_bits = jit_to_canonical_bits(&jr.value);
     if jit_bits != ref_bits {
         return Err((

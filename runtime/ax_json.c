@@ -94,6 +94,7 @@ typedef struct {
     uint64_t* buckets;
     uint64_t bucket_cap;
     uint64_t hash_seed;
+    uint32_t jit_slot;
     uint8_t valid;
 } AxJsonDoc;
 
@@ -397,10 +398,12 @@ static int ax_json_doc_set(AxJsonDoc* doc, char* key, size_t klen, uint8_t kind,
     return 1;
 }
 
+void axiom_json_doc_drop(void* dp);
+
 void* axiom_json_parse(const char* json) {
     AxJsonDoc* doc = (AxJsonDoc*)calloc(1, sizeof(AxJsonDoc));
     if (doc) {
-        ax_mem_track_alloc();
+        ax_handle_open(doc, &doc->jit_slot, axiom_json_doc_drop);
         doc->hash_seed = ax_json_mix64((uint64_t)(uintptr_t)doc ^ ax_platform_timer_us() ^ 0x9E3779B97F4A7C15ULL);
     }
     if (!doc || !json) return doc;
@@ -503,8 +506,8 @@ void axiom_json_doc_drop(void* dp) {
     }
     free(doc->fields);
     free(doc->buckets);
+    ax_handle_close(doc, &doc->jit_slot);
     free(doc);
-    ax_mem_track_free();
 }
 
 static const AxJsonField* ax_json_doc_find(const AxJsonDoc* doc, const char* key) {

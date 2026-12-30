@@ -7,11 +7,11 @@ mod support;
 
 use axiom::codegen_arm64::JitValue;
 use axiom::codegen_x86_64::jit_run_native;
-use axiom::jit_rt::{axiom_arena_enter, axiom_arena_exit, axiom_arena_freed_bytes};
+use axiom::jit_rt::{axiom_arena_enter, axiom_arena_exit, axiom_arena_freed_bytes, JitError};
 use axiom::parser::parse_module;
 use std::ffi::c_void;
 
-fn run(body: &str) -> Result<JitValue, String> {
+fn run(body: &str) -> Result<JitValue, JitError> {
     let source = format!("module workers\nfn main() -> u64 {{ {body} }}");
     let module = parse_module(&source).unwrap();
     jit_run_native(&module).map(|r| r.value)
@@ -43,7 +43,7 @@ fn task_faults_are_returned_to_the_embedding_caller() {
             "arithmetic overflow",
         ),
     ] {
-        assert_eq!(run(body).unwrap_err(), fault, "{body}");
+        assert_eq!(run(body), Err(JitError::Fault(fault.into())), "{body}");
         let next =
             run("let c = Channel<u64>.new(); spawn { c.send(42); } Task.join_all(); c.recv()");
         assert_eq!(next.unwrap(), JitValue::U64(42));
@@ -96,7 +96,7 @@ fn arena_unwind_keeps_the_enclosing_frame_and_reclaims_inner_slabs() {
              let mut v = Vec.new(); v.push(18446744073709551615);
              arena { let unused = v.get(0) + 1; }
          } 42");
-    assert_eq!(result.unwrap_err(), "arithmetic overflow");
+    assert_eq!(result, Err(JitError::Fault("arithmetic overflow".into())));
     assert_eq!(current_arena(), outer);
     assert!(unsafe { axiom_arena_freed_bytes() } > freed);
     unsafe { axiom_arena_exit() };
@@ -140,7 +140,7 @@ fn a_fault_reclaims_a_backlogged_channel_with_a_pending_sender() {
         )
         .unwrap();
         let msg = engine.run_incremental(&bad).unwrap_err();
-        assert!(msg.contains("division by zero"), "{msg}");
+        assert_eq!(msg, JitError::Fault("division by zero".into()));
         assert_eq!(unsafe { axiom_mem_live_allocs() }, base);
         assert_eq!(
             engine.run_incremental(&good).unwrap().value,
@@ -167,10 +167,13 @@ fn every_fault_returns_from_the_incremental_engine() {
         ("fail Odd(\"odd\"); 0", "declared failure"),
     ] {
         let source = format!("module faults\nfn main() -> u64 fails {{ Odd }} {{ {body} }}");
-        let msg = engine
+        let error = engine
             .run_incremental(&parse_module(&source).unwrap())
             .unwrap_err();
-        assert!(msg.contains(fault), "{body}: {msg}");
+        assert!(
+            matches!(&error, JitError::Fault(text) if text.contains(fault)),
+            "{body}: {error:?}"
+        );
         let next = parse_module("module faults\nfn main() -> u64 { 42 }").unwrap();
         assert_eq!(
             engine.run_incremental(&next).unwrap().value,
@@ -259,7 +262,7 @@ fn arithmetic_faults_reclaim_live_collections_after_workers_join() {
     let good = parse_module("module cleanup\nfn main() -> u64 { 42 }").unwrap();
     for _ in 0..3 {
         let msg = engine.run_incremental(&bad).unwrap_err();
-        assert!(msg.contains("overflow"), "{msg}");
+        assert_eq!(msg, JitError::Fault("arithmetic overflow".into()));
         assert_eq!(unsafe { axiom_mem_live_allocs() }, base);
         assert_eq!(
             engine.run_incremental(&good).unwrap().value,

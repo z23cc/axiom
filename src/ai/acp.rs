@@ -1368,7 +1368,7 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
         if !report.allows_codegen() {
             return Err(render_check_human(&report));
         }
-        jit_run_native(module)
+        Ok(jit_run_native(module)?)
     }
 
     let Some(message) = json::parse(line) else {
@@ -1579,9 +1579,10 @@ pub fn handle_mcp_message(state: &mut McpState, line: &str) -> Option<String> {
                                             r.recompiled_fns,
                                             z3_hits
                                         ),
-                                        Err(e) => {
-                                            format!("{{\"ok\": false, \"error\": {}}}", json::esc(&e))
-                                        }
+                                        Err(e) => format!(
+                                            "{{\"ok\": false, \"error\": {}}}",
+                                            json::esc(&e.to_string())
+                                        ),
                                     }
                                 }
                             } else {

@@ -3,6 +3,7 @@
 use super::{cert_error, flag_val, key_arg, parse_seed};
 use crate::acp;
 use crate::ast::{Expr, FnDef, Item, Module, TypeExpr};
+use crate::backend::jit_rt::JitError;
 use crate::cluster_sim::{
     render_cluster_sim_human, render_cluster_sim_json, simulate_cluster, ChaosConfig,
 };
@@ -633,6 +634,7 @@ pub(super) fn dispatch_build(cmd: &str, path: &Path, args: &[String], json_flag:
                             if unit { "()".into() } else { res.value.display() }
                         );
                     }
+                    Err(JitError::Exit(status)) => process::exit(status),
                     Err(e) => {
                         eprintln!("JIT error: {}", e);
                         process::exit(1);

@@ -7,6 +7,7 @@
 use crate::ast::*;
 use crate::backend::codegen_arm64::{compile_single_fn_arm64_jit, JitValue};
 use crate::backend::codegen_x86_64::compile_single_fn_x86_64_jit;
+use crate::backend::jit_rt::JitError;
 use crate::backend::table::codegen_keys;
 use crate::frontend::fn_key::Digest;
 use crate::opt::mono::specialize_module;
@@ -350,7 +351,7 @@ impl IncrementalJitEngine {
     /// Incrementally compile & execute a module natively in-process (`MAP_JIT` on Apple Silicon,
     /// `mmap(RWX)` on Linux x86_64), seamlessly falling back to the full JIT compiler for
     /// non-SSA-direct modules (GPU, HttpRouter, GGUF, etc.)!
-    pub fn run_incremental(&mut self, module: &Module) -> Result<IncrementalRunResult, String> {
+    pub fn run_incremental(&mut self, module: &Module) -> Result<IncrementalRunResult, JitError> {
         self.run_incremental_entry(module, "main")
     }
 
@@ -358,7 +359,7 @@ impl IncrementalJitEngine {
         &mut self,
         module: &Module,
         entry: &str,
-    ) -> Result<IncrementalRunResult, String> {
+    ) -> Result<IncrementalRunResult, JitError> {
         self.run_impl(ModuleInput::Borrowed(module), entry)
     }
 
@@ -399,7 +400,7 @@ impl IncrementalJitEngine {
         &mut self,
         mut input: ModuleInput<'_>,
         entry: &str,
-    ) -> Result<IncrementalRunResult, String> {
+    ) -> Result<IncrementalRunResult, JitError> {
         self.total_runs += 1;
         let t_total = Instant::now();
 
@@ -466,9 +467,8 @@ impl IncrementalJitEngine {
                     );
                     pthread_jit_write_protect_np(1);
                     sys_icache_invalidate(ptr, code_bytes);
-                    let entry: extern "C" fn() -> u64 = std::mem::transmute(ptr);
                     let t_exec = Instant::now();
-                    raw_ret = crate::backend::jit_rt::checked_entry(entry);
+                    raw_ret = crate::backend::jit_rt::run_code(ptr);
                     exec_ns = t_exec.elapsed().as_nanos();
                     munmap(ptr, map_sz);
                 }
@@ -547,9 +547,8 @@ impl IncrementalJitEngine {
                 let exec_ns: u128;
                 unsafe {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
-                    let entry: extern "C" fn() -> u64 = std::mem::transmute(ptr);
                     let t_exec = Instant::now();
-                    raw_ret = crate::backend::jit_rt::checked_entry(entry);
+                    raw_ret = crate::backend::jit_rt::run_code(ptr);
                     exec_ns = t_exec.elapsed().as_nanos();
                     munmap(ptr, map_sz);
                 }
@@ -640,7 +639,7 @@ impl AxiomDaemonEngine {
         {
             return Err(format!("{}: {}", v.fn_name, v.status.as_str()));
         }
-        self.jit.run_impl(m, "main")
+        Ok(self.jit.run_impl(m, "main")?)
     }
 
     pub fn check_source_incremental(
@@ -726,7 +725,7 @@ impl AxiomDaemonEngine {
                         Err(e) => (
                             format!(
                                 "{{\"ok\":false,\"error\":{}}}\n",
-                                crate::util::json::esc(&e)
+                                crate::util::json::esc(&e.to_string())
                             ),
                             false,
                         ),
