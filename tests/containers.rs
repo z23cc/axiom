@@ -533,6 +533,63 @@ fn a_map_takes_memory_for_its_entries_and_not_for_its_capacity() {
     }
 }
 
+#[test]
+fn a_map_without_the_key_has_only_the_zero_of_a_scalar_or_a_text() {
+    // Native code does not have this fault yet.
+    for (ty, value) in [
+        ("Post", "Post { id: 5 }"),
+        ("Light", "Light.On"),
+        ("Vec<u64>", "[5]"),
+        ("Map<u64, u64>", "Map.new()"),
+        ("Option<u64>", "None"),
+        ("(u64, u64)", "(1, 2)"),
+    ] {
+        for read in ["m[2]", "m.get(2)"] {
+            let source = format!(
+                "{DECLS}\nenum Light {{ On, Off }}
+                 fn main() -> u64 {{
+                     let mut m = Map<u64, {ty}>.new(); m.set(1, {value}); let x = {read}; 7
+                 }}"
+            );
+            let (out, err) = support::cli(&source, &["run"], 1);
+            let fault = "the key is not in the map";
+            assert!(err.contains(fault), "{ty} {read}\n{out}{err}");
+        }
+    }
+    for (ty, body, value) in [
+        ("Post", "m.get_or(2, Post { id: 4 }).id", "4"),
+        ("Vec<u64>", "m.get_or(2, [4, 5]).len()", "2"),
+        ("Post", "m[2] = Post { id: 5 }; m[2].id + m.get(2).id", "10"),
+    ] {
+        let source =
+            format!("{DECLS}\nfn main() -> u64 {{ let mut m = Map<u64, {ty}>.new(); {body} }}");
+        engines::runs(&source, &[&["run"]], value);
+    }
+    for (ty, step, zero, new) in [
+        ("u64", "4", "0", "4"),
+        ("i64", "-4", "0", "-4"),
+        ("f64", "1.5", "0.0", "1.5"),
+    ] {
+        let source = format!(
+            "module m
+             fn main() -> u64 {{
+                 let mut m = Map<u64, {ty}>.new(); m[3] += {step};
+                 if m[1] == {zero} && m.get(2) == {zero} && m[3] == {new} && m.len() == 1 {{ 7 }} else {{ 0 }}
+             }}"
+        );
+        engines::runs(&source, engines::ALL, "7");
+    }
+    for (ty, zero) in [("bool", "false"), ("str", "\"\"")] {
+        let source = format!(
+            "module m
+             fn main() -> u64 {{
+                 let m = Map<u64, {ty}>.new(); if m[1] == {zero} && m.get(2) == {zero} {{ 7 }} else {{ 0 }}
+             }}"
+        );
+        engines::runs(&source, engines::ALL, "7");
+    }
+}
+
 /// Every NaN comes last, and two zeros keep their order.
 #[test]
 fn every_engine_sorts_fractions_in_the_same_order() {
