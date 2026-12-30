@@ -80,6 +80,10 @@ pub(crate) fn call_extern_runtime(
                 "invalid arguments to free".into(),
             )),
         },
+        "abs" | "labs" => {
+            let n = args.first().and_then(Value::as_i128).unwrap_or(0);
+            Ok(Value::I64(n.unsigned_abs() as i64))
+        }
 
         // ---- std_json ----
         "axiom_json_parse" => {

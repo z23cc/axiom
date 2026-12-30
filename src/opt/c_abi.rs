@@ -16,6 +16,17 @@ impl CType {
             CType::Bool | CType::F32 | CType::Word | CType::Aggregate => None,
         }
     }
+
+    /// The integer that a register with `word` holds for this type.
+    pub(crate) fn narrow(self, word: u64) -> u64 {
+        match self {
+            CType::U8 => (word as u8).into(),
+            CType::U16 => (word as u16).into(),
+            CType::U32 => (word as u32).into(),
+            CType::I32 => i64::from(word as i32) as u64,
+            CType::Bool | CType::F32 | CType::Word | CType::Aggregate => word,
+        }
+    }
 }
 
 impl CSignature {

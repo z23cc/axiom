@@ -367,6 +367,7 @@ impl<'a> Interpreter<'a> {
     pub fn new(m: &'a Module, seed: u64) -> Self {
         let mut lowered = m.clone();
         crate::stdlib::link_referenced_stdlib(&mut lowered);
+        crate::opt::c_abi::resolve_c_signatures(&mut lowered);
         crate::opt::contracts::require_refinements(&mut lowered);
         crate::opt::unique_names::give_unique_names(&mut lowered);
         let mut templates = lowered.items.clone();

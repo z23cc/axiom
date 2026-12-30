@@ -579,16 +579,26 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        let extern_fn = self
+        let external = self
             .types
             .extern_fn(callee)
             .filter(|ef| ef.trusted_stdlib || !self.fns.contains_key(callee))
-            .map(|ef| (ef.link_name.clone(), ef.ret_ty.clone()));
-        let mut symbol = callee.to_string();
-        if let Some((link_name, ret_ty)) = extern_fn {
-            symbol = link_name;
+            .cloned();
+        if let Some(external) = external {
             if self.probe.is_some() {
                 return Err(live::unsupported("extern calls"));
+            }
+            let symbol = external.link_name;
+            let signature = external.c_signature;
+            let signature = signature.expect("`Interpreter::new` resolves the C types");
+            for (arg, c) in evaluated.iter().zip(&signature.params) {
+                if let (Some(n), Some((least, most))) = (arg.as_i128(), c.range()) {
+                    if n < least.into() || n > most.into() {
+                        return Err(RuntimeFault::Overflow(format!(
+                            "{n} does not fit the C type of a parameter of `{symbol}`"
+                        )));
+                    }
+                }
             }
             if let Some(res) = crate::stdlib::call_extern_runtime(
                 &symbol,
@@ -597,12 +607,13 @@ impl<'a> Interpreter<'a> {
                 &mut self.world,
                 &mut self.resources,
             ) {
-                return res.map(|v| self.conform(v, &ret_ty));
+                let v = match res? {
+                    Value::U64(n) => Value::U64(signature.ret.narrow(n)),
+                    Value::I64(n) => Value::I64(signature.ret.narrow(n as u64) as i64),
+                    v => v,
+                };
+                return Ok(self.conform(v, &external.ret_ty));
             }
-        }
-        if !self.fns.contains_key(callee) && (symbol == "labs" || symbol == "abs") {
-            let v = evaluated.first().and_then(|x| x.as_i128()).unwrap_or(0);
-            return Ok(Value::I64(v.unsigned_abs() as i64));
         }
         let res = self.call_fn(callee, &mut evaluated)?;
         for (idx, root, fields) in mut_targets {
