@@ -584,7 +584,9 @@ impl<'a> Interpreter<'a> {
             .extern_fn(callee)
             .filter(|ef| ef.trusted_stdlib || !self.fns.contains_key(callee))
             .map(|ef| (ef.link_name.clone(), ef.ret_ty.clone()));
-        if let Some((symbol, ret_ty)) = extern_fn {
+        let mut symbol = callee.to_string();
+        if let Some((link_name, ret_ty)) = extern_fn {
+            symbol = link_name;
             if self.probe.is_some() {
                 return Err(live::unsupported("extern calls"));
             }
@@ -598,7 +600,7 @@ impl<'a> Interpreter<'a> {
                 return res.map(|v| self.conform(v, &ret_ty));
             }
         }
-        if !self.fns.contains_key(callee) && (callee == "labs" || callee == "abs") {
+        if !self.fns.contains_key(callee) && (symbol == "labs" || symbol == "abs") {
             let v = evaluated.first().and_then(|x| x.as_i128()).unwrap_or(0);
             return Ok(Value::I64(v.unsigned_abs() as i64));
         }

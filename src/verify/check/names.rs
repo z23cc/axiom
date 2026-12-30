@@ -1,4 +1,5 @@
 use super::*;
+use crate::frontend::namespaces::method_symbol;
 use std::collections::btree_map::Entry;
 
 /// A call of one of these never reaches a function of the program. The other built-in functions
@@ -25,11 +26,27 @@ fn definition(item: &Item) -> Option<(&'static str, &str, Span)> {
 /// would run only one of the two, whatever the other one says.
 pub(super) fn duplicate_names(m: &Module) -> Vec<Diagnostic> {
     let mut first: BTreeMap<(bool, &str), (&str, Span)> = BTreeMap::new();
+    let mut methods: BTreeMap<String, (&ImplDef, &FnDef)> = BTreeMap::new();
+    for item in &m.items {
+        let Item::Impl(im) = item else { continue };
+        for method in &im.methods {
+            let symbol = method_symbol(&im.target_ty, &method.name);
+            methods.entry(symbol).or_insert((im, method));
+        }
+    }
     let mut found = Vec::new();
     for (kind, name, span) in m.items.iter().filter_map(definition) {
         let is_fn = matches!(kind, "function" | "extern function");
         let (owner, suggestion) = if is_fn && BUILT_IN.contains(&name) {
             ("a built-in function".to_string(), "rename it")
+        } else if let Some((im, method)) = methods.get(name).filter(|_| is_fn) {
+            (
+                format!(
+                    "the method '{}' of '{}' on line {} in the compiled program",
+                    method.name, im.target_ty, method.span.line
+                ),
+                "rename one of the two",
+            )
         } else {
             // The name of a test is a text, which no code can refer to.
             match first.entry((kind == "test", name)) {

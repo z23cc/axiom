@@ -113,6 +113,16 @@ pub(crate) fn item_name(item: &Item) -> Option<&str> {
     }
 }
 
+/// The type of an impl without its type arguments.
+pub(crate) fn base_type(target: &str) -> &str {
+    target.split('<').next().unwrap_or(target)
+}
+
+/// The name that the engines give to the function of a method.
+pub(crate) fn method_symbol(target: &str, method: &str) -> String {
+    format!("{}__{method}", base_type(target))
+}
+
 struct Program<'a> {
     entry: &'a str,
     files: &'a Files,
@@ -158,6 +168,13 @@ impl<'a> Program<'a> {
         for (module, definitions) in &program.definitions {
             if *module != entry {
                 names.extend(definitions.keys().map(|name| program.text(module, name)));
+            }
+        }
+        for (module, (_, _, parsed)) in files.iter().filter(|(name, _)| *name != entry) {
+            for item in &parsed.items {
+                let Item::Impl(im) = item else { continue };
+                let target = program.text(module, base_type(&im.target_ty));
+                names.extend(im.methods.iter().map(|m| method_symbol(&target, &m.name)));
             }
         }
         program.reserved = names;
