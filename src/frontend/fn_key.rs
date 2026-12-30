@@ -243,6 +243,27 @@ fn reachable_digests(nodes: &[Summary]) -> Vec<Digest> {
         .collect()
 }
 
+/// Calls `visit` with every string of a part of a module: names, types and literals.
+pub(crate) fn visit_strings(part: &impl Hash, visit: impl FnMut(&str)) {
+    part.hash(&mut StringVisitor(visit));
+}
+
+struct StringVisitor<F>(F);
+
+impl<F: FnMut(&str)> Hasher for StringVisitor<F> {
+    fn finish(&self) -> u64 {
+        unreachable!("only the strings are of interest")
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            (self.0)(text);
+        }
+    }
+
+    fn write_u8(&mut self, _: u8) {}
+}
+
 /// The names under which other code can reach each item.
 struct Symbols<'a> {
     by_name: HashMap<&'a str, Vec<usize>>,
@@ -296,7 +317,7 @@ impl<'a> Symbols<'a> {
     }
 }
 
-fn is_name_char(c: char) -> bool {
+pub(crate) fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 

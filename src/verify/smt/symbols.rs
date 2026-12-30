@@ -96,6 +96,18 @@ impl SymVal {
         }
     }
 
+    /// Whether this is a vector or a map, or a struct or an enum that owns one.
+    pub(super) fn holds_container(&self) -> bool {
+        match self {
+            SymVal::Vec { .. } | SymVal::Map { .. } => true,
+            SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields) => {
+                fields.values().any(Self::holds_container)
+            }
+            SymVal::Variants(_, cases) => cases.iter().any(|(_, case)| case.holds_container()),
+            _ => false,
+        }
+    }
+
     /// Opaque values whose operators cannot fault.
     pub(super) fn is_float_or_str(&self) -> bool {
         matches!(self, SymVal::Opaque(TypeExpr::F64 | TypeExpr::Str))
@@ -299,8 +311,10 @@ pub(super) type Columns = BTreeMap<(String, String), String>;
 #[derive(Debug, Clone, Default)]
 pub(super) struct SymState {
     pub(super) vars: BTreeMap<String, SymVal>,
+    /// The declared types of the variables that have one.
+    pub(super) declared: BTreeMap<String, TypeExpr>,
     /// What each `let` in scope hid, oldest first.
-    pub(super) shadowed: Vec<(String, Option<SymVal>)>,
+    pub(super) shadowed: Vec<(String, Option<SymVal>, Option<TypeExpr>)>,
     /// The array in each (table, field) column.
     pub(super) tables: Columns,
     pub(super) path_conds: Vec<String>,
@@ -317,7 +331,16 @@ impl SymState {
         self.returned || self.failed
     }
 
-    /// The start of a function body with `args` as its variables, called from `self`.
+    /// The start of the body of a function with `params`, called from `self`.
+    pub(super) fn enter_fn(&self, params: &[Param], args: BTreeMap<String, SymVal>) -> Self {
+        let declared = params.iter().map(|p| (p.name.clone(), p.ty.clone()));
+        SymState {
+            declared: declared.collect(),
+            ..self.enter(args)
+        }
+    }
+
+    /// Code with only `args` as its variables, which runs in `self`.
     pub(super) fn enter(&self, args: BTreeMap<String, SymVal>) -> Self {
         SymState {
             vars: args,
@@ -348,16 +371,24 @@ impl SymState {
         |name| self.vars.get(name).map(|v| Some(v.ty()))
     }
 
-    pub(super) fn bind(&mut self, name: &str, v: SymVal) {
+    pub(super) fn bind(&mut self, name: &str, v: SymVal, ty: Option<&TypeExpr>) {
         let hidden = self.vars.insert(name.to_string(), v);
-        self.shadowed.push((name.to_string(), hidden));
+        let hidden_ty = self.declared.remove(name);
+        if let Some(ty) = ty {
+            self.declared.insert(name.to_string(), ty.clone());
+        }
+        self.shadowed.push((name.to_string(), hidden, hidden_ty));
     }
 
     /// Ends the scopes entered since `shadowed` had `depth` entries.
     pub(super) fn leave_scope(&mut self, depth: usize) {
         while self.shadowed.len() > depth {
-            let Some((name, hidden)) = self.shadowed.pop() else {
+            let Some((name, hidden, hidden_ty)) = self.shadowed.pop() else {
                 return;
+            };
+            match hidden_ty {
+                Some(ty) => self.declared.insert(name.clone(), ty),
+                None => self.declared.remove(&name),
             };
             match hidden {
                 Some(v) => self.vars.insert(name, v),

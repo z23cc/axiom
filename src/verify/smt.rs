@@ -15,8 +15,9 @@ use z3::*;
 
 use crate::ast::*;
 use crate::fmt;
+use crate::frontend::fn_key::{is_name_char, visit_strings};
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
-use crate::verify::effects::{CallGraph, EffectScan, Effects, MethodTable};
+use crate::verify::effects::{root_var, CallGraph, EffectScan, Effects, MethodTable};
 use crate::verify::expr_ty::{base_name, container_method_ty, DeclaredTypes, VarTy};
 use crate::z3_pool;
 use std::borrow::Cow;
@@ -197,44 +198,70 @@ fn block_has_loop_contract(blk: &Block) -> bool {
     false
 }
 
-/// Only refinement predicates and parameter types affect whether a call
-/// needs a proof. Borrow the declarations without copying any bodies.
+/// The names of the places whose type has a predicate. Code that puts a value into such a place
+/// names the type, or the field, the column or the function that declares the place.
+#[derive(Default)]
 struct ObligationIndex<'a> {
     refinements: BTreeSet<&'a str>,
-    refined_params: BTreeSet<&'a str>,
+    places: BTreeSet<&'a str>,
 }
 
 impl<'a> ObligationIndex<'a> {
     fn new(m: &'a Module) -> Self {
-        let mut index = Self {
-            refinements: BTreeSet::new(),
-            refined_params: BTreeSet::new(),
-        };
-        for item in &m.items {
-            if let Item::TypeAlias(td) = item {
-                if matches!(td.predicate, Expr::BoolLit(true, _)) {
-                    index.refinements.remove(td.name.as_str());
-                } else {
-                    index.refinements.insert(&td.name);
-                }
-            }
-        }
-        if !index.refinements.is_empty() {
+        let mut index = Self::default();
+        loop {
+            let known = index.refinements.len();
             for item in &m.items {
-                if let Item::Fn(f) = item {
-                    if f.params.iter().any(|p| index.is_refined(&p.ty)) {
-                        index.refined_params.insert(&f.name);
-                    } else {
-                        index.refined_params.remove(f.name.as_str());
+                if let Item::TypeAlias(alias) = item {
+                    let is_plain = matches!(alias.predicate, Expr::BoolLit(true, _));
+                    if !is_plain || index.is_refined(&alias.base_ty) {
+                        index.refinements.insert(&alias.name);
                     }
                 }
+            }
+            if index.refinements.len() == known {
+                break;
+            }
+        }
+        if index.refinements.is_empty() {
+            return index;
+        }
+        for item in &m.items {
+            match item {
+                Item::Struct(s) => index.add_fields(&s.fields),
+                Item::Table(t) => index.add_fields(&t.fields),
+                Item::Typestate(t) => t.variants.iter().for_each(|v| index.add_fields(&v.fields)),
+                Item::Fn(f) => index.add_fn(f),
+                Item::Impl(i) => i.methods.iter().for_each(|f| index.add_fn(f)),
+                Item::TypeAlias(_)
+                | Item::Effect(_)
+                | Item::ExternFn(_)
+                | Item::Test(_)
+                | Item::Trait(_) => {}
             }
         }
         index
     }
 
+    fn add_fields(&mut self, fields: &'a [FieldDef]) {
+        for field in fields {
+            if self.is_refined(&field.ty) {
+                self.places.insert(&field.name);
+            }
+        }
+    }
+
+    fn add_fn(&mut self, f: &'a FnDef) {
+        if f.params.iter().any(|p| self.is_refined(&p.ty)) {
+            self.places.insert(&f.name);
+        }
+    }
+
+    /// Whether `ty` itself has a predicate. One inside of `Vec<T>` is not checked.
     fn is_refined(&self, ty: &TypeExpr) -> bool {
-        matches!(ty, TypeExpr::Named(n) if self.refinements.contains(n.as_str()))
+        let mut found = false;
+        visit_strings(ty, |name| found |= self.refinements.contains(name));
+        found
     }
 
     fn needs_prover(&self, f: &FnDef) -> bool {
@@ -242,64 +269,17 @@ impl<'a> ObligationIndex<'a> {
             || !f.ensures.is_empty()
             || f.decreases.is_some()
             || block_has_loop_contract(&f.body)
-            || (!self.refinements.is_empty()
-                && (self.is_refined(&f.ret_ty)
-                    || f.params.iter().any(|p| self.is_refined(&p.ty))
-                    || self.block_uses_refinement(&f.body)))
+            || (!self.refinements.is_empty() && self.fills_refined_place(f))
     }
 
-    fn expr_calls_refined(&self, e: &Expr) -> bool {
-        match e {
-            Expr::Call { callee, args, .. } => {
-                self.refined_params.contains(callee.as_str())
-                    || args.iter().any(|a| self.expr_calls_refined(&a.expr))
-            }
-            Expr::Binary { lhs, rhs, .. } => {
-                self.expr_calls_refined(lhs) || self.expr_calls_refined(rhs)
-            }
-            Expr::IfExpr {
-                cond,
-                then_blk,
-                else_blk,
-                ..
-            } => {
-                self.expr_calls_refined(cond)
-                    || self.block_uses_refinement(then_blk)
-                    || self.block_uses_refinement(else_blk)
-            }
-            _ => false,
-        }
-    }
-
-    fn block_uses_refinement(&self, blk: &Block) -> bool {
-        for s in &blk.stmts {
-            match s {
-                Stmt::Let { ty: Some(t), .. } if self.is_refined(t) => return true,
-                Stmt::Let { value, .. }
-                | Stmt::Assign { value, .. }
-                | Stmt::Return {
-                    value: Some(value), ..
-                }
-                | Stmt::ExprStmt { expr: value, .. } => {
-                    if self.expr_calls_refined(value) {
-                        return true;
-                    }
-                }
-                Stmt::If {
-                    then_blk, else_blk, ..
-                } if self.block_uses_refinement(then_blk)
-                    || else_blk
-                        .as_ref()
-                        .is_some_and(|e| self.block_uses_refinement(e)) =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        blk.tail
-            .as_deref()
-            .is_some_and(|t| self.expr_calls_refined(t))
+    fn fills_refined_place(&self, f: &FnDef) -> bool {
+        let mut found = false;
+        visit_strings(f, |text| {
+            let mut names = text.split(|c| !is_name_char(c));
+            found |=
+                self.refinements.contains(text) || names.any(|name| self.places.contains(name));
+        });
+        found
     }
 }
 
@@ -333,6 +313,7 @@ struct Definitions {
     fns: BTreeMap<String, FnDef>,
     refinements: BTreeMap<String, RefinementTypeDef>,
     types: DeclaredTypes,
+    methods: BTreeMap<(String, String), Vec<FnDef>>,
     method_effects: MethodTable,
     call_graph: CallGraph,
     /// The types whose `drop`, or that of something they hold, can change a table.
@@ -356,6 +337,7 @@ impl Definitions {
             fns: BTreeMap::new(),
             refinements: BTreeMap::new(),
             types: DeclaredTypes::of(m),
+            methods: BTreeMap::new(),
             method_effects: BTreeMap::new(),
             call_graph: CallGraph::build(m),
             drop_writers: BTreeSet::new(),
@@ -381,7 +363,9 @@ impl Definitions {
                     let owner = base_name(&i.target_ty);
                     for f in &i.methods {
                         let key = (owner.to_string(), f.name.clone());
-                        defs.method_effects.entry(key).or_default().include(f);
+                        let effects = defs.method_effects.entry(key.clone()).or_default();
+                        effects.include(f);
+                        defs.methods.entry(key).or_default().push(f.clone());
                     }
                 }
                 Item::Effect(_) | Item::ExternFn(_) | Item::Test(_) | Item::Trait(_) => {}
@@ -440,6 +424,7 @@ fn verify_fn(
         fns,
         refinements,
         types,
+        methods,
         method_effects,
         call_graph,
         drop_writers,
@@ -449,6 +434,7 @@ fn verify_fn(
         tables,
         typestates,
         fns,
+        methods,
         refinements,
         types,
         effects: EffectScan {
@@ -497,10 +483,11 @@ fn verify_fn(
         init_state.inspect_exprs.extend(insp);
         let given = init_state.assumptions.len();
         let _ = builder.in_mode(Mode::HasRun, |builder| {
-            builder.refine(&f.name, &p.name, &v, &p.ty, &mut init_state)
+            builder.refine(Some(&f.name), &p.name, &v, &p.ty, &mut init_state)
         });
         check_entry |= init_state.assumptions.len() > given;
         init_state.vars.insert(p.name.clone(), v);
+        init_state.declared.insert(p.name.clone(), p.ty.clone());
     }
 
     // Encode `requires` as assumptions
@@ -617,7 +604,7 @@ fn verify_fn(
         }
         // On `None` the reason is in `unsupported_reason`.
         if let Some(result) = &return_val {
-            let _ = builder.refine(&f.name, "result", result, &f.ret_ty, &mut post_state);
+            let _ = builder.refine(Some(&f.name), "result", result, &f.ret_ty, &mut post_state);
         }
     }
 

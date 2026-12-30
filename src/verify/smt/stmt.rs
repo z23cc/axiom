@@ -10,7 +10,7 @@ fn arm_has_statements(arm: &Block) -> bool {
 }
 
 impl<'a> SmtBuilder<'a> {
-    fn eval_binding(
+    pub(super) fn eval_binding(
         &mut self,
         expr: &Expr,
         state: &mut SymState,
@@ -18,9 +18,7 @@ impl<'a> SmtBuilder<'a> {
     ) -> Option<SymVal> {
         let value = self.eval_expr(expr, state, initial)?;
         // Copying an SMT array into another binding loses shared mutations.
-        if matches!(value, SymVal::Vec { .. } | SymVal::Map { .. })
-            && matches!(expr, Expr::Var(..) | Expr::FieldAccess { .. })
-        {
+        if value.holds_container() && matches!(expr, Expr::Var(..) | Expr::FieldAccess { .. }) {
             self.unsupported_reason = Some(
                 "shared container bindings require alias tracking; falling back to Tier 2 simulation".into(),
             );
@@ -68,21 +66,11 @@ impl<'a> SmtBuilder<'a> {
             if let Some(Expr::Try { expr: inner, .. }) = tail {
                 let paths = self.eval_try_source_paths(inner, &mut cur, initial)?;
                 for (mut pstate, raw) in paths {
-                    match self.split_try_val(&raw) {
-                        Some(Err(early)) => {
-                            pstate.return_val = Some(early);
-                            pstate.returned = true;
-                            out_paths.push(pstate);
-                        }
-                        Some(Ok(unwrapped)) => {
-                            pstate.return_val = Some(unwrapped);
-                            out_paths.push(pstate);
-                        }
-                        None => {
-                            pstate.return_val = Some(raw);
-                            out_paths.push(pstate);
-                        }
-                    }
+                    let value = self.split_try_val(raw)?;
+                    pstate.returned |= value.is_err();
+                    let (Ok(v) | Err(v)) = value;
+                    pstate.return_val = Some(v);
+                    out_paths.push(pstate);
                 }
                 return Some(());
             }
@@ -98,125 +86,38 @@ impl<'a> SmtBuilder<'a> {
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                let owner = self.cur_fn_name.clone();
                 if let Expr::Try { expr: inner, .. } = value {
                     let paths = self.eval_try_source_paths(inner, &mut cur, initial)?;
                     for (mut pstate, raw) in paths {
-                        let mut v = match self.split_try_val(&raw) {
-                            Some(Err(early)) => {
+                        match self.split_try_val(raw)? {
+                            Ok(v) => {
+                                self.let_var(name, ty.as_ref(), v, &mut pstate)?;
+                                self.exec_stmts(rest, tail, pstate, initial, out_paths)?;
+                            }
+                            Err(early) => {
                                 pstate.return_val = Some(early);
                                 pstate.returned = true;
                                 out_paths.push(pstate);
-                                continue;
                             }
-                            Some(Ok(unwrapped)) => unwrapped,
-                            None => raw,
-                        };
-                        if let Some(ty) = ty {
-                            v = self.conform(v, ty);
-                            self.refine(&owner, name, &v, ty, &mut pstate)?;
                         }
-                        pstate.bind(name, v);
-                        self.exec_stmts(rest, tail, pstate, initial, out_paths)?;
                     }
                     return Some(());
                 }
-                let mut v = self.eval_binding(value, &mut cur, initial)?;
-                if let Some(ty) = ty {
-                    v = self.conform(v, ty);
-                    self.refine(&owner, name, &v, ty, &mut cur)?;
-                }
-                cur.bind(name, v);
+                let v = self.eval_binding(value, &mut cur, initial)?;
+                self.let_var(name, ty.as_ref(), v, &mut cur)?;
                 self.exec_stmts(rest, tail, cur, initial, out_paths)
             }
             Stmt::Assign {
                 target, op, value, ..
             } => {
-                let rhs_val = self.eval_binding(value, &mut cur, initial)?;
-                match target {
-                    LValue::Var(vname, _) => {
-                        let old = cur.vars.get(vname);
-                        let new_val = match (op, old) {
-                            (AssignOp::Assign, Some(old)) => self.conform(rhs_val, &old.ty()),
-                            (AssignOp::Assign, None) => rhs_val,
-                            (AssignOp::AddAssign | AssignOp::SubAssign, _) => {
-                                let old = old.cloned()?;
-                                self.compound_assign(vname, old, *op, rhs_val, value, &mut cur)?
-                            }
-                        };
-                        cur.vars.insert(vname.clone(), new_val);
-                    }
-                    LValue::Field { base, field, .. } => {
-                        let label = format!("{}.{}", base, field);
-                        let old_field = match cur.vars.get(base) {
-                            Some(SymVal::Struct(_, fs)) | Some(SymVal::Variant(_, _, fs)) => {
-                                fs.get(field).cloned()
-                            }
-                            _ => None,
-                        };
-                        let old = old_field.as_ref();
-                        let new_val = match (op, old) {
-                            (AssignOp::Assign, Some(old)) => self.conform(rhs_val, &old.ty()),
-                            (AssignOp::Assign, None) => rhs_val,
-                            (AssignOp::AddAssign | AssignOp::SubAssign, _) => {
-                                let old = old_field?;
-                                self.compound_assign(&label, old, *op, rhs_val, value, &mut cur)?
-                            }
-                        };
-                        if let Some(SymVal::Struct(_, fs)) | Some(SymVal::Variant(_, _, fs)) =
-                            cur.vars.get_mut(base)
-                        {
-                            fs.insert(field.clone(), new_val);
-                        }
-                    }
-                    LValue::TableField {
-                        table, key, field, ..
-                    } => {
-                        let ksmt = self.eval_scalar(key, &mut cur, initial)?;
-                        let human_key = fmt::format_expr(key);
-                        let old = self.select_cell(table, field, &ksmt, &human_key, &mut cur)?;
-                        let fty = self.column_ty(table, field)?;
-                        let label = format!("{table}[{human_key}].{field}");
-                        let new_val = match op {
-                            AssignOp::Assign => self.conform(rhs_val, &fty),
-                            AssignOp::AddAssign | AssignOp::SubAssign => {
-                                self.compound_assign(&label, old, *op, rhs_val, value, &mut cur)?
-                            }
-                        };
-                        if let Some(new_smt) = new_val.smt_expr() {
-                            let arr = cur.tables.get_mut(&(table.clone(), field.clone()))?;
-                            let updated = format!("(store {arr} {ksmt} {new_smt})");
-                            *arr = self.symbols.short(column_sort(&fty), updated);
-                        }
-                    }
-                    LValue::Index { base, index, .. } => {
-                        let at = self.eval_expr(index, &mut cur, initial)?;
-                        let container = cur.vars.get(base)?.clone();
-                        let new_val = match op {
-                            AssignOp::Assign => rhs_val,
-                            AssignOp::AddAssign | AssignOp::SubAssign => {
-                                let label = format!("{base}[{}]", fmt::format_expr(index));
-                                let old =
-                                    self.read_elem(&container, base, index, at.clone(), &mut cur)?;
-                                self.compound_assign(&label, old, *op, rhs_val, value, &mut cur)?
-                            }
-                        };
-                        let changed =
-                            self.write_elem(container, base, index, at, new_val, &mut cur)?;
-                        cur.vars.insert(base.clone(), changed);
-                    }
-                }
+                self.assign(target, *op, value, &mut cur, initial)?;
                 self.exec_stmts(rest, tail, cur, initial, out_paths)
             }
             Stmt::Return { value, .. } => {
                 if let Some(Expr::Try { expr: inner, .. }) = value {
                     let paths = self.eval_try_source_paths(inner, &mut cur, initial)?;
                     for (mut pstate, raw) in paths {
-                        let rv = match self.split_try_val(&raw) {
-                            Some(Err(early)) => early,
-                            Some(Ok(unwrapped)) => unwrapped,
-                            None => raw,
-                        };
+                        let (Ok(rv) | Err(rv)) = self.split_try_val(raw)?;
                         pstate.return_val = Some(rv);
                         pstate.returned = true;
                         out_paths.push(pstate);
@@ -385,7 +286,7 @@ impl<'a> SmtBuilder<'a> {
                             };
                             for mut st in active {
                                 let depth = st.shadowed.len();
-                                st.bind(var, SymVal::Int(kval_smt.clone(), iv_ty.clone()));
+                                st.bind(var, SymVal::Int(kval_smt.clone(), iv_ty.clone()), None);
                                 for mut after in self.exec_block(body, st, initial)? {
                                     after.leave_scope(depth);
                                     if after.has_left() {
@@ -434,6 +335,105 @@ impl<'a> SmtBuilder<'a> {
                 self.exec_stmts(rest, tail, cur, initial, out_paths)
             }
         }
+    }
+
+    fn let_var(
+        &mut self,
+        name: &str,
+        ty: Option<&TypeExpr>,
+        mut v: SymVal,
+        state: &mut SymState,
+    ) -> Option<()> {
+        if let Some(ty) = ty {
+            v = self.conform(v, ty);
+            self.refine(None, name, &v, ty, state)?;
+        }
+        state.bind(name, v, ty);
+        Some(())
+    }
+
+    /// Gives the variable `name` a new value.
+    pub(super) fn set_var(&mut self, name: &str, v: SymVal, state: &mut SymState) -> Option<()> {
+        let v = match state.vars.get(name).map(SymVal::ty) {
+            Some(ty) => self.conform(v, &ty),
+            None => v,
+        };
+        if let Some(ty) = state.declared.get(name).cloned() {
+            self.refine(None, name, &v, &ty, state)?;
+        }
+        state.vars.insert(name.into(), v);
+        Some(())
+    }
+
+    /// The index or the key runs first and then the value. `op=` reads its place after that.
+    fn assign(
+        &mut self,
+        target: &LValue,
+        op: AssignOp,
+        value: &Expr,
+        state: &mut SymState,
+        initial: &SymState,
+    ) -> Option<()> {
+        match target {
+            LValue::Var(name, _) => {
+                let rhs = self.eval_binding(value, state, initial)?;
+                let old = state.vars.get(name)?.clone();
+                let new = self.compound_assign(name, old, op, rhs, value, state)?;
+                self.set_var(name, new, state)?;
+            }
+            LValue::Field { base, field, .. } => {
+                let place = format!("{base}.{field}");
+                let rhs = self.eval_binding(value, state, initial)?;
+                let types = self.types;
+                let (fields, ty) = match state.vars.get(base)? {
+                    SymVal::Struct(s, fields) => (fields, types.field(s, field)),
+                    SymVal::Variant(t, v, fields) => (fields, types.variant_field(t, v, field)),
+                    _ => return None,
+                };
+                let old = fields.get(field)?.clone();
+                let new = self.compound_assign(&place, old, op, rhs, value, state)?;
+                if let Some(ty) = ty {
+                    self.refine(None, &place, &new, ty, state)?;
+                }
+                let (SymVal::Struct(_, fields) | SymVal::Variant(_, _, fields)) =
+                    state.vars.get_mut(base)?
+                else {
+                    return None;
+                };
+                fields.insert(field.clone(), new);
+            }
+            LValue::TableField {
+                table, key, field, ..
+            } => {
+                let at = self.eval_scalar(key, state, initial)?;
+                let rhs = self.eval_binding(value, state, initial)?;
+                let human_key = fmt::format_expr(key);
+                let place = format!("{table}[{human_key}].{field}");
+                let old = self.select_cell(table, field, &at, &human_key, state)?;
+                let new = self.compound_assign(&place, old, op, rhs, value, state)?;
+                let types = self.types;
+                self.refine(None, &place, &new, types.field(table, field)?, state)?;
+                if let Some(new) = new.smt_expr() {
+                    let sort = column_sort(&self.column_ty(table, field)?);
+                    let column = state.tables.get_mut(&(table.clone(), field.clone()))?;
+                    let updated = format!("(store {column} {at} {new})");
+                    *column = self.symbols.short(sort, updated);
+                }
+            }
+            LValue::Index { base, index, .. } => {
+                let at = self.eval_expr(index, state, initial)?;
+                let mut new = self.eval_binding(value, state, initial)?;
+                let container = state.vars.get(base)?.clone();
+                if op != AssignOp::Assign {
+                    let place = format!("{base}[{}]", fmt::format_expr(index));
+                    let old = self.read_elem(&container, base, index, at.clone(), state)?;
+                    new = self.compound_assign(&place, old, op, new, value, state)?;
+                }
+                let changed = self.write_elem(container, base, index, at, new, state)?;
+                state.vars.insert(base.clone(), changed);
+            }
+        }
+        Some(())
     }
 
     /// Runs a nested block, including its tail, and ends its scope. The value of the tail is
@@ -494,7 +494,7 @@ impl<'a> SmtBuilder<'a> {
         }
 
         let mut ind_state = cur.clone();
-        self.havoc(effects, "inv", &mut ind_state);
+        self.havoc_proven(effects, "inv", &mut ind_state)?;
         for inv in invariants {
             let holds =
                 self.in_mode(known, |this| this.eval_scalar(inv, &mut ind_state, initial))?;
@@ -541,7 +541,7 @@ impl<'a> SmtBuilder<'a> {
         }
 
         let mut post_loop = cur;
-        self.havoc(effects, "postloop", &mut post_loop);
+        self.havoc_proven(effects, "postloop", &mut post_loop)?;
         for inv in invariants {
             let holds =
                 self.in_mode(known, |this| this.eval_scalar(inv, &mut post_loop, initial))?;
