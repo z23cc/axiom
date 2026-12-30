@@ -541,8 +541,12 @@ impl Checker<'_> {
             );
         }
         // Check Effects propagation
+        self.check_contract_call(call_name, target_fn, f, span);
         for eff in &target_fn.uses {
-            if !f.uses.contains(eff) && !self.handled_effects.contains(eff) {
+            if !f.uses.contains(eff)
+                && !self.handled_effects.contains(eff)
+                && !self.leaves_contract(eff)
+            {
                 self.error(
                     "UNDECLARED_EFFECT",
                     &f.name,
@@ -691,6 +695,7 @@ impl Checker<'_> {
                             if let Some(g) = &mut self.purity {
                                 g.call(vn, *vspan);
                             }
+                            self.check_contract_call(vn, fn_arg, f, *vspan);
                             if fn_arg.params.len() != fparams.len()
                                 || !self.type_assignable(&fn_arg.ret_ty, &fret)
                             {

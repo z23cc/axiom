@@ -13,6 +13,10 @@ fn mutates_vector(method: &str) -> bool {
     )
 }
 
+fn mutates_tensor(method: &str) -> bool {
+    matches!(method, "set" | "sgd_step")
+}
+
 impl Checker<'_> {
     /// Checks the arguments of `method` on `vector`, which has the type `vec_ty`.
     #[allow(clippy::too_many_arguments)]
@@ -155,6 +159,13 @@ impl Checker<'_> {
             {
                 g.effect(receiver, *span);
             }
+        }
+        if matches!(
+            receiver.as_str(),
+            "Time" | "Gpu" | "Task" | "Channel" | "Mem" | "Arena"
+        ) || receiver.starts_with("Channel<")
+        {
+            self.contract_effect(&format!("uses `{receiver}`"), f, *span);
         }
         // Built-in system effects & table operations!
         let builtin_ty = builtin_method_ty(receiver, method).unwrap_or(TypeExpr::Unit);
@@ -630,6 +641,9 @@ impl Checker<'_> {
                             if let Some(g) = &mut self.purity {
                                 g.effect("Channel", *span);
                             }
+                            if method != "len" {
+                                self.contract_effect("uses a channel", f, *span);
+                            }
                             if method == "send" {
                                 if let Some(a) = args.first() {
                                     self.check_sent(
@@ -660,6 +674,9 @@ impl Checker<'_> {
                     if vinfo.ty == TypeExpr::Named("Tensor".into()) {
                         if let Some(g) = &mut self.purity {
                             g.effect("Tensor", *span);
+                        }
+                        if mutates_tensor(method) && !vinfo.mutable {
+                            self.contract_effect(&format!("changes '{other}'"), f, *span);
                         }
                         if method == "save_gguf" {
                             self.require_effect("Fs", f, *span);
@@ -949,6 +966,7 @@ impl Checker<'_> {
                     }
                 } else if self.tables.contains_key(other) {
                     self.check_effect_and_tier_for_table(other, f, active_tier, *span);
+                    self.check_contract_table_call(other, method, f, *span);
                     let is_col_op = matches!(
                         method.as_str(),
                         "sum"
@@ -1187,6 +1205,9 @@ impl Checker<'_> {
                     graph.effect("write through borrowed container", *span);
                 }
             }
+            if writes && root_var.is_none() {
+                self.check_contract_element(receiver, f, env, *span);
+            }
             if n == "Vec" {
                 let vec = (receiver, "Vec");
                 self.check_vec_args(vec, method, args, f, active_tier, env, in_contract);
@@ -1242,6 +1263,11 @@ impl Checker<'_> {
                     if let Some(g) = &mut self.purity {
                         g.effect(n, *span);
                     }
+                }
+                if n == "Tensor" && mutates_tensor(method) && !root_mut {
+                    self.contract_effect(&format!("changes '{recv_label}'"), f, *span);
+                } else if parse_channel_elem_ty(n).is_some() && method != "len" {
+                    self.contract_effect("uses a channel", f, *span);
                 }
                 if n == "Tensor" && method == "save_gguf" {
                     self.require_effect("Fs", f, *span);

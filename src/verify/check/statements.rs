@@ -19,6 +19,11 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+        if let Stmt::Spawn { span, .. } | Stmt::Parallel { span, .. } | Stmt::ParFor { span, .. } =
+            stmt
+        {
+            self.contract_effect("starts a task", f, *span);
+        }
         match stmt {
             Stmt::Let {
                 mutable,
@@ -83,6 +88,7 @@ impl Checker<'_> {
                 let mut vi = self.new_var(final_ty, *mutable, linear, owned);
                 vi.guessed = ty.is_none() && Self::is_guess(value, env);
                 self.note_value(&vi, value, env);
+                self.check_contract_alias(&vi, value, f, env);
                 self.bind(env, name, vi, f, *span);
             }
             Stmt::Assign {
@@ -203,6 +209,7 @@ impl Checker<'_> {
                         span: tspan,
                     } => {
                         self.check_effect_and_tier_for_table(table, f, active_tier, *tspan);
+                        self.contract_effect(&format!("assigns '{table}.{field}'"), f, *tspan);
                         let kty = self.check_expr(
                             key,
                             f,
@@ -321,6 +328,7 @@ impl Checker<'_> {
                 if let LValue::Var(name, _) = target {
                     if let Some(info) = env.get(name).cloned() {
                         self.note_value(&info, value, env);
+                        self.check_contract_alias(&info, value, f, env);
                         if !self.moves.moved.contains_key(&info.binding_id) {
                             let info = VarInfo {
                                 moved: false,
@@ -487,28 +495,10 @@ impl Checker<'_> {
                     );
                 }
                 for inv in invariants {
-                    let saved = self.moves.clone();
-                    self.check_expr(
-                        inv,
-                        f,
-                        active_tier,
-                        &mut env.clone(),
-                        Some(&TypeExpr::Bool),
-                        true,
-                    );
-                    self.moves = saved;
+                    self.check_contract(inv, f, active_tier, env, &TypeExpr::Bool);
                 }
                 if let Some(dec) = decreases {
-                    let saved = self.moves.clone();
-                    let dty = self.check_expr(
-                        dec,
-                        f,
-                        active_tier,
-                        &mut env.clone(),
-                        Some(&TypeExpr::U64),
-                        true,
-                    );
-                    self.moves = saved;
+                    let dty = self.check_contract(dec, f, active_tier, env, &TypeExpr::U64);
                     if !dty.is_numeric() {
                         self.error(
                             "TYPE_MISMATCH",

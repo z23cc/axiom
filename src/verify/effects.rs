@@ -352,6 +352,11 @@ impl EffectScan<'_> {
 /// The node that code reaches when it starts a task.
 const SPAWN: &str = "spawn";
 
+/// The node that code reaches when it calls the method of a name, which can be a table.
+fn named_call(receiver: &str, method: &str) -> String {
+    format!("on:{receiver}.{method}")
+}
+
 /// Static call graph across top-level functions and `impl` methods, used to detect indirect
 /// (mutual) recursion that single-function `decreases` proofs cannot verify modularly.
 #[derive(Debug, Default)]
@@ -414,7 +419,20 @@ impl CallGraph {
         found
     }
 
+    /// Whether the function at the node `start` assigns a column or runs a method that `changes`
+    /// its receiver, also through other functions.
+    pub(super) fn changes_table(&self, start: &str, changes: impl Fn(&str, &str) -> bool) -> bool {
+        self.reaches(start, |node| {
+            let call = node.strip_prefix("on:").and_then(|n| n.rsplit_once('.'));
+            call.is_some_and(|(receiver, method)| changes(receiver, method))
+        })
+    }
+
     fn can_reach(&self, start: &str, target: &str) -> bool {
+        self.reaches(start, |node| node == target)
+    }
+
+    fn reaches(&self, start: &str, is_target: impl Fn(&str) -> bool) -> bool {
         let mut seen = BTreeSet::new();
         let mut stack = vec![start];
         while let Some(node) = stack.pop() {
@@ -423,7 +441,7 @@ impl CallGraph {
             }
             if let Some(nexts) = self.edges.get(node) {
                 for next in nexts {
-                    if next == target {
+                    if is_target(next) {
                         return true;
                     }
                     stack.push(next.as_str());
@@ -450,8 +468,10 @@ fn collect_stmt_calls(stmt: &Stmt, out: &mut BTreeSet<String>) {
         }
         Stmt::Assign { target, value, .. } => {
             match target {
-                LValue::Index { index: e, .. } | LValue::TableField { key: e, .. } => {
-                    collect_expr_calls(e, out);
+                LValue::Index { index: e, .. } => collect_expr_calls(e, out),
+                LValue::TableField { table, key, .. } => {
+                    out.insert(named_call(table, "="));
+                    collect_expr_calls(key, out);
                 }
                 LValue::Var(..) | LValue::Field { .. } => {}
             }
@@ -534,8 +554,14 @@ pub(crate) fn collect_expr_calls(e: &Expr, out: &mut BTreeSet<String>) {
                 collect_expr_calls(&arg.expr, out);
             }
         }
-        Expr::MethodCall { method, args, .. } => {
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
             out.insert(format!("method:{method}"));
+            out.insert(named_call(receiver, method));
             for arg in args {
                 collect_expr_calls(&arg.expr, out);
             }

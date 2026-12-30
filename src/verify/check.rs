@@ -1,6 +1,7 @@
 mod arenas;
 mod concurrency;
 mod conditions;
+mod contracts;
 mod expressions;
 mod impls;
 mod maps;
@@ -18,6 +19,7 @@ use crate::opt::concurrent::collect_free_vars_expr;
 use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns, OnUnknownType};
 use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
 use crate::opt::generic_types::alias_cycles;
+use crate::verify::effects::CallGraph;
 use crate::verify::expr_ty::{builtin_method_ty, closure_sig};
 pub(crate) use arenas::unsafe_arenas;
 use std::borrow::Cow;
@@ -370,6 +372,8 @@ fn check_items(m: &Module) -> (CheckResult, bool) {
         impl_methods,
         impl_traits,
         handled_effects: Vec::new(),
+        in_contract: false,
+        call_graph: None,
         active_type_params: BTreeSet::new(),
         active_type_bounds: BTreeMap::new(),
         has_arena: false,
@@ -747,6 +751,10 @@ struct Checker<'m> {
     impl_methods: BTreeMap<(String, String), FnDef>,
     impl_traits: BTreeSet<(String, String)>,
     handled_effects: Vec<String>,
+    /// Whether the code is a part of a contract, also inside of its blocks and closures.
+    in_contract: bool,
+    /// Built for the first contract that calls a function which uses a table.
+    call_graph: Option<CallGraph>,
     active_type_params: BTreeSet<String>,
     active_type_bounds: BTreeMap<String, Vec<String>>,
     has_arena: bool,
@@ -1399,16 +1407,7 @@ impl Checker<'_> {
 
         // Typecheck requires clauses (read-only)
         for req in &f.requires {
-            let saved_moved = self.moves.clone();
-            let rty = self.check_expr(
-                req,
-                f,
-                f.tier,
-                &mut env.clone(),
-                Some(&TypeExpr::Bool),
-                true,
-            );
-            self.moves = saved_moved;
+            let rty = self.check_contract(req, f, f.tier, &env, &TypeExpr::Bool);
             if rty != TypeExpr::Bool {
                 self.error(
                     "CONTRACT_NOT_BOOL",
@@ -1434,16 +1433,7 @@ impl Checker<'_> {
             self.bind(&mut ens_env, bind, vi, f, f.span);
         }
         for ens in &f.ensures {
-            let saved_moved = self.moves.clone();
-            let ety = self.check_expr(
-                ens,
-                f,
-                f.tier,
-                &mut ens_env.clone(),
-                Some(&TypeExpr::Bool),
-                true,
-            );
-            self.moves = saved_moved;
+            let ety = self.check_contract(ens, f, f.tier, &ens_env, &TypeExpr::Bool);
             if ety != TypeExpr::Bool {
                 self.error(
                     "CONTRACT_NOT_BOOL",
@@ -1676,6 +1666,10 @@ impl Checker<'_> {
     fn require_effect(&mut self, eff: &str, f: &FnDef, span: Span) {
         if let Some(g) = &mut self.purity {
             g.effect(eff, span);
+        }
+        if self.leaves_contract(eff) {
+            self.contract_effect(&format!("uses `{eff}`"), f, span);
+            return;
         }
         if !f.uses.iter().any(|u| u == eff) && !self.handled_effects.iter().any(|h| h == eff) {
             self.error(

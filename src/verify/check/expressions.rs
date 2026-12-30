@@ -928,6 +928,7 @@ impl Checker<'_> {
                 if let Some(g) = &mut self.purity {
                     g.effect("RPC", *span);
                 }
+                self.contract_effect("calls another tier", f, *span);
                 let rty = self.check_block(body, f, *tier, &mut env.clone(), expected);
                 if active_tier == Tier::Client && *tier == Tier::Server && rty.is_secret() {
                     self.error(
