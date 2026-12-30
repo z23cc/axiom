@@ -478,36 +478,48 @@ fn a_vector_keeps_the_type_of_its_elements_after_a_generic_call() {
     }
 }
 
-/// Native code reads the old element before the value, takes the key of a table after it, and
-/// folds the vector from before the call.
+/// First the key, then the value, and then the old element.
 #[test]
-fn the_interpreter_reads_an_element_after_the_key_and_the_value() {
+fn every_engine_reads_an_element_after_the_key_and_the_value() {
     for (body, value) in [
-        ("let mut v = [5]; v[0] += wipe(mut v); v[0]", "101"),
+        ("let mut v = [5]; v[0] += wipe(mut v); v[0]", 101),
         (
             "let mut m = Map<u64, u64>.new(); m[0] = 5; m[0] += wipe_map(mut m); m[0]",
-            "101",
+            101,
         ),
-        ("T[log(mut c, 1)].n = log(mut c, 2); c * 10 + T[1].n", "122"),
-        (
-            "T[log(mut c, 1)].n += log(mut c, 2); c * 10 + T[1].n",
-            "128",
-        ),
-        ("let mut v = [5]; v.fold(renew(mut v), |a, x| a + x)", "99"),
     ] {
+        let source = format!(
+            "module m
+             fn wipe(mut v: Vec<u64>) -> u64 {{ v[0] = 100; 1 }}
+             fn wipe_map(mut m: Map<u64, u64>) -> u64 {{ m[0] = 100; 1 }}
+             fn main() -> u64 {{ {body} }}"
+        );
+        engines::agree(&source, value);
+    }
+
+    // Wasm has no tables.
+    for (op, value) in [("=", "122"), ("+=", "128")] {
         let source = format!(
             "module m
              table T {{ n: u64 }}
              fn log(mut c: u64, n: u64) -> u64 {{ c = c * 10 + n; n }}
-             fn wipe(mut v: Vec<u64>) -> u64 {{ v[0] = 100; 1 }}
-             fn wipe_map(mut m: Map<u64, u64>) -> u64 {{ m[0] = 100; 1 }}
-             fn renew(mut v: Vec<u64>) -> u64 {{ v = [99]; 0 }}
              fn main() -> u64 uses {{ T }} {{
-                 T.insert(5); T.insert(6); let mut c = 0; {body}
+                 T.insert(5); T.insert(6); let mut c = 0;
+                 T[log(mut c, 1)].n {op} log(mut c, 2);
+                 c * 10 + T[1].n
              }}"
         );
-        engines::runs(&source, &[&["run"]], value);
+        engines::runs(&source, engines::ALL, value);
     }
+}
+
+/// Native code folds the vector from before the call.
+#[test]
+fn the_interpreter_folds_a_vector_after_the_first_value() {
+    let source = "module m
+        fn renew(mut v: Vec<u64>) -> u64 { v = [99]; 0 }
+        fn main() -> u64 { let mut v = [5]; v.fold(renew(mut v), |a, x| a + x) }";
+    engines::runs(source, &[&["run"]], "99");
 }
 
 /// Every NaN comes last, and two zeros keep their order.

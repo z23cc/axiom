@@ -2177,32 +2177,27 @@ fn an_indexed_assignment_runs_its_index_once_and_first() {
             format!("{map} m[0] += five_in(mut m); m.get(0) * 10 + m.get(1)"),
             86,
         ),
-    ] {
-        agree(&logged(items, &body), value);
-    }
-
-    // The interpreter still runs the value before the index.
-    for (body, value) in [
+        // The index stands before the value.
         (
             format!("let mut v = [1, 2, 3]; v[lg(mut c, 1)] += lg(mut c, 2); {vector}"),
-            "12143",
+            12143,
         ),
         (
             format!("let mut v = [1, 2, 3]; v[lg(mut c, 1)] = [lg(mut c, 2), 5].len(); {vector}"),
-            "12123",
+            12123,
         ),
         (
             format!(
                 "let mut v = [1, 2, 3]; v[c] = if c == 0 {{ c = 2; 7 }} else {{ 0 }}; {vector}"
             ),
-            "2723",
+            2723,
         ),
         (
             format!("{map} m[lg(mut c, 1)] += lg(mut c, 2); c * 10 + m.get(1)"),
-            "128",
+            128,
         ),
     ] {
-        runs(&logged(items, &body), &ALL[1..], value);
+        agree(&logged(items, &body), value);
     }
 }
 
@@ -2316,4 +2311,160 @@ fn a_local_name_hides_a_callback_or_a_function() {
          fn main() -> u64 { ap(double, 3) }",
         13,
     );
+}
+
+/// `x(x)` calls the function `x` if the variable `x` is a number.
+#[test]
+fn a_loop_variable_or_a_closure_parameter_does_not_hide_a_function() {
+    for (body, value) in [
+        ("let mut s = 0; for x in [1, 2, 3] { s += x(x); } s", 306),
+        (
+            "let v = [1, 2]; let mut s = 0;
+             for x in v.map(|x| x + 1) { s += x(x); }
+             for x in Range.new(0, 2) { s += x(x); }
+             s",
+            406,
+        ),
+        ("let v = [10, 20]; v.map(|x| x(x)).sum()", 230),
+        ("let f = |x| x(x); f(3)", 103),
+    ] {
+        agree(
+            &format!(
+                "module m
+                 fn x(n: u64) -> u64 {{ n + 100 }}
+                 fn main() -> u64 {{ {body} }}"
+            ),
+            value,
+        );
+    }
+}
+
+/// `Foo.f()` is the method of the variable `Foo` if it has one, and else the one of the struct.
+#[test]
+fn a_variable_with_the_name_of_a_struct_hides_only_the_methods_it_has() {
+    let program = |body: &str| {
+        format!(
+            "module m
+             struct Foo {{ v: u64 }}
+             impl Foo {{
+                 fn make(n: u64) -> Foo {{ Foo {{ v: n }} }}
+                 fn len() -> u64 {{ 77 }}
+                 fn val() -> u64 {{ 1 }}
+             }}
+             struct Bar {{ v: u64 }}
+             impl Bar {{ fn val(self) -> u64 {{ self.v }} }}
+             fn x(n: u64) -> u64 {{ n * 3 }}
+             fn main() -> u64 {{ {body} }}"
+        )
+    };
+    for (body, value) in [
+        // The variable is gone before the call. `x` is a number, so `x(x)` calls the function.
+        (
+            "if false { let Foo = 123; } let p = Foo.make(7); let x = p.v; x(x)",
+            21,
+        ),
+        ("let Foo = [1, 2]; Foo.len()", 2),
+        ("let Foo = 123; let p = Foo.make(7); p.v + Foo", 130),
+        (
+            "let Foo = Bar { v: 40 }; let p = Foo.make(5); p.v + Foo.val()",
+            45,
+        ),
+    ] {
+        agree(&program(body), value);
+    }
+
+    // The interpreter calls the method of the struct for the second variable.
+    let twice = "let mut r = 0; if true { let Foo = 9; r = Foo; }
+        let Foo = Bar { v: 40 }; let p = Foo.make(5); r + p.v + Foo.val()";
+    runs(&program(twice), &ALL[1..], "54");
+}
+
+/// A literal on the right of a struct with a `Drop` impl does not take its drop away.
+#[test]
+fn a_struct_beside_a_literal_keeps_its_drop() {
+    // Wasm has no tables. Both structs of the comparison are dropped.
+    runs(
+        "module m
+         table Log { v: u64 }
+         struct G { tag: u64 }
+         impl Drop for G { fn drop(self) uses { Log } { Log.insert(self.tag); } }
+         fn main() -> u64 uses { Log } {
+             let mut n = 0;
+             if true { let g = G { tag: 2 }; if g == G { tag: [1, 2].len() } { n = 100; } }
+             n + Log.len()
+         }",
+        ALL,
+        "102",
+    );
+}
+
+/// `get` can be a method of any struct, and then it can change something.
+#[test]
+fn an_index_that_is_a_method_call_runs_once() {
+    agree(
+        "module m
+         struct Cursor { pos: u64 }
+         impl Cursor { fn get(mut self) -> u64 { let p = self.pos; self.pos += 1; p } }
+         fn main() -> u64 {
+             let mut c = Cursor { pos: 0 }; let mut v = [10, 20, 30];
+             v[c.get()] += 5;
+             v[0] * 1000 + v[1] * 10 + c.pos
+         }",
+        15201,
+    );
+}
+
+/// `v[i] += e` runs `e` before it reads the element, so a fault of `e` comes first.
+#[test]
+fn a_fault_of_the_value_comes_before_the_one_of_the_index() {
+    let source = "module m
+        fn main() -> u64 { let z = 0; let mut v: Vec<u64> = []; v[0] += 1 / z; 1 }";
+    stops(source, "division by zero", 101);
+    let (out, err) = support::cli(source, &["run"], 1);
+    assert!(err.contains("div_by_zero"), "{out}{err}");
+}
+
+/// The same order holds for a closure that changes something, and in each round of a loop.
+#[test]
+fn a_closure_that_changes_something_reads_before_the_later_arguments() {
+    let items = "struct Pair { x: u64, y: u64 }
+         fn ap(f: fn(u64) -> u64, x: u64) -> u64 { f(1) + x }
+         fn size(f: fn(u64) -> u64, v: Vec<u64>) -> u64 { f(1) + v.len() }
+         fn five(a: u64, f: fn(u64) -> u64, b: u64, g: fn(u64) -> u64, d: u64) -> u64 {
+             a + f(1) * 10 + b + g(2) * 100 + d
+         }
+         fn renew(mut s: Pair) -> u64 { s = Pair { x: 99, y: 99 }; 0 }
+         fn set(mut n: u64) -> u64 { n = 50; 3 }";
+    for (body, value) in [
+        (
+            "let mut w = [1]; let mut s = Pair { x: 10, y: 20 };
+             let r = ap(|x| if true { w.push(s.x + x); s.x } else { 0 }, renew(mut s));
+             r * 1000 + s.x",
+            10099,
+        ),
+        (
+            "let r = five(lg(mut c, 1), |x| x + c, lg(mut c, 2), |x| x * 2 + c, lg(mut c, 3));
+             r * 1000 + c",
+            1626123,
+        ),
+        // The first round reads 1 and the second one 50.
+        (
+            "let mut w = [1]; let mut n = 1; let mut i = 0;
+             while i < 3 && ap(|x| if true { w.push(x); x + n } else { 0 }, set(mut n)) < 20 {
+                 i += 1;
+             }
+             i * 10 + w.len()",
+            13,
+        ),
+        (
+            "let mut n = 1; let mut i = 0; let mut t = 0;
+             while i < 2 && size(|x| x + n, [set(mut n)]) > 0 {
+                 i += 1; t += size(|x| x + n, [n, set(mut n)]);
+             }
+             t",
+            106,
+        ),
+    ] {
+        agree(&logged(items, body), value);
+    }
 }
