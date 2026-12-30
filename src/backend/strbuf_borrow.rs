@@ -135,9 +135,9 @@ fn consumer_borrows_only(op: &SsaOp, dst: ValueId, sb: ValueId, is_last_use: boo
             "axiom_smap_get" | "axiom_smap_has" | "axiom_smap_remove" => {
                 args.len() == 2 && args[0].1 != dst && args[1].1 == dst
             }
-            // axiom_smap_set copies the key (arg 1) into its own allocation,
-            // but stores the value (arg 2) as a raw word without copying.
-            "axiom_smap_set" => {
+            // Both copy the key (arg 1) into their own allocation, but `set` stores
+            // the value (arg 2) as a raw word without copying.
+            "axiom_smap_set" | "axiom_smap_packet" => {
                 args.len() == 3 && args[0].1 != dst && args[1].1 == dst && args[2].1 != dst
             }
             // Self-append (`sb.push_str(sb.as_str())`) keeps an owned copy so
@@ -224,6 +224,7 @@ fn op_safe_while_borrowed(op: &SsaOp) -> bool {
                 | "axiom_smap_len"
                 | "axiom_smap_remove"
                 | "axiom_smap_set"
+                | "axiom_smap_packet"
                 | "axiom_map_get"
                 | "axiom_map_has"
                 | "axiom_map_len"
