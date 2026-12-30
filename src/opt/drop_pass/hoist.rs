@@ -294,12 +294,11 @@ pub(super) fn expr_will_hoist_temp(
                     .is_some()
         }
         Expr::Binary { op, lhs, rhs, .. } => {
-            if matches!(op, BinOp::And | BinOp::Or) {
-                expr_will_hoist_temp(lhs, var_types, borrowed_vars, soa_ret_vars, ip)
-            } else {
-                expr_will_hoist_temp(lhs, var_types, borrowed_vars, soa_ret_vars, ip)
-                    || expr_will_hoist_temp(rhs, var_types, borrowed_vars, soa_ret_vars, ip)
-            }
+            let hoists = |e: &Expr| {
+                expr_will_hoist_temp(e, var_types, borrowed_vars, soa_ret_vars, ip)
+                    || compared_ctor(*op, e, var_types, borrowed_vars, soa_ret_vars, ip).is_some()
+            };
+            hoists(lhs) || (!matches!(op, BinOp::And | BinOp::Or) && hoists(rhs))
         }
         Expr::Unary { expr: x, .. }
         | Expr::TableIndex { key: x, .. }
@@ -329,6 +328,22 @@ pub(super) fn expr_will_hoist_temp(
             FormatPart::Lit(_) => false,
         }),
     }
+}
+
+/// What `infer_owned_ctor` says about an operand of `==` or `!=`. The operator only reads a fresh
+/// value and does not keep it, like a call.
+fn compared_ctor(
+    op: BinOp,
+    operand: &Expr,
+    var_types: &BTreeMap<String, TypeExpr>,
+    borrowed_vars: &BTreeSet<String>,
+    soa_ret_vars: &BTreeSet<String>,
+    ip: &InterprocInfo,
+) -> Option<(TypeExpr, OwnedKind, Provenance)> {
+    if !matches!(op, BinOp::Eq | BinOp::Ne) {
+        return None;
+    }
+    infer_owned_ctor(operand, None, var_types, borrowed_vars, soa_ret_vars, ip)
 }
 
 pub(super) fn should_bind_ord_prefix(
@@ -982,11 +997,19 @@ pub(super) fn hoist_owned_temps_in_expr(
             }
         }
         Expr::Binary { op, lhs, rhs, .. } => {
-            if matches!(op, BinOp::And | BinOp::Or) {
-                // Never hoist temporaries out of a short-circuit RHS; desugar_short_circuit_expr
-                // already converts short-circuit operators with RHS temporaries/moves into `if`.
+            let op = *op;
+            // Never hoist temporaries out of a short-circuit RHS; desugar_short_circuit_expr
+            // already converts short-circuit operators with RHS temporaries/moves into `if`.
+            let rhs_hoists = !matches!(op, BinOp::And | BinOp::Or)
+                && (expr_will_hoist_temp(rhs, var_types, borrowed_vars, soa_ret_vars, ip)
+                    || compared_ctor(op, rhs, var_types, borrowed_vars, soa_ret_vars, ip)
+                        .is_some());
+            for (operand, is_lhs) in [(lhs, true), (rhs, false)] {
+                if !is_lhs && !rhs_hoists {
+                    break;
+                }
                 hoist_owned_temps_in_expr(
-                    lhs,
+                    operand,
                     in_arena,
                     ip,
                     var_kinds,
@@ -1002,30 +1025,38 @@ pub(super) fn hoist_owned_temps_in_expr(
                     inserted,
                     moves_tracked,
                 );
-                return;
-            }
-            let rhs_hoists = expr_will_hoist_temp(rhs, var_types, borrowed_vars, soa_ret_vars, ip);
-            hoist_owned_temps_in_expr(
-                lhs,
-                in_arena,
-                ip,
-                var_kinds,
-                var_types,
-                borrowed_vars,
-                soa_ret_vars,
-                out,
-                stmt_temps,
-                local_owned,
-                outer_live,
-                flags,
-                counter,
-                inserted,
-                moves_tracked,
-            );
-            if rhs_hoists {
-                if should_bind_ord_prefix(lhs, ParamMode::Read, false, var_types, ip) {
+                if let Some((ty, kind, prov)) =
+                    compared_ctor(op, operand, var_types, borrowed_vars, soa_ret_vars, ip)
+                {
+                    let span = operand.span();
+                    hoist_single_owned_temp(
+                        operand,
+                        span,
+                        ty,
+                        kind,
+                        prov,
+                        in_arena,
+                        ip,
+                        var_kinds,
+                        var_types,
+                        borrowed_vars,
+                        soa_ret_vars,
+                        out,
+                        stmt_temps,
+                        local_owned,
+                        outer_live,
+                        flags,
+                        counter,
+                        inserted,
+                        moves_tracked,
+                    );
+                }
+                if is_lhs
+                    && rhs_hoists
+                    && should_bind_ord_prefix(operand, ParamMode::Read, false, var_types, ip)
+                {
                     bind_ord_prefix_expr(
-                        lhs.as_mut(),
+                        operand,
                         false,
                         in_arena,
                         ip,
@@ -1043,23 +1074,6 @@ pub(super) fn hoist_owned_temps_in_expr(
                         moves_tracked,
                     );
                 }
-                hoist_owned_temps_in_expr(
-                    rhs,
-                    in_arena,
-                    ip,
-                    var_kinds,
-                    var_types,
-                    borrowed_vars,
-                    soa_ret_vars,
-                    out,
-                    stmt_temps,
-                    local_owned,
-                    outer_live,
-                    flags,
-                    counter,
-                    inserted,
-                    moves_tracked,
-                );
             }
         }
         Expr::Unary { expr: x, .. }

@@ -611,21 +611,6 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                     self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond: c }, *span);
                     return Ok(self.emit_unit(*span));
                 }
-                if callee == "assert_eq" && args.len() == 2 {
-                    let a = self.lower_expr(&args[0].expr, env)?;
-                    let b = self.lower_expr(&args[1].expr, env)?;
-                    let cmp = self.emit_ty(
-                        TypeExpr::Bool,
-                        SsaOp::BinOp {
-                            op: BinOp::Eq,
-                            lhs: a,
-                            rhs: b,
-                        },
-                        *span,
-                    );
-                    self.emit_ty(TypeExpr::Unit, SsaOp::Assert { cond: cmp }, *span);
-                    return Ok(self.emit_unit(*span));
-                }
                 if let Some(&ef) = self.module.extern_fns.get(callee.as_str()) {
                     let mut cargs = Vec::with_capacity(args.len());
                     for (arg, param) in args.iter().zip(ef.params.iter()) {

@@ -549,11 +549,21 @@ impl<'a> Interpreter<'a> {
     }
 }
 
+/// What `a == b` says. `lower_struct_eq` makes compiled code compare aggregates in the same way.
 fn values_eq(a: &Value, b: &Value) -> bool {
+    let fields_eq = |xs: &BTreeMap<String, Value>, ys: &BTreeMap<String, Value>| {
+        let mut pairs = xs.iter().zip(ys);
+        xs.len() == ys.len() && pairs.all(|((f, x), (g, y))| f == g && values_eq(x, y))
+    };
     match (a, b) {
-        (Value::F64(x), Value::F64(y)) => (x - y).abs() < 1e-9,
+        (Value::F64(_), _) | (_, Value::F64(_)) => a.as_f64() == b.as_f64(),
+        (Value::Struct(s, xs), Value::Struct(t, ys)) => s == t && fields_eq(xs, ys),
+        (Value::Variant(s, v, xs), Value::Variant(t, w, ys)) => {
+            s == t && v == w && fields_eq(xs, ys)
+        }
         _ => match (a.as_i128(), b.as_i128()) {
-            (Some(x), Some(y)) => x == y,
+            // A `u64` that meets an `i64` becomes `i64`, see `same_int_ty`.
+            (Some(x), Some(y)) => x as u64 == y as u64,
             _ => a == b,
         },
     }

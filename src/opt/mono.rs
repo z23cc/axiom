@@ -36,8 +36,10 @@ pub fn specialize_module(m: &mut Module) -> MonoStats {
     let mut stats = if scalar {
         MonoStats::default()
     } else {
+        crate::opt::struct_eq::lower_assert_eq(m);
         lower_high_level_constructs(m)
     };
+    crate::opt::struct_eq::lower_struct_eq(m);
     let (drops, moves) = crate::opt::drop_pass::insert_deterministic_drops(m);
     stats.auto_drops_inserted = drops;
     stats.ownership_moves_tracked = moves;

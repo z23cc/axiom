@@ -258,7 +258,6 @@ pub(super) fn infer_expr_type(
 /// tracking interprocedural `take` ownership moves, nested struct ownership, and conditional moves.
 /// Returns `(auto_drops_inserted, ownership_moves_tracked)`.
 pub fn insert_deterministic_drops(m: &mut Module) -> (usize, usize) {
-    crate::opt::struct_eq::lower_struct_eq(m);
     let mut structs: BTreeMap<String, StructDef> = BTreeMap::new();
     let mut enums: BTreeMap<String, TypestateDef> = BTreeMap::new();
     let mut type_aliases: BTreeMap<String, TypeExpr> = BTreeMap::new();

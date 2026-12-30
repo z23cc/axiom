@@ -1,15 +1,47 @@
 //! `==` and `!=` on structs, tuples and enums compare the variant and every field.
 //!
-//! An engine only compares words, floats and strings. On an aggregate a word is its address or its
-//! first field, so this pass turns the operator into a call of a function that it makes for the type.
-//! Containers inside an aggregate still compare by identity.
+//! Compiled code only compares words, floats and strings. On an aggregate a word is its address or
+//! its first field, so this pass turns the operator into a call of a function that it makes for the
+//! type. The interpreter compares the values itself. Containers inside an aggregate still compare
+//! by identity.
 
 use crate::ast::*;
 use crate::opt::generic_fns::{lookup, Env};
+use crate::opt::generic_types::{map_module_types, Rewrite};
 use crate::verify::expr_ty::{vec_elem_ty, DeclaredTypes};
 use std::collections::{BTreeMap, BTreeSet};
 
-const PREFIX: &str = "__ax_eq_";
+/// A name in a program cannot contain a `$`.
+const PREFIX: &str = "__ax_eq$";
+
+/// Turns `assert_eq(a, b)` into `assert(a == b)`, so that both compare in the same way. The
+/// interpreter keeps the call for its message.
+pub(crate) fn lower_assert_eq(m: &mut Module) {
+    map_module_types(m, &AssertEq);
+}
+
+struct AssertEq;
+
+impl Rewrite for AssertEq {
+    fn ty(&self, ty: &TypeExpr) -> TypeExpr {
+        ty.clone()
+    }
+
+    fn expr(&self, e: &mut Expr) {
+        let Expr::Call { callee, args, span } = e else {
+            return;
+        };
+        if callee != "assert_eq" {
+            return;
+        }
+        if let [lhs, rhs] = args.as_mut_slice() {
+            let take = |arg: &mut CallArg| std::mem::replace(&mut arg.expr, Expr::UnitLit(*span));
+            let same = binary(BinOp::Eq, take(lhs), take(rhs), *span);
+            *callee = "assert".into();
+            *args = vec![CallArg::read(same)];
+        }
+    }
+}
 
 pub(crate) fn lower_struct_eq(m: &mut Module) {
     let mut shapes = BTreeMap::new();
@@ -27,7 +59,11 @@ pub(crate) fn lower_struct_eq(m: &mut Module) {
     if shapes.is_empty() {
         return;
     }
-    let types = DeclaredTypes::of(m);
+    // A comparison can be an operand of another one, so its new form needs a type too.
+    let mut types = DeclaredTypes::of(m);
+    for name in shapes.keys() {
+        types.record_fn(&compare_fn(name, Expr::UnitLit(Span::default())));
+    }
     let mut pass = StructEq {
         types,
         shapes,
@@ -40,9 +76,45 @@ pub(crate) fn lower_struct_eq(m: &mut Module) {
     let mut done = BTreeSet::new();
     while let Some(name) = pass.needed.pop_first() {
         if done.insert(name.clone()) {
-            let compare = pass.compare_fn(&name);
-            m.items.push(Item::Fn(compare));
+            let same = pass.equal_values(&name);
+            m.items.push(Item::Fn(compare_fn(&name, same)));
         }
+    }
+}
+
+/// `fn __ax_eq$T(a: T, b: T) -> bool { same }`
+fn compare_fn(ty: &str, same: Expr) -> FnDef {
+    let span = Span::default();
+    let param = |name: &str| Param {
+        mode: ParamMode::Read,
+        name: name.into(),
+        ty: TypeExpr::Named(ty.into()),
+        span,
+    };
+    FnDef {
+        tier: Tier::Shared,
+        reactive: false,
+        memo: false,
+        fast_math: false,
+        is_priv: false,
+        origin_module: None,
+        name: format!("{PREFIX}{ty}"),
+        type_params: Vec::new(),
+        type_bounds: Vec::new(),
+        params: vec![param("a"), param("b")],
+        ret_ty: TypeExpr::Bool,
+        uses: Vec::new(),
+        fails: Vec::new(),
+        requires: Vec::new(),
+        ensures_bind: None,
+        ensures: Vec::new(),
+        decreases: None,
+        body: Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(same)),
+            span,
+        },
+        span,
     }
 }
 
@@ -133,46 +205,16 @@ impl StructEq {
             .unwrap_or(Expr::BoolLit(true, span))
     }
 
-    fn compare_fn(&mut self, name: &str) -> FnDef {
+    /// Whether the variables `a` and `b` of type `name` are equal.
+    fn equal_values(&mut self, name: &str) -> Expr {
         let span = Span::default();
-        let body = match self.shapes[name].clone() {
+        match self.shapes[name].clone() {
             Shape::Struct(fields) => self.equal_fields(&fields, "a", "b", span),
-            Shape::Enum(variants) => self.compare_variants(name, &variants, span),
-        };
-        let param = |name: &str, ty: &str| Param {
-            mode: ParamMode::Read,
-            name: name.into(),
-            ty: TypeExpr::Named(ty.into()),
-            span,
-        };
-        FnDef {
-            tier: Tier::Shared,
-            reactive: false,
-            memo: false,
-            fast_math: false,
-            is_priv: false,
-            origin_module: None,
-            name: format!("{PREFIX}{name}"),
-            type_params: Vec::new(),
-            type_bounds: Vec::new(),
-            params: vec![param("a", name), param("b", name)],
-            ret_ty: TypeExpr::Bool,
-            uses: Vec::new(),
-            fails: Vec::new(),
-            requires: Vec::new(),
-            ensures_bind: None,
-            ensures: Vec::new(),
-            decreases: None,
-            body: Block {
-                stmts: Vec::new(),
-                tail: Some(Box::new(body)),
-                span,
-            },
-            span,
+            Shape::Enum(variants) => self.equal_variants(name, &variants, span),
         }
     }
 
-    fn compare_variants(&mut self, name: &str, variants: &[StateVariant], span: Span) -> Expr {
+    fn equal_variants(&mut self, name: &str, variants: &[StateVariant], span: Span) -> Expr {
         let arm = |variant: &StateVariant, bind: &str, body: Expr| MatchArm {
             pattern: Pattern::Variant {
                 typestate: name.into(),
@@ -341,12 +383,11 @@ impl StructEq {
                 }
                 let operand = |e| {
                     let ty = self.types.expr_ty(e, &lookup(env))?;
-                    Some((self.aggregate(&ty), ty))
+                    Some((self.aggregate(&ty)?, ty))
                 };
+                // Code generation refuses the operands that this leaves alone.
                 let ty = match (operand(lhs), operand(rhs)) {
-                    (Some((Some(a), ty)), Some((Some(b), _))) if a == b => ty,
-                    // The parameter of a closure has no known type.
-                    (Some((Some(_), ty)), None) | (None, Some((Some(_), ty))) => ty,
+                    (Some((a, ty)), Some((b, _))) if a == b => ty,
                     _ => return,
                 };
                 let (op, span) = (*op, *span);

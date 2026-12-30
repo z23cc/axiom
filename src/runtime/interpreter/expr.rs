@@ -678,23 +678,26 @@ impl<'a> Interpreter<'a> {
         old_env: Option<&BTreeMap<String, Value>>,
         old_tables: Option<&BTreeMap<String, Vec<BTreeMap<String, Value>>>>,
     ) -> Result<Value, RuntimeFault> {
-        if let Some(Value::FnRef(target_name)) = env.get(callee).cloned() {
-            if self.probe.is_some() {
-                return Err(live::unsupported("indirect calls"));
+        // The variable of a function reference can have the name of another function.
+        let target = match env.get(callee) {
+            Some(Value::FnRef(target)) if self.probe.is_none() => Some(target.clone()),
+            Some(Value::FnRef(_)) => return Err(live::unsupported("indirect calls")),
+            Some(Value::ClosureVal(cparams, cbody, captured)) => {
+                let (cparams, cbody) = (cparams.clone(), cbody.clone());
+                let captured = captured.clone();
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
+                }
+                let mut cenv = Arc::unwrap_or_clone(captured);
+                for (p, v) in cparams.into_iter().zip(eval_args) {
+                    cenv.insert(p, v);
+                }
+                return self.eval_own_body(&cbody, &mut cenv, old_env, old_tables);
             }
-            return self.eval_call(&target_name, args, env, old_env, old_tables);
-        }
-        if let Some(Value::ClosureVal(cparams, cbody, captured)) = env.get(callee).cloned() {
-            let mut eval_args = Vec::with_capacity(args.len());
-            for a in args {
-                eval_args.push(self.eval_expr(&a.expr, env, old_env, old_tables)?);
-            }
-            let mut cenv = Arc::unwrap_or_clone(captured);
-            for (p, v) in cparams.into_iter().zip(eval_args) {
-                cenv.insert(p, v);
-            }
-            return self.eval_own_body(&cbody, &mut cenv, old_env, old_tables);
-        }
+            _ => None,
+        };
+        let callee = target.as_deref().unwrap_or(callee);
         if callee == "assert" && args.len() == 1 {
             let v = self.eval_expr(&args[0].expr, env, old_env, old_tables)?;
             if v.as_bool() != Some(true) {
