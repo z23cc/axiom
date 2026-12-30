@@ -2202,52 +2202,65 @@ void axiom_out_u64(uint64_t v) {
         v /= 10;
     } while (v != 0);
     size_t n = (size_t)(24 - pos);
-    out_ensure(n);
-    memcpy(g_out_buf + g_out_len, tmp + pos, n);
-    g_out_len += n;
-    g_out_buf[g_out_len] = '\0';
+    pthread_mutex_lock(&g_out_mu);
+    out_append_locked(tmp + pos, n);
+    pthread_mutex_unlock(&g_out_mu);
 }
 
 void axiom_out_slice(const char* src, uint64_t start, uint64_t len) {
     if (!src || len == 0) return;
     size_t slen = ax_strlen_fast(src);
     if (start >= slen) return;
-    if (start + len > slen) len = slen - start;
-    out_ensure((size_t)len);
-    memcpy(g_out_buf + g_out_len, src + start, (size_t)len);
-    g_out_len += (size_t)len;
-    g_out_buf[g_out_len] = '\0';
+    uint64_t avail = (uint64_t)(slen - (size_t)start);
+    if (len > avail) len = avail;
+    pthread_mutex_lock(&g_out_mu);
+    out_append_locked(src + start, (size_t)len);
+    pthread_mutex_unlock(&g_out_mu);
 }
 
 uint64_t axiom_out_len(void) {
-    return (uint64_t)g_out_len;
+    pthread_mutex_lock(&g_out_mu);
+    uint64_t len = (uint64_t)g_out_len;
+    pthread_mutex_unlock(&g_out_mu);
+    return len;
 }
 
 int8_t axiom_out_write_file(const char* path) {
     if (!path) return 0;
+    pthread_mutex_lock(&g_out_mu);
     FILE* f = fopen(path, "wb");
-    if (!f) return 0;
+    if (!f) {
+        pthread_mutex_unlock(&g_out_mu);
+        return 0;
+    }
     if (g_out_len > 0 && g_out_buf) {
         fwrite(g_out_buf, 1, g_out_len, f);
     }
     fclose(f);
+    pthread_mutex_unlock(&g_out_mu);
     return 1;
 }
 
 void axiom_out_byte(uint64_t b) {
-    out_ensure(1);
-    g_out_buf[g_out_len++] = (char)(uint8_t)(b & 0xFF);
-    g_out_buf[g_out_len] = '\0';
+    pthread_mutex_lock(&g_out_mu);
+    out_byte_locked(b);
+    pthread_mutex_unlock(&g_out_mu);
 }
 
 const char* axiom_out_snapshot(void) {
-    char* copy = (char*)malloc(g_out_len + 1);
-    if (!copy) return "";
-    if (g_out_len > 0 && g_out_buf) {
-        memcpy(copy, g_out_buf, g_out_len);
+    pthread_mutex_lock(&g_out_mu);
+    size_t len = g_out_len;
+    char* copy = (char*)malloc(len + 1);
+    if (!copy) {
+        pthread_mutex_unlock(&g_out_mu);
+        ax_fault(102, "Out allocation failed");
     }
-    copy[g_out_len] = '\0';
-    ax_str_len_insert(ax_str_len(), copy, g_out_len);
+    if (len > 0 && g_out_buf) {
+        memcpy(copy, g_out_buf, len);
+    }
+    copy[len] = '\0';
+    pthread_mutex_unlock(&g_out_mu);
+    ax_str_len_insert(ax_str_len(), copy, len);
     return copy;
 }
 
@@ -2320,7 +2333,11 @@ static int ensure_z3_daemon(void) {
 }
 
 uint64_t axiom_io_check_z3_buf(void) {
-    if (!ensure_z3_daemon()) return 2;
+    pthread_mutex_lock(&g_out_mu);
+    if (!ensure_z3_daemon()) {
+        pthread_mutex_unlock(&g_out_mu);
+        return 2;
+    }
     fputs("(reset)\n", g_z3_in);
     if (g_out_len > 0 && g_out_buf) {
         fwrite(g_out_buf, 1, g_out_len, g_z3_in);
@@ -2337,6 +2354,7 @@ uint64_t axiom_io_check_z3_buf(void) {
             else if (strncmp(line, "sat", 3) == 0) result = 1;
         }
     }
+    pthread_mutex_unlock(&g_out_mu);
     return result;
 }
 
@@ -2396,23 +2414,30 @@ static void ax_sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
     }
 }
 
-static void out_put_be32(uint32_t v) {
-    axiom_out_byte((v >> 24) & 0xFF);
-    axiom_out_byte((v >> 16) & 0xFF);
-    axiom_out_byte((v >> 8) & 0xFF);
-    axiom_out_byte(v & 0xFF);
+static void out_put_be32_locked(uint32_t v) {
+    out_byte_locked((v >> 24) & 0xFF);
+    out_byte_locked((v >> 16) & 0xFF);
+    out_byte_locked((v >> 8) & 0xFF);
+    out_byte_locked(v & 0xFF);
 }
 
-static void out_put_be64(uint64_t v) {
-    out_put_be32((uint32_t)(v >> 32));
-    out_put_be32((uint32_t)(v & 0xFFFFFFFFULL));
+static void out_put_be64_locked(uint64_t v) {
+    out_put_be32_locked((uint32_t)(v >> 32));
+    out_put_be32_locked((uint32_t)(v & 0xFFFFFFFFULL));
 }
 
 void axiom_out_sign_macho(uint64_t code_limit) {
-    if (code_limit == 0 || g_out_len < (size_t)code_limit || !g_out_buf) return;
+    pthread_mutex_lock(&g_out_mu);
+    if (code_limit == 0 || g_out_len < (size_t)code_limit || !g_out_buf) {
+        pthread_mutex_unlock(&g_out_mu);
+        return;
+    }
     uint32_t n_slots = (uint32_t)((code_limit + 4095) / 4096);
     uint8_t* hashes = (uint8_t*)malloc((size_t)n_slots * 32);
-    if (!hashes) return;
+    if (!hashes) {
+        pthread_mutex_unlock(&g_out_mu);
+        return;
+    }
     for (uint32_t s = 0; s < n_slots; s++) {
         size_t off = (size_t)s * 4096;
         size_t rem = (size_t)code_limit - off;
@@ -2426,37 +2451,38 @@ void axiom_out_sign_macho(uint64_t code_limit) {
     uint32_t cd_len = hash_off + n_slots * 32;
     uint32_t super_len = 12 + 8 + cd_len;
 
-    out_put_be32(0xfade0cc0);
-    out_put_be32(super_len);
-    out_put_be32(1);
-    out_put_be32(0);
-    out_put_be32(20);
+    out_put_be32_locked(0xfade0cc0);
+    out_put_be32_locked(super_len);
+    out_put_be32_locked(1);
+    out_put_be32_locked(0);
+    out_put_be32_locked(20);
 
-    out_put_be32(0xfade0c02);
-    out_put_be32(cd_len);
-    out_put_be32(0x00020400);
-    out_put_be32(0x00020002);
-    out_put_be32(hash_off);
-    out_put_be32(ident_off);
-    out_put_be32(0);
-    out_put_be32(n_slots);
-    out_put_be32((uint32_t)code_limit);
-    axiom_out_byte(32);
-    axiom_out_byte(2);
-    axiom_out_byte(0);
-    axiom_out_byte(12);
-    out_put_be32(0);
-    out_put_be32(0);
-    out_put_be32(0);
-    out_put_be32(0);
-    out_put_be64(0);
-    out_put_be64(0);
-    out_put_be64(code_limit);
-    out_put_be64(1);
+    out_put_be32_locked(0xfade0c02);
+    out_put_be32_locked(cd_len);
+    out_put_be32_locked(0x00020400);
+    out_put_be32_locked(0x00020002);
+    out_put_be32_locked(hash_off);
+    out_put_be32_locked(ident_off);
+    out_put_be32_locked(0);
+    out_put_be32_locked(n_slots);
+    out_put_be32_locked((uint32_t)code_limit);
+    out_byte_locked(32);
+    out_byte_locked(2);
+    out_byte_locked(0);
+    out_byte_locked(12);
+    out_put_be32_locked(0);
+    out_put_be32_locked(0);
+    out_put_be32_locked(0);
+    out_put_be32_locked(0);
+    out_put_be64_locked(0);
+    out_put_be64_locked(0);
+    out_put_be64_locked(code_limit);
+    out_put_be64_locked(1);
 
-    for (uint32_t i = 0; i < ident_len; i++) axiom_out_byte((uint8_t)ident[i]);
-    for (uint32_t i = 0; i < n_slots * 32; i++) axiom_out_byte(hashes[i]);
+    for (uint32_t i = 0; i < ident_len; i++) out_byte_locked((uint8_t)ident[i]);
+    for (uint32_t i = 0; i < n_slots * 32; i++) out_byte_locked(hashes[i]);
     free(hashes);
+    pthread_mutex_unlock(&g_out_mu);
 }
 
 static void ax_bytes_to_hex(const uint8_t hash[32], char hex[65]) {
@@ -2469,7 +2495,11 @@ static void ax_bytes_to_hex(const uint8_t hash[32], char hex[65]) {
 }
 
 void axiom_out_append_cert(const char* target, uint64_t z3_proven) {
-    if (!g_out_buf || g_out_len == 0) return;
+    pthread_mutex_lock(&g_out_mu);
+    if (!g_out_buf || g_out_len == 0) {
+        pthread_mutex_unlock(&g_out_mu);
+        return;
+    }
     const char* tgt = (target && target[0]) ? target : "self-hosted";
     size_t bin_len = g_out_len;
     uint8_t bin_hash[32], merkle_hash[32], cert_hash[32];
@@ -2503,12 +2533,17 @@ void axiom_out_append_cert(const char* target, uint64_t z3_proven) {
         "\"obligations_proven\":%llu,\"obligations_checked\":%llu,\"cert_sha256\":\"%s\"}",
         tgt, bin_hex, (unsigned long long)bin_len, merkle_hex,
         (unsigned long long)z3_proven, (unsigned long long)z3_proven, cert_hex);
-    if (jlen <= 0) return;
-    axiom_out_str(json_buf);
-    uint64_t clen = (uint64_t)jlen;
-    for (int i = 0; i < 8; i++) axiom_out_byte((clen >> (i * 8)) & 0xFF);
+    if (jlen <= 0) {
+        pthread_mutex_unlock(&g_out_mu);
+        return;
+    }
+    size_t jn = (size_t)jlen < sizeof(json_buf) ? (size_t)jlen : sizeof(json_buf) - 1;
+    out_append_locked(json_buf, jn);
+    uint64_t clen = (uint64_t)jn;
+    for (int i = 0; i < 8; i++) out_byte_locked((clen >> (i * 8)) & 0xFF);
     const char magic[8] = {'A','X','C','E','R','T','0','1'};
-    for (int i = 0; i < 8; i++) axiom_out_byte((uint8_t)magic[i]);
+    for (int i = 0; i < 8; i++) out_byte_locked((uint8_t)magic[i]);
+    pthread_mutex_unlock(&g_out_mu);
 }
 
 void ax_cpu_map_u64(uint64_t* col, uint64_t len, uint64_t mul, uint64_t add) {
@@ -3983,15 +4018,35 @@ typedef struct {
     size_t idx;
 } AxGcdChunk;
 
+static inline uint64_t ax_div_ceil_u64(uint64_t a, uint64_t b) {
+    return a / b + (a % b != 0 ? 1ULL : 0ULL);
+}
+
+static inline void ax_chunk_bounds(uint64_t start, uint64_t end,
+                                   uint64_t chunk_sz, uint64_t idx,
+                                   uint64_t* lo_out, uint64_t* hi_out) {
+    uint64_t total = end - start;
+    uint64_t off;
+    if (chunk_sz == 0 || __builtin_mul_overflow(idx, chunk_sz, &off) || off >= total) {
+        *lo_out = end;
+        *hi_out = end;
+        return;
+    }
+    uint64_t lo = start + off;
+    uint64_t rem = total - off;
+    uint64_t len = chunk_sz < rem ? chunk_sz : rem;
+    *lo_out = lo;
+    *hi_out = lo + len;
+}
+
 static void ax_gcd_run_chunk(void* raw) {
     ax_str_len_forget_all();
     AxGcdChunk* c = (AxGcdChunk*)raw;
     AxGcdParForCtx* p = c->loop;
     AxMemScope* prev = g_ax_mem_scope;
     g_ax_mem_scope = p->scope;
-    uint64_t lo = p->start + (uint64_t)c->idx * p->chunk_sz;
-    uint64_t hi = lo + p->chunk_sz;
-    if (hi > p->end) hi = p->end;
+    uint64_t lo, hi;
+    ax_chunk_bounds(p->start, p->end, p->chunk_sz, (uint64_t)c->idx, &lo, &hi);
     if (lo < hi) {
         ax_run_task(p->fault, NULL, p->fn, lo, hi, p->ctx);
         atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
@@ -4007,6 +4062,27 @@ static void ax_gcd_parfor_cb(void* raw, size_t idx) {
     } else {
         ax_on_task_stack(ax_gcd_run_chunk, &c);
     }
+}
+#else
+static inline uint64_t ax_div_ceil_u64(uint64_t a, uint64_t b) {
+    return a / b + (a % b != 0 ? 1ULL : 0ULL);
+}
+
+static inline void ax_chunk_bounds(uint64_t start, uint64_t end,
+                                   uint64_t chunk_sz, uint64_t idx,
+                                   uint64_t* lo_out, uint64_t* hi_out) {
+    uint64_t total = end - start;
+    uint64_t off;
+    if (chunk_sz == 0 || __builtin_mul_overflow(idx, chunk_sz, &off) || off >= total) {
+        *lo_out = end;
+        *hi_out = end;
+        return;
+    }
+    uint64_t lo = start + off;
+    uint64_t rem = total - off;
+    uint64_t len = chunk_sz < rem ? chunk_sz : rem;
+    *lo_out = lo;
+    *hi_out = lo + len;
 }
 #endif
 
@@ -4030,8 +4106,8 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
     uint64_t max_chunks = total / 64ULL;
     if (max_chunks < 2) max_chunks = 2;
     uint64_t nchunks = target_chunks < max_chunks ? target_chunks : max_chunks;
-    uint64_t chunk_sz = (total + nchunks - 1) / nchunks;
-    uint64_t actual = (total + chunk_sz - 1) / chunk_sz;
+    uint64_t chunk_sz = ax_div_ceil_u64(total, nchunks);
+    uint64_t actual = ax_div_ceil_u64(total, chunk_sz);
     if (actual <= 1) {
         fn(start, end, ctx);
         return;
@@ -4047,15 +4123,10 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
     uint64_t max_chunks = total / 64ULL;
     if (max_chunks < 2) max_chunks = 2;
     uint64_t nchunks = target_chunks < max_chunks ? target_chunks : max_chunks;
-    uint64_t chunk_sz = (total + nchunks - 1) / nchunks;
+    uint64_t chunk_sz = ax_div_ceil_u64(total, nchunks);
 
     _Atomic int64_t remaining;
-    uint64_t actual = 0;
-    for (uint64_t c = 0; c < nchunks; c++) {
-        uint64_t lo = start + c * chunk_sz;
-        if (lo >= end) break;
-        actual++;
-    }
+    uint64_t actual = ax_div_ceil_u64(total, chunk_sz);
     if (actual <= 1) {
         fn(start, end, ctx);
         return;
@@ -4064,9 +4135,8 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
     AxMemScope* scope = ax_cur_mem_scope();
 
     for (uint64_t c = 1; c < actual; c++) {
-        uint64_t lo = start + c * chunk_sz;
-        uint64_t hi = lo + chunk_sz;
-        if (hi > end) hi = end;
+        uint64_t lo, hi;
+        ax_chunk_bounds(start, end, chunk_sz, c, &lo, &hi);
         AxWsTask t = {
             .chunk_fn = fn, .lo = lo, .hi = hi, .ctx = ctx, .scope = scope,
             .group_remaining = &remaining, .fault = ax_current_fault()
@@ -4076,9 +4146,9 @@ void axiom_ws_parallel_for(uint64_t start, uint64_t end, axiom_par_chunk_fn fn, 
     ax_ws_wake(actual - 1);
 
     // Caller immediately executes chunk 0 (0 wakeup latency!) then helps steal remaining chunks.
-    uint64_t hi0 = start + chunk_sz;
-    if (hi0 > end) hi0 = end;
-    ax_run_task(ax_current_fault(), NULL, fn, start, hi0, ctx);
+    uint64_t lo0, hi0;
+    ax_chunk_bounds(start, end, chunk_sz, 0, &lo0, &hi0);
+    ax_run_task(ax_current_fault(), NULL, fn, lo0, hi0, ctx);
     atomic_fetch_add_explicit(&g_ws_pool.executed, 1, memory_order_relaxed);
     atomic_fetch_sub_explicit(&remaining, 1, memory_order_release);
 
@@ -4324,9 +4394,8 @@ typedef struct {
 
 static void ax_gcd_fill_seq_cb(void* raw, size_t c) {
     AxFillSeqCtx* f = (AxFillSeqCtx*)raw;
-    uint64_t lo = (uint64_t)c * f->chunk_sz;
-    uint64_t hi = lo + f->chunk_sz;
-    if (hi > f->len) hi = f->len;
+    uint64_t lo, hi;
+    ax_chunk_bounds(0, f->len, f->chunk_sz, (uint64_t)c, &lo, &hi);
     uint64_t* col = f->col;
     uint64_t st = f->start;
     for (uint64_t i = lo; i < hi; i++) col[i] = st + i;
@@ -4338,10 +4407,11 @@ void axiom_parallel_fill_seq(uint64_t* col, uint64_t len, uint64_t start) {
         for (uint64_t i = 0; i < len; i++) col[i] = start + i;
         return;
     }
-    const size_t chunks = 16;
-    uint64_t chunk_sz = (len + chunks - 1) / chunks;
+    const uint64_t chunks = 16;
+    uint64_t chunk_sz = ax_div_ceil_u64(len, chunks);
+    uint64_t actual = ax_div_ceil_u64(len, chunk_sz);
     AxFillSeqCtx fctx = { col, len, start, chunk_sz };
-    dispatch_apply_f(chunks, DISPATCH_APPLY_AUTO, &fctx, ax_gcd_fill_seq_cb);
+    dispatch_apply_f((size_t)actual, DISPATCH_APPLY_AUTO, &fctx, ax_gcd_fill_seq_cb);
 }
 #endif
 
