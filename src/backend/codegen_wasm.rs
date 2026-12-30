@@ -175,8 +175,12 @@ fn emit_wasm_module_impl(
     // compiled as internal (non-exported) WASM functions when Full-SSA accepts them.
     let lowering = SsaLowering::for_one_thread(m);
     let type_layout = NativeTypeLayout::from_module_unbounded(m);
-    let (candidate_helpers, lowered) =
-        collect_reachable_internal_helpers(m, &exported_candidates, &lowering);
+    let (candidate_helpers, lowered) = collect_reachable_internal_helpers(
+        m,
+        &exported_candidates,
+        &lowering,
+        type_layout.as_ref(),
+    );
     let prints = lowered.values().flatten().any(print::prints);
     let import_count = match (is_wasi, prints) {
         (true, _) => 11,

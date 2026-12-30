@@ -123,11 +123,13 @@ pub(super) fn emit_store_field(
 
 /// Collect transitively called non-exported internal helper functions reachable from `roots`
 /// by inspecting lowered Full-SSA `SsaOp::Call` targets (handles `impl` methods, `MethodCallExpr`,
-/// and `Drop` calls with 100% precision) and returning their pre-lowered `SsaFn`s.
+/// and `Drop` calls with 100% precision) and returning their pre-lowered `SsaFn`s. No function is
+/// lowered without a layout: a type can have no end.
 pub(in super::super) fn collect_reachable_internal_helpers<'a>(
     m: &'a Module,
     roots: &[&'a FnDef],
     lowering: &crate::opt::ssa::SsaLowering<'a>,
+    layout: Result<&NativeTypeLayout, &String>,
 ) -> (Vec<&'a FnDef>, BTreeMap<String, Result<SsaFn, String>>) {
     let mut by_name: BTreeMap<&str, &'a FnDef> = BTreeMap::new();
     let mut order: BTreeMap<&str, usize> = BTreeMap::new();
@@ -147,10 +149,11 @@ pub(in super::super) fn collect_reachable_internal_helpers<'a>(
     let mut lowered = BTreeMap::new();
 
     while let Some(f) = queue.pop_front() {
-        let ssa = match lowering.lower_full(f, &mut 0) {
-            Ok((ssa, workers)) if workers.is_empty() => Ok(ssa),
-            Ok(_) => Err("it starts a task, and a Wasm module has one thread".to_string()),
-            Err(reason) => Err(reason),
+        let ssa = match layout.map(|_| lowering.lower_full(f, &mut 0)) {
+            Ok(Ok((ssa, workers))) if workers.is_empty() => Ok(ssa),
+            Ok(Ok(_)) => Err("it starts a task, and a Wasm module has one thread".to_string()),
+            Ok(Err(reason)) => Err(reason),
+            Err(reason) => Err(reason.clone()),
         };
         let insts = ssa
             .iter()
