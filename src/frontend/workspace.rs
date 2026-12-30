@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::frontend::manifest::Manifest;
 use crate::frontend::namespaces::{merge_namespaced_modules_with_aliases, Names};
 use crate::lexer::{tokenize, TokenKind};
 use crate::parser::parse_module;
@@ -139,22 +140,18 @@ impl Sources {
         Ok(loader.finish(path, entry))
     }
 
-    fn manifest(&self, dir: &Path) -> Result<Option<toml::Table>, LoadError> {
+    fn manifest(&self, dir: &Path) -> Result<Option<Manifest>, LoadError> {
         let path = dir.join("axiom.toml");
         if !self.is_file(&path) {
             return Ok(None);
         }
-        parse_manifest(&self.read(&path)?)
+        Manifest::parse(&self.read(&path)?)
             .map(Some)
             .map_err(|e| format!("error in '{}': {e}", path.display()).into())
     }
 
-    fn package_entry(
-        &self,
-        dir: &Path,
-        manifest: &toml::Table,
-    ) -> Result<Option<PathBuf>, LoadError> {
-        if let Some(entry) = manifest.get("package").and_then(|p| p.get("entry")) {
+    fn package_entry(&self, dir: &Path, manifest: &Manifest) -> Result<Option<PathBuf>, LoadError> {
+        if let Some(entry) = &manifest.package.entry {
             let file = entry.as_str().map(|e| dir.join(e));
             return match file.filter(|f| self.is_file(f)) {
                 Some(file) => Ok(Some(file)),
@@ -185,21 +182,16 @@ impl Sources {
     }
 }
 
-pub(crate) fn parse_manifest(text: &str) -> Result<toml::Table, String> {
-    text.parse::<toml::Table>().map_err(|e| e.to_string())
-}
-
 /// The path of the dependency `name`: `name = "path"` or `name = { path = "path" }`.
-fn dependency_path(
+pub(crate) fn dependency_path(
     dir: &Path,
-    manifest: &toml::Table,
+    manifest: &Manifest,
     name: &str,
 ) -> Result<Option<PathBuf>, String> {
-    let Some(dep) = manifest.get("dependencies").and_then(|d| d.get(name)) else {
+    let Some(dep) = manifest.dependencies.get(name) else {
         return Ok(None);
     };
-    let path = dep.as_str().or_else(|| dep.get("path")?.as_str());
-    match path.map(|p| dir.join(p)).filter(|p| p.exists()) {
+    match dep.path().map(|p| dir.join(p)).filter(|p| p.exists()) {
         Some(path) => Ok(Some(path)),
         None => Err(format!(
             "the dependency '{name}' in '{}' has no `path` that exists",
@@ -322,7 +314,7 @@ impl Loader<'_> {
     }
 
     /// The nearest `axiom.toml`, at most three directories up.
-    fn package_of(&self, dir: &Path) -> Result<Option<(PathBuf, toml::Table)>, LoadError> {
+    fn package_of(&self, dir: &Path) -> Result<Option<(PathBuf, Manifest)>, LoadError> {
         for dir in dir.ancestors().take(4) {
             if let Some(manifest) = self.sources.manifest(dir)? {
                 return Ok(Some((dir.to_path_buf(), manifest)));
@@ -336,7 +328,7 @@ impl Loader<'_> {
         importer: &Path,
         module: &str,
         spec: &str,
-        package: Option<&(PathBuf, toml::Table)>,
+        package: Option<&(PathBuf, Manifest)>,
     ) -> Result<(), LoadError> {
         let (path, alias) = parse_import_spec(spec);
         let segs: Vec<&str> = path.split("::").collect();

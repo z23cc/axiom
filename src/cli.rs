@@ -2,6 +2,7 @@
 
 mod ai;
 mod build;
+mod init;
 mod options;
 mod proof;
 mod runner;
@@ -196,37 +197,10 @@ pub fn run() {
     }
     if cmd == "init" {
         let dir = Path::new(argument(&args, 2).unwrap_or("."));
-        let pkg_name = flag_val(&args, "--name").unwrap_or_else(|| {
-            dir.file_name()
-                .and_then(|n| n.to_str())
-                .filter(|s| !s.is_empty() && *s != ".")
-                .unwrap_or("axiom_app")
-                .replace('-', "_")
-        });
-        let src_dir = dir.join("src");
-        if let Err(e) = fs::create_dir_all(&src_dir) {
-            eprintln!("failed creating {}: {e}", src_dir.display());
+        let pkg_name = init::init_package(dir, flag_val(&args, "--name")).unwrap_or_else(|e| {
+            eprintln!("axiom init: {e}");
             process::exit(1);
-        }
-        let manifest = format!(
-            "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.ax\"\n\n[capabilities]\nallow = [\"Console\"]\n\n[dependencies]\n"
-        );
-        let util_src = "module util\n\npub fn add_safe(a: u64, b: u64) -> u64\n    requires { a <= 1000000, b <= 1000000 }\n    ensures |r| { r == a + b }\n{\n    a + b\n}\n";
-        let main_src = format!(
-            "module {pkg_name}\n\nimport util as u;\n\nfn main() -> u64\n    ensures |r| {{ r == 42 }}\n{{\n    u::add_safe(19, 23)\n}}\n\ntest smoke_add {{\n    assert_eq(main(), 42);\n}}\n"
-        );
-        for (p, content) in [
-            (dir.join("axiom.toml"), manifest),
-            (src_dir.join("util.ax"), util_src.to_string()),
-            (src_dir.join("main.ax"), main_src),
-        ] {
-            if !p.exists() {
-                if let Err(e) = fs::write(&p, content) {
-                    eprintln!("failed writing {}: {e}", p.display());
-                    process::exit(1);
-                }
-            }
-        }
+        });
         println!(
             "Initialized Axiom package `{pkg_name}` in {} (axiom.toml + src/main.ax + src/util.ax)",
             dir.display()

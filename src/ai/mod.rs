@@ -14,6 +14,7 @@ pub mod mem_profile;
 pub mod migrate;
 pub mod oracle;
 pub mod ownership_fuzz;
+pub mod package;
 pub mod patch;
 pub mod rewrite;
 pub mod ship;
