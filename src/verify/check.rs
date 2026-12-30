@@ -19,7 +19,7 @@ use crate::fmt;
 use crate::opt::concurrent::collect_free_vars_expr;
 use crate::opt::generic_fns::{monomorphize_generic_fns, EndlessCall, GenericFns, OnUnknownType};
 use crate::opt::generic_growth::{endless_growth, EndlessGrowth};
-use crate::opt::generic_types::alias_cycles;
+use crate::opt::generic_types::{alias_cycles, subst_type_expr, unify_type_params};
 use crate::verify::effects::CallGraph;
 use crate::verify::expr_ty::{builtin_method_ty, closure_sig};
 pub(crate) use arenas::unsafe_arenas;
@@ -2184,20 +2184,6 @@ impl Checker<'_> {
             resolved @ TypeExpr::Typestate(_, _) => self.type_needs_drop(resolved),
             _ => false,
         }
-    }
-}
-
-fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
-    match ty {
-        TypeExpr::Named(n) => subst.get(n).cloned().unwrap_or_else(|| ty.clone()),
-        TypeExpr::Secret(o, inner) => {
-            TypeExpr::Secret(o.clone(), Box::new(subst_type_expr(inner, subst)))
-        }
-        TypeExpr::Tainted(inner) => TypeExpr::Tainted(Box::new(subst_type_expr(inner, subst))),
-        TypeExpr::Union(alts) => {
-            TypeExpr::Union(alts.iter().map(|a| subst_type_expr(a, subst)).collect())
-        }
-        other => other.clone(),
     }
 }
 

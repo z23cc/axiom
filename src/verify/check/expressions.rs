@@ -1461,6 +1461,11 @@ impl Checker<'_> {
                     Some(TypeExpr::Named(ref s)) if self.structs.contains_key(s) => {
                         TypeExpr::Named(format!("Vec<{}>", s))
                     }
+                    Some(TypeExpr::Named(ref s) | TypeExpr::Typestate(ref s, _))
+                        if self.typestates.get(s).is_some_and(|ts| !ts.is_linear) =>
+                    {
+                        TypeExpr::Named(format!("Vec<{}>", s))
+                    }
                     _ => {
                         if let Some(TypeExpr::Named(n)) = expected {
                             if n.starts_with("Vec<") && n.ends_with('>') {

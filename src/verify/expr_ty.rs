@@ -175,6 +175,13 @@ pub(crate) fn fold_ty(
 
 type Subst = BTreeMap<String, TypeExpr>;
 
+/// Whether `ty` has one of the `type_params` that are not `known`.
+pub(crate) fn is_open(ty: &TypeExpr, type_params: &[String], known: &Subst) -> bool {
+    let unknown = type_params.iter().filter(|tp| !known.contains_key(*tp));
+    let blank: Subst = unknown.map(|tp| (tp.clone(), TypeExpr::Unit)).collect();
+    !blank.is_empty() && subst_type_expr(ty, &blank) != *ty
+}
+
 struct Signature {
     type_params: Vec<String>,
     /// Without the `self` of a method.

@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::verify::expr_ty::is_open;
 
 impl Checker<'_> {
     fn bind_tuple_pattern(
@@ -594,6 +595,7 @@ impl Checker<'_> {
                 vec![],
             );
         }
+        let type_params = &target_fn.type_params;
         let mut generic_subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut closures = Vec::new();
         for (arg, param) in args.iter().zip(params_slice.iter()) {
@@ -775,30 +777,18 @@ impl Checker<'_> {
                     )],
                 );
             }
-            let expected_param_ty = subst_type_expr(&param.ty, &generic_subst);
-            let is_unbound_tp = matches!(&expected_param_ty, TypeExpr::Named(tp) if target_fn.type_params.contains(tp));
+            let expected = subst_type_expr(&param.ty, &generic_subst);
+            let is_known = !is_open(&param.ty, type_params, &generic_subst);
             let aty = self.check_expr(
                 &arg.expr,
                 f,
                 active_tier,
                 env,
-                if is_unbound_tp {
-                    None
-                } else {
-                    Some(&expected_param_ty)
-                },
+                is_known.then_some(&expected),
                 in_contract,
             );
-            let resolved_param_ty = if let TypeExpr::Named(tp) = &expected_param_ty {
-                if target_fn.type_params.contains(tp) {
-                    generic_subst.insert(tp.clone(), aty.clone());
-                    aty.clone()
-                } else {
-                    expected_param_ty
-                }
-            } else {
-                expected_param_ty
-            };
+            unify_type_params(&param.ty, &aty, type_params, &mut generic_subst);
+            let resolved_param_ty = subst_type_expr(&param.ty, &generic_subst);
             if aty.is_secret() && !resolved_param_ty.is_secret() {
                 self.error(
                     "INFO_FLOW_SECRET_LEAK",
@@ -944,6 +934,10 @@ impl Checker<'_> {
                     );
                 }
             }
+        }
+        // The copies of the function have `u64` for what no argument decides.
+        for tp in type_params {
+            generic_subst.entry(tp.clone()).or_insert(TypeExpr::U64);
         }
         subst_type_expr(&target_fn.ret_ty, &generic_subst)
     }
