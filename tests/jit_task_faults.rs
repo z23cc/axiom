@@ -158,6 +158,81 @@ fn a_fault_reclaims_a_backlogged_channel_with_a_pending_sender() {
 }
 
 #[test]
+fn every_fault_returns_from_the_incremental_engine() {
+    use axiom::backend::inc_jit::IncrementalJitEngine;
+    let mut engine = IncrementalJitEngine::new();
+    for (body, fault) in [
+        ("assert(false); 0", "assertion failed"),
+        ("let v: Vec<u64> = Vec.new(); v.get(3)", "out of bounds"),
+        ("fail Odd(\"odd\"); 0", "declared failure"),
+    ] {
+        let source = format!("module faults\nfn main() -> u64 fails {{ Odd }} {{ {body} }}");
+        let msg = engine
+            .run_incremental(&parse_module(&source).unwrap())
+            .unwrap_err();
+        assert!(msg.contains(fault), "{body}: {msg}");
+        let next = parse_module("module faults\nfn main() -> u64 { 42 }").unwrap();
+        assert_eq!(
+            engine.run_incremental(&next).unwrap().value,
+            JitValue::U64(42)
+        );
+    }
+}
+
+#[test]
+fn the_incremental_engine_agrees_with_the_interpreter() {
+    use axiom::backend::inc_jit::IncrementalJitEngine;
+    for (body, value) in [
+        (
+            "let v: Vec<f64> = [1.5, 2.5]; if v.get(1) == 2.5 { 42 } else { 0 }",
+            42,
+        ),
+        (
+            "let from: i64 = -2; let to: u64 = 3; let mut n = 0; for i in from..to { n = n + 1; } n",
+            5,
+        ),
+    ] {
+        let source = format!("module plain\nfn main() -> u64 {{ {body} }}");
+        let (out, _) = support::cli(&source, &["run"], 0);
+        assert!(out.trim_end().ends_with(&format!(" {value}")), "{out}");
+        let run = IncrementalJitEngine::new().run_incremental(&parse_module(&source).unwrap());
+        assert_eq!(run.unwrap().value, JitValue::U64(value), "{body}");
+    }
+}
+
+#[test]
+fn test_jit_reports_each_failure_and_runs_the_other_tests() {
+    for (body, passes) in [
+        ("assert(main() == 42);", true),
+        ("assert(false)", false),
+        ("for i in 0..3 { assert(i < 2); }", false),
+        ("helper(1);", false),
+        ("if main() == 42 { assert(false); }", false),
+        ("if true { assert(false) }", false),
+        ("let v: Vec<u64> = Vec.new(); let x = v.get(3);", false),
+    ] {
+        // One suite for each body, so that a crash in one does not hide the others.
+        let source = format!(
+            "module suite
+             fn main() -> u64 {{ 42 }}
+             fn helper(n: u64) -> unit {{ assert(n == 0); }}
+             test \"first\" {{ assert(true); }}
+             test \"case\" {{ {body} }}
+             test \"later\" {{ assert(1 + 1 == 2); }}"
+        );
+        let (out, _) = support::cli(&source, &["test", "--jit"], i32::from(!passes));
+        let (case, total) = if passes {
+            ("test \"case\" [JIT] ... ok", "3 passed; 0 failed")
+        } else {
+            ("test \"case\" ... FAILED", "2 passed; 1 failed")
+        };
+        for text in [case, total, "test \"later\" [JIT] ... ok"] {
+            assert!(out.contains(text), "{body}: {out}");
+        }
+    }
+}
+
+#[test]
 fn arithmetic_faults_reclaim_live_collections_after_workers_join() {
     use axiom::backend::inc_jit::IncrementalJitEngine;
     use axiom::jit_rt::axiom_mem_live_allocs;
