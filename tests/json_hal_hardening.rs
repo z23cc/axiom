@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "support/engines.rs"]
+mod engines;
+mod support;
+
 struct Program(PathBuf);
 
 impl Program {
@@ -185,6 +189,107 @@ fn json_llvm() {
     }
     let out = json_program().cli("build", &["--target", "native", "-o", "./program", "--run"]);
     assert!(out.trim_end().ends_with("[Axiom Native] 42"), "{out}");
+}
+
+// Each function returns 0, or the number of the first check that is wrong.
+const OBJECTS: &str = r#"
+fn keeps(text: str) -> bool {
+    let o = JsonObj.parse(text);
+    o.is_valid() && Str.eq(o.to_json(), text)
+}
+
+fn raw(o: JsonObj, key: str, text: str) -> bool {
+    o.kind(key) == 5 && Str.eq(o.get_str(key), text) && o.get_u64(key) == 0 && !o.get_bool(key)
+}
+
+fn numbers() -> u64 {
+    if !keeps("{\"a\":1.75,\"b\":3e8,\"c\":-5,\"d\":-0,\"e\":1e400,\"f\":0.10,\"g\":0}") { return 1; }
+    if !keeps("{\"list\":[1.5,{\"x\":18446744073709551616}],\"nested\":{\"y\":\"\\u0000\"}}") { return 2; }
+    let o = JsonObj.parse("{\"a\":1.75,\"b\":3e8,\"c\":-5,\"d\":\"7\",\"t\":true,\"one\":1,\"n\":null}");
+    if !raw(o, "a", "1.75") || !raw(o, "b", "3e8") || !raw(o, "c", "-5") { return 3; }
+    if o.kind("one") != 1 || o.get_u64("one") != 1 || o.get_bool("one") { return 4; }
+    if o.get_u64("d") != 0 || o.get_u64("t") != 0 || o.get_u64("n") != 0 || !o.get_bool("t") { return 5; }
+    0
+}
+
+fn big_integers() -> u64 {
+    let text = "{\"max\":18446744073709551615,\"over\":18446744073709551616,\"nines\":99999999999999999999,\"long\":100000000000000000000,\"ok\":7}";
+    let o = JsonObj.parse(text);
+    if !keeps(text) || o.len() != 5 || o.get_u64("ok") != 7 { return 1; }
+    if o.kind("max") != 1 || o.get_u64("max") != U64.MAX { return 2; }
+    if !raw(o, "over", "18446744073709551616") || !raw(o, "nines", "99999999999999999999")
+        || !raw(o, "long", "100000000000000000000") { return 3; }
+    if sanitize(Json.get_u64(text, "max")) != U64.MAX || sanitize(Json.get_u64(text, "ok")) != 7 { return 4; }
+    if sanitize(Json.get_u64(text, "over")) != 0 || sanitize(Json.get_u64(text, "nines")) != 0
+        || sanitize(Json.get_u64(text, "long")) != 0 { return 5; }
+    if sanitize(Json.get_u64("{\"a\":1.5}", "a")) != 0 || sanitize(Json.get_u64("{\"a\":3e8}", "a")) != 0
+        || sanitize(Json.get_u64("{\"a\":\"5\"}", "a")) != 0 || sanitize(Json.get_u64("{}", "a")) != 0 { return 6; }
+    0
+}
+
+fn holds(o: JsonObj) -> bool {
+    o.is_valid() && o.len() == 2 && Str.eq(o.get_str("CONTROLS"), "é中😀") && Str.eq(o.get_str("é😀"), "CONTROLS")
+}
+
+fn refused(text: str) -> bool {
+    let o = JsonObj.parse(text);
+    !o.is_valid()
+}
+
+fn texts() -> u64 {
+    let o = JsonObj.parse("{\"\\u0001\\b\\f\\n\\r\\t\\/\\\"\\\\\":\"\\u00e9\\u4E2d\\uD83D\\uDE00\",\"\\u00E9\\ud83d\\ude00\":\"\\u0001\\u0008\\u000c\\u000A\\u000d\\u0009\\u002F\\u0022\\u005c\"}");
+    if !holds(o) { return 1; }
+    if !holds(JsonObj.parse(o.to_json())) { return 2; }
+    if !refused("{\"a\":\"x\\u0000\"}") || !refused("{\"\\u0000\":1}") { return 3; }
+    if !refused("{\"a\":\"\\uD800\"}") || !refused("{\"a\":\"\\uDC00\"}") || !refused("{\"\\uD800x\":1}") { return 4; }
+    if !refused("{\"a\":\"\\uD800\\u0041\"}") || !refused("{\"a\":\"\\uD800\\n\"}") || !refused("{\"a\":\"\\uDBFF\\uE000\"}") { return 5; }
+    0
+}
+"#;
+
+fn objects(main: &str) -> String {
+    let functions = OBJECTS.replace("CONTROLS", "\x01\x08\x0c\\n\\r\\t/\\\"\\\\");
+    format!("module json_objects\n{functions}\nfn main() -> u64 {{ {main} }}")
+}
+
+#[test]
+fn json_object_keeps_every_number_and_text() {
+    engines::agree(&objects("numbers() * 10 + texts()"), 0);
+    // Also when the parser stops in the middle of a document.
+    for checks in ["numbers", "big_integers", "texts"] {
+        let leaks = format!(
+            "let before = Mem.live_allocs(); if {checks}() != 0 {{ return 1; }}
+             if Mem.live_allocs() == before {{ 42 }} else {{ 2 }}"
+        );
+        engines::runs(&objects(&leaks), engines::ALL, "42");
+    }
+}
+
+#[test]
+fn json_integer_above_u64_does_not_stop_the_program() {
+    engines::agree(&objects("big_integers()"), 0);
+}
+
+#[test]
+fn json_escape_gives_a_text_of_its_own() {
+    // The second call can have the memory that the buffer of the first one had.
+    engines::agree(
+        r#"module json_escape
+        fn escaped(text: str) -> str {
+            let mut b = StrBuf.new();
+            b.push_str(text);
+            Json.escape(b.as_str())
+        }
+        fn main() -> u64 {
+            let first = escaped("plain");
+            let second = escaped("other");
+            let quoted = escaped("a\"b");
+            if !Str.eq(first, "plain") || !Str.eq(second, "other") { return 1; }
+            if !Str.eq(quoted, "a\\\"b") || !Str.eq(escaped(""), "") { return 2; }
+            42
+        }"#,
+        42,
+    );
 }
 
 const HAL: &str = r#"module hal_hardening

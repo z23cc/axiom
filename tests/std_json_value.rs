@@ -1,3 +1,5 @@
+#[path = "support/engines.rs"]
+mod engines;
 mod support;
 
 // Return 42 on success. Smaller codes identify the failed assertion on every backend.
@@ -135,9 +137,13 @@ fn llvm() {
 
 #[test]
 fn node_wasm() {
-    let target = std::env::temp_dir().join(format!("ax-json-value-{}.wasm", std::process::id()));
+    runs_on_wasm("checks", SOURCE);
+}
+
+fn runs_on_wasm(name: &str, source: &str) {
+    let target = std::env::temp_dir().join(format!("ax-json-{name}-{}.wasm", std::process::id()));
     support::cli(
-        SOURCE,
+        source,
         &["build", "--target", "wasm", "-o", target.to_str().unwrap()],
         0,
     );
@@ -159,4 +165,35 @@ fn node_wasm() {
     std::fs::remove_file(target).unwrap();
     let output = result.expect("Node.js is required to execute Wasm");
     assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn a_string_decodes_every_escape_that_a_str_can_hold() {
+    // The first and the last scalar value of each UTF-8 length, and those around the surrogates.
+    let edges = "\u{1}\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}";
+    let source = r#"module json_strings
+        import std_json_value;
+        fn text(raw: str, expected: str) -> bool {
+            let v = json_value(raw);
+            json_is_str(v) && Str.eq(json_as_str(v), expected)
+        }
+        fn no_text(raw: str) -> bool {
+            let v = json_value(raw);
+            json_valid(v) && !json_is_str(v) && Str.len(json_as_str(v)) == 0
+        }
+        fn main() -> u64 {
+            if !text("\"\\u0001\\u007f\\u0080\\u07ff\\u0800\\uD7FF\\ue000\\uFFFF\\uD800\\uDC00\\udbff\\udfff\"", "EDGES") { return 1; }
+            if !text("\"<\\b\\f>\"", "<BACKSPACEFORMFEED>") || !text("\"\"", "") { return 2; }
+            if !text("\"é\\u4e2d\\n中\"", "é中\n中") { return 3; }
+            if !no_text("\"\\u0000\"") || !no_text("\"\\uD800\"") || !no_text("\"\\uDC00\"") { return 4; }
+            if !no_text("\"\\uD800\\uD800\"") || !no_text("\"\\uD800x\\uDC00\"") || !no_text("\"\\uDBFF\\n\"") { return 5; }
+            let doc = json_value("{\"\\uD800\":1,\"\\u00e9\\b\":7}");
+            if json_as_u64(json_field(doc, "éBACKSPACE")) != 7 || json_valid(json_field(doc, "")) { return 6; }
+            42
+        }"#
+    .replace("EDGES", edges)
+    .replace("BACKSPACE", "\x08")
+    .replace("FORMFEED", "\x0c");
+    engines::runs(&source, engines::ALL, "42");
+    runs_on_wasm("strings", &source);
 }
