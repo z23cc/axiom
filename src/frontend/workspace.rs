@@ -437,7 +437,7 @@ struct Origin {
     /// A wrong call of a private symbol. Its message has the name of that symbol.
     call: bool,
     first_line: usize,
-    /// Where the next one starts, or the last line of the file.
+    /// Where the next one starts, or the line after the file.
     end_line: usize,
 }
 
@@ -514,7 +514,7 @@ impl LoadedWorkspace {
         // The merge keeps the items of a file together and puts the entry last.
         let mut merged = self.merged.items.iter();
         for (file, text, m) in others.map(|(_, f)| f).chain(entry) {
-            let last = text.lines().count();
+            let last = text.lines().count() + 1;
             for (nth, item) in merged.by_ref().take(m.items.len()).enumerate() {
                 let next = m.items.get(nth + 1);
                 let end = next.map_or(last, |i| item_span(i).line);
@@ -538,16 +538,8 @@ impl LoadedWorkspace {
 }
 
 impl Origins {
-    /// The file that has `line` of `symbol`.
-    pub fn file(&self, symbol: &str, line: usize, col: usize) -> Option<&Path> {
-        match self.files(symbol, line, col)[..] {
-            [file] => Some(file),
-            _ => None,
-        }
-    }
-
-    /// Two files can have symbols of one name at the same lines.
-    fn files(&self, symbol: &str, line: usize, col: usize) -> Vec<&Path> {
+    /// The files that have `symbol` at this place, which can be more than one.
+    pub fn files(&self, symbol: &str, line: usize, col: usize) -> Vec<&Path> {
         let found = self.symbols.get(symbol).into_iter().flatten();
         let found = found.filter(|o| {
             let width = self
@@ -558,6 +550,11 @@ impl Origins {
         });
         let (calls, items): (Vec<_>, Vec<_>) = found.partition(|o| o.call);
         let found = if calls.is_empty() { items } else { calls };
+        // The line where the next one starts seldom belongs to this one too.
+        let (sure, shared): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .partition(|o| line < o.end_line || line == o.first_line);
+        let found = if sure.is_empty() { shared } else { sure };
         let mut files: Vec<&Path> = found.into_iter().map(|o| o.file.as_path()).collect();
         files.sort();
         files.dedup();
@@ -573,21 +570,21 @@ impl Origins {
     /// `line:col`, after the file if that is not the entry.
     pub fn at(&self, symbol: &str, line: usize, col: usize) -> String {
         let files = self.files(symbol, line, col);
-        if files.iter().all(|file| *file == self.entry) {
-            return format!("{line}:{col}");
+        match self.display(symbol, line, col) {
+            Some(names) if files != [self.entry.as_path()] => format!("{names}:{line}:{col}"),
+            _ => format!("{line}:{col}"),
         }
-        let files: Vec<String> = files.into_iter().map(|f| self.short(f)).collect();
-        format!("{}:{line}:{col}", files.join(" or "))
     }
 
-    /// The file, as a reader in the folder of the workspace writes it.
+    /// The file, or each file that it can be, as a reader in the folder of the workspace writes it.
     pub fn display(&self, symbol: &str, line: usize, col: usize) -> Option<String> {
-        self.file(symbol, line, col).map(|file| self.short(file))
-    }
-
-    fn short(&self, file: &Path) -> String {
-        let short = file.strip_prefix(&self.root).unwrap_or(file);
-        short.display().to_string()
+        let files = self.files(symbol, line, col);
+        let short = |file: &Path| {
+            let short = file.strip_prefix(&self.root).unwrap_or(file);
+            short.display().to_string()
+        };
+        let names: Vec<String> = files.into_iter().map(short).collect();
+        (!names.is_empty()).then(|| names.join(" or "))
     }
 }
 

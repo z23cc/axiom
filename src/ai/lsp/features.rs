@@ -28,19 +28,22 @@ pub(super) fn build_diagnostics(
     const WARNING: u8 = 2;
     let index = LineIndex::new(src);
     let mut out = Vec::new();
-    let mut push = |file: Option<&Path>,
+    let mut push = |files: &[&Path],
                     (line, col): (usize, usize),
                     severity,
                     source: &str,
                     code: Option<&str>,
                     message: &str| {
-        let (range, message) = match file {
-            Some(file) if file != path => (
+        let (range, message) = if files.iter().any(|file| *file != path) {
+            let files: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+            (
                 index.line_range(import_span(src, 0).line),
-                format!("{}:{line}:{col}: {message}", file.display()),
-            ),
-            _ if col == 0 => (index.line_range(line), message.to_owned()),
-            _ => (index.diagnostic_range(line, col), message.to_owned()),
+                format!("{}:{line}:{col}: {message}", files.join(" or ")),
+            )
+        } else if col == 0 {
+            (index.line_range(line), message.to_owned())
+        } else {
+            (index.diagnostic_range(line, col), message.to_owned())
         };
         let code = match code {
             Some(code) => format!("\"code\":{},", esc(code)),
@@ -56,7 +59,14 @@ pub(super) fn build_diagnostics(
         Err(e) => {
             let place = (e.span.line, e.span.col);
             let file = e.file.as_deref();
-            push(file, place, ERROR, "axiom-parser", None, &e.message);
+            push(
+                file.as_slice(),
+                place,
+                ERROR,
+                "axiom-parser",
+                None,
+                &e.message,
+            );
             return out;
         }
     };
@@ -69,10 +79,10 @@ pub(super) fn build_diagnostics(
             WARNING
         };
         let message = format!("[{}] {}", d.code, d.message);
-        let file = origins.file(&d.symbol, d.line, d.col);
+        let files = origins.files(&d.symbol, d.line, d.col);
         let place = (d.line, d.col);
         push(
-            file,
+            &files,
             place,
             severity,
             "axiom-tier0",
@@ -102,7 +112,7 @@ pub(super) fn build_diagnostics(
         );
         let severity = if failed { ERROR } else { WARNING };
         let place = (line.unwrap_or(1), 0);
-        push(file, place, severity, "axiom-z3", None, &message);
+        push(file.as_slice(), place, severity, "axiom-z3", None, &message);
     }
     out
 }
