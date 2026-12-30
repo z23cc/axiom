@@ -174,6 +174,58 @@ impl<'a> LiveRanges<'a> {
         intervals
     }
 
+    /// The values that can have the location of a loop variable, each with the phi of that
+    /// variable: they are what the variable becomes in the next round.
+    pub(crate) fn in_place_updates(
+        &self,
+        loops: &[(BlockId, BlockId, BTreeSet<BlockId>)],
+    ) -> HashMap<ValueId, ValueId> {
+        let mut updates = HashMap::new();
+        for (_, header, body) in loops {
+            let bb = &self.ssa.blocks[*header];
+            // The new values of two latches would share the location with each other as well.
+            if bb.preds.iter().filter(|p| body.contains(p)).count() != 1 {
+                continue;
+            }
+            for phi in &bb.phis {
+                let next = phi.incoming.iter().find(|(pred, _)| body.contains(pred));
+                if let Some(&(_, next)) = next {
+                    let defined = body.iter().find_map(|&b| {
+                        let bb = &self.ssa.blocks[b];
+                        // The phis of the header all get their values at the same time.
+                        if b != *header && bb.phis.iter().any(|p| p.id == next) {
+                            return Some((b, 0));
+                        }
+                        let at = bb.insts.iter().position(|i| i.id == next)?;
+                        Some((b, at + 1))
+                    });
+                    if defined.is_some_and(|(b, first)| !self.is_live(phi.id, b, first)) {
+                        updates.insert(next, phi.id);
+                    }
+                }
+            }
+        }
+        // The variable of an inner loop can itself be the next value of one of an outer loop.
+        let owner = |mut phi: ValueId| {
+            while let Some(&outer) = updates.get(&phi) {
+                phi = outer;
+            }
+            phi
+        };
+        updates.iter().map(|(&v, &phi)| (v, owner(phi))).collect()
+    }
+
+    /// Whether `v`, which is defined earlier, is live before instruction `first` of block `b`.
+    fn is_live(&self, v: ValueId, b: BlockId, first: usize) -> bool {
+        let bb = &self.ssa.blocks[b];
+        let mut live = self.live_out[b][v / 64] >> (v % 64) & 1 != 0;
+        for inst in &bb.insts[first..] {
+            self.reads(inst, |read| live |= read == v);
+        }
+        self.reads_at_end(bb, |read| live |= read == v);
+        live
+    }
+
     /// Panics if two values that are live at the same time have the same location.
     pub(crate) fn check<L: Copy + Debug + Eq + Hash>(&self, location: impl Fn(ValueId) -> L) {
         for &b in self.rpo {

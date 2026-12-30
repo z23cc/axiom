@@ -120,7 +120,7 @@ pub(super) fn allocate_x86_regs<'a>(
     let mut intervals = live.intervals();
 
     let loops = ssa.detect_natural_loops();
-    let phi_coalesce_target = ssa.in_place_updates(&loops, &fused_cmps);
+    let phi_coalesce_target = live.in_place_updates(&loops);
     for (next, phi) in &phi_coalesce_target {
         // `next` can live on after the loop. The register is not free before that.
         if let Some(&(_, end)) = intervals.get(next) {
