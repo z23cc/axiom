@@ -235,7 +235,8 @@ impl X86Emitter {
                     self.emit(&[0xb9, u8::from(sl.rop == 1), 0, 0, 0]);
                     self.emit_x86_ext_rt_call("axiom_checked_reduce")?;
                     self.emit_store_rbp_neg_rax(layout.alloca_offs[&sl.acc_slot]);
-                    self.patch_rel32(j_done, self.code.len());
+                    let done = self.bind_label();
+                    self.patch_rel32(j_done, done);
                     return Ok(());
                 }
                 self.emit(&[0x66, 0x0f, 0xef, 0xe4]); // PXOR XMM4, XMM4
@@ -245,7 +246,7 @@ impl X86Emitter {
                 let j_skip_vec = self.code.len();
                 self.emit_i32(0);
 
-                let vec_top = self.code.len();
+                let vec_top = self.bind_label();
                 self.emit(&[0xf3, 0x41, 0x0f, 0x6f, 0x13]); // MOVDQU XMM2, [R11]
                 self.emit(&[0xf3, 0x41, 0x0f, 0x6f, 0x5b, 0x10]); // MOVDQU XMM3, [R11+16]
                 self.emit(&[0x49, 0x83, 0xc3, 0x20]); // ADD R11, 32
@@ -256,7 +257,7 @@ impl X86Emitter {
                 self.emit_i32(0);
                 self.patch_rel32(j_back, vec_top);
 
-                let skip_vec = self.code.len();
+                let skip_vec = self.bind_label();
                 self.patch_rel32(j_skip_vec, skip_vec);
 
                 self.emit_sse2_hreduce_xmm4_xmm5_to_rax(sl.rop);
@@ -268,7 +269,7 @@ impl X86Emitter {
                 let j_skip_rem = self.code.len();
                 self.emit_i32(0);
 
-                let rem_top = self.code.len();
+                let rem_top = self.bind_label();
                 self.emit(&[0x49, 0x8b, 0x03]); // MOV RAX, [R11]
                 self.emit(&[0x49, 0x83, 0xc3, 0x08]); // ADD R11, 8
                 self.emit_sse2_combine_rax_into_alloca(layout, sl.acc_slot, sl.rop);
@@ -278,7 +279,7 @@ impl X86Emitter {
                 self.emit_i32(0);
                 self.patch_rel32(j_rback, rem_top);
 
-                let done = self.code.len();
+                let done = self.bind_label();
                 self.patch_rel32(j_done, done);
                 self.patch_rel32(j_skip_rem, done);
             }
@@ -307,7 +308,7 @@ impl X86Emitter {
                 self.emit(&[0x66, 0x0f, 0xef, 0xe4]); // PXOR XMM4, XMM4
                 self.emit(&[0x66, 0x0f, 0xef, 0xed]); // PXOR XMM5, XMM5
 
-                let vec_top = self.code.len();
+                let vec_top = self.bind_label();
                 self.emit_load_rbp_neg_rcx(iv_off);
                 self.emit_load_rbp_neg_rax(vec_end_off);
                 self.emit(&[0x48, 0x39, 0xc1]); // CMP RCX, RAX
@@ -340,14 +341,14 @@ impl X86Emitter {
                 let j_vback = self.emit_jmp_placeholder();
                 self.patch_rel32(j_vback, vec_top);
 
-                let vec_done = self.code.len();
+                let vec_done = self.bind_label();
                 self.patch_rel32(j_vec_exit, vec_done);
 
                 self.emit_sse2_hreduce_xmm4_xmm5_to_rax(sl.rop);
                 self.emit_sse2_combine_rax_into_alloca(layout, sl.acc_slot, sl.rop);
 
                 // Scalar remainder loop (0..3 iterations)
-                let rem_top = self.code.len();
+                let rem_top = self.bind_label();
                 self.emit_load_rbp_neg_rcx(iv_off);
                 self.emit_load_val_word_rax(layout, sl.end_val, 0);
                 self.emit(&[0x48, 0x39, 0xc1]);
@@ -363,7 +364,7 @@ impl X86Emitter {
                 let j_rback = self.emit_jmp_placeholder();
                 self.patch_rel32(j_rback, rem_top);
 
-                let done = self.code.len();
+                let done = self.bind_label();
                 self.patch_rel32(j_done, done);
                 self.patch_rel32(j_rem_exit, done);
             }
@@ -404,7 +405,8 @@ impl X86Emitter {
                     let flags = op.checked_map_flags(*checked_a, *checked_b, *checked_dst);
                     self.emit(&[0x41, 0xb9, flags, 0, 0, 0]); // MOV R9D, flags
                     self.emit_x86_ext_rt_call("axiom_checked_map_range")?;
-                    self.patch_rel32(j_done, self.code.len());
+                    let done = self.bind_label();
+                    self.patch_rel32(j_done, done);
                     return Ok(());
                 }
 
@@ -444,7 +446,7 @@ impl X86Emitter {
                 let j_skip_vec = self.code.len();
                 self.emit_i32(0);
 
-                let vec_top = self.code.len();
+                let vec_top = self.bind_label();
                 self.emit(&[0xf3, 0x0f, 0x6f, 0x17]); // MOVDQU XMM2, [RDI]
                 self.emit(&[0xf3, 0x0f, 0x6f, 0x5f, 0x10]); // MOVDQU XMM3, [RDI+16]
                 self.emit(&[0xf3, 0x0f, 0x6f, 0x26]); // MOVDQU XMM4, [RSI]
@@ -487,7 +489,7 @@ impl X86Emitter {
                 self.emit_i32(0);
                 self.patch_rel32(j_back, vec_top);
 
-                let skip_vec = self.code.len();
+                let skip_vec = self.bind_label();
                 self.patch_rel32(j_skip_vec, skip_vec);
 
                 // Scalar remainder tail (0..3 elements)
@@ -496,7 +498,7 @@ impl X86Emitter {
                 let j_skip_rem = self.code.len();
                 self.emit_i32(0);
 
-                let rem_top = self.code.len();
+                let rem_top = self.bind_label();
                 if *is_f64 {
                     self.emit(&[0xf2, 0x0f, 0x10, 0x17]); // MOVSD XMM2, [RDI]
                     self.emit(&[0xf2, 0x0f, 0x10, 0x1e]); // MOVSD XMM3, [RSI]
@@ -529,7 +531,7 @@ impl X86Emitter {
                 self.emit_i32(0);
                 self.patch_rel32(j_rback, rem_top);
 
-                let done = self.code.len();
+                let done = self.bind_label();
                 self.patch_rel32(j_done, done);
                 self.patch_rel32(j_skip_rem, done);
             }
@@ -604,7 +606,7 @@ impl X86Emitter {
                 let j_skip_vec = self.code.len();
                 self.emit_i32(0);
 
-                let vec_top = self.code.len();
+                let vec_top = self.bind_label();
                 self.emit(&[0xf3, 0x0f, 0x6f, 0x17]); // MOVDQU XMM2, [RDI] (y)
                 self.emit(&[0xf3, 0x0f, 0x6f, 0x5f, 0x10]); // MOVDQU XMM3, [RDI+16]
                 self.emit(&[0xf3, 0x0f, 0x6f, 0x26]); // MOVDQU XMM4, [RSI] (x)
@@ -627,7 +629,7 @@ impl X86Emitter {
                 self.emit_i32(0);
                 self.patch_rel32(j_back, vec_top);
 
-                let skip_vec = self.code.len();
+                let skip_vec = self.bind_label();
                 self.patch_rel32(j_skip_vec, skip_vec);
 
                 // Scalar remainder tail (0..3 elements; XMM0 low lane still holds `scalar`!)
@@ -636,7 +638,7 @@ impl X86Emitter {
                 let j_skip_rem = self.code.len();
                 self.emit_i32(0);
 
-                let rem_top = self.code.len();
+                let rem_top = self.bind_label();
                 self.emit(&[0xf2, 0x0f, 0x10, 0x17]); // MOVSD XMM2, [RDI] (y)
                 self.emit(&[0xf2, 0x0f, 0x10, 0x1e]); // MOVSD XMM3, [RSI] (x)
                 self.emit(&[0xf2, 0x0f, 0x59, 0xd8]); // MULSD XMM3, XMM0
@@ -655,7 +657,7 @@ impl X86Emitter {
                 self.emit_i32(0);
                 self.patch_rel32(j_rback, rem_top);
 
-                let done = self.code.len();
+                let done = self.bind_label();
                 self.patch_rel32(j_done, done);
                 self.patch_rel32(j_skip_rem, done);
             }
@@ -728,7 +730,7 @@ impl X86Emitter {
                 let j_skip_vec = self.code.len();
                 self.emit_i32(0);
 
-                let vec_top = self.code.len();
+                let vec_top = self.bind_label();
                 self.emit(&[0xf3, 0x0f, 0x6f, 0x17]); // MOVDQU XMM2, [RDI] (y)
                 self.emit(&[0xf3, 0x0f, 0x6f, 0x5f, 0x10]); // MOVDQU XMM3, [RDI+16]
                 self.emit(&[0xf3, 0x0f, 0x6f, 0x36]); // MOVDQU XMM6, [RSI] (x)
@@ -754,7 +756,7 @@ impl X86Emitter {
                 self.emit_i32(0);
                 self.patch_rel32(j_back, vec_top);
 
-                let skip_vec = self.code.len();
+                let skip_vec = self.bind_label();
                 self.patch_rel32(j_skip_vec, skip_vec);
 
                 // Scalar remainder tail (0..3 elements; XMM0 = scalar, XMM4 = acc)
@@ -763,7 +765,7 @@ impl X86Emitter {
                 let j_skip_rem = self.code.len();
                 self.emit_i32(0);
 
-                let rem_top = self.code.len();
+                let rem_top = self.bind_label();
                 self.emit(&[0xf2, 0x0f, 0x10, 0x17]); // MOVSD XMM2, [RDI] (y)
                 self.emit(&[0xf2, 0x0f, 0x10, 0x1e]); // MOVSD XMM3, [RSI] (x)
                 self.emit(&[0xf2, 0x0f, 0x59, 0xd8]); // MULSD XMM3, XMM0
@@ -781,17 +783,23 @@ impl X86Emitter {
                 self.emit_i32(0);
                 self.patch_rel32(j_rback, rem_top);
 
-                let store_acc = self.code.len();
+                let store_acc = self.bind_label();
                 self.patch_rel32(j_skip_rem, store_acc);
                 self.emit(&[0x66, 0x48, 0x0f, 0x7e, 0xe0]); // MOVQ RAX, XMM4
                 self.emit_store_rbp_neg_rax(acc_off);
 
-                let done = self.code.len();
+                let done = self.bind_label();
                 self.patch_rel32(j_done, done);
             }
         }
-        self.reg_cache.clear();
         Ok(())
+    }
+
+    /// The position of the next instruction as a jump target. A jump can arrive with other values in
+    /// the cached registers.
+    fn bind_label(&mut self) -> usize {
+        self.reg_cache.clear();
+        self.code.len()
     }
 
     fn emit_x86_load_vec_handle_rax(

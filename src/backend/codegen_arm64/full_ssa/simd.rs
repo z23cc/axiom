@@ -273,7 +273,7 @@ impl Arm64Emitter {
         self.emit(0xd280_0004); // MOVZ X4, #0
         self.emit(0xd280_0005); // MOVZ X5, #0
 
-        let vec_top = self.words.len();
+        let vec_top = self.bind_label();
         self.emit(enc_cmp_reg(10, 13));
         let j_vec_exit = self.emit(0);
 
@@ -343,7 +343,7 @@ impl Arm64Emitter {
         let vback = self.words.len();
         self.emit(enc_b(vback, vec_top));
 
-        let vec_done = self.words.len();
+        let vec_done = self.bind_label();
         self.words[j_vec_exit] = enc_b_cond(j_vec_exit, vec_done, false_cond);
 
         // Merge X2..X5 -> X0, combine into *acc_slot, and store updated X10 back to *iv_slot
@@ -406,7 +406,8 @@ impl Arm64Emitter {
                     self.emit_imm64_reg(3, u64::from(sl.rop == 1));
                     self.emit_ext_rt_call("axiom_checked_reduce")?;
                     self.emit_store_fp_neg(0, layout.alloca_offs[&sl.acc_slot]);
-                    self.words[j_done] = enc_b_cond(j_done, self.words.len(), false_cond);
+                    let done = self.bind_label();
+                    self.words[j_done] = enc_b_cond(j_done, done, false_cond);
                     return Ok(());
                 }
                 self.emit(0xd343_fd6a); // LSR X10, X11, #3 (count / 8)
@@ -418,7 +419,7 @@ impl Arm64Emitter {
                 self.emit(0x6f00_e407); // MOVI V7.2D, #0
                 let j_skip_vec = self.emit(0);
 
-                let vec_top = self.words.len();
+                let vec_top = self.bind_label();
                 self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32
                 self.emit(0xacc1_4590); // LDP Q16, Q17, [X12], #32
                 self.emit_neon_vec_accum_v4_v5(sl.rop);
@@ -440,7 +441,7 @@ impl Arm64Emitter {
                 let back = self.words.len();
                 self.emit(enc_b_cond(back, vec_top, COND_NE));
 
-                let skip_vec = self.words.len();
+                let skip_vec = self.bind_label();
                 self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
 
                 // Merge V6->V4 and V7->V5 before horizontal reduce
@@ -463,14 +464,14 @@ impl Arm64Emitter {
 
                 // Scalar remainder tail (0..7 elements)
                 let j_skip_rem = self.emit(0);
-                let rem_top = self.words.len();
+                let rem_top = self.bind_label();
                 self.emit(0xf840_8580); // LDR X0, [X12], #8
                 self.emit_neon_combine_x0_into_alloca(layout, sl.acc_slot, sl.rop);
                 self.emit(0xf100_056b); // SUBS X11, X11, #1
                 let rback = self.words.len();
                 self.emit(enc_b_cond(rback, rem_top, COND_NE));
 
-                let done = self.words.len();
+                let done = self.bind_label();
                 self.words[j_done] = enc_b_cond(j_done, done, false_cond);
                 self.words[j_skip_rem] = enc_cbz(11, j_skip_rem, done);
             }
@@ -497,7 +498,7 @@ impl Arm64Emitter {
                     self.emit(0x6f00_e404); // MOVI V4.2D, #0
                     self.emit(0x6f00_e405); // MOVI V5.2D, #0
 
-                    let vec_top = self.words.len();
+                    let vec_top = self.bind_label();
                     self.emit_load_fp_neg(0, iv_off);
                     self.emit(enc_cmp_reg(0, 13));
                     let j_vec_exit = self.emit(0);
@@ -517,7 +518,7 @@ impl Arm64Emitter {
                     let vback = self.words.len();
                     self.emit(enc_b(vback, vec_top));
 
-                    let vec_done = self.words.len();
+                    let vec_done = self.bind_label();
                     self.words[j_vec_exit] = enc_b_cond(j_vec_exit, vec_done, false_cond);
 
                     self.emit_neon_hreduce_v4_v5_to_x0(sl.rop);
@@ -525,7 +526,7 @@ impl Arm64Emitter {
                 }
 
                 // Scalar remainder loop (0..3 iterations)
-                let rem_top = self.words.len();
+                let rem_top = self.bind_label();
                 self.emit_load_fp_neg(0, iv_off);
                 self.emit_load_val_word(layout, sl.end_val, 0, 1);
                 self.emit(enc_cmp_reg(0, 1));
@@ -539,7 +540,7 @@ impl Arm64Emitter {
                 let rback = self.words.len();
                 self.emit(enc_b(rback, rem_top));
 
-                let done = self.words.len();
+                let done = self.bind_label();
                 self.words[j_done] = enc_b_cond(j_done, done, false_cond);
                 self.words[j_rem_exit] = enc_b_cond(j_rem_exit, done, false_cond);
             }
@@ -577,7 +578,8 @@ impl Arm64Emitter {
                     let flags = op.checked_map_flags(*checked_a, *checked_b, *checked_dst);
                     self.emit_imm64_reg(5, u64::from(flags));
                     self.emit_ext_rt_call("axiom_checked_map_range")?;
-                    self.words[j_done] = enc_b_cond(j_done, self.words.len(), false_cond);
+                    let done = self.bind_label();
+                    self.words[j_done] = enc_b_cond(j_done, done, false_cond);
                     return Ok(());
                 }
 
@@ -608,7 +610,7 @@ impl Arm64Emitter {
                 self.emit(0x9240_056b); // AND X11, X11, #3
 
                 let j_skip_vec = self.emit(0);
-                let vec_top = self.words.len();
+                let vec_top = self.bind_label();
                 self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32
                 self.emit(0xacc1_15a4); // LDP Q4, Q5, [X13], #32
                 match (*is_f64, *op) {
@@ -651,12 +653,12 @@ impl Arm64Emitter {
                 let back = self.words.len();
                 self.emit(enc_b_cond(back, vec_top, COND_NE));
 
-                let skip_vec = self.words.len();
+                let skip_vec = self.bind_label();
                 self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
 
                 // Scalar remainder tail (0..3 elements)
                 let j_skip_rem = self.emit(0);
-                let rem_top = self.words.len();
+                let rem_top = self.bind_label();
                 self.emit(0xf840_8580); // LDR X0, [X12], #8
                 self.emit(0xf840_85a1); // LDR X1, [X13], #8
                 if *is_f64 {
@@ -684,7 +686,7 @@ impl Arm64Emitter {
                 let rback = self.words.len();
                 self.emit(enc_b_cond(rback, rem_top, COND_NE));
 
-                let done = self.words.len();
+                let done = self.bind_label();
                 self.words[j_done] = enc_b_cond(j_done, done, false_cond);
                 self.words[j_skip_rem] = enc_cbz(11, j_skip_rem, done);
             }
@@ -749,7 +751,7 @@ impl Arm64Emitter {
                 self.emit(0x9240_056b); // AND X11, X11, #3
 
                 let j_skip_vec = self.emit(0);
-                let vec_top = self.words.len();
+                let vec_top = self.bind_label();
                 self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32 (y)
                 self.emit(0xacc1_15a4); // LDP Q4, Q5, [X13], #32 (x)
                 self.emit(0x6e60_dc84); // FMUL V4.2D, V4.2D, V0.2D
@@ -766,12 +768,12 @@ impl Arm64Emitter {
                 let back = self.words.len();
                 self.emit(enc_b_cond(back, vec_top, COND_NE));
 
-                let skip_vec = self.words.len();
+                let skip_vec = self.bind_label();
                 self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
 
                 // Scalar remainder tail (0..3 elements; D0 still holds `scalar`!)
                 let j_skip_rem = self.emit(0);
-                let rem_top = self.words.len();
+                let rem_top = self.bind_label();
                 self.emit(0xf840_8580); // LDR X0, [X12], #8 (y)
                 self.emit(0xf840_85a1); // LDR X1, [X13], #8 (x)
                 self.emit(enc_fmov_d_from_x(2, 0));
@@ -788,7 +790,7 @@ impl Arm64Emitter {
                 let rback = self.words.len();
                 self.emit(enc_b_cond(rback, rem_top, COND_NE));
 
-                let done = self.words.len();
+                let done = self.bind_label();
                 self.words[j_done] = enc_b_cond(j_done, done, false_cond);
                 self.words[j_skip_rem] = enc_cbz(11, j_skip_rem, done);
             }
@@ -858,7 +860,7 @@ impl Arm64Emitter {
                     self.emit(0x6f00_e411); // MOVI V17.2D, #0
                     self.emit(0x6f00_e412); // MOVI V18.2D, #0
                     let j_skip_vec = self.emit(0);
-                    let vec_top = self.words.len();
+                    let vec_top = self.bind_label();
                     self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32 (y0, y1)
                     self.emit(0xacc1_5193); // LDP Q19, Q20, [X12], #32 (y2, y3)
                     self.emit(0xacc1_1da6); // LDP Q6, Q7, [X13], #32 (x0, x1)
@@ -885,7 +887,7 @@ impl Arm64Emitter {
                     self.emit(0xf100_054a); // SUBS X10, X10, #1
                     let back = self.words.len();
                     self.emit(enc_b_cond(back, vec_top, COND_NE));
-                    let skip_vec = self.words.len();
+                    let skip_vec = self.bind_label();
                     self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
                     // Tree reduce V5 + V16 + V17 + V18 -> D5, then combine into D4
                     self.emit(0x4e70_d4a5); // FADD V5.2D, V5.2D, V16.2D
@@ -904,7 +906,7 @@ impl Arm64Emitter {
                     }; // FSUB/FADD D4, D4, D3
 
                     let j_skip_vec = self.emit(0);
-                    let vec_top = self.words.len();
+                    let vec_top = self.bind_label();
                     self.emit(0xacc1_0d82); // LDP Q2, Q3, [X12], #32 (y)
                     self.emit(0xacc1_1da6); // LDP Q6, Q7, [X13], #32 (x)
                     self.emit(0x6e60_dcc6); // FMUL V6.2D, V6.2D, V0.2D
@@ -926,13 +928,13 @@ impl Arm64Emitter {
                     let back = self.words.len();
                     self.emit(enc_b_cond(back, vec_top, COND_NE));
 
-                    let skip_vec = self.words.len();
+                    let skip_vec = self.bind_label();
                     self.words[j_skip_vec] = enc_cbz(10, j_skip_vec, skip_vec);
                 }
 
                 // Scalar remainder tail (0..3 elements; D0 = scalar, D4 = running acc)
                 let j_skip_rem = self.emit(0);
-                let rem_top = self.words.len();
+                let rem_top = self.bind_label();
                 self.emit(0xf840_8580); // LDR X0, [X12], #8 (y)
                 self.emit(0xf840_85a1); // LDR X1, [X13], #8 (x)
                 self.emit(enc_fmov_d_from_x(2, 0));
@@ -948,17 +950,23 @@ impl Arm64Emitter {
                 let rback = self.words.len();
                 self.emit(enc_b_cond(rback, rem_top, COND_NE));
 
-                let store_acc = self.words.len();
+                let store_acc = self.bind_label();
                 self.words[j_skip_rem] = enc_cbz(11, j_skip_rem, store_acc);
                 self.emit(enc_fmov_x_from_d(0, 4));
                 self.emit_store_fp_neg(0, acc_off);
 
-                let done = self.words.len();
+                let done = self.bind_label();
                 self.words[j_done] = enc_b_cond(j_done, done, false_cond);
             }
         }
-        self.reg_cache.clear();
         Ok(())
+    }
+
+    /// The position of the next instruction as a jump target. A jump can arrive with other values in
+    /// the cached registers.
+    fn bind_label(&mut self) -> usize {
+        self.reg_cache.clear();
+        self.words.len()
     }
 
     fn emit_load_vec_handle(
