@@ -359,7 +359,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
 
                 self.cur_bb = body_bb;
                 let mut b_env = env.clone();
-                self.loop_stack.push((cond_bb, end_bb, self.arena_depth));
+                self.loop_stack
+                    .push((Some(cond_bb), end_bb, self.arena_depth));
                 let (b_term, _) = self.lower_block(body, &mut b_env)?;
                 self.loop_stack.pop();
                 if !b_term && !self.is_terminated(self.cur_bb) {
@@ -394,14 +395,8 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 self.invalidate_mutated_in_block(body);
                 let before_lt = self.strictly_lt_max.clone();
 
-                let has_continue = block_contains_continue(body);
                 let cond_bb = self.new_block("for_cond");
                 let body_bb = self.new_block("for_body");
-                let step_bb = if has_continue {
-                    Some(self.new_block("for_step"))
-                } else {
-                    None
-                };
                 let end_bb = self.new_block("for_end");
                 self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
 
@@ -439,32 +434,18 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 } else {
                     self.strictly_lt_max.remove(var);
                 }
-                let cont_target = step_bb.unwrap_or(cond_bb);
-                self.loop_stack
-                    .push((cont_target, end_bb, self.arena_depth));
+                self.loop_stack.push((None, end_bb, self.arena_depth));
                 let (b_term, _) = self.lower_block(body, &mut b_env)?;
-                self.loop_stack.pop();
+                let (step_bb, _, _) = self.loop_stack.pop().unwrap();
                 self.strictly_lt_max = before_lt;
-                if let Some(sbb) = step_bb {
-                    if !b_term && !self.is_terminated(self.cur_bb) {
-                        self.set_term(self.cur_bb, Terminator::Jump(sbb));
+                let falls_through = !b_term && !self.is_terminated(self.cur_bb);
+                if let Some(step) = step_bb {
+                    if falls_through {
+                        self.set_term(self.cur_bb, Terminator::Jump(step));
                     }
-                    self.cur_bb = sbb;
-                    let cur2 = self.emit_load(iv_slot, &idx_ty, *span);
-                    let one = self.emit_ty(idx_ty.clone(), SsaOp::ConstInt(1), *span);
-                    let next = self.emit_ty(
-                        idx_ty.clone(),
-                        SsaOp::BinOp {
-                            op: BinOp::Add,
-                            lhs: cur2,
-                            rhs: one,
-                        },
-                        *span,
-                    );
-                    self.proven_ops.insert(next);
-                    self.emit_store(iv_slot, next, *span);
-                    self.set_term(self.cur_bb, Terminator::Jump(cond_bb));
-                } else if !b_term && !self.is_terminated(self.cur_bb) {
+                    self.cur_bb = step;
+                }
+                if falls_through || step_bb.is_some() {
                     let cur2 = self.emit_load(iv_slot, &idx_ty, *span);
                     let one = self.emit_ty(idx_ty.clone(), SsaOp::ConstInt(1), *span);
                     let next = self.emit_ty(
@@ -711,6 +692,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
                 let Some(&(cont_bb, _, loop_arena)) = self.loop_stack.last() else {
                     return Err("ssa lower: `continue` outside of loop".into());
                 };
+                let cont_bb = cont_bb.unwrap_or_else(|| {
+                    let step = self.new_block("for_step");
+                    self.loop_stack.last_mut().unwrap().0 = Some(step);
+                    step
+                });
                 for _ in loop_arena..self.arena_depth {
                     self.emit_ty(
                         TypeExpr::Unit,
@@ -994,18 +980,4 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
             current_ret_ty: ret_ty,
         }
     }
-}
-
-fn block_contains_continue(blk: &Block) -> bool {
-    blk.stmts.iter().any(|st| match st {
-        Stmt::Continue(_) => true,
-        Stmt::If {
-            then_blk, else_blk, ..
-        } => {
-            block_contains_continue(then_blk)
-                || else_blk.as_ref().is_some_and(block_contains_continue)
-        }
-        Stmt::Arena { body, .. } | Stmt::Parallel { body, .. } => block_contains_continue(body),
-        _ => false,
-    })
 }

@@ -166,6 +166,14 @@ table D { a: u64, b: u64 }
     for i in 0..n { n = 1; v = v * 3 + i; }
     v + n
 }
+@gpu fn skip_first(x: u64) -> u64 {
+    let mut first = true;
+    let mut remaining = 100003 - x;
+    for i in 0..4 {
+        let step = if first { first = false; continue; } else { remaining -= 1; };
+    }
+    remaining
+}
 @gpu fn guard_and(x: u64, k: u64) -> bool { k != 0 && x / k > 3 }
 @gpu fn guard_or(x: u64, k: u64) -> bool { k == 0 || x / k > 3 }
 @gpu fn untaken(x: u64, k: u64) -> u64 { if x > 100000 { x / k } else { x } }
@@ -197,6 +205,7 @@ fn main() -> u64 uses { D, Gpu, Console } {
         ("_keyword", ", 3"),
         ("_branch", ""),
         ("_bound", ", 9"),
+        ("_skip_first", ""),
         ("_guard_and", ", 0"),
         ("_guard_or", ", 0"),
         ("_untaken", ", 0"),
@@ -209,6 +218,11 @@ fn main() -> u64 uses { D, Gpu, Console } {
     let bin = build("safe", &src);
     let cpu = run(&bin, "cpu", 0, 100000, &maps, None);
     assert_eq!(run(&bin, "metal", 0, 100000, &maps, None), cpu);
+    assert!(
+        cpu.lines()
+            .any(|line| line.split_whitespace().eq(["skip_first", "4999950000"])),
+        "{cpu}"
+    );
     for label in ["BOOL", "FLAG"] {
         assert!(
             cpu.lines()

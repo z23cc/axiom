@@ -41,7 +41,8 @@ struct FullLowerCtx<'m, 'c> {
     strictly_lt_max: BTreeSet<String>,
     arena_depth: usize,
     /// `(continue_bb, break_bb, arena_depth_at_entry)` stack for `break`/`continue` lowering.
-    loop_stack: Vec<(BlockId, BlockId, usize)>,
+    /// A range loop allocates its step block on the first lowered continue.
+    loop_stack: Vec<(Option<BlockId>, BlockId, usize)>,
     current_ret_ty: TypeExpr,
 }
 
