@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Makes the value on the stack the word that a map or a vector keeps.
+fn word_from_wasm(from: u8, code: &mut Vec<u8>) {
+    match from {
+        VAL_F64 => code.push(0xBD), // i64.reinterpret_f64
+        VAL_I32 => code.push(0xAD), // i64.extend_i32_u
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_wasm_runtime_call(
     inst: &crate::opt::ssa::SsaInst,
@@ -1032,8 +1041,10 @@ pub(super) fn emit_wasm_runtime_call(
             write_i64_sleb(code, 3);
             code.push(0x86); // i64.shl: words to bytes
             emit_wasm_alloc(sc.ptr, rt_helpers, mem_pool, code);
-            get(&args[0].1, code)?;
-            get(&args[1].1, code)?;
+            for (_, arg) in &args[..2] {
+                get(arg, code)?;
+                word_from_wasm(full_ssa_wasm_val_ty(val_tys.get(arg)?)?, code);
+            }
             code.push(0x20);
             write_u32_leb(code, sc.ptr);
             code.push(0xAD); // i64.extend_i32_u
@@ -1145,11 +1156,7 @@ pub(super) fn emit_wasm_runtime_call(
         {
             for (_, av) in args {
                 get(av, code)?;
-                match full_ssa_wasm_val_ty(val_tys.get(av)?)? {
-                    VAL_F64 => code.push(0xBD), // i64.reinterpret_f64
-                    VAL_I32 => code.push(0xAD), // i64.extend_i32_u
-                    _ => {}
-                }
+                word_from_wasm(full_ssa_wasm_val_ty(val_tys.get(av)?)?, code);
             }
             let (helper, void_ret) = match callee.as_str() {
                 "axiom_str_contains" => (RtHelper::StrContains, false),
