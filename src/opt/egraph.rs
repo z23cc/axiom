@@ -1383,8 +1383,9 @@ impl LoopChanges<'_> {
     }
 }
 
-/// Walks `e` in evaluation order. Returns false at the first part that may be skipped or may
-/// leave the loop: a call after it does not always run, and hoisted it could trap for nothing.
+/// Walks `e` in evaluation order. Returns false after the first part that may be skipped, may leave
+/// the loop, may fault or may have an effect. A hoisted call can fault, so it cannot pass such a
+/// part.
 fn hoist_pure_calls_in_expr(
     e: &mut Expr,
     changes: &LoopChanges,
@@ -1415,7 +1416,8 @@ fn hoist_pure_calls_in_expr(
                 });
                 return true;
             }
-            args.iter_mut().all(|a| walk(&mut a.expr))
+            let _ = args.iter_mut().all(|a| walk(&mut a.expr));
+            false
         }
         Expr::Binary {
             op: BinOp::And | BinOp::Or,
@@ -1425,13 +1427,26 @@ fn hoist_pure_calls_in_expr(
             walk(lhs);
             false
         }
-        Expr::Binary { lhs, rhs, .. } => walk(lhs) && walk(rhs),
-        Expr::Unary { expr, .. }
-        | Expr::FieldAccess { expr, .. }
-        | Expr::TableIndex { key: expr, .. } => walk(expr),
-        Expr::MethodCall { args, .. } => args.iter_mut().all(|a| walk(&mut a.expr)),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let can_fault = matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+            );
+            walk(lhs) && walk(rhs) && !can_fault
+        }
+        Expr::Unary { op, expr, .. } => walk(expr) && *op == UnaryOp::Not,
+        Expr::FieldAccess { expr, .. } => walk(expr),
+        Expr::TableIndex { key, .. } => {
+            walk(key);
+            false
+        }
+        Expr::MethodCall { args, .. } => {
+            let _ = args.iter_mut().all(|a| walk(&mut a.expr));
+            false
+        }
         Expr::MethodCallExpr { receiver, args, .. } => {
-            walk(receiver) && args.iter_mut().all(|a| walk(&mut a.expr))
+            let _ = walk(receiver) && args.iter_mut().all(|a| walk(&mut a.expr));
+            false
         }
         Expr::StructLit { fields, .. } | Expr::VariantLit { fields, .. } => {
             fields.iter_mut().all(|(_, value)| walk(value))
@@ -1469,7 +1484,6 @@ fn hoist_pure_calls_in_block(
                 let mut walk = |e: &mut Expr| {
                     hoist_pure_calls_in_expr(e, &changes, pure_fns, &mut hoisted, counter)
                 };
-                // Only hoist from unconditional prefix statements before any early exit / branch.
                 for bs in &mut body.stmts {
                     let next_always_runs = match bs {
                         Stmt::Assign {
@@ -1477,10 +1491,13 @@ fn hoist_pure_calls_in_block(
                                 LValue::Index { index: at, .. } | LValue::TableField { key: at, .. },
                             value,
                             ..
-                        } => walk(at) && walk(value),
-                        Stmt::Let { value, .. }
-                        | Stmt::Assign { value, .. }
-                        | Stmt::ExprStmt { expr: value, .. } => walk(value),
+                        } => {
+                            let _ = walk(value) && walk(at);
+                            false
+                        }
+                        // `+=` and `-=` can overflow.
+                        Stmt::Assign { op, value, .. } => walk(value) && *op == AssignOp::Assign,
+                        Stmt::Let { value, .. } | Stmt::ExprStmt { expr: value, .. } => walk(value),
                         _ => false,
                     };
                     if !next_always_runs {
