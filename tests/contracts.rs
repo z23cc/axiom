@@ -42,6 +42,78 @@ fn false_string_ensures_cannot_hide_behind_a_proven_numeric_clause() {
 }
 
 #[test]
+fn every_ensures_of_a_function_gives_the_result_the_same_name() {
+    // `r` is a parameter as well: under another name of the result, `r <= 10` is true.
+    for (first, second) in [
+        ("|r| { r <= 10 }", "|out| { out >= 100 }"),
+        ("|out| { out >= 100 }", "|r| { r <= 10 }"),
+        ("|r| { r <= 10 }", "{ r <= 10 }"),
+        ("{ r <= 10 }", "|r| { r <= 10 }"),
+    ] {
+        let source = format!(
+            "module names
+            fn f(r: u64) -> u64
+                requires {{ r <= 10 }}
+                ensures {first}
+                ensures {second}
+            {{ r + 100 }}"
+        );
+        let error = parse_module(&source).expect_err(&source);
+        assert_eq!(error.span.line, 5, "{source}\n{error:?}");
+        assert!(error.message.contains("the same name"), "{error:?}");
+    }
+    for (first, second, status) in [
+        ("|r| { r > x }", "|r| { r <= 9 }", VerifyStatus::Proven),
+        ("|r| { r > 9 }", "|r| { r <= 9 }", VerifyStatus::ProofFailed),
+        ("|r| { r > x }", "|r| { r <= 8 }", VerifyStatus::ProofFailed),
+        ("{ x < 9 }", "{ x < 10 }", VerifyStatus::Proven),
+        ("{ x < 8 }", "{ x < 10 }", VerifyStatus::ProofFailed),
+        ("{ x < 9 }", "{ x < 8 }", VerifyStatus::ProofFailed),
+    ] {
+        let source = format!(
+            "module names
+            fn f(x: u64) -> u64 requires {{ x < 9 }} ensures {first} ensures {second} {{ x + 1 }}"
+        );
+        let proof = smt::verify_single_fn(&parse_module(&source).unwrap(), "f").unwrap();
+        assert_eq!(proof.status, status, "{source}\n{proof:?}");
+    }
+}
+
+#[test]
+fn a_function_or_loop_has_one_decreases() {
+    let source = |function: &str, body: &str| {
+        format!(
+            "module measures
+            fn f(n: u64) -> u64
+                {function}
+            {{ let mut i = n; while i > 0
+                {body}
+            {{ i = i - 1; }} i }}"
+        )
+    };
+    for (function, body, line) in [
+        ("decreases n\ndecreases n", "", 4),
+        (
+            "decreases { n } requires { n < 9 }\ndecreases { n + 1 }",
+            "",
+            4,
+        ),
+        ("", "decreases i\ndecreases i", 6),
+        (
+            "",
+            "decreases { i } invariant { i <= n }\ndecreases { n }",
+            6,
+        ),
+    ] {
+        let source = source(function, body);
+        let error = parse_module(&source).expect_err(&source);
+        assert_eq!(error.span.line, line, "{source}\n{error:?}");
+        assert!(error.message.contains("a second `decreases`"), "{error:?}");
+    }
+    parse_module(&source("decreases n", "decreases { i }")).unwrap();
+}
+
+#[test]
 fn run_jit_rejects_a_failed_proof() {
     let source = "module failed
         fn main() -> u64 ensures |result| { result == 8 } { 7 }";
