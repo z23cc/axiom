@@ -169,6 +169,57 @@ fn the_tests_of_every_module_run() {
 }
 
 #[test]
+fn a_test_uses_the_private_parts_of_its_own_module_only() {
+    let lib = "module lib
+        pub struct S { priv a: u64 }
+        impl S { priv fn twice(self) -> u64 { self.a * 2 } }
+        pub fn make() -> S { S { a: 4 } }
+        test \"private\" { let s = S { a: 1 }; assert(s.a + s.twice() == 3); }";
+    let main = "module main
+import lib;
+fn main() -> u64 { 1 }
+test \"main\" { let s = lib::make(); assert(1 == 1); }";
+    let files = [("lib.ax", lib)];
+    workspace(main, &files, &["check"], 0);
+    let (out, _) = workspace(main, &files, &["test"], 0);
+    assert!(out.contains("test result: 2 passed; 0 failed"), "{out}");
+    let reads = main.replace("1 == 1", "s.a == 4");
+    let (out, _) = workspace(&reads, &files, &["check"], 2);
+    let faults: Vec<_> = out.lines().filter(|line| line.contains('✗')).collect();
+    assert_eq!(faults.len(), 1, "{out}");
+    assert!(
+        faults[0].contains("[PRIVATE_FIELD_ACCESS] 4:45: test::main"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_server_that_split_writes_uses_an_extern_function_and_types_of_an_import() {
+    let root = std::env::temp_dir().join(format!("axiom-names-split-{}", std::process::id()));
+    let main = "module main
+        import lib;
+        fn main() -> i64 uses { Ffi } { 
+            let p = lib::P { v: lib::S.B { n: sanitize(lib::labs(-4)) } };
+            match p.v { lib::S.A => 0, lib::S.B(b) => b.n * 10 + lib::f(lib::S.A) }
+        }
+        @client fn add(a: u64) -> u64 { a + 1 }";
+    let lib = "module lib
+        pub extern fn labs(x: i64) -> i64 uses { Ffi };
+        pub enum S { A, B { n: i64 } }
+        pub struct P { v: S }
+        pub fn f(s: S) -> i64 uses { Ffi } { match s { S.A => sanitize(labs(-3)), S.B(b) => b.n } }";
+    support::write_files(&root, &[("main.ax", main), ("lib.ax", lib)]);
+    let mut split = std::process::Command::new(env!("CARGO_BIN_EXE_axiom"));
+    split.args(["split", "main.ax", "-o", "out"]);
+    let (status, out, err) = support::process::run(split, &root);
+    let server = std::fs::read_to_string(root.join("out/server.ax"));
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(status.success(), "{out}{err}");
+    let native: &[&str] = &["build", "--target", "native", "-o", "./prog", "--run"];
+    engines::runs(&server.unwrap(), &[&["run"], native], "43");
+}
+
+#[test]
 fn two_files_cannot_be_the_same_module() {
     let files = [
         ("a.ax", "module util\npub fn fa() -> u64 { 1 }"),

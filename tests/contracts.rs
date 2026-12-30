@@ -307,6 +307,23 @@ fn mcp_parse_error_keeps_stream_usable() {
 }
 
 #[test]
+fn audit_diff_reports_an_extern_fn_with_another_c_symbol() {
+    let old = "module m\nextern fn f(x: i64) -> i64 uses { Ffi } = labs;\nfn main() -> u64 { 1 }";
+    let kinds = |new: &str| {
+        let report = axiom::acp::audit_diff_modules(old, new).unwrap();
+        let kinds = report.axiom_violations.into_iter();
+        let kinds: Vec<_> = kinds.map(|v| (v.symbol, v.kind)).collect();
+        (report.passed, kinds)
+    };
+    assert_eq!(kinds(old), (true, vec![]));
+    let changed = vec![("f".into(), "FFI_SURFACE_CHANGED".into())];
+    for symbol in [" = llabs", " = f", ""] {
+        let new = old.replace(" = labs", symbol);
+        assert_eq!(kinds(&new), (false, changed.clone()), "{new}");
+    }
+}
+
+#[test]
 fn audit_diff_passes_safe_refactors_and_blocks_axiom_violations() {
     let base = r#"
 module ledger
