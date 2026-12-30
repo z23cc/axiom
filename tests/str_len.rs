@@ -447,3 +447,30 @@ fn a_scan_with_reused_key_buffer_keeps_the_text_length_cached() {
         }"#;
     gives_compiled(source, "1739140");
 }
+
+#[test]
+fn wasm_string_positions_above_u32_do_not_wrap() {
+    for (source, expected) in [
+        (
+            r#"module m
+fn g(p: u64) -> u64 { Str.parse_u64_at("123x", p) }
+fn main() -> u64 { g(4294967297) * 1000 + g(1) }"#,
+            "23",
+        ),
+        (
+            r#"module m
+fn g(a: u64, b: u64) -> u64 { let mut sb = StrBuf.new(); sb.push_slice("abcdef", a, b); sb.len() }
+fn main() -> u64 { g(4294967296, 4294967299) * 1000 + g(1, 4294967298) * 100 + g(2, 100) * 10 + g(5, 2) }"#,
+            "540",
+        ),
+        (
+            r#"module m
+fn f(s: str, from: u64) -> i64 { Str.find_byte(s, 98, from) }
+fn main() -> i64 { f("abcb", 4294967296) }"#,
+            "-1",
+        ),
+    ] {
+        runs(source, &[&["run"]], expected);
+        assert_eq!(engines::wasm_main(source), expected, "Wasm: {source}");
+    }
+}

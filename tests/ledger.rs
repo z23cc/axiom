@@ -25,7 +25,7 @@ fn assert_native_and_wasm(case: &str, source: &str, expected: u64) {
             r#"
             const bytes = require('node:fs').readFileSync(process.argv[1]);
             const unexpected = () => { throw new Error("unexpected host call"); };
-            const env = { rpc_call: unexpected, clock_now: unexpected, console_i64: unexpected };
+            const env = { rpc_call: unexpected, clock_now: unexpected };
             const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env });
             const result = require('node:vm').runInNewContext(
                 'instance.exports.main()', { instance }, { timeout: 5000 }

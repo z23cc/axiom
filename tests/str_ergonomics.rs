@@ -261,7 +261,7 @@ fn node_wasm() {
             "-e",
             r#"
             const bytes = require('node:fs').readFileSync(process.argv[1]);
-            const env = { rpc_call() {}, clock_now() {}, console_i64() {} };
+            const env = { rpc_call() {}, clock_now() {} };
             const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {env});
             const code = require('node:vm').runInNewContext(
                 'instance.exports.main()', {instance}, {timeout: 5000}
@@ -449,4 +449,65 @@ fn a_buffer_snapshot_survives_intervening_mutation_and_aliased_self_append() {
             42
         }"#;
     runs(source, ALL, "42");
+}
+
+#[test]
+fn wasm_str_to_u64_matches_interpreter_table() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let cases: &[(&str, u64)] = &[
+        ("-5", 0),
+        ("12abc", 0),
+        ("99999999999999999999", 0),
+        ("18446744073709551615", u64::MAX),
+        ("18446744073709551616", 0),
+        ("  +42 ", 42),
+        ("+", 0),
+        ("", 0),
+        ("4 2", 0),
+    ];
+
+    let mut src = String::from("module str_to_u64_table\n");
+    for (i, (text, _)) in cases.iter().enumerate() {
+        src.push_str(&format!(
+            "fn case_{i}() -> u64 {{ Str.to_u64({text:?}) }}\n"
+        ));
+    }
+    let module = parse_module(&src).unwrap();
+
+    for (i, (text, expected)) in cases.iter().enumerate() {
+        let mut vm = Interpreter::new(&module, 1);
+        assert_eq!(
+            vm.call_fn(&format!("case_{i}"), &mut []).unwrap(),
+            Value::U64(*expected),
+            "interpreter on {text:?}"
+        );
+    }
+
+    let wasm = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap();
+    let mut script = String::from(
+        r#"
+        const assert = require('node:assert/strict');
+        const env = { rpc_call: () => 0n, clock_now: () => 0n };
+        const e = new WebAssembly.Instance(
+            new WebAssembly.Module(require('node:fs').readFileSync(0)),
+            { env }
+        ).exports;
+        "#,
+    );
+    for (i, (text, expected)) in cases.iter().enumerate() {
+        script.push_str(&format!(
+            "assert.equal(BigInt.asUintN(64, e.case_{i}()), {expected}n, {text:?});\n"
+        ));
+    }
+    let mut node = Command::new("node")
+        .args(["-e", &script])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute Wasm");
+    node.stdin.take().unwrap().write_all(&wasm.bytes).unwrap();
+    let out = node.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
 }

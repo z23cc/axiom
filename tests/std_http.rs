@@ -127,7 +127,7 @@ fn node_wasm() {
     assert!(!check.has_errors(), "{:?}", check.diagnostics);
     let wasm = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap();
     let script = r#"
-        const env = {rpc_call: () => 0n, clock_now: () => 0n, console_i64: () => {}};
+        const env = {rpc_call: () => 0n, clock_now: () => 0n};
         const wasm = new WebAssembly.Module(require('node:fs').readFileSync(0));
         const {main} = new WebAssembly.Instance(wasm, {env}).exports;
         const result = require('node:vm').runInNewContext('main()', {main}, {timeout: 5000});

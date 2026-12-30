@@ -15,7 +15,7 @@ fn run_in_v8(source: &str, check: &str) {
     let wasm = emit_wasm_module(&parse_module(source).unwrap(), &Default::default()).unwrap();
     let script = r#"
         const assert = require('node:assert/strict');
-        const env = {rpc_call: () => 0n, clock_now: () => 0n, console_i64: () => {}};
+        const env = {rpc_call: () => 0n, clock_now: () => 0n};
         const wasm = new WebAssembly.Module(require('node:fs').readFileSync(0));
         const {main} = new WebAssembly.Instance(wasm, {env}).exports;
     "#;

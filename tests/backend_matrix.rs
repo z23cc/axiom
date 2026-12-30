@@ -11,7 +11,7 @@ fn wasm_result(bytes: &[u8]) -> i64 {
         const bytes = require('node:fs').readFileSync(0);
         const env = {
             rpc_call() { throw new Error("unexpected RPC"); },
-            clock_now: () => 0n, console_i64: () => {}
+            clock_now: () => 0n
         };
         const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env });
         const result = require('node:vm').runInNewContext(
@@ -33,6 +33,80 @@ fn wasm_result(bytes: &[u8]) -> i64 {
         .unwrap()
         .parse()
         .unwrap()
+}
+
+fn wasi_stdout(bytes: &[u8]) -> String {
+    const RUN: &str = r#"
+        const { WASI } = require('node:wasi');
+        const wasi = new WASI({ version: 'preview1' });
+        const module = new WebAssembly.Module(require('node:fs').readFileSync(0));
+        const instance = new WebAssembly.Instance(module, wasi.getImportObject());
+        wasi.start(instance);
+    "#;
+    let mut node = Command::new("node")
+        .args(["-e", RUN])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute WASI");
+    node.stdin.take().unwrap().write_all(bytes).unwrap();
+    let output = node.wait_with_output().unwrap();
+    assert!(output.status.success(), "Node/WASI: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn wasm_console(bytes: &[u8]) -> (Option<String>, Vec<String>) {
+    const RUN: &str = r#"
+        let memory;
+        const dec = new TextDecoder();
+        const lines = [];
+        const env = {
+            rpc_call() { throw new Error("unexpected RPC"); },
+            clock_now: () => 0n,
+            console_str(ptr, len) {
+                lines.push(dec.decode(new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0)));
+            }
+        };
+        const module = new WebAssembly.Module(require('node:fs').readFileSync(0));
+        const instance = new WebAssembly.Instance(module, { env });
+        memory = instance.exports.memory;
+        const result = instance.exports.main();
+        process.stdout.write(JSON.stringify({
+            result: result === undefined ? null : result.toString(),
+            lines
+        }));
+    "#;
+    let mut node = Command::new("node")
+        .args(["-e", RUN])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute Wasm");
+    node.stdin.take().unwrap().write_all(bytes).unwrap();
+    let output = node.wait_with_output().unwrap();
+    assert!(output.status.success(), "Node/V8: {output:?}");
+    let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = v["result"].as_str().map(str::to_string);
+    let lines = v["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect();
+    (result, lines)
+}
+
+fn interpreter_console(source: &str) -> (Vec<String>, String) {
+    let (out, _) = support::cli(source, &["run"], 0);
+    let mut lines: Vec<&str> = out.lines().collect();
+    let summary = lines.pop().expect("interpreter summary line");
+    let (_, value) = summary.rsplit_once("=> ").expect("interpreter result");
+    (
+        lines.into_iter().map(str::to_string).collect(),
+        value.to_string(),
+    )
 }
 
 macro_rules! case {
@@ -111,6 +185,303 @@ fn wasm_short_circuit_skips_rpc_calls_in_ast_lowering() {
     let wasm = emit_wasm_module(&module, &bindings).unwrap();
     assert_eq!(wasm.rpc_imports_used, 2);
     assert_eq!(wasm_result(&wasm.bytes), 42);
+}
+
+#[test]
+fn wasm_parfor_and_rpc_if_produce_valid_modules() {
+    use axiom::codegen_wasm::{emit_wasm_module, RpcSiteBinding};
+    use std::collections::BTreeMap;
+
+    let parfor = r#"module parfor
+fn sum(n: u64) -> u64 {
+    let mut s: u64 = 0;
+    par_for i in 0..n reduce(+: s) { s += i; }
+    let big = if s > 10 { true } else { false };
+    if big { s } else { 0 }
+}
+fn main() -> u64 { sum(100) }
+"#;
+    let module = axiom::parser::parse_module(parfor).unwrap();
+    let wasm = emit_wasm_module(&module, &Default::default()).unwrap();
+    assert_eq!(wasm_result(&wasm.bytes), 4950);
+
+    let rpc_if = r#"module repro
+@client fn enough(want: u64) -> u64 {
+    let stock = @server { 5 };
+    let ok = if want > 0 { stock >= want } else { false };
+    if ok { 1 } else { 0 }
+}
+fn main() -> u64 { 0 }
+"#;
+    let mut bindings = BTreeMap::new();
+    bindings.insert(
+        ("enough".to_string(), 0),
+        RpcSiteBinding {
+            rpc_id: 0,
+            captured_vars: Vec::new(),
+        },
+    );
+    let wasm = emit_wasm_module(&axiom::parser::parse_module(rpc_if).unwrap(), &bindings).unwrap();
+    let mut node = Command::new("node")
+        .args([
+            "-e",
+            r#"
+            const assert = require('node:assert/strict');
+            const env = { rpc_call: () => 5n, clock_now: () => 0n };
+            const e = new WebAssembly.Instance(
+                new WebAssembly.Module(require('node:fs').readFileSync(0)),
+                { env }
+            ).exports;
+            assert.equal(e.enough(3n), 1n);
+            assert.equal(e.enough(5n), 1n);
+            assert.equal(e.enough(6n), 0n);
+            assert.equal(e.enough(0n), 0n);
+            "#,
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute Wasm");
+    node.stdin.take().unwrap().write_all(&wasm.bytes).unwrap();
+    let out = node.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let rpc_tail = r#"module tail
+fn log(x: u64) -> u64 { x + 1 }
+@client fn show(z: u64) -> u64 {
+    let n = @server { 5 };
+    if n > z { log(n) }
+    n
+}
+fn main() -> u64 { 0 }
+"#;
+    let mut bindings = BTreeMap::new();
+    bindings.insert(
+        ("show".to_string(), 0),
+        RpcSiteBinding {
+            rpc_id: 0,
+            captured_vars: Vec::new(),
+        },
+    );
+    let wasm =
+        emit_wasm_module(&axiom::parser::parse_module(rpc_tail).unwrap(), &bindings).unwrap();
+    let mut node = Command::new("node")
+        .args([
+            "-e",
+            r#"
+            const assert = require('node:assert/strict');
+            const env = { rpc_call: () => 5n, clock_now: () => 0n };
+            const e = new WebAssembly.Instance(
+                new WebAssembly.Module(require('node:fs').readFileSync(0)),
+                { env }
+            ).exports;
+            assert.equal(e.show(3n), 5n);
+            assert.equal(e.show(6n), 5n);
+            "#,
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute Wasm");
+    node.stdin.take().unwrap().write_all(&wasm.bytes).unwrap();
+    let out = node.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn wasi_parallel_and_parfor_print_same_as_interpreter_and_refuse_return() {
+    use axiom::codegen_wasm::{emit_wasi_module, emit_wasm_module};
+
+    for source in [
+        "module r1\nfn main() -> u64 uses {Console} { parallel { Console.print(1); Console.print(2); } 0 }",
+        "module r2\nfn main() -> u64 uses {Console} { let mut s: u64 = 0; par_for i in 0..100 reduce(+: s) { s += i; } Console.print(s); s }",
+    ] {
+        let (mut expected_lines, value) = interpreter_console(source);
+        expected_lines.push(value);
+        let expected = format!("{}\n", expected_lines.join("\n"));
+
+        let module = axiom::parser::parse_module(source).unwrap();
+        let wasi = emit_wasi_module(&module).unwrap();
+        assert_eq!(wasi_stdout(&wasi.bytes), expected, "{source}");
+    }
+
+    let early_return = r#"module m
+fn stop_early(n: u64) -> u64 {
+    par_for i in 0..n {
+        if i == 3 { return i; }
+    }
+    0
+}
+fn main() -> u64 { stop_early(10) }
+"#;
+    let module = axiom::parser::parse_module(early_return).unwrap();
+    let wasm_err = emit_wasm_module(&module, &Default::default()).unwrap_err();
+    assert!(
+        wasm_err.contains("stop_early") && wasm_err.contains("par_for"),
+        "unexpected wasm error: {wasm_err}"
+    );
+    let wasi_err = emit_wasi_module(&module).unwrap_err();
+    assert!(
+        wasi_err.contains("stop_early") && wasi_err.contains("par_for"),
+        "unexpected wasi error: {wasi_err}"
+    );
+}
+
+#[test]
+fn wasi_destructor_prints_owned_struct_field() {
+    use axiom::codegen_wasm::{emit_wasi_module, emit_wasm_module};
+
+    let one_field = r#"module dg
+struct G { v: u64 }
+impl Drop for G { fn drop(self) uses {Console} { Console.print(self.v); } }
+fn early(n: u64) -> u64 uses {Console} { let g = G { v: n }; g.v }
+fn main() -> u64 uses {Console} { early(41) }
+"#;
+    let two_fields = r#"module dh
+struct G { v: u64, w: u64 }
+impl Drop for G { fn drop(self) uses {Console} { Console.print(self.v); } }
+fn early(n: u64) -> u64 uses {Console} { let g = G { v: n, w: 1 }; g.v }
+fn main() -> u64 uses {Console} { early(41) }
+"#;
+    let distinct_return = r#"module di
+struct G { v: u64 }
+impl Drop for G { fn drop(self) uses {Console} { Console.print(self.v); } }
+fn early(n: u64) -> u64 uses {Console} { let g = G { v: n }; g.v + 1 }
+fn main() -> u64 uses {Console} { early(41) }
+"#;
+
+    for (source, expected_wasi, expected_ret) in [
+        (one_field, "41\n41\n", "41"),
+        (two_fields, "41\n41\n", "41"),
+        (distinct_return, "41\n42\n", "42"),
+    ] {
+        let module = axiom::parser::parse_module(source).unwrap();
+        let wasi = emit_wasi_module(&module).unwrap();
+        assert_eq!(wasi_stdout(&wasi.bytes), expected_wasi, "{source}");
+
+        let wasm = emit_wasm_module(&module, &Default::default()).unwrap();
+        let (result, lines) = wasm_console(&wasm.bytes);
+        assert_eq!(result.as_deref(), Some(expected_ret), "{source}");
+        assert_eq!(lines, vec!["41"], "{source}");
+    }
+}
+
+#[test]
+fn wasm_console_print_matches_wasi_and_interpreter() {
+    use axiom::codegen_wasm::{emit_wasi_module, emit_wasm_module};
+
+    let source = r#"module console_lines
+fn min_i64() -> i64 { -9223372036854775807 - 1 }
+fn min_subnormal() -> f64 {
+    let mut x = 1.0;
+    for i in 0..1074 { x = x * 0.5; }
+    x
+}
+fn main() uses {Console} {
+    Console.print("total:", 2.5, 42);
+    Console.print(true, false);
+    Console.print(18446744073709551615);
+    Console.print(min_i64());
+    Console.print(1.5);
+    Console.print(-0.001);
+    Console.print(1000000000000000000000.0);
+    Console.print(0.1);
+    Console.print(min_subnormal());
+    Console.print(562949953421312.25);
+    Console.print(2.0);
+    Console.print();
+    Console.print("café 日本語");
+}
+"#;
+    let module = axiom::parser::parse_module(source).unwrap();
+    let wasi = emit_wasi_module(&module).unwrap();
+    let wasi_out = wasi_stdout(&wasi.bytes);
+    let wasi_lines: Vec<String> = wasi_out
+        .strip_suffix('\n')
+        .expect("trailing newline")
+        .split('\n')
+        .map(str::to_string)
+        .collect();
+
+    let wasm = emit_wasm_module(&module, &Default::default()).unwrap();
+    let (_, env_lines) = wasm_console(&wasm.bytes);
+    assert_eq!(wasi_lines, env_lines);
+
+    let (interp_lines, interp_val) = interpreter_console(source);
+    assert_eq!(interp_val, "()");
+
+    let expected = [
+        Some("total: 2.5 42"),
+        Some("true false"),
+        Some("18446744073709551615"),
+        Some("-9223372036854775808"),
+        Some("1.5"),
+        Some("-0.001"),
+        Some("1000000000000000000000"),
+        Some("0.1"),
+        None,
+        Some("562949953421312.3"),
+        Some("2"),
+        Some(""),
+        Some("café 日本語"),
+    ];
+    assert_eq!(wasi_lines.len(), expected.len());
+    assert_eq!(interp_lines.len(), expected.len());
+    for (i, want) in expected.iter().enumerate() {
+        if let Some(text) = want {
+            assert_eq!(wasi_lines[i], *text, "line {i}");
+            assert_eq!(interp_lines[i], *text, "interpreter line {i}");
+        } else {
+            let parsed: f64 = wasi_lines[i]
+                .parse()
+                .unwrap_or_else(|e| panic!("line {i} `{}`: {e}", wasi_lines[i]));
+            assert_eq!(parsed.to_bits(), 5e-324_f64.to_bits(), "line {i}");
+        }
+    }
+
+    let f64_main = axiom::parser::parse_module("module p3\nfn main() -> f64 { 2.75 }").unwrap();
+    let wasi_f64 = emit_wasi_module(&f64_main).unwrap();
+    assert_eq!(wasi_stdout(&wasi_f64.bytes), "2.75\n");
+
+    let print_struct = axiom::parser::parse_module(
+        "module s\nstruct S { x: u64 }\nfn main() uses {Console} { Console.print(S { x: 1 }); }",
+    )
+    .unwrap();
+    assert!(emit_wasm_module(&print_struct, &Default::default()).is_err());
+    assert!(emit_wasi_module(&print_struct).is_err());
+}
+
+#[test]
+fn wasm_enum_variants_with_multiple_payload_fields() {
+    use axiom::codegen_wasm::{emit_wasi_module, emit_wasm_module};
+
+    let multi = r#"module multi
+struct Q { a: u64, b: f64 }
+enum Pay { Pending { id: u64, amt: f64, ok: bool }, Settled { q: Q, tag: u64, name: str }, Open }
+fn mk(n: u64) -> Pay { if n == 0 { return Pay.Pending { id: 7, amt: 2.5, ok: true }; } if n == 1 { return Pay.Settled { q: Q { a: 30, b: 0.5 }, tag: 400, name: "hello" }; } Pay.Open }
+fn pend(id: u64, amt: f64, ok: bool) -> u64 { let mut r = id * 10; if amt == 2.5 { r = r + 1; } if ok { r = r + 2; } r }
+fn sett(q: Q, tag: u64, name: str) -> u64 { let mut r = q.a + tag + Str.len(name); if q.b == 0.5 { r = r + 1000; } r }
+fn val(p: Pay) -> u64 { match p { Pay.Pending(x) => pend(x.id, x.amt, x.ok), Pay.Settled(s) => sett(s.q, s.tag, s.name), Pay.Open(o) => 5 } }
+fn main() -> u64 { val(mk(0)) * 1000000 + val(mk(1)) * 10 + val(mk(2)) }
+"#;
+    let (out, _) = support::cli(multi, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 73014355"), "{out}");
+    let module = axiom::parser::parse_module(multi).unwrap();
+    let wasm = emit_wasm_module(&module, &Default::default()).unwrap();
+    assert_eq!(wasm_result(&wasm.bytes), 73014355);
+
+    let unused_enum = r#"module unused_enum
+enum P { A { x: u64, y: u64 }, B }
+fn len_of(s: str) -> u64 { Str.len(s) }
+fn main() -> u64 { len_of("abcdefg") }
+"#;
+    let (out, _) = support::cli(unused_enum, &["run"], 0);
+    assert!(out.trim_end().ends_with("=> 7"), "{out}");
+    let module = axiom::parser::parse_module(unused_enum).unwrap();
+    let wasm = emit_wasm_module(&module, &Default::default()).unwrap();
+    assert_eq!(wasm_result(&wasm.bytes), 7);
+    let wasi = emit_wasi_module(&module).unwrap();
+    assert_eq!(wasi_stdout(&wasi.bytes), "7\n");
 }
 
 case!(

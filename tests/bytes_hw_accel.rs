@@ -148,7 +148,7 @@ fn node_wasm() {
             const bytes = require('node:fs').readFileSync(0);
             const env = {
                 rpc_call() { throw new Error("unexpected RPC"); },
-                clock_now: () => 0n, console_i64: () => {}
+                clock_now: () => 0n
             };
             const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env });
             const result = require('node:vm').runInNewContext(

@@ -40,16 +40,24 @@ pub const ALL: &[&[&str]] = &[
 #[allow(dead_code)]
 pub fn agree(source: &str, value: u64) {
     runs(source, ALL, &value.to_string());
-    wasm(source, &format!("equal(main(), {value}n)"));
+    assert_eq!(wasm_main(source), value.to_string(), "Wasm: {source}");
 }
 
 /// `main` traps on Wasm, which gives no reason.
 #[allow(dead_code)]
 pub fn traps(source: &str) {
-    wasm(source, "throws(main, WebAssembly.RuntimeError)");
+    let throws = "require('node:assert/strict').throws(main, WebAssembly.RuntimeError);";
+    wasm(source, throws);
 }
 
-fn wasm(source: &str, assertion: &str) {
+/// The result of `main` on Wasm.
+#[allow(dead_code)]
+pub fn wasm_main(source: &str) -> String {
+    wasm(source, "process.stdout.write(main().toString());")
+}
+
+/// What the JavaScript `code`, which can call `main`, prints.
+fn wasm(source: &str, code: &str) -> String {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -57,18 +65,26 @@ fn wasm(source: &str, assertion: &str) {
     let wasm = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default())
         .unwrap_or_else(|e| panic!("{e}: {source}"));
     let script = format!(
-        "const env = {{rpc_call: () => 0n, clock_now: () => 0n, console_i64: () => {{}}}};
+        "const env = {{ rpc_call: () => 0n, clock_now: () => 0n, console_str: () => {{}} }};
          const wasm = new WebAssembly.Module(require('node:fs').readFileSync(0));
-         const {{main}} = new WebAssembly.Instance(wasm, {{env}}).exports;
-         require('node:assert/strict').{assertion};"
+         const {{ main }} = new WebAssembly.Instance(wasm, {{ env }}).exports;
+         {code}"
     );
     let mut child = Command::new("node")
         .args(["-e", &script])
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("Node.js is required to execute Wasm");
     child.stdin.take().unwrap().write_all(&wasm.bytes).unwrap();
-    assert!(child.wait().unwrap().success(), "Wasm: {source}");
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "Wasm: {source}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
 }
 
 pub fn runs(source: &str, engines: &[&[&str]], value: &str) {

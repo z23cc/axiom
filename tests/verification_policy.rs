@@ -131,7 +131,7 @@ fn wasm_traps_on_an_unchecked_call_even_with_no_postcondition() {
         .args(["-e", r#"
             const assert = require('node:assert/strict');
             const bytes = require('node:fs').readFileSync(process.argv[1]);
-            const env = { rpc_call() {}, clock_now() {}, console_i64() {} };
+            const env = { rpc_call() {}, clock_now() {} };
             const { exports: ax } = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env });
             assert.equal(ax.identity(4n), 4n);
             assert.throws(() => ax.main(), WebAssembly.RuntimeError);

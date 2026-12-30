@@ -101,7 +101,7 @@ fn wasm_in_node() {
             .unwrap();
     let script = r#"
         const bytes = require('node:fs').readFileSync(0);
-        const env = { rpc_call() { throw Error("unexpected RPC"); }, clock_now: () => 0n, console_i64() {} };
+        const env = { rpc_call() { throw Error("unexpected RPC"); }, clock_now: () => 0n };
         const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env });
         const result = require('node:vm').runInNewContext('instance.exports.main()', { instance }, { timeout: 5000 });
         require('node:assert/strict').equal(result, 0n);

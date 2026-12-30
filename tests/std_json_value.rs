@@ -152,7 +152,7 @@ fn runs_on_wasm(name: &str, source: &str) {
             "-e",
             r#"
             const bytes = require('node:fs').readFileSync(process.argv[1]);
-            const env = { rpc_call() {}, clock_now() {}, console_i64() {} };
+            const env = { rpc_call() {}, clock_now() {} };
             const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {env});
             const code = require('node:vm').runInNewContext(
                 'instance.exports.main()', {instance}, {timeout: 5000}

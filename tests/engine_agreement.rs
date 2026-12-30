@@ -1297,3 +1297,91 @@ fn a_text_is_read_inside_its_length_and_a_buffer_grows() {
         190,
     );
 }
+
+#[test]
+fn wasm_enum_state_unions_keep_payload_and_refuse_mixed_unions() {
+    use axiom::parser::parse_module;
+    use axiom::runtime::{Interpreter, Value};
+
+    let cases = [
+        (
+            r#"module m
+enum E { A { x: u64 }, B { y: u64 } }
+fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return E.A { x: 5 }; } E.B { y: 6 } }
+fn g(e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y } }
+fn main() -> u64 { let k = mk(1); let j = mk(0); g(k) + g(j) + 1 }"#,
+            12_u64,
+        ),
+        (
+            r#"module m
+enum E { A { x: u64 }, B { y: u64 } }
+fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return E.A { x: 5 }; } E.B { y: 6 } }
+fn main() -> u64 { match mk(0) { E.A(a) => a.x, E.B(b) => b.y } }"#,
+            5_u64,
+        ),
+        (
+            r#"module m
+enum E { A { x: u64 }, B { y: u64 } }
+struct S { e: E<A> | E<B>, n: u64 }
+fn main() -> u64 { let s = S { e: E.A { x: 5 }, n: 4 }; s.n + (match s.e { E.A(a) => a.x, E.B(b) => b.y }) }"#,
+            9_u64,
+        ),
+        (
+            r#"module m
+enum E { A { x: u64 }, B { y: u64 } }
+fn mk(n: u64) -> E<A> | E<B> { if n == 0 { return E.A { x: 5 }; } E.B { y: 6 } }
+fn g(k: u64, e: E<A> | E<B>) -> u64 { match e { E.A(a) => a.x, E.B(b) => b.y } }
+fn main() -> u64 { g(9, mk(1)) }"#,
+            6_u64,
+        ),
+        (
+            r#"module m
+enum E { A { x: u64 }, B { y: u64 } }
+fn mk(n: u64) -> E<B> { E.B { y: n } }
+fn g(k: u64, e: E<B>) -> u64 { e.y }
+fn main() -> u64 { g(9, mk(6)) }"#,
+            6_u64,
+        ),
+        (
+            r#"module m
+fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
+fn main() -> u64 { f(None) * 10 + f(Some(4)) }"#,
+            421_u64,
+        ),
+    ];
+
+    for (source, expected) in cases {
+        let module = parse_module(source).unwrap();
+        let mut vm = Interpreter::new(&module, 1);
+        assert_eq!(
+            vm.call_fn("main", &mut []).unwrap(),
+            Value::U64(expected),
+            "interpreter: {source}"
+        );
+        assert_eq!(
+            engines::wasm_main(source),
+            expected.to_string(),
+            "wasm: {source}"
+        );
+    }
+
+    for mixed in [
+        r#"module m
+fn pick(b: bool) -> u64 | f64 { if b { return 1; } 1.5 }
+fn main() -> u64 { let x: u64 | f64 = pick(true); 0 }
+"#,
+        r#"module m
+fn f(x: Option<u64> | u64) -> u64 { match x { Some => 1, None => 42, _ => 0 } }
+fn main() -> u64 { f(7) }
+"#,
+    ] {
+        let module = parse_module(mixed).unwrap();
+        let check = axiom::check::check_module(&module);
+        assert!(!check.has_errors(), "{:?}", check.diagnostics);
+        let err = axiom::codegen_wasm::emit_wasm_module(&module, &Default::default()).unwrap_err();
+        assert!(
+            err.contains("a union of different types"),
+            "unexpected wasm error for {mixed}: {err}"
+        );
+    }
+}

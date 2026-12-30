@@ -81,7 +81,7 @@ fn sum_n(n: u64) -> u64 {
         "const fs = require('fs');\
          const bytes = fs.readFileSync({});\
          if (!WebAssembly.validate(bytes)) throw new Error('invalid wasm');\
-         WebAssembly.instantiate(bytes, {{ env: {{ rpc_call: ()=>0n, clock_now: ()=>1n, console_i64: ()=>{{}} }} }})\
+         WebAssembly.instantiate(bytes, {{ env: {{ rpc_call: ()=>0n, clock_now: ()=>1n }} }})\
            .then(({{instance}}) => {{ process.stdout.write(instance.exports.sum_n(100n).toString()); }});",
         serde_esc_path(&wasm_path)
     );

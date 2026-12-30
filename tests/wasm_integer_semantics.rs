@@ -8,7 +8,7 @@ fn run_in_v8(bytes: &[u8], checks: &str) {
     let script = r#"
         const assert = require('node:assert/strict');
         let calls = 0;
-        const env = {rpc_call() { ++calls; return 1n; }, clock_now: () => 0n, console_i64: () => {}};
+        const env = {rpc_call() { ++calls; return 1n; }, clock_now: () => 0n};
         const wasm = new WebAssembly.Module(require('node:fs').readFileSync(0));
         const f = new WebAssembly.Instance(wasm, {env}).exports;
         const min = -(1n << 63n), max = -min - 1n, umax = (1n << 64n) - 1n;
@@ -227,5 +227,81 @@ fn wasm_vectorizes_an_unfiltered_affine_sum_only_when_the_map_is_safe() {
     run_in_v8(
         &checked.bytes,
         "assert.throws(() => f.total(9n), /unreachable/);",
+    );
+}
+
+#[test]
+fn wasm_allocations_past_4gib_trap_instead_of_wrapping() {
+    let heap_wrap = r#"module heap_wrap
+fn scratch(cap: u64, i: u64) -> u64 { let mut v = Vec.with_capacity(cap); v.push(i); v.get(0) }
+fn run(cap: u64) -> u64 {
+    let mut keep = Vec.new();
+    for i in 0..32 { keep.push(1000 + i); }
+    let mut s: u64 = 0;
+    for i in 0..34 { s += scratch(cap, i); }
+    let mut t: u64 = 0;
+    for x in keep { t += x; }
+    t * 1000 + s
+}
+fn main() -> u64 { run(16777212) }
+"#;
+    let wasm = emit_wasm_module(&parse_module(heap_wrap).unwrap(), &Default::default()).unwrap();
+    run_in_v8(
+        &wasm.bytes,
+        r#"
+        const fresh = () => new WebAssembly.Instance(wasm, { env }).exports;
+        assert.equal(fresh().run(16n), 32496561n);
+        assert.throws(() => fresh().main(), /unreachable/);
+        "#,
+    );
+
+    let vec_cap = r#"module vec_cap
+fn run(n: u64) -> u64 {
+    let mut a = Vec.with_capacity(n);
+    let mut b = Vec.with_capacity(4);
+    a.push(100); a.push(200);
+    b.push(1);
+    b.get(0) * 1000 + a.get(0) + a.len()
+}
+fn main() -> u64 {
+    let mut a = Vec.with_capacity(536870912);
+    let mut b = Vec.with_capacity(4);
+    a.push(100); a.push(200);
+    b.push(1);
+    b.get(0) * 1000 + a.get(0) + a.len()
+}
+"#;
+    let wasm = emit_wasm_module(&parse_module(vec_cap).unwrap(), &Default::default()).unwrap();
+    run_in_v8(
+        &wasm.bytes,
+        r#"
+        const fresh = () => new WebAssembly.Instance(wasm, { env }).exports;
+        assert.equal(fresh().run(4n), 1102n);
+        assert.throws(() => fresh().main(), /unreachable/);
+        assert.throws(() => fresh().run(536870912n), /unreachable/);
+        assert.throws(() => fresh().run(4294967297n), /unreachable/);
+        assert.throws(() => fresh().run(2305843009213693953n), /unreachable/);
+        "#,
+    );
+
+    let strbuf_cap = r#"module strbuf_cap
+fn cap(n: u64) -> u64 {
+    let mut b = StrBuf.with_capacity(n);
+    let mut c = StrBuf.with_capacity(8);
+    c.push_str("AAAAAAAA");
+    for i in 0..40 { b.push_byte(66); }
+    let s = c.as_str();
+    Str.count_byte(s, 65) * 100 + b.len()
+}
+fn main() -> u64 { cap(4294967290) }
+"#;
+    let wasm = emit_wasm_module(&parse_module(strbuf_cap).unwrap(), &Default::default()).unwrap();
+    run_in_v8(
+        &wasm.bytes,
+        r#"
+        const fresh = () => new WebAssembly.Instance(wasm, { env }).exports;
+        assert.equal(fresh().cap(16n), 840n);
+        assert.throws(() => fresh().main(), /unreachable/);
+        "#,
     );
 }

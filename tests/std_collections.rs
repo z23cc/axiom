@@ -123,7 +123,7 @@ fn collections_wasm() {
             "-e",
             r#"
             const bytes = require('node:fs').readFileSync(process.argv[1]);
-            const env = { rpc_call: () => 0n, clock_now: () => 0n, console_i64() {} };
+            const env = { rpc_call: () => 0n, clock_now: () => 0n };
             const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env });
             const result = require('node:vm').runInNewContext(
                 'instance.exports.main()', { instance }, { timeout: 5000 }

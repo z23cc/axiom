@@ -104,7 +104,7 @@ fn main() -> u64 {
     let wp = std::env::temp_dir().join("axiom_test_ergo.wasm");
     std::fs::write(&wp, &wasm.bytes).unwrap();
     let js = format!(
-        "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({}),{{env:{{rpc_call:()=>0n,clock_now:()=>1n,console_i64:()=>{{}}}}}}).then(({{instance}})=>process.stdout.write(instance.exports.main().toString()));",
+        "const fs=require('fs');WebAssembly.instantiate(fs.readFileSync({}),{{env:{{rpc_call:()=>0n,clock_now:()=>1n}}}}).then(({{instance}})=>process.stdout.write(instance.exports.main().toString()));",
         serde_esc_path(&wp)
     );
     let nout = Command::new("node").args(["-e", &js]).output().unwrap();

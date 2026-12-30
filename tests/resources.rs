@@ -893,7 +893,7 @@ fn main() -> u64 {
         let js = format!(
             r#"const fs = require('fs');
 const bytes = fs.readFileSync({:?});
-const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n }} }};
 WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
   console.log(instance.exports.main().toString());
 }});"#,
@@ -1096,7 +1096,7 @@ fn main() -> u64 {
         let js = format!(
             r#"const fs = require('fs');
 const bytes = fs.readFileSync({:?});
-const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n }} }};
 WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
   console.log(instance.exports.main().toString());
 }});"#,

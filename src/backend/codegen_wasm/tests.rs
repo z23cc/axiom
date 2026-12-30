@@ -103,7 +103,7 @@ fn abs_i64(x: i64) -> i64 {
         let js = format!(
             r#"const fs = require('fs');
 const bytes = fs.readFileSync({:?});
-const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n }} }};
 WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
   const e = instance.exports;
   console.log(e.fib(10n).toString(), e.hypot_sq(3.0, 4.0), e.abs_i64(-42n).toString());
@@ -199,7 +199,7 @@ fn struct_linear_mem(x: u64) -> u64 {
         let js = format!(
             r#"const fs = require('fs');
 const bytes = fs.readFileSync({:?});
-const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n }} }};
 WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
   const e = instance.exports;
   console.log(
@@ -331,7 +331,7 @@ fn test_enum_match_and_mut_method(x: u64) -> u64 {
         let js = format!(
             r#"const fs = require('fs');
 const bytes = fs.readFileSync({:?});
-const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n }} }};
 WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
   const e = instance.exports;
   console.log(
@@ -444,7 +444,7 @@ fn test_str_map_and_rich_str() -> u64 {
         let js = format!(
             r#"const fs = require('fs');
 const bytes = fs.readFileSync({:?});
-const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n }} }};
 WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
   const e = instance.exports;
   console.log(
@@ -534,7 +534,7 @@ fn sroa_branchless(x: u64) -> u64 {
             r#"const fs = require('fs');
 {bridge}
 const bytes = fs.readFileSync({:?});
-const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n, console_i64: () => {{}} }} }};
+const imports = {{ env: {{ rpc_call: () => 0n, clock_now: () => 1n }} }};
 WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
   const e = instance.exports;
   const req = "GET /users/42/profile?v=1 HTTP/1.1\r\nX-Role: admin \r\n\r\n";
@@ -565,4 +565,147 @@ WebAssembly.instantiate(bytes, imports).then(({{ instance }}) => {{
             "unexpected live V8 str-ABI / TCO / SROA results"
         );
     }
+}
+
+#[test]
+fn wasm_user_functions_named_like_backend_exports_remain_valid() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mem_mod = parse_module(
+        "module m
+         fn memory(x: u64) -> u64 { x + 1 }
+         fn main() -> u64 { memory(1) }",
+    )
+    .unwrap();
+    let wasm = emit_wasm_module(&mem_mod, &BTreeMap::new()).unwrap();
+    let mut node = Command::new("node")
+        .args([
+            "-e",
+            r#"
+            const assert = require('node:assert/strict');
+            const env = { rpc_call: () => 0n, clock_now: () => 0n };
+            const e = new WebAssembly.Instance(
+                new WebAssembly.Module(require('node:fs').readFileSync(0)),
+                { env }
+            ).exports;
+            assert.ok(e.memory instanceof WebAssembly.Memory);
+            assert.equal(e.main(), 2n);
+            "#,
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute Wasm");
+    node.stdin.take().unwrap().write_all(&wasm.bytes).unwrap();
+    let out = node.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let strabi_mod = parse_module(
+        "module m
+         fn axiom_alloc(x: u64) -> u64 { x + 1 }
+         fn axiom_str_ptr(x: u64) -> u64 { x + 1 }
+         fn greet(s: str) -> str { s }
+         fn main() -> u64 { axiom_alloc(1) + axiom_str_ptr(1) }",
+    )
+    .unwrap();
+    let strabi = emit_wasm_module_with_str_abi(&strabi_mod, &BTreeMap::new()).unwrap();
+    let bridge = wasm_js_string_bridge_snippet();
+    let script = format!(
+        r#"
+        const assert = require('node:assert/strict');
+        {bridge}
+        const env = {{ rpc_call: () => 0n, clock_now: () => 0n }};
+        const e = new WebAssembly.Instance(
+            new WebAssembly.Module(require('node:fs').readFileSync(0)),
+            {{ env }}
+        ).exports;
+        assert.ok(e.memory instanceof WebAssembly.Memory);
+        assert.equal(e.main(), 4n);
+        assert.equal(readAxiomStr(e, e.greet(writeAxiomStr(e, "ok"))), "ok");
+        "#
+    );
+    let mut node = Command::new("node")
+        .args(["-e", &script])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute Wasm");
+    node.stdin.take().unwrap().write_all(&strabi.bytes).unwrap();
+    let out = node.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let wasi_mod = parse_module(
+        "module m
+         fn _start(x: u64) -> u64 { x + 1 }
+         fn main() -> u64 { _start(1) }",
+    )
+    .unwrap();
+    let wasi = emit_wasi_module(&wasi_mod).unwrap();
+    let mut node = Command::new("node")
+        .args([
+            "-e",
+            r#"
+            const { WASI } = require('node:wasi');
+            const wasi = new WASI({ version: 'preview1' });
+            const inst = new WebAssembly.Instance(
+                new WebAssembly.Module(require('node:fs').readFileSync(0)),
+                wasi.getImportObject()
+            );
+            wasi.start(inst);
+            "#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute WASI");
+    node.stdin.take().unwrap().write_all(&wasi.bytes).unwrap();
+    let out = node.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "2\n");
+}
+
+#[test]
+fn wasm_large_static_data_grows_initial_memory_and_runs() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut src = String::from("module m\n");
+    for i in 0..20_u8 {
+        let ch = (b'a' + i) as char;
+        src.push_str(&format!("fn s{i}() -> str {{ \""));
+        for _ in 0..4000 {
+            src.push(ch);
+        }
+        src.push_str("\" }\n");
+    }
+    let sum = (0..20)
+        .map(|i| format!("s{i}().len()"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    src.push_str(&format!("fn main() -> u64 {{ {sum} }}\n"));
+
+    let module = parse_module(&src).unwrap();
+    let wasm = emit_wasm_module(&module, &BTreeMap::new()).unwrap();
+    let mut node = Command::new("node")
+        .args([
+            "-e",
+            r#"
+            const assert = require('node:assert/strict');
+            const env = { rpc_call: () => 0n, clock_now: () => 0n };
+            const e = new WebAssembly.Instance(
+                new WebAssembly.Module(require('node:fs').readFileSync(0)),
+                { env }
+            ).exports;
+            assert.equal(e.main(), 80000n);
+            "#,
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node.js is required to execute Wasm");
+    node.stdin.take().unwrap().write_all(&wasm.bytes).unwrap();
+    let out = node.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
 }

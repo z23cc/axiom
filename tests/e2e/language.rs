@@ -3710,7 +3710,7 @@ pub fn compute(n: u64) -> u64 {
         let wp = tmp.join("wave13_wasm.wasm");
         std::fs::write(&wp, &wres.bytes).unwrap();
         let js = format!(
-            "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync({:?}));const i=new WebAssembly.Instance(m,{{env:{{rpc_call:()=>0n,clock_now:()=>1n,console_i64:()=>{{}}}}}});console.log(i.exports.compute(11n).toString());",
+            "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync({:?}));const i=new WebAssembly.Instance(m,{{env:{{rpc_call:()=>0n,clock_now:()=>1n}}}});console.log(i.exports.compute(11n).toString());",
             wp.to_string_lossy()
         );
         let nout = std::process::Command::new("node")
@@ -4120,7 +4120,7 @@ fn main() -> u64 {
                 .args([
                     "-e",
                     &format!(
-                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n,console_i64:()=>{{}}}}}}).then(r=>console.log(r.instance.exports.main().toString()))",
+                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n}}}}).then(r=>console.log(r.instance.exports.main().toString()))",
                         wasm_path
                     ),
                 ])
@@ -4302,7 +4302,7 @@ fn strict_sum(n: u64) -> f64 {
                 .args([
                     "-e",
                     &format!(
-                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n,console_i64:()=>{{}}}}}}).then(r=>console.log(r.instance.exports.fast_sum(101n)+','+r.instance.exports.strict_sum(101n)))",
+                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n}}}}).then(r=>console.log(r.instance.exports.fast_sum(101n)+','+r.instance.exports.strict_sum(101n)))",
                         sf_path
                     ),
                 ])
@@ -4518,7 +4518,7 @@ fn main() -> u64 {
                 .args([
                     "-e",
                     &format!(
-                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n,console_i64:()=>{{}}}}}}).then(r=>console.log(r.instance.exports.main().toString()))",
+                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n}}}}).then(r=>console.log(r.instance.exports.main().toString()))",
                         wasm_path
                     ),
                 ])
@@ -4973,7 +4973,7 @@ fn main() -> u64 {
                 .args([
                     "-e",
                     &format!(
-                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n,console_i64:()=>{{}}}}}}).then(r=>console.log(r.instance.exports.run_lang_suite().toString()))",
+                        "const fs=require('fs'); WebAssembly.instantiate(fs.readFileSync({:?}), {{env:{{rpc_call:()=>0n,clock_now:()=>0n}}}}).then(r=>console.log(r.instance.exports.run_lang_suite().toString()))",
                         wasm_path
                     ),
                 ])
