@@ -418,6 +418,7 @@ fn verify_fn(
     builder.initial_columns = init_state.tables.clone();
     let mut check_entry = !f.requires.is_empty();
     let mut knows_entry = true;
+    let mut left_out = Vec::new();
 
     for p in &f.params {
         if p.mode == ParamMode::Take {
@@ -430,7 +431,7 @@ fn verify_fn(
         init_state.assumptions.extend(assump);
         init_state.inspect_exprs.extend(insp);
         let given = init_state.assumptions.len();
-        knows_entry &= builder.assume_at_entry(&mut init_state, |builder, state| {
+        knows_entry &= builder.assume_at_entry(&mut init_state, &mut left_out, |builder, state| {
             builder.refine(Some(&f.name), &p.name, &v, &p.ty, state)
         });
         check_entry |= init_state.assumptions.len() > given;
@@ -441,7 +442,7 @@ fn verify_fn(
     // Encode `requires` as assumptions
     let req_snap = init_state.clone();
     for req in &f.requires {
-        knows_entry &= builder.assume_at_entry(&mut init_state, |builder, state| {
+        knows_entry &= builder.assume_at_entry(&mut init_state, &mut left_out, |builder, state| {
             let holds = builder.eval_scalar(req, state, &req_snap)?;
             state.assume(holds);
             Some(())
@@ -464,11 +465,11 @@ fn verify_fn(
     // allows verification to continue but is not a proof of any obligation.
     // Evidence generation keeps the independent entry check and the full query list.
     let integer_fast_path = export.is_none() && !builder.symbols.floats;
-    if check_entry
-        && !(integer_fast_path && octagon::entry_sat(&builder.symbols, &init_state.assumptions))
-    {
+    check_entry |= !left_out.is_empty();
+    let entry = [&init_state.assumptions[..], &left_out].concat();
+    if check_entry && !(integer_fast_path && octagon::entry_sat(&builder.symbols, &entry)) {
         if let Err((status, reason)) =
-            check_preconditions(&builder.symbols, &init_state.assumptions, integer_fast_path)
+            check_preconditions(&builder.symbols, &entry, integer_fast_path)
         {
             return stopped(status, reason);
         }

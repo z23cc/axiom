@@ -51,10 +51,12 @@ pub(super) enum Mode {
 
 impl<'a> SmtBuilder<'a> {
     /// Adds to `state` what `condition` assumes about the start of the function, but leaves out
-    /// what depends on a value that a proof does not follow. Returns whether that was nothing.
+    /// what depends on a value that a proof does not follow, and adds it to `left_out`. Returns
+    /// whether that was nothing.
     pub(super) fn assume_at_entry(
         &mut self,
         state: &mut SymState,
+        left_out: &mut Vec<String>,
         condition: impl FnOnce(&mut Self, &mut SymState) -> Option<()>,
     ) -> bool {
         let earlier = self.unsupported_reason.take();
@@ -65,12 +67,14 @@ impl<'a> SmtBuilder<'a> {
             return false;
         }
         let learned = next.assumptions.split_off(state.assumptions.len());
-        let (left_out, followed): (Vec<_>, Vec<_>) = learned
+        let (unknown, followed): (Vec<_>, Vec<_>) = learned
             .into_iter()
             .partition(|fact| self.symbols.mentions_untracked(fact));
         next.assumptions.extend(followed);
         *state = next;
-        left_out.is_empty()
+        let knows_all = unknown.is_empty();
+        left_out.extend(unknown);
+        knows_all
     }
 
     /// Marks every constant that `make` creates as untracked.
