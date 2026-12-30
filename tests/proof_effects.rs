@@ -679,15 +679,29 @@ fn untracked_container_and_operator_results_need_simulation() {
             r#"fn f() -> u64 CLAIM { if "abc" == "abc" { 1 } else { 2 } }"#,
             "r == 1",
         ),
-    ] {
-        assert_claim(source, claim, Proven);
-    }
-    // Untracked containers (str-keyed maps, f64 vecs) and opaque str/f64 operators defer to Tier 2.
-    for (source, claim) in [
         (
             "fn f() -> u64 CLAIM {
                 let mut m = Map<str,u64>.new(); m.set(\"k\", 5);
                 if m.has(\"k\") { 1 } else { 2 }
+            }",
+            "r == 1",
+        ),
+        (
+            "fn f() -> u64 CLAIM {
+                let mut m = Map<i64,u64>.new(); m.set(-1, 5);
+                if m.has(-1) { 1 } else { 2 }
+            }",
+            "r == 1",
+        ),
+    ] {
+        assert_claim(source, claim, Proven);
+    }
+    // Untracked containers (bool-keyed maps, f64 vecs) and opaque str/f64 operators defer to Tier 2.
+    for (source, claim) in [
+        (
+            "fn f() -> u64 CLAIM {
+                let mut m = Map<bool,u64>.new(); m.set(true, 5);
+                if m.has(true) { 1 } else { 2 }
             }",
             "r == 1",
         ),
@@ -901,6 +915,72 @@ fn a_proof_checks_an_extern_argument_as_the_number_that_arrives() {
 }
 
 #[test]
+fn a_get_of_a_value_without_a_zero_needs_the_key() {
+    for (map, body, status) in [
+        ("u64, K", "m.get(i);", ProofFailed),
+        ("u64, K", "m[i];", ProofFailed),
+        ("u64, E", "m.get(i);", ProofFailed),
+        ("u64, Vec<u64>", "m.get(i);", ProofFailed),
+        ("u64, (u64, u64)", "m.get(i);", ProofFailed),
+        ("u64, K", "if m.has(i) { m.get(i); }", Proven),
+        ("u64, K", "if m.has(3) { m.get(4); }", ProofFailed),
+        ("u64, K", "m.set(i, k); m.get(i);", Proven),
+        ("u64, K", "m.set(i, k); m.remove(i); m.get(i);", ProofFailed),
+        ("u64, K", "m.set(3, k); m.remove(4); m.get(3);", Proven),
+        ("u64, K", "m.set(i, k); m.clear(); m.get(i);", ProofFailed),
+        (
+            "u64, K",
+            "m.set(i, k); forget(mut m, i); m.get(i);",
+            ProofFailed,
+        ),
+        (
+            "u64, K",
+            "m.set(i, k); let mut j = 0; while j < 4 { m.remove(j); j += 1; } m.get(i);",
+            ProofFailed,
+        ),
+        ("u64, K", "h.m.get(i);", ProofFailed),
+        ("u64, K", "if h.m.has(i) { h.m.get(i); }", Proven),
+        ("u64, K", "m.get_or(i, k);", Proven),
+        ("str, K", r#"m.set("a", k); m.get("a");"#, Proven),
+        ("str, K", r#"m.set("a", k); m.get("b");"#, ProofFailed),
+        // Two texts can be equal.
+        ("str, K", "m.set(s, k); m.remove(t); m.get(s);", ProofFailed),
+        // A missing key gives 0, `false` or an empty text.
+        ("u64, u64", "m.get(i);", Proven),
+        ("u64, bool", "m.get(i);", Proven),
+        ("str, str", "m.get(s);", Proven),
+        ("i64, K", "if m.has(3) { m.get(3); }", Proven),
+        ("i64, K", "if m.has(-1) { m.get(1); }", ProofFailed),
+        ("i64, K", "m.set(-1, k); m.get(-1);", Proven),
+        ("Key<T>, K", "if m.has(a) { m.get(a); }", Proven),
+        ("Key<T>, K", "if m.has(a) { m.get(b); }", ProofFailed),
+        // A proof does not follow these keys.
+        ("bool, K", "if m.has(true) { m.get(true); }", FallbackSim),
+        ("i64, u64", "m.get(3);", Proven),
+    ] {
+        let source = format!(
+            "module m
+             struct K {{ q: u64 }}
+             enum E {{ A {{ q: u64 }}, B }}
+             struct H {{ m: Map<u64, K> }}
+             table T {{ v: u64 }}
+             fn forget(mut m: Map<u64, K>, i: u64) {{ m.remove(i); }}
+             fn f(mut m: Map<{map}>, h: H, k: K, i: u64, s: str, t: str, a: Key<T>, b: Key<T>) -> u64
+                 ensures |r| {{ r == 1 }} {{ {body} 1 }}"
+        );
+        let m = axiom::parser::parse_module(&source).unwrap();
+        let check = axiom::check::check_module(&m);
+        assert!(!check.has_errors(), "{source}\n{:?}", check.diagnostics);
+        let results = verify_module(&m);
+        let f = results.iter().find(|v| v.fn_name == "f").unwrap();
+        assert_eq!(f.status, status, "{source}\n{f:?}");
+        if let Some(example) = &f.counterexample {
+            assert_eq!(example.fault, "map_key_missing", "{source}\n{f:?}");
+        }
+    }
+}
+
+#[test]
 fn generated_names_do_not_alias_parameters() {
     for (source, status) in [
         (
@@ -919,7 +999,7 @@ fn generated_names_do_not_alias_parameters() {
             "fn f(m: Map<str, u64>, len_1: u64) -> u64 CLAIM {
                  let n = m.len(); if n == len_1 { 1 } else { 2 }
              }",
-            FallbackSim,
+            ProofFailed,
         ),
         (
             "struct P { a: u64 }
@@ -1147,7 +1227,7 @@ fn untracked_container_indexing_and_compound_assignment_require_safety() {
         ),
         (
             r#"fn f(mut m: Map<str, u64>, i: u64) -> u64 ensures |r| { r == i } { m["a"] += 1; i }"#,
-            FallbackSim,
+            ProofFailed,
             r#"fn f(mut m: Map<str, u64>, i: u64) -> u64 ensures |r| { r == i } { m["a"] = 1; i }"#,
         ),
     ] {
