@@ -118,7 +118,7 @@ pub(super) fn optimize_block(
                 continue;
             }
             fused_stmts.push(stmt);
-        } else if let Some((acc_var, tbl_s, col_s, aspan)) = extract_add_assign_table_sum(&stmt) {
+        } else if let Some((acc_var, tbl_s, col_s, aspan)) = extract_added_table_sum(&stmt) {
             // Also fuse `T.map_gpu(col, m, a); let mut acc = 0; acc += T.sum(col);`!
             let len = fused_stmts.len();
             let can_fuse_after_zero = len >= 2
@@ -232,9 +232,9 @@ fn opt_expr_recursive(
 }
 
 /// Auto-offload plain table `for i in 0..T.len()` loops into declarative Metal 3 GPU / SIMD ops!
-/// - `for i in 0..T.len() { T[i].col += d; }` -> `T.add_all(col, d)`
-/// - `for i in 0..T.len() { T[i].col = T[i].col * m + a; }` -> `T.map_gpu(col, m, a)`
-/// - `for i in 0..T.len() { acc += T[i].col; }` -> `acc += T.sum(col)`
+/// These wrap around, so the loop must use wrapping operators:
+/// - `for i in 0..T.len() { T[i].col = T[i].col *% m +% a; }` -> `T.map_gpu(col, m, a)`
+/// - `for i in 0..T.len() { acc = acc +% T[i].col; }` -> `acc = acc +% T.sum(col)`
 fn try_auto_offload_table_for_loop(stmt: &Stmt, table_names: &BTreeSet<String>) -> Option<Stmt> {
     let Stmt::ForRange {
         var,
@@ -268,20 +268,6 @@ fn try_auto_offload_table_for_loop(stmt: &Stmt, table_names: &BTreeSet<String>) 
                     field: col,
                     ..
                 },
-            op: AssignOp::AddAssign,
-            value: Expr::IntLit(delta, _),
-            ..
-        } if table == tbl && matches!(key.as_ref(), Expr::Var(v, _) if v == var) => {
-            Some(make_gpu_map_stmt(tbl, col, 1, *delta, s))
-        }
-        Stmt::Assign {
-            target:
-                LValue::TableField {
-                    table,
-                    key,
-                    field: col,
-                    ..
-                },
             op: AssignOp::Assign,
             value,
             ..
@@ -291,25 +277,37 @@ fn try_auto_offload_table_for_loop(stmt: &Stmt, table_names: &BTreeSet<String>) 
         }
         Stmt::Assign {
             target: LValue::Var(acc_var, _),
-            op: AssignOp::AddAssign,
-            value,
+            op: AssignOp::Assign,
+            value:
+                Expr::Binary {
+                    op: BinOp::WrapAdd,
+                    lhs,
+                    rhs,
+                    ..
+                },
             ..
-        } => {
-            let (t_in, col_in) = match_table_field_read(value, var)?;
+        } if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_var) => {
+            let (t_in, col_in) = match_table_field_read(rhs, var)?;
             if t_in != tbl || acc_var == var {
                 return None;
             }
+            let sum = Expr::MethodCall {
+                receiver: tbl.clone(),
+                method: "sum".to_string(),
+                args: vec![CallArg {
+                    mode: ParamMode::Read,
+                    expr: Expr::Var(col_in.to_string(), s),
+                    span: s,
+                }],
+                span: s,
+            };
             Some(Stmt::Assign {
                 target: LValue::Var(acc_var.clone(), s),
-                op: AssignOp::AddAssign,
-                value: Expr::MethodCall {
-                    receiver: tbl.clone(),
-                    method: "sum".to_string(),
-                    args: vec![CallArg {
-                        mode: ParamMode::Read,
-                        expr: Expr::Var(col_in.to_string(), s),
-                        span: s,
-                    }],
+                op: AssignOp::Assign,
+                value: Expr::Binary {
+                    op: BinOp::WrapAdd,
+                    lhs: lhs.clone(),
+                    rhs: Box::new(sum),
                     span: s,
                 },
                 span: s,
@@ -342,7 +340,7 @@ fn match_table_affine_expr(e: &Expr, tbl: &str, idx_var: &str, col: &str) -> Opt
     match e {
         Expr::IntLit(c, _) => Some((0, *c)),
         Expr::Binary {
-            op: BinOp::Mul,
+            op: BinOp::WrapMul,
             lhs,
             rhs,
             ..
@@ -376,30 +374,45 @@ fn match_table_affine_expr(e: &Expr, tbl: &str, idx_var: &str, col: &str) -> Opt
             None
         }
         Expr::Binary {
-            op: BinOp::Add,
+            op: BinOp::WrapAdd,
             lhs,
             rhs,
             ..
         } => {
             let (m1, a1) = match_table_affine_expr(lhs, tbl, idx_var, col)?;
             let (m2, a2) = match_table_affine_expr(rhs, tbl, idx_var, col)?;
-            Some((m1 + m2, a1 + a2))
+            let low = |n: i128| i128::from(n as u64);
+            Some((low(m1 + m2), low(a1 + a2)))
         }
         _ => None,
     }
 }
 
-fn extract_add_assign_table_sum(stmt: &Stmt) -> Option<(String, String, String, Span)> {
+/// `acc += T.sum(col)` or `acc = acc +% T.sum(col)`
+fn extract_added_table_sum(stmt: &Stmt) -> Option<(String, String, String, Span)> {
     let Stmt::Assign {
         target: LValue::Var(acc_var, _),
-        op: AssignOp::AddAssign,
+        op,
         value,
         span,
     } = stmt
     else {
         return None;
     };
-    let (tbl, col, _) = extract_table_sum_expr(value)?;
+    let added = match (op, value) {
+        (AssignOp::AddAssign, sum) => sum,
+        (
+            AssignOp::Assign,
+            Expr::Binary {
+                op: BinOp::WrapAdd,
+                lhs,
+                rhs,
+                ..
+            },
+        ) if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_var) => rhs,
+        _ => return None,
+    };
+    let (tbl, col, _) = extract_table_sum_expr(added)?;
     Some((acc_var.clone(), tbl, col, *span))
 }
 

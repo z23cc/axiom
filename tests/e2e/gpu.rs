@@ -279,11 +279,11 @@ fn main() -> u64
 {
     Ledger.fill_seq(1000, 1);
     for i in 0..Ledger.len() {
-        Ledger[i].cents = Ledger[i].cents * 2 + 5;
+        Ledger[i].cents = Ledger[i].cents *% 2 +% 5;
     }
     let mut total: u64 = 0;
     for i in 0..Ledger.len() {
-        total += Ledger[i].cents;
+        total = total +% Ledger[i].cents;
     }
     total
 }
