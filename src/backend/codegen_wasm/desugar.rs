@@ -7,6 +7,7 @@
 
 use super::RpcSiteBinding;
 use crate::ast::*;
+use crate::opt::mono::REFUSED_CALL;
 use crate::opt::shorthand::{each_part, each_stmt_part, Part};
 use std::collections::BTreeMap;
 
@@ -29,31 +30,54 @@ pub(super) fn desugar(
     let mut endpoints = BTreeMap::new();
     let mut sites = 0;
     for item in &mut m.items {
-        let Item::Fn(f) = item else { continue };
-        let mut pass = Desugar {
-            fn_name: &f.name,
-            params: &f.params,
-            bindings,
-            endpoints: &mut endpoints,
-            sites: 0,
-            in_par_for: false,
-            error: None,
-        };
-        pass.block(&mut f.body);
-        if let Some(error) = pass.error {
-            return Err(format!("wasm: {error} in `{}`", f.name));
+        match item {
+            Item::Fn(f) => {
+                let found = desugar_fn(f, bindings, &mut endpoints);
+                let expected = bindings.keys().filter(|(name, _)| *name == f.name).count();
+                if found < expected {
+                    return Err(format!(
+                        "wasm: `{}` has {found} @server blocks, but {expected} RPC bindings",
+                        f.name
+                    ));
+                }
+                sites += expected;
+            }
+            // A binding names a function, and a method can have the same name.
+            Item::Impl(im) => im.methods.iter_mut().for_each(|f| {
+                desugar_fn(f, &BTreeMap::new(), &mut endpoints);
+            }),
+            _ => {}
         }
-        let expected = bindings.keys().filter(|(name, _)| *name == f.name).count();
-        if pass.sites != expected {
-            return Err(format!(
-                "wasm: `{}` has {} @server blocks, but {expected} RPC bindings",
-                f.name, pass.sites
-            ));
-        }
-        sites += pass.sites;
     }
     m.items.extend(endpoints.into_values().map(Item::ExternFn));
     Ok(sites)
+}
+
+/// Returns the number of `@server` blocks in `f`.
+fn desugar_fn(
+    f: &mut FnDef,
+    bindings: &BTreeMap<(String, usize), RpcSiteBinding>,
+    endpoints: &mut BTreeMap<i32, ExternFnDef>,
+) -> usize {
+    let mut pass = Desugar {
+        fn_name: &f.name,
+        params: &f.params,
+        bindings,
+        endpoints,
+        sites: 0,
+        in_par_for: false,
+    };
+    pass.block(&mut f.body);
+    pass.sites
+}
+
+/// A call that stops the build with `reason`, but only if the function that has it is compiled.
+fn refused(reason: &str, span: Span) -> Expr {
+    Expr::Call {
+        callee: format!("{REFUSED_CALL}{reason}"),
+        args: Vec::new(),
+        span,
+    }
 }
 
 struct Desugar<'a> {
@@ -62,8 +86,9 @@ struct Desugar<'a> {
     bindings: &'a BTreeMap<(String, usize), RpcSiteBinding>,
     endpoints: &'a mut BTreeMap<i32, ExternFnDef>,
     sites: usize,
+    /// Whether the code belongs to a turn of `par_for`. Leaving the function there ends the turn,
+    /// but in the loop that replaces `par_for` it would end the function.
     in_par_for: bool,
-    error: Option<String>,
 }
 
 impl Desugar<'_> {
@@ -74,19 +99,38 @@ impl Desugar<'_> {
         }
     }
 
+    fn within(&mut self, in_par_for: bool, part: Part<'_>) {
+        let outer = std::mem::replace(&mut self.in_par_for, in_par_for);
+        self.part(part);
+        self.in_par_for = outer;
+    }
+
     fn block(&mut self, b: &mut Block) {
         for mut stmt in std::mem::take(&mut b.stmts) {
-            let outer = self.in_par_for;
-            self.in_par_for |= matches!(stmt, Stmt::ParFor { .. });
-            each_stmt_part(&mut stmt, &mut |part| self.part(part));
-            self.in_par_for = outer;
-            match stmt {
-                Stmt::Parallel { body, .. } => {
-                    b.stmts.extend(body.stmts);
-                    b.stmts.extend(body.tail.map(|tail| Stmt::ExprStmt {
-                        span: tail.span(),
-                        expr: *tail,
-                    }));
+            if let Stmt::ParFor {
+                start, end, body, ..
+            } = &mut stmt
+            {
+                self.expr(start);
+                self.expr(end);
+                self.within(true, Part::Block(body));
+            } else {
+                each_stmt_part(&mut stmt, &mut |part| self.part(part));
+            }
+            b.stmts.push(match stmt {
+                // The names and the values of the block end with it.
+                Stmt::Parallel { mut body, span } => {
+                    body.stmts
+                        .extend(body.tail.take().map(|tail| Stmt::ExprStmt {
+                            span: tail.span(),
+                            expr: *tail,
+                        }));
+                    Stmt::If {
+                        cond: Expr::BoolLit(true, span),
+                        then_blk: body,
+                        else_blk: None,
+                        span,
+                    }
                 }
                 Stmt::ParFor {
                     var,
@@ -95,20 +139,19 @@ impl Desugar<'_> {
                     body,
                     span,
                     reduce: _,
-                } => b.stmts.push(Stmt::ForRange {
+                } => Stmt::ForRange {
                     var,
                     start,
                     end,
                     body,
                     span,
-                }),
-                stmt => {
-                    if self.in_par_for && matches!(stmt, Stmt::Return { .. }) {
-                        self.refuse("`return` inside `par_for` is not supported".into());
-                    }
-                    b.stmts.push(stmt);
-                }
-            }
+                },
+                Stmt::Return { span, .. } if self.in_par_for => Stmt::ExprStmt {
+                    expr: refused("`return` inside `par_for` is not supported", span),
+                    span,
+                },
+                stmt => stmt,
+            });
         }
         if let Some(tail) = &mut b.tail {
             self.expr(tail);
@@ -116,19 +159,20 @@ impl Desugar<'_> {
     }
 
     fn expr(&mut self, e: &mut Expr) {
-        if let Expr::TierRpc { span, .. } = e {
-            let span = *span;
-            match self.rpc_call(span) {
-                Ok(call) => *e = call,
-                Err(error) => self.refuse(error),
+        match e {
+            Expr::TierRpc { span, .. } => {
+                let span = *span;
+                let call = self.rpc_call(span);
+                *e = call.unwrap_or_else(|reason| refused(&reason, span));
             }
-        } else {
-            each_part(e, &mut |part| self.part(part));
+            Expr::Closure { body, .. } => self.within(false, Part::Expr(body)),
+            _ => {
+                each_part(e, &mut |part| self.part(part));
+                if let (true, Expr::Try { span, .. }) = (self.in_par_for, &*e) {
+                    *e = refused("`?` inside `par_for` is not supported", *span);
+                }
+            }
         }
-    }
-
-    fn refuse(&mut self, error: String) {
-        self.error.get_or_insert(error);
     }
 
     fn rpc_call(&mut self, span: Span) -> Result<Expr, String> {
