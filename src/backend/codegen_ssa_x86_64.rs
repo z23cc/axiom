@@ -249,11 +249,7 @@ fn emit_ssa_fn_x86_64_inner(
             {
                 let src = abi_regs[*idx];
                 match dst {
-                    PhysLoc::Gpr(rd) => {
-                        if rd != src {
-                            gpr_param_copies.push((rd, src));
-                        }
-                    }
+                    PhysLoc::Gpr(rd) => gpr_param_copies.push((rd, src)),
                     other => fpr_or_spill_params.push((other, src)),
                 }
             }
