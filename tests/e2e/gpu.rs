@@ -1008,7 +1008,7 @@ fn custom_gpu_dispatch_reports_only_completed_work_and_matches_cpu() {
         for line in &lines {
             assert!(line.contains(&format!("rows={n} ")), "{trace}");
             if cfg!(target_os = "macos") && mode == "auto" {
-                assert_eq!(line.contains("reason=threshold"), n < 65536, "{trace}");
+                assert_eq!(line.contains("reason=threshold"), n < 262_144, "{trace}");
             }
             if mode == "cpu" || !cfg!(target_os = "macos") {
                 assert!(line.contains("device=cpu"), "{trace}");

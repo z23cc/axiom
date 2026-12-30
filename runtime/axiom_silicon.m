@@ -1215,11 +1215,28 @@ uint64_t axiom_gpu_map_reduce_sum_u64(uint64_t* col, uint64_t len, uint64_t mul,
 // report a Metal execution after the command buffer actually completed.
 static void custom_trace(const char* name, uint64_t len, const char* device,
                          const char* reason, const char* cache, NSUInteger threads,
-                         uint64_t pipeline_ns, uint64_t dispatch_ns) {
+                         uint64_t pipeline_ns, uint64_t dispatch_ns,
+                         uint64_t threshold, uint64_t init_ns) {
     fprintf(stderr, "[axiom-gpu] kernel=%s rows=%llu device=%s reason=%s cache=%s threads=%lu"
-                    " pipeline_ns=%llu dispatch_ns=%llu\n",
+                    " pipeline_ns=%llu dispatch_ns=%llu threshold=%llu init_ns=%llu\n",
             name ? name : "-", (unsigned long long)len, device, reason, cache, (unsigned long)threads,
-            (unsigned long long)pipeline_ns, (unsigned long long)dispatch_ns);
+            (unsigned long long)pipeline_ns, (unsigned long long)dispatch_ns,
+            (unsigned long long)threshold, (unsigned long long)init_ns);
+}
+
+// Rows from which auto mode picks Metal. CPU code traps on overflow and Metal
+// wraps, so the choice must depend only on the kernel and row count, never on
+// timing, and must not drop below 65536. Short loop-free kernels only win on
+// Metal from about 262144 rows (bench/performance/gpu_crossover.py, M5 Max).
+// The matched spellings are the ones codegen_metal.rs emits.
+static uint64_t custom_threshold(const char* source) {
+    if (!source || strstr(source, "for (") || strstr(source, "while (")) return 65536;
+    unsigned ops = 0;
+    for (const char* p = source; (p = strchr(p, ' ')); p++) {
+        if (p[1] && strchr("+-*/%", p[1]) && p[2] == ' ') ops++;
+    }
+    // Longer kernels than the measured ones keep the lower threshold.
+    return ops <= 19 ? 262144 : 65536;
 }
 
 static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
@@ -1228,24 +1245,28 @@ static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
     const char* trace = getenv("AXIOM_GPU_TRACE");
     bool timing = trace && !strcmp(trace, "1");
     const char* reason = NULL;
+    uint64_t threshold = custom_threshold(source);
+    uint64_t init_ns = 0;
     if (device && !strcmp(device, "cpu")) reason = "forced";
-    else if (len < 65536 && !(device && !strcmp(device, "metal"))) reason = "threshold";
+    else if (len < threshold && !(device && !strcmp(device, "metal"))) reason = "threshold";
     else if (!source || !name) reason = "no_source";
     // thread_position_in_grid is uint in the emitted kernels.
     else if (len > UINT32_MAX) reason = "grid_limit";
     if (!reason) {
+        uint64_t start = timing ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         init_metal_once();
+        if (timing) init_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
         if (!g_dev || !g_queue) reason = "unavailable";
     }
     if (reason) {
-        if (timing) custom_trace(name, len, "cpu", reason, "none", 0, 0, 0);
+        if (timing) custom_trace(name, len, "cpu", reason, "none", 0, 0, 0, threshold, init_ns);
         return false;
     }
     @autoreleasepool {
         NSString* kernel = [NSString stringWithUTF8String:name];
         NSString* src = [NSString stringWithUTF8String:source];
         if (!kernel || !src) {
-            if (timing) custom_trace(name, len, "cpu", "invalid_source", "none", 0, 0, 0);
+            if (timing) custom_trace(name, len, "cpu", "invalid_source", "none", 0, 0, 0, threshold, init_ns);
             return false;
         }
         // Names can be reused by another module. Compile options are fixed.
@@ -1265,20 +1286,20 @@ static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
         }
         uint64_t pipeline_ns = timing ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start : 0;
         if (!pso) {
-            if (timing) custom_trace(name, len, "cpu", "pipeline", cache, 0, pipeline_ns, 0);
+            if (timing) custom_trace(name, len, "cpu", "pipeline", cache, 0, pipeline_ns, 0, threshold, init_ns);
             return false;
         }
         size_t bytes = align_page((size_t)len * sizeof(uint64_t));
         id<MTLBuffer> first = [g_dev newBufferWithBytesNoCopy:a length:bytes options:MTLResourceStorageModeShared deallocator:nil];
         id<MTLBuffer> second = b ? [g_dev newBufferWithBytesNoCopy:b length:bytes options:MTLResourceStorageModeShared deallocator:nil] : nil;
         if (!first || (b && !second)) {
-            if (timing) custom_trace(name, len, "cpu", "buffer", cache, 0, pipeline_ns, 0);
+            if (timing) custom_trace(name, len, "cpu", "buffer", cache, 0, pipeline_ns, 0, threshold, init_ns);
             return false;
         }
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!enc) {
-            if (timing) custom_trace(name, len, "cpu", "encoder", cache, 0, pipeline_ns, 0);
+            if (timing) custom_trace(name, len, "cpu", "encoder", cache, 0, pipeline_ns, 0, threshold, init_ns);
             return false;
         }
         NSUInteger threads = 256;
@@ -1301,7 +1322,7 @@ static bool custom_metal(uint64_t* a, uint64_t* b, uint64_t len, uint64_t arg,
         if (timing) {
             uint64_t dispatch_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
             custom_trace(name, len, "metal", completed ? "completed" : "failed", cache, threads,
-                         pipeline_ns, dispatch_ns);
+                         pipeline_ns, dispatch_ns, threshold, init_ns);
         }
         if (!completed) {
             // The kernel may already have written a prefix. Retrying on CPU

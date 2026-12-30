@@ -1,0 +1,31 @@
+module gpu_crossover
+table Data { a: u64, b: u64 }
+@gpu fn light(x: u64, k: u64) -> u64 { x + k }
+@gpu fn light2(x: u64, y: u64, k: u64) -> u64 { x + y + k }
+@gpu fn straight(x: u64, k: u64) -> u64 {
+    let a = (x % 65521) * 31 + k;
+    let b = (a % 32749) * 37 + a / 3;
+    let c = (b % 16381) * 41 + b / 5;
+    let d = (c % 8191) * 43 + c / 7;
+    (d % 4093) * 47 + d / 11
+}
+@gpu fn looped(x: u64, k: u64) -> u64 {
+    let mut v = x;
+    for i in 0..32 { v = (v % 65521) * 31 + k; }
+    v
+}
+fn main() -> u64 uses { Console, Data, Gpu, Io, Time } {
+    let kernel = Str.parse_u64_at(Io.arg(1), 0);
+    let rows = Str.parse_u64_at(Io.arg(2), 0);
+    let calls = Str.parse_u64_at(Io.arg(3), 0);
+    Data.fill_seq(rows, 1);
+    for call in 0..calls {
+        let start = Time.now_ns();
+        if kernel == 0 { Data.gpu_apply(a, light, 3); }
+        if kernel == 1 { Data.gpu_apply2(a, b, light2, 3); }
+        if kernel == 2 { Data.gpu_apply(a, straight, 3); }
+        if kernel == 3 { Data.gpu_apply(a, looped, 3); }
+        Console.print("CALL_NS", Time.now_ns() - start);
+    }
+    Data.sum(a)
+}
