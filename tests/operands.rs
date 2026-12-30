@@ -28,19 +28,31 @@ fn put(take v: Vec<u64>, k: u64) -> u64 { v.len() + k }
 /// `f` is a function that `main` calls with `true` and with `false`.
 const TWICE: &str = "fn main() -> u64 uses { Console } { f(true) * 100 + f(false) }";
 
+fn numbers(out: &str) -> String {
+    let is_number = |line: &&str| line.parse::<u64>().is_ok();
+    out.lines().filter(is_number).collect::<Vec<_>>().join(" ")
+}
+
 /// The numbers that `main` prints on every engine, and its value.
 fn prints(items: &str, lines: &str, value: u64) {
     let source = format!("{FNS}{items}");
     for args in ALL {
         let (out, _) = support::cli(&source, args, 0);
-        let printed: Vec<&str> = (out.lines())
-            .filter(|line| line.parse::<u64>().is_ok())
-            .collect();
-        assert_eq!(printed.join(" "), lines, "{args:?}: {items}\n{out}");
+        assert_eq!(numbers(&out), lines, "{args:?}: {items}\n{out}");
         assert!(
             out.trim_end().ends_with(&format!(" {value}")),
             "{args:?}: {items}\n{out}"
         );
+    }
+}
+
+/// The numbers that `main` prints on every engine before it fails.
+fn fails(items: &str, lines: &str) {
+    let source = format!("{FNS}{items}");
+    for args in ALL {
+        let exit = if args[0] == "run" { 1 } else { 102 };
+        let (out, _) = support::cli(&source, args, exit);
+        assert_eq!(numbers(&out), lines, "{args:?}: {items}\n{out}");
     }
 }
 
@@ -416,4 +428,283 @@ fn a_condition_moves_a_value_only_if_its_right_side_runs() {
         "1004 3004 4 5009 1005 3005 5 5009 1007 3007 7 5000 5001",
         6,
     );
+}
+
+#[test]
+fn a_value_that_a_condition_took_is_dropped_once_when_its_right_side_leaves() {
+    for (code, value) in [
+        (
+            "let b = eat(take r, 0) == 1 && if c { return 7; } else { true }; if b { 8 } else { 9 }",
+            708,
+        ),
+        (
+            "let b = eat(take r, 0) == 2 || if c { return 7; } else { true }; if b { 8 } else { 9 }",
+            708,
+        ),
+        (
+            "if eat(take r, 0) == 1 && (if c { return 7; } else { true }) { 8 } else { 9 }",
+            708,
+        ),
+        (
+            "if r.id == 1 { let b = eat(take r, 0) == 1 && if c { return 7; } else { true }; if b { return 8; } } 9",
+            708,
+        ),
+        (
+            "let b = eat(take r, 0) == 1 && true && if c { return 7; } else { true }; if b { 8 } else { 9 }",
+            708,
+        ),
+    ] {
+        for code in [
+            format!("let r = mk(1); {code}"),
+            code.replace("r.id", "1").replace("take r", "take mk(1)"),
+        ] {
+            let f = format!("fn f(c: bool) -> u64 uses {{ Console }} {{ {code} }}\n{TWICE}");
+            prints(&f, "1001 4001 1 1001 4001 1", value);
+        }
+    }
+    for f in [
+        "let b = put(take v, 0) == 2 && if c { return 9; } else { true }; if b { 1 } else { 0 }",
+        "if v.len() == 2 {
+             let b = put(take v, 0) == 2 && if c { return 9; } else { true }; if b { return 1; }
+         } 0",
+    ] {
+        gives(
+            &format!("fn f(c: bool) -> u64 {{ let v = vec(7); {f} }}\nfn main() -> u64 {{ f(true) * 10 + f(false) }}"),
+            91,
+        );
+    }
+    for op in ["== 1 &&", "== 2 ||"] {
+        let tried = format!(
+            "fn g(c: bool) -> Result<u64, u64> uses {{ Console }} {{
+                 let r = mk(1); let b = eat(take r, 0) {op} check(if c {{ 9 }} else {{ 1 }})? == 1;
+                 Ok(if b {{ 8 }} else {{ 6 }})
+             }}
+             fn f(c: bool) -> u64 uses {{ Console }} {{ g(c).unwrap_or(7) }}\n{TWICE}"
+        );
+        prints(&tried, "1001 4001 1 1001 4001 1", 708);
+        let failed = format!(
+            "fn main() -> u64 uses {{ Console }} fails {{ Bad }} {{
+                 let r = mk(1); let c = r.id == 1;
+                 let b = eat(take r, 0) {op} if c {{ fail Bad; true }} else {{ true }};
+                 if b {{ 8 }} else {{ 9 }}
+             }}"
+        );
+        fails(&failed, "1001 4001 1");
+    }
+    for (code, lines, value) in [
+        (
+            "let b = eat(take r, 0) == i && if i == 1 { continue; true } else { true };",
+            "1000 4000 0 1001 4001 1 1002 4002 2",
+            2,
+        ),
+        (
+            "let b = eat(take r, 0) != i || if i == 1 { continue; true } else { true };",
+            "1000 4000 0 1001 4001 1 1002 4002 2",
+            2,
+        ),
+        (
+            "let b = eat(take r, 0) == i && if i == 1 { break; true } else { true };",
+            "1000 4000 0 1001 4001 1",
+            1,
+        ),
+        (
+            "let b = eat(take r, 0) != i || if i == 1 { break; true } else { true };",
+            "1000 4000 0 1001 4001 1",
+            1,
+        ),
+    ] {
+        body_prints(
+            &format!(
+                "let mut s = 0; for i in 0..3 {{ let r = mk(i); {code} if b {{ s += 1; }} }} s"
+            ),
+            lines,
+            value,
+        );
+        let code = code.replace("eat(take r, 0)", "put(take v, i)");
+        let code = code
+            .replace("== i &&", "== i + 2 &&")
+            .replace("!= i ||", "!= i + 2 ||");
+        frees(
+            &format!("for i in 0..3 {{ let v = vec(i); {code} if b {{ s += 1; }} }}"),
+            value,
+        );
+    }
+}
+
+#[test]
+fn a_new_value_can_be_changed_before_it_is_dropped() {
+    let items = "struct Buf { v: Vec<u64> }
+        impl Buf {
+            fn put(mut self, x: u64) -> u64 { self.v.push(x); self.v.len() }
+            fn next(mut self, x: u64) -> Buf { self.v.push(x); Buf { v: [x, self.v.len()] } }
+        }
+        fn buf() -> Buf { Buf { v: Vec.new() } }
+        fn renew(mut v: Vec<u64>, k: u64) -> u64 { v.push(k); v.len() * 10 + v[v.len() - 1] }
+        fn fill(mut b: Buf, k: u64) -> u64 { b.put(k) * 10 + k }
+        struct Q { id: u64 }
+        impl Drop for Q { fn drop(self) uses { Console } { Console.print(self.id); } }
+        impl Q {
+            fn set(mut self, n: u64) -> u64 { self.id = n; self.id }
+            fn next(mut self, n: u64) -> Q { self.id = n; Q { id: n + 1 } }
+        }
+        fn mkq(n: u64) -> Q uses { Console } { Console.print(1000 + n); Q { id: n } }
+        fn rename(mut q: Q, n: u64) -> u64 { q.id = n; n }";
+    for (code, value) in [
+        ("buf().put(3)", 1),
+        ("buf().next(5).put(6)", 3),
+        ("renew(mut vec(1), 7)", 37),
+        ("fill(mut buf(), 7)", 17),
+        (
+            "buf().put(3) + renew(mut vec(1), 7) * 10 + buf().put(4)",
+            372,
+        ),
+    ] {
+        gives(
+            &format!(
+                "{items}
+                 fn work() -> u64 {{ {code} }}
+                 fn main() -> u64 {{
+                     let live = Mem.live_allocs(); let s = work(); s * 10 + Mem.live_allocs() - live
+                 }}"
+            ),
+            value * 10,
+        );
+    }
+    for (code, value) in [
+        ("buf().put(if c { return 7; } else { 3 })", 701),
+        ("buf().next(5).put(if c { return 7; } else { 3 })", 703),
+        ("buf().next(if c { return 7; } else { 3 }).put(5)", 703),
+        ("renew(mut vec(1), if c { return 7; } else { 3 })", 733),
+        ("fill(mut buf(), if c { return 7; } else { 3 })", 713),
+    ] {
+        gives(
+            &format!(
+                "{items}
+                 fn f(c: bool) -> u64 {{ {code} }}
+                 fn work() -> u64 {{ f(true) * 100 + f(false) }}
+                 fn main() -> u64 {{
+                     let live = Mem.live_allocs(); let s = work(); s * 10 + Mem.live_allocs() - live
+                 }}"
+            ),
+            value * 10,
+        );
+    }
+    for (code, lines, value) in [
+        (
+            "mkq(1).set(if c { return 7; } else { 5 })",
+            "1001 1 1001 5",
+            705,
+        ),
+        (
+            "mkq(1).next(4).set(if c { return 7; } else { 8 })",
+            "1001 5 4 1001 8 4",
+            708,
+        ),
+        (
+            "rename(mut mkq(1), if c { return 7; } else { 6 })",
+            "1001 1 1001 6",
+            706,
+        ),
+        (
+            "rename(mut Q { id: 1 }, if c { return 7; } else { 6 })",
+            "1 6",
+            706,
+        ),
+    ] {
+        let f = format!("{items}\nfn f(c: bool) -> u64 uses {{ Console }} {{ {code} }}\n{TWICE}");
+        prints(&f, lines, value);
+    }
+}
+
+#[test]
+fn a_jump_drops_a_value_that_only_a_later_header_takes() {
+    for (code, taken, value) in [
+        (
+            "for i in eat(take t, 0)..mk(2).id { p(i); } 5",
+            "4001 1 1002 2 5001",
+            705,
+        ),
+        (
+            "for i in 0..[eat(take t, 0), 2].len() { p(i); } 5",
+            "4001 1 5000 5001",
+            705,
+        ),
+        ("for i in 0..eat(take t, 0) { p(i); } 5", "4001 1 5000", 705),
+        (
+            "for x in vec(eat(take t, 0)) { p(x); } 5",
+            "4001 1 5001 5002",
+            705,
+        ),
+        ("while eat(take t, 0) == 1 { return 5; } 6", "4001 1", 705),
+        ("if eat(take t, 0) == 1 { p(1); } 5", "4001 1 5001", 705),
+        (
+            "let x = if eat(take t, 0) == 1 { 5 } else { 6 }; x",
+            "4001 1",
+            705,
+        ),
+        (
+            "(if eat(take t, 0) == 1 { 5 } else { 6 }) + 1",
+            "4001 1",
+            706,
+        ),
+        ("match eat(take t, 0) { 1 => 5, _ => 6 }", "4001 1", 705),
+        (
+            "let x = match eat(take t, 0) { 1 => p(5), _ => 6 }; x",
+            "4001 1 5005",
+            705,
+        ),
+    ] {
+        let f = format!(
+            "fn f(c: bool) -> u64 uses {{ Console }} {{ let t = mk(1); if c {{ return 7; }} {code} }}\n{TWICE}"
+        );
+        prints(&f, &format!("1001 1 1001 {taken}"), value);
+    }
+    for (exit, rest, value) in [("break", "", 2), ("continue", " 1002 4002 2", 4)] {
+        for header in [
+            "for i in 0..[eat(take t, 0), 2].len() { s += 1; }",
+            "for i in eat(take t, 0)..j + 2 { s += 1; }",
+            "for x in vec(eat(take t, 0)) { s += 1; }",
+            "if eat(take t, 0) == j { s += 2; }",
+            "s += match eat(take t, 0) { 9 => 0, _ => 2 };",
+        ] {
+            body_prints(
+                &format!(
+                    "let mut s = 0;
+                     for j in 0..3 {{ let t = mk(j); if j == 1 {{ {exit}; }} {header} }} s"
+                ),
+                &format!("1000 4000 0 1001 1{rest}"),
+                value,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_handle_drops_each_value_of_its_body_once() {
+    let ask = "effect Ask { fn get() -> u64; }";
+    for (code, lines, value) in [
+        (
+            "let t = mk(1); let r = handle three(0, eat(take t, 0), if c { return 9; } else { Ask.get() }) with Ask { get() => 2, }; r",
+            "1001 4001 1 1001 4001 1",
+            912,
+        ),
+        (
+            "handle three(0, eat(take mk(1), 0), if c { return 9; } else { Ask.get() }) with Ask { get() => 2, }",
+            "1001 4001 1 1001 4001 1",
+            912,
+        ),
+        (
+            "handle mk(5).id + Ask.get() with Ask { get() => 1, }",
+            "1005 5 1005 5",
+            606,
+        ),
+        (
+            "let r = handle look(mk(5), Ask.get()) with Ask { get() => 1, }; p(r)",
+            "1005 3005 5 5006 1005 3005 5 5006",
+            606,
+        ),
+    ] {
+        let f = format!("{ask}\nfn f(c: bool) -> u64 uses {{ Console }} {{ {code} }}\n{TWICE}");
+        prints(&f, lines, value);
+    }
 }
