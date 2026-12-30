@@ -375,3 +375,85 @@ pub(super) fn emit_affine_reduction(
     words[skip_short] = enc_b_cond(skip_short, short, COND_CC);
     few_remain
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::Item;
+    use crate::codegen_ssa_arm64::emit_ssa_fn_arm64_obj;
+    use crate::ssa::SsaLowering;
+
+    fn check_kernel(source: &str, expected: bool) {
+        let mut module = crate::parser::parse_module(source).unwrap();
+        crate::mono::specialize_module(&mut module);
+        let Item::Fn(f) = &module.items[0] else {
+            panic!("expected function")
+        };
+        let lowering = SsaLowering::new(&module);
+        for (path, ssa) in [
+            ("direct", lowering.for_codegen_with_proof(f, false).unwrap()),
+            ("full", lowering.lower_full(f, false, &mut 0).unwrap().0),
+        ] {
+            let code = emit_ssa_fn_arm64_obj(&ssa).unwrap();
+            // CMTST, CMEQ, CMHI or CMHS .2D, ignoring the three register fields.
+            let found = code.words.iter().any(|word| {
+                matches!(
+                    word & 0xffe0_fc00,
+                    0x4ee0_8c00 | 0x6ee0_8c00 | 0x6ee0_3400 | 0x6ee0_3c00
+                )
+            });
+            assert_eq!(found, expected, "{path}: {source}");
+        }
+    }
+
+    #[test]
+    fn arena_pipeline_uses_neon() {
+        check_kernel(
+            "module arena_fused_iter
+            fn bench() -> u64 {
+                let n = 1024;
+                let mut v = Vec.with_capacity(n);
+                for i in 0..n { v.push((i * 5 + 1) & 1023); }
+                let mut total = 0;
+                for p in 0..10 {
+                    let s = v.filter(|x| x % 2 == 0).map(|x| x * 3 + 1)
+                             .fold(0, |acc, y| acc +% y);
+                    total = total +% s;
+                }
+                total
+            }",
+            true,
+        );
+    }
+
+    #[test]
+    fn only_safe_affine_sums_use_neon() {
+        for (chain, expected) in [
+            (
+                "filter(|x| x > 8).map(|x| x *% 3 +% 1).fold(7, |a, y| a +% y)",
+                true,
+            ),
+            (
+                "filter(|x| x > 8).map(|x| x * 3 + 1).fold(7, |a, y| a +% y)",
+                false,
+            ),
+            (
+                "map(|x| x +% 1).filter(|x| x > 8).fold(7, |a, y| a +% y)",
+                false,
+            ),
+            ("filter(|x| x % 3 == 0).fold(7, |a, y| a +% y)", false),
+            ("filter(|x| x > 8).fold(7, |a, y| a ^ y)", false),
+        ] {
+            check_kernel(
+                &format!(
+                    "module m
+                    fn sum(n: u64) -> u64 {{
+                        let mut v = Vec.with_capacity(n);
+                        for i in 0..n {{ v.push(i); }}
+                        v.{chain}
+                    }}"
+                ),
+                expected,
+            );
+        }
+    }
+}

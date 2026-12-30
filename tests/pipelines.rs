@@ -279,3 +279,99 @@ fn a_pipeline_with_the_wrong_types_is_refused() {
         "RETURN_TYPE_MISMATCH",
     );
 }
+
+#[test]
+fn a_pipeline_sums_whole_rounds_and_tails() {
+    let body = "let mut v = Vec.with_capacity(n);
+        for i in 0..n { v.push(i * 5 + 2); }
+        v.filter(|x| x % 2 == 0).map(|x| x *% 3 +% 1)
+         .fold(18446744073709551611, |a, y| a +% y)";
+    let mut cases = Vec::new();
+    for n in [0, 1, 7, 8, 15, 16, 17, 23, 24, 31, 257] {
+        let sum = (0..n)
+            .map(|i| i * 5 + 2)
+            .filter(|x| x % 2 == 0)
+            .fold(u64::MAX - 4, |a, x| a.wrapping_add(x * 3 + 1));
+        cases.push((format!("let n = {n}; {body}"), sum.to_string()));
+        cases.push((format!("sum({n})"), sum.to_string()));
+    }
+    let checks: Vec<_> = cases
+        .iter()
+        .map(|(body, value)| ("u64", body.as_str(), value.as_str()))
+        .collect();
+    all_give_with(&format!("fn sum(n: u64) -> u64 {{ {body} }}\n"), &checks);
+}
+
+// Even indices give i, odd indices give 2^63 + i.
+const VALUES: &str = "let mut v = Vec.with_capacity(19);
+    for i in 0..19 { v.push(i *% 9223372036854775809); }";
+
+#[test]
+fn a_pipeline_compares_unsigned_elements() {
+    let cases = [
+        ("x == 8", "32"),
+        ("x != 8", "9223372036854776322"),
+        ("x < 8", "47"),
+        ("x <= 8", "72"),
+        ("x > 8", "9223372036854776282"),
+        ("x >= 8", "9223372036854776307"),
+        ("8 < x", "9223372036854776282"),
+        ("(x & 7) == 3", "51"),
+        ("x == 7", "7"),
+        ("x != 7", "9223372036854776347"),
+    ];
+    let bodies = cases.map(|(test, _)| {
+        format!("{VALUES} v.filter(|x| {test}).map(|x| x *% 3 +% 1).fold(7, |a, y| a +% y)")
+    });
+    let checks: Vec<_> = bodies
+        .iter()
+        .zip(cases)
+        .map(|(body, (_, value))| ("u64", body.as_str(), value))
+        .collect();
+    all_give(&checks);
+}
+
+#[test]
+fn a_pipeline_wraps_each_map_and_counts_kept_elements() {
+    let map = "map(|x| x *% 18446744073709551613 +% 18446744073709551609 -% 11)";
+    let fold = "fold(7, |a, y| a +% y)";
+    all_give(&[
+        (
+            "u64",
+            &format!("{VALUES} v.{map}.{fold}"),
+            "9223372036854774960",
+        ),
+        (
+            "u64",
+            &format!("{VALUES} v.filter(|x| x > 8).{map}.{fold}"),
+            "9223372036854775110",
+        ),
+        (
+            "u64",
+            &format!("{VALUES} v.filter(|x| x > 8).map(|x| 1).{fold}"),
+            "21",
+        ),
+    ]);
+}
+
+#[test]
+fn a_pipeline_checks_only_the_kept_elements() {
+    for chain in [
+        "filter(|x| x > 8).map(|x| x * 3 + 1).fold(7, |a, y| a +% y)",
+        "filter(|x| x > 8).map(|x| x *% 3 +% 1).fold(7, |a, y| a + y)",
+    ] {
+        let source = format!("module m\nfn main() -> u64 {{ {VALUES} v.{chain} }}");
+        for args in ENGINES {
+            let (out, err) = cli(&source, args, if args.len() == 1 { 2 } else { 1 });
+            assert!(
+                format!("{out}{err}").contains("overflow"),
+                "{args:?} {chain}: {out} {err}"
+            );
+        }
+    }
+    all_give(&[(
+        "u64",
+        &format!("{VALUES} v.filter(|x| x < 19).map(|x| x * 3 + 1).fold(7, |a, y| a +% y)"),
+        "287",
+    )]);
+}
