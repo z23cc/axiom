@@ -28,7 +28,7 @@ pub fn serve_studio(port: u16) -> Result<(), String> {
     let studio = Arc::new(Studio {
         port,
         token: secret().map_err(|e| e.to_string())?,
-        worker: Mutex::new(Worker::new(vec!["studio".into()])),
+        work: Mutex::new(()),
     });
     println!(
         "✨ Axiom Studio live at http://127.0.0.1:{port}/#{}",
@@ -52,7 +52,7 @@ pub fn serve_studio(port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// The process that `serve_studio` starts. The first line of a request has the path and a folder
+/// The process that `serve_studio` starts for each request. The first line of a request has the path and a folder
 /// for the files of the request.
 pub fn run_worker() -> io::Result<()> {
     worker::serve(|request| {
@@ -84,8 +84,8 @@ fn api(path: &str) -> Option<Api> {
 struct Studio {
     port: u16,
     token: String,
-    /// Works on one request at a time.
-    worker: Mutex<Worker>,
+    /// One request at a time is worked on.
+    work: Mutex<()>,
 }
 
 impl Studio {
@@ -102,9 +102,10 @@ impl Studio {
         let folder = std::env::temp_dir().join(format!("axiom_studio_{}", secret()?));
         DirBuilder::new().mode(0o700).create(&folder)?;
         let work = format!("{} {}\n{}", request.path, folder.display(), request.body);
-        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = worker.ask(&work, Some(worker::REQUEST));
-        drop(worker);
+        let one = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        // A native program can leave processes behind. They end with the worker.
+        let outcome = Worker::new(vec!["studio".into()]).ask(&work, Some(worker::REQUEST));
+        drop(one);
         let _ = std::fs::remove_dir_all(&folder);
         let reply = outcome.into_json();
         http::respond(stream, "200 OK", "application/json", reply.as_bytes())

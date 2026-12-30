@@ -246,7 +246,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// `args` are the arguments after `axiom worker`.
+    /// `args` are the arguments after `axiom worker` and the process id of the server.
     pub fn new(args: Vec<String>) -> Self {
         Worker {
             args,
@@ -262,8 +262,10 @@ impl Worker {
         }
         if self.running.is_none() {
             let (channel, theirs) = UnixStream::pair()?;
+            channel.set_write_timeout(Some(Duration::from_secs(10)))?;
             let mut command = Command::new(std::env::current_exe()?);
-            command.arg("worker").args(&self.args);
+            let server = std::process::id().to_string();
+            command.args(["worker", &server]).args(&self.args);
             let group = Group::start(command, OwnedFd::from(theirs).into())?;
             self.running = Some((group, channel));
         }
@@ -379,18 +381,26 @@ pub fn serve(mut answer: impl FnMut(&str) -> String) -> io::Result<()> {
     if unsafe { dup2(File::open("/dev/null")?.as_raw_fd(), 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let server = parent_id();
+    // SAFETY: the group holds this worker and what it started.
+    let end = || unsafe { kill(0, SIGKILL) };
+    let server = std::env::args().nth(2);
+    let served = move || server.as_ref() == Some(&parent_id().to_string());
+    if !served() {
+        return Err(io::Error::other("only a server starts a worker"));
+    }
     thread::spawn(move || {
-        while parent_id() == server {
+        while served() {
             thread::sleep(TICK);
         }
-        // SAFETY: the group holds this worker and what it started.
-        unsafe { kill(0, SIGKILL) }
+        end()
     });
     let mut bytes = [0; HEAD];
     loop {
         match channel.read_exact(&mut bytes) {
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                end();
+                return Ok(());
+            }
             read => read?,
         }
         let (nonce, _, length) = head(&bytes);

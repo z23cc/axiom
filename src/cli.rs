@@ -164,11 +164,11 @@ pub fn run() {
         return;
     }
     if cmd == "worker" {
-        let served = match args.get(2).map(String::as_str) {
+        let served = match args.get(3).map(String::as_str) {
             Some("mcp") => acp::run_mcp_worker(),
-            Some("daemon") => crate::daemon::run_worker(args.get(3).map(Path::new)),
+            Some("daemon") => crate::daemon::run_worker(args.get(4).map(Path::new)),
             Some("studio") => studio::run_worker(),
-            _ => Err(std::io::Error::other("only the servers start a worker")),
+            _ => Err(std::io::Error::other("only a server starts a worker")),
         };
         if let Err(e) = served {
             eprintln!("worker: {e}");
