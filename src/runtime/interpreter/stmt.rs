@@ -265,8 +265,8 @@ impl<'a> Interpreter<'a> {
         env: &mut BTreeMap<String, Value>,
     ) -> Result<ControlFlow, RuntimeFault> {
         let iv = self.eval_expr(iter, env)?;
-        let items = match iv {
-            Value::VecHandle(id) => self.world.vecs[id].clone(),
+        let (container, items) = match iv {
+            Value::VecHandle(id) => (Container::Vec(id), self.world.vecs[id].clone()),
             other => {
                 return Err(RuntimeFault::RuntimeError(format!(
                     "cannot iterate over {}",
@@ -284,7 +284,7 @@ impl<'a> Interpreter<'a> {
                     true,
                 );
             }
-            env.insert(var.to_string(), item);
+            env.insert(var.to_string(), self.element(container, Some(item)));
             match self.exec_block(body, env)? {
                 ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
                 ControlFlow::Break => break,
@@ -404,6 +404,7 @@ impl<'a> Interpreter<'a> {
                             self.eval_expr(value, env)?
                         } else {
                             let old = self.world.vecs[id].get(index)?;
+                            let old = self.element(Container::Vec(id), Some(old));
                             let rhs = self.eval_expr(value, env)?;
                             apply_assign_op(&old, op, &rhs, base)?
                         };
@@ -415,7 +416,7 @@ impl<'a> Interpreter<'a> {
                             self.eval_expr(value, env)?
                         } else {
                             let stored = self.world.maps[id].get(&key).cloned();
-                            let old = self.world.element(Container::Map(id), stored);
+                            let old = self.element(Container::Map(id), stored);
                             let rhs = self.eval_expr(value, env)?;
                             apply_assign_op(&old, op, &rhs, base)?
                         };

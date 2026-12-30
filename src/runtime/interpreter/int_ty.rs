@@ -7,27 +7,19 @@
 
 use super::*;
 use crate::check::{parse_channel_elem_ty, parse_map_kv_tys};
-use crate::verify::expr_ty::VarTy;
+use crate::verify::expr_ty::{vec_elem_ty, VarTy};
 
 type Env = BTreeMap<String, Value>;
 
 impl VirtualWorld {
-    /// An element read from `container`, or the zero that a missing one reads as.
-    pub(super) fn element(&self, container: Container, stored: Option<Value>) -> Value {
-        match stored.unwrap_or(Value::U64(0)) {
-            Value::U64(n) if self.i64_containers.contains(&container) => Value::I64(n as i64),
-            v => v,
-        }
-    }
-
     /// `new` as it is held by a variable or field that held `old`.
     ///
     /// The checker lets a `u64` into an `i64` place but not the reverse. So an `i64` arriving
     /// over a `U64` proves that place `i64`: what it held was a literal.
     pub(super) fn reassign(&mut self, old: Option<&Value>, new: Value) -> Value {
         if let (Some(from), Some(to)) = (old.and_then(Value::container), new.container()) {
-            if self.i64_containers.contains(&from) {
-                self.i64_containers.insert(to);
+            if let Some(ty) = self.elem_tys.get(&from).cloned() {
+                self.elem_tys.insert(to, ty);
             }
         }
         match (old, &new) {
@@ -107,29 +99,47 @@ pub(super) fn eval_bitwise(op: BinOp, l: &Value, r: &Value) -> Value {
     }
 }
 
-/// Element type of the container type `name`, if it is a map or a channel.
+/// Element type of the container type `name`.
 fn element_ty(name: &str) -> Option<TypeExpr> {
     parse_map_kv_tys(name)
         .map(|(_, value)| value)
         .or_else(|| parse_channel_elem_ty(name))
+        .or_else(|| vec_elem_ty(name))
 }
 
 impl Interpreter<'_> {
+    /// An element read from `container`, or the zero that a missing one reads as.
+    pub(super) fn element(&mut self, container: Container, stored: Option<Value>) -> Value {
+        let v = stored.unwrap_or(Value::U64(0));
+        match self.world.elem_tys.get(&container).cloned() {
+            Some(ty) => self.conform(v, &ty),
+            None => v,
+        }
+    }
+
     /// `v` as it is held in a place declared `ty`.
     pub(super) fn conform(&mut self, v: Value, ty: &TypeExpr) -> Value {
         match (v, self.types.resolve(ty)) {
             (Value::U64(n), TypeExpr::I64) => Value::I64(n as i64),
             (Value::I64(n), TypeExpr::U64) => Value::U64(n as u64),
-            (Value::VecHandle(id), TypeExpr::Named(name)) => {
-                if let Some(elem) = Elem::of(&self.types, name) {
-                    self.world.vecs[id].become_(elem);
-                }
-                Value::VecHandle(id)
-            }
             (v, TypeExpr::Named(name)) => {
-                if let Some(container) = v.container() {
-                    if element_ty(name).is_some_and(|t| self.types.is_i64(&t)) {
-                        self.world.i64_containers.insert(container);
+                let Some(container) = v.container() else {
+                    return v;
+                };
+                if let Value::VecHandle(id) = v {
+                    let vec = &mut self.world.vecs[id];
+                    if let Some(elem) = Elem::of(&self.types, name) {
+                        vec.become_(elem);
+                    }
+                    // Every other vector holds its elements in their type.
+                    if vec.elem() != Elem::Other {
+                        return v;
+                    }
+                }
+                if !self.world.elem_tys.contains_key(&container) {
+                    let ty = element_ty(name);
+                    if let Some(ty) = ty.filter(|ty| *self.types.resolve(ty) != TypeExpr::U64) {
+                        self.world.elem_tys.insert(container, Arc::new(ty));
                     }
                 }
                 v
@@ -183,7 +193,8 @@ impl Interpreter<'_> {
     /// The type of a variable that holds `v`, as far as the value shows it.
     fn value_ty(&self, v: &Value) -> Option<TypeExpr> {
         let int = |c| {
-            if self.world.i64_containers.contains(&c) {
+            let ty = self.world.elem_tys.get(&c);
+            if ty.is_some_and(|ty| self.types.is_i64(ty)) {
                 "i64"
             } else {
                 "u64"

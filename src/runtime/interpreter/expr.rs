@@ -226,14 +226,13 @@ impl<'a> Interpreter<'a> {
         let kv = self.eval_expr(key, env)?;
         if let Some(bval) = env.get(table).cloned() {
             return match bval {
-                Value::VecHandle(id) => self.world.vecs[id].get(arg_u64(&[kv], 0)),
-                Value::MapHandle(mid) => {
-                    let k = MapKey::new(kv)?;
-                    let m =
-                        self.world.maps.get(mid).ok_or_else(|| {
-                            RuntimeFault::RuntimeError("invalid Map handle".into())
-                        })?;
-                    Ok(self.world.element(Container::Map(mid), m.get(&k).cloned()))
+                Value::VecHandle(id) => {
+                    let stored = self.world.vecs[id].get(arg_u64(&[kv], 0))?;
+                    Ok(self.element(Container::Vec(id), Some(stored)))
+                }
+                Value::MapHandle(id) => {
+                    let stored = self.world.maps[id].get(&MapKey::new(kv)?).cloned();
+                    Ok(self.element(Container::Map(id), stored))
                 }
                 other => Err(RuntimeFault::RuntimeError(format!(
                     "cannot index {}",

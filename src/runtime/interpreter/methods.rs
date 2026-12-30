@@ -913,7 +913,8 @@ impl<'a> Interpreter<'a> {
             ("Vec", "new_f32" | "with_capacity_f32") => self.make_vec(Elem::F32, &eval_args),
             (vec, "new" | "with_capacity") if Elem::of(&self.types, vec).is_some() => {
                 let elem = Elem::of(&self.types, vec).unwrap_or(Elem::U64);
-                self.make_vec(elem, &eval_args)
+                let new = self.make_vec(elem, &eval_args)?;
+                Ok(self.conform(new, &TypeExpr::Named(vec.to_string())))
             }
             (ty, "new" | "new_str" | "with_capacity" | "with_capacity_str")
                 if parse_map_kv_tys(ty).is_some() =>
@@ -983,13 +984,12 @@ impl<'a> Interpreter<'a> {
                     if method == "values" {
                         let vals = self.world.maps[mid].iter().map(|(_, value)| value.clone());
                         let vals: Vec<_> = vals.collect();
-                        let signed = self.world.i64_containers.contains(&Container::Map(mid));
-                        let vals = if signed {
-                            Vector::holding(Elem::I64, &vals)?
-                        } else {
-                            Vector::literal(&vals)?
+                        let vals = self.world.new_vec(Vector::literal(&vals)?);
+                        let ty = self.world.elem_tys.get(&Container::Map(mid));
+                        let Some(ty) = ty.map(|ty| ty.display()) else {
+                            return Ok(vals);
                         };
-                        return Ok(self.world.new_vec(vals));
+                        return Ok(self.conform(vals, &TypeExpr::Named(format!("Vec<{ty}>"))));
                     }
                     if method == "reserve" {
                         return check_map_capacity(&eval_args).map(|()| Value::Unit);
@@ -1008,12 +1008,13 @@ impl<'a> Interpreter<'a> {
                         }
                         "get" => {
                             let stored = map.get(&key()?).cloned();
-                            Ok(self.world.element(Container::Map(mid), stored))
+                            Ok(self.element(Container::Map(mid), stored))
                         }
                         "get_or" => {
                             let k = key()?;
                             let def = args.next().unwrap_or(Value::U64(0));
-                            Ok(map.get(&k).cloned().unwrap_or(def))
+                            let stored = map.get(&k).cloned().unwrap_or(def);
+                            Ok(self.element(Container::Map(mid), Some(stored)))
                         }
                         "clear" => {
                             *map = OrderedMap::default();
@@ -1093,7 +1094,7 @@ impl<'a> Interpreter<'a> {
                         }
                         "recv" => {
                             let sent = q.pop_front();
-                            Ok(self.world.element(Container::Chan(cid), sent))
+                            Ok(self.element(Container::Chan(cid), sent))
                         }
                         "len" => Ok(Value::U64(q.len() as u64)),
                         _ => Err(RuntimeFault::RuntimeError(format!(

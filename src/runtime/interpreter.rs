@@ -3,7 +3,7 @@ use crate::fmt;
 use crate::opt::generic_fns::{monomorphize_generic_fns, OnUnknownType};
 use crate::stdlib::ForeignPtr;
 use crate::verify::expr_ty::DeclaredTypes;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{c_void, CStr, CString};
 use std::sync::Arc;
 
@@ -227,9 +227,9 @@ pub struct VirtualWorld {
     pub chans: Vec<VecDeque<Value>>,
     pub strbufs: Vec<String>,
     owners: Owners,
-    /// Maps and channels hold untyped values. The ones declared with `i64` elements are recorded
-    /// here.
-    i64_containers: BTreeSet<Container>,
+    /// The declared element types of the containers that hold untyped values: maps, channels and
+    /// vectors of `Elem::Other`. One that is not here holds `u64`, as far as the program says.
+    elem_tys: BTreeMap<Container, Arc<TypeExpr>>,
     pub audit_log: Vec<String>,
     pub console_out: Vec<String>,
     /// Print each line at once instead of keeping it in `console_out`.
@@ -258,7 +258,7 @@ impl VirtualWorld {
             chans: Vec::new(),
             strbufs: Vec::new(),
             owners: Owners::default(),
-            i64_containers: BTreeSet::new(),
+            elem_tys: BTreeMap::new(),
             audit_log: Vec::new(),
             console_out: Vec::new(),
             live_console: false,

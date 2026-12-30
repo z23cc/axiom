@@ -327,7 +327,10 @@ impl Interpreter<'_> {
         let arg = |nth: usize| args.get(nth).unwrap_or(&Value::Unit);
         match method {
             "push" => vec.push(arg(0))?,
-            "get" | "get_unchecked" => return vec.get(arg_u64(args, 0)),
+            "get" | "get_unchecked" => {
+                let stored = vec.get(arg_u64(args, 0))?;
+                return Ok(self.element(Container::Vec(id), Some(stored)));
+            }
             "set" | "set_unchecked" => vec.set(arg_u64(args, 0), arg(1))?,
             "len" => return Ok(Value::U64(vec.len() as u64)),
             "pop" => {
@@ -335,7 +338,8 @@ impl Interpreter<'_> {
                     Elem::F64 | Elem::F32 => Value::F64(0.0),
                     _ => Value::U64(0),
                 };
-                return Ok(vec.list()?.pop().unwrap_or(zero));
+                let last = vec.list()?.pop().unwrap_or(zero);
+                return Ok(self.element(Container::Vec(id), Some(last)));
             }
             "sort" => vec.sort()?,
             "reverse" => vec.list()?.reverse(),
@@ -348,7 +352,8 @@ impl Interpreter<'_> {
                 let end = vec.len().min(arg_u64(args, 1) as usize);
                 let start = end.min(arg_u64(args, 0) as usize);
                 let slice = Vector::holding(vec.elem, &vec.items()[start..end])?;
-                return Ok(self.world.new_vec(slice));
+                let slice = self.world.new_vec(slice);
+                return Ok(self.world.reassign(Some(&Value::VecHandle(id)), slice));
             }
             "sum" => {
                 if let Items::Range(lo, hi) = vec.items {
