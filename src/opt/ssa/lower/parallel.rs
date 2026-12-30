@@ -2,8 +2,7 @@
 //! its parent as the words of a context.
 
 use super::*;
-use crate::opt::concurrent::{collect_free_vars_expr, collect_free_vars_stmt};
-use crate::opt::egraph::{collect_stmt_mutated_vars, MutatedVars};
+use crate::opt::concurrent::{collect_free_vars_expr, collect_free_vars_stmt, Branch};
 use crate::verify::check::parse_channel_elem_ty;
 
 type Env = BTreeMap<String, VarSlot>;
@@ -21,84 +20,6 @@ struct Worker {
     extra: Vec<SsaFn>,
     /// The body has a `return`, or a `break` or `continue` of a loop around it.
     leaves: bool,
-}
-
-/// The variables that a statement changes.
-struct Changed<'e> {
-    names: BTreeSet<String>,
-    env: &'e Env,
-}
-
-impl MutatedVars for Changed<'_> {
-    fn rebound(&mut self, name: &str) {
-        self.names.insert(name.to_string());
-    }
-
-    fn changed_in_place(&mut self, name: &str) {
-        self.rebound(name);
-    }
-
-    fn is_channel(&self, name: &str) -> bool {
-        self.env.get(name).is_some_and(
-            |slot| matches!(&slot.ty, TypeExpr::Named(ty) if parse_channel_elem_ty(ty).is_some()),
-        )
-    }
-}
-
-/// Statements of a `parallel` block that have to run one after another.
-struct Branch {
-    /// With their position in the block.
-    stmts: Vec<(usize, Stmt)>,
-    uses: BTreeSet<String>,
-    sets: BTreeSet<String>,
-}
-
-impl Branch {
-    fn of(position: usize, stmt: Stmt, env: &Env) -> Self {
-        let (mut bound, mut uses) = (BTreeSet::new(), BTreeSet::new());
-        collect_free_vars_stmt(&stmt, &mut bound, &mut uses);
-        let mut changed = Changed {
-            names: BTreeSet::new(),
-            env,
-        };
-        collect_stmt_mutated_vars(&stmt, &mut changed);
-        let mut sets: BTreeSet<String> = changed.names.intersection(&uses).cloned().collect();
-        sets.extend(bound.iter().cloned());
-        uses.extend(bound);
-        let stmts = vec![(position, stmt)];
-        Self { stmts, uses, sets }
-    }
-
-    fn depends_on(&self, other: &Self) -> bool {
-        !self.uses.is_disjoint(&other.sets) || !self.sets.is_disjoint(&other.uses)
-    }
-
-    fn join(&mut self, other: Self) {
-        self.stmts.extend(other.stmts);
-        self.stmts.sort_by_key(|(position, _)| *position);
-        self.uses.extend(other.uses);
-        self.sets.extend(other.sets);
-    }
-
-    /// The value at the end of the block is one more statement.
-    fn all(block: &Block, env: &Env) -> Vec<Self> {
-        let tail = block.tail.as_ref().map(|value| Stmt::ExprStmt {
-            expr: value.as_ref().clone(),
-            span: value.span(),
-        });
-        let mut branches: Vec<Self> = Vec::new();
-        for (position, stmt) in block.stmts.iter().cloned().chain(tail).enumerate() {
-            let mut branch = Self::of(position, stmt, env);
-            let (related, rest) = branches
-                .into_iter()
-                .partition::<Vec<_>, _>(|other| branch.depends_on(other));
-            related.into_iter().for_each(|other| branch.join(other));
-            branches = rest;
-            branches.push(branch);
-        }
-        branches.sort_by_key(|branch| branch.stmts[0].0);
-        branches
-    }
 }
 
 fn vars_of_block(block: &Block) -> BTreeSet<String> {
@@ -120,7 +41,11 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         env: &mut Env,
     ) -> Result<bool, String> {
         if !self.module.one_thread {
-            let branches = Branch::all(body, env);
+            let branches = Branch::all(body, &|name| {
+                env.get(name).is_some_and(|slot| {
+                    matches!(&slot.ty, TypeExpr::Named(ty) if parse_channel_elem_ty(ty).is_some())
+                })
+            });
             if branches.len() >= 2 && self.lower_branches(&branches, span, env)? {
                 return Ok(false);
             }
@@ -144,11 +69,7 @@ impl<'m, 'c> FullLowerCtx<'m, 'c> {
         let captures = self.captures(env, &all(|branch| &branch.uses), &sets);
         let mut workers = Vec::with_capacity(branches.len());
         for branch in branches {
-            let block = Block {
-                stmts: branch.stmts.iter().map(|(_, stmt)| stmt.clone()).collect(),
-                tail: None,
-                span,
-            };
+            let block = branch.block(span);
             let worker = self.build_worker(
                 SsaWorkerKind::ParTask,
                 &captures,

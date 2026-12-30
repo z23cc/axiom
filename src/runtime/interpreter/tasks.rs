@@ -8,6 +8,7 @@
 //! a message.
 
 use super::*;
+use crate::opt::concurrent::{can_leave, Branch};
 use std::sync::mpsc::{channel, Sender};
 use std::thread::{Builder, JoinHandle};
 
@@ -107,6 +108,8 @@ enum Until {
     Message(usize),
     /// The end of the tasks that it has started, itself or through other tasks.
     TasksEnd,
+    /// The end of this branch of a `parallel` block.
+    BranchEnd(usize),
     /// Every other task has to wait.
     Idle,
 }
@@ -130,11 +133,14 @@ struct Turn {
 #[derive(Default)]
 pub(super) struct Tasks {
     paused: Vec<Paused>,
-    threads: Vec<JoinHandle<()>>,
+    /// Of the tasks that nobody has joined, by task.
+    threads: BTreeMap<usize, JoinHandle<()>>,
     /// The task that started each task, from task 1 on.
     parents: Vec<usize>,
     /// The number of running tasks that a task has started, itself or through other tasks.
     running: BTreeMap<usize, usize>,
+    /// The variables that the branches of `parallel` blocks have changed, by task.
+    results: BTreeMap<usize, Vec<(String, Value)>>,
 }
 
 impl Tasks {
@@ -159,6 +165,7 @@ impl Tasks {
         let can_run = |p: &Paused| match p.until {
             Until::Message(chan) => !chans[chan].is_empty(),
             Until::TasksEnd => self.running_below(p.task) == 0,
+            Until::BranchEnd(branch) => self.results.contains_key(&branch),
             Until::Turn | Until::Idle => false,
         };
         let paused = || self.paused.iter();
@@ -230,7 +237,6 @@ impl<'a> Interpreter<'a> {
         result
     }
 
-    /// Runs `body` as a task, until it ends or has to wait for a message.
     pub(super) fn spawn(
         &mut self,
         body: &Block,
@@ -239,6 +245,51 @@ impl<'a> Interpreter<'a> {
         if self.probe.is_some() {
             return Err(live::unsupported("spawn"));
         }
+        self.start(body.clone(), env.clone(), 1, None)?;
+        Ok(())
+    }
+
+    /// Runs a `parallel` block. Its branches are tasks that end before it ends.
+    pub(super) fn exec_parallel(
+        &mut self,
+        body: &Block,
+        env: &mut BTreeMap<String, Value>,
+    ) -> Result<ControlFlow, RuntimeFault> {
+        let is_channel = |name: &str| matches!(env.get(name), Some(Value::ChanHandle(_)));
+        let branches = Branch::all(body, &is_channel);
+        let in_order = branches.len() < 2 || can_leave(&mut body.clone(), false);
+        if in_order || self.probe.is_some() {
+            return self.exec_block(body, env);
+        }
+        let mut tasks = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let block = branch.block(body.span);
+            let halves = branch.sets.iter().map(|name| stmt::high_half(name));
+            let sets = halves.chain(branch.sets.iter().cloned()).collect();
+            tasks.push(self.start(block, env.clone(), self.depth, Some(sets))?);
+        }
+        for task in tasks {
+            if !self.tasks.results.contains_key(&task) {
+                self.pause(Until::BranchEnd(task), None)?;
+            }
+            env.extend(self.tasks.results.remove(&task).unwrap_or_default());
+            if let Some(thread) = self.tasks.threads.remove(&task) {
+                join(thread);
+            }
+        }
+        Ok(ControlFlow::Normal(Value::Unit))
+    }
+
+    /// Runs `body` as a task, until it ends or has to wait. The values that it leaves in the
+    /// variables `sets` go to `results`.
+    fn start(
+        &mut self,
+        body: Block,
+        mut env: BTreeMap<String, Value>,
+        depth: usize,
+        sets: Option<BTreeSet<String>>,
+    ) -> Result<usize, RuntimeFault> {
+        let nth = self.tasks.parents.len() + 1;
         let mut task = Interpreter {
             module: self.module.share(),
             tables_def: self.tables_def.clone(),
@@ -252,13 +303,12 @@ impl<'a> Interpreter<'a> {
             resources: crate::stdlib::Resources::default(),
             world: VirtualWorld::new(0),
             tasks: Tasks::default(),
-            task: self.tasks.threads.len() + 1,
-            depth: 1,
+            task: nth,
+            depth,
             rejected: false,
             stack: Stack::default(),
             probe: None,
         };
-        let (body, mut env) = (body.clone(), env.clone());
         let work = ThreadWork::of_this_thread().without_arena();
         let (wake, turn) = channel();
         let thread = Builder::new().spawn(move || {
@@ -269,14 +319,19 @@ impl<'a> Interpreter<'a> {
             let result = task.take_turn(turn);
             let result = result.and_then(|()| task.exec_block(&body, &mut env));
             if !matches!(result, Err(RuntimeFault::ProgramEnded)) {
-                task.tasks.count(task.task, false);
+                task.tasks.count(nth, false);
+                if let Some(sets) = sets {
+                    let changed = sets.iter().filter_map(|name| env.remove_entry(name));
+                    task.tasks.results.insert(nth, changed.collect());
+                }
                 task.pass_turn(result.err());
             }
         });
-        self.tasks.threads.push(thread.map_err(no_thread)?);
+        self.tasks.threads.insert(nth, thread.map_err(no_thread)?);
         self.tasks.parents.push(self.task);
-        self.tasks.count(self.tasks.threads.len(), true);
-        self.pause(Until::Turn, Some(wake))
+        self.tasks.count(nth, true);
+        self.pause(Until::Turn, Some(wake))?;
+        Ok(nth)
     }
 
     /// Waits until the channel `chan` has a message.
@@ -360,12 +415,14 @@ impl<'a> Interpreter<'a> {
             paused, threads, ..
         } = std::mem::take(&mut self.tasks);
         drop(paused);
-        for thread in threads {
-            if let Err(panic) = thread.join() {
-                std::panic::resume_unwind(panic);
-            }
-        }
+        threads.into_values().for_each(join);
         result
+    }
+}
+
+fn join(thread: JoinHandle<()>) {
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
     }
 }
 

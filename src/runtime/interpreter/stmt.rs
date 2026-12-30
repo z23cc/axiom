@@ -377,8 +377,7 @@ impl<'a> Interpreter<'a> {
                         return Ok(ControlFlow::Return(v));
                     }
                 }
-                // Tasks run sequentially, in order, so a Tier 2 run can be replayed exactly.
-                Stmt::Parallel { body, .. } => match self.exec_block(body, env)? {
+                Stmt::Parallel { body, .. } => match self.exec_parallel(body, env)? {
                     ControlFlow::Normal(_) => {}
                     other => return Ok(other),
                 },

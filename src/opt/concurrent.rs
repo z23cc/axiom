@@ -1,9 +1,11 @@
-//! Turns every `spawn { ... }` into a function of its own.
+//! Turns every `spawn { ... }` into a function of its own, and finds the branches of a `parallel`.
 //!
 //! It runs after `drop_pass`, which has put the `Channel.__retain()` of the parent and the drops of
 //! the task into the code. The body becomes `fn __ax_spawn_worker_K(__ctx) -> u64`, and the
 //! statement starts it with `Task.spawn_inline` or `Task.spawn`. No backend lowers a `spawn` itself.
 
+use super::egraph::{collect_stmt_mutated_vars, MutatedVars};
+use super::shorthand::{each_part, each_stmt_part, Part};
 use crate::ast::*;
 use crate::verify::expr_ty::{DeclaredTypes, VarTy};
 use std::collections::{BTreeMap, BTreeSet};
@@ -389,6 +391,134 @@ impl Outliner<'_> {
             sp,
         )));
         Some(start)
+    }
+}
+
+/// The variables that a statement changes.
+struct Changed<'e> {
+    names: BTreeSet<String>,
+    is_channel: &'e dyn Fn(&str) -> bool,
+}
+
+impl MutatedVars for Changed<'_> {
+    fn rebound(&mut self, name: &str) {
+        self.names.insert(name.to_string());
+    }
+
+    fn changed_in_place(&mut self, name: &str) {
+        self.rebound(name);
+    }
+
+    fn is_channel(&self, name: &str) -> bool {
+        (self.is_channel)(name)
+    }
+}
+
+/// Statements of a `parallel` block that have to run one after another.
+pub(crate) struct Branch {
+    /// With their position in the block.
+    stmts: Vec<(usize, Stmt)>,
+    pub(crate) uses: BTreeSet<String>,
+    pub(crate) sets: BTreeSet<String>,
+}
+
+impl Branch {
+    fn of(position: usize, stmt: Stmt, is_channel: &dyn Fn(&str) -> bool) -> Self {
+        let (mut bound, mut uses) = (BTreeSet::new(), BTreeSet::new());
+        collect_free_vars_stmt(&stmt, &mut bound, &mut uses);
+        let mut changed = Changed {
+            names: BTreeSet::new(),
+            is_channel,
+        };
+        collect_stmt_mutated_vars(&stmt, &mut changed);
+        let mut sets: BTreeSet<String> = changed.names.intersection(&uses).cloned().collect();
+        sets.extend(bound.iter().cloned());
+        uses.extend(bound);
+        let stmts = vec![(position, stmt)];
+        Self { stmts, uses, sets }
+    }
+
+    fn depends_on(&self, other: &Self) -> bool {
+        !self.uses.is_disjoint(&other.sets) || !self.sets.is_disjoint(&other.uses)
+    }
+
+    fn join(&mut self, other: Self) {
+        self.stmts.extend(other.stmts);
+        self.stmts.sort_by_key(|(position, _)| *position);
+        self.uses.extend(other.uses);
+        self.sets.extend(other.sets);
+    }
+
+    /// The value at the end of the block is one more statement.
+    pub(crate) fn all(block: &Block, is_channel: &dyn Fn(&str) -> bool) -> Vec<Self> {
+        let tail = block.tail.as_ref().map(|value| Stmt::ExprStmt {
+            expr: value.as_ref().clone(),
+            span: value.span(),
+        });
+        let mut branches: Vec<Self> = Vec::new();
+        for (position, stmt) in block.stmts.iter().cloned().chain(tail).enumerate() {
+            let mut branch = Self::of(position, stmt, is_channel);
+            let (related, rest) = branches
+                .into_iter()
+                .partition::<Vec<_>, _>(|other| branch.depends_on(other));
+            related.into_iter().for_each(|other| branch.join(other));
+            branches = rest;
+            branches.push(branch);
+        }
+        branches.sort_by_key(|branch| branch.stmts[0].0);
+        branches
+    }
+
+    pub(crate) fn block(&self, span: Span) -> Block {
+        Block {
+            stmts: self.stmts.iter().map(|(_, stmt)| stmt.clone()).collect(),
+            tail: None,
+            span,
+        }
+    }
+}
+
+/// Whether `block` has a `return`, or a `break` or `continue` of a loop around it.
+pub(crate) fn can_leave(block: &mut Block, in_loop: bool) -> bool {
+    let tail = block.tail.as_deref_mut();
+    block.stmts.iter_mut().any(|stmt| match stmt {
+        Stmt::Return { .. } => true,
+        Stmt::Break(_) | Stmt::Continue(_) => !in_loop,
+        Stmt::Spawn { .. } => false,
+        Stmt::ParFor { start, end, .. } => {
+            expr_can_leave(start, in_loop) || expr_can_leave(end, in_loop)
+        }
+        _ => {
+            let is_loop = matches!(
+                stmt,
+                Stmt::While { .. } | Stmt::ForRange { .. } | Stmt::ForIn { .. }
+            );
+            let mut leaves = false;
+            each_stmt_part(stmt, &mut |part| {
+                leaves |= match part {
+                    Part::Expr(e) => expr_can_leave(e, in_loop),
+                    Part::Block(b) => can_leave(b, in_loop || is_loop),
+                }
+            });
+            leaves
+        }
+    }) || tail.is_some_and(|tail| expr_can_leave(tail, in_loop))
+}
+
+fn expr_can_leave(e: &mut Expr, in_loop: bool) -> bool {
+    match e {
+        Expr::Closure { .. } | Expr::Comptime { .. } => false,
+        Expr::Handle { body, .. } => expr_can_leave(body, in_loop),
+        _ => {
+            let mut leaves = false;
+            each_part(e, &mut |part| {
+                leaves |= match part {
+                    Part::Expr(e) => expr_can_leave(e, in_loop),
+                    Part::Block(b) => can_leave(b, in_loop),
+                }
+            });
+            leaves
+        }
     }
 }
 
