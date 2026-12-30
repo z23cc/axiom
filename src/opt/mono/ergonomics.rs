@@ -1328,14 +1328,22 @@ fn presize_fill(stmts: &mut [Stmt], bounds: &Bounds<'_>, stats: &mut MonoStats) 
         return;
     }
 
+    let static_trips = match (base, limit) {
+        (Some(a), Some(n)) => {
+            let Some(trips) = crate::opt::fill_trips(a, n, step) else {
+                return;
+            };
+            Some(trips)
+        }
+        _ => None,
+    };
     let mut changed = false;
     for (method, ctor, args, times, span) in planned {
         let min_trips = 16 / times + 1;
         if max_trips < min_trips {
             continue;
         }
-        let capacity = if let (Some(a), Some(n)) = (base, limit) {
-            let trips = (n - a - 1) / step + 1;
+        let capacity = if let Some(trips) = static_trips {
             if trips < min_trips {
                 continue;
             }
@@ -1411,7 +1419,9 @@ fn guarded_capacity(
             let advance = binary(BinOp::WrapMul, trips.clone(), int(step));
             binary(BinOp::Le, advance, room)
         };
-        guard = binary(BinOp::And, guard, fits);
+        // Evaluate the total stride calculation first, so its quotient
+        // dominates both branches and can be reused by value numbering.
+        guard = binary(BinOp::And, fits, guard);
     }
     let count = if times == 1 {
         trips

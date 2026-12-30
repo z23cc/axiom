@@ -309,3 +309,53 @@ fn range_over_a_read_parameter_and_a_local_limit() {
     let source = format!("{src}\nfn main() -> u64 {{ fill(7, 30) + fill(30, 7) }}");
     engines::runs(&source, engines::ENGINES, "24");
 }
+
+#[test]
+fn stride_capacity_proof_requires_space_for_every_push() {
+    fn fill_ir(source: &str, presized: usize) -> String {
+        let module = specialize(source, presized);
+        let (ir, ..) = axiom::codegen_llvm::emit_llvm_ir(&module, &Default::default()).unwrap();
+        ir.split_once("define i64 @axiom_fn_fill(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0
+            .to_owned()
+    }
+
+    let twice = STRIDE
+        .replace("i < n", "i < 56")
+        .replace("v.push(i);", "v.push(i); v.push(i);");
+    let exact = fill_ir(&twice, 1);
+    assert!(!exact.contains("vpush_grow"), "{exact}");
+    let short = fill_ir(&twice.replace("Vec.new()", "Vec.with_capacity(33)"), 0);
+    assert!(short.contains("vpush_grow"), "{short}");
+    engines::runs(
+        &format!("{twice}\nfn main() -> u64 {{ fill(0) }}"),
+        engines::ENGINES,
+        "1088",
+    );
+
+    let window = STRIDE
+        .replace("n: u64", "first: u64, n: u64")
+        .replace("= 7;", "= first;");
+    let guarded = fill_ir(&window, 1);
+    assert_eq!(guarded.matches("udiv i64").count(), 1, "{guarded}");
+    let (guard, _) = guarded
+        .split_once("call ptr @axiom_vec_with_capacity")
+        .unwrap();
+    assert!(!guard.contains("br i1"), "{guard}");
+    assert!(guarded.contains("vpush_grow"), "{guarded}");
+    let explicit = window.replace("Vec.new()", "Vec.with_capacity(n - first)");
+    let covered = fill_ir(&explicit, 0);
+    assert!(!covered.contains("vpush_grow"), "{covered}");
+    for unsafe_fill in [
+        explicit.replace("i += 3", "i = i +% 3"),
+        explicit.replace("v.push(i);", "v.push(i); v.push(i);"),
+        explicit.replace("let mut i", "v.push(0); let mut i"),
+    ] {
+        let ir = fill_ir(&unsafe_fill, 0);
+        assert!(ir.contains("vpush_grow"), "{ir}");
+    }
+}

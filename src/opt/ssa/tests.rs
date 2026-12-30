@@ -326,3 +326,23 @@ fn dce_drops_only_finite_trap_free_call_chains() {
         ["risky", "cycle", "loop_forever", "guarded", "update"]
     );
 }
+
+#[test]
+fn gvn_only_shares_total_unsigned_constant_divisions() {
+    for (divisor, expected) in [("3", 1), ("0", 2), ("y", 2)] {
+        let mut ssa = lower(&format!(
+            "module divisions fn f(x: u64, y: u64) -> u64 {{
+                (x / {divisor}) +% (x / {divisor})
+            }}"
+        ));
+        ssa.run_gvn();
+        ssa.verify_ssa().unwrap();
+        assert_eq!(
+            instructions(&ssa)
+                .filter(|i| matches!(i.op, SsaOp::BinOp { op: BinOp::Div, .. }))
+                .count(),
+            expected,
+            "{divisor}"
+        );
+    }
+}

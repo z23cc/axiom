@@ -1388,7 +1388,7 @@ impl SsaFn {
         let peel = |mut v: ValueId| -> ValueId {
             for _ in 0..8 {
                 match definition(&v) {
-                    Some(SsaOp::Copy(inner)) | Some(SsaOp::Coerce { val: inner, .. }) => {
+                    Some(SsaOp::Copy(inner)) => {
                         v = *inner;
                     }
                     _ => break,
@@ -1417,22 +1417,19 @@ impl SsaFn {
                     ..
                 } if *rv == v && !args.iter().any(|(_, a)| *a == v) => !matches!(
                     method.as_str(),
-                    "len" | "get" | "get_unchecked" | "set" | "set_unchecked" | "sum" | "__drop"
+                    "len" | "get" | "get_unchecked" | "set" | "set_unchecked" | "sum"
                 ),
                 SsaOp::RuntimeCall { callee, args } if args.len() == 1 && args[0].1 == v => {
                     !matches!(
                         callee.as_str(),
-                        "axiom_vec_len"
-                            | "axiom_vec_sum"
-                            | "axiom_vec_sum_f64"
-                            | "axiom_vec_bytes"
-                            | "axiom_vec_drop"
+                        "axiom_vec_len" | "axiom_vec_sum" | "axiom_vec_sum_f64" | "axiom_vec_bytes"
                     )
                 }
                 _ => op.operands().contains(&v),
             }
         };
 
+        let types = self.value_types_map();
         let mut to_rewrite: Vec<(BlockId, usize)> = Vec::new();
         // (push_bb, push_idx, vec_v, iv_val, else_bb, limit_val)
         let mut to_scalarize: Vec<(BlockId, usize, ValueId, ValueId, BlockId, ValueId)> =
@@ -1477,34 +1474,49 @@ impl SsaFn {
             };
             let limit = *rhs;
 
-            // Verify `lhs` is a header phi starting at 0 and incrementing by +1 on the backedge.
-            let is_zero_to_limit_iv = self.blocks[header].phis.iter().any(|phi| {
-                if phi.id != *lhs {
-                    return false;
-                }
-                let mut has_zero = false;
-                let mut has_step1 = false;
-                for &(pred, v) in &phi.incoming {
-                    if !loop_blocks.contains(&pred) {
-                        if const_int(v) == Some(0) {
-                            has_zero = true;
-                        }
-                    } else if let Some(SsaOp::BinOp {
-                        op: BinOp::Add | BinOp::WrapAdd,
-                        lhs: a,
-                        rhs: b,
-                    }) = definition(&peel(v))
-                    {
-                        if (peel(*a) == phi.id && const_int(*b) == Some(1))
-                            || (peel(*b) == phi.id && const_int(*a) == Some(1))
-                        {
-                            has_step1 = true;
-                        }
-                    }
-                }
-                has_zero && has_step1
-            });
-            if !is_zero_to_limit_iv {
+            let Some(iv) = self.blocks[header].phis.iter().find(|p| p.id == *lhs) else {
+                continue;
+            };
+            if iv.ty != SsaType::U64
+                || types[limit] != Some(&SsaType::U64)
+                || iv.incoming.len() != 2
+            {
+                continue;
+            }
+            let Some(&(_, start)) = iv.incoming.iter().find(|(p, _)| !loop_blocks.contains(p))
+            else {
+                continue;
+            };
+            let Some(&(_, next)) = iv.incoming.iter().find(|(p, _)| loop_blocks.contains(p)) else {
+                continue;
+            };
+            let Some(SsaOp::BinOp {
+                op: op @ (BinOp::Add | BinOp::WrapAdd),
+                lhs: a,
+                rhs: b,
+            }) = definition(&peel(next))
+            else {
+                continue;
+            };
+            let Some(step) = (if peel(*a) == iv.id {
+                const_int(*b)
+            } else if peel(*b) == iv.id {
+                const_int(*a)
+            } else {
+                None
+            }) else {
+                continue;
+            };
+            if !(1..=u64::MAX as i128).contains(&step) {
+                continue;
+            }
+            let trips = match (const_int(start), const_int(limit)) {
+                (Some(first), Some(end)) => crate::opt::fill_trips(first, end, step),
+                _ => None,
+            };
+            // A checked increment traps before another iteration. A wrapping
+            // stride needs a proof that the last increment also fits.
+            if *op == BinOp::WrapAdd && step != 1 && trips.is_none() {
                 continue;
             }
 
@@ -1527,8 +1539,8 @@ impl SsaFn {
             }
 
             for (vec_v, sites) in loop_pushes {
-                // Exactly one push to `vec_v` per loop iteration.
-                if sites.len() != 1 {
+                // The header also executes on the final failed comparison.
+                if sites.iter().any(|&(bb, _)| bb == header) {
                     continue;
                 }
                 let Some((def_bb, def_idx)) = defs[vec_v] else {
@@ -1554,7 +1566,18 @@ impl SsaFn {
                     }
                     _ => continue,
                 };
-                if !same_bound(cap_val, limit) {
+                // Each site runs at most once per trip. For dynamic bounds
+                // a positive stride takes at most end - start iterations when
+                // end > start, and zero otherwise.
+                let covers_constant = trips.zip(const_int(cap_val)).is_some_and(|(n, cap)| {
+                    u64::try_from(cap).is_ok() && n * sites.len() as i128 <= cap
+                });
+                let covers_single = sites.len() == 1
+                    && (same_bound(cap_val, limit)
+                        || matches!(definition(&peel(cap_val)), Some(SsaOp::BinOp {
+                        op: BinOp::Sub | BinOp::WrapSub, lhs: end, rhs: first
+                    }) if same_bound(*end, limit) && same_bound(*first, start)));
+                if !covers_constant && !covers_single {
                     continue;
                 }
                 if loop_blocks.contains(&def_bb) || !self.dominates(def_bb, header) {
@@ -1571,11 +1594,18 @@ impl SsaFn {
 
                 // Inside `loop_blocks`: no other mutating or escaping uses of `vec_v`.
                 let (push_bb, push_idx) = sites[0];
+                let aliases_phi = |bb: BlockId| {
+                    self.blocks[bb]
+                        .phis
+                        .iter()
+                        .any(|phi| phi.incoming.iter().any(|&(_, v)| v == vec_v))
+                };
                 let bad_in_loop = loop_blocks.iter().any(|&lb| {
-                    self.blocks[lb].insts.iter().enumerate().any(|(ii, inst)| {
-                        !(lb == push_bb && ii == push_idx)
-                            && is_mutating_or_escaping_use(&inst.op, vec_v)
-                    })
+                    aliases_phi(lb)
+                        || self.blocks[lb].insts.iter().enumerate().any(|(ii, inst)| {
+                            sites.binary_search(&(lb, ii)).is_err()
+                                && is_mutating_or_escaping_use(&inst.op, vec_v)
+                        })
                 });
                 if bad_in_loop {
                     continue;
@@ -1602,11 +1632,17 @@ impl SsaFn {
                 }
                 let bad_before_loop = pre_blocks.iter().any(|&pb| {
                     let start = if pb == def_bb { def_idx + 1 } else { 0 };
-                    self.blocks[pb].insts[start..]
-                        .iter()
-                        .any(|inst| is_mutating_or_escaping_use(&inst.op, vec_v))
+                    aliases_phi(pb)
+                        || self.blocks[pb].insts[start..]
+                            .iter()
+                            .any(|inst| is_mutating_or_escaping_use(&inst.op, vec_v))
                 });
                 if bad_before_loop {
+                    continue;
+                }
+
+                if sites.len() != 1 || const_int(start) != Some(0) || step != 1 {
+                    to_rewrite.extend(sites);
                     continue;
                 }
 
@@ -1645,7 +1681,7 @@ impl SsaFn {
                 {
                     to_scalarize.push((push_bb, push_idx, vec_v, *lhs, else_bb, limit));
                 } else {
-                    to_rewrite.push((push_bb, push_idx));
+                    to_rewrite.extend(sites);
                 }
             }
         }

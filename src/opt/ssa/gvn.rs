@@ -164,6 +164,17 @@ impl ValueNumbering {
             SsaOp::ConstFloat(f) => ExprKey::Float(f.to_bits()),
             SsaOp::ConstBool(b) => ExprKey::Bool(b),
             SsaOp::UnaryOp { op, val } => ExprKey::Unary(op, val),
+            SsaOp::BinOp {
+                op: BinOp::Div,
+                lhs,
+                rhs,
+            } if kind == Kind::U64
+                && self.kinds[lhs] == kind
+                && self.kinds[rhs] == kind
+                && matches!(self.shapes[rhs], Shape::Bits(1..)) =>
+            {
+                ExprKey::Binary(BinOp::Div, lhs, rhs)
+            }
             SsaOp::BinOp { op, lhs, rhs } if !matches!(op, BinOp::Div | BinOp::Mod) => {
                 if kind.integer() && self.kinds[lhs] == kind && self.kinds[rhs] == kind {
                     self.shapes[inst.id] = Shape::Binary(op, lhs, rhs);
