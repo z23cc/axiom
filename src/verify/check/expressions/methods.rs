@@ -101,6 +101,36 @@ impl Checker<'_> {
         self.error("TYPE_MISMATCH", &f.name, span, message, vec![advice]);
     }
 
+    pub(super) fn is_string(&self, ty: &TypeExpr) -> bool {
+        let ty = self.resolve_alias(ty);
+        match ty {
+            TypeExpr::Tainted(_) | TypeExpr::Secret(..) => {
+                self.resolve_alias(&unlabelled(ty)) == &TypeExpr::Str
+            }
+            _ => ty == &TypeExpr::Str,
+        }
+    }
+
+    fn check_str_method(
+        &mut self,
+        method: &str,
+        args: &[CallArg],
+        f: &FnDef,
+        span: Span,
+    ) -> TypeExpr {
+        let ty = self.container_method_ty("str", method, &f.name, span);
+        if ty != TypeExpr::Unit && !args.is_empty() {
+            self.error(
+                "ARG_COUNT_MISMATCH",
+                &f.name,
+                span,
+                format!("str.{method} expects 0 arguments, found {}", args.len()),
+                vec![],
+            );
+        }
+        ty
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_method_call(
         &mut self,
@@ -432,6 +462,9 @@ impl Checker<'_> {
                                         other, other
                                     )],
                                 );
+                    }
+                    if self.is_string(&vinfo.ty) {
+                        return self.check_str_method(method, args, f, *span);
                     }
                     let vector = Expr::Var(other.to_string(), *span);
                     if vinfo.ty == TypeExpr::Named("Vec".into()) {
@@ -1096,6 +1129,9 @@ impl Checker<'_> {
         } else {
             self.check_expr(receiver, f, active_tier, env, None, in_contract)
         };
+        if self.is_string(&rty) {
+            return self.check_str_method(method, args, f, *span);
+        }
         let resolved_rty = self.resolve_alias(&rty).clone();
         if let Some(elem) = pipeline_elem_ty(&resolved_rty) {
             if let Some(ty) = self.check_pipeline_method(

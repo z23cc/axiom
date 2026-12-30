@@ -385,6 +385,22 @@ fn lower_try_block(
     unbind(locals, hidden);
 }
 
+fn str_call<const N: usize>(method: &str, operands: [Expr; N], span: Span) -> Expr {
+    Expr::MethodCall {
+        receiver: "Str".into(),
+        method: method.into(),
+        args: operands
+            .into_iter()
+            .map(|expr| CallArg {
+                mode: ParamMode::Read,
+                expr,
+                span,
+            })
+            .collect(),
+        span,
+    }
+}
+
 /// Leaves `locals` as it was.
 fn lower_try_expr(
     e: &mut Expr,
@@ -555,9 +571,28 @@ fn lower_try_expr(
                 _ => {}
             }
         }
-        Expr::Binary { lhs, rhs, .. } => {
+        Expr::Binary { op, lhs, rhs, span } => {
             lower_try_expr(lhs, ret_kind, types, locals, pass);
             lower_try_expr(rhs, ret_kind, types, locals, pass);
+            if matches!(op, BinOp::Eq | BinOp::Ne)
+                && [lhs.as_ref(), rhs.as_ref()].into_iter().all(|x| {
+                    types
+                        .expr_ty(x, &lookup(locals))
+                        .is_some_and(|ty| types.resolve(&ty) == &TypeExpr::Str)
+                })
+            {
+                let take = |x: &mut Expr| std::mem::replace(x, Expr::UnitLit(*span));
+                let eq = str_call("eq", [take(lhs), take(rhs)], *span);
+                *e = if *op == BinOp::Ne {
+                    Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(eq),
+                        span: *span,
+                    }
+                } else {
+                    eq
+                };
+            }
         }
         Expr::Unary { expr: x, .. }
         | Expr::FieldAccess { expr: x, .. }
@@ -583,8 +618,18 @@ fn lower_try_expr(
             receiver,
             method,
             args,
-            ..
+            span,
         } => {
+            if method == "len"
+                && args.is_empty()
+                && locals
+                    .get(receiver)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|ty| types.resolve(ty) == &TypeExpr::Str)
+            {
+                *e = str_call("len", [Expr::Var(std::mem::take(receiver), *span)], *span);
+                return;
+            }
             pass.observe(method);
             for a in &mut *args {
                 lower_try_expr(&mut a.expr, ret_kind, types, locals, pass);
@@ -620,6 +665,16 @@ fn lower_try_expr(
                 }
             }
             lower_try_expr(receiver, ret_kind, types, locals, pass);
+            if method == "len"
+                && args.is_empty()
+                && types
+                    .expr_ty(receiver, &lookup(locals))
+                    .is_some_and(|ty| types.resolve(&ty) == &TypeExpr::Str)
+            {
+                let recv = std::mem::replace(receiver.as_mut(), Expr::UnitLit(*span));
+                *e = str_call("len", [recv], *span);
+                return;
+            }
             pass.observe(method);
             for a in &mut *args {
                 lower_try_expr(&mut a.expr, ret_kind, types, locals, pass);

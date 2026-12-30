@@ -250,7 +250,22 @@ impl Checker<'_> {
                         }
                         TypeExpr::Bool
                     }
-                    BinOp::Eq | BinOp::Ne => TypeExpr::Bool,
+                    BinOp::Eq | BinOp::Ne => {
+                        if self.is_string(&lty) != self.is_string(&rty) {
+                            self.error(
+                                "TYPE_MISMATCH",
+                                &f.name,
+                                *span,
+                                format!(
+                                    "string comparison requires two strings, found {} and {}",
+                                    lty.display(),
+                                    rty.display()
+                                ),
+                                vec![],
+                            );
+                        }
+                        TypeExpr::Bool
+                    }
                     BinOp::And | BinOp::Or => {
                         if lty != TypeExpr::Bool || rty != TypeExpr::Bool {
                             self.error(

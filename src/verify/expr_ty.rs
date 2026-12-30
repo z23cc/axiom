@@ -918,6 +918,7 @@ impl<'e> Typer<'_, 'e> {
             }
         }
         match types.resolve(&ty) {
+            TypeExpr::Str => container_method_ty("str", method),
             TypeExpr::Named(owner) => container_method_ty(owner, method)
                 .or_else(|| types.method(owner, method, &mut || self.arg_tys(args)))
                 .or_else(|| types.bound_method(owner, method)),
@@ -1219,6 +1220,9 @@ pub(crate) fn tracked_map_val_ty(name: &str) -> Option<TypeExpr> {
 /// such method.
 pub(crate) fn container_method_ty(container: &str, method: &str) -> Option<TypeExpr> {
     let named = |name: &str| TypeExpr::Named(name.into());
+    if container == "str" && method == "len" {
+        return builtin_method_ty("Str", method);
+    }
     if container == "StrBuf" {
         return Some(match method {
             "push_str" | "push_slice" | "push_byte" | "push_u64" | "clear" => TypeExpr::Unit,
